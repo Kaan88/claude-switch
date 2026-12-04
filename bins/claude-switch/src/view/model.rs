@@ -211,6 +211,9 @@ enum Command {
 #[derive(Default)]
 struct Update {
     monitors_inherited: bool,
+    /// The root conversation's shell rows while a subagent is selected: its running monitors
+    /// still count for the goal and for sleep.
+    root_shells: Option<Vec<BackgroundShell>>,
     reset: bool,
     items: Vec<(ItemId, Item)>,
     agents: Option<Vec<Subagent>>,
@@ -238,6 +241,9 @@ enum Event {
     Markdown(u64, u64, io::Result<Document>),
     ShellTail(u64, ItemId, Option<Vec<String>>),
     Error(Option<String>),
+    /// A poll failed: the carried monitors may never settle (other commands' errors say nothing
+    /// about them).
+    PollFailed,
 }
 
 /// What the task row can say about a recorded plan in this session.
@@ -268,6 +274,8 @@ pub(super) struct RunningCounts {
     pub shells: usize,
     /// Included in the Shells badge, also shown separately on a waiting goal.
     pub monitors: usize,
+    /// The root conversation's running monitors, whatever conversation is selected.
+    pub root_monitors: usize,
 }
 
 impl RunningCounts {
@@ -301,6 +309,8 @@ pub struct Model {
     pub generation: u64,
     pub chat: claude_switch_core::transcript::ChatInfo,
     pub files: BTreeMap<ItemId, Files>,
+    /// The root conversation's shell rows while a subagent is selected (`Update::root_shells`).
+    pub(super) root_shells: Vec<BackgroundShell>,
     /// Writes and edits of turns a rewind replaced, with their files: the Files page keeps them,
     /// marked, as their changes may still be on disk.
     pub replaced: Vec<(ItemId, Item, Files)>,
@@ -369,6 +379,7 @@ impl Model {
                 chat: Default::default(),
                 refs: Default::default(),
                 shells: Default::default(),
+                root_shells: Default::default(),
                 monitor_expiry: None,
                 monitor_source: None,
                 inherited_monitors: Default::default(),
@@ -380,10 +391,14 @@ impl Model {
             };
             let mut error = None;
             for command in commands {
-                if matches!(command, Command::Poll) {
+                let poll = matches!(command, Command::Poll);
+                if poll {
                     queued.store(false, Ordering::Release);
                 }
                 let result = worker.run(command);
+                if poll && result.is_err() && events.send(Event::PollFailed).is_err() {
+                    break;
+                }
                 let new_error = result.as_ref().err().map(ToString::to_string);
                 let mut changed = false;
                 if let Ok(Some(event)) = result {
@@ -438,6 +453,7 @@ impl Model {
             outputs: Default::default(),
             output_list: Vec::new(),
             shells: Vec::new(),
+            root_shells: Vec::new(),
             mcp_tasks: Vec::new(),
             mcp_knowledge: Default::default(),
             launched: Vec::new(),
@@ -516,6 +532,10 @@ impl Model {
                     if let Some(replaced) = u.replaced {
                         self.replaced = replaced;
                     }
+                    if let Some(rows) = u.root_shells {
+                        self.root_shells = rows;
+                        self.refresh_running_shells();
+                    }
                     if let Some(shells) = u.shells {
                         self.shells = shells;
                         self.refresh_running_shells();
@@ -556,7 +576,11 @@ impl Model {
                         self.earlier_version = self.earlier_version.wrapping_add(1);
                     }
                     self.generation = u.generation;
+                    let selected = self.agent != u.agent;
                     self.agent = u.agent;
+                    if selected {
+                        self.refresh_running_shells();
+                    }
                     self.session = u.session;
                     self.chat = u.chat;
                     self.revision += 1;
@@ -583,6 +607,13 @@ impl Model {
                     self.shell_tails.insert(id, lines);
                 }
                 Event::ShellTail(..) => continue,
+                // A poll that fails never settles the carried monitors: do not hold sleep and the
+                // nudge on them for good.
+                Event::PollFailed => {
+                    if !std::mem::replace(&mut self.awaiting_monitors, false) {
+                        continue;
+                    }
+                }
                 Event::Error(e) => {
                     self.error = e;
                     self.revision += 1;
@@ -738,6 +769,11 @@ impl Model {
         match task.status {
             TaskStatus::Pending => TaskState::Pending,
             TaskStatus::Completed => TaskState::Completed,
+            // Its state was set in a turn a rewind replaced: Claude Code keeps the task, but the
+            // work that set it in progress is off the branch, so it does not count as running
+            // while the parent runs (it shows as "from a rewound turn"). A later change on the
+            // active branch makes it the branch's again.
+            TaskStatus::InProgress if task.rewound => TaskState::Inactive,
             TaskStatus::InProgress if matches!(self.parent, super::agent_status::Parent::Running(_)) => {
                 TaskState::Running
             }
@@ -772,6 +808,13 @@ impl Model {
         }
         self.running.shells = total;
         self.running.monitors = monitors;
+        // While a subagent is selected its rows are the child's: the root's running monitors,
+        // with the carried ones, are counted on their own (`goal::running_monitors`).
+        self.running.root_monitors = if self.agent.is_some() {
+            self.root_shells.iter().filter(|s| s.is_monitor() && self.shell_running(s)).count()
+        } else {
+            monitors
+        };
     }
 
     /// A shell with no end recorded runs only while the Claude Code that started it can still
@@ -831,6 +874,8 @@ struct Worker {
     chat: claude_switch_core::transcript::ChatInfo,
     refs: file_refs::FileRefs,
     shells: Vec<BackgroundShell>,
+    /// The root's rows as last sent while a subagent is selected.
+    root_shells: Vec<BackgroundShell>,
     monitor_expiry: Option<i64>,
     monitor_source: Option<crate::auto_handover::MonitorSource>,
     inherited_monitors: claude_switch_core::transcript::MonitorCarry,
@@ -1079,6 +1124,22 @@ impl Worker {
                 u.launched = Some(launched);
             }
         }
+        if self.child.is_some()
+            && (rebuild
+                || u.monitors_inherited
+                || lists.reset
+                || lists.background_changed
+                || !self.root_shells.is_empty())
+        {
+            let rows = root.background_shells_with_monitors(now_ms, &self.inherited_monitors);
+            if rebuild || self.root_shells != rows {
+                self.root_shells.clone_from(&rows);
+                u.root_shells = Some(rows);
+            }
+        } else if self.child.is_none() && !self.root_shells.is_empty() {
+            self.root_shells.clear();
+            u.root_shells = Some(Vec::new());
+        }
         // The runs' folders are read on every poll, so their rows are compared on every poll.
         let workflows = root.workflows();
         if rebuild || self.workflows != workflows {
@@ -1092,6 +1153,7 @@ impl Worker {
             || !u.items.is_empty()
             || !u.files.is_empty()
             || u.shells.is_some()
+            || u.root_shells.is_some()
             || u.mcp_tasks.is_some()
             || u.launched.is_some()
             || u.workflows.is_some()
@@ -1157,6 +1219,78 @@ mod tests {
     use super::*;
     use claude_switch_core::transcript::ToolState;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_agents_badge_drops_when_the_transcript_reports_the_last_mcp_task_or_workflow_ended() {
+        use claude_switch_core::transcript::{McpStatus, WorkflowEnd};
+        let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});
+        let (tx, rx) = mpsc::channel();
+        model.rx = rx;
+        let task = McpTask {
+            tool: ItemId { offset: 1, block: 0 },
+            id: "t1".into(),
+            job: "job".into(),
+            name: "server/tool".into(),
+            worker_call: None,
+            status: McpStatus::Running,
+            start_ms: None,
+            end_ms: None,
+            summary: None,
+            result: None,
+        };
+        let run = WorkflowRun {
+            at: ItemId { offset: 2, block: 0 },
+            call: None,
+            task_id: "w1".into(),
+            run_id: "r1".into(),
+            name: "review".into(),
+            description: String::new(),
+            start_ms: None,
+            end_ms: None,
+            end: None,
+            resumed: false,
+            found: false,
+            phases: Vec::new(),
+        };
+        let send = |model: &mut Model, tasks: Option<Vec<McpTask>>, runs: Option<Vec<WorkflowRun>>| {
+            tx.send(Event::Update(Box::new(Update { mcp_tasks: tasks, workflows: runs, ..Update::default() })))
+                .unwrap();
+            model.collect();
+            model.running.agents
+        };
+        assert_eq!(send(&mut model, Some(vec![task.clone()]), Some(vec![run.clone()])), 2);
+        let ended = McpTask { status: McpStatus::Completed, ..task };
+        assert_eq!(send(&mut model, Some(vec![ended]), None), 1, "the MCP task's end");
+        let over = WorkflowRun { end: Some(WorkflowEnd::Completed), ..run };
+        assert_eq!(send(&mut model, None, Some(vec![over])), 0, "the workflow's end");
+    }
+
+    #[test]
+    fn only_a_failed_poll_ends_the_wait_for_carried_monitors() {
+        let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});
+        let (tx, rx) = mpsc::channel();
+        model.rx = rx;
+        model.awaiting_monitors = true;
+        tx.send(Event::Error(Some("Could not open a picture".into()))).unwrap();
+        model.collect();
+        assert!(model.awaiting_monitors, "another command's error");
+        tx.send(Event::PollFailed).unwrap();
+        model.collect();
+        assert!(!model.awaiting_monitors);
+    }
+
+    #[test]
+    fn an_in_progress_task_from_a_rewound_turn_does_not_count_while_the_parent_runs() {
+        let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});
+        model.set_agent_parent(super::super::agent_status::Parent::Running(0));
+        model.tasks = vec![
+            Task { content: "Kept".into(), status: TaskStatus::InProgress, rewound: false },
+            Task { content: "Replaced".into(), status: TaskStatus::InProgress, rewound: true },
+        ];
+        model.recount();
+        assert_eq!(model.running.tasks, 1);
+        assert_eq!(model.task_state(&model.tasks[1]), TaskState::Inactive);
+    }
 
     #[test]
     fn windows_project_slugs_keep_roots_and_ignore_trailing_separators() {

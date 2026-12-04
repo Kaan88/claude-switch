@@ -440,7 +440,7 @@ impl AppState {
                         minutes == 0
                     } else {
                         matches!(g.status, claude_switch_core::goal::Status::Waiting(_))
-                            && !g.waiting_due(minutes, super::goal::monitor_may_wake(pane), now)
+                            && !g.waiting_due(minutes, super::goal::monitor_may_wake(pane), super::goal::wall_now(now))
                     }
                 })
             {
@@ -978,12 +978,7 @@ impl AppState {
                 return self.arm_chat_tick(cx);
             }
             Control::OpenHandover(index) => return self.open_handover_source(index),
-            Control::DismissHandover(since) => {
-                if let Some(t) = self.tabs.shown_mut() {
-                    t.handover_card.take_if(|c| c.since == since && c.failure.is_some());
-                }
-                return;
-            }
+            Control::DismissHandover(since) => return self.dismiss_handover_card(since),
             Control::SendQueued => {
                 // As Send: read the newest screen before the checks.
                 self.term_woke(cx);

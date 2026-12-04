@@ -1794,6 +1794,10 @@ mod tests {
         assert!(r.tab().cli_rename.is_none(), "taken");
         list_old(&mut r);
         let index = r.st.by_id[OLD];
+        // A source no longer at that row (gone, or the list moved): nothing opens.
+        let before = r.st.selected.clone();
+        r.st.open_handover_source(index + 1000);
+        assert_eq!((r.st.selected.clone(), r.st.details_scroll.conversation), (before, false));
         r.st.open_handover_source(index);
         assert_eq!(r.st.selected.as_deref(), Some(OLD));
         assert!(r.st.details_shown() && r.st.details_scroll.conversation);
@@ -2405,14 +2409,22 @@ mod tests {
             note(&file, &report.to_string());
             if n == 1 {
                 r.st.in_place_tick(now);
+                // The job's own retry before /clear: its card says it will retry.
+                let card = r.tab().handover_card.clone().expect("the RetryAuto card");
+                assert_eq!(
+                    card.failure.as_deref(),
+                    Some("Automatic handover will retry: the old session changed before /clear.")
+                );
             } else {
                 r.st.take_auto_handover(now);
+                assert!(r.tab().handover_card.is_none(), "a harmless sample again shows no stopped card");
             }
             assert!(r.stage().is_none() && r.chat().writes.is_empty());
             assert!(r.tab().auto.done.is_none() && !r.tab().auto.ask);
             assert_eq!(r.st.auto_retries(id), 0);
             assert!(!r.tab().auto.in_place_background_ready(OLD, &file, now + Duration::from_secs(5)));
-            now += Duration::from_secs(30);
+            // Each rebuild for job reports waits twice as long as the one before.
+            now += Duration::from_secs(30 << (n - 1));
         }
         // Once the last job has reported, a new prompt during the next attempt costs a retry again.
         assert!(r.tab().auto.in_place_background_ready(OLD, &file, now));

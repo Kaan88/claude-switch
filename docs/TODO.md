@@ -199,6 +199,41 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
+  sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
+  the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
+  Switch leaves; tests for the note's check and time on the card, the RetryAuto card, Dismiss
+  (`dismiss_handover_card`) and Open when the source is gone. The two-tab card and two tests stay.
+- **Rollover-with-running-work review follow-ups** (done 2026-12-04 on `fu-handover`): one
+  `rollover_in_place` for the hook's line and ask, the composer's ask and its card; a "Checking for
+  background work" phase while scanning and the work named when paused; a new process's ask waiting
+  for jobs shows the background card; a running turn no longer restarts the wait and its pause
+  clock; while work is open only a marked hook answer is the note; a kept note is dropped once a
+  user prompt starts a later turn; rebuilds for job reports back off (30 s doubling to 16 min); a
+  JSON-tab goal reminder test under `held`'s stream gate. DESIGN.md, Rollover, says so. Two test
+  gaps stay in their section.
+- **Panel running-highlight review follow-ups** (done 2026-12-04 on `fu-handover`): an in-progress
+  task from a rewound turn does not count as running while its parent runs (decided, DESIGN.md,
+  rewind); tests for that and for the Agents badge dropping when the last MCP task or workflow
+  ends (`view/model.rs`).
+- **Monitors review follow-ups** (done 2026-12-04 on `fu-handover`): carried monitor rows sort
+  running first; running monitors counted from the root reader while a subagent is selected
+  (`Update::root_shells`, `RunningCounts::root_monitors`); an error event ends `awaiting_monitors`;
+  the line shows the two-hour time while carried monitors are read and the background line when a
+  shell also holds; a /resume'd transcript is reread only over a 4 MB tail window; the text
+  fallback reads "1h30m"; the "History" heading is in DESIGN.md.
+- **Waiting-goal nudge review follow-ups** (done 2026-12-04 on `fu-handover`): due time and
+  "It is now" from the real wall clock (`Waiting::due`/`prepare` take it; `goal::wall_now`), a
+  weekday or date when the time is not today, "nudge due, held: <hold>" for a due nudge the gate
+  holds, Settings takes 0 as Off and shows the saved value after a refused one, durations read
+  "40-minute", "30+ min", "1h30m", "an hour" and single-letter units in lower case only; the
+  delivery test runs with nudges off. DESIGN.md, Goal, says so.
+- **Quiet handover rename review follow-ups** (done 2026-12-04 on `fu-handover`): the reply wait
+  takes the tick's time (`AwaitReply::new(.., now)`), a rename restored without a completed
+  handover finishes with no status once confirmed, a tab rename no longer clears the handover's
+  wait, `/rename` is compared trimmed, the safe misses are in DESIGN.md (Handover, rename), and
+  core tests cover `rename_reply`, `rename_started`/`rename_confirmed`, the `local_command` record,
+  ANSI and two-block replies and `Marks::handover_rename` with missing or mistyped fields.
 - **JSON review follow-ups** (done 2026-12-04 on `fu-json`): the Auto mode, terminal switch, tab
   fixes and handover rename reviews' items, three of the version gate and MCP cards review, and the
   updaters review's flood test. The mode chip skips Auto only when the settings turn it off (the
@@ -2553,13 +2588,10 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 - With two tabs on one session, the in-place target can differ from the tab that prepared the handover
   (`auto_handover.rs:2213`, `handover_in_place.rs:405`): the target starts a fresh card without the earlier checks
   or the percent, and a hidden card stays in the source tab. Pass the source tab along and move its card.
-- A harmless "sample again" (`auto_handover.rs:2128, 2136`) shows a "Handover stopped" card that can stay if the
-  retry never fires; show no card for it, or drop it when the handover is no longer due.
-- `details_scroll.conversation` is cleared only when details draw (`details.rs:169`, `handover_progress.rs:101`);
-  clear it in `open_handover_source` when details are not shown.
-- An older Switch finishing the pin leaves `launchPercent` in the mark (`marks.rs:351`); note it in DESIGN.md.
-- Tests missing: the Note and Background checks and their times, the RetryAuto card, the card from
-  `drop_unwritten_launch`, a Dismiss click, two tabs handing over at once, Open when the source is gone.
+  (Not done 2026-12-04: the manual path picks its target with `in_place_target` in `compact_open.rs`
+  `run_loaded`, and which card is the source's there needs a closer look than this round had.)
+- Tests missing: the card from `drop_unwritten_launch` (needs a `Source::Real` fixture with marks awaiting
+  a pin), two tabs handing over at once.
 
 ## Left from the app self-update review
 
@@ -2619,43 +2651,13 @@ Left:
 
 ## Left from the rollover-with-running-work review
 
-- The card reads "Waiting for background work" while Switch is only scanning (`auto_handover.rs:1916`,
-  `handover_progress.rs:20`); when paused with open work it repeats the label instead of `w.work.why()`.
-- The agent-facing mode can differ between paths: the composer ask uses `config.compact.new_tab`
-  (`goal.rs:1340, 1385, 1397`), the hook line and ask use `new_tab || !can_continue_in_place`
-  (`auto_handover.rs:1800, 1827`), and the system rule is frozen at launch. Compute one `in_place` for all.
-- New-tab mode: while the composer ask waits for jobs, the card says "Waiting for the agent's rollover note"
-  (`goal.rs:1355`); in fixed mode the waiting card and its 2-minute pause clock restart at every job report
-  (`auto_handover.rs:1881`); the hook ask can leave a weak unmarked note ("waiting for X") that is then
-  never asked for again (`auto_handover.rs:1237, 1382`) — accept only a marked reply while work is open.
-- A kept note triggers a roll at any later turn end, also after hours of user-driven work in new-tab mode
-  (`rollover.rs:306, 314`): drop it when a user prompt starts a turn after it.
-- While jobs keep reporting, an in-place summary is rebuilt every 30 s or more with no retry budget
-  (`JOB_RETRY_DELAY`); a job that reports often costs a summary each time.
 - Tests: the JSON test checks the stream crate's `background_hold()`, not that `drain`'s `attach(.., true)`
-  carries the open job into the TabAuto cursor; the in-place cases of
+  carries the open job into the TabAuto cursor (tried 2026-12-04: the test's open shell exists only as a
+  stream `task_started` event, not in the left transcript, so the tab's own watch has nothing to carry;
+  the fixture needs the launch written to the transcript first); the in-place cases of
   `automatic_handover_uses_the_note_and_waits_only_for_a_different_process` use `Source::Demo`, so the
-  routing, the carry and the hooks' Line/Ask suppression are not exercised.
-- `goal.rs:186` `held()` gained a stream branch that changes goal-reminder gating in every JSON tab; no
-  test covers goal reminders under it.
-
-## Left from the quiet handover rename review
-
-- `AwaitReply::new` (`view/chat/rename.rs:68`) takes `Instant::now()` while `settle_handover_rename` compares
-  with the tick's `now`; the `NO_REPLY` tests pass only while simulated time runs ahead of real time, so a
-  slow CI runner may fail them. Pass the tick's time down to `submit_enter_kind`.
-- A rename restored from `terminal-tabs.json` after a crash between `/clear` and the first message has no
-  `completedHandover`, so a confirmed reply still ends in "Claude Code did not confirm the handover name"
-  (`rename.rs:89`); finish with no status then.
-- A tab rename during the 30 s wait clears the handover's `AwaitReply` (`rename.rs:248`); clear it only for
-  an `after_handover` request's result.
-- Safe misses that leave the row visible: input (a wheel, a goal reminder in the same pass) before the
-  command record lands; a first Enter judged withdrawn and retried; a restart before the reply; the command
-  and reply split across history pages after a restart. Say so in DESIGN.
-- `transcript.rs:1361` compares `command.0 == "/rename"` untrimmed; trim it.
-- Core tests missing: `local::rename_reply`, `rename_started`/`rename_confirmed`, the
-  `{"type":"system","subtype":"local_command"}` record, an ANSI-coloured reply, a two-block record,
-  `Marks::handover_rename` with missing or mistyped fields; the rows test named for rewind checks only the flag.
+  routing, the carry and the hooks' Line/Ask suppression are not exercised (needs a `Source::Real`
+  fixture with hook state).
 
 ## Left from the JSON handover rename review
 
@@ -2663,49 +2665,6 @@ Left:
   (`crates/stream/fixtures/2.1.333/commands.jsonl:85`) is at rest. If it waits for the turn end, the 5 s
   `REPLY_TIME` runs out on most JSON handovers. Record one sent during a turn. Left on `fu-json`
   (2026-12-04): needs a recording, not made without a paid session.
-
-## Left from the waiting-goal nudge review
-
-- The nudge's due time and its "It is now HH:MM" come from the wall time at WAITING plus `Instant` elapsed
-  (`goal/waiting.rs:90`), not the real wall clock; a stepped clock or an `Instant` that stops in sleep puts
-  both off. Pass the current wall time into `due` and `prepare`.
-- No date in the times: "about 48 hours" gives "nudge at 04:19" two days later; add the weekday or date when
-  it is not today.
-- The settings field (`chat_page.rs:144`) rejects "0" though 0 is Off, and keeps showing "241" or "" it
-  dropped; accept 0 as Off and redraw with the saved value, or use a choice row.
-- Duration parsing: misses "40-minute", "an hour", "1h30m", "30+ min", "5–10 minutes" (harmless); matching
-  ignores case so "5 M rows" reads as 5 minutes. Match single-letter units in lower case only.
-- The goal line can show "nudge at HH:MM" in the past while a draft, a dialog, a minimized window or open
-  work holds it; say "nudge due, held: <hold>".
-- `a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends` (`goal/tests.rs:1133`) shortened
-  its wait so the nudge would not fire; set `goal_wait_minutes = 0` there instead. No terminal-tab test of a
-  nudge answered WAITING again.
-
-## Left from the panel running-highlight review
-
-- Decide whether an in-progress task from a rewound turn should count while its parent still runs.
-- Test the Agents badge when the transcript reports that the last MCP task or workflow has ended.
-
-## Left from the monitors review
-
-- Carried monitor rows are appended after the Reader's sorted rows (`transcript.rs:442`), so a running
-  carried monitor shows below finished shells; sort again.
-- While a subagent is selected, `running_monitors` is 0 and the worker builds `shells` from the child reader
-  without carried rows (`view/chat/goal.rs:695`, `model.rs:1061`): a waiting goal nudges at the ordinary time
-  and a hidden tab left on a subagent can sleep while a monitor runs. Count running monitors from the root
-  reader whatever is selected.
-- `awaiting_monitors` can stick when the worker keeps failing before `settle_monitors` (`model.rs:931`):
-  sleep is blocked for good and the nudge waits for the 2 h ceiling. Settle at the start of a Poll, or clear
-  it on an error event.
-- For about one poll while only `awaiting_monitors` is true, the line shows the ordinary "nudge at HH:MM"
-  though `due()` uses the 2 h ceiling (`goal.rs:70`).
-- With a carried monitor open, a /resume'd transcript is read again from byte 0 in monitor-only mode
-  (`watch.rs:175`), and Scanning holds reminders and the rollover meanwhile; limit it to a tail window.
-- With a shell also holding the check, the line says "1 monitor running", not "waiting for background tasks
-  to report" (`goal.rs:70`); the heading "History" replaces "Finished" over command rows when any monitor
-  has an unverified parent (`side/extra.rs:80`), undocumented.
-- The text fallback in `monitor_start` (`background.rs:775`) reads only a simple duration ("10m"), not
-  "1h30m"; structured `timeoutMs` is preferred.
 
 ## Left from the Codex worker output reviews
 

@@ -775,6 +775,25 @@ fn monitor_label(input: &Value) -> String {
         .collect()
 }
 
+/// "10m", "1h30m", "2h", "45s", "1h0m30s" in milliseconds: whole numbers each with `h`, `m` or `s`.
+fn compound_ms(duration: &str) -> Option<i64> {
+    let mut rest = duration.trim_end_matches([',', ')']);
+    let mut total = 0i64;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+        let n = rest[..digits].parse::<i64>().ok()?;
+        let unit = match rest[digits..].chars().next()? {
+            's' => 1000,
+            'm' => 60_000,
+            'h' => 3_600_000,
+            _ => return None,
+        };
+        total = total.checked_add(n.checked_mul(unit)?)?;
+        rest = &rest[digits + 1..];
+    }
+    (total > 0).then_some(total)
+}
+
 /// A Monitor result, including transcript copies without structured metadata.
 fn monitor_start<'a>(text: &'a str, structured: &'a Value) -> Option<(&'a str, Option<i64>)> {
     let notice = text.trim_start().strip_prefix("Monitor started (task ");
@@ -783,16 +802,9 @@ fn monitor_start<'a>(text: &'a str, structured: &'a Value) -> Option<(&'a str, O
     if !valid_id(id) || text_id.is_some_and(|other| other != id) {
         return None;
     }
-    let timeout = structured["timeoutMs"].as_i64().or_else(|| {
-        let duration = notice?.split_once(", expires in ")?.1.split_whitespace().next()?;
-        let (n, unit) = duration.split_at(duration.find(|c: char| !c.is_ascii_digit())?);
-        n.parse::<i64>().ok()?.checked_mul(match unit {
-            "s" => 1000,
-            "m" => 60_000,
-            "h" => 3_600_000,
-            _ => return None,
-        })
-    });
+    let timeout = structured["timeoutMs"]
+        .as_i64()
+        .or_else(|| compound_ms(notice?.split_once(", expires in ")?.1.split_whitespace().next()?));
     Some((id, timeout.filter(|&ms| ms > 0 && structured["persistent"] != true)))
 }
 

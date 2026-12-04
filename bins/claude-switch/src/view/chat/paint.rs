@@ -38,7 +38,7 @@ impl AppState {
                 t.goal.as_ref()?,
                 limit,
                 self.config.chat.goal_wait_minutes,
-                t.pane.as_ref().map_or(0, super::goal::running_monitors),
+                super::goal::Watch::of(t.pane.as_ref()),
             ))
         });
         let cut = self

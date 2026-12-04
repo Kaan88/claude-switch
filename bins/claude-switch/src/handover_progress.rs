@@ -6,6 +6,8 @@ use crate::state::AppState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    /// Switch is still reading the transcript for open work; nothing is known to run yet.
+    Scan,
     Background,
     Note,
     Summary,
@@ -17,6 +19,7 @@ pub(crate) enum Phase {
 impl Phase {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Scan => "Checking for background work",
             Self::Background => "Waiting for background work",
             Self::Note => "Waiting for the agent’s rollover note",
             Self::Summary => "Preparing the compact model summary",
@@ -28,7 +31,7 @@ impl Phase {
 
     pub fn finished(self) -> &'static str {
         match self {
-            Self::Background => "Confirmed no outstanding background work",
+            Self::Scan | Self::Background => "Confirmed no outstanding background work",
             Self::Note => "Received the agent’s rollover note",
             Self::Summary => "Prepared the summary",
             Self::Save => "Saved the handover",
@@ -98,7 +101,16 @@ impl AppState {
             self.show_sessions();
             self.select(&id);
             self.reveal_selected();
-            self.details_scroll.conversation = true;
+            // Taken only when the details draw: never left set for a later, unrelated showing.
+            self.details_scroll.conversation = self.details_shown();
+        }
+    }
+
+    /// Dismiss on a stopped card in the shown tab: only that card (by its start), and only once
+    /// it has stopped.
+    pub(crate) fn dismiss_handover_card(&mut self, since: Instant) {
+        if let Some(t) = self.tabs.shown_mut() {
+            t.handover_card.take_if(|c| c.since == since && c.failure.is_some());
         }
     }
 
@@ -148,5 +160,37 @@ impl AppState {
             card.stop(why);
             tab.handover_card = Some(card);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+    use crate::{tabs::NewTab, term::Term};
+
+    #[test]
+    fn dismiss_takes_only_the_stopped_card_it_was_drawn_for() {
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let id = st.tabs.open(new, Term::empty((8, 4)));
+        st.tabs.active = Some(id);
+        let since = Instant::now();
+        let card = |stopped: bool| {
+            let mut card = Card::new("s", Phase::Fresh, since);
+            if stopped {
+                card.stop("The handover’s tab ended before Claude Code wrote the new session.");
+            }
+            Some(card)
+        };
+        let has_card = |st: &AppState| st.tabs.get(id).unwrap().handover_card.is_some();
+        st.tabs.get_mut(id).unwrap().handover_card = card(false);
+        st.dismiss_handover_card(since);
+        assert!(has_card(&st), "a card still going has no Dismiss");
+        st.tabs.get_mut(id).unwrap().handover_card = card(true);
+        st.dismiss_handover_card(since + Duration::from_secs(1));
+        assert!(has_card(&st), "another card's Dismiss");
+        st.dismiss_handover_card(since);
+        assert!(!has_card(&st));
     }
 }

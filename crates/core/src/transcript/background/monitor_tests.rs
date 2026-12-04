@@ -234,3 +234,49 @@ fn a_resume_that_already_received_the_end_carries_no_monitor_to_the_next_session
         assert!(watch.carry_at(now).monitors().unreported_rows(now).is_empty());
     }
 }
+
+#[test]
+fn a_running_carried_monitor_sorts_above_the_new_sessions_finished_rows() {
+    let start = chat::clock_ms(START).unwrap();
+    let dir = TempDir::new("monitor-sort");
+    let old = dir.0.join("old.jsonl");
+    let next = dir.0.join("clear.jsonl");
+    let mut file = std::fs::File::create(&old).unwrap();
+    for row in [
+        call("watch", "Monitor", json!({"description":"CI","command":"watch"})),
+        result("watch", &launched(), Value::Null, false),
+    ] {
+        writeln!(file, "{row}").unwrap();
+    }
+    let mut left = BackgroundWatch::new(&old, 0).unwrap();
+    assert_eq!(left.poll(|| false).unwrap(), BackgroundProgress::Ready(None));
+    let carry = left.carry_at(start);
+    let mut file = std::fs::File::create(&next).unwrap();
+    let other = "z9other00";
+    for row in [
+        call("local", "Monitor", json!({"description":"Local","command":"tail"})),
+        result("local", &launched().replace(ID, other), Value::Null, false),
+        delivery_for(other, "<status>completed</status><summary>Monitor stream ended</summary>", false),
+    ] {
+        writeln!(file, "{row}").unwrap();
+    }
+    drop(file);
+    let reader = Reader::open(&next, 8192).unwrap();
+    let rows = reader.background_shells_with_monitors(start, carry.monitors());
+    let order: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.status == ShellStatus::Running)).collect();
+    assert_eq!(order, [(ID, true), (other, false)], "{rows:?}");
+}
+
+#[test]
+fn the_text_fallback_reads_compound_durations() {
+    for (text, ms) in
+        [("10m", 600_000), ("1h30m", 5_400_000), ("2h", 7_200_000), ("45s", 45_000), ("1h0m30s", 3_630_000)]
+    {
+        assert_eq!(compound_ms(text), Some(ms), "{text}");
+    }
+    for text in ["", "m", "10", "10x", "1.5h", "0m", "-1m"] {
+        assert_eq!(compound_ms(text), None, "{text}");
+    }
+    let notice = launched().replace("expires in 30m", "expires in 1h30m");
+    assert_eq!(monitor_start(&notice, &Value::Null), Some((ID, Some(5_400_000))));
+}

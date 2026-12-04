@@ -449,6 +449,9 @@ impl Reader {
                 shells.push(row);
             }
         }
+        // As the Reader's own rows: running first, then newest first. A carried row's tool id
+        // comes from the earlier transcript, so among running rows it keeps its place by status.
+        shells.sort_by_key(|s| s.status != ShellStatus::Running);
         shells
     }
 
@@ -486,6 +489,8 @@ impl Reader {
                 matches!(item.kind, ItemKind::Prompt { synthetic: false, queued: false, .. }).then_some(id.offset)
             });
         }
+        // A rewound message no longer counts as the latest typed one (none earlier is looked for).
+        info.message_prompt = info.message_prompt.filter(|&at| !self.view.active.hides(at));
         info.latest = info.latest.filter(|(at, _)| !self.view.active.hides(*at));
         info.closed_at = info.closed_at.filter(|&at| !self.view.active.hides(at));
         info.delivery = info.delivery.filter(|at| !self.view.active.hides(*at));
@@ -1184,6 +1189,10 @@ impl View {
                             self.chat.local_clear = Some(self.chat.local_clear.map_or(offset, |old| old.max(offset)));
                         }
                         self.chat.prompt = Some(self.chat.prompt.map_or(offset, |old| old.max(offset)));
+                        if !content.as_str().is_some_and(|raw| raw.trim_start().starts_with("<command-name>")) {
+                            self.chat.message_prompt =
+                                Some(self.chat.message_prompt.map_or(offset, |old| old.max(offset)));
+                        }
                         self.chat.observe(offset, ChatPhase::Active);
                     }
                     self.add(
@@ -1378,7 +1387,7 @@ impl View {
                 let args = text.split_once("<command-args>").and_then(|(_, s)| s.split_once("</command-args>"));
                 let args = args.map_or("", |(a, _)| a.trim());
                 let line = [command.0.trim(), args].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-                if command.0 == "/rename" {
+                if command.0.trim() == "/rename" {
                     self.chat.rename_started(offset);
                 }
                 self.last_command = Some((offset, line));

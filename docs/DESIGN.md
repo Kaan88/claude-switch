@@ -1164,7 +1164,11 @@ for the user's Enter have a stationary indicator.
   and output positions and the output record's UUID. A JSON confirmation includes the request ID.
   Later tab names do not change this history.
 * With **A new tab**, the source shows preparation. The destination gets its divider when
-  the session scan finds the reserved ID at the expected transcript path.
+  the session scan finds the reserved ID at the expected transcript path. Until the pin is
+  finished the percent waits as `launchPercent` on the new session; the Switch that finishes the
+  pin moves it into the completion mark and removes it. An older Switch that finishes the pin
+  does not know the key and leaves it in the mark: harmless, as nothing reads it once the
+  completion mark exists, and the divider then shows no percent.
 
 **Compact and open** reads a full sequential snapshot through the existing JSONL decoder with no
 subagent files. A local reducer collects prompts and timestamps, the latest known task list,
@@ -1692,7 +1696,9 @@ no session ID meanwhile), an in-place handover waits before `/clear` instead of 
 the step's deadline (whose notice then says the session could not be verified), and a summary
 that finishes meanwhile is held for up to 90 seconds. When an in-place summary starts with
 open jobs or an uncertain journal and the transcript changes before saving, Switch gives
-further reports 30 seconds to arrive, then retries at an eligible turn end. The new summary covers reports that
+further reports 30 seconds to arrive, then retries at an eligible turn end; each further such
+rebuild for the session waits twice as long (60 s, 120 s, up to 16 minutes), so a job that reports
+often does not cost a summary every 30 seconds. The new summary covers reports that
 already reached the old conversation. These drops use none of the session's retry budget,
 even if the last job finished during the summary. Other changed summaries count toward the
 budget. After two such retries for a session (three paid summaries), Switch
@@ -1878,6 +1884,26 @@ model; the Stop hook's ask made the agent write its note and `ROLLOVER: READY`; 
 turn's end (as an API error's notice) and shows it as a hook stop; the agent mode counts such a
 turn as ended. That hooks run inside subagents and carry `agent_id` is from Claude Code's hooks
 documentation, not recorded.
+
+Decided after the rollover-with-running-work review (2026-12-04). Whether the rollover continues
+in place is one answer (`auto_handover::rollover_in_place`: the setting, and whether the tab can
+continue in place) for the hook's line and ask, the composer's ask and its card; only the
+standing rule given at launch cannot follow a later change. While a new process's ask waits for
+open jobs, its card reads "Waiting for background work", not "Waiting for the agent's rollover
+note"; while Switch only scans the transcript the card reads "Checking for background work", and
+when the wait pauses with open work it names that work. A turn that runs meanwhile (a job's
+report starts one) leaves the wait and its two-minute pause clock running instead of starting
+them again. While work is open, the Stop hook's ask takes only an answer that ends with the
+marker as the note; an unmarked one ("waiting for X") makes Switch ask again the usual way. A
+kept note is dropped once a user prompt starts a turn after the note's own turn: hours of the
+user's own work never end in a roll on an old note. Only a message the user typed counts, not a
+slash command's record (Switch's own `/rename` included), and only a note the agent wrote: a
+"no note" left by an ask that timed out is never dropped this way. The drop happens before the
+sample is decided, so that sample asks for a note rather than rolling without one. While Switch
+does not yet know whether work is open (still scanning), a hook answer without the marker waits
+and the hook's ask is kept; an unreadable journal counts as open work. A composer ask waiting
+for jobs keeps its first time, so its card's clock runs on and the ask's time limit ends it. The
+back-off of rebuilds for job reports starts again once no job is left to report.
 
 ### Continuing in place
 
@@ -2427,13 +2453,30 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
   reason names a duration and the nudges about background work (its help: “Off: no nudges at all”).
   The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
-  waiting · nudges off”.
+  waiting · nudges off”. A time not today carries its weekday within the coming week (“nudge at
+  Sat 04:19”), else its date (“Dec 12 04:19”). Once due, while a draft, a dialog, a minimized
+  window or another gate hold holds it, the line says “Claude is waiting · nudge due, held:
+  <hold>” rather than a time already past. The due time and the “It is now” time come from the
+  wall clock read at that moment, not from an `Instant` counted since WAITING (which stops in
+  sleep and does not follow a stepped clock). A reason’s duration is read from “40 minutes”,
+  “40-minute”, “30+ min”, “1h30m” and “an hour”; a single-letter unit counts only in lower case
+  (“5 M rows” is no duration); a range (“5–10 minutes”) gives none, and the setting applies.
+  In Settings, 0 is Off too, and a value not taken shows the saved one again.
 
   A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
   remains open; meanwhile the nudges about background work go on by their schedule (above), and
   the line reads “Claude is waiting · nudge at” their time. If it finishes without waking Claude,
   an overdue check goes at the next quiet opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
-  (or “2 monitors running”). It can wake Claude on its next event, so Switch defers the timed
+  (or “2 monitors running”), unless a shell or other open work also holds the check: then the
+  background line shows. Monitors are counted from the root conversation whatever is selected (a
+  subagent shown in Chat hides none), and while a carried transcript’s monitors are still being
+  read the line shows the two-hour time the check already uses; a reader that keeps failing
+  stops that wait when a poll fails (not on other commands' errors) rather than holding sleep
+  and the nudge for good. A /resume'd transcript with a carried monitor is read again only over
+  its last 4 MB for that monitor's report: a report further back is missed and the monitor
+  stays open until it ends or expires (accepted, against rereading a whole long session while
+  Scanning holds reminders and the rollover). A due check held by a Stop hook says “held: a Stop
+  hook”; a deadline already past gets its date, never a weekday. It can wake Claude on its next event, so Switch defers the timed
   check until the later of the ordinary deadline and two hours after the latest WAITING answer.
   A WAITING answer after a nudge starts its own two-hour window. The usual send gates still apply, including
   the Off setting and other open work. If the last monitor ends first, the ordinary nudge
@@ -3593,6 +3636,13 @@ which command record can belong to it. Chat looks for the exact command and its 
 local stdout `Session renamed to: <name>` in that session. Once the input clears, the tab
 can still show **Waiting for Claude Code's rename reply** while the transcript catches up.
 A refusal stays visible. Missing or ambiguous evidence leaves the divider without a name.
+These misses are safe and leave the command row visible: other input (a wheel, a goal reminder in
+the same pass) before the command record lands; a first Enter judged withdrawn and retried; a
+restart of Switch before the reply; the command and its reply split across history pages after a
+restart. A tab rename during the 30-second wait does not end it; only the handover's own request
+does. A rename restored from `terminal-tabs.json` after a crash between `/clear` and the first
+message has no completed handover to keep the confirmation in: a confirmed reply then finishes
+with no status rather than "did not confirm".
 Chat skips only the identified command bubble and output card in the root conversation. Session
 details still show them, and search and exports read the original transcript as before. Message
 times, rewind, and goal tracking continue to use the original item IDs.
@@ -4769,6 +4819,9 @@ does not undo. Tasks: Claude Code keeps the tasks a replaced turn made (recorded
 task files right after the rewind and after the next prompt), so the Tasks page keeps native tasks
 (TaskCreate, TaskUpdate) from every branch, each marked "from a rewound turn" while its current
 state was set in a replaced turn; a later change on the active branch makes it the branch's again.
+Such a task left in progress does not count as running, also while its Claude Code still runs
+(decided 2026-12-04): the work that set it is off the branch, so it is neither highlighted nor in the
+Tasks count until a change on the active branch takes it up again.
 A TodoWrite plan is treated the same way (the plan in force, marked when it came from a replaced
 turn): the recording made no todo list, so whether Claude Code's goes back is not known. The
 changed files are the shown items' writes and edits, and also those of replaced turns, marked "from a
@@ -5091,6 +5144,10 @@ Everything comes from files Claude Code already writes
   as running only when it started after the Claude Code shown (`Model::shell_running`); otherwise
   it is listed with the finished ones as "Not reported", with no Follow or Stop, and is left out of
   the shell count, the Shells page's redraws and the goal's hold (review of f21d7a2).
+  The heading over the rows that are not running reads "Finished", or "History" while any monitor
+  shown as running in the transcript has a parent Claude Code not yet verified (it may still run,
+  so "Finished" would be wrong for it). Carried monitors sort with the session's own rows:
+  running first.
 
 Every Details row opens its work from its name, the arrow still expanding it: a task jumps to the
 newest plan update, an agent opens its sidechain transcript (not the one being shown), a shell

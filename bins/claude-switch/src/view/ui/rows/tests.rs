@@ -498,6 +498,20 @@ fn hiding_a_confirmed_rename_keeps_message_times_rewind_and_card_bodies_on_their
                 );
                 assert!(message.actions.unwrap().rewind);
             }
+            // Rewind reads the model's items, not these rows: hiding the rename changes nothing it
+            // counts, and the command was never one of its listed prompts.
+            assert_eq!(model.items.len(), 7);
+            assert!(!crate::view::chat::question::rewind::listed("/rename"));
+            let listed: Vec<_> = model
+                .items
+                .values()
+                .filter_map(|item| match &item.kind {
+                    ItemKind::Prompt { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .filter(|t| crate::view::chat::question::rewind::listed(t))
+                .collect();
+            assert_eq!(listed, ["first", "next"]);
         }
     }
 }

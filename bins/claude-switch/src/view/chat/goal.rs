@@ -67,20 +67,90 @@ fn local_hm(seconds: i64) -> String {
     format!("{:02}:{:02}", time.hour, time.minute)
 }
 
-pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) -> Line {
-    let note = if matches!(goal.status, Status::Waiting(_)) && monitors > 0 {
+/// The wall clock now (Unix seconds), read afresh rather than derived from an `Instant`. Tests
+/// run their own clock ahead of the real one: there the wall follows it.
+#[cfg(not(test))]
+pub(crate) fn wall_now(_now: Instant) -> i64 {
+    (crate::list::now_ms() / 1000) as i64
+}
+
+/// Tests: a wall clock that moves exactly as their own clock does, from a fixed point.
+#[cfg(test)]
+pub(crate) fn wall_now(now: Instant) -> i64 {
+    thread_local! {
+        static ANCHOR: (Instant, i64) = {
+            let real = Instant::now();
+            (real.checked_sub(Duration::from_secs(3600)).unwrap_or(real), (crate::list::now_ms() / 1000) as i64 - 3600)
+        };
+    }
+    ANCHOR.with(|&(at, wall)| wall + now.saturating_duration_since(at).as_secs() as i64)
+}
+
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// "04:19" today, "Sat 04:19" within the coming week, else "Dec 12 04:19".
+fn when(at: mdshared_app::fmt::Civil, today: mdshared_app::fmt::Civil, days_ahead: i64) -> String {
+    let hm = format!("{:02}:{:02}", at.hour, at.minute);
+    if (at.year, at.month, at.day) == (today.year, today.month, today.day) {
+        hm
+    } else if (1..7).contains(&days_ahead) {
+        format!("{} {hm}", WEEKDAYS[usize::from(at.weekday % 7)])
+    } else {
+        format!("{} {} {hm}", MONTHS[usize::from(at.month.clamp(1, 12) - 1)], at.day)
+    }
+}
+
+/// The nudge's time in local time, with the weekday or date when it is not today.
+fn nudge_time(at: i64, wall: i64) -> String {
+    // Only a time ahead gets a weekday: one already past (held, or yesterday's) gets its date.
+    let days_ahead = if at >= wall { (at - wall) / 86_400 + 1 } else { -1 };
+    when(crate::local_clock::at(at), crate::local_clock::at(wall), days_ahead)
+}
+
+/// What the goal line needs besides the goal: the wall clock now and the monitors that may wake
+/// Claude (counted from the root conversation whatever is selected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Watch {
+    pub wall: i64,
+    pub monitors: usize,
+    /// A carried transcript's monitors are still being read (`awaiting_monitors`).
+    pub awaiting: bool,
+}
+
+impl Watch {
+    pub(crate) fn now(monitors: usize) -> Self {
+        Self { wall: (crate::list::now_ms() / 1000) as i64, monitors, awaiting: false }
+    }
+
+    pub(crate) fn of(pane: Option<&crate::view::Pane>) -> Self {
+        let mut watch = Self::now(pane.map_or(0, running_monitors));
+        watch.awaiting = pane.is_some_and(|p| p.model.awaiting_monitors);
+        watch
+    }
+}
+
+pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, watch: Watch) -> Line {
+    let monitors = watch.monitors;
+    let at = |deadline: i64| nudge_time(deadline, watch.wall);
+    let waiting = matches!(goal.status, Status::Waiting(_));
+    let note = if waiting && monitors > 0 && goal.hold.is_none() {
         let noun = if monitors == 1 { "monitor" } else { "monitors" };
         Some(format!("Claude is waiting · {monitors} {noun} running"))
-    } else if matches!(goal.status, Status::Waiting(_)) && wait_minutes == 0 {
+    } else if waiting && wait_minutes == 0 {
         Some("Claude is waiting · nudges off".into())
-    } else if let Some(at) = goal.waiting_deadline(wait_minutes) {
-        Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
-    } else if matches!(goal.status, Status::Waiting(_))
-        && let Some(at) = goal.background_deadline(wait_minutes)
-    {
-        Some(format!("Claude is waiting · nudge at {}", local_hm(at)))
-    } else if let (Some(at), Some(hold)) = (goal.background_deadline(wait_minutes), goal.state_note()) {
-        Some(format!("{hold} · nudge at {}", local_hm(at)))
+    } else if let Some(hold) = goal.waiting_held() {
+        Some(format!("Claude is waiting · nudge due, held: {hold}"))
+    } else if let Some(deadline) = goal.waiting_deadline(wait_minutes) {
+        // While a carried transcript's monitors are still being read, `due` already uses the
+        // monitors' two-hour ceiling: say that time.
+        let deadline =
+            if watch.awaiting { goal.waiting_monitored_deadline(wait_minutes).unwrap_or(deadline) } else { deadline };
+        Some(format!("Claude is waiting · nudge at {}", at(deadline)))
+    } else if waiting && let Some(deadline) = goal.background_deadline(wait_minutes) {
+        Some(format!("Claude is waiting · nudge at {}", at(deadline)))
+    } else if let (Some(deadline), Some(hold)) = (goal.background_deadline(wait_minutes), goal.state_note()) {
+        Some(format!("{hold} · nudge at {}", at(deadline)))
     } else if let (true, 0, Some(hold)) = (goal.background_holding(), wait_minutes, goal.state_note()) {
         Some(format!("{hold} · nudges off"))
     } else {
@@ -99,9 +169,18 @@ pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) ->
 }
 
 /// The tab's tooltip for its goal mark.
-pub(crate) fn tab_tip(goal: &Goal, limit: u8, wait_minutes: u8, monitors: usize) -> String {
-    let line = line(goal, limit, wait_minutes, monitors);
+pub(crate) fn tab_tip(goal: &Goal, limit: u8, wait_minutes: u8, watch: Watch) -> String {
+    let line = line(goal, limit, wait_minutes, watch);
     format!("{} · {}", line.label, line.detail)
+}
+
+/// Open work a rollover ask for a new process waits for (its card then says it waits for
+/// background work, not for the note).
+pub(crate) fn rollover_ask_waits_for_jobs(tab: &crate::tabs::Tab) -> bool {
+    work_hold(tab).is_some()
+        || tab.pane.as_ref().is_some_and(|pane| {
+            agents_running(pane) || live_shells(pane).next().is_some() || open_tasks(pane).next().is_some()
+        })
 }
 
 /// Where the session's transcript ends now; what is recorded later is at or past it.
@@ -700,11 +779,10 @@ pub(super) fn live_shells(
     pane.model.shells.iter().filter(move |s| !s.is_monitor() && s.tool.offset >= from && pane.model.shell_running(s))
 }
 
+/// Counted from the root conversation whatever is selected: a monitor there may wake Claude while
+/// a subagent is shown.
 pub(crate) fn running_monitors(pane: &crate::view::Pane) -> usize {
-    if pane.model.agent.is_some() {
-        return 0;
-    }
-    pane.model.running.monitors
+    pane.model.running.root_monitors
 }
 
 pub(super) fn monitor_may_wake(pane: &crate::view::Pane) -> bool {
@@ -1015,6 +1093,8 @@ impl Tab {
     pub(crate) fn drop_rollover_note(&mut self, now: Instant) -> bool {
         use crate::auto_handover::Note;
         let Some(note) = self.auto.note.take() else { return false };
+        self.auto.note_turn = None;
+        self.auto.ask_seen = None;
         if matches!(note, Note::Sending { .. })
             && let Some(pane) = self.pane.as_mut()
         {
@@ -1195,7 +1275,7 @@ impl AppState {
             facts.settled = settled(tab, now);
             facts.unsettled = (!facts.settled).then(|| unrest(tab, now));
             let read = read(pane, goal);
-            facts.wall = (crate::list::now_ms() / 1000) as i64;
+            facts.wall = wall_now(now);
             facts.signal_time = read.signal_time;
             facts.user_prompt = read.user_prompt;
             facts.user_entered =
@@ -1409,13 +1489,16 @@ impl AppState {
     fn rollover_ask(&mut self, id: u64, now: Instant, window_allows_writes: bool) -> bool {
         use crate::auto_handover::{ASK_WAIT, Note};
         let shown = self.tabs.active == Some(id);
-        let new_tab = self.config.compact.new_tab;
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let Some(Note::Ask { session, percent, since }) = tab.auto.note.clone() else { return false };
+        // The same mode the hook's line and ask name (`auto_handover`): a new process also when
+        // this tab cannot continue in place.
+        let new_tab = !crate::auto_handover::rollover_in_place(self.config.compact.new_tab, tab, &session);
         if now >= since + ASK_WAIT {
             // It could not be sent in time (Chat off, a draft left in the box, the window busy):
             // the rollover goes on without a note, as the fixed mode would have (review F5).
             tab.auto.note = Some(Note::Ready { session, note: None, elapsed: None });
+            tab.auto.note_turn = None;
             tab.auto.stamp_again();
             return true;
         }
@@ -1424,16 +1507,14 @@ impl AppState {
         }
         let Some(pane) = &tab.pane else { return false };
         // The ask belongs in the main conversation. Only a new process must also wait for jobs.
-        if pane.model.agent.is_some()
-            || new_tab
-                && (work_hold(tab).is_some()
-                    || agents_running(pane)
-                    || live_shells(pane).next().is_some()
-                    || open_tasks(pane).next().is_some())
-        {
+        if pane.model.agent.is_some() || new_tab && rollover_ask_waits_for_jobs(tab) {
+            // `ASK_WAIT` counts from the jobs' end, as before: a job longer than it must not end
+            // the ask with no note. The card keeps the time the wait was first seen.
+            tab.auto.ask_seen.get_or_insert(since);
             tab.auto.note = Some(Note::Ask { session, percent, since: now });
             return false;
         }
+        tab.auto.ask_seen = None;
         let tab = self.tabs.get(id).unwrap();
         let pane = tab.pane.as_ref().unwrap();
         let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
@@ -1531,7 +1612,8 @@ impl AppState {
         {
             return false;
         }
-        let text = tab.goal.as_mut().unwrap().prepare_reminder(self.config.chat.goal_wait_minutes, now, local_hm);
+        let text =
+            tab.goal.as_mut().unwrap().prepare_reminder(self.config.chat.goal_wait_minutes, wall_now(now), local_hm);
         let pane = tab.pane.as_mut().unwrap();
         let (end, generation) = transcript_mark(pane);
         if tab.stream.is_some() {

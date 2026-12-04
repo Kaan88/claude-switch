@@ -342,6 +342,11 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
     let answer = ItemKind::Assistant { thought: false, markdown: "Started the benchmarks.".into() };
     model.items.insert(ItemId { offset: 150, block: 0 }, Item { timestamp: None, kind: answer });
     model.chat.latest = Some((150, ChatPhase::EndTurn));
+    // The JSON tab's own gate (`held`'s stream branch): an unverified identity holds it.
+    tab(&mut app).pane.as_mut().unwrap().chat.identity_unverified = true;
+    app.goal_tick(Instant::now(), true);
+    assert!(says(&fake).is_empty(), "held while the identity is unverified");
+    tab(&mut app).pane.as_mut().unwrap().chat.identity_unverified = false;
     app.goal_tick(Instant::now(), true);
     let sent = says(&fake);
     assert_eq!(

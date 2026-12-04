@@ -150,6 +150,9 @@ pub enum BackgroundProgress {
     Ready(Option<BackgroundWork>),
 }
 
+/// How far before a /resume'd transcript's floor a carried monitor's report is looked for.
+const MONITOR_WINDOW: u64 = 4 * 1024 * 1024;
+
 impl BackgroundWatch {
     pub fn new(path: &Path, floor: u64) -> io::Result<Self> {
         Self::carrying(path, floor, BackgroundCarry::default())
@@ -176,8 +179,12 @@ impl BackgroundWatch {
         if !carry.0.monitors.open.is_empty() && self.tail.offset() > 0 {
             // /resume may already have received the report when identity verification measures
             // the floor. Read those reports too, without admitting historical launches as work.
+            // Only a tail window: the whole of a long session's history would be read again in
+            // monitor-only mode while Scanning holds reminders and the rollover.
             self.monitor_prefix = self.tail.offset();
-            self.tail.rewind_unread();
+            if self.tail.rewind_unread_to(self.monitor_prefix.saturating_sub(MONITOR_WINDOW)).is_err() {
+                self.tail.rewind_unread();
+            }
         }
         self.work = carry.0.clone();
         self.carried = carry.0;

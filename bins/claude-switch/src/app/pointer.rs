@@ -173,7 +173,7 @@ impl AppState {
                                         goal,
                                         limit,
                                         self.config.chat.goal_wait_minutes,
-                                        tab.pane.as_ref().map_or(0, crate::view::chat::goal::running_monitors),
+                                        crate::view::chat::goal::Watch::of(tab.pane.as_ref()),
                                     )
                                 });
                                 let status = tab.cli_rename_status.map(|status| {

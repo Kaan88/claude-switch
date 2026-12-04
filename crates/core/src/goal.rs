@@ -449,6 +449,8 @@ pub enum Step {
     Gone,
 }
 
+/// A due waiting check that a Stop hook holds, for the goal line.
+const HELD_BY_HOOK: &str = "a Stop hook";
 const WAIT_BACKGROUND: &str = "waiting for background work to report";
 const WAIT_MCP: &str = "waiting for background tasks to report";
 const WAIT_RECORD: &str = "waiting for a turn end on record";
@@ -694,7 +696,8 @@ impl Goal {
     }
 
     /// Called immediately before staging, after the send gate accepts the reminder.
-    pub fn prepare_reminder(&mut self, minutes: u8, now: Instant, clock: impl Fn(i64) -> String) -> String {
+    /// `wall` is the real wall clock now (Unix seconds).
+    pub fn prepare_reminder(&mut self, minutes: u8, wall: i64, clock: impl Fn(i64) -> String) -> String {
         if let Some(text) = self.background_due.clone().filter(|_| self.active()) {
             self.check_prompt = Some(text.clone());
             self.check_background = true;
@@ -703,7 +706,7 @@ impl Goal {
         if matches!(self.status, Status::Waiting(_))
             && let Some(waiting) = &mut self.waiting
         {
-            let text = waiting.prepare(minutes, now, clock);
+            let text = waiting.prepare(minutes, wall, clock);
             self.check_prompt = Some(text.clone());
             self.check_background = false;
             return text;
@@ -719,8 +722,18 @@ impl Goal {
     }
 
     /// Rechecked while the terminal is waiting for the paste's echo, in case Settings changed.
-    pub fn waiting_due(&self, minutes: u8, monitored: bool, now: Instant) -> bool {
-        self.waiting.as_ref().is_some_and(|w| w.due(minutes, monitored, now))
+    pub fn waiting_due(&self, minutes: u8, monitored: bool, wall: i64) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.due(minutes, monitored, wall))
+    }
+
+    /// The waiting check is due but the send gate holds it: what holds it.
+    pub fn waiting_held(&self) -> Option<&'static str> {
+        self.waiting.as_ref().filter(|_| matches!(self.status, Status::Waiting(_))).and_then(|w| w.held)
+    }
+
+    /// The waiting check's deadline while a monitor runs (two hours after WAITING at the least).
+    pub fn waiting_monitored_deadline(&self, minutes: u8) -> Option<i64> {
+        self.waiting_deadline(minutes).and(self.waiting.as_ref()).map(|w| w.monitored_deadline(minutes))
     }
 
     /// The goal's first message is still to go: it is due at the first turn end even while
@@ -810,12 +823,13 @@ impl Goal {
     /// goal and starts the count in a row again), the turn's end, what Claude said, the limit,
     /// then what holds a send back.
     pub fn step(&mut self, facts: &Facts<'_>, now: Instant) -> Step {
-        let before = (self.status.clone(), self.hold, self.nudges);
+        let before = (self.status.clone(), self.hold, self.nudges, self.waiting_held());
         let step = self.decide(facts, now);
         if !self.active() {
             self.waiting = None;
         }
-        if step == Step::Wait && before != (self.status.clone(), self.hold, self.nudges) { Step::Changed } else { step }
+        let after = (self.status.clone(), self.hold, self.nudges, self.waiting_held());
+        if step == Step::Wait && before != after { Step::Changed } else { step }
     }
 
     fn decide(&mut self, f: &Facts<'_>, now: Instant) -> Step {
@@ -902,10 +916,14 @@ impl Goal {
             && self.answers_from().is_some_and(|from| *prompt >= from)
             && *prompt < *end
         {
-            self.accept_signal(signal, *end, true, f, now);
+            self.accept_signal(signal, *end, true, f);
             if !self.active() {
                 return Step::Wait;
             }
+        }
+        // What holds a due waiting check is read afresh at every look, whatever path it takes.
+        if let Some(waiting) = &mut self.waiting {
+            waiting.held = None;
         }
         if let Status::Waiting(end) = self.status {
             if f.wake.max(f.user_prompt).is_none_or(|at| at <= end) {
@@ -936,12 +954,11 @@ impl Goal {
                     return Step::Wait;
                 }
                 self.backoff = None;
-                if self.waiting_due(f.wait_minutes, f.monitored, now)
-                    && f.ended.is_some()
-                    && f.idle
-                    && f.hold.is_none()
-                    && f.hook_stop.is_none()
-                {
+                let due = self.waiting_due(f.wait_minutes, f.monitored, f.wall) && f.ended.is_some() && f.idle;
+                if let Some(waiting) = &mut self.waiting {
+                    waiting.held = f.hold.or(f.hook_stop.as_ref().map(|_| HELD_BY_HOOK)).filter(|_| due);
+                }
+                if due && f.hold.is_none() && f.hook_stop.is_none() {
                     if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
                         self.status = Status::Paused(Paused::Total);
                         return Step::Wait;
@@ -1051,7 +1068,7 @@ impl Goal {
             self.handover = None;
         }
         if let Some(signal) = f.signal.as_ref().filter(|_| own || handover_turn) {
-            self.accept_signal(signal, end, f.reminder_answer, f, now);
+            self.accept_signal(signal, end, f.reminder_answer, f);
             return Step::Wait;
         }
         // An ended turn without WAITING starts the next wait afresh.
@@ -1156,7 +1173,7 @@ impl Goal {
         }
     }
 
-    fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool, f: &Facts<'_>, now: Instant) {
+    fn accept_signal(&mut self, signal: &Signal, end: u64, reminder_answer: bool, f: &Facts<'_>) {
         // A status ends the wait for background work, what comes next decides afresh; but a
         // WAITING answer while the work runs carries its back-off on.
         if !matches!(signal, Signal::Waiting(_)) {
@@ -1185,7 +1202,7 @@ impl Goal {
                 if f.wake.max(f.user_prompt).is_some_and(|at| at > end) {
                     Status::Active
                 } else {
-                    let waiting = Waiting::new(reason, now, f.wall, f.signal_time, previous);
+                    let waiting = Waiting::new(reason, f.wall, f.signal_time, previous);
                     if waiting.count >= waiting::LIMIT {
                         Status::Paused(Paused::StillWaiting)
                     } else {
@@ -1239,7 +1256,7 @@ mod tests {
             assert!(!g.background_due() && !g.jobs_exempt());
             assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
             assert!(g.active() && g.background_due() && g.jobs_exempt());
-            let text = g.prepare_reminder(30, now, |_| String::new());
+            let text = g.prepare_reminder(30, f.wall, |_| String::new());
             assert!(is_nudge(&text) && g.matches_reminder(&text) && !is_nudge_for(&text, &g.text), "{text}");
             g.resume(200, Some(0));
             assert!(!g.background_due());
@@ -1898,7 +1915,7 @@ mod tests {
         }
         f.hold = None;
         assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST + Duration::from_secs(60)), Step::Send);
-        let text = g.prepare_reminder(30, now, |_| String::new());
+        let text = g.prepare_reminder(30, f.wall, |_| String::new());
         assert_eq!(
             text,
             "[Claude Switch: the goal has waited 21 minutes for background work: a background shell is still running. Check on it, go on with other work toward the goal, or end with GOAL STATUS: WAITING - <what for> if you can only wait.]"
@@ -1908,13 +1925,13 @@ mod tests {
         f.background = false;
         assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST * 2), Step::Send);
         assert!(!g.background_due());
-        assert!(is_nudge_for(&g.prepare_reminder(30, now, |_| String::new()), &g.text));
+        assert!(is_nudge_for(&g.prepare_reminder(30, f.wall, |_| String::new()), &g.text));
     }
 
     /// One background nudge sent and its turn over, ending at `end`.
     fn nudge_round(g: &mut Goal, f: &mut Facts<'_>, end: u64, now: Instant) {
         assert_eq!(g.step(f, now), Step::Send, "due at {end}");
-        let text = g.prepare_reminder(30, now, |_| String::new());
+        let text = g.prepare_reminder(30, f.wall, |_| String::new());
         assert!(g.background_due() && g.matches_reminder(&text));
         g.sent(end - 9, 0);
         f.nudge_prompt = Some(end - 9);
@@ -1954,7 +1971,7 @@ mod tests {
         }
         // The text names the task and the whole wait.
         assert_eq!(g.step(&f, now + minute * 120), Step::Send);
-        assert!(g.prepare_reminder(30, now, |_| String::new()).starts_with(
+        assert!(g.prepare_reminder(30, f.wall, |_| String::new()).starts_with(
             "[Claude Switch: the goal has waited 505 minutes for background work: background task job-7f3a has not reported."
         ));
         // Another task starts: the back-off starts over, 20 minutes from the change.
@@ -1995,7 +2012,7 @@ mod tests {
             assert_eq!(g.step(&f, now), Step::Changed);
             assert_eq!(g.hold, Some(f.work_hold.unwrap_or(WAIT_BACKGROUND)));
             assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send, "{what}");
-            let text = g.prepare_reminder(30, now, |_| String::new());
+            let text = g.prepare_reminder(30, f.wall, |_| String::new());
             assert!(text.contains(&format!("20 minutes for background work: {what}. Check on it")), "{text}");
         }
         // The limit in a row: unanswered nudges count as reminders do.
@@ -2050,7 +2067,7 @@ mod tests {
         f.hold = None;
         assert_eq!(g.step(&f, t1 + minute * 42), Step::Send);
         assert!(g.background_due() && g.jobs_exempt());
-        let text = g.prepare_reminder(30, now, |_| String::new());
+        let text = g.prepare_reminder(30, f.wall, |_| String::new());
         assert!(
             text.starts_with("[Claude Switch: the goal has waited 62 minutes for background work: background task job")
         );
@@ -2071,10 +2088,12 @@ mod tests {
         // The job reports first instead: the ordinary waiting rule applies, its check after the
         // setting's 30 minutes from the WAITING answer.
         f.mcp = &[];
+        f.wall = 20 * 60;
         assert_ne!(g.step(&f, t2 + minute * 20), Step::Send);
+        f.wall = 30 * 60;
         assert_eq!(g.step(&f, t2 + minute * 30), Step::Send);
         assert!(!g.background_due());
-        assert!(g.prepare_reminder(30, now, |_| "04:00".into()).starts_with("[Claude Switch: at 04:00 you said"));
+        assert!(g.prepare_reminder(30, f.wall, |_| "04:00".into()).starts_with("[Claude Switch: at 04:00 you said"));
     }
 
     #[test]
@@ -2211,43 +2230,70 @@ mod tests {
         assert_eq!(g.status, Status::Paused(Paused::Total));
     }
 
+    const WALL0: i64 = 4 * 3600 + 14 * 60;
+
+    /// The facts at `t`, with the wall clock moved as far from `WALL0` as `t` is from `start`.
+    fn at<'b, 'a>(f: &'b mut Facts<'a>, start: Instant, t: Instant) -> &'b Facts<'a> {
+        f.wall = WALL0 + t.saturating_duration_since(start).as_secs() as i64;
+        f
+    }
+
     fn waiting_goal(now: Instant, reason: &str) -> (Goal, Facts<'static>) {
+        let start = now;
         let (mut g, mut f) = (goal(), facts());
         f.wait_minutes = 30;
-        f.wall = 4 * 3600 + 14 * 60;
+        f.wall = WALL0;
         f.idle = true;
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.ended = Some(200);
         f.signal = Some(Signal::Waiting(reason.into()));
         f.reminder_answer = true;
-        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.step(at(&mut f, start, now), now), Step::Changed);
         (g, f)
     }
 
     #[test]
     fn a_waiting_check_has_its_own_prompt_deadline_and_gate() {
         let now = Instant::now();
+        let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI on batch PR #210, about 40 minutes");
         let due = now + Duration::from_secs(45 * 60);
-        assert_eq!(g.step(&f, due - Duration::from_millis(1)), Step::Wait);
+        assert_eq!(
+            g.step(at(&mut f, start, due - Duration::from_millis(1)), due - Duration::from_millis(1)),
+            Step::Wait
+        );
         f.wait_minutes = 0;
-        assert_eq!(g.step(&f, due), Step::Wait);
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Wait);
         f.wait_minutes = 30;
         f.hold = Some("a draft");
-        assert_eq!(g.step(&f, due), Step::Wait);
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Changed, "the line learns what holds it");
+        assert_eq!(g.waiting_held(), Some("a draft"));
+        f.hold = None;
+        f.hook_stop = Some("tests failed".into());
+        g.step(at(&mut f, start, due), due);
+        assert_eq!(g.waiting_held(), Some(HELD_BY_HOOK), "a Stop hook holds it too");
+        f.hook_stop = None;
+        f.hold = Some("a draft");
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Changed);
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Wait);
         f.hold = None;
         for work in 0..4 {
             f.background = work == 0;
             f.agents = work == 1;
             f.mcp = if work == 2 { &[("workflow", 110)] } else { &[] };
             f.work_hold = (work == 3).then_some("scanning");
-            assert_ne!(g.step(&f, due + Duration::from_secs(600)), Step::Send);
+            assert_ne!(
+                g.step(at(&mut f, start, due + Duration::from_secs(600)), due + Duration::from_secs(600)),
+                Step::Send
+            );
             assert_eq!(g.status, Status::Waiting(200));
         }
         f.work_hold = None;
-        assert_eq!(g.step(&f, due + Duration::from_secs(600)), Step::Send);
-        let text =
-            g.prepare_reminder(30, due + Duration::from_secs(600), |s| format!("{:02}:{:02}", s / 3600, s / 60 % 60));
+        assert_eq!(
+            g.step(at(&mut f, start, due + Duration::from_secs(600)), due + Duration::from_secs(600)),
+            Step::Send
+        );
+        let text = g.prepare_reminder(30, f.wall, |s| format!("{:02}:{:02}", s / 3600, s / 60 % 60));
         assert_eq!(
             text,
             "[Claude Switch: at 04:14 you said you were waiting for: CI on batch PR #210, about 40 minutes. It is now 05:09. Check on it, carry on if it is done, and end with a GOAL STATUS line.]"
@@ -2261,63 +2307,76 @@ mod tests {
     #[test]
     fn monitor_ceiling_restarts_at_the_new_waiting_and_respects_off_and_other_work() {
         let now = Instant::now();
+        let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI");
         f.monitored = true;
         let due = now + Duration::from_secs(7200);
-        assert_eq!(g.step(&f, due - Duration::from_secs(1)), Step::Wait);
+        assert_eq!(g.step(at(&mut f, start, due - Duration::from_secs(1)), due - Duration::from_secs(1)), Step::Wait);
         f.wait_minutes = 0;
-        assert_eq!(g.step(&f, due), Step::Wait);
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Wait);
         f.wait_minutes = 30;
         f.agents = true;
-        assert_ne!(g.step(&f, due), Step::Send);
+        assert_ne!(g.step(at(&mut f, start, due), due), Step::Send);
         f.agents = false;
-        assert_eq!(g.step(&f, due), Step::Send);
-        g.prepare_reminder(30, due, |_| "10:00".into());
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Send);
+        g.prepare_reminder(30, f.wall, |_| "10:00".into());
         g.sent(201, 0);
         let reply = due + Duration::from_secs(3 * 3600);
-        f.wall += 5 * 3600;
         f.ended = Some(202);
         f.nudge_prompt = Some(201);
         f.signal = Some(Signal::Waiting("CI in 1 minute".into()));
-        assert_eq!(g.step(&f, reply), Step::Changed);
-        assert_eq!(g.step(&f, reply), Step::Wait);
+        assert_eq!(g.step(at(&mut f, start, reply), reply), Step::Changed);
+        assert_eq!(g.step(at(&mut f, start, reply), reply), Step::Wait);
         let again = reply + Duration::from_secs(7200);
-        assert_eq!(g.step(&f, again - Duration::from_secs(1)), Step::Wait);
-        assert_eq!(g.step(&f, again), Step::Send);
+        assert_eq!(
+            g.step(at(&mut f, start, again - Duration::from_secs(1)), again - Duration::from_secs(1)),
+            Step::Wait
+        );
+        assert_eq!(g.step(at(&mut f, start, again), again), Step::Send);
         f.monitored = false;
-        assert!(g.waiting_deadline(30).is_some_and(|s| s == f.wall + 6 * 60));
+        assert_eq!(g.waiting_deadline(30), Some(WALL0 + 5 * 3600 + 6 * 60), "from the new WAITING");
     }
 
     #[test]
     fn a_monitor_cannot_advance_a_long_estimate_or_configured_nudge() {
         let now = Instant::now();
+        let start = now;
         for (reason, minutes, due_minutes) in [("CI in 4 hours", 30, 245), ("CI", 240, 240)] {
             let (mut g, mut f) = waiting_goal(now, reason);
             f.wait_minutes = minutes;
             f.monitored = true;
             let due = now + Duration::from_secs(due_minutes * 60);
-            assert_eq!(g.step(&f, now + Duration::from_secs(7200)), Step::Wait);
-            assert_eq!(g.step(&f, due - Duration::from_secs(1)), Step::Wait);
-            assert_eq!(g.step(&f, due), Step::Send);
+            assert_eq!(
+                g.step(at(&mut f, start, now + Duration::from_secs(7200)), now + Duration::from_secs(7200)),
+                Step::Wait
+            );
+            assert_eq!(
+                g.step(at(&mut f, start, due - Duration::from_secs(1)), due - Duration::from_secs(1)),
+                Step::Wait
+            );
+            assert_eq!(g.step(at(&mut f, start, due), due), Step::Send);
         }
     }
 
     #[test]
     fn repeated_checks_use_the_new_estimate_or_double_then_pause_after_six() {
         let mut now = Instant::now();
+        let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI");
         for (index, delay) in [30, 60, 25, 50, 100, 120].into_iter().enumerate() {
             now += Duration::from_secs(delay * 60);
-            assert_eq!(g.step(&f, now - Duration::from_secs(1)), Step::Wait);
-            assert_eq!(g.step(&f, now), Step::Send);
-            g.prepare_reminder(30, now, |s| s.to_string());
-            let at = f.ended.unwrap() + 1;
-            g.sent(at, 0);
-            f.wall += delay as i64 * 60;
-            f.nudge_prompt = Some(at);
-            f.ended = Some(at + 1);
+            assert_eq!(
+                g.step(at(&mut f, start, now - Duration::from_secs(1)), now - Duration::from_secs(1)),
+                Step::Wait
+            );
+            assert_eq!(g.step(at(&mut f, start, now), now), Step::Send);
+            g.prepare_reminder(30, f.wall, |s| s.to_string());
+            let prompt = f.ended.unwrap() + 1;
+            g.sent(prompt, 0);
+            f.nudge_prompt = Some(prompt);
+            f.ended = Some(prompt + 1);
             f.signal = Some(Signal::Waiting(if index == 1 { "20 minutes" } else { "CI" }.into()));
-            assert_eq!(g.step(&f, now), Step::Changed);
+            assert_eq!(g.step(at(&mut f, start, now), now), Step::Changed);
             assert_eq!((g.nudges, g.total), (0, index as u16 + 2));
         }
         assert_eq!(g.status, Status::Paused(Paused::StillWaiting));
@@ -2330,14 +2389,15 @@ mod tests {
     #[test]
     fn activity_and_a_new_conversation_forget_the_wait_and_its_backoff() {
         let now = Instant::now();
+        let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI");
         let due = now + Duration::from_secs(1800);
-        assert_eq!(g.step(&f, due), Step::Send);
-        g.prepare_reminder(30, due, |s| s.to_string());
+        assert_eq!(g.step(at(&mut f, start, due), due), Step::Send);
+        g.prepare_reminder(30, f.wall, |s| s.to_string());
         g.sent(201, 0);
         f.nudge_prompt = Some(201);
         f.ended = Some(220);
-        g.step(&f, due);
+        g.step(at(&mut f, start, due), due);
         assert_eq!(g.waiting_deadline(30), Some(f.wall + 3600));
         for user in [true, false] {
             let (mut resumed, mut activity) = (g.clone(), f.clone());
@@ -2348,7 +2408,7 @@ mod tests {
             }
             activity.ended = None;
             activity.idle = false;
-            resumed.step(&activity, due);
+            resumed.step(at(&mut activity, start, due), due);
             assert_eq!(resumed.status, Status::Active);
             assert!(resumed.waiting.is_none());
         }
@@ -2362,10 +2422,14 @@ mod tests {
     #[test]
     fn the_total_limit_can_stop_waiting_checks_before_the_sixth() {
         let now = Instant::now();
+        let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI");
         f.limit = 1;
         g.total = TOTAL_FACTOR;
-        assert_eq!(g.step(&f, now + Duration::from_secs(1800)), Step::Changed);
+        assert_eq!(
+            g.step(at(&mut f, start, now + Duration::from_secs(1800)), now + Duration::from_secs(1800)),
+            Step::Changed
+        );
         assert_eq!(g.status, Status::Paused(Paused::Total));
     }
 

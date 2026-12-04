@@ -1554,3 +1554,22 @@ fn a_post_tool_use_hook_that_stops_the_turn_closes_it() {
     assert!(reader.items().any(|(_, item)| matches!(&item.kind,
         ItemKind::Notice { kind: NoticeKind::HookStopped, text } if text == "Rollover: stopped")));
 }
+
+#[test]
+fn a_tail_rewound_to_a_window_skips_the_record_cut_at_its_start() {
+    let dir = crate::util::testing::TempDir::new("tail-window");
+    let path = dir.0.join("log.jsonl");
+    fs::write(&path, b"aaaa\nbbbb\ncccc\n").unwrap();
+    for (at, expected) in [
+        (7, vec![(10, "cccc")]),
+        (5, vec![(5, "bbbb"), (10, "cccc")]),
+        (0, vec![(0, "aaaa"), (5, "bbbb"), (10, "cccc")]),
+    ] {
+        let mut tail = Tail::from_offset(&path, 15).unwrap();
+        tail.rewind_unread_to(at).unwrap();
+        let mut seen = Vec::new();
+        tail.append(|offset, line| seen.push((offset, String::from_utf8_lossy(line).trim_end().to_owned()))).unwrap();
+        let expected: Vec<_> = expected.into_iter().map(|(o, s)| (o, s.to_owned())).collect();
+        assert_eq!(seen, expected, "from {at}");
+    }
+}
