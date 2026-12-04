@@ -4,9 +4,10 @@
 # (tools/forgejo-mirror/mirror.yml, CHECK_GRAMMAR). docs/DESIGN.md, "What the check publishes".
 #
 # The grammar: UTF-8, an optional byte-order mark; lines end in LF (a CR before it is dropped);
-# each line is trimmed of spaces and tabs; blank lines and lines starting with `#` are skipped. The
-# first remaining line is exactly `claude-code-ok: 1`. A line `ok:` or `withdrawn:` (the key exactly
-# so, lower case, the colon right after it) names a version: the rest of the line, trimmed, must
+# each line is trimmed of spaces and tabs (only those: not a no-break space or a vertical tab);
+# blank lines and lines starting with `#` are skipped. The first remaining line is exactly
+# `claude-code-ok: 1`. A line `ok:` or `withdrawn:` (the key exactly so, lower case, the colon
+# right after it) names a version: the rest of the line, trimmed, must
 # be one, or the whole list is refused. Any other line is skipped. A version is SemVer without
 # build metadata, as mdshared_app::update::Version reads it: three numbers, each 0 or 1 to 9
 # digits without a leading zero; optionally `-` and pre-release identifiers of letters, digits
@@ -61,3 +62,8 @@ line bad | ok: 2.1.333 extra
 line bad | ok:
 line bad | withdrawn: 02.1.333
 line bad | ok: v2.1.333
+line ok=2.1.333 | 	ok:	2.1.333	
+line bad | ok: 2.1.333 
+line skip |  ok: 2.1.333
+line bad | ok:2.1.333
+line skip | ok: 2.1.333

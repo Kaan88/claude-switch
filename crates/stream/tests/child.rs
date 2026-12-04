@@ -89,15 +89,27 @@ fn quiet_lines_wake_nothing_and_wakes_are_coalesced() {
         request_id: "i".into(),
         body: claude_switch_stream::wire::Request::Initialize,
     });
-    std::thread::sleep(Duration::from_millis(2500));
-    let lines = child.drain();
+    // Drained every half second until the flood's last real line (`line 1950`) is in, however
+    // slow the machine: no fixed wait.
+    let mut lines = Vec::new();
+    let mut drains = 0;
+    let last = |lines: &[Incoming]| lines.iter().filter(|l| matches!(l, Incoming::Assistant(_))).count() >= 40;
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !last(&lines) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(500));
+        lines.extend(child.drain());
+        drains += 1;
+    }
+    assert!(last(&lines), "the flood ended");
     assert!(lines.iter().all(|l| !matches!(l, Incoming::Quiet)), "quiet lines are not kept");
     assert!(
         lines.iter().any(|l| matches!(l, Incoming::Ask(a) if a.input.get().len() > 5_000_000)),
         "the big request reads"
     );
-    // Nobody drained for 2.5 s: every line after the first wake found one pending.
-    assert_eq!(wakes.load(Ordering::SeqCst), 1, "one pending wake at a time");
+    // Over 40 real lines, yet at most one wake pending at a time: one before the first drain
+    // and at most one after each.
+    let woken = wakes.load(Ordering::SeqCst);
+    assert!(woken >= 1 && woken <= drains + 1, "one pending wake at a time: {woken} wakes, {drains} drains");
     child.kill();
 }
 

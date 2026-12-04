@@ -597,13 +597,17 @@ pub trait Link {                 // what a tab holds; Child and Fake implement i
 At initialization, Switch checks the version the stream process reports. It accepts versions
 covered by the bundled recordings (`caps::RECORDED`) and versions on the updater's published
 passed list. A withdrawal overrides both. Switch also reads the remembered list for its configured
-source when startup updates are off. The compatibility workflow publishes a pass only after the
+source when startup updates are off; with updates off that list has no age limit for JSON
+acceptance (it is trusted until a later lookup replaces it). The list is read again once before a
+version is refused (that read can only turn "not checked yet" into a pass; a withdrawal in either
+list is final), and again whenever the configured update address changes, also by another window's
+save (a list remembered from another address never counts). The compatibility workflow publishes a pass only after the
 terminal screens, protocol names and JSON recording replays all pass in a full run.
 
 If the version is unknown or withdrawn, Switch returns queued text to the composer, closes the
 stream and explains how to reopen the session in terminal mode.
 
-`caps.rs` holds the only version-dependent code: the flag list (`flags_for`), and which optional
+Besides the gate above (in the app's `cc_update.rs`), `caps.rs` holds the version-dependent code: the flag list (`flags_for`), and which optional
 feature needs which capability of the latest `system/init` (`interrupt_send_now_v1` for Send now,
 `interrupt_cancel_queued_v1` for Stop with the queue, `msg_lifecycle_v1`,
 `ask_user_question_unanswered_v1`, others as found). A feature whose capability is missing, or

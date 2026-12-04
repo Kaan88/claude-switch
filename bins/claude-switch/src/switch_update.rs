@@ -74,6 +74,12 @@ fn check(base: &str, current: &Version, fetch: Fetch<'_>) -> Result<Option<Offer
     }))
 }
 
+/// Whether the automatic check reads `base` at all: an https address (a folder cannot serve
+/// the app's manifest, so checking it would only fail at every start).
+fn quietly_checkable(base: &str) -> bool {
+    base.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 fn may_check(automatic: bool, enabled: bool, second_window: bool) -> bool {
     !second_window && (!automatic || updater::check_due(enabled, true, 0, 0))
 }
@@ -135,6 +141,56 @@ fn record_version(files: &Files, version: &Version) {
         let dir = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
         if dir.is_absolute() && same_file::is_same_file(dir.join(EXE), &files.app).unwrap_or(false) {
             updater::record_version(&App { uninstall_key: Some(UNINSTALL), ..APP }, version);
+            record_major_minor(version);
+        }
+    }
+}
+
+/// Inno's `MajorVersion` and `MinorVersion` (and the standard `VersionMajor` and `VersionMinor`)
+/// beside `DisplayVersion` (the toolkit writes only that one): each updated where the installer
+/// wrote it, never added.
+#[cfg(windows)]
+fn record_major_minor(version: &Version) {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let key = wide(&UNINSTALL["HKCU\\".len()..]);
+    let pairs = [
+        ("MajorVersion", version.major),
+        ("MinorVersion", version.minor),
+        ("VersionMajor", version.major),
+        ("VersionMinor", version.minor),
+    ];
+    for (name, number) in pairs {
+        let Ok(number) = u32::try_from(number) else { continue };
+        let name = wide(name);
+        let mut old = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        // SAFETY: NUL-terminated names, a DWORD buffer of the given size.
+        let there = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut old).cast(),
+                &mut size,
+            )
+        } == 0;
+        if there && old != number {
+            // SAFETY: as above; the data is one DWORD.
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    REG_DWORD,
+                    (&raw const number).cast(),
+                    size_of::<u32>() as u32,
+                )
+            };
         }
     }
 }
@@ -154,6 +210,9 @@ pub(crate) fn restart_command(target: &std::path::Path, forced_dark: Option<bool
 
 /// Beside Switch's settings: the version whose install failed last, why and when, so the next
 /// automatic checks do not download it and fail the same way again.
+/// What the Settings row says of an http address at the start (only https is read).
+const HTTP_BASE: &str = "Claude Switch updates are read only from an https address.";
+
 const FAILED_FILE: &str = "claude-switch-update-failed.json";
 /// How long an automatic check leaves a version whose install failed alone.
 const RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -320,7 +379,9 @@ impl AppState {
                 || self.opencode.job_pending()
                 || self.workers.cancel_pending()
                 || self.handover_close_note().is_some()
-                || !self.compact.retiring.is_empty(),
+                || !self.compact.retiring.is_empty()
+                // The restart skips `cancel_compact_work`: wait for a Compact dialog's job.
+                || self.compact_dialog_working(),
             self.autosave.unread || self.autosave.blocked,
         )
     }
@@ -335,6 +396,16 @@ impl AppState {
             }
             return;
         }
+        let base = self.config.updates.base.clone();
+        // A folder address (Claude Code's list from a local copy) has no app manifest over
+        // https: the automatic check leaves it alone without a word at every start.
+        if startup && !quietly_checkable(&base) {
+            // An http address is likely a typing slip: the Settings row says so, quietly.
+            if base.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://")) {
+                self.switch_update.feedback = Some(HTTP_BASE.into());
+            }
+            return;
+        }
         let Some(installation) = self.switch_update.installation.clone() else {
             if !startup {
                 self.switch_update_notice("Open a release copy of Claude Switch to check for updates.".into());
@@ -342,7 +413,6 @@ impl AppState {
             return;
         };
         self.switch_update.feedback = None;
-        let base = self.config.updates.base.clone();
         let address = base.clone();
         match Job::start(self.wake_fn(), move |_, _| {
             if installation.unchanged() {
@@ -408,6 +478,9 @@ impl AppState {
                             }
                         }
                         Ok(None) => {}
+                        // An automatic check's failure (often only offline) is said in the
+                        // Settings and About row, not over the window at every start.
+                        Err(why) if startup => self.switch_update.feedback = Some(why),
                         Err(why) => self.switch_update_notice(why),
                     }
                 }
@@ -567,7 +640,61 @@ mod tests {
             }
             assert!(!state.updates_hold_start());
             assert_eq!(state.switch_update.feedback.as_deref(), Some("The test source did not answer."));
+            // An automatic failure says nothing over the window, so the New session queued
+            // during the start opens at once; a manual check's failure is a notice.
+            assert_eq!(state.info.is_none(), startup);
+            let opened = matches!(state.dialog, Some(crate::dialogs::Dialog::NewSession(_)));
+            assert_eq!(opened, startup, "the queued New session ran (only when it was queued)");
+            state.dialog = None;
+            state.info = None;
         }
+    }
+
+    #[test]
+    fn only_an_https_address_is_checked_automatically() {
+        assert!(quietly_checkable(BASE));
+        assert!(quietly_checkable("HTTPS://mirror.example/cs"));
+        assert!(!quietly_checkable(r"C:\mirror\cs"));
+        assert!(!quietly_checkable(r"\\server\share\cs"));
+        assert!(!quietly_checkable("http://mirror.example/cs"));
+        let dir = Scratch::created("cs-switch-folder-base");
+        let files = Files { app: dir.join(EXE), engine: None, extras: Vec::new() };
+        fs::write(&files.app, "old").unwrap();
+        let original = same_file::Handle::from_path(&files.app).unwrap();
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        state.config.updates.base = r"C:\mirror\cs".into();
+        state.switch_update.installation = Some(Arc::new(Installation { original, files }));
+        state.check_switch_update(true);
+        assert!(matches!(state.switch_update.phase, Phase::Idle), "nothing read, nothing said");
+        assert!(state.switch_update.feedback.is_none() && state.info.is_none());
+        // An http address: still not read, but the Settings row says why.
+        state.config.updates.base = "http://mirror.example/cs".into();
+        state.check_switch_update(true);
+        assert!(matches!(state.switch_update.phase, Phase::Idle));
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(HTTP_BASE));
+        assert!(state.info.is_none());
+    }
+
+    #[test]
+    fn the_window_refuses_a_restart_while_it_cannot_save_or_is_not_the_main_one() {
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        assert!(state.switch_restart_allowed().is_ok());
+        state.restore.second_window = true;
+        assert_eq!(state.switch_restart_allowed(), Err("Use the main Claude Switch window."));
+        state.restore.second_window = false;
+        state.autosave.blocked = true;
+        assert!(state.switch_restart_allowed().unwrap_err().contains("save your tabs"));
+        state.autosave.blocked = false;
+        let job = Job::start(
+            || {},
+            |_, _| {
+                std::thread::sleep(Duration::from_secs(1));
+                Err("stopped".into())
+            },
+        )
+        .unwrap();
+        state.compact.retiring.push(job);
+        assert!(state.switch_restart_allowed().unwrap_err().contains("background work"));
     }
 
     #[test]

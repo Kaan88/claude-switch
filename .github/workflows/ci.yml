@@ -28,6 +28,18 @@ jobs:
         run: cargo metadata --locked --format-version 1 --manifest-path tools/screen-recorder/Cargo.toml > $null
       - name: Run tests
         run: .\tools\test-release-workspace.ps1
+      - name: Check the writer and the mirror against the list grammar
+        # Their test lives in the recorder crate, outside the workspace; Switch's own reader is
+        # checked against the same vectors in the tests above (cc_update/list.rs).
+        # The step fails unless exactly the named tests ran and passed (a renamed test would
+        # otherwise filter down to none and pass).
+        run: |
+          $out = cargo test --locked --manifest-path tools/screen-recorder/Cargo.toml -- --exact `
+            compat::tests::the_writer_and_the_mirror_follow_the_shared_grammar_vectors `
+            compat::tests::publishing_adds_the_passed_version_to_the_newest_releases_list 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Output $out
+          if ($code -ne 0 -or $out -notmatch 'test result: ok\. 2 passed') { exit 1 }
       - name: Generate third-party notices
         run: .\tools\write-third-party-notices.ps1 -Out target/THIRD-PARTY-NOTICES
       - name: Build release executable

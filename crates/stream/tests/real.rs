@@ -66,7 +66,9 @@ fn one_message_through_the_real_claude_code() {
         Event::Ready { version } => version.clone(),
         _ => None,
     });
-    assert!(version.as_deref().and_then(Version::parse).is_some_and(Version::recorded), "{version:?}");
+    // Any valid version: the app, not this crate, decides whether JSON mode runs on it (a
+    // published version is accepted through the updater's list, not `Version::recorded`).
+    assert!(version.as_deref().and_then(Version::parse).is_some(), "{version:?}");
     assert!(session.at_rest(), "{:?} {:?}", session.phase(), session.sent());
     assert_eq!(session.session(), Some(id));
     assert!(events.contains(&Event::TurnEnded { error: false, reason: Some("completed".into()) }));

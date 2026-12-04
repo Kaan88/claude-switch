@@ -683,6 +683,22 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 - The two CLI login records have the same account UUID. The Accounts dialog reads them separately
   and does not invoke `claude auth status`; no status-routing change was needed.
 
+- **Update follow-ups** (done 2026-12-04 on `fu-updates`). JSON gate: the remembered list carries
+  its address, is read again when the address is saved or reset and once before a version is
+  refused; `real.rs` accepts any valid version; JSON-MODE.md says the list has no age limit with
+  updates off and no longer calls `caps.rs` the only version-dependent code (test
+  `json_reads_the_remembered_list_again_before_refusing…`). Installer: each held thread is
+  confirmed stopped with `GetThreadContext` before the stamp is read, and a failed
+  `AssignProcessToJobObject` drops the job (test `a_frozen_installer_is_in_its_job…`). List
+  grammar: Switch, the writer and the mirror trim spaces and tabs only (vectors for NBSP, `\v` and
+  tabs), CI runs the writer and mirror vectors, the mirror's loop reads CRLF vectors (tested).
+  Self-update: an automatic app check's failure goes to the Settings row, a folder address is not
+  checked automatically, the restart waits for a Compact dialog's job, `MajorVersion` and
+  `MinorVersion` follow `DisplayVersion`, DESIGN.md says the release's notices asset counts and when
+  the Claude Code lookup starts; tests: the queued New session opens after a failed start check,
+  `switch_restart_allowed`, the split-tab test back on the normal restore with its own after-update
+  test. `child.rs`'s flood test waits for the flood's end.
+
 ## Tried by hand on 2026-11-26 (second pass)
 
 Driven by window messages posted to the app and screenshots (the drive script is not in the repository).
@@ -2496,11 +2512,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 - If an older release becomes latest, or any publisher fails or is cancelled, run **Claude Code withdrawals**
   by hand on `main` to republish the latest release's list.
-- Skip: `SuspendThread` is asynchronous. Use `GetThreadContext` to confirm suspension before
-  checking the program's stamp, and handle a failed `AssignProcessToJobObject` (its result is ignored).
-- CI does not run the writer and mirror grammar vectors: their tests live in the recorder crate,
-  outside the workspace. The mirror's bash loop also needs to handle CRLF vectors.
-- Make whitespace trimming agree across Rust, .NET and bash, including NBSP and vertical tab (`\v`).
 
 ## Left from the JSON Auto mode review
 
@@ -2570,12 +2581,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 ## Left from the JSON version gate and MCP task cards review
 
-- `json_refusal` (`cc_update.rs:180`) does not match the remembered list to the current update address; after the
-  address changes, JSON tabs trust the old list until restart. Store the base with the list, or clear it on save/reset.
-- The remembered list is read once per window (`cc_update.rs:226`); re-read it once before refusing a version.
-- With updates off, the remembered list has no age limit for JSON acceptance; say so in `docs/JSON-MODE.md`.
-- `crates/stream/tests/real.rs:69` still asserts `Version::recorded`, so it fails on a published version; and
-  `docs/JSON-MODE.md` still calls `caps.rs` the only version-dependent code.
 - The expanded MCP card text uses `pal.text` where it used `pal.muted` (`side/paint.rs:696`); check it is intended.
 - `mcp__workers__result`/`cancel`/`list` also get a `WorkerCall` (`transcript/background.rs:254`); match `run` only.
 - `json_refusal` lasts until the next Ready (`view/chat/stream.rs:239`); clear it when a new stream starts.
@@ -2599,28 +2604,21 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   `resume_tabs_autosave.rs:456`): an old second window can claim it, or the old process can take over 15 s
   to exit, and then nothing is restored; with reopen set to Never the inheriting window writes `[]` over the
   restart's rows. Write an "update restart pending" marker beside the tabs file and leave the rows alone
-  while it exists.
+  while it exists. Left (`fu-updates`): it changes the handover and autosave paths of every window and
+  needs a two-window check in the running app.
 - Two primaries of different Windows users (an elevated other admin) can race on `claude-switch.exe.new`:
   take an exclusive lock around stage and swap, create `.new` with `create_new` and no write sharing.
+  Left (`fu-updates`): the stage is written inside the toolkit's `updater::install`.
 - A crash between the two renames in the toolkit's `selfupdate::swap_one` leaves no `claude-switch.exe`
   (microseconds); add a roadmap row in the toolkit or recovery in the installer.
 - "Restart to update" waits for every open Claude tab, idle ones too (`switch_update.rs:233`); check that
   ended tabs reopen and say "End the Claude Code sessions in your tabs (they reopen after the update)".
-- The restart skips `cancel_compact_work()` (`app/events.rs:578`): block it while a Compact dialog's job
-  is still writing.
-- Offline starts wait about 10 s (the app check and the Claude Code lookup run one after the other) and
-  warn twice; a folder base warns at every start. Fetch both lists at once, keep automatic failures to the
-  Settings row, skip the app check quietly for a folder base.
-- `THIRD-PARTY-NOTICES`, LICENSE and the icon in the install folder are never refreshed by a self-update;
-  embed the notices in the exe or say the release asset is authoritative.
-- `record_version` updates only `DisplayVersion`; Inno's `MajorVersion`/`MinorVersion` stay old.
-- Tests weaker than their names: the failed-start-check test does not assert the queued NewSession ran;
-  the restart test covers only `restart_blocker`, not `switch_restart_allowed`; the failed-swap case fails
-  before any rename; `a_split_tab_is_saved_with_its_panes…` moved onto `after_update` (add a new test
-  instead).
-- `docs/DESIGN.md` still says the Claude Code lookup runs while sessions are scanned; it now starts after
-  the app check. (Done 2026-12-03, review B3: a release is published not as the newest and made the
-  newest after its carry, so `latest/download/` never names an exe still uploading.)
+  Left (`fu-updates`): it needs the reopen seen in the running app before the text promises it.
+- Offline starts wait about 10 s (the app check and the Claude Code lookup run one after the other):
+  fetch both lists at once. Left (`fu-updates`): the lookup is started after the app check on purpose
+  (review B3 and the start order in DESIGN.md); running them together changes that order.
+- The failed-swap test case fails before any rename (a `.old` directory in the way); a failure between
+  the two renames is inside the toolkit's `swap_one` and cannot be staged from the app.
 
 ## Left from the updaters review (2026-12-03, section B)
 
@@ -2655,9 +2653,6 @@ Left:
   not a number says neither newer nor older. Left (U5, accepted): a download whose size or SHA-256
   does not match is also held for a day as a failed install (Check for updates tries it at once).
   Not run: any workflow.
-- `crates/stream/tests/child.rs` `quiet_lines_wake_nothing_and_wakes_are_coalesced` sleeps a fixed 2.5 s for a
-  2,000-line flood with a 5 MB request; on a loaded PC (the 0.1.12 combined check) the big line had not
-  arrived yet. Wait for the flood's end (the fake's exit or a last marker line) instead of a fixed sleep.
 
 ## Left from the rollover-with-running-work review
 
