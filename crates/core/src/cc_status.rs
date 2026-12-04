@@ -94,7 +94,7 @@ fn newest_version(dir: &Path) -> Option<String> {
 }
 
 /// The machine-wide managed settings file Claude Code reads on Windows, when it exists.
-fn managed_settings() -> Option<PathBuf> {
+pub fn managed_settings() -> Option<PathBuf> {
     let base = std::env::var_os("ProgramFiles")?;
     Some(PathBuf::from(base).join("ClaudeCode").join("managed-settings.json")).filter(|p| p.is_file())
 }

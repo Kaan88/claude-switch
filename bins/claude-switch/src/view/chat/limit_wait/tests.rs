@@ -90,11 +90,19 @@ fn input_holds(f: &mut Live, text: &str) {
     f.chat().output(now, true, false);
 }
 
-/// Up to `at`, the window looking every 20 seconds (a longer gap reads as a wake from sleep)
-/// until just before it, the prompt idle.
+/// Up to `at` at the window's real cadence: it looks only when the tick asked to be woken, until
+/// the wake would be at or past `at`; then the clock moves to `at`, the prompt idle.
 fn past(f: &mut Live, at: i64) {
-    while goal::wall_now(f.now) + 20 < at {
-        tick(f, Duration::from_secs(20));
+    loop {
+        let now = f.now;
+        let (_, next) = f.app.limit_tick(now, true);
+        let wall = goal::wall_now(now);
+        match next.map(|n| n.saturating_duration_since(now)) {
+            Some(gap) if wall + (gap.as_secs() as i64) < at => {
+                f.pass(gap.max(SECOND));
+            }
+            _ => break,
+        }
     }
     let wall = goal::wall_now(f.now);
     f.pass(Duration::from_secs((at - wall).max(0) as u64));
@@ -239,8 +247,13 @@ fn a_restart_neither_sends_a_past_reset_nor_forgets_a_cancel() {
     tick(&mut f, SECOND);
     continued(&mut f);
     tick(&mut f, SECOND);
+    // Its turn never started; restarted past the time it could go again: a button, no send.
     f.tab().limit = Default::default();
     claude_code_off(&mut f);
+    tick(&mut f, Duration::from_secs(limit::RETRY as u64));
+    assert!(f.writes().is_empty(), "a restored continue does not go again by itself");
+    let line = shown(&mut f).unwrap();
+    assert_eq!((line.detail.as_str(), line.toggle), ("Reset", Some(CONTINUE)));
     limited(&mut f, 300, 10);
     for _ in 0..10 {
         tick(&mut f, Duration::from_secs(20));
@@ -278,7 +291,7 @@ fn claude_codes_own_continuation_or_another_error_is_no_stop() {
 }
 
 #[test]
-fn claude_codes_own_continue_on_means_switch_only_shows_it() {
+fn claude_codes_own_continue_on_means_switch_shows_it_then_offers_continue() {
     let mut f = live();
     f.tab().limit.claude_code = Some((i64::MAX / 4, true));
     let resets = limited(&mut f, 100, 60);
@@ -286,6 +299,79 @@ fn claude_codes_own_continue_on_means_switch_only_shows_it() {
     past(&mut f, resets + limit::GRACE);
     tick(&mut f, Duration::from_secs(20));
     assert!(f.writes().is_empty());
+    // No turn long after the reset: Claude Code did not continue. A button, still no send.
+    past(&mut f, resets + limit::CLAUDE_CODE_FALLBACK);
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    let line = shown(&mut f).unwrap();
+    assert_eq!((line.detail.as_str(), line.toggle), ("Reset", Some(CONTINUE)));
+}
+
+/// A scratch folder, removed at the end.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn claude_codes_setting_is_read_from_the_projects_files() {
+    let dir = Scratch(std::env::temp_dir().join(format!(
+        "cs-limit-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    let claude = dir.0.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let mut f = live();
+    f.tab().cwd = Some(dir.0.clone());
+    let id = f.tab().id;
+    let read = |f: &mut Live, wall: i64| {
+        f.tab().limit.claude_code = None;
+        f.app.refresh_claude_code(id, wall);
+        f.tab().limit.claude_code.map(|(_, on)| on)
+    };
+    let wall = goal::wall_now(f.now);
+    std::fs::write(claude.join("settings.json"), r#"{"autoContinueAtUsageLimit": false}"#).unwrap();
+    assert_eq!(read(&mut f, wall), Some(false), "the project's shared settings");
+    std::fs::write(claude.join("settings.local.json"), r#"{"autoContinueAtUsageLimit": true}"#).unwrap();
+    assert_eq!(read(&mut f, wall), Some(true), "local over shared");
+    std::fs::write(claude.join("settings.local.json"), "{}").unwrap();
+    std::fs::remove_file(claude.join("settings.json")).unwrap();
+    assert_eq!(read(&mut f, wall), Some(true), "nothing set: Claude Code's default");
+    // Read again only after its age.
+    std::fs::write(claude.join("settings.local.json"), r#"{"autoContinueAtUsageLimit": false}"#).unwrap();
+    f.app.refresh_claude_code(id, wall + 1);
+    assert_eq!(f.tab().limit.claude_code.map(|(_, on)| on), Some(true));
+    f.app.refresh_claude_code(id, wall + 60);
+    assert_eq!(f.tab().limit.claude_code.map(|(_, on)| on), Some(false));
+}
+
+#[test]
+fn the_rows_button_acts_on_the_row_as_painted() {
+    let mut f = live();
+    let (now, id) = (f.now, f.tab().id);
+    f.app.set_goal(now, id, "Make the tile cache tests pass");
+    limited(&mut f, 100, 600);
+    // The limit's row was painted: its Cancel never pauses the goal.
+    let wall = goal::wall_now(f.now);
+    let line = f.app.limit_line(f.app.tabs.get(id).unwrap(), wall);
+    f.chat().goal_line = line;
+    f.app.goal_row_click();
+    assert!(f.tab().goal.as_ref().unwrap().active(), "the goal runs on");
+    assert_eq!(shown(&mut f).map(|l| l.detail), Some("Not continued by itself (cancelled)".to_owned()));
+    // A late click on a row painted with no button does nothing at all.
+    let painted = shown(&mut f);
+    f.chat().goal_line = painted;
+    f.app.goal_row_click();
+    assert!(f.tab().goal.as_ref().unwrap().active());
+    // Positive control: the goal's own row toggles the goal.
+    let goal = f.tab().goal.clone().unwrap();
+    f.chat().goal_line = Some(goal::line(&goal, 5, 30, goal::Watch::now(0)));
+    f.app.goal_row_click();
+    assert!(!f.tab().goal.as_ref().unwrap().active(), "paused");
 }
 
 #[test]
@@ -302,6 +388,27 @@ fn a_clock_time_with_the_notices_own_timestamp_is_read_in_local_time() {
     notice(&mut f, 100, text, Some(stamp));
     let resets = stop(f.tab()).and_then(|s| s.resets).expect("read");
     assert!((wall + 540..=wall + 600).contains(&resets), "{resets} vs {wall}");
+}
+
+#[test]
+fn a_hidden_tab_is_read_while_a_continue_is_pending() {
+    let mut f = live();
+    limited(&mut f, 100, 600);
+    f.app.tabs.active = None;
+    f.tab().pane.as_mut().unwrap().next = None;
+    let now = f.now;
+    f.app.progress_chat_tabs(now, true);
+    assert!(f.tab().pane.as_ref().unwrap().next.is_some(), "read, and paced");
+    // Positive control: with the setting off the hidden tab is not read.
+    let mut f = live();
+    limited(&mut f, 100, 600);
+    f.app.config.chat.continue_after_limit = false;
+    f.tab().limit.watch = false;
+    f.app.tabs.active = None;
+    f.tab().pane.as_mut().unwrap().next = None;
+    let now = f.now;
+    f.app.progress_chat_tabs(now, true);
+    assert!(f.tab().pane.as_ref().unwrap().next.is_none());
 }
 
 #[test]

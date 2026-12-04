@@ -22,6 +22,25 @@ const EVENT_NEAR: i64 = 300;
 /// How often Claude Code's own setting is read again.
 const SETTING_AGE: i64 = 30;
 
+/// A clock (seconds) that does not run while the computer sleeps: the wall clock running ahead of
+/// it between two looks is a wake from sleep.
+#[cfg(all(windows, not(test)))]
+fn awake(_now: Instant) -> i64 {
+    let mut t = 0u64;
+    // SAFETY: writes one u64 the call owns for its duration.
+    unsafe { windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(&mut t) };
+    (t / 10_000_000) as i64
+}
+
+/// Elsewhere, and in tests (whose clock is their own): the monotonic clock.
+#[cfg(any(not(windows), test))]
+fn awake(now: Instant) -> i64 {
+    thread_local! {
+        static ANCHOR: Instant = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or_else(Instant::now);
+    }
+    ANCHOR.with(|at| now.saturating_duration_since(*at).as_secs() as i64)
+}
+
 /// The local zone's offset (seconds) at instant `t`, with that date's rules.
 fn offset_at(t: i64) -> i64 {
     let c = crate::local_clock::at(t);
@@ -99,19 +118,25 @@ pub(crate) fn state(tab: &Tab, wall: i64) -> Option<(Stop, State)> {
     Some((stop, tab.limit.state(stop, progressed, wall, claude_code_continues(tab))))
 }
 
-/// A hidden tab is read once a second while a continue is pending, or while its turn runs (a
-/// limit may stop it).
-pub(crate) fn watches(tab: &Tab, on: bool) -> bool {
-    on && tab
-        .pane
-        .as_ref()
-        .is_some_and(|pane| tab.limit.watch || pane.model.chat.latest.is_some() && !pane.model.chat.turn_closed())
+/// The tab's turn runs (a limit may stop it).
+fn turn_runs(tab: &Tab) -> bool {
+    tab.pane.as_ref().is_some_and(|pane| pane.model.chat.latest.is_some() && !pane.model.chat.turn_closed())
 }
 
-/// The goal's reminder Switch held for the stop went in: it was the continue.
+/// A hidden tab is read once a second while a continue is pending, or while its turn runs.
+pub(crate) fn watches(tab: &Tab, on: bool) -> bool {
+    on && tab.pane.is_some() && (tab.limit.watch || turn_runs(tab))
+}
+
+/// The goal's reminder Switch held for the stop went in: it was the continue. Counted for the stop
+/// last due even when the reminder's prompt record was read first (the stop then no longer shows).
 pub(super) fn goal_reminded(tab: &mut Tab, wall: i64) {
-    if let Some((stop, State::Due)) = state(tab, wall) {
-        tab.limit.sent(stop.key, wall);
+    let key = match state(tab, wall) {
+        Some((stop, State::Due | State::Late)) => Some(stop.key),
+        _ => None,
+    };
+    if let Some(key) = tab.limit.due.take().or(key) {
+        tab.limit.sent(key, wall);
     }
 }
 
@@ -129,8 +154,9 @@ impl AppState {
         }
         match state(tab, wall)?.1 {
             State::Waiting { .. } | State::ClaudeCode { .. } => Some(HOLD_WAIT),
-            State::Unknown | State::Cancelled | State::Again | State::GaveUp | State::Late => Some(HOLD_STOPPED),
-            State::Due | State::Sent => None,
+            State::Unknown | State::Cancelled | State::Again | State::GaveUp => Some(HOLD_STOPPED),
+            // Reset, and nothing continued by itself: the goal's reminder may be the continue.
+            State::Due | State::Sent | State::Late => None,
         }
     }
 
@@ -147,7 +173,9 @@ impl AppState {
             State::Waiting { at } => {
                 (format!("Continues by itself at {}{then}", goal::nudge_time(at, wall)), cancel, Tone::Running)
             }
-            State::Due if goal => ("Reset · the goal's reminder goes next".to_owned(), cancel, Tone::Running),
+            State::Due | State::Late if goal => {
+                ("Reset · the goal's reminder goes next".to_owned(), cancel, Tone::Running)
+            }
             State::Due => ("Reset · continues as soon as Claude Code is at rest".to_owned(), cancel, Tone::Running),
             State::Late => ("Reset".to_owned(), Some(CONTINUE), Tone::Paused),
             State::ClaudeCode { resets } => (
@@ -171,22 +199,48 @@ impl AppState {
         self.limit_line(tab, goal::wall_now(Instant::now())).map(|l| format!("{} · {}", l.label, l.detail))
     }
 
-    /// Claude Code's `autoContinueAtUsageLimit` for the tab's account (default on), read again
-    /// every half minute.
-    fn refresh_claude_code(&mut self, id: u64, wall: i64) {
+    /// Claude Code's `autoContinueAtUsageLimit` for the tab (default on), read again every half
+    /// minute from its settings in Claude Code's order: managed, the project's local and shared
+    /// settings, the account's. A JSON tab: off, as nothing says Claude Code continues by itself
+    /// in a `-p` run (docs/JSON-MODE.md).
+    pub(super) fn refresh_claude_code(&mut self, id: u64, wall: i64) {
         let Some(tab) = self.tabs.get(id) else { return };
         if tab.limit.claude_code.is_some_and(|(at, _)| wall < at + SETTING_AGE) {
             return;
         }
-        let on = tab
-            .account
-            .as_deref()
-            .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-            .map(|a| a.cli_dir.join("settings.json"))
-            .and_then(|path| claude_switch_core::cc_config::read(&path).ok())
-            .map(|v| v.and_then(|v| v.get("autoContinueAtUsageLimit").and_then(|b| b.as_bool())).unwrap_or(true));
-        // An unknown account: counted as on.
-        self.tabs.get_mut(id).unwrap().limit.claude_code = Some((wall, on.unwrap_or(true)));
+        let on = tab.stream.is_none() && {
+            let read = |path: Option<std::path::PathBuf>| {
+                path.and_then(|p| claude_switch_core::cc_config::read(&p).ok().flatten())
+            };
+            let project = tab.cwd.as_ref().map(|cwd| cwd.join(".claude"));
+            let user = tab
+                .account
+                .as_deref()
+                .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+                .map(|a| a.cli_dir.join("settings.json"));
+            Tracker::claude_code_continues(&[
+                read(claude_switch_core::cc_status::managed_settings()),
+                read(project.as_ref().map(|p| p.join("settings.local.json"))),
+                read(project.map(|p| p.join("settings.json"))),
+                read(user),
+            ])
+        };
+        self.tabs.get_mut(id).unwrap().limit.claude_code = Some((wall, on));
+    }
+
+    /// The button beside the row over the toolbar, decided by the row as it was painted: a
+    /// limit's button never pauses or resumes the goal.
+    pub(crate) fn goal_row_click(&mut self) {
+        let Some(id) = self.tabs.active else { return };
+        let painted = self.tabs.get(id).and_then(|t| t.pane.as_ref()).and_then(|p| p.chat.goal_line.clone());
+        match painted {
+            Some(line) if line.label == LABEL => {
+                if let Some(button) = line.toggle {
+                    self.limit_button(id, button);
+                }
+            }
+            _ => self.toggle_goal(id),
+        }
     }
 
     /// A new session in the tab: what was kept for it.
@@ -231,9 +285,18 @@ impl AppState {
                 self.refresh_claude_code(id, wall);
             }
             let tab = self.tabs.get_mut(id).unwrap();
-            tab.limit.observe(found, wall);
+            tab.limit.observe(found, wall, awake(now));
+            // A hidden tab whose turn runs is read once a second (input's poll): wake for it.
+            if turn_runs(tab) && self.tabs.active != Some(id) {
+                wake(now + goal::POLL);
+            }
+            let tab = self.tabs.get_mut(id).unwrap();
             match state(tab, wall) {
+                Some((stop, State::Late)) if tab.goal.as_ref().is_some_and(|g| g.active()) => {
+                    tab.limit.due = Some(stop.key);
+                }
                 Some((stop, State::Due)) => {
+                    tab.limit.due = Some(stop.key);
                     wake(now + goal::POLL);
                     // A running goal: its reminder, held until now, is the continue; it is
                     // counted when it goes in (`goal_reminded`).

@@ -2794,7 +2794,7 @@ fn a_json_tab_stopped_on_the_usage_limit_continues_once_after_the_events_reset()
     let t = tab(&mut app);
     t.session = Some(SID.into());
     t.resume_id = Some(SID.into());
-    t.limit.claude_code = Some((i64::MAX / 4, false));
+    // Claude Code's own continue is not counted on in a JSON run (read, not set here).
     let pane = t.pane.as_mut().unwrap();
     pane.model.loaded = true;
     if let Some(path) = pane.verified_transcript() {

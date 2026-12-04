@@ -966,18 +966,7 @@ impl AppState {
                 return;
             }
             Control::GoalToggle => {
-                // Decided by the row as it was painted: a limit's button never toggles the goal.
-                let painted = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|p| p.chat.goal_line.clone());
-                if let Some(id) = self.tabs.active {
-                    match painted {
-                        Some(line) if line.label == super::limit_wait::LABEL => {
-                            if let Some(button) = line.toggle {
-                                self.limit_button(id, button);
-                            }
-                        }
-                        _ => self.toggle_goal(id),
-                    }
-                }
+                self.goal_row_click();
                 return self.arm_chat_tick(cx);
             }
             Control::Question(super::question::Hit::CopyPreview) => {

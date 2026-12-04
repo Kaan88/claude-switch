@@ -15,8 +15,12 @@ pub const TRIES: u8 = 3;
 /// A notice that names a clock time at most this long before its own timestamp means today (it
 /// was written just after the reset), not tomorrow.
 pub const LATE_NOTICE: i64 = 15 * 60;
-/// Ticks further apart than this on the wall clock: the computer slept.
+/// The wall clock moved this much further than the awake clock between two looks: the computer
+/// slept.
 pub const WAKE_GAP: i64 = 30;
+/// With Claude Code's own continue on, Switch only shows the stop; if no turn has started this
+/// long after the reset, Claude Code did not continue and the row offers Continue.
+pub const CLAUDE_CODE_FALLBACK: i64 = 600;
 
 /// What Switch sends. As Claude Code's own continuation reads.
 pub const TEXT: &str = "Your usage limit has reset. Continue the task you were working on.";
@@ -193,15 +197,18 @@ pub struct Tracker {
     seen: Option<(u64, i64)>,
     /// The user pressed Continue on a late stop.
     released: Option<u64>,
-    /// The wall clock at the last look, and the last wake from sleep.
-    last_wall: Option<i64>,
+    /// The wall and the awake clock at the last look, and the last wake from sleep.
+    last: Option<(i64, i64)>,
     woke: Option<i64>,
     /// The state last shown, so a change can be redrawn.
     pub shown: Option<State>,
     /// The tab is looked at while hidden: a continue is pending.
     pub watch: bool,
-    /// Claude Code's own `autoContinueAtUsageLimit` for the tab's account, and when it was read.
+    /// Claude Code's own `autoContinueAtUsageLimit` for the tab, and when it was read.
     pub claude_code: Option<(i64, bool)>,
+    /// The stop that was last due: a goal's reminder that goes in counts for it even when its
+    /// prompt record was read before the count (`reminded`).
+    pub due: Option<u64>,
 }
 
 impl Tracker {
@@ -211,12 +218,14 @@ impl Tracker {
         self.sent.map(|s| s.key)
     }
 
-    /// One look at `stop` (or none) at `wall`: notes the first read of a stop and a wake.
-    pub fn observe(&mut self, stop: Option<Stop>, wall: i64) {
-        if self.last_wall.is_some_and(|last| wall - last > WAKE_GAP) {
+    /// One look at `stop` (or none) at `wall`, with `awake` a clock that does not run while the
+    /// computer sleeps: notes the first read of a stop and a wake (the wall clock ran ahead of the
+    /// awake clock). However far apart the looks are, an awake computer is no wake.
+    pub fn observe(&mut self, stop: Option<Stop>, wall: i64, awake: i64) {
+        if self.last.is_some_and(|(lw, la)| (wall - lw) - (awake - la) > WAKE_GAP) {
             self.woke = Some(wall);
         }
-        self.last_wall = Some(wall);
+        self.last = Some((wall, awake));
         if let Some(stop) = stop
             && self.seen.is_none_or(|(key, _)| key != stop.key)
         {
@@ -230,30 +239,37 @@ impl Tracker {
         if self.cancelled == Some(stop.key) {
             return State::Cancelled;
         }
+        let released = self.released == Some(stop.key);
+        // This run read the stop before `at`.
+        let seen_before = |at: i64| self.seen.is_some_and(|(key, seen)| key == stop.key && seen < at);
         if let Some(sent) = self.sent {
             if sent.key == stop.key {
                 if wall < sent.at + RETRY {
                     return State::Sent;
                 }
-                return if sent.tries >= TRIES { State::GaveUp } else { State::Due };
+                if sent.tries >= TRIES {
+                    return State::GaveUp;
+                }
+                // Another try only by a click, or for a continue this run saw go unanswered.
+                return if released || !claude_code && seen_before(sent.at + RETRY) { State::Due } else { State::Late };
             }
             if sent.key < stop.key && !progressed {
                 return State::Again;
             }
         }
         let Some(resets) = stop.resets else { return State::Unknown };
-        if self.released == Some(stop.key) {
+        if released {
             return State::Due;
         }
         if claude_code {
-            return State::ClaudeCode { resets };
+            return if wall < resets + CLAUDE_CODE_FALLBACK { State::ClaudeCode { resets } } else { State::Late };
         }
         let due = resets + GRACE;
         if wall < due {
             return State::Waiting { at: due };
         }
         // Only a stop this run read before it was due goes by itself.
-        if self.seen.is_none_or(|(key, at)| key != stop.key || at >= due) {
+        if !seen_before(due) {
             return State::Late;
         }
         match self.woke.map(|w| w + GRACE) {
@@ -272,6 +288,11 @@ impl Tracker {
     }
 
     pub fn sent(&mut self, key: u64, wall: i64) {
+        // A click lets one continue go; another try needs another click or this run's own wait.
+        if self.released == Some(key) {
+            self.released = None;
+            self.seen = Some((key, wall));
+        }
         let tries = self.sent.filter(|s| s.key == key).map_or(0, |s| s.tries) + 1;
         self.sent = Some(Sent { key, at: wall, tries });
     }
@@ -300,26 +321,48 @@ impl Tracker {
         (v.as_object().is_some_and(|o| !o.is_empty())).then_some(v)
     }
 
-    /// A new session in the tab: what was kept for it, nothing of the one before.
+    /// A session in the tab: what was kept for it, nothing of a session before. What was done
+    /// before any session was known (a cancel, a continue) is the session's and is kept.
     pub fn restore(&mut self, session: &str, saved: Option<&Value>) {
+        let first = self.session.is_none();
+        let old = std::mem::take(self);
         *self = Tracker {
             session: Some(session.to_owned()),
-            last_wall: self.last_wall,
-            claude_code: self.claude_code,
+            last: old.last,
+            claude_code: old.claude_code,
             ..Tracker::default()
         };
+        if first {
+            self.cancelled = old.cancelled;
+            self.sent = old.sent;
+            self.seen = old.seen;
+            self.released = old.released;
+            self.woke = old.woke;
+        }
         let Some(v) = saved else { return };
-        self.cancelled = v["cancelled"].as_u64();
-        if let (Some(key), Some(at)) = (v["sent"].as_u64(), v["sentAt"].as_i64()) {
+        if let Some(key) = v["cancelled"].as_u64() {
+            self.cancelled = Some(key);
+        }
+        if let (Some(key), Some(at)) = (v["sent"].as_u64(), v["sentAt"].as_i64())
+            && self.sent.is_none_or(|s| s.at < at)
+        {
             let tries = v["tries"].as_u64().unwrap_or(1).min(u64::from(TRIES)) as u8;
             self.sent = Some(Sent { key, at, tries });
         }
+    }
+
+    /// Whether `files` (Claude Code's settings in its order of precedence, highest first: managed,
+    /// project local, project, user) turn its own continue on: the first that sets
+    /// `autoContinueAtUsageLimit` decides; none, it is on (Claude Code's default).
+    pub fn claude_code_continues(files: &[Option<Value>]) -> bool {
+        files.iter().flatten().find_map(|v| v.get("autoContinueAtUsageLimit").and_then(Value::as_bool)).unwrap_or(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     // 2026-12-04 10:00:00 UTC.
     const AT: i64 = 1_796_378_400;
@@ -398,7 +441,7 @@ mod tests {
     }
 
     fn seen(t: &mut Tracker, stop: Stop, wall: i64) {
-        t.observe(Some(stop), wall);
+        t.observe(Some(stop), wall, wall);
     }
 
     #[test]
@@ -442,16 +485,75 @@ mod tests {
     }
 
     #[test]
-    fn claude_codes_own_continue_and_a_wake_from_sleep_hold_it() {
+    fn claude_codes_own_continue_is_shown_until_it_should_have_gone() {
         let mut t = Tracker::default();
         let stop = Stop { key: 100, resets: Some(AT) };
         seen(&mut t, stop, AT - 600);
-        assert_eq!(t.state(stop, false, AT + 3600, true), State::ClaudeCode { resets: AT });
-        // Asleep across the reset: woke at AT + 600, a grace from the wake.
-        t.observe(Some(stop), AT + 600);
+        assert_eq!(t.state(stop, false, AT + 60, true), State::ClaudeCode { resets: AT });
+        // No turn long after the reset: Claude Code did not continue; a click may.
+        assert_eq!(t.state(stop, false, AT + CLAUDE_CODE_FALLBACK, true), State::Late);
+        t.release(100);
+        assert_eq!(t.state(stop, false, AT + CLAUDE_CODE_FALLBACK, true), State::Due);
+    }
+
+    #[test]
+    fn sparse_looks_are_no_wake_but_a_sleep_is() {
+        let stop = Stop { key: 100, resets: Some(AT) };
+        // Awake, looking only at the reset (both clocks moved alike): it goes.
+        let mut t = Tracker::default();
+        t.observe(Some(stop), AT - 3000, 0);
+        t.observe(Some(stop), AT + GRACE, 3000 + GRACE);
+        assert_eq!(t.state(stop, false, AT + GRACE, false), State::Due);
+        // Asleep across the reset: the wall clock ran 3000 s, the awake clock 10 s.
+        let mut t = Tracker::default();
+        t.observe(Some(stop), AT - 2400, 0);
+        t.observe(Some(stop), AT + 600, 10);
         assert_eq!(t.state(stop, false, AT + 600, false), State::Waiting { at: AT + 600 + GRACE });
-        t.observe(Some(stop), AT + 601);
+        t.observe(Some(stop), AT + 600 + GRACE, 10 + GRACE);
         assert_eq!(t.state(stop, false, AT + 600 + GRACE, false), State::Due);
+    }
+
+    #[test]
+    fn a_continue_restored_from_marks_tries_again_only_on_a_click() {
+        let mut t = Tracker::default();
+        t.restore("a", None);
+        t.sent(100, AT);
+        let saved = t.saved();
+        let stop = Stop { key: 100, resets: Some(AT - GRACE) };
+        let mut back = Tracker::default();
+        back.restore("a", saved.as_ref());
+        seen(&mut back, stop, AT + RETRY + 60);
+        assert_eq!(back.state(stop, false, AT + RETRY + 60, false), State::Late);
+        assert_eq!(back.state(stop, false, AT + RETRY + 60, true), State::Late, "nor with Claude Code's on");
+        back.release(100);
+        assert_eq!(back.state(stop, false, AT + RETRY + 60, false), State::Due);
+        // Positive control: this run's own continue, unanswered, is tried again by itself.
+        let mut t = Tracker::default();
+        seen(&mut t, stop, AT - 60);
+        t.sent(100, AT);
+        assert_eq!(t.state(stop, false, AT + RETRY, false), State::Due);
+    }
+
+    #[test]
+    fn claude_codes_setting_is_read_in_its_order_of_precedence() {
+        let off = Some(json!({"autoContinueAtUsageLimit": false}));
+        let on = Some(json!({"autoContinueAtUsageLimit": true}));
+        assert!(Tracker::claude_code_continues(&[None, None, None, None]), "Claude Code's default");
+        assert!(!Tracker::claude_code_continues(&[None, None, None, off.clone()]));
+        assert!(Tracker::claude_code_continues(&[None, on.clone(), None, off.clone()]), "local over user");
+        assert!(!Tracker::claude_code_continues(&[off, on, None, None]), "managed over all");
+        assert!(Tracker::claude_code_continues(&[Some(json!({"other": 1}))]));
+    }
+
+    #[test]
+    fn a_cancel_made_before_the_session_was_known_is_the_sessions() {
+        let mut t = Tracker::default();
+        t.cancel(100);
+        t.restore("a", None);
+        assert_eq!(t.saved(), Some(json!({"cancelled": 100})));
+        // A session after that one starts clean.
+        t.restore("b", None);
+        assert_eq!(t.saved(), None);
     }
 
     #[test]
