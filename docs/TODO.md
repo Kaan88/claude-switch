@@ -1096,6 +1096,15 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **MCP servers in Settings** (owner, 2026-12-04): a Settings page to see and edit Claude Code's
+  MCP servers for every account at once. Each account keeps its own list (`mcpServers` in each
+  `.claude-accounts\<name>\cli\.claude.json`, beside the default `~/.claude.json` and project
+  scopes), so removing a server by hand meant running `claude mcp remove` once per folder with
+  `CLAUDE_CONFIG_DIR` set. Show each server with its scope, account(s) and state (connected, failed,
+  needs sign-in); remove, add and turn off per account or for all; offer `alwaysLoad: false` per
+  server (its tools then load only when needed: tool search); list claude.ai connectors read-only
+  with where to turn them off. Write through `claude mcp` where it can, not by editing the files.
+
 - **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
   this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
   (`-p` stream-json) with none of them, not even deferred, so a JSON tab cannot publish an
