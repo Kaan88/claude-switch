@@ -211,6 +211,9 @@ enum Command {
 #[derive(Default)]
 struct Update {
     monitors_inherited: bool,
+    /// The root conversation's shell rows while a subagent is selected: its running monitors
+    /// still count for the goal and for sleep.
+    root_shells: Option<Vec<BackgroundShell>>,
     reset: bool,
     items: Vec<(ItemId, Item)>,
     agents: Option<Vec<Subagent>>,
@@ -268,6 +271,8 @@ pub(super) struct RunningCounts {
     pub shells: usize,
     /// Included in the Shells badge, also shown separately on a waiting goal.
     pub monitors: usize,
+    /// The root conversation's running monitors, whatever conversation is selected.
+    pub root_monitors: usize,
 }
 
 impl RunningCounts {
@@ -301,6 +306,8 @@ pub struct Model {
     pub generation: u64,
     pub chat: claude_switch_core::transcript::ChatInfo,
     pub files: BTreeMap<ItemId, Files>,
+    /// The root conversation's shell rows while a subagent is selected (`Update::root_shells`).
+    pub(super) root_shells: Vec<BackgroundShell>,
     /// Writes and edits of turns a rewind replaced, with their files: the Files page keeps them,
     /// marked, as their changes may still be on disk.
     pub replaced: Vec<(ItemId, Item, Files)>,
@@ -369,6 +376,7 @@ impl Model {
                 chat: Default::default(),
                 refs: Default::default(),
                 shells: Default::default(),
+                root_shells: Default::default(),
                 monitor_expiry: None,
                 monitor_source: None,
                 inherited_monitors: Default::default(),
@@ -438,6 +446,7 @@ impl Model {
             outputs: Default::default(),
             output_list: Vec::new(),
             shells: Vec::new(),
+            root_shells: Vec::new(),
             mcp_tasks: Vec::new(),
             mcp_knowledge: Default::default(),
             launched: Vec::new(),
@@ -516,6 +525,10 @@ impl Model {
                     if let Some(replaced) = u.replaced {
                         self.replaced = replaced;
                     }
+                    if let Some(rows) = u.root_shells {
+                        self.root_shells = rows;
+                        self.refresh_running_shells();
+                    }
                     if let Some(shells) = u.shells {
                         self.shells = shells;
                         self.refresh_running_shells();
@@ -556,7 +569,11 @@ impl Model {
                         self.earlier_version = self.earlier_version.wrapping_add(1);
                     }
                     self.generation = u.generation;
+                    let selected = self.agent != u.agent;
                     self.agent = u.agent;
+                    if selected {
+                        self.refresh_running_shells();
+                    }
                     self.session = u.session;
                     self.chat = u.chat;
                     self.revision += 1;
@@ -584,6 +601,11 @@ impl Model {
                 }
                 Event::ShellTail(..) => continue,
                 Event::Error(e) => {
+                    // A worker that keeps failing never settles the carried monitors: do not
+                    // hold sleep and the nudge on them for good.
+                    if e.is_some() {
+                        self.awaiting_monitors = false;
+                    }
                     self.error = e;
                     self.revision += 1;
                 }
@@ -772,6 +794,13 @@ impl Model {
         }
         self.running.shells = total;
         self.running.monitors = monitors;
+        // While a subagent is selected its rows are the child's: the root's running monitors,
+        // with the carried ones, are counted on their own (`goal::running_monitors`).
+        self.running.root_monitors = if self.agent.is_some() {
+            self.root_shells.iter().filter(|s| s.is_monitor() && self.shell_running(s)).count()
+        } else {
+            monitors
+        };
     }
 
     /// A shell with no end recorded runs only while the Claude Code that started it can still
@@ -831,6 +860,8 @@ struct Worker {
     chat: claude_switch_core::transcript::ChatInfo,
     refs: file_refs::FileRefs,
     shells: Vec<BackgroundShell>,
+    /// The root's rows as last sent while a subagent is selected.
+    root_shells: Vec<BackgroundShell>,
     monitor_expiry: Option<i64>,
     monitor_source: Option<crate::auto_handover::MonitorSource>,
     inherited_monitors: claude_switch_core::transcript::MonitorCarry,
@@ -1079,6 +1110,22 @@ impl Worker {
                 u.launched = Some(launched);
             }
         }
+        if self.child.is_some()
+            && (rebuild
+                || u.monitors_inherited
+                || lists.reset
+                || lists.background_changed
+                || !self.root_shells.is_empty())
+        {
+            let rows = root.background_shells_with_monitors(now_ms, &self.inherited_monitors);
+            if rebuild || self.root_shells != rows {
+                self.root_shells.clone_from(&rows);
+                u.root_shells = Some(rows);
+            }
+        } else if self.child.is_none() && !self.root_shells.is_empty() {
+            self.root_shells.clear();
+            u.root_shells = Some(Vec::new());
+        }
         // The runs' folders are read on every poll, so their rows are compared on every poll.
         let workflows = root.workflows();
         if rebuild || self.workflows != workflows {
@@ -1092,6 +1139,7 @@ impl Worker {
             || !u.items.is_empty()
             || !u.files.is_empty()
             || u.shells.is_some()
+            || u.root_shells.is_some()
             || u.mcp_tasks.is_some()
             || u.launched.is_some()
             || u.workflows.is_some()

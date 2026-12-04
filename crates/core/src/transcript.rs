@@ -449,6 +449,9 @@ impl Reader {
                 shells.push(row);
             }
         }
+        // As the Reader's own rows: running first, then newest first. A carried row's tool id
+        // comes from the earlier transcript, so among running rows it keeps its place by status.
+        shells.sort_by_key(|s| s.status != ShellStatus::Running);
         shells
     }
 
@@ -1378,7 +1381,7 @@ impl View {
                 let args = text.split_once("<command-args>").and_then(|(_, s)| s.split_once("</command-args>"));
                 let args = args.map_or("", |(a, _)| a.trim());
                 let line = [command.0.trim(), args].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-                if command.0 == "/rename" {
+                if command.0.trim() == "/rename" {
                     self.chat.rename_started(offset);
                 }
                 self.last_command = Some((offset, line));

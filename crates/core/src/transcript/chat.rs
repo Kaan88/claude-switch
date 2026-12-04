@@ -968,4 +968,68 @@ mod tests {
         );
         assert_eq!(reader.chat().pending, None, "finished rows never wait");
     }
+
+    #[test]
+    fn a_rename_is_confirmed_only_by_its_own_single_block_reply() {
+        use super::super::Reader;
+        const UUID: &str = "0b5c2a8e-1f3d-4c6b-9a7e-2d4f6a8b0c1e";
+        let check = |reply: Value, expect: bool, why: &str| {
+            let dir = crate::util::testing::TempDir::new("chat-rename");
+            let path = dir.0.join("chat.jsonl");
+            let mut file = std::fs::File::create(&path).unwrap();
+            let command = json!({"type":"user","message":{"content":
+                "<command-name> /rename </command-name><command-args>Next part</command-args>"}});
+            writeln!(file, "{command}").unwrap();
+            writeln!(file, "{reply}").unwrap();
+            drop(file);
+            let reader = Reader::open(&path, 8192).unwrap();
+            let chat = reader.chat();
+            let found = chat.first_rename_since(0);
+            assert_eq!(found.is_some(), expect, "{why}");
+            if let Some(r) = found {
+                assert_eq!((r.name, r.command, r.uuid), ("Next part", 0, UUID), "{why}");
+            }
+            assert!(chat.renames.contains_key(&0), "the command alone starts a rename ({why})");
+        };
+        let out = |text: &str| format!("<local-command-stdout>{text}</local-command-stdout>");
+        check(
+            json!({"type":"user","uuid":UUID,"message":{"content":out("Session renamed to: Next part")}}),
+            true,
+            "a plain reply, the command name untrimmed",
+        );
+        check(
+            json!({"type":"system","subtype":"local_command","uuid":UUID,"content":out("Session renamed to: Next part")}),
+            true,
+            "a system local_command record",
+        );
+        check(
+            json!({"type":"user","uuid":UUID,"message":{"content":out("Session renamed to: \u{1b}[1mNext part\u{1b}[22m")}}),
+            true,
+            "an ANSI-coloured reply",
+        );
+        check(
+            json!({"type":"user","uuid":UUID,"message":{"content":[
+                {"type":"text","text":out("Session renamed to: Next part")},
+                {"type":"text","text":"<bash-stdout>x</bash-stdout>"}
+            ]}}),
+            false,
+            "a two-block record",
+        );
+        check(
+            json!({"type":"user","uuid":UUID,"message":{"content":out("Session renamed to: Other")}}),
+            false,
+            "another name",
+        );
+        check(json!({"type":"user","message":{"content":out("Session renamed to: Next part")}}), false, "no uuid");
+    }
+
+    #[test]
+    fn rename_reply_compares_the_whole_stdout() {
+        let r = super::super::local::rename_reply;
+        assert!(r("  <local-command-stdout>Session renamed to: A b</local-command-stdout>\n", "A b"));
+        assert!(r("<local-command-stdout>\u{1b}[2mSession renamed to: A b\u{1b}[0m</local-command-stdout>", "A b"));
+        assert!(!r("<local-command-stdout>Session renamed to: A b c</local-command-stdout>", "A b"));
+        assert!(!r("<local-command-stderr>Session renamed to: A b</local-command-stderr>", "A b"));
+        assert!(!r("Session renamed to: A b", "A b"));
+    }
 }

@@ -435,7 +435,7 @@ impl AppState {
                         minutes == 0
                     } else {
                         matches!(g.status, claude_switch_core::goal::Status::Waiting(_))
-                            && !g.waiting_due(minutes, super::goal::monitor_may_wake(pane), now)
+                            && !g.waiting_due(minutes, super::goal::monitor_may_wake(pane), super::goal::wall_now(now))
                     }
                 })
             {

@@ -145,6 +145,22 @@ impl Tail {
         self.checkpoint.clear();
     }
 
+    /// As [`Tail::rewind_unread`], but from `at` (a byte before the cursor): a record cut there is
+    /// skipped, as when a tail opens at an offset.
+    pub(super) fn rewind_unread_to(&mut self, at: u64) -> io::Result<()> {
+        let at = at.min(self.cursor);
+        self.rewind_unread();
+        if at > 0 {
+            self.cursor = at;
+            self.pending_start = at;
+            self.history = History::at(at);
+            self.clipped = self.read(at - 1, 1)?
+                != b"
+";
+        }
+        Ok(())
+    }
+
     pub(super) fn read(&mut self, start: u64, len: u64) -> io::Result<Vec<u8>> {
         self.file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();

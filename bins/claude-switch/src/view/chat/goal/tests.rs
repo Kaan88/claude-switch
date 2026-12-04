@@ -143,10 +143,10 @@ fn a_goal_reminds_through_the_composer_after_each_ended_turn_and_counts() {
     turn(&mut f, 100, "One test fixed, three to go.");
     reminded(&mut f);
     let limit = f.app.config.chat.goal_nudges;
-    let shown = line(&goal(&mut f), limit, 30, 0);
+    let shown = line(&goal(&mut f), limit, 30, Watch::now(0));
     assert_eq!((shown.label.as_str(), shown.toggle, shown.tone), ("Goal · 2 of 5", Some("Pause"), Tone::Running));
     assert_eq!(shown.detail, GOAL);
-    assert_eq!(tab_tip(&goal(&mut f), limit, 30, 0), format!("Goal · 2 of 5 · {GOAL}"));
+    assert_eq!(tab_tip(&goal(&mut f), limit, 30, Watch::now(0)), format!("Goal · 2 of 5 · {GOAL}"));
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).status, Status::Met);
     assert_eq!(f.app.marks.goal(OLD), None);
-    let shown = line(&goal(&mut f), 5, 30, 0);
+    let shown = line(&goal(&mut f), 5, 30, Watch::now(0));
     assert_eq!((shown.label.as_str(), shown.toggle, shown.tone), ("Goal met", None, Tone::Met));
     assert!(!tick(&mut f, SECOND * 30) && f.writes().is_empty(), "nothing more, and it is not read back");
 
@@ -178,7 +178,7 @@ fn goal_met_and_goal_blocked_end_the_reminders_and_a_met_goal_is_forgotten_on_di
     let why = "the fixture server needs a password".to_owned();
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Blocked(why)));
     assert_eq!(f.app.marks.goal(OLD), Some(GOAL), "a blocked goal is kept: Resume takes it up");
-    let shown = line(&goal(&mut f), 5, 30, 0);
+    let shown = line(&goal(&mut f), 5, 30, Watch::now(0));
     assert_eq!((shown.label.as_str(), shown.toggle), ("Goal blocked", Some("Resume")));
     assert!(shown.detail.starts_with("Claude: the fixture server needs a password · "), "{}", shown.detail);
 }
@@ -195,7 +195,7 @@ fn the_limit_of_reminders_in_a_row_pauses_it_and_resume_starts_the_count_again()
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty(), "no third");
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::Limit));
-    assert_eq!(line(&goal(&mut f), 2, 30, 0).label, "Goal paused · 2 of 2");
+    assert_eq!(line(&goal(&mut f), 2, 30, Watch::now(0)).label, "Goal paused · 2 of 2");
     let id = f.tab().id;
     f.app.toggle_goal(id);
     reminded(&mut f);
@@ -233,7 +233,7 @@ fn a_message_of_the_users_own_leaves_it_running_and_a_stop_pauses_it_until_resum
     AppState::chat_stop(f.tab(), now);
     assert_eq!(f.writes(), [b"\x1b".to_vec()]);
     assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
-    assert_eq!(line(&goal(&mut f), 5, 30, 0).toggle, Some("Resume"));
+    assert_eq!(line(&goal(&mut f), 5, 30, Watch::now(0)).toggle, Some("Resume"));
     // A message does not take a paused goal up again; Resume does.
     prompt(&mut f, 450, "Now the loader.");
     answer(&mut f, 470, "Done.");
@@ -425,7 +425,7 @@ fn nothing_goes_while_a_card_a_draft_a_queued_send_or_terminal_typing_holds_the_
     assert!(tick(&mut f, SECOND));
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).hold, Some(WAIT_ANSWER));
-    assert!(line(&goal(&mut f), 5, 30, 0).detail.starts_with("waiting for your answer · "));
+    assert!(line(&goal(&mut f), 5, 30, Watch::now(0)).detail.starts_with("waiting for your answer · "));
     assert!(!tick(&mut f, SECOND * 600) && f.writes().is_empty(), "however long it waits");
     idle(&mut f);
     // A draft in the box is never replaced, and nothing is typed beside it.
@@ -951,7 +951,7 @@ fn with_nudges_off_a_long_shell_holds_the_goal_silently_and_never_pauses_it() {
     first_went(&mut f);
     shell_runs(&mut f);
     tick(&mut f, SECOND);
-    let held = line(&goal(&mut f), 5, 0, 0).detail;
+    let held = line(&goal(&mut f), 5, 0, Watch::now(0)).detail;
     assert_eq!(held, format!("waiting for background work to report · nudges off · {GOAL}"));
     tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
     tick(&mut f, goal::BACKGROUND_NUDGE_MAX * 3);
@@ -998,7 +998,7 @@ fn a_waiting_answer_while_a_shell_runs_keeps_the_nudges_going_on_their_schedule(
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
     // The line says when the next nudge goes; it goes 40 minutes after that turn, not 20.
     tick(&mut f, SECOND);
-    let detail = line(&goal(&mut f), 5, 30, 0).detail;
+    let detail = line(&goal(&mut f), 5, 30, Watch::now(0)).detail;
     assert!(detail.starts_with("Claude is waiting · nudge at "), "{detail}");
     tick(&mut f, goal::BACKGROUND_NUDGE_FIRST * 2 - SECOND * 3);
     assert!(f.writes().is_empty(), "not before the schedule");
@@ -1027,7 +1027,7 @@ fn a_shell_that_outlasts_the_wait_gets_a_nudge_and_the_next_one_waits_twice_as_l
     });
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
-    let held = line(&goal(&mut f), 5, 30, 0).detail;
+    let held = line(&goal(&mut f), 5, 30, Watch::now(0)).detail;
     assert!(held.starts_with("waiting for background work to report · nudge at "), "{held}");
     assert!(!held.contains("resume"), "{held}");
     tick(&mut f, goal::BACKGROUND_NUDGE_FIRST - SECOND * 2);
@@ -1231,8 +1231,15 @@ fn waiting_nudge_uses_the_goal_line_and_the_composers_echo_before_enter() {
     ends_with(&mut f, "GOAL STATUS: WAITING - CI on batch PR #210, about 40 minutes");
     let wait = goal(&mut f);
     let at = wait.waiting_deadline(30).unwrap();
-    assert_eq!(line(&wait, 5, 30, 0).detail, format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at)));
-    assert_eq!(line(&wait, 5, 0, 0).detail, format!("Claude is waiting · nudges off · {GOAL}"));
+    let today = Watch { wall: at, monitors: 0, awaiting: false };
+    assert_eq!(line(&wait, 5, 30, today).detail, format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at)));
+    assert_eq!(line(&wait, 5, 0, today).detail, format!("Claude is waiting · nudges off · {GOAL}"));
+    let carried = Watch { awaiting: true, ..today };
+    assert_eq!(
+        line(&wait, 5, 30, carried).detail,
+        format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at - 45 * 60 + 2 * 3600)),
+        "carried monitors still being read: the two-hour ceiling `due` uses"
+    );
     tick(&mut f, SECOND * (45 * 60 - 1));
     assert!(f.writes().is_empty());
     tick(&mut f, SECOND);
@@ -1283,13 +1290,13 @@ fn monitors_hold_only_the_waiting_check_and_the_echo_goes_at_two_hours() {
     let wait = goal(&mut f);
     let pane = f.tab().pane.as_mut().unwrap();
     assert_eq!(
-        line(&wait, 5, 30, running_monitors(pane)).detail,
+        line(&wait, 5, 30, Watch::of(Some(pane))).detail,
         format!("Claude is waiting · 2 monitors running · {GOAL}")
     );
     pane.model.shells[0].status = ShellStatus::Finished(None);
     pane.model.refresh_running_shells();
     assert_eq!(
-        line(&wait, 5, 30, running_monitors(pane)).detail,
+        line(&wait, 5, 30, Watch::of(Some(pane))).detail,
         format!("Claude is waiting · 1 monitor running · {GOAL}")
     );
     f.show(
@@ -1357,12 +1364,14 @@ fn a_waiting_goal_wakes_on_a_delivery_but_only_sends_after_the_turn_ends() {
     f.app.config.chat.goal_nudges = 1;
     set(&mut f);
     ends_with(&mut f, "GOAL STATUS: WAITING - the worker has not reported");
-    assert_eq!(line(&goal(&mut f), 1, 30, 0).label, "Goal · waiting");
+    assert_eq!(line(&goal(&mut f), 1, 30, Watch::now(0)).label, "Goal · waiting");
     assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
     assert!(f.tab().goal_watches(), "a hidden waiting tab observes its deliveries");
     prompt(&mut f, 160, "/model");
     f.tab().pane.as_mut().unwrap().model.chat.latest = Some((170, ChatPhase::EndTurn));
-    tick(&mut f, Duration::from_secs(1200));
+    // Nudges off, so that only the delivery can wake it however long it waits.
+    f.app.config.chat.goal_wait_minutes = 0;
+    tick(&mut f, Duration::from_secs(3 * 3600));
     assert!(matches!(goal(&mut f).status, Status::Waiting(_)) && f.writes().is_empty());
     let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
     info.delivery = Some(200);
@@ -3117,14 +3126,14 @@ fn a_new_goal_cancels_the_notice_and_a_status_line_after_the_end_changes_nothing
     turn(&mut f, 100, "Done.\n\nGOAL STATUS: MET");
     assert!(tick(&mut f, SECOND));
     // A later reply that still ends with a status line: nothing restarts, nothing shows.
-    let before = (goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30, 0).label);
+    let before = (goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30, Watch::now(0)).label);
     for (offset, text) in
         [(400, "GOAL STATUS: WAITING - for the build"), (600, "GOAL STATUS: BLOCKED - why"), (800, "GOAL STATUS: MET")]
     {
         user_turn(&mut f, offset, "and now?", text);
         tick(&mut f, SECOND * 5);
         assert!(f.writes().is_empty());
-        assert_eq!((goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30, 0).label), before);
+        assert_eq!((goal(&mut f).status, goal(&mut f).nudges, line(&goal(&mut f), 5, 30, Watch::now(0)).label), before);
     }
     // The same after the goal is cleared: no goal at all, and no tab state from the line.
     let id = f.tab().id;
@@ -4303,4 +4312,42 @@ fn a_record_written_during_the_reminders_echo_is_read_before_its_enter() {
     tick(&mut f, SECOND / 10);
     assert_eq!(f.writes(), [b"\r".to_vec()]);
     assert!(goal(&mut f).active());
+}
+
+#[test]
+fn a_due_waiting_nudge_held_by_a_draft_says_so_instead_of_a_past_time() {
+    let mut f = live();
+    set(&mut f);
+    ends_with(&mut f, "GOAL STATUS: WAITING - CI, about 10 minutes");
+    f.chat().editor.set("my own half-written message".into());
+    tick(&mut f, SECOND * 20 * 60);
+    assert!(f.writes().is_empty(), "the draft holds it");
+    let wait = goal(&mut f);
+    let detail = line(&wait, 5, 30, Watch::now(0)).detail;
+    assert!(detail.starts_with("Claude is waiting · nudge due, held: "), "{detail}");
+    f.chat().editor.set(String::new());
+    tick(&mut f, SECOND);
+    assert!(!f.writes().is_empty(), "it goes once the draft is gone");
+}
+
+#[test]
+fn a_nudge_time_names_the_day_when_it_is_not_today() {
+    use mdshared_app::fmt::Civil;
+    let day = |day: u8, weekday: u8| Civil { year: 2026, month: 12, day, hour: 4, minute: 19, second: 0, weekday };
+    assert_eq!(when(day(4, 4), day(4, 4), 0), "04:19");
+    assert_eq!(when(day(6, 6), day(4, 4), 2), "Sun 04:19");
+    assert_eq!(when(day(12, 5), day(4, 4), 8), "Dec 12 04:19");
+    assert_eq!(when(day(3, 3), day(4, 4), -1), "Dec 3 04:19", "a past day is no weekday ahead");
+}
+
+#[test]
+fn a_selected_subagent_does_not_hide_the_roots_running_monitor() {
+    let mut f = live();
+    add_monitor(&mut f, 1);
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.model.root_shells = std::mem::take(&mut pane.model.shells);
+    pane.model.agent = Some("agent-1".into());
+    pane.model.refresh_running_shells();
+    assert_eq!((pane.model.running.monitors, running_monitors(pane)), (0, 1));
+    assert!(monitor_may_wake(pane));
 }

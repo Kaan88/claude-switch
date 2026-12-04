@@ -1044,7 +1044,7 @@ impl AppState {
                             into_turn: wait.into_turn,
                         };
                         let end = goal.then(|| super::goal::transcript_mark(tab.pane.as_ref().unwrap()));
-                        let entered = submit_enter_kind(tab, input, false);
+                        let entered = submit_enter_kind(tab, input, false, now);
                         if let Some(paste) = wait.goal {
                             let chat = &mut tab.pane.as_mut().unwrap().chat;
                             if entered {
@@ -1202,6 +1202,7 @@ impl AppState {
                                 into_turn: false,
                             },
                             rename,
+                            now,
                         );
                         let chat = &mut tab.pane.as_mut().unwrap().chat;
                         let job_failed = !entered && chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
@@ -2426,10 +2427,11 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
 }
 
 fn submit_enter(tab: &mut Tab, input: EnterOnly) {
-    submit_enter_kind(tab, input, false);
+    submit_enter_kind(tab, input, false, Instant::now());
 }
 
-fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
+/// `now` is the tick's time: a rename's reply wait is measured against it (`settle_handover_rename`).
+fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant) -> bool {
     let (demo_text, command) = match &input.completion {
         Completion::Message(text) => (text.as_str(), None),
         Completion::Command { line, .. } => (line.as_str(), Some(line.as_str())),
@@ -2520,7 +2522,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool) -> bool {
                     && let Some(start) = chat.input_floor.filter(|&at| at != u64::MAX)
                 {
                     // watermark_input measured the verified transcript immediately BEFORE this Enter.
-                    chat.handover_rename = Some(super::rename::AwaitReply::new(request, generation, start));
+                    chat.handover_rename = Some(super::rename::AwaitReply::new(request, generation, start, now));
                 }
                 // Managed renames report only on the tab. Their owned stage guards other sends.
                 return true;

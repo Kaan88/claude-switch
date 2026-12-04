@@ -2427,13 +2427,25 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
   reason names a duration and the nudges about background work (its help: “Off: no nudges at all”).
   The goal line reads “Claude is waiting · nudge at 04:59” in local time, or “Claude is
-  waiting · nudges off”.
+  waiting · nudges off”. A time not today carries its weekday within the coming week (“nudge at
+  Sat 04:19”), else its date (“Dec 12 04:19”). Once due, while a draft, a dialog, a minimized
+  window or another gate hold holds it, the line says “Claude is waiting · nudge due, held:
+  <hold>” rather than a time already past. The due time and the “It is now” time come from the
+  wall clock read at that moment, not from an `Instant` counted since WAITING (which stops in
+  sleep and does not follow a stepped clock). A reason’s duration is read from “40 minutes”,
+  “40-minute”, “30+ min”, “1h30m” and “an hour”; a single-letter unit counts only in lower case
+  (“5 M rows” is no duration); a range (“5–10 minutes”) gives none, and the setting applies.
+  In Settings, 0 is Off too, and a value not taken shows the saved one again.
 
   A shell, subagent, MCP task, workflow or background agent holds the check for as long as it
   remains open; meanwhile the nudges about background work go on by their schedule (above), and
   the line reads “Claude is waiting · nudge at” their time. If it finishes without waking Claude,
   an overdue check goes at the next quiet opportunity. A running monitor changes the line to “Claude is waiting · 1 monitor running”
-  (or “2 monitors running”). It can wake Claude on its next event, so Switch defers the timed
+  (or “2 monitors running”), unless a shell or other open work also holds the check: then the
+  background line shows. Monitors are counted from the root conversation whatever is selected (a
+  subagent shown in Chat hides none), and while a carried transcript’s monitors are still being
+  read the line shows the two-hour time the check already uses; a reader that keeps failing
+  stops that wait at its error rather than holding sleep and the nudge for good. It can wake Claude on its next event, so Switch defers the timed
   check until the later of the ordinary deadline and two hours after the latest WAITING answer.
   A WAITING answer after a nudge starts its own two-hour window. The usual send gates still apply, including
   the Off setting and other open work. If the last monitor ends first, the ordinary nudge
@@ -3585,6 +3597,13 @@ which command record can belong to it. Chat looks for the exact command and its 
 local stdout `Session renamed to: <name>` in that session. Once the input clears, the tab
 can still show **Waiting for Claude Code's rename reply** while the transcript catches up.
 A refusal stays visible. Missing or ambiguous evidence leaves the divider without a name.
+These misses are safe and leave the command row visible: other input (a wheel, a goal reminder in
+the same pass) before the command record lands; a first Enter judged withdrawn and retried; a
+restart of Switch before the reply; the command and its reply split across history pages after a
+restart. A tab rename during the 30-second wait does not end it; only the handover's own request
+does. A rename restored from `terminal-tabs.json` after a crash between `/clear` and the first
+message has no completed handover to keep the confirmation in: a confirmed reply then finishes
+with no status rather than "did not confirm".
 Chat skips only the identified command bubble and output card in the root conversation. Session
 details still show them, and search and exports read the original transcript as before. Message
 times, rewind, and goal tracking continue to use the original item IDs.
@@ -5083,6 +5102,10 @@ Everything comes from files Claude Code already writes
   as running only when it started after the Claude Code shown (`Model::shell_running`); otherwise
   it is listed with the finished ones as "Not reported", with no Follow or Stop, and is left out of
   the shell count, the Shells page's redraws and the goal's hold (review of f21d7a2).
+  The heading over the rows that are not running reads "Finished", or "History" while any monitor
+  shown as running in the transcript has a parent Claude Code not yet verified (it may still run,
+  so "Finished" would be wrong for it). Carried monitors sort with the session's own rows:
+  running first.
 
 Every Details row opens its work from its name, the arrow still expanding it: a task jumps to the
 newest plan update, an agent opens its sidechain transcript (not the one being shown), a shell

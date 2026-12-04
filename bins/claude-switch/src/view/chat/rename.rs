@@ -58,14 +58,14 @@ pub(super) struct AwaitReply {
 }
 
 impl AwaitReply {
-    pub(super) fn new(request: &CliRename, generation: u64, start: u64) -> Self {
+    pub(super) fn new(request: &CliRename, generation: u64, start: u64, now: Instant) -> Self {
         Self {
             session: request.session.clone(),
             name: request.name.trim().to_owned(),
             generation,
             start,
             end: None,
-            until: Instant::now() + NOTICE_WATCH,
+            until: now + NOTICE_WATCH,
         }
     }
 
@@ -93,16 +93,17 @@ fn settle_handover_rename(tab: &mut Tab, marks: &mut Marks, now: Instant) -> boo
         return false; // The slash gate still owns the input.
     }
     let same = tab.session.as_deref() == Some(&wait.session) && pane.pinned_id() == Some(&wait.session);
-    let saved = same
-        && wait
-            .confirmed(&pane.model.chat)
-            .is_some_and(|r| marks.confirm_handover_rename(&wait.session, HandoverRename::Terminal(r)));
-    if !saved && same && now < wait.until && tab.term.ended.is_none() {
+    let confirmed = if same { wait.confirmed(&pane.model.chat) } else { None };
+    let saved = confirmed.is_some_and(|r| marks.confirm_handover_rename(&wait.session, HandoverRename::Terminal(r)));
+    let confirmed = confirmed.is_some();
+    if !confirmed && same && now < wait.until && tab.term.ended.is_none() {
         return false;
     }
     pane.chat.handover_rename = None;
-    if tab.cli_rename_status == Some(WAIT_REPLY) || saved {
-        tab.finish_cli_rename(now, (!saved && same).then_some(NO_REPLY));
+    // A confirmed reply with no completed handover to keep it in (a rename restored after a crash
+    // between /clear and the first message) still took: finish with no status.
+    if tab.cli_rename_status == Some(WAIT_REPLY) || confirmed {
+        tab.finish_cli_rename(now, (!confirmed && same).then_some(NO_REPLY));
     }
     saved
 }
@@ -257,7 +258,9 @@ impl AppState {
                 return false;
             }
             let result = chat.staging.result.take();
-            if !matches!(result, Some(CommandResult::Taken | CommandResult::Unknown)) {
+            // Only the handover's own request settles its reply wait: a tab rename during it must
+            // not clear it.
+            if rename.after_handover && !matches!(result, Some(CommandResult::Taken | CommandResult::Unknown)) {
                 chat.handover_rename = None;
             }
             let (next, status) = match result {
@@ -635,6 +638,48 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_confirmed_reply_with_no_completed_handover_finishes_quietly() {
+        use claude_switch_core::transcript::Reader;
+        use serde_json::json;
+        use std::io::Write;
+
+        const NEW: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        const NAME: &str = "Class-Compass";
+        let command = json!({"type":"user","message":{"content":"<command-name>/rename</command-name><command-args>Class-Compass</command-args>"}});
+        let reply = json!({"type":"user","uuid":"cccccccc-0000-4000-8000-000000000003","message":{"content":
+            "<local-command-stdout>Session renamed to: Class-Compass</local-command-stdout>"}});
+        let scratch = crate::testing::Scratch::created("handover-rename-restored");
+        let path = scratch.join(format!("{NEW}.jsonl"));
+        std::fs::write(&path, "").unwrap();
+        let mut f = live();
+        let tab = f.tab();
+        tab.session = Some(NEW.into());
+        tab.resume_id = tab.session.clone();
+        let pane = tab.pane.as_mut().unwrap();
+        pane.transcript_source = crate::view::model::Source::File(path.clone());
+        pane.verified_path = Some(path.clone());
+        // Restored from terminal-tabs.json: the marks never got the completed handover.
+        f.tab().cli_rename = Some(CliRename::after_handover(NEW, NAME));
+        assert!(tick(&mut f, SECOND));
+        input_holds(&mut f, &line(NAME));
+        tick(&mut f, SECOND / 10);
+        input_holds(&mut f, "");
+        tick(&mut f, SECOND);
+        assert_eq!(f.tab().cli_rename_status, Some(WAIT_REPLY));
+        let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(log, "{command}\n{reply}").unwrap();
+        let reader = Reader::open(&path, 65536).unwrap();
+        let pane = f.tab().pane.as_mut().unwrap();
+        pane.model.items = reader.items().map(|(id, item)| (id, item.clone())).collect();
+        pane.model.chat = reader.chat();
+        let now = f.now;
+        f.app.cli_rename_tick(now, true);
+        assert!(f.tab().pane.as_ref().unwrap().chat.handover_rename.is_none());
+        assert_eq!(f.tab().cli_rename_status, None, "the name took; nothing to keep it in");
+        assert!(f.app.marks.handover_rename(NEW).is_none());
+    }
+
     // The live input and adjacent status rows from screen reports 1795901921359, 1795902032054,
     // 1795909444877 and 1795913699040. Cursor, width, wraps and SGR are unchanged.
     const MDPLAY: &str = include_str!("question/fixtures/rename_mdplay_agents.ansi");

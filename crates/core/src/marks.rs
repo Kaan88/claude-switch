@@ -650,6 +650,42 @@ mod tests {
     use crate::util::testing::{TempDir, put};
 
     #[test]
+    fn a_handover_rename_with_missing_or_mistyped_fields_reads_as_none() {
+        let (new, old) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let mut m = Marks::default();
+        assert!(m.handover_rename(new).is_none(), "no handover at all");
+        assert!(m.set_parent(new, old));
+        m.complete_handover(new, old, Some(46));
+        assert!(m.handover_rename(new).is_none(), "no rename yet");
+        let base = json!({"name":"Next","command":10,"output":20,"block":0,"uuid":old});
+        let set = |m: &mut Marks, r: Value| m.data["sessions"][new]["completedHandover"]["rename"] = r;
+        set(&mut m, base.clone());
+        assert!(matches!(m.handover_rename(new),
+            Some(HandoverRename::Terminal(r)) if r.name == "Next" && r.command == 10 && r.reply.offset == 20));
+        for key in ["name", "command", "output", "block", "uuid"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            set(&mut m, missing);
+            assert!(m.handover_rename(new).is_none(), "missing {key}");
+            let mut wrong = base.clone();
+            wrong[key] = if key == "name" || key == "uuid" { json!(5) } else { json!("5") };
+            set(&mut m, wrong);
+            assert!(m.handover_rename(new).is_none(), "mistyped {key}");
+        }
+        let mut negative = base.clone();
+        negative["block"] = json!(-1);
+        set(&mut m, negative);
+        assert!(m.handover_rename(new).is_none(), "a negative block");
+        set(&mut m, json!({"name":"Next","requestId":"r1"}));
+        assert!(matches!(m.handover_rename(new), Some(HandoverRename::Stream { name: "Next", request_id: "r1" })));
+        set(&mut m, json!({"name":"Next","requestId":7}));
+        assert!(
+            m.handover_rename(new).is_none(),
+            "a mistyped request id falls to the terminal form, which lacks fields"
+        );
+    }
+
+    #[test]
     fn round_trip_preserves_unknowns_and_never_touches_transcripts() {
         let t = TempDir::new("marks");
         let roots = t.roots();

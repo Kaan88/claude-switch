@@ -145,14 +145,16 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
             return true;
         }
         (SET_GOAL_WAIT, Some(Value::Text(value))) => {
+            // 0 is Off too. Anything else not taken shows the saved value again.
             prefs.goal_wait_minutes = if value.trim().eq_ignore_ascii_case("off") {
                 0
-            } else if let Ok(n @ 1..=claude_switch_core::goal::MAX_WAIT_MINUTES) = value.trim().parse::<u8>() {
+            } else if let Ok(n @ 0..=claude_switch_core::goal::MAX_WAIT_MINUTES) = value.trim().parse::<u8>() {
                 n
             } else {
+                refresh(st);
                 return true;
             };
-            false
+            true
         }
         (SET_COMPACT_CHIP, Some(Value::Choice(i))) if i < COMPACT_CHOICES.len() => {
             prefs.compact_handover = i == 0;
@@ -349,9 +351,23 @@ mod tests {
     fn a_waiting_goals_delay_accepts_off_and_whole_minutes() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.dialog = Some(settings(&mut st, Some(CHAT)));
-        for (input, saved) in [("Off", 0), ("1", 1), ("240", 240), ("241", 240), ("", 240), ("17", 17)] {
+        let shown = |st: &AppState| {
+            let Some(Dialog::Settings(s)) = &st.dialog else { panic!("Settings must be open") };
+            s.form.value(SET_GOAL_WAIT)
+        };
+        for (input, saved, text) in [
+            ("Off", 0, "Off"),
+            ("1", 1, "1"),
+            ("240", 240, "240"),
+            ("241", 240, "240"),
+            ("", 240, "240"),
+            ("0", 0, "Off"),
+            ("17", 17, "17"),
+            ("x", 17, "17"),
+        ] {
             change(&mut st, SET_GOAL_WAIT, Value::Text(input.into()));
-            assert_eq!(st.config.chat.goal_wait_minutes, saved);
+            assert_eq!(st.config.chat.goal_wait_minutes, saved, "{input:?}");
+            assert_eq!(shown(&st), Some(Value::Text(text.into())), "{input:?} shows the saved value");
         }
     }
 

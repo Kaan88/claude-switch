@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_MINUTES: u8 = 30;
 pub const MAX_MINUTES: u8 = 240;
@@ -25,25 +25,69 @@ pub(super) fn is_prompt(text: &str) -> bool {
     clock(said) && clock(now) && !reason.is_empty()
 }
 
+/// Seconds in one `unit`: whole words in any case, single letters in lower case only (so
+/// "5 M rows" is no duration).
+fn unit_seconds(unit: &str) -> Option<u64> {
+    match unit {
+        "s" => return Some(1),
+        "m" => return Some(60),
+        "h" => return Some(3600),
+        _ => {}
+    }
+    match unit.to_ascii_lowercase().as_str() {
+        "sec" | "secs" | "second" | "seconds" => Some(1),
+        "min" | "mins" | "minute" | "minutes" => Some(60),
+        "hr" | "hrs" | "hour" | "hours" => Some(3600),
+        _ => None,
+    }
+}
+
+/// "1h30m", "2h15m30s": whole numbers each with a lower-case single-letter unit.
+fn compound(word: &str) -> Option<u64> {
+    let mut rest = word;
+    let mut total = 0u64;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let n = rest[..digits].parse::<u64>().ok()?;
+        let unit = rest[digits..].chars().next()?;
+        total = total.checked_add(n.checked_mul(unit_seconds(unit.encode_utf8(&mut [0; 4]))?)?)?;
+        rest = &rest[digits + unit.len_utf8()..];
+    }
+    Some(total)
+}
+
 /// The first positive whole number followed by an English time unit. Read whole tokens:
 /// an issue number, clock time, decimal, range or identifier never supplies a partial number.
+/// Also "40-minute", "30+ min", "1h30m" and "an hour".
 fn duration(reason: &str) -> Option<Duration> {
+    const TRAIL: [char; 7] = ['.', ',', ';', '!', '?', ')', ']'];
     let mut words = reason.split_whitespace().peekable();
     while let Some(word) = words.next() {
         let word = word.trim_start_matches(['~', '(', '[']);
+        if word.eq_ignore_ascii_case("a") || word.eq_ignore_ascii_case("an") {
+            let next = words.peek().copied().unwrap_or("").trim_end_matches(TRAIL);
+            if next.len() > 1
+                && let Some(seconds) = unit_seconds(next)
+            {
+                return Some(Duration::from_secs(seconds));
+            }
+            continue;
+        }
         let digits = word.bytes().take_while(u8::is_ascii_digit).count();
         let Ok(n @ 1..) = word[..digits].parse::<u32>() else { continue };
-        let unit = match &word[digits..] {
+        let attached = word[digits..].trim_end_matches(TRAIL);
+        if let Some(total @ 1..) = compound(word.trim_end_matches(TRAIL)).filter(|_| attached.len() > 1)
+            && attached.starts_with(|c: char| c.is_ascii_lowercase())
+        {
+            return Some(Duration::from_secs(total));
+        }
+        let attached = attached.strip_prefix(['-', '+']).filter(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+        let unit = match attached.unwrap_or(&word[digits..]) {
             "" => words.peek().copied().unwrap_or(""),
             attached => attached,
         }
-        .trim_end_matches(['.', ',', ';', '!', '?', ')', ']']);
-        let seconds = match unit.to_ascii_lowercase().as_str() {
-            "s" | "sec" | "secs" | "second" | "seconds" => 1,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
-            _ => continue,
-        };
+        .trim_end_matches(TRAIL);
+        let Some(seconds) = unit_seconds(unit) else { continue };
         return Some(Duration::from_secs(u64::from(n) * seconds));
     }
     None
@@ -53,16 +97,18 @@ fn duration(reason: &str) -> Option<Duration> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Waiting {
     reason: String,
-    observed: Instant,
     wall: i64,
     said: i64,
     fixed_delay: Option<Duration>,
     pub count: u8,
     staged_delay: Option<Duration>,
+    /// Due, at an idle input after the turn, but the send gate holds it (a draft, a dialog, a
+    /// minimized window): what holds it, for the goal's line.
+    pub held: Option<&'static str>,
 }
 
 impl Waiting {
-    pub fn new(reason: &str, now: Instant, wall: i64, said: Option<i64>, previous: Option<Self>) -> Self {
+    pub fn new(reason: &str, wall: i64, said: Option<i64>, previous: Option<Self>) -> Self {
         let hint = duration(reason).map(|d| d + GRACE);
         let said = said.unwrap_or(wall).min(wall);
         let (count, last_delay) = previous.map_or((0, None), |w| (w.count, w.staged_delay));
@@ -72,12 +118,12 @@ impl Waiting {
         };
         Self {
             reason: super::clean(reason).unwrap_or_else(|| "a result".into()),
-            observed: now,
             wall,
             said,
             fixed_delay,
             count,
             staged_delay: None,
+            held: None,
         }
     }
 
@@ -89,21 +135,22 @@ impl Waiting {
         self.said.saturating_add(self.delay(minutes).as_secs() as i64)
     }
 
-    fn wall_at(&self, now: Instant) -> i64 {
-        self.wall.saturating_add(now.saturating_duration_since(self.observed).as_secs() as i64)
+    /// The deadline a running monitor stretches to: the ordinary one, or two hours after WAITING.
+    pub fn monitored_deadline(&self, minutes: u8) -> i64 {
+        self.deadline(minutes).max(self.said.saturating_add(MONITOR_WAIT))
     }
 
-    pub fn due(&self, minutes: u8, monitored: bool, now: Instant) -> bool {
-        let ordinary = self.deadline(minutes);
-        let deadline = if monitored { ordinary.max(self.said.saturating_add(MONITOR_WAIT)) } else { ordinary };
-        minutes != 0 && self.wall_at(now) >= deadline
+    /// `wall` is the real wall clock now (Unix seconds), not one derived from an `Instant`, which
+    /// stops in sleep and does not follow a stepped clock.
+    pub fn due(&self, minutes: u8, monitored: bool, wall: i64) -> bool {
+        let deadline = if monitored { self.monitored_deadline(minutes) } else { self.deadline(minutes) };
+        minutes != 0 && wall >= deadline
     }
 
-    pub fn prepare(&mut self, minutes: u8, now: Instant, clock: impl Fn(i64) -> String) -> String {
+    pub fn prepare(&mut self, minutes: u8, wall: i64, clock: impl Fn(i64) -> String) -> String {
         let reason = &self.reason;
         let stop = if reason.ends_with(['.', '!', '?']) { "" } else { "." };
-        let text =
-            format!("{HEAD}{}{WAITING_FOR}{reason}{stop}{NOW}{}. {TAIL}", clock(self.said), clock(self.wall_at(now)));
+        let text = format!("{HEAD}{}{WAITING_FOR}{reason}{stop}{NOW}{}. {TAIL}", clock(self.said), clock(wall));
         self.staged_delay = Some(self.delay(minutes));
         text
     }
@@ -123,6 +170,14 @@ mod tests {
             ("90 seconds", 90),
             ("5 MINUTES, then 1 hour", 300),
             ("PR #210 in 30secs", 30),
+            ("a 40-minute build", 2400),
+            ("an hour", 3600),
+            ("about an hour.", 3600),
+            ("1h30m", 5400),
+            ("CI (1h30m)", 5400),
+            ("30+ min", 1800),
+            ("30+min", 1800),
+            ("5 m", 300),
         ] {
             assert_eq!(duration(reason), Some(Duration::from_secs(secs)), "{reason}");
         }
@@ -139,6 +194,11 @@ mod tests {
             "3 builds",
             "40 dakika",
             "one minute",
+            "5 M rows",
+            "2 H",
+            "a h",
+            "5–10 minutes",
+            "1h30x",
         ] {
             assert_eq!(duration(reason), None, "{reason}");
         }
@@ -146,11 +206,23 @@ mod tests {
 
     #[test]
     fn time_already_spent_waiting_counts_and_the_first_delay_can_exceed_two_hours() {
-        let now = Instant::now();
-        let waiting = Waiting::new("CI estimated 2h", now, 1000, Some(400), None);
+        let waiting = Waiting::new("CI estimated 2h", 1000, Some(400), None);
         assert_eq!(waiting.deadline(1), 400 + 125 * 60);
-        assert!(!waiting.due(1, false, now + Duration::from_secs(115 * 60 - 1)));
-        assert!(waiting.due(1, false, now + Duration::from_secs(115 * 60)));
-        assert_eq!(Waiting::new("CI", now, 1000, None, None).deadline(240), 1000 + 240 * 60);
+        assert!(!waiting.due(1, false, 1000 + 115 * 60 - 1));
+        assert!(waiting.due(1, false, 1000 + 115 * 60));
+        assert_eq!(Waiting::new("CI", 1000, None, None).deadline(240), 1000 + 240 * 60);
+    }
+
+    #[test]
+    fn the_due_time_and_the_said_now_follow_the_real_wall_clock() {
+        let mut waiting = Waiting::new("CI, about 10 minutes", 1000, None, None);
+        // A clock stepped forward (or a sleep an Instant did not count) makes it due at once.
+        assert!(!waiting.due(30, false, 1000 + 15 * 60 - 1));
+        assert!(waiting.due(30, false, 1000 + 15 * 60));
+        assert!(!waiting.due(30, true, 1000 + 15 * 60), "a monitor stretches it to two hours");
+        assert!(waiting.due(30, true, 1000 + 2 * 3600));
+        assert!(!waiting.due(0, false, i64::MAX), "off");
+        let text = waiting.prepare(30, 5000, |s| format!("<{s}>"));
+        assert!(text.contains("It is now <5000>."), "{text}");
     }
 }

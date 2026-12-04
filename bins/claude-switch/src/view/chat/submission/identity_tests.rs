@@ -721,6 +721,7 @@ fn clear_carries_a_monitor_into_shells_and_the_waiting_goal_until_a_report() {
     assert_eq!(goal.step(&facts, now), Step::Changed);
     assert_eq!(goal.status, claude_switch_core::goal::Status::Waiting(3));
     let ordinary = now + Duration::from_secs(30 * 60);
+    facts.wall += 30 * 60;
     assert_eq!(goal.step(&facts, ordinary), Step::Wait);
     let mut out = std::fs::OpenOptions::new().append(true).open(next).unwrap();
     writeln!(out, r#"{{"type":"system","subtype":"task_notification","task_id":"batch","status":"completed"}}"#)
