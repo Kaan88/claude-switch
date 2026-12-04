@@ -1096,6 +1096,11 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **In-place handovers leave the old session behind** (owner, 2026-12-05): after a handover that
+  continues in the same tab, the old session stays in the session list (and on disk) instead of
+  being deleted or hidden as handed over. Remove it, or mark it as replaced by the new one, the
+  same way a handover to a new tab does; keep the transcript the handover links to readable.
+
 - **Side panel misses background tasks** (owner's screenshot, 2026-12-04, 0.1.16): the terminal
   says "8 background tasks still running" (six workers `run` jobs, a background Bash watcher and
   more), yet the panel shows Tasks 0 and Agents 0 ("Nothing to show yet"), and only Shells 1/1.
