@@ -1020,6 +1020,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   assistant records, the `/model` local command output, the screen) and whether a new session's
   chip takes the model only once at start or only from the first assistant reply. Also check that
   the choice made in the picker before the first message reaches the session (and the chip) at all.
+- **Folder paths in Chat should be clickable** (owner, 2026-12-04): a path printed in the
+  conversation, e.g. `"C:\Users\kaank\Desktop\screenshot-tool\mockups\out\"` (quoted, ending in a
+  backslash), is not a link. Make Windows paths to folders clickable like file links (open the
+  folder in Explorer; Ctrl+click as for files), including quoted ones, ones with a trailing
+  backslash, `\\?\` and forward-slash forms, in messages and tool rows. Only paths that exist.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
