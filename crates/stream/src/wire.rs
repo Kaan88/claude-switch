@@ -70,10 +70,17 @@ pub enum Incoming {
     ApiRetry {
         attempt: u32,
     },
+    /// `rate_limit_event`: the reset (Unix seconds) when its status is `rejected` (the usage
+    /// limit stopped the run), `None` for any other status.
+    RateLimit {
+        rejected_until: Option<i64>,
+        /// `rateLimitType` (`five_hour`, `seven_day`, …).
+        kind: Option<String>,
+    },
     /// `system/local_command`: output of a local command such as `/context`.
     /// With the "Set model to …" line its output holds, if any.
     LocalCommand(Option<String>),
-    /// Lines that change nothing shown: `system/thinking_tokens`, `rate_limit_event`,
+    /// Lines that change nothing shown: `system/thinking_tokens`,
     /// `keep_alive`, `stream_event`, `system/hook_*`.
     Quiet,
     /// `control_request` `can_use_tool`: may this tool run? Waits for an answer.
@@ -116,6 +123,7 @@ impl Incoming {
             Incoming::TasksChanged => "system/background_tasks_changed".into(),
             Incoming::Task(t) => format!("system/{}", t.subtype),
             Incoming::ApiRetry { .. } => "system/api_retry".into(),
+            Incoming::RateLimit { .. } => "rate_limit_event".into(),
             Incoming::LocalCommand(_) => "system/local_command".into(),
             Incoming::Quiet => "quiet".into(),
             Incoming::Ask(_) => "control_request/can_use_tool".into(),
@@ -578,7 +586,14 @@ pub fn parse(line: &str) -> Incoming {
             None => Incoming::Malformed { name: kind.into(), why: "no request_id" },
         },
         "control_response" => control_response(&v),
-        "rate_limit_event" | "keep_alive" | "stream_event" | "tool_progress" => Incoming::Quiet,
+        "rate_limit_event" => {
+            let info = &v["rate_limit_info"];
+            let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+            let resets = info.get("resetsAt").and_then(Value::as_i64).filter(|&r| r > 0);
+            let kind = info.get("rateLimitType").and_then(Value::as_str).map(str::to_owned);
+            Incoming::RateLimit { rejected_until: if rejected { resets.or(Some(0)) } else { None }, kind }
+        }
+        "keep_alive" | "stream_event" | "tool_progress" => Incoming::Quiet,
         other => Incoming::Unknown { name: other.to_owned() },
     }
 }

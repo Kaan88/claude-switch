@@ -57,6 +57,10 @@ pub struct ChatPrefs {
     /// (`promptSuggestions`; owner, Q7: a setting, off by default). Shown under the empty box,
     /// never sent by itself. Written only when on.
     pub prompt_suggestions: bool,
+    /// Continue a session stopped on the usage limit once the limit resets
+    /// (`continueAfterLimit`; DESIGN.md, "Continue after a usage limit"). Off by default until a
+    /// real limit notice has been recorded. Written only when on.
+    pub continue_after_limit: bool,
 }
 
 /// How a folder is kept in [`ChatPrefs::trusted_folders`]: `/` separators, no trailing one,
@@ -94,6 +98,7 @@ impl Default for ChatPrefs {
             engine: None,
             trusted_folders: Vec::new(),
             prompt_suggestions: false,
+            continue_after_limit: false,
         }
     }
 }
@@ -155,6 +160,10 @@ impl ChatPrefs {
                 .take(MAX_TRUSTED)
                 .collect(),
             prompt_suggestions: v.get("promptSuggestions").and_then(Value::as_bool).unwrap_or(d.prompt_suggestions),
+            continue_after_limit: v
+                .get("continueAfterLimit")
+                .and_then(Value::as_bool)
+                .unwrap_or(d.continue_after_limit),
         }
     }
 
@@ -173,6 +182,9 @@ impl ChatPrefs {
         }
         if self.prompt_suggestions {
             v["promptSuggestions"] = json!(true);
+        }
+        if self.continue_after_limit {
+            v["continueAfterLimit"] = json!(true);
         }
         v
     }
@@ -336,6 +348,15 @@ mod tests {
         let on = ChatPrefs::read(&json!({"promptSuggestions": true}));
         assert!(on.prompt_suggestions);
         assert_eq!(on.json()["promptSuggestions"], true);
+        assert_eq!(ChatPrefs::read(&on.json()), on);
+    }
+
+    #[test]
+    fn continue_after_the_limit_is_off_unless_turned_on_and_written_only_when_on() {
+        assert!(!ChatPrefs::default().continue_after_limit);
+        assert!(ChatPrefs::default().json().get("continueAfterLimit").is_none());
+        let on = ChatPrefs::read(&json!({"continueAfterLimit": true}));
+        assert!(on.continue_after_limit);
         assert_eq!(ChatPrefs::read(&on.json()), on);
     }
 

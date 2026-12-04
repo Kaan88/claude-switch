@@ -92,11 +92,7 @@ fn unknown_types_and_fields_are_ignored() {
 
 #[test]
 fn quiet_lines_wake_nothing() {
-    for line in [
-        r#"{"type":"system","subtype":"thinking_tokens","n":5}"#,
-        r#"{"type":"rate_limit_event","rate_limit_info":{}}"#,
-        r#"{"type":"keep_alive"}"#,
-    ] {
+    for line in [r#"{"type":"system","subtype":"thinking_tokens","n":5}"#, r#"{"type":"keep_alive"}"#] {
         assert_eq!(parse(line), Incoming::Quiet, "{line}");
     }
 }
@@ -599,4 +595,24 @@ fn the_mcp_launch_matcher_agrees_with_the_transcript_readers() {
         );
     }
     assert!(super::is_mcp_start_result(&blocks[0]) && !super::is_mcp_start_result(&blocks[2]));
+}
+
+#[test]
+fn a_rate_limit_event_names_the_reset_only_when_the_limit_stopped_the_run() {
+    // As recorded with 2.1.333: allowed.
+    let allowed = include_str!("../../fixtures/2.1.333/agent.jsonl")
+        .lines()
+        .find(|line| line.contains("rate_limit_event"))
+        .unwrap();
+    assert_eq!(parse(allowed), Incoming::RateLimit { rejected_until: None, kind: Some("seven_day".to_owned()) });
+    let empty = r#"{"type":"rate_limit_event","rate_limit_info":{}}"#;
+    assert_eq!(parse(empty), Incoming::RateLimit { rejected_until: None, kind: None });
+    // Not recorded: the documented `rejected` status.
+    let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796774400,"rateLimitType":"five_hour"}}"#;
+    assert_eq!(
+        parse(rejected),
+        Incoming::RateLimit { rejected_until: Some(1_796_774_400), kind: Some("five_hour".to_owned()) }
+    );
+    let no_time = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#;
+    assert_eq!(parse(no_time), Incoming::RateLimit { rejected_until: Some(0), kind: None });
 }

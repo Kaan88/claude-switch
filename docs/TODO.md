@@ -188,6 +188,13 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Continue after a limit** (done 2026-12-04 on `s-limit`, behind Settings › Chat › "Continue
+  after the usage limit", off by default): a terminal or JSON tab stopped on the usage limit
+  continues by itself two minutes after the reset when Claude Code's own continue is off and the
+  stop was seen before its reset (a stop first read later offers Continue); a running goal's
+  reminders wait and then are the continue; Cancel, and no second continue when the limit hits
+  again with nothing done, both kept per session in marks. DESIGN.md, "Continue after a usage
+  limit". Not checked against a recorded limit notice.
 - **"Open in JSON mode" on the handover dialog** (done 2026-12-04 on `s-handover`): New session's
   one-off box on the Compact and open review (Alt+J), shown only on the terminal engine, off each
   time, quiet with in place, ignored by In OpenCode; a new tab's handover then opens as a one-off
@@ -1083,11 +1090,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
-  limit, the session (and a running goal) should be able to carry on by itself once the limit
-  resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
-  "resume at reset" offer) and say what is missing. The owner confirmed (2026-12-04) that the
-  usage limit is meant.
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on

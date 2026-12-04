@@ -2783,6 +2783,68 @@ fn plan_with_text_and_no_answer_gives_the_line_back_and_sends_nothing() {
     assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
 }
 
+#[test]
+fn a_json_tab_stopped_on_the_usage_limit_continues_once_after_the_events_reset() {
+    use claude_switch_core::limit;
+    use claude_switch_core::transcript::{ChatPhase, Item, ItemId, ItemKind, NoticeKind};
+    use std::time::Duration;
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    app.config.chat.continue_after_limit = true;
+    let t = tab(&mut app);
+    t.session = Some(SID.into());
+    t.resume_id = Some(SID.into());
+    // Claude Code's own continue is not counted on in a JSON run (read, not set here).
+    let pane = t.pane.as_mut().unwrap();
+    pane.model.loaded = true;
+    if let Some(path) = pane.verified_transcript() {
+        let meta = std::fs::metadata(path).unwrap();
+        pane.model.chat.sample = Some((meta.len(), meta.modified().unwrap()));
+    }
+    // The run's event (the documented `rejected` status; not recorded) names the reset; the
+    // transcript's notice, written as it arrived, names none Switch can read.
+    let now = Instant::now();
+    let wall = crate::view::chat::goal::wall_now(now);
+    let real = (crate::list::now_ms() / 1000) as i64;
+    let resets = wall + 60;
+    fake.push(&format!(
+        r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{resets},"rateLimitType":"five_hour"}},"session_id":"{SID}"}}"#
+    ));
+    drain(&mut app);
+    let utc = mdshared_app::fmt::Civil::from_unix(real, 0);
+    let stamp = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second
+    );
+    let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
+    let notice = ItemKind::Notice { kind: NoticeKind::ApiError, text: "Claude usage limit reached".into() };
+    model.items.insert(ItemId { offset: 100, block: 0 }, Item { timestamp: Some(stamp), kind: notice });
+    model.chat.latest = Some((100, ChatPhase::EndTurn));
+    assert_eq!(crate::view::chat::limit_wait::stop(tab(&mut app)).and_then(|s| s.resets), Some(resets));
+    app.limit_tick(now, true);
+    assert!(says(&fake).is_empty(), "not before the reset");
+    // The window looks every 20 seconds (a longer gap reads as a wake from sleep).
+    let mut at = now;
+    while crate::view::chat::goal::wall_now(at) < resets + limit::GRACE {
+        at += Duration::from_secs(20);
+        app.limit_tick(at, true);
+    }
+    assert_eq!(says(&fake).into_iter().map(|(_, text)| text).collect::<Vec<_>>(), [limit::TEXT]);
+    // Its message is recorded: the stop is over, and nothing more goes, also past the time a
+    // continue that started no turn may go again.
+    let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
+    let prompt = ItemKind::Prompt { text: limit::TEXT.into(), pictures: Vec::new(), synthetic: false, queued: false };
+    model.items.insert(ItemId { offset: 200, block: 0 }, Item { timestamp: None, kind: prompt });
+    model.chat.prompt = Some(200);
+    for _ in 0..(limit::RETRY / 20 + 2) {
+        at += Duration::from_secs(20);
+        app.limit_tick(at, true);
+        if !says(&fake).is_empty() {
+            panic!("a second continue");
+        }
+    }
+}
+
 /// Review (M3): an automatic handover stopped because the JSON tab was busy waits before it is
 /// tried again while Claude Code is still busy, and goes on once it is at rest.
 #[test]

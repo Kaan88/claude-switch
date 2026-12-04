@@ -64,6 +64,8 @@ pub struct Tab {
     /// The last time the notice that the goal is over was sent alone, and how many times
     /// (`view::chat::goal`, `goal_over_send`).
     pub(crate) goal_over_tried: Option<(std::time::Instant, u8)>,
+    /// What Switch did about a usage limit the session stopped on (`view::chat::limit_wait`).
+    pub(crate) limit: claude_switch_core::limit::Tracker,
     /// How long the tab has sat idle, and what Switch did with its memory (`tab_memory`).
     pub memory: crate::tab_memory::Rest,
     pub color: [u8; 3],
@@ -314,6 +316,7 @@ impl Tabs {
             goal_sending: None,
             goal_over: Default::default(),
             goal_over_tried: None,
+            limit: Default::default(),
             memory: Default::default(),
             color,
             resume_id: session.clone(),

@@ -2626,6 +2626,91 @@ The tab has a small ring (the accent while it runs, grey otherwise) whose toolti
 line; the tab's menu has the same three entries. A tab with a running goal is read while hidden
 too: its transcript and its goal once a second (`goal::POLL`).
 
+## Continue after a usage limit
+
+What existed (2026-12-04): Claude Code's own `autoContinueAtUsageLimit` (Settings › Claude Code ›
+Advanced, on by default for claude.ai plans) waits for the reset and records an
+`auto_continuation` turn, which Switch already reads as a turn nobody typed (it wakes a waiting
+goal, see "A goal kept by Switch"). The limit's API error notice closes the turn
+(`turn_closed`), and the usage popup and warnings read the OAuth usage endpoint. Missing were: a
+terminal tab with that setting off, or a JSON (`-p`) run, where nothing carries on; a goal, which
+sent its next reminder straight into the limit (each counting toward its reminder limit); any
+line saying when the session goes on, or a way to stop it; and the JSON run's `rate_limit_event`,
+which was read as a quiet line.
+
+Built (`claude_switch_core::limit`, `view/chat/limit_wait.rs`), behind Settings › Chat ›
+"Continue after the usage limit" (`continueAfterLimit`), **off by default** until a real limit
+notice has been recorded and checked; off, nothing is shown, held or sent:
+
+- **The stop** is read afresh on each look, never stored: the main conversation's newest item,
+  other notices skipped, is an API error notice whose text is the usage limit (`is_limit_text`:
+  "limit reached", "hit your … limit", "usage limit", "resets"; "You've used 90% of …" and
+  "approaching" are warnings, not a stop), and no prompt or delivery started a turn after it
+  (Claude Code's own continuation writes an `isMeta` record that shows no item, but moves
+  `delivery`). A subagent's conversation being open shows no stop.
+- **The reset** comes from a JSON run's newest `rate_limit_event` with status `rejected`
+  (`resetsAt`; kept with its `rateLimitType` and arrival time, and used only when it arrived
+  within five minutes of the notice's own timestamp), else from the notice's text: the older form
+  `…|<unix seconds>` (or milliseconds), or "resets 3pm", "resets 3:30pm", "reset at 3 pm",
+  "resets 15:00", "resets Dec 8, 9am". A clock time needs the notice's own timestamp (without it
+  the reset is unknown); it is the next such time after the notice, except that a time at most
+  15 minutes before the notice means today (written just after the reset). The clock time is the
+  machine's local time for that date (its daylight-saving rules, not today's offset): Claude Code
+  writes the user's zone ("(local time)" or its IANA name, normally the machine's), and Switch has
+  no zone database to convert another zone; "UTC" is honoured. A reset Switch cannot read sends
+  nothing: the row says to continue by hand.
+- **Claude Code's own continue first.** Its `autoContinueAtUsageLimit` is read for the tab
+  every 30 seconds while a stop is shown, in Claude Code's order: the machine's
+  `managed-settings.json`, the project's `.claude/settings.local.json` and `.claude/settings.json`,
+  then the account's `settings.json`; the first that sets it decides, and none means on (Claude
+  Code's default: its description says it waits for the reset and continues, and that with it off
+  the limit dialog offers the wait as a choice). On: Switch sends nothing and shows "Claude Code
+  continues by itself after …"; if no turn has started ten minutes after the reset
+  (`CLAUDE_CODE_FALLBACK`), Claude Code did not continue, and the row offers **Continue** and a
+  running goal's reminder may go. A JSON tab does not count on it (see JSON-MODE.md). Off:
+  Switch's continue goes at the reset plus two minutes (`GRACE`).
+- **A wake from sleep** adds two minutes: between two looks the wall clock ran more than 30
+  seconds further than a clock that stops while the computer sleeps (Windows'
+  `QueryUnbiasedInterruptTime`). Looks far apart while awake are no wake: the window looks only
+  when the next step is due.
+- **Only a stop this run saw before its reset goes by itself.** A stop first read already past its
+  reset (a restart, an old session opened) shows "Reset" with a **Continue** button and sends
+  nothing until pressed. The same holds for a further try of a continue kept from an earlier run:
+  only this run's own unanswered continue is tried again by itself.
+- **The continue** is "Your usage limit has reset. Continue the task you were working on."
+  (Claude Code's own wording), sent as Switch's own paste through the same gate as a goal's
+  reminder: the newest records read (`current_sample`), never over a draft, recent typing in the
+  terminal, a card or menu (the rate-limit menu Chat copies into a card holds it until answered),
+  a queued send, a handover, a dialog over the window, and only with the session at rest; Enter
+  only on its echo. In a JSON tab it is one message (`say_text`). A hidden tab is read once a
+  second while a continue is pending or its turn runs (the window wakes for it), so a stop and
+  Claude Code's own continuation are seen there too.
+- **A running goal**: its reminders are held while the stop waits ("waiting for the usage limit
+  to reset"), or for good when it cannot continue ("stopped on the usage limit"). Once due,
+  Switch sends nothing of its own, the row says "Reset · the goal's reminder goes next", and the
+  goal's reminder is the continue; it is counted as one only once it went in (Enter taken, or the
+  JSON message written), also when its prompt record was read first, so a reminder held by a
+  draft counts nothing. A stop that offers Continue does not hold the goal.
+- **No loop**: each stop is continued from at most three times, three minutes apart, and only
+  while no turn has started (`RETRY`, `TRIES`). If the limit stops the session again with no
+  answer or tool call since Switch's continue, nothing more is sent ("Hit again right after the
+  continue"); a stop after Claude did work is a new stop.
+- **Kept per session** in marks (`usageLimit`: the cancelled stop, the stop continued from, its
+  time and tries), so a restart neither forgets a cancel nor continues a stop again after the
+  limit hit right back. A cancel or continue made before the tab knew its session is that
+  session's.
+- **Shown** in Chat's row over the toolbar, in place of the goal's: "Usage limit · Continues by
+  itself at 15:02" with **Cancel** (also after a continue while it may still go again), which
+  drops the continue for that stop only; and in the tab's tooltip in either layout. The button's
+  click is decided by the row as it was painted: a click on the limit's button never pauses or
+  resumes the goal.
+
+Not verified live: no limit notice or `rejected` event was recorded (running into a limit costs a
+paid session), and whether Claude Code's own continue works in a JSON (`-p`) run is not known
+(Switch does not count on it there). The forms are the documented and
+field-reported ones; a recording should be added to the core's tests when one occurs, and only
+then should the setting be considered for on by default.
+
 ## Pictures into the CLI
 
 Ctrl+V, Ctrl+Shift+V and the palette's Paste send clipboard text using the terminal's usual paste

@@ -328,6 +328,14 @@ impl AppState {
         if self.cli_rename_waiting() || self.in_place_waiting() {
             cx.wake_at(now + SUBMISSION_POLL);
         }
+        // A usage limit's continue: before the goal, whose reminder it holds or releases.
+        let (limit_changed, limit_next) = self.limit_tick(now, window_allows_writes);
+        if limit_changed {
+            cx.request_redraw_all();
+        }
+        if let Some(at) = limit_next {
+            cx.wake_at(at);
+        }
         // After the rename and the handover, which both go before a goal's reminder. At the
         // goal's own pace, not on every tick (a look reads the transcript and the account's
         // settings), except while a reminder or a cleared goal's notice is on its way.
@@ -403,7 +411,9 @@ impl AppState {
             let notice = tab.watches_rename_notice(now);
             // A running or waiting goal reads a hidden tab's turn end and gate once a second, as
             // does the rollover's ask for the agent's note.
-            let goal = tab.goal_watches() || tab.rollover_watches();
+            let goal = tab.goal_watches()
+                || tab.rollover_watches()
+                || super::limit_wait::watches(tab, self.config.chat.continue_after_limit);
             if !shown && !work && !notice && !goal {
                 continue;
             }
@@ -948,11 +958,15 @@ impl AppState {
                 return;
             }
             Control::Model | Control::Effort => return self.chat_choice_menu(control),
-            Control::Goal => return self.goal_menu(),
-            Control::GoalToggle => {
-                if let Some(id) = self.tabs.active {
-                    self.toggle_goal(id);
+            Control::Goal => {
+                // The row shows the usage limit's line in place of a missing goal's.
+                if self.tabs.shown().is_some_and(|t| t.goal.is_some()) {
+                    self.goal_menu();
                 }
+                return;
+            }
+            Control::GoalToggle => {
+                self.goal_row_click();
                 return self.arm_chat_tick(cx);
             }
             Control::Question(super::question::Hit::CopyPreview) => {
