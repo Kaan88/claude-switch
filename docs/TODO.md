@@ -1096,6 +1096,10 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Lower default rollover point** (owner, 2026-12-04): 40% of a 1M window (about 400k tokens) is
+  too late; the owner set 25% (about 250k) by hand. Make the default lower, or let it be set in
+  tokens rather than a percentage, since agents in their own sessions keep the main context small.
+
 - **Goal ignores agents' answers and pauses** (owner, 2026-12-04, happens constantly): while
   background agents run, the goal sends its 20-minute "has waited for background work" nudge; the
   session answers with `GOAL STATUS: WAITING - ...` again and again. When an agent then reports
