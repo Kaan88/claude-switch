@@ -197,6 +197,30 @@ fn the_same_process_moving_to_another_session_is_followed() {
     assert_eq!(pane.model.error.as_deref(), Some(crate::view::SESSION_CHANGED));
 }
 
+/// Owner, 2026-12-04: after an in-place handover (the tab following `/clear`'s new session) the
+/// Details panel was often closed, as the new session had nothing to list yet. It stays open on
+/// the same tab; a panel that was closed stays closed and is not made a choice.
+#[test]
+fn following_a_new_session_keeps_the_details_panel_as_it_was() {
+    use crate::view::chat::Side;
+    let mut f = Fixture::new("follow-panel", |root| model::Source::File(handover_transcript(root, root, A)));
+    let root = f.root.clone();
+    f.transcript(A, &root);
+    assert!(f.tab().apply_live_identity(Some(A)));
+    let chat = f.chat();
+    chat.side_hidden = false;
+    chat.side = Side::Files;
+    assert!(f.tab().apply_live_identity(Some(B)));
+    let chat = f.chat();
+    assert_eq!((chat.side_choice, chat.side_picked, chat.side), (Some(true), true, Side::Files));
+    // Closed (and never chosen): it opens by itself again when the new session has a list.
+    chat.side_hidden = true;
+    chat.side_choice = None;
+    f.transcript(C, &root);
+    f.tab().apply_live_identity(Some(C));
+    assert_eq!(f.chat().side_choice, None);
+}
+
 #[test]
 fn a_followed_transcript_needs_a_prompt_written_after_the_follow() {
     let mut chat = Chat::default();

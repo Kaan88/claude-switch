@@ -1015,6 +1015,18 @@ impl Chat {
         self.call_over = None;
         self.watermark_input(info, Some(end));
         self.next_floor = Some(end);
+        self.keep_side();
+    }
+
+    /// The Details panel stays as the user left it when the tab follows another session (an
+    /// in-place handover's `/clear`): open on the same tab, rather than closed because the new
+    /// session has nothing to list yet (owner, 2026-12-04). A panel the user never chose to open
+    /// or close is held open only when it showed.
+    pub(super) fn keep_side(&mut self) {
+        if !self.side_hidden {
+            self.side_choice = Some(true);
+            self.side_picked = true;
+        }
     }
 
     /// As `react`, and when the terminal opens for a question Chat cannot answer (Claude Code may

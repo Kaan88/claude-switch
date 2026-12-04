@@ -199,6 +199,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **An in-place handover keeps the Details panel open** (done 2026-12-04 on `s-handover`): the
+  panel opens by itself while the session has something to list, and the tab following `/clear`'s
+  new, empty session closed it. Following another session now holds an open panel open on the same
+  tab (`Chat::keep_side`), and the sections the user folded stay folded across the new transcript.
 - **A stopped automatic handover no longer also opens the handover dialog** (done 2026-12-04 on
   `s-handover`): a JSON tab's in-place handover stopped because Claude Code was not at rest set the
   tab to ask with the dialog, which opened at the next poll over the card. It now keeps the saved
@@ -1060,10 +1064,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   tab; with in place chosen it is quiet ("new tab only"), and In OpenCode ignores it. With it on,
   the handover's new tab is a one-off JSON tab, not remembered. Check whether the Review handover
   window that opens after a background handover shares the same Open path and should get it too.
-- **An in-place handover tends to close the Details panel.** After a handover continues in place,
-  the session's Details panel is often closed. It should stay as the user left it (open, on the
-  same view) while the tab follows the new session. Find what closes it: the session change after
-  `/clear`, the tab following the new id, or the layout switch to Chat.
 - **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
   limit, the session (and a running goal) should be able to carry on by itself once the limit
   resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
