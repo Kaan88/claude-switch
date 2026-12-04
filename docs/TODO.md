@@ -1096,6 +1096,13 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
+  this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
+  (`-p` stream-json) with none of them, not even deferred, so a JSON tab cannot publish an
+  artifact. Find why (claude.ai connectors or that server not started for `-p`; the binary has
+  `ENABLE_CLAUDEAI_MCP_SERVERS`) and make JSON tabs get the same MCP servers as a terminal tab, or
+  say so in Chat. The logged requests are in the session's scratchpad (`reqdiff`), private.
+
 - **Fable review before tagging 0.1.16** (owner, 2026-12-04: later): one review of
   `ae42cab3..main` aimed at what no Fable review saw: the fix commits made after the first reviews
   of fu-updates, fu-json, fu-chat, s-handover and s-chat (the folder link's "explore" verb among
