@@ -52,6 +52,16 @@ fn roots_and_shares_keep_their_meaning() {
     assert_eq!(clean(Path::new("C:/")), PathBuf::from(r"C:\"));
     assert_eq!(clean(Path::new(r"\\?\UNC\server\share\x\")), PathBuf::from(r"\\server\share\x"));
     assert_eq!(clean(Path::new(r"\\server\share\x")), PathBuf::from(r"\\server\share\x"));
+    // As Windows reads them: `..` resolved, a name's trailing dots and spaces dropped.
+    assert_eq!(clean(Path::new(r"C:\w\x\..\y")), PathBuf::from(r"C:\w\y"));
+    assert_eq!(clean(Path::new(r"C:\w\y. .")), PathBuf::from(r"C:\w\y"));
+    // Stripped of the verbatim prefix, a drive or share path is read the same way.
+    assert_eq!(clean(Path::new(r"\\?\C:\w\y.")), PathBuf::from(r"C:\w\y"));
+    assert_eq!(clean(Path::new(r"\\?\UNC\server\share\x\..\y")), PathBuf::from(r"\\server\share\y"));
+    // A volume GUID path has no spelling without its prefix (stripped, it would be relative).
+    let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-000000000000}\w";
+    assert_eq!(clean(Path::new(&format!(r"{volume}\"))), PathBuf::from(volume));
+    assert!(clean(Path::new(volume)).is_absolute());
     let root = &state(&[("e:/", 1)]).recent_folders()[0];
     assert_eq!((root.name.as_str(), root.parent.as_str()), (r"e:\", ""));
 }

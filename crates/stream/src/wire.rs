@@ -323,6 +323,8 @@ pub struct Reply {
     pub request_id: String,
     /// The `response` object, or the error text.
     pub result: Result<Value, String>,
+    /// An error reply's `error_code` (`auto_mode_settings`: Auto is off in the settings).
+    pub error_code: Option<String>,
 }
 
 /// A line to the CLI's stdin.
@@ -582,7 +584,8 @@ fn system(v: &Value) -> Incoming {
             backgrounded: v.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
             task_id: text(v, "task_id"),
             task_type: text(v, "task_type"),
-            status: text(v, "status"),
+            // `task_updated` carries its status in `patch` (fixture `background`).
+            status: text(v, "status").or_else(|| v.get("patch").and_then(|p| text(p, "status"))),
         }),
         "" => Incoming::Malformed { name: "system".into(), why: "no subtype" },
         s => Incoming::Unknown { name: format!("system/{s}") },
@@ -708,7 +711,8 @@ fn control_response(v: &Value) -> Incoming {
         Some("success") => Ok(response.get("response").cloned().unwrap_or(Value::Null)),
         _ => Err(text(&response, "error").unwrap_or_else(|| "error".into())),
     };
-    Incoming::Reply(Reply { request_id, result })
+    let error_code = if result.is_err() { text(&response, "error_code") } else { None };
+    Incoming::Reply(Reply { request_id, result, error_code })
 }
 
 /// One line, without its newline. Text is sent as given: nothing trimmed, nothing added.

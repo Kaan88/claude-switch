@@ -32,7 +32,68 @@ fn auto_mode_follows_the_recorded_status_and_stays_in_plan_when_disabled() {
         assert!(events.iter().any(|e| matches!(e, Event::Replied { what: AUTO_MODE, ok: reply, .. } if *reply == ok)));
         assert_eq!(session.mode.as_deref(), Some(mode));
         assert_eq!(session.auto_mode_refused, !ok);
+        // `get_settings` already said so: the chip could skip Auto without the refusal.
+        assert_eq!(session.auto_mode_disabled, !ok);
+        assert_eq!(session.skips_auto(), !ok);
     }
+}
+
+#[test]
+fn a_clear_forgets_a_refused_auto_but_another_refusal_never_sets_it() {
+    let mut s = ready("s1");
+    let now = t0();
+    for (code, skips) in [("", false), (r#","error_code":"auto_mode_settings""#, true)] {
+        s.request(Request::SetPermissionMode { mode: "auto".into() }, now);
+        let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+        s.feed(
+            parse(&format!(
+                r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{request_id}","error":"no"{code}}}}}"#
+            )),
+            now,
+        );
+        assert_eq!(s.skips_auto(), skips);
+    }
+    s.feed(parse(r#"{"type":"conversation_reset","trigger":"clear","session_id":"s1"}"#), now);
+    assert_eq!(s.hold(), Some(Hold::Resetting));
+    s.feed(parse(&init("s2", &[])), now);
+    assert_eq!(s.session(), Some("s2"));
+    assert!(!s.skips_auto(), "a new session asks again");
+}
+
+#[test]
+fn a_final_task_update_ends_background_work_without_its_notification() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/2.1.333/background.jsonl");
+    let text = std::fs::read_to_string(&path).expect("fixture");
+    let stdin = std::fs::read_to_string(path.with_extension("").with_extension("stdin.jsonl")).unwrap();
+    let full = crate::compat::replay(&text, &stdin, None);
+    assert_eq!(full.session.background_hold(), None);
+    // Without the notifications, the shell's `task_updated` (`patch.status: completed`) ends it.
+    let text: String = text
+        .lines()
+        .filter(|l| !l.contains(r#""task_notification""#))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    assert!(text.contains(r#""task_updated""#));
+    let r = crate::compat::replay(&text, &stdin, None);
+    assert_eq!(r.session.background_hold(), None);
+    // Without the updates either, it is still open.
+    let text: String = text
+        .lines()
+        .filter(|l| !l.contains(r#""task_updated""#))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    let r = crate::compat::replay(&text, &stdin, None);
+    assert_eq!(r.session.background_hold(), Some("a background shell runs"));
 }
 
 #[test]
@@ -870,4 +931,37 @@ fn switchs_own_messages_are_never_given_back() {
     s.say("u3".into(), Content::Text("typed".into()), t0()).unwrap();
     assert_eq!(s.take_held(), ["typed"]);
     assert!(s.sent().is_empty());
+}
+
+#[test]
+fn a_handover_rename_is_confirmed_only_for_the_session_it_was_for() {
+    let ok = |id: &str| {
+        parse(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{}}}}}}"#
+        ))
+    };
+    let renamed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::HandoverRenamed(_)));
+    let ask = |s: &mut Session| {
+        s.rename_for_handover("s1", "Name", t0());
+        let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+        request_id
+    };
+    let reset = r#"{"type":"conversation_reset","trigger":"clear","session_id":"s1"}"#;
+    // At rest: confirmed.
+    let mut s = ready("s1");
+    let id = ask(&mut s);
+    assert!(renamed(&s.feed(ok(&id), t0())));
+    // A success reply while the session resets: not confirmed.
+    let mut s = ready("s1");
+    let id = ask(&mut s);
+    s.feed(parse(reset), t0());
+    assert_eq!(s.hold(), Some(Hold::Resetting));
+    assert!(!renamed(&s.feed(ok(&id), t0())));
+    // After the reset moved to another session: not confirmed for the old one.
+    let mut s = ready("s1");
+    let id = ask(&mut s);
+    s.feed(parse(reset), t0());
+    s.feed(parse(&init("c", &[])), t0());
+    assert_eq!(s.session(), Some("c"));
+    assert!(!renamed(&s.feed(ok(&id), t0())));
 }

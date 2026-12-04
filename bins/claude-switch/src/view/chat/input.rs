@@ -382,10 +382,15 @@ impl AppState {
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
             if let Some(pane) = &mut tab.pane
-                && pane.chat.layout_notice.is_some_and(|(_, until)| now >= until)
+                && let Some((_, until)) = pane.chat.layout_notice.as_mut()
             {
-                pane.chat.layout_notice = None;
-                redraw |= shown;
+                if now >= *until {
+                    pane.chat.layout_notice = None;
+                    redraw |= shown;
+                } else if shown && *until > now + crate::stream_tab::LAYOUT_NOTICE {
+                    // Set while hidden: its time starts now that it is seen.
+                    *until = now + crate::stream_tab::LAYOUT_NOTICE;
+                }
             }
             if tab.stream.is_some() {
                 // A stream tab has no screen to read and no terminal to write: `drain_stream_tabs`.

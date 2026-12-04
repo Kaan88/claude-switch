@@ -682,7 +682,10 @@ impl Details {
                             if expanded {
                                 let body = cached.body.get_or_init(|| {
                                     let text = super::extra::mcp_text(task, f.model.mcp_running(task));
-                                    TextLayout::new(&text, palette, scale, width, BODY_SIZE, None, false)
+                                    // Muted, as the shell and workflow details (`Line::Detail`)
+                                    // and this body before it became one layout: facts, not prose.
+                                    let muted = Palette { text: palette.muted, ..*palette };
+                                    TextLayout::new(&text, &muted, scale, width, BODY_SIZE, None, false)
                                 });
                                 let top = out.height;
                                 out.push(body.height() + 10.0, Line::McpBody(i));

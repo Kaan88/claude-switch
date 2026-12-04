@@ -29,6 +29,14 @@ use std::time::{Duration, Instant};
 
 /// How long a clean end may take before what is left is ended (docs/JSON-MODE.md, "Ending").
 pub const LEAVE_WAIT: Duration = Duration::from_secs(8);
+/// How often a tab whose turn is over looks again while its terminal switch waits.
+pub const SWITCH_WAIT_STEP: Duration = Duration::from_secs(5);
+/// A waiting switch of the shown tab holds while a key came this recently.
+pub const SWITCH_TYPING: Duration = Duration::from_secs(3);
+/// How long a layout notice shows.
+pub const LAYOUT_NOTICE: Duration = Duration::from_secs(4);
+/// A hidden tab's layout notice: kept until the tab is shown, then [`LAYOUT_NOTICE`].
+pub const HIDDEN_NOTICE: Duration = Duration::from_secs(24 * 3600);
 /// After the process is gone, how long the window waits for the reader to hand over the last
 /// lines it wrote before taking the end (a program it started can hold stdout open for ever).
 pub const EXIT_DRAIN: Duration = Duration::from_secs(2);
@@ -324,7 +332,12 @@ impl StreamTab {
             // A request left unanswered keeps Claude Code from leaving (Stage 0): deny them.
             let declined = self.session.decline_on_close();
             self.flush();
-            if declined && let Some(path) = closed_request(self.closed_requests.as_deref(), self.session.session()) {
+            // After an identity loss the session the request came from is not known: no marker
+            // under the tab's own id, which would never be shown.
+            if declined
+                && !self.session.identity_lost()
+                && let Some(path) = closed_request(self.closed_requests.as_deref(), self.session.session())
+            {
                 let saved = std::fs::create_dir_all(path.parent().expect("marker directory"))
                     .and_then(|_| std::fs::File::create_new(path));
                 if let Err(e) = saved
@@ -443,10 +456,38 @@ fn closed_request(dir: Option<&Path>, session: Option<&str>) -> Option<PathBuf> 
     Some(dir?.join(id))
 }
 
+/// A closed-request marker older than this is dropped at the first start of a run: its session
+/// was not opened again in that time.
+const CLOSED_REQUEST_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Drops the markers in `dir` last written before `now - CLOSED_REQUEST_KEEP`.
+fn prune_closed_requests(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > CLOSED_REQUEST_KEEP));
+        if old && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl AppState {
     fn closed_requests(&self) -> Option<PathBuf> {
         let crate::source::Source::Real(roots) = &self.source else { return None };
-        Some(roots.config_file().with_file_name("closed-requests"))
+        let dir = roots.config_file().with_file_name("closed-requests");
+        static PRUNED: std::sync::Once = std::sync::Once::new();
+        PRUNED.call_once(|| prune_closed_requests(&dir, std::time::SystemTime::now()));
+        Some(dir)
+    }
+
+    /// A deleted session's closed-request marker goes with it.
+    pub(crate) fn forget_closed_request(&self, session: &str) {
+        if let Some(path) = closed_request(self.closed_requests().as_deref(), Some(session)) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub(crate) fn show_closed_request(&mut self, id: u64) {
@@ -725,7 +766,7 @@ impl AppState {
         if stop_turn(tab, why).is_some()
             && let Some(pane) = &tab.pane
         {
-            return crate::view::chat::goal::background_hold(pane)
+            return crate::view::chat::goal::backgrounded_hold(pane)
                 .or_else(|| tab.auto.goal_background(pane.verified_transcript(), pane.chat.awaiting_transcript))
                 .or(Some(why));
         }
@@ -763,8 +804,12 @@ impl AppState {
     }
 
     fn layout_notice(&mut self, id: u64, why: &'static str, terminal: bool, now: Instant) {
+        // A hidden tab (a waiting switch given up) keeps it until shown: its four seconds start
+        // then (`progress_chat_tabs`).
+        let shown = self.tabs.active == Some(id);
         if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.pane.as_mut()) {
-            pane.chat.layout_notice = Some((not_moved(why, terminal), now + Duration::from_secs(4)));
+            let until = if shown { now + LAYOUT_NOTICE } else { now + HIDDEN_NOTICE };
+            pane.chat.layout_notice = Some((not_moved(why, terminal), until));
         }
     }
 
@@ -900,6 +945,11 @@ impl AppState {
                     st.closed_requests = closed_requests;
                     st.begin(link, now);
                 }
+                // A version refusal is about the process that was refused, not this one: until
+                // its Ready it would hide the end notice and keep the old words (review, 2026-12-04).
+                if let Some(pane) = tab.pane.as_mut() {
+                    pane.chat.clear_json_refusal();
+                }
                 self.show_closed_request(id);
                 true
             }
@@ -1006,6 +1056,11 @@ impl AppState {
             st.next_check = Some(now + Duration::from_secs(1));
             let shown = Some(tab.id) == active;
             let result = crate::view::chat::stream::drain(tab, now, shown, attended && shown, &self.cc_update);
+            // A switch waiting for background work after the turn: its end comes as news, so
+            // the transcript is looked at less often (review, 2026-12-04).
+            if let Some(st) = tab.stream.as_mut().filter(|st| st.switch_when_idle && st.session.at_rest()) {
+                st.next_check = Some(now + SWITCH_WAIT_STEP);
+            }
             redraw |= result.redraw;
             renamed |= result.record_rename(&mut self.marks);
             drained.push(tab.id);
@@ -1019,13 +1074,27 @@ impl AppState {
         redraw |= self.stream_identity(now, &drained);
         for id in drained {
             // The open question loses its Stop button if background work started.
-            if matches!(&self.dialog, Some(Dialog::Confirm { then: Pending::SwitchTerminal { tab, turn: Some(_) }, .. }) if *tab == id)
-                && let Some(why) = self.terminal_hold(id, now)
-                && self.tabs.get(id).and_then(|t| stop_turn(t, why)).is_none()
+            if let Some(Dialog::Confirm { then: Pending::SwitchTerminal { tab, turn }, text, .. }) = &self.dialog
+                && *tab == id
             {
-                self.dialog = None;
-                self.offer_terminal_switch(id, why, now);
-                redraw = true;
+                let (turn, text) = (*turn, text.clone());
+                match self.terminal_hold(id, now) {
+                    // Nothing holds it any more (the turn ended while the dialog was open): the
+                    // switch it was asked for happens, and the dialog that said "not yet" goes.
+                    None => {
+                        self.dialog = None;
+                        self.try_terminal_switch(id, now);
+                        redraw = true;
+                    }
+                    Some(why) => {
+                        let stop = self.tabs.get(id).and_then(|t| stop_turn(t, why));
+                        if stop.is_some() != turn.is_some() || !text.contains(why) {
+                            self.dialog = None;
+                            self.offer_terminal_switch(id, why, now);
+                            redraw = true;
+                        }
+                    }
+                }
             }
             if let Some(tab) = self.tabs.get_mut(id)
                 && let Some(st) = tab.stream.as_ref().filter(|st| st.switch_when_idle)
@@ -1034,7 +1103,12 @@ impl AppState {
                     self.rebuild_view();
                     redraw = true;
                 }
-                redraw |= self.try_terminal_switch(id, now) && Some(id) == active;
+                // Not under the user's fingers: the shown tab moves once typing has paused.
+                let typing = Some(id) == active
+                    && self.typing.last_key.is_some_and(|at| now.saturating_duration_since(at) < SWITCH_TYPING);
+                if !typing {
+                    redraw |= self.try_terminal_switch(id, now) && Some(id) == active;
+                }
             }
         }
         redraw
@@ -1289,6 +1363,19 @@ not_moved!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_closed_request_markers_are_pruned_and_new_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("cs-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "").unwrap();
+        let now = std::time::SystemTime::now();
+        prune_closed_requests(&dir, now);
+        assert!(dir.join("a").exists(), "new: kept");
+        prune_closed_requests(&dir, now + CLOSED_REQUEST_KEEP + Duration::from_secs(60));
+        assert!(!dir.join("a").exists(), "older than the keep: dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn derived_from_reads_whole_lines_and_both_spellings() {

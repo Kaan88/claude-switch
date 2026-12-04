@@ -31,7 +31,7 @@ fn drain(app: &mut AppState) {
 }
 
 fn drain_at(app: &mut AppState, now: Instant) {
-    super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
+    let _ = super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
 }
 
 /// The id of the initialize request the session wrote.
@@ -563,6 +563,26 @@ fn a_hidden_stream_tab_redraws_for_the_list_title_then_the_live_title() {
 }
 
 #[test]
+fn an_explicit_rename_beats_the_live_title() {
+    let (mut app, fake) = stream_app();
+    let id = tab(&mut app).id;
+    let mut listed = crate::demo::scan(&app.config).sessions.remove(0);
+    listed.id = SID.into();
+    app.by_id.insert(SID.into(), app.sessions.len());
+    app.sessions.push(listed);
+    tab(&mut app).session = Some(SID.into());
+    tab(&mut app).resume_id = Some(SID.into());
+    let now = Instant::now();
+    fake.push(r#"{"type":"session_title_changed","title":"Live title"}"#);
+    app.drain_stream_tabs(now);
+    assert_eq!(crate::attention::tab_name(&app, app.tabs.get(id).unwrap()), "Live title");
+    app.rename_tab(now, id, "Mine");
+    fake.push(r#"{"type":"session_title_changed","title":"Another live title"}"#);
+    app.drain_stream_tabs(now);
+    assert_eq!(crate::attention::tab_name(&app, app.tabs.get(id).unwrap()), "Mine");
+}
+
+#[test]
 fn the_setting_off_or_the_demo_never_opens_a_stream_tab() {
     let mut app = super::super::tests::demo();
     let l = claude_switch_core::Launch {
@@ -621,6 +641,38 @@ fn closing_with_a_pending_request_explains_the_denial_on_the_next_open() {
     );
     let (mut later, _) = open();
     assert_ne!(tab(&mut later).pane.as_ref().unwrap().chat.error, tab(&mut next).pane.as_ref().unwrap().chat.error);
+}
+
+#[test]
+fn another_session_never_shows_a_closed_request_notice_and_a_lost_identity_files_none() {
+    let scratch = crate::testing::Scratch::created("cs-closed-request-other");
+    let roots = claude_switch_core::Roots { home: scratch.to_owned(), appdata: scratch.to_owned() };
+    let other = "00000000-0000-4000-8000-0000000000bb";
+    let open = |session: &str| {
+        let (mut app, id, fake) = waiting_app(&scratch);
+        app.source = crate::source::Source::Real(roots.clone());
+        tab(&mut app).resume_id = Some(session.into());
+        app.config.chat.trust(&scratch);
+        assert!(app.start_stream_tab(id, Instant::now()));
+        (app, fake)
+    };
+    let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}"#;
+    let (mut app, fake) = open(SID);
+    fake.push(ask);
+    drain(&mut app);
+    drop(app);
+    let (mut next, _) = open(other);
+    assert_eq!(tab(&mut next).pane.as_ref().unwrap().chat.error, None, "the marker is the other session's");
+    let (mut back, _) = open(SID);
+    assert!(tab(&mut back).pane.as_ref().unwrap().chat.error.is_some(), "still there for its own session");
+    // A tab that lost its identity files no marker under its own id.
+    let (mut app, fake) = open(SID);
+    fake.push(ask);
+    drain(&mut app);
+    tab(&mut app).stream.as_mut().unwrap().session.lose_identity();
+    drop(app);
+    let (mut again, _) = open(SID);
+    assert_eq!(tab(&mut again).pane.as_ref().unwrap().chat.error, None);
 }
 
 #[test]
@@ -735,6 +787,7 @@ fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mo
     assert!(fake.was_left(), "the clean end: stdin closed");
     let carry = app.tabs.get(id).unwrap().memory.asleep().map(|a| (a.carry.clone(), a.moving));
     assert_eq!(carry, Some((vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()], false)));
+    assert!(app.tabs.get(id).unwrap().memory.asleep().unwrap().json, "its chip offers no terminal drawer");
     app.drain_stream_tabs(now);
     assert_eq!(app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.error, None, "sleeping is not an end");
     app.finish_leaving(now);
@@ -773,6 +826,172 @@ fn enter_waits_for_rest_and_moves_the_requested_tab_even_if_hidden() {
     let t = app.tabs.get(id).unwrap();
     assert!(fake.was_left() && t.memory.asleep().unwrap().moving);
     assert!(!t.pane.as_ref().unwrap().chat.enabled && app.tabs.active.is_none());
+}
+
+#[test]
+fn the_dialog_goes_and_the_switch_happens_when_the_turn_ends_while_it_is_open() {
+    let (mut app, fake, id) = switch_during_turn();
+    end_turn(&fake);
+    app.drain_stream_tabs(Instant::now());
+    assert!(app.dialog.is_none(), "no stale \"a turn runs\" and Stop");
+    assert!(fake.was_left() && app.tabs.get(id).unwrap().memory.asleep().unwrap().moving);
+}
+
+#[test]
+fn a_waiting_switch_holds_while_the_user_types_and_backs_off_after_the_turn() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    app.typing.last_key = Some(now);
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(!fake.was_left(), "not while keys come");
+    let next = app.tabs.get(id).unwrap().stream.as_ref().unwrap().next_check.unwrap();
+    assert_eq!(next, now + crate::stream_tab::SWITCH_WAIT_STEP, "the turn is over: looked at less often");
+    app.drain_stream_tabs(next);
+    assert!(fake.was_left(), "typing paused: it moves");
+}
+
+#[test]
+fn a_move_that_waits_for_the_process_says_so_on_the_tab() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    // Background work keeps it running after stdin closed.
+    fake.hang();
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(fake.was_left());
+    let text = |app: &AppState| {
+        let t = app.tabs.get(id).unwrap();
+        (0..t.term.screen.rows()).map(|row| t.term.screen.row_text(row)).collect::<Vec<_>>().join("")
+    };
+    app.finish_leaving(now);
+    assert!(!text(&app).contains("background work"));
+    app.finish_leaving(now + crate::stream_tab::LEAVE_WAIT);
+    assert!(text(&app).contains("Closing the tab ends it"), "{}", text(&app));
+}
+
+#[test]
+fn a_switch_given_up_in_a_hidden_tab_keeps_its_notice_until_shown() {
+    let (mut app, _, id) = resting_app();
+    let now = Instant::now();
+    tab(&mut app).stream.as_mut().unwrap().session.lose_identity();
+    tab(&mut app).stream.as_mut().unwrap().switch_when_idle = true;
+    app.tabs.active = None;
+    app.drain_stream_tabs(now);
+    let until = app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.layout_notice.unwrap().1;
+    assert!(until > now + std::time::Duration::from_secs(3600), "kept while hidden");
+    app.tabs.active = Some(id);
+    let later = now + std::time::Duration::from_secs(60);
+    app.progress_chat_tabs(later, true);
+    let until = app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.layout_notice.unwrap().1;
+    assert_eq!(until, later + crate::stream_tab::LAYOUT_NOTICE, "its time starts when shown");
+}
+
+#[test]
+fn a_foreground_subagent_keeps_stop_in_the_dialog_and_a_backgrounded_one_takes_it_out() {
+    use crate::view::agent_status::Listed;
+    use claude_switch_core::transcript::{ItemId, LaunchKind, Launched, Subagent};
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
+    model.agents = vec![Subagent { id: "agent-1".into(), ..Subagent::default() }];
+    model.listed.insert("agent-1".into(), Listed::Running);
+    // The turn's own Task: a Stop ends it with the turn.
+    app.dialog = None;
+    app.set_chat_layout(false);
+    assert!(
+        matches!(
+            &app.dialog,
+            Some(crate::dialogs::Dialog::Confirm {
+                then: crate::dialogs::Pending::SwitchTerminal { turn: Some(_), .. },
+                ..
+            })
+        ),
+        "Stop offered"
+    );
+    // Moved to the background: a Stop of the turn would not end it.
+    tab(&mut app).pane.as_mut().unwrap().model.launched.push(Launched {
+        at: ItemId { offset: 0, block: 0 },
+        id: "agent-1".into(),
+        kind: LaunchKind::Agent,
+        open: true,
+        workflow: None,
+        start_ms: None,
+        end: None,
+    });
+    fake.push(r#"{"type":"system","subtype":"status","status":null}"#);
+    app.drain_stream_tabs(now);
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { text, then: crate::dialogs::Pending::SwitchTerminal { turn: None, .. }, .. }) if text.contains("a subagent runs")),
+        "Stop gone"
+    );
+    let _ = id;
+}
+
+#[test]
+fn a_new_process_started_in_the_tab_drops_the_old_version_refusal() {
+    let (mut app, id, fake) = waiting_app(&std::env::temp_dir());
+    app.config.chat.trust(&std::env::temp_dir());
+    assert!(app.start_stream_tab(id, Instant::now()));
+    let init = |fake: &Fake| {
+        fake.take_sent()
+            .into_iter()
+            .find_map(|o| match o {
+                Outgoing::Request { request_id, body: Request::Initialize } => Some(request_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let request = init(&fake);
+    fake.push(&format!(
+        r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{request}","response":{{"claude_code_version":"9.9.9"}}}}}}"#
+    ));
+    drain(&mut app);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.json_refusal.is_some());
+    // The tab starts again (a new process, as after Send on a waiting tab).
+    let spawn = claude_switch_stream::child::Spawn::default();
+    tab(&mut app).stream = Some(StreamTab::waiting(spawn, std::env::temp_dir(), Some(SID.into()), None));
+    assert!(app.start_stream_tab(id, Instant::now()));
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));
+}
+
+#[test]
+fn escape_in_the_switch_dialog_forgets_the_switch() {
+    let (mut app, fake, _) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::key(&mut app, now, &mdshared_ui::keys::KeyName::Escape, Default::default(), None);
+    assert!(app.dialog.is_none());
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.enabled && !fake.was_left());
+}
+
+#[test]
+fn a_request_still_pending_at_turn_end_goes_with_the_turn_and_the_switch_follows() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    fake.push(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}}"#);
+    app.drain_stream_tabs(now);
+    assert!(!fake.was_left(), "a card waits for its answer");
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    // The turn's result ends its unanswered request: nothing waits any more.
+    let st = app.tabs.get(id).unwrap().stream.as_ref();
+    assert!(st.is_none_or(|st| st.session.ask("r1").is_none()));
+    assert!(fake.was_left());
+}
+
+#[test]
+fn a_waiting_switch_blocks_idle_sleep() {
+    let (mut app, fake, id) = resting_app();
+    let now = Instant::now();
+    tab(&mut app).stream.as_mut().unwrap().switch_when_idle = true;
+    app.tabs.active = None;
+    app.sleep_tab(id, now);
+    assert!(!fake.was_left() && app.tabs.get(id).unwrap().memory.asleep().is_none());
 }
 
 #[test]
@@ -1015,21 +1234,31 @@ fn the_mode_chip_cycles_through_auto_and_shows_only_what_the_stream_reports() {
 }
 
 #[test]
-fn a_refused_mode_leaves_the_chip_as_reported_and_only_a_refused_auto_is_skipped() {
+fn a_refused_mode_leaves_the_chip_as_reported_and_only_a_settings_refusal_skips_auto() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
-    for (current, next, notice) in [("acceptEdits", "plan", MODE_REFUSED), ("plan", "auto", AUTO_REFUSED)] {
+    let refuse = |fake: &Fake, id: &str, code: &str| {
+        fake.push(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"mode unavailable"{code}}}}}"#
+        ));
+    };
+    for (current, next, notice, code) in [
+        ("acceptEdits", "plan", MODE_REFUSED, ""),
+        // Refused by the model, not the settings: Auto stays in the cycle.
+        ("plan", "auto", AUTO_REFUSED_NOW, ""),
+        ("plan", "auto", AUTO_REFUSED, r#","error_code":"auto_mode_settings""#),
+    ] {
         report_mode(&mut app, &fake, current);
         let id = click_mode(&mut app, &fake, next);
-        fake.push(&format!(
-            r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"mode unavailable"}}}}"#
-        ));
+        refuse(&fake, &id, code);
         drain(&mut app);
         let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
         assert_eq!(chat.error, Some(notice));
         assert_eq!(chat.mode_shown, mode_label(Some(current)));
     }
+    // The next change clears the earlier refusal's notice before it is asked.
     let id = click_mode(&mut app, &fake, "default");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, None);
     reply(&mut app, &fake, &id, r#"{"mode":"default"}"#);
     report_mode(&mut app, &fake, "default");
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Default");
@@ -1049,6 +1278,24 @@ fn a_tab_rename_is_a_request_not_a_typed_command() {
     assert!(app.cli_rename_tick(now, true));
     take_rename_request(&fake, "Parser work");
     assert!(app.tabs.get(id).unwrap().cli_rename.is_none(), "done: the stream's title change follows");
+}
+
+#[test]
+fn a_tab_rename_for_a_session_the_process_does_not_run_finishes_with_a_reason() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let other = "00000000-0000-4000-8000-0000000000cc";
+    let t = tab(&mut app);
+    t.session = Some(other.into());
+    t.cli_rename = Some(crate::tabs::CliRename::new(other, "Parser work"));
+    let id = t.id;
+    app.cli_rename_tick(Instant::now(), true);
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.cli_rename.is_none(), "not left checking");
+    assert_eq!(t.cli_rename_status, Some(super::super::rename::OTHER_SESSION));
+    assert!(
+        !fake.take_sent().iter().any(|o| matches!(o, Outgoing::Request { body: Request::RenameSession { .. }, .. }))
+    );
 }
 
 fn take_rename_request(fake: &Fake, name: &str) -> String {
