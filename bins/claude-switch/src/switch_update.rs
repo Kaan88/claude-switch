@@ -146,8 +146,9 @@ fn record_version(files: &Files, version: &Version) {
     }
 }
 
-/// Inno's `MajorVersion` and `MinorVersion` beside `DisplayVersion` (the toolkit writes only
-/// that one): each updated where the installer wrote it, never added.
+/// Inno's `MajorVersion` and `MinorVersion` (and the standard `VersionMajor` and `VersionMinor`)
+/// beside `DisplayVersion` (the toolkit writes only that one): each updated where the installer
+/// wrote it, never added.
 #[cfg(windows)]
 fn record_major_minor(version: &Version) {
     use windows_sys::Win32::System::Registry::{
@@ -155,7 +156,13 @@ fn record_major_minor(version: &Version) {
     };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
     let key = wide(&UNINSTALL["HKCU\\".len()..]);
-    for (name, number) in [("MajorVersion", version.major), ("MinorVersion", version.minor)] {
+    let pairs = [
+        ("MajorVersion", version.major),
+        ("MinorVersion", version.minor),
+        ("VersionMajor", version.major),
+        ("VersionMinor", version.minor),
+    ];
+    for (name, number) in pairs {
         let Ok(number) = u32::try_from(number) else { continue };
         let name = wide(name);
         let mut old = 0u32;
@@ -203,6 +210,9 @@ pub(crate) fn restart_command(target: &std::path::Path, forced_dark: Option<bool
 
 /// Beside Switch's settings: the version whose install failed last, why and when, so the next
 /// automatic checks do not download it and fail the same way again.
+/// What the Settings row says of an http address at the start (only https is read).
+const HTTP_BASE: &str = "Claude Switch updates are read only from an https address.";
+
 const FAILED_FILE: &str = "claude-switch-update-failed.json";
 /// How long an automatic check leaves a version whose install failed alone.
 const RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -390,6 +400,10 @@ impl AppState {
         // A folder address (Claude Code's list from a local copy) has no app manifest over
         // https: the automatic check leaves it alone without a word at every start.
         if startup && !quietly_checkable(&base) {
+            // An http address is likely a typing slip: the Settings row says so, quietly.
+            if base.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://")) {
+                self.switch_update.feedback = Some(HTTP_BASE.into());
+            }
             return;
         }
         let Some(installation) = self.switch_update.installation.clone() else {
@@ -653,6 +667,12 @@ mod tests {
         state.check_switch_update(true);
         assert!(matches!(state.switch_update.phase, Phase::Idle), "nothing read, nothing said");
         assert!(state.switch_update.feedback.is_none() && state.info.is_none());
+        // An http address: still not read, but the Settings row says why.
+        state.config.updates.base = "http://mirror.example/cs".into();
+        state.check_switch_update(true);
+        assert!(matches!(state.switch_update.phase, Phase::Idle));
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(HTTP_BASE));
+        assert!(state.info.is_none());
     }
 
     #[test]
