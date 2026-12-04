@@ -1104,6 +1104,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   needs sign-in); remove, add and turn off per account or for all; offer `alwaysLoad: false` per
   server (its tools then load only when needed: tool search); list claude.ai connectors read-only
   with where to turn them off. Write through `claude mcp` where it can, not by editing the files.
+  Also a switch per account and per tab, "Artifacts tools in this tab": off starts the tab without
+  the claude-artifacts connector. Measured 2026-12-04 (2.1.336, Haiku, logged requests): 7 of its
+  tools always load in full, about 4,600 tokens a request, forced by the server itself, so
+  `ENABLE_TOOL_SEARCH` does not defer them (the other 34 are already names only). Off loses
+  artifact publishing in that tab; find the narrowest supported way (`--disallowedTools` for those
+  tools, or the connector setting) and check it with one logged run.
 
 - **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
   this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
