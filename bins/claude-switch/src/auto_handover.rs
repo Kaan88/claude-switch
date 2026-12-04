@@ -34,6 +34,10 @@ const TAIL: usize = 512 * 1024;
 const BACKGROUND_SCAN: Duration = Duration::from_secs(3);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(120);
 const JOB_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// The longest wait between summaries rebuilt because jobs keep reporting: the delay doubles from
+/// [`JOB_RETRY_DELAY`] with each rebuild for the session, so a job that reports often does not
+/// cost a summary every 30 seconds.
+const JOB_RETRY_MAX: Duration = Duration::from_secs(16 * 60);
 /// Paid retries for a changed session when the summary started with a clear journal.
 pub(crate) const AUTO_RETRIES: u8 = 2;
 /// The context window when nothing says otherwise, and the long-context one.
@@ -63,6 +67,8 @@ pub struct TabAuto {
     /// Summaries made for a session and then dropped because it changed before `/clear`.
     retries: Option<(String, u8)>,
     job_retry: JobRetry,
+    /// Summaries rebuilt for a session because its jobs reported (no budget is spent for them).
+    job_rebuilds: Option<(String, u32)>,
     /// The rollovers started here, for the loop guard (`rollover::Chain`).
     pub(crate) chain: rollover::Chain,
     /// Where the agent's rollover note stands ([`rollover::Mode::Agent`]).
@@ -1517,6 +1523,11 @@ fn rollover_due(
     }
 }
 
+/// The wait before the `n`th summary rebuilt because jobs reported (from 1).
+fn job_retry_delay(n: u32) -> Duration {
+    JOB_RETRY_DELAY.saturating_mul(1 << n.saturating_sub(1).min(10)).min(JOB_RETRY_MAX)
+}
+
 /// Whether a rollover of `session` in this tab continues in the same process: the one answer
 /// the hook's line and ask, the composer's ask and its card all use (the standing rule given at
 /// launch cannot follow a later change). A demo pane stands for a running process.
@@ -2015,7 +2026,9 @@ impl AppState {
                     BackgroundGate::Wait => {}
                 }
             } else {
-                if !sample.note_received || tab.auto.note.is_none() {
+                // A turn running meanwhile (a job's report starts one) changes nothing: the wait and
+                // its pause clock go on, rather than starting again at every report.
+                if sample.ended && (!sample.note_received || tab.auto.note.is_none()) {
                     changed |= tab.auto.background.take().is_some();
                 }
                 // No longer due (a `/compact`, a higher threshold): nothing waits any more.
@@ -2364,7 +2377,17 @@ impl AppState {
     pub(crate) fn auto_retry_changed(&mut self, tab: u64, session: &str, now: Instant) -> bool {
         let Some(t) = self.tabs.get_mut(tab) else { return false };
         if t.auto.done.as_deref() == Some(session) && matches!(t.auto.job_retry, JobRetry::JobsMayReport) {
-            t.auto.job_retry = JobRetry::WaitUntil(now + JOB_RETRY_DELAY);
+            let rebuilds = match &mut t.auto.job_rebuilds {
+                Some((of, n)) if of == session => {
+                    *n += 1;
+                    *n
+                }
+                other => {
+                    *other = Some((session.to_owned(), 1));
+                    1
+                }
+            };
+            t.auto.job_retry = JobRetry::WaitUntil(now + job_retry_delay(rebuilds));
             self.auto_retry(tab, session);
             return true;
         }
@@ -2552,6 +2575,14 @@ impl AppState {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
+    pub(crate) fn auto_job_retry_until(&self, tab: u64) -> Option<Instant> {
+        match self.tabs.get(tab)?.auto.job_retry {
+            JobRetry::WaitUntil(until) => Some(until),
+            _ => None,
+        }
+    }
+
     pub(crate) fn auto_retries(&self, tab: u64) -> u8 {
         self.tabs.get(tab).and_then(|t| t.auto.retries.as_ref()).map_or(0, |(_, n)| *n)
     }
@@ -2854,6 +2885,7 @@ mod tests {
             (false, Mode::Agent, true),
             (false, Mode::Fixed, false),
             (true, Mode::Agent, false),
+            (true, Mode::Fixed, false),
         ] {
             let mut st = AppState::new(Source::Demo, Some(false), Default::default());
             st.apply_scan(crate::demo::scan(&st.config));
@@ -2908,19 +2940,27 @@ mod tests {
                 let tab = st.tabs.get(id).unwrap();
                 let card = st.rollover_card(tab, &session).unwrap();
                 assert_eq!(card.current.label(), "Waiting for background work");
-                assert_eq!(card.done, [(HandoverPhase::Note, None)]);
+                let agent = mode == Mode::Agent;
+                assert_eq!(card.done, if agent { vec![(HandoverPhase::Note, None)] } else { vec![] });
                 assert!(tab.auto.done.is_none());
+                // A job's report starts a turn: the wait and its clock go on through it.
                 poll(&mut st, false, "");
+                assert_eq!(st.rollover_card(st.tabs.get(id).unwrap(), &session).unwrap().since, card.since);
                 poll(&mut st, true, "One job reported.");
                 let tab = st.tabs.get(id).unwrap();
                 assert!(tab.auto.done.is_none());
-                assert!(matches!(&tab.auto.note, Some(Note::Ready { note: Some(n), .. }) if n == "First note"));
+                if agent {
+                    assert!(matches!(&tab.auto.note, Some(Note::Ready { note: Some(n), .. }) if n == "First note"));
+                }
                 assert_eq!(st.rollover_card(tab, &session).unwrap().since, card.since);
-                poll(&mut st, true, "Updated note\n\nROLLOVER: READY");
+                let updated = if agent { "Updated note\n\nROLLOVER: READY" } else { "Turn finished" };
+                poll(&mut st, true, updated);
                 append(&file, &done("agent", "call"));
-                poll(&mut st, true, "Last job reported.");
+                poll(&mut st, true, if agent { "Last job reported." } else { "Turn finished" });
                 let auto = &st.tabs.get(id).unwrap().auto;
-                assert!(matches!(&auto.note, Some(Note::Ready { note: Some(n), .. }) if n == "Updated note"));
+                if agent {
+                    assert!(matches!(&auto.note, Some(Note::Ready { note: Some(n), .. }) if n == "Updated note"));
+                }
                 assert!(auto.decided.as_ref().unwrap().background_wait.is_some());
             }
             assert_eq!(
@@ -3983,6 +4023,27 @@ ROLLOVER: READY",
         auto.attach("now", || 0, Some(&now), true);
         let cursor = auto.background_cursor.clone();
         assert!(matches!(scan_background(&cursor, &now, 0, &|| false), Background::Unreadable));
+    }
+
+    #[test]
+    fn summaries_rebuilt_for_job_reports_wait_longer_each_time() {
+        use crate::{tabs::NewTab, term::Term};
+        assert_eq!(
+            (1..=7).map(|n| job_retry_delay(n).as_secs()).collect::<Vec<_>>(),
+            [30, 60, 120, 240, 480, 960, 960]
+        );
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: None };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        let now = Instant::now();
+        for (session, wait) in [("s", 30), ("s", 60), ("s", 120), ("t", 30)] {
+            let t = st.tabs.get_mut(tab).unwrap();
+            t.auto.done = Some(session.into());
+            t.auto.job_retry = JobRetry::JobsMayReport;
+            assert!(st.auto_retry_changed(tab, session, now));
+            assert_eq!(st.auto_job_retry_until(tab), Some(now + Duration::from_secs(wait)), "{session}");
+            assert_eq!(st.auto_retries(tab), 0, "no paid retry is counted");
+        }
     }
 
     #[test]

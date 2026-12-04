@@ -1696,7 +1696,9 @@ no session ID meanwhile), an in-place handover waits before `/clear` instead of 
 the step's deadline (whose notice then says the session could not be verified), and a summary
 that finishes meanwhile is held for up to 90 seconds. When an in-place summary starts with
 open jobs or an uncertain journal and the transcript changes before saving, Switch gives
-further reports 30 seconds to arrive, then retries at an eligible turn end. The new summary covers reports that
+further reports 30 seconds to arrive, then retries at an eligible turn end; each further such
+rebuild for the session waits twice as long (60 s, 120 s, up to 16 minutes), so a job that reports
+often does not cost a summary every 30 seconds. The new summary covers reports that
 already reached the old conversation. These drops use none of the session's retry budget,
 even if the last job finished during the summary. Other changed summaries count toward the
 budget. After two such retries for a session (three paid summaries), Switch
@@ -1882,6 +1884,19 @@ model; the Stop hook's ask made the agent write its note and `ROLLOVER: READY`; 
 turn's end (as an API error's notice) and shows it as a hook stop; the agent mode counts such a
 turn as ended. That hooks run inside subagents and carry `agent_id` is from Claude Code's hooks
 documentation, not recorded.
+
+Decided after the rollover-with-running-work review (2026-12-04). Whether the rollover continues
+in place is one answer (`auto_handover::rollover_in_place`: the setting, and whether the tab can
+continue in place) for the hook's line and ask, the composer's ask and its card; only the
+standing rule given at launch cannot follow a later change. While a new process's ask waits for
+open jobs, its card reads "Waiting for background work", not "Waiting for the agent's rollover
+note"; while Switch only scans the transcript the card reads "Checking for background work", and
+when the wait pauses with open work it names that work. A turn that runs meanwhile (a job's
+report starts one) leaves the wait and its two-minute pause clock running instead of starting
+them again. While work is open, the Stop hook's ask takes only an answer that ends with the
+marker as the note; an unmarked one ("waiting for X") makes Switch ask again the usual way. A
+kept note is dropped once a user prompt starts a turn after the note's own turn: hours of the
+user's own work never end in a roll on an old note.
 
 ### Continuing in place
 

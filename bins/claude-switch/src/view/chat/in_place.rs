@@ -2417,7 +2417,8 @@ mod tests {
             assert!(r.tab().auto.done.is_none() && !r.tab().auto.ask);
             assert_eq!(r.st.auto_retries(id), 0);
             assert!(!r.tab().auto.in_place_background_ready(OLD, &file, now + Duration::from_secs(5)));
-            now += Duration::from_secs(30);
+            // Each rebuild for job reports waits twice as long as the one before.
+            now += Duration::from_secs(30 << (n - 1));
         }
         // Once the last job has reported, a new prompt during the next attempt costs a retry again.
         assert!(r.tab().auto.in_place_background_ready(OLD, &file, now));

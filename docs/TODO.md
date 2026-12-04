@@ -199,6 +199,14 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Rollover-with-running-work review follow-ups** (done 2026-12-04 on `fu-handover`): one
+  `rollover_in_place` for the hook's line and ask, the composer's ask and its card; a "Checking for
+  background work" phase while scanning and the work named when paused; a new process's ask waiting
+  for jobs shows the background card; a running turn no longer restarts the wait and its pause
+  clock; while work is open only a marked hook answer is the note; a kept note is dropped once a
+  user prompt starts a later turn; rebuilds for job reports back off (30 s doubling to 16 min); a
+  JSON-tab goal reminder test under `held`'s stream gate. DESIGN.md, Rollover, says so. Two test
+  gaps stay in their section.
 - **Panel running-highlight review follow-ups** (done 2026-12-04 on `fu-handover`): an in-progress
   task from a rewound turn does not count as running while its parent runs (decided, DESIGN.md,
   rewind); tests for that and for the Agents badge dropping when the last MCP task or workflow
@@ -2683,25 +2691,13 @@ Left:
 
 ## Left from the rollover-with-running-work review
 
-- The card reads "Waiting for background work" while Switch is only scanning (`auto_handover.rs:1916`,
-  `handover_progress.rs:20`); when paused with open work it repeats the label instead of `w.work.why()`.
-- The agent-facing mode can differ between paths: the composer ask uses `config.compact.new_tab`
-  (`goal.rs:1340, 1385, 1397`), the hook line and ask use `new_tab || !can_continue_in_place`
-  (`auto_handover.rs:1800, 1827`), and the system rule is frozen at launch. Compute one `in_place` for all.
-- New-tab mode: while the composer ask waits for jobs, the card says "Waiting for the agent's rollover note"
-  (`goal.rs:1355`); in fixed mode the waiting card and its 2-minute pause clock restart at every job report
-  (`auto_handover.rs:1881`); the hook ask can leave a weak unmarked note ("waiting for X") that is then
-  never asked for again (`auto_handover.rs:1237, 1382`) — accept only a marked reply while work is open.
-- A kept note triggers a roll at any later turn end, also after hours of user-driven work in new-tab mode
-  (`rollover.rs:306, 314`): drop it when a user prompt starts a turn after it.
-- While jobs keep reporting, an in-place summary is rebuilt every 30 s or more with no retry budget
-  (`JOB_RETRY_DELAY`); a job that reports often costs a summary each time.
 - Tests: the JSON test checks the stream crate's `background_hold()`, not that `drain`'s `attach(.., true)`
-  carries the open job into the TabAuto cursor; the in-place cases of
+  carries the open job into the TabAuto cursor (tried 2026-12-04: the test's open shell exists only as a
+  stream `task_started` event, not in the left transcript, so the tab's own watch has nothing to carry;
+  the fixture needs the launch written to the transcript first); the in-place cases of
   `automatic_handover_uses_the_note_and_waits_only_for_a_different_process` use `Source::Demo`, so the
-  routing, the carry and the hooks' Line/Ask suppression are not exercised.
-- `goal.rs:186` `held()` gained a stream branch that changes goal-reminder gating in every JSON tab; no
-  test covers goal reminders under it.
+  routing, the carry and the hooks' Line/Ask suppression are not exercised (needs a `Source::Real`
+  fixture with hook state).
 
 ## Left from the JSON handover rename review
 
