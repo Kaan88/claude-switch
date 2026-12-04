@@ -833,7 +833,7 @@ fn is_mcp_start_result(block: &Value) -> bool {
             .flatten()
             .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()),
     );
-    block["type"] == "tool_result" && block["is_error"] != true && texts.into_iter().any(|text| mcp_start(text))
+    block["type"] == "tool_result" && block["is_error"] != true && texts.into_iter().any(mcp_start)
 }
 
 fn mcp_start(text: &str) -> bool {

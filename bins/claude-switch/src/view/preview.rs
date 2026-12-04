@@ -121,7 +121,10 @@ fn safe_document(raw: &str) -> Document {
     doc
 }
 
-fn markdown_paths(doc: &Document) -> Vec<(Range<usize>, String)> {
+/// The file names an answer or a message names outside links and code: Markdown files, or with
+/// `any` every kind of file (the caller keeps those that exist). A sent message links any file
+/// its row names, as the plain bubble underlines them.
+fn markdown_paths(doc: &Document, any: bool) -> Vec<(Range<usize>, String)> {
     let mut excluded: Vec<_> = doc
         .spans
         .iter()
@@ -157,7 +160,7 @@ fn markdown_paths(doc: &Document) -> Vec<(Range<usize>, String)> {
         .map(|s| s.start as usize..s.end as usize)
         .filter_map(|r| {
             let name = doc.text.get(r.clone())?;
-            (links::target(name) && !links::url(name) && links::is_markdown(std::path::Path::new(name)))
+            (links::target(name) && !links::url(name) && (any || links::is_markdown(std::path::Path::new(name))))
                 .then(|| (r, name.to_owned()))
         })
         .collect();
@@ -167,7 +170,7 @@ fn markdown_paths(doc: &Document) -> Vec<(Range<usize>, String)> {
     paths.extend(links::detect(&doc.text).into_iter().filter(|(r, name)| {
         let at = code.partition_point(|e| e.end <= r.start);
         !links::url(name)
-            && links::is_markdown(std::path::Path::new(name))
+            && (any || links::is_markdown(std::path::Path::new(name)))
             && outside(r)
             && code.get(at).is_none_or(|e| r.end <= e.start)
     }));
@@ -177,7 +180,7 @@ fn markdown_paths(doc: &Document) -> Vec<(Range<usize>, String)> {
 
 pub fn markdown_names(raw: &str) -> Vec<String> {
     let doc = mdview_core::parse(raw);
-    let mut names: Vec<_> = markdown_paths(&doc).into_iter().map(|(_, name)| name).collect();
+    let mut names: Vec<_> = markdown_paths(&doc, false).into_iter().map(|(_, name)| name).collect();
     names.extend(doc.links.iter().filter(|l| !l.wiki).filter_map(|l| links::markdown_destination(doc.str(l.dest))));
     names
 }
@@ -497,7 +500,7 @@ impl Preview {
             .collect();
         let mut local = Vec::new();
         if let Some(files) = files {
-            local = markdown_paths(&doc);
+            local = markdown_paths(&doc, sent);
             local.retain(|(_, name)| files.contains_key(name));
         }
         let underlines = local.iter().map(|(r, _)| r.clone()).collect();
@@ -847,6 +850,27 @@ mod tests {
         assert_eq!(p.local.len(), 3);
         assert_eq!(p.doc.spans.iter().filter(|s| matches!(s.kind, SpanKind::Link(_))).count(), 2);
         assert!(p.text().contains("web local field-notes.md field-notes.md missing mail"));
+    }
+
+    #[test]
+    fn a_sent_message_links_every_existing_file_it_names_outside_links_and_code_blocks() {
+        let scratch = crate::testing::Scratch::created("cs-sent-files");
+        std::fs::write(scratch.join("shot.png"), b"x").unwrap();
+        std::fs::write(scratch.join("notes.txt"), b"x").unwrap();
+        let files: links::Files = ["shot.png", "notes.txt"]
+            .into_iter()
+            .map(|n| (n.to_owned(), links::resolve(n, &scratch, &Default::default()).unwrap()))
+            .collect();
+        let raw = "see shot.png and `notes.txt` or [web](https://example.test) and gone.png
+```
+shot.png
+```";
+        let sent = Preview::sent(raw, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, Some(&files)).unwrap();
+        let named: Vec<_> = sent.local.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(named, ["shot.png", "notes.txt"], "not the missing file, the web link or the fenced one");
+        // An answer still links Markdown files only.
+        let answer = Preview::new(raw, &LIGHT, 1.0, 600.0, 15.0, Some(&files));
+        assert!(answer.local.is_empty());
     }
 
     #[test]

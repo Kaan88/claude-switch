@@ -5178,7 +5178,7 @@ only when it shows the panel's title or footer ("Chat could not read Claude Code
 so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
 terminal, press Esc there"). An Esc the screen refuses is said as such ("Chat could not close
 Claude Code's effort panel. Press Esc in the terminal"). When the window takes no writes, the Esc waits for it rather than
-leave the panel open. Enter in the panel is never pressed: it saves the default. `effort-session` records
+leave the panel open. A mouse-wheel report reaching the terminal mid-step does the same: the step closes the panel with that checked Esc (and says so) instead of being dropped with the panel open, unless `s` already went. Enter in the panel is never pressed: it saves the default. `effort-session` records
 the steps for each new Claude Code version. A JSON tab sends `/effort <level>` as text: print mode
 answers it "(this session only)" (recorded), and the chip reads the applied level from
 `get_settings`.
