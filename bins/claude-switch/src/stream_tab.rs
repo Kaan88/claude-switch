@@ -332,7 +332,12 @@ impl StreamTab {
             // A request left unanswered keeps Claude Code from leaving (Stage 0): deny them.
             let declined = self.session.decline_on_close();
             self.flush();
-            if declined && let Some(path) = closed_request(self.closed_requests.as_deref(), self.session.session()) {
+            // After an identity loss the session the request came from is not known: no marker
+            // under the tab's own id, which would never be shown.
+            if declined
+                && !self.session.identity_lost()
+                && let Some(path) = closed_request(self.closed_requests.as_deref(), self.session.session())
+            {
                 let saved = std::fs::create_dir_all(path.parent().expect("marker directory"))
                     .and_then(|_| std::fs::File::create_new(path));
                 if let Err(e) = saved
@@ -451,10 +456,38 @@ fn closed_request(dir: Option<&Path>, session: Option<&str>) -> Option<PathBuf> 
     Some(dir?.join(id))
 }
 
+/// A closed-request marker older than this is dropped at the first start of a run: its session
+/// was not opened again in that time.
+const CLOSED_REQUEST_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Drops the markers in `dir` last written before `now - CLOSED_REQUEST_KEEP`.
+fn prune_closed_requests(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > CLOSED_REQUEST_KEEP));
+        if old && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl AppState {
     fn closed_requests(&self) -> Option<PathBuf> {
         let crate::source::Source::Real(roots) = &self.source else { return None };
-        Some(roots.config_file().with_file_name("closed-requests"))
+        let dir = roots.config_file().with_file_name("closed-requests");
+        static PRUNED: std::sync::Once = std::sync::Once::new();
+        PRUNED.call_once(|| prune_closed_requests(&dir, std::time::SystemTime::now()));
+        Some(dir)
+    }
+
+    /// A deleted session's closed-request marker goes with it.
+    pub(crate) fn forget_closed_request(&self, session: &str) {
+        if let Some(path) = closed_request(self.closed_requests().as_deref(), Some(session)) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub(crate) fn show_closed_request(&mut self, id: u64) {
@@ -1330,6 +1363,19 @@ not_moved!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_closed_request_markers_are_pruned_and_new_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("cs-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "").unwrap();
+        let now = std::time::SystemTime::now();
+        prune_closed_requests(&dir, now);
+        assert!(dir.join("a").exists(), "new: kept");
+        prune_closed_requests(&dir, now + CLOSED_REQUEST_KEEP + Duration::from_secs(60));
+        assert!(!dir.join("a").exists(), "older than the keep: dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn derived_from_reads_whole_lines_and_both_spellings() {

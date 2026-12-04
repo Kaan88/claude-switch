@@ -567,6 +567,26 @@ fn a_hidden_stream_tab_redraws_for_the_list_title_then_the_live_title() {
 }
 
 #[test]
+fn an_explicit_rename_beats_the_live_title() {
+    let (mut app, fake) = stream_app();
+    let id = tab(&mut app).id;
+    let mut listed = crate::demo::scan(&app.config).sessions.remove(0);
+    listed.id = SID.into();
+    app.by_id.insert(SID.into(), app.sessions.len());
+    app.sessions.push(listed);
+    tab(&mut app).session = Some(SID.into());
+    tab(&mut app).resume_id = Some(SID.into());
+    let now = Instant::now();
+    fake.push(r#"{"type":"session_title_changed","title":"Live title"}"#);
+    app.drain_stream_tabs(now);
+    assert_eq!(crate::attention::tab_name(&app, app.tabs.get(id).unwrap()), "Live title");
+    app.rename_tab(now, id, "Mine");
+    fake.push(r#"{"type":"session_title_changed","title":"Another live title"}"#);
+    app.drain_stream_tabs(now);
+    assert_eq!(crate::attention::tab_name(&app, app.tabs.get(id).unwrap()), "Mine");
+}
+
+#[test]
 fn the_setting_off_or_the_demo_never_opens_a_stream_tab() {
     let mut app = super::super::tests::demo();
     let l = claude_switch_core::Launch {
@@ -625,6 +645,38 @@ fn closing_with_a_pending_request_explains_the_denial_on_the_next_open() {
     );
     let (mut later, _) = open();
     assert_ne!(tab(&mut later).pane.as_ref().unwrap().chat.error, tab(&mut next).pane.as_ref().unwrap().chat.error);
+}
+
+#[test]
+fn another_session_never_shows_a_closed_request_notice_and_a_lost_identity_files_none() {
+    let scratch = crate::testing::Scratch::created("cs-closed-request-other");
+    let roots = claude_switch_core::Roots { home: scratch.to_owned(), appdata: scratch.to_owned() };
+    let other = "00000000-0000-4000-8000-0000000000bb";
+    let open = |session: &str| {
+        let (mut app, id, fake) = waiting_app(&scratch);
+        app.source = crate::source::Source::Real(roots.clone());
+        tab(&mut app).resume_id = Some(session.into());
+        app.config.chat.trust(&scratch);
+        assert!(app.start_stream_tab(id, Instant::now()));
+        (app, fake)
+    };
+    let ask = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}"#;
+    let (mut app, fake) = open(SID);
+    fake.push(ask);
+    drain(&mut app);
+    drop(app);
+    let (mut next, _) = open(other);
+    assert_eq!(tab(&mut next).pane.as_ref().unwrap().chat.error, None, "the marker is the other session's");
+    let (mut back, _) = open(SID);
+    assert!(tab(&mut back).pane.as_ref().unwrap().chat.error.is_some(), "still there for its own session");
+    // A tab that lost its identity files no marker under its own id.
+    let (mut app, fake) = open(SID);
+    fake.push(ask);
+    drain(&mut app);
+    tab(&mut app).stream.as_mut().unwrap().session.lose_identity();
+    drop(app);
+    let (mut again, _) = open(SID);
+    assert_eq!(tab(&mut again).pane.as_ref().unwrap().chat.error, None);
 }
 
 #[test]
