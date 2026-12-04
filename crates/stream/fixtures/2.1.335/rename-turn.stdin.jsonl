@@ -1,0 +1,3 @@
+{"type":"control_request","request_id":"req_1_616fbac2","request":{"subtype":"initialize","perTaskStopAffordance":true}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool in the foreground: ping -n 21 127.0.0.1 then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"e673063e-94b9-4cc2-870c-e127d7150b67"}
+{"type":"control_request","request_id":"req_2_a211007b","request":{"subtype":"rename_session","title":"renamed mid-turn"}}

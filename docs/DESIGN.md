@@ -2677,8 +2677,8 @@ notice has been recorded and checked; off, nothing is shown, held or sent:
   reset (a restart, an old session opened) shows "Reset" with a **Continue** button and sends
   nothing until pressed. The same holds for a further try of a continue kept from an earlier run:
   only this run's own unanswered continue is tried again by itself.
-- **The continue** is "Your usage limit has reset. Continue the task you were working on."
-  (Claude Code's own wording), sent as Switch's own paste through the same gate as a goal's
+- **The continue** is "Your claude.ai usage limit has reset. Continue the task you were working on
+  when the limit was reached; do not repeat work that is already complete." (Claude Code's own wording, 2.1.335), sent as Switch's own paste through the same gate as a goal's
   reminder: the newest records read (`current_sample`), never over a draft, recent typing in the
   terminal, a card or menu (the rate-limit menu Chat copies into a card holds it until answered),
   a queued send, a handover, a dialog over the window, and only with the session at rest; Enter

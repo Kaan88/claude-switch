@@ -188,6 +188,12 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Live checks** (done 2026-12-04 on `live-checks`, Claude Code 2.1.335, haiku): `rename_session` sent
+  during a turn is answered at once (5 ms; fixture `2.1.335/rename-turn`), so `REPLY_TIME` stands; a
+  session at the share root `\\localhost\C$` writes the cwd `\\localhost\C$\` and the folder
+  `--localhost-C--`, as Switch's slug gives (test added); the limit notice forms and Claude Code's
+  continue text were checked from the binary (`limit::TEXT` now its wording), and its own continue is
+  armed only by the interactive screen, never in a `-p` run.
 - **Continue after a limit** (done 2026-12-04 on `s-limit`, behind Settings › Chat › "Continue
   after the usage limit", off by default): a terminal or JSON tab stopped on the usage limit
   continues by itself two minutes after the reset when Claude Code's own continue is off and the
@@ -2555,9 +2561,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 ## Left from the JSON tab fixes review
 
-- Check the slug for a UNC share root against a real Claude Code run. Switch gives `\\server\share` the slug
-  `--server-share-` (`view/model.rs:1011`). Left on `fu-json` (2026-12-04): needs a real Claude Code
-  run on a share, not done without a paid session.
 
 ## Left from the agents list and MCP warning review
 
@@ -2642,10 +2645,6 @@ Left:
 
 ## Left from the JSON handover rename review
 
-- Unchecked: whether Claude Code answers `rename_session` during a turn; the only recording
-  (`crates/stream/fixtures/2.1.333/commands.jsonl:85`) is at rest. If it waits for the turn end, the 5 s
-  `REPLY_TIME` runs out on most JSON handovers. Record one sent during a turn. Left on `fu-json`
-  (2026-12-04): needs a recording, not made without a paid session.
 
 ## Left from the Codex worker output reviews
 

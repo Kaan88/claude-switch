@@ -1367,6 +1367,10 @@ mod tests {
             (r"C:\Users\x\Documents\Sfera\", "C--Users-x-Documents-Sfera"),
             (r"\\?\C:\Users\x\Documents\Sfera\", "C--Users-x-Documents-Sfera"),
             (r"C:\", "C--"),
+            // A real 2.1.335 run at `\\localhost\C$` wrote `"cwd":"\\localhost\C$\"` and the
+            // folder `--localhost-C--` (2026-12-04): the share root keeps its separator.
+            (r"\\localhost\C$", "--localhost-C--"),
+            (r"\\localhost\C$\", "--localhost-C--"),
             (r"\\server\share", "--server-share-"),
             (r"\\?\UNC\server\share\", "--server-share-"),
             (r"\\server\share\work\", "--server-share-work"),

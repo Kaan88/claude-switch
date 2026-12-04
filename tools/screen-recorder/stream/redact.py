@@ -344,6 +344,8 @@ def scrub_text(s, mcp=None):
     s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "me@example.com", s)
     # Synced skills sit under a folder named after the organisation and the account.
     s = re.sub(r"synced([\\/]+)[0-9a-f-]{36}_[0-9a-f-]{36}", r"synced\1org_account", s)
+    # A further account's config folder (Switch's `.claude-accounts\<name>\cli`) names the account.
+    s = re.sub(r"\.claude-accounts([\\/]+)[^\\/\"]+[\\/]+cli(?=[\\/])", ".claude", s)
     for n, name in enumerate(sorted(own_skills)):
         s = s.replace(name, f"own-skill-{n + 1}")
     return s.replace(f"\\{user}\\", "\\me\\").replace(f"-{user}-", "-me-")

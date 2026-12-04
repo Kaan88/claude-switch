@@ -704,6 +704,7 @@ mod tests {
             ("2.1.336", "stop"),
             ("2.1.336", "rewind"),
             ("2.1.335", "plan"),
+            ("2.1.335", "rename-turn"),
         ];
         for (version, name) in recorded {
             let read = |file: String| std::fs::read_to_string(dir.join(version).join(file)).expect("fixture");
@@ -715,6 +716,24 @@ mod tests {
         let stdin = std::fs::read_to_string(dir.join("2.1.336/picture.stdin.jsonl")).unwrap();
         let line = stdin.lines().find(|l| l.contains(r#""type":"image""#)).expect("the picture");
         assert!(line.find(r#""type":"text""#) < line.find(r#""type":"image""#), "{line}");
+    }
+
+    #[test]
+    fn rename_session_is_answered_during_a_turn() {
+        // Recorded with 2.1.335 (2026-12-04): sent while a foreground Bash ran, answered within
+        // milliseconds, long before the turn's result, so the 5 s REPLY_TIME holds for handovers.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/2.1.335");
+        let stdin = std::fs::read_to_string(dir.join("rename-turn.stdin.jsonl")).expect("fixture");
+        let out = std::fs::read_to_string(dir.join("rename-turn.jsonl")).expect("fixture");
+        let sent = stdin.lines().find(|l| l.contains(r#""rename_session""#)).expect("the request");
+        let id = serde_json::from_str::<serde_json::Value>(sent).unwrap()["request_id"].as_str().unwrap().to_owned();
+        let lines: Vec<&str> = out.lines().collect();
+        let at = |pred: &dyn Fn(&str) -> bool| lines.iter().position(|l| pred(l)).expect("a line");
+        let started = at(&|l| l.contains(r#""subtype":"task_started""#));
+        let reply = at(&|l| l.contains(r#""type":"control_response""#) && l.contains(&id));
+        let result = at(&|l| l.contains(r#""type":"result""#));
+        assert!(started < reply && reply < result, "{started} {reply} {result}");
+        assert!(lines[reply].contains(r#""subtype":"success""#));
     }
 
     #[test]
