@@ -1292,7 +1292,22 @@ preselected but passed only if the target account and launch folder's catalog ha
 and `compact --open` read that catalog before launching (the dialog even when its picker was
 never opened) and otherwise start plain Claude with a notice, instead of a launch that Claude
 Code refuses with `--agent '<name>' not found`. An explicit `--agent` or an agent picked in the
-dialog is passed as given. Built-in and managed agents are not in the catalog, so they cannot be
+dialog is passed as given. A manual handover (the dialog, `/switch-compact`, `compact --open`) into a new tab first keeps
+the agent the session ran as: Claude Code records `--agent` in the transcript as an `agent-setting`
+record (last one wins), and that name is preselected before the Settings default and checked the
+same way. Where the target account and folder lack it, the new chat starts as plain Claude and the
+dialog (or the command's notice) says so; the dialog's line under the choices also says that In
+OpenCode starts without it and that continuing in place keeps it with the process. An agent that discovery cannot see (a built-in or managed one, or one
+defined only by `--agents` JSON) is dropped the same way, with the notice. The record is looked
+for backwards from the transcript's end (at most 64 MiB), so a later change wins over an older one.
+An automatic rollover into a new tab picks the agent the same way. A stop because a JSON tab was
+not at rest counts against the rollover's retries, after which it asks. JSON tabs pass
+`--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
+box) is New session's: shown only while Settings › Chat talks to Claude Code through the terminal,
+off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
+as a one-off JSON tab through the same path (same checks, and the terminal with its reason when it
+cannot be one). With in place it is quiet ("new tab only"), and In OpenCode ignores it. The Review
+handover window after a background handover is the same dialog, so it has the box too. Built-in and managed agents are not in the catalog, so they cannot be
 the Settings default (they can still be named with `--agent`). Changing the target account
 resets to the configured default. A selected custom agent adds
 `--agent <name>` before the first-prompt separator. Discovery runs read-only from that account's
@@ -3796,9 +3811,10 @@ preferred app. Defaults do not change the global account selection.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever
-Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say. The row menu's
-**Open in JSON mode as…**, right after **Open as…**, lists the accounts (one row each, no app
-choice: JSON mode is the CLI). A plain double-click and Enter open as before; there is no key for
+Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say.
+**Open in CLI** and **Open as…** of the row menu switch in place while Shift is held (no separate entry): they read
+**Open in JSON mode** and **Open in JSON mode as…** (the accounts, no app choice: JSON mode is the CLI), follow
+Shift live while the menu is open, and **Open in Desktop** goes quiet. A plain double-click and Enter open as before; there is no key for
 it. The checks are those of Open in CLI: a session open in a tab of this window shows that tab
 unchanged, whatever its engine ("Already open in a tab"); one running elsewhere is refused; the
 cold-cache and desktop-record question is asked first. Not remembered: the folder default is not

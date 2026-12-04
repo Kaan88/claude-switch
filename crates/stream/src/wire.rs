@@ -70,8 +70,6 @@ pub enum Incoming {
     ApiRetry {
         attempt: u32,
     },
-    /// `system/local_command`: output of a local command such as `/context`.
-    LocalCommand,
     /// `rate_limit_event`: the reset (Unix seconds) when its status is `rejected` (the usage
     /// limit stopped the run), `None` for any other status.
     RateLimit {
@@ -79,6 +77,9 @@ pub enum Incoming {
         /// `rateLimitType` (`five_hour`, `seven_day`, …).
         kind: Option<String>,
     },
+    /// `system/local_command`: output of a local command such as `/context`.
+    /// With the "Set model to …" line its output holds, if any.
+    LocalCommand(Option<String>),
     /// Lines that change nothing shown: `system/thinking_tokens`,
     /// `keep_alive`, `stream_event`, `system/hook_*`.
     Quiet,
@@ -123,7 +124,7 @@ impl Incoming {
             Incoming::Task(t) => format!("system/{}", t.subtype),
             Incoming::ApiRetry { .. } => "system/api_retry".into(),
             Incoming::RateLimit { .. } => "rate_limit_event".into(),
-            Incoming::LocalCommand => "system/local_command".into(),
+            Incoming::LocalCommand(_) => "system/local_command".into(),
             Incoming::Quiet => "quiet".into(),
             Incoming::Ask(_) => "control_request/can_use_tool".into(),
             Incoming::Request { subtype, .. } => format!("control_request/{subtype}"),
@@ -187,6 +188,8 @@ pub struct UserNote {
     pub parent_tool_use_id: Option<String>,
     pub is_replay: bool,
     pub mcp_start: bool,
+    /// The "Set model to …" line of a local command's output (`/model` typed or sent).
+    pub model_set: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -501,6 +504,45 @@ fn raw(v: &Value) -> Raw {
 
 /// Reads one line. Never fails: what cannot be read is [`Incoming::Malformed`] or
 /// [`Incoming::Unknown`].
+/// The last "Set model to …" line inside a `<local-command-stdout>` of `content` (a string),
+/// without terminal escapes: how `/model` answers, in a replayed user record or a local command.
+fn model_set(content: &Value) -> Option<String> {
+    const OPEN: &str = "<local-command-stdout>";
+    // Only a record that is a command's output, never a message quoting one.
+    let text = content.as_str().filter(|t| t.trim_start().starts_with(OPEN))?;
+    let mut found = None;
+    for (at, _) in text.match_indices(OPEN) {
+        let rest = &text[at + OPEN.len()..];
+        let output = rest.find("</local-command-stdout>").map_or(rest, |end| &rest[..end]);
+        for line in output.lines() {
+            let line = without_escapes(line);
+            let line = line.trim();
+            if line.starts_with("Set model to ") && line.len() <= 200 {
+                found = Some(line.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// `text` without CSI escape sequences (the CLI colors its command output).
+fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse(line: &str) -> Incoming {
     let v: Value = match serde_json::from_str(line.trim_end()) {
         Ok(v @ Value::Object(_)) => v,
@@ -517,6 +559,7 @@ pub fn parse(line: &str) -> Incoming {
             parent_tool_use_id: text(&v, "parent_tool_use_id"),
             is_replay: v.get("isReplay").and_then(Value::as_bool).unwrap_or(false),
             mcp_start: v["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().any(is_mcp_start_result)),
+            model_set: model_set(&v["message"]["content"]),
         }),
         "result" => turn_result(&v),
         "conversation_reset" => Incoming::Reset(Reset {
@@ -590,7 +633,7 @@ fn system(v: &Value) -> Incoming {
             None => Incoming::Malformed { name: "system/session_title_changed".into(), why: "no title" },
         },
         "api_retry" => Incoming::ApiRetry { attempt: v.get("attempt").and_then(Value::as_u64).unwrap_or(0) as u32 },
-        "local_command" | "local_command_output" => Incoming::LocalCommand,
+        "local_command" | "local_command_output" => Incoming::LocalCommand(model_set(&v["content"])),
         "thinking_tokens" | "hook_started" | "hook_progress" | "hook_response" | "files_persisted" => Incoming::Quiet,
         s if s.starts_with("task_") => Incoming::Task(TaskNote {
             subtype: s.to_owned(),

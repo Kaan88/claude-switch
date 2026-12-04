@@ -20,6 +20,9 @@ pub struct NamedFile {
     /// For a bare name that also named a file the transcript wrote elsewhere: the other
     /// candidate, which the viewer offers beside this one.
     other: Option<PathBuf>,
+    /// A folder (an absolute path, or one in the session folder, that names an existing local
+    /// folder): it opens in Explorer, and nothing reads or starts it.
+    folder: bool,
 }
 
 pub const MAX_MARKDOWN: u64 = 1024 * 1024;
@@ -32,21 +35,25 @@ impl NamedFile {
     /// The other file a bare name could mean, when there were two.
     pub fn other(&self) -> Option<NamedFile> {
         let path = self.other.clone()?;
-        Some(NamedFile { other: Some(self.path.clone()), path, view_only: self.view_only })
+        Some(NamedFile { other: Some(self.path.clone()), path, view_only: self.view_only, folder: false })
     }
 
     pub fn markdown(&self) -> bool {
-        is_markdown(&self.path)
+        !self.folder && is_markdown(&self.path)
     }
 
     pub fn picture(&self) -> bool {
-        self.path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-            ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff"].iter().any(|ext| s.eq_ignore_ascii_case(ext))
-        })
+        !self.folder
+            && self.path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff"]
+                    .iter()
+                    .any(|ext| s.eq_ignore_ascii_case(ext))
+            })
     }
 
     pub fn supports_default_app(&self) -> bool {
         !self.view_only
+            && !self.folder
             && self
                 .path
                 .extension()
@@ -55,6 +62,9 @@ impl NamedFile {
     }
 
     pub fn available(&self) -> bool {
+        if self.folder {
+            return local_folder(&self.path).is_some();
+        }
         open_local_file(&self.path, false).is_some()
     }
 
@@ -76,8 +86,14 @@ impl NamedFile {
             .map_err(|_| Error::other("This file is not UTF-8. Use Open in editor."))
     }
 
+    /// Opens the file in its app, or `reveal`s it in Explorer. A folder opens in Explorer (with
+    /// `reveal`, Explorer shows it in the folder that holds it), as a file link does.
     pub fn open(&self, reveal: bool) -> bool {
         let Some(path) = self.external_path() else { return false };
+        if self.folder {
+            let Some(folder) = local_folder(path) else { return false };
+            return if reveal { crate::run::reveal(&folder) } else { crate::run::open_folder(&folder) }.is_ok();
+        }
         let Some(_checked) = open_local_file(path, false) else { return false };
         if reveal { crate::run::reveal(path).is_ok() } else { platform::open_file(path, DOCUMENT_TYPES) }
     }
@@ -117,6 +133,14 @@ pub fn resolve(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>) -> Option<Named
 /// relative path with a folder in it still means the session folder's file only.
 pub fn resolve_recent(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>, recent: &[PathBuf]) -> Option<NamedFile> {
     let normalized = transcript_path(s, cwd)?;
+    // A folder anywhere on a local fixed volume: opening it in Explorer starts nothing.
+    if folder_shaped(s)
+        && open_local_file(&normalized, false).is_none()
+        && (Path::new(verbatim_free(s)).is_absolute() || inside(&normalized, cwd))
+        && let Some(path) = local_folder(&normalized)
+    {
+        return Some(NamedFile { path, view_only: false, other: None, folder: true });
+    }
     if !inside(&normalized, cwd) && !touched.contains(&normalized) {
         return None;
     }
@@ -133,10 +157,32 @@ pub fn resolve_recent(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>, recent: 
         })
         .flatten();
     match (elsewhere, here) {
-        (Some(path), other) => Some(NamedFile { path: path.clone(), view_only: false, other }),
-        (None, Some(path)) => Some(NamedFile { path, view_only: false, other: None }),
+        (Some(path), other) => Some(NamedFile { path: path.clone(), view_only: false, other, folder: false }),
+        (None, Some(path)) => Some(NamedFile { path, view_only: false, other: None, folder: false }),
         (None, None) => None,
     }
+}
+
+/// `path` as an existing folder on a local fixed volume, never through a reparse point.
+fn local_folder(path: &Path) -> Option<PathBuf> {
+    claude_switch_core::grouping::local::Volume::at(path)?.folder(path)
+}
+
+/// `s` without the `\\?\` of a Windows verbatim path to a drive (`\\?\C:\…`).
+fn verbatim_free(s: &str) -> &str {
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes()[0].is_ascii_alphabetic() => rest,
+        _ => s,
+    }
+}
+
+/// A name written as a folder: ending in a separator, or an absolute path whose last part has no
+/// extension. Whether it is one is for the resolver (`resolve_recent`).
+pub fn folder_shaped(s: &str) -> bool {
+    let bare = verbatim_free(s);
+    local(s)
+        && (bare.ends_with(['\\', '/'])
+            || Path::new(bare).is_absolute() && Path::new(bare).extension().is_none() && bare.contains(['\\', '/']))
 }
 
 /// File names compare as Windows compares them: without case.
@@ -150,6 +196,7 @@ pub(super) fn inside(path: &Path, cwd: &Path) -> bool {
 
 /// Lexical identity only. A caller must never treat this as evidence that a file can be opened.
 pub fn transcript_path(s: &str, cwd: &Path) -> Option<PathBuf> {
+    let s = verbatim_free(s);
     if !local(s) || s.len() > 4096 {
         return None;
     }
@@ -221,6 +268,7 @@ pub(super) fn web_url(s: &str) -> Option<WebUrl<'_>> {
 }
 
 fn local(s: &str) -> bool {
+    let s = verbatim_free(s);
     let b = s.as_bytes();
     if s.is_empty()
         || s.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
@@ -431,8 +479,65 @@ mod tests {
         assert!(pointed.is_file(), "the fixture really leads to a file outside the session");
         let ordinary = resolve("alias/note.md", &cwd, &BTreeSet::new());
         let touched = resolve(pointed.to_str().unwrap(), &cwd, &BTreeSet::from([pointed.clone()]));
+        // A folder through the junction, or the junction itself, is no folder link either.
+        std::fs::create_dir(target.join("sub")).unwrap();
+        let through = resolve(&format!(r"{}\sub\", junction.display()), &cwd, &BTreeSet::new());
+        let itself = resolve(&format!("{}\\", junction.display()), &cwd, &BTreeSet::new());
         std::fs::remove_dir(junction).unwrap();
         assert!(ordinary.is_none());
         assert!(touched.is_none());
+        assert!(through.is_none() && itself.is_none());
+    }
+
+    #[test]
+    fn a_folder_link_refuses_parent_hops_network_paths_and_files() {
+        let dir = crate::testing::Scratch::created("cs-folder-refused");
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::write(dir.join("build.cmd"), "@echo no").unwrap();
+        std::fs::create_dir(dir.join("build")).unwrap();
+        let cwd = dir.join("a");
+        let base = dir.display().to_string();
+        let none = |name: String| assert!(resolve(&name, &cwd, &BTreeSet::new()).is_none(), "{name}");
+        none(format!(r"{base}\a\b\..\"));
+        none(r"..\".into());
+        none(r"\\server\share\folder\".into());
+        none(r"//server/share/folder/".into());
+        none(r"\\?\UNC\server\share\folder\".into());
+        none(format!(r"{base}\build.cmd"));
+        // The folder beside a script of its name is the folder, never the script.
+        let folder = resolve(&format!(r"{base}\build\"), &cwd, &BTreeSet::new()).unwrap();
+        assert!(folder.folder && folder.path().ends_with("build") && folder.path().is_dir());
+    }
+
+    #[test]
+    fn folders_are_found_in_every_written_form_and_link_only_when_they_exist() {
+        // Owner, 2026-12-04: "C:\Users\…\mockups\out\" printed in Chat was no link.
+        let outside = crate::testing::Scratch::created("cs-folder-links");
+        let folder = outside.join("mockups").join("out");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(outside.join("notes.txt"), "x").unwrap();
+        let cwd = crate::testing::Scratch::created("cs-folder-cwd");
+        let text = folder.to_str().unwrap().to_owned();
+        let slashed = text.replace('\\', "/");
+        let quoted = format!("Saved to \"{text}\\\" and {slashed}/ then.");
+        let names: Vec<String> = detect(&quoted).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, [format!("{text}\\"), format!("{slashed}/")]);
+        for name in [format!("{text}\\"), text.clone(), slashed.clone(), format!(r"\\?\{text}\")] {
+            assert!(folder_shaped(&name), "{name}");
+            let file = resolve(&name, &cwd, &BTreeSet::new()).unwrap_or_else(|| panic!("{name}"));
+            assert!(file.folder && file.available() && !file.markdown() && !file.supports_default_app(), "{name}");
+            assert_eq!(file.path(), folder.as_path());
+        }
+        assert_eq!(detect(&format!(r"in \\?\{text}\ now")).len(), 1, "a verbatim path is a link");
+        // Only what exists, and a file outside the session folder is still not linked.
+        assert!(resolve(&format!("{text}-gone\\"), &cwd, &BTreeSet::new()).is_none());
+        assert!(resolve(outside.join("notes.txt").to_str().unwrap(), &cwd, &BTreeSet::new()).is_none());
+        // A relative name is a folder only when written as one and in the session folder.
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        assert!(resolve("out\\", &cwd, &BTreeSet::new()).is_some_and(|f| f.folder));
+        assert!(resolve("out", &cwd, &BTreeSet::new()).is_none());
+        // An answer names it too (Markdown escapes the closing quote's backslash).
+        let names = crate::view::preview::markdown_names(&format!("Open \"{text}\\\" or `{text}\\`."));
+        assert!(names.iter().any(|n| n.trim_end_matches('\\') == text), "{names:?}");
     }
 }

@@ -218,7 +218,10 @@ impl Details {
 
     fn refresh(&mut self, model: &Model, cwd: &Path, side: Side) {
         if self.generation != Some(model.generation) {
-            *self = Self { generation: Some(model.generation), ..Self::default() };
+            // A new transcript (a followed session) starts with fresh lists; the sections the
+            // user folded stay folded.
+            let folded = std::mem::take(&mut self.folded);
+            *self = Self { generation: Some(model.generation), folded, ..Self::default() };
         }
         if side == Side::Files && self.files_revision != Some(model.revision) {
             self.files = changed_files(model, cwd);

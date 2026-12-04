@@ -126,6 +126,19 @@ fn reports_only_parse_bounded_explicit_success_values() {
     assert_eq!(reported_effort("/effort high"), None);
     assert_eq!(reported_model("Set model to Sonnet 4.6 (default)"), Some("Sonnet 4.6".into()));
     assert_eq!(reported_model("Couldn't set model to sonnet"), None);
+    // As Claude Code prints it after `/model` (owner's screenshot, 2026-12-04, and recordings).
+    assert_eq!(reported_model("Set model to `Opus 5.5` for this session only"), Some("Opus 5.5".into()));
+    assert_eq!(
+        reported_model("Set model to `Opus 5.5` and saved as your default for new sessions"),
+        Some("Opus 5.5".into())
+    );
+    assert_eq!(
+        reported_model("Set model to Opus 5.5 and saved as your default for new sessions"),
+        Some("Opus 5.5".into())
+    );
+    assert_eq!(reported_model("Set model to Sonnet 5.5 (this session only)"), Some("Sonnet 5.5".into()));
+    assert_eq!(reported_model("Set model to `sonnet (claude-sonnet-5-5)`"), Some("claude-sonnet-5-5".into()));
+    assert_eq!(reported_model("Set model to `Opus 5.5"), None);
     assert_eq!(reported_model("Set model to bogus\u{1b}"), None);
 }
 
@@ -407,4 +420,21 @@ fn ultracode_off_while_already_off_is_confirmed_by_its_recorded_reply() {
     chat.observe_cli(&ChatInfo::default(), &screen, now);
     assert_eq!(chat.cli_report.ultracode, Some(false));
     assert!(chat.error.is_none(), "{:?}", chat.error);
+}
+
+#[test]
+fn a_json_tabs_model_chip_follows_a_model_reply_before_and_after_the_first_message() {
+    // Owner, 2026-12-04: a new JSON session showed "Fable" after "/model opus" said "Set model to
+    // `Opus 5.5` for this session only".
+    let mut chat = Chat::default();
+    let mut info = ChatInfo::default();
+    chat.set_starting_model(Some("claude-fable-5".into()));
+    assert!(chat.observe_stream_model(Some(&(1, "Set model to `Opus 5.5` for this session only".into()))));
+    assert_eq!(chat.chip_model(&info), Some("Opus 5.5"));
+    assert!(!chat.observe_stream_model(Some(&(1, "Set model to `Opus 5.5` for this session only".into()))));
+    // The transcript's older assistant model does not take the chip back.
+    info.model = Some("claude-fable-5".into());
+    assert_eq!(chat.chip_model(&info), Some("Opus 5.5"));
+    assert!(chat.observe_stream_model(Some(&(2, "Set model to `sonnet (claude-sonnet-5-5)`".into()))));
+    assert_eq!(chat.chip_model(&info), Some("claude-sonnet-5-5"));
 }

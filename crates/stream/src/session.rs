@@ -237,6 +237,10 @@ pub struct Session {
     /// The session the latest `system/init` named, when it was the tab's own.
     pub named: Option<String>,
     pub model: Option<String>,
+    /// The newest "Set model to …" line `/model` printed, with a count that grows with each one.
+    pub model_set: Option<(u64, String)>,
+    /// A `system/init` came from this process.
+    inited: bool,
     pub mode: Option<String>,
     /// Auto was refused because the settings turn it off (`error_code: auto_mode_settings`); a
     /// refusal for another reason (the model) does not set it. Cleared by a new session.
@@ -301,6 +305,8 @@ impl Session {
             identity_lost: false,
             named: None,
             model: None,
+            model_set: None,
+            inited: false,
             mode: None,
             auto_mode_refused: false,
             auto_mode_disabled: false,
@@ -343,6 +349,15 @@ impl Session {
     }
 
     /// A message the host wrote by other means (a recording's), noted as sent.
+    /// Only after this process's `system/init`: what came before it (a resumed session's history,
+    /// if it were replayed) says nothing of the model this launch runs on.
+    fn note_model_set(&mut self, line: Option<String>) {
+        if let Some(line) = line.filter(|_| self.inited) {
+            let count = self.model_set.as_ref().map_or(1, |(n, _)| n + 1);
+            self.model_set = Some((count, line));
+        }
+    }
+
     pub(crate) fn note_sent(&mut self, uuid: String, text: String) {
         self.sent.push(Sent {
             uuid,
@@ -920,6 +935,7 @@ impl Session {
                 self.model = init.model.or(self.model.take());
                 self.mode = init.permission_mode.or(self.mode.take());
                 self.version = init.version.or(self.version.take());
+                self.inited = true;
                 self.capabilities = init.capabilities;
                 self.slash_commands = init.slash_commands;
                 self.terminal_slash_commands = init.terminal_slash_commands;
@@ -952,6 +968,9 @@ impl Session {
                 events.push(Event::Read);
             }
             Incoming::User(note) => {
+                if note.parent_tool_use_id.is_none() {
+                    self.note_model_set(note.model_set);
+                }
                 if note.mcp_start && !note.is_replay {
                     events.push(Event::McpStarted);
                 }
@@ -1049,7 +1068,10 @@ impl Session {
                     .map_or(0, |d| d.as_secs() as i64);
                 self.limit_rejected = rejected_until.map(|r| (r, kind, arrived));
             }
-            Incoming::LocalCommand => events.push(Event::Read),
+            Incoming::LocalCommand(model_set) => {
+                self.note_model_set(model_set);
+                events.push(Event::Read);
+            }
             Incoming::Quiet | Incoming::Unknown { .. } => {}
             Incoming::Ask(ask) => {
                 let request_id = ask.request_id.clone();

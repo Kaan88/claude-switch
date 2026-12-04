@@ -202,6 +202,10 @@ no identity for rename, goals and handover (`B/resume_tabs.rs:612`).
    or MCP servers are declared. The process emits nothing by itself before the first user message
    (seen), so this reply is how the tab knows it is up. It gives the version, command list, model
    list and current permission mode.
+   The model chip follows `/model`'s reply ("Set model to …", a record whose content is a
+   `<local-command-stdout>`), taken only after this process's first `system/init`. Whether a
+   `--resume` replays older `/model` replies before that init is unchecked (not recorded); if it
+   did, they are ignored, so they cannot beat the launch's model.
 3. The tab shows "Starting Claude Code…" in the composer's notice until the reply. A message sent
    meanwhile waits in Chat (held, as a draft is held today) and goes out after the reply.
 4. Start times: `initialize` answered in 0.45 s (seen). The first `system/init` after a message
@@ -771,7 +775,7 @@ and the owner has used it as the default for a release.
 - Changing the setting never restarts a running process. It applies to new tabs and to a tab's
   next start or wake.
 - **One session in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a Sessions row,
-  or the row menu's "Open in JSON mode as…" (an account), opens that session as a JSON tab in the
+  or the row menu with Shift held ("Open in JSON mode" or "Open in JSON mode as…"), opens that session as a JSON tab in the
   Chat layout whatever the setting and the default layout say. Only for that opening: the tab is
   saved without `engine`, and a restart with tabs, a wake after sleep or a relaunch follows the
   setting ("no remember, always what the setting is set to"). The New session dialog's "Open in
@@ -1754,7 +1758,7 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   identity check go on and the next `init` is taken as the reset's new session. Once that `init`
   came, what was asked meanwhile is asked.
 - **A one-off JSON opening (owner, 2026-12-03).** Shift+double-click on a Sessions row (the
-  folder's default account) or "Open in JSON mode as…" (right after "Open as…" in the row menu)
+  folder's default account) or the row menu's open entries while Shift is held ("Open in JSON mode as…" for an account)
   sets `Streams::json_once` around the launch; `try_open_stream_tab` takes it and opens a stream
   tab without asking the setting or the default layout (`stream_refused` with `once`), forces the
   Chat layout and marks the tab `StreamTab::once`. Everything else is a new JSON tab's: the

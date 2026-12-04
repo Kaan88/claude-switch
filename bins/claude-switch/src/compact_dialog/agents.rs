@@ -57,6 +57,43 @@ pub(crate) fn checked_default(default: &str, found: &[Agent], account: &str) -> 
     }
 }
 
+/// As [`checked_default`], for the agent the session itself ran as (`--agent`, read from its
+/// transcript): a manual handover into a new tab keeps it when the target has it.
+pub(crate) fn checked_session_agent(name: &str, found: &[Agent], account: &str) -> Result<(), String> {
+    if found.iter().any(|agent| agent.name == name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "The session ran as the agent “{name}”, which was not found for {account} in its folder, so the new chat starts as plain Claude."
+        ))
+    }
+}
+
+/// The agent a new tab's handover starts as: an explicit one as given, else the session's own,
+/// else the Settings default, each only when `found` (read only when needed) has it; the notice
+/// when one was dropped.
+pub(crate) fn pick(
+    explicit: Option<&str>,
+    own: Option<&str>,
+    default: Option<&str>,
+    found: impl FnOnce() -> Vec<Agent>,
+    account: &str,
+) -> (Option<String>, Option<String>) {
+    if let Some(name) = explicit {
+        return (Some(name.to_owned()), None);
+    }
+    type Check = fn(&str, &[Agent], &str) -> Result<(), String>;
+    let (name, checked): (&str, Check) = match (own, default) {
+        (Some(own), _) => (own, checked_session_agent),
+        (None, Some(default)) => (default, checked_default),
+        (None, None) => return (None, None),
+    };
+    match checked(name, &found(), account) {
+        Ok(()) => (Some(name.to_owned()), None),
+        Err(notice) => (None, Some(notice)),
+    }
+}
+
 /// Settings › Handovers: every account's agents, each with the accounts that have it when not all do.
 pub(crate) fn settings_choices(per_account: &[(String, Vec<Agent>)]) -> Vec<(String, String)> {
     let mut names: BTreeMap<&str, Vec<&str>> = BTreeMap::new();

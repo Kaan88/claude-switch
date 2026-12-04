@@ -195,6 +195,48 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   reminders wait and then are the continue; Cancel, and no second continue when the limit hits
   again with nothing done, both kept per session in marks. DESIGN.md, "Continue after a usage
   limit". Not checked against a recorded limit notice.
+- **"Open in JSON mode" on the handover dialog** (done 2026-12-04 on `s-handover`): New session's
+  one-off box on the Compact and open review (Alt+J), shown only on the terminal engine, off each
+  time, quiet with in place, ignored by In OpenCode; a new tab's handover then opens as a one-off
+  JSON tab (`start_json_once`). The Review handover window is the same dialog. Not seen opening a
+  real JSON tab (needs a Claude Code session).
+- **A manual handover keeps the session's agent** (done 2026-12-04 on `s-handover`): nothing knew
+  which agent a session ran as, so a new tab started with the Settings default or plain Claude.
+  Claude Code records it as an `agent-setting` transcript record (`sessions::agent_setting`); the
+  Compact and open dialog and `compact --open` (so `/switch-compact`) now preselect it before the
+  Settings default, checked against the target account and folder, and say when it is dropped. The
+  dialog's note says In OpenCode starts without it and in place keeps it. JSON tabs pass `--agent`.
+- **An in-place handover keeps the Details panel open** (done 2026-12-04 on `s-handover`): the
+  panel opens by itself while the session has something to list, and the tab following `/clear`'s
+  new, empty session closed it. Following another session now holds an open panel open on the same
+  tab (`Chat::keep_side`), and the sections the user folded stay folded across the new transcript.
+- **A stopped automatic handover no longer also opens the handover dialog** (done 2026-12-04 on
+  `s-handover`): a JSON tab's in-place handover stopped because Claude Code was not at rest set the
+  tab to ask with the dialog, which opened at the next poll over the card. It now keeps the saved
+  summary and waits for rest, in front as behind (`rest_blocker`), then rolls over with it.
+- **The row menu follows Shift for JSON mode** (done 2026-12-04 on `s-menu`): with Shift held, the row
+  menu's "Open in CLI" and "Open as…" read "Open in JSON mode" and "Open in JSON mode as…" and open in
+  JSON mode (they follow Shift live while the menu is open, through `ModifiersChanged`); "Open in
+  Desktop" goes quiet meanwhile; the separate "Open in JSON mode as…" entry is gone. Shift+double-click
+  unchanged. Test over the menu items; not seen in the running app.
+- **Folder paths in Chat are links** (done 2026-12-04 on `s-chat`): a folder written quoted, with a
+  trailing separator, as `\\?\` or with forward slashes links when it exists on a local fixed volume
+  (anywhere when absolute; in the session folder when relative and ending in a separator), in
+  messages, answers and tool rows (summary, command, result); a click opens it in Explorer,
+  Ctrl+click shows it in its parent. Decided: opening a folder starts nothing, so it is not held to
+  the session folder as files are. A command's text now also links web addresses. Not seen on screen.
+- **A question card shows whole descriptions and keeps its size** (done 2026-12-04 on `s-chat`):
+  a choice's description is wrapped under it at its list's width (beside a preview or not, in JSON
+  and terminal tabs; a short window still drops descriptions first), and a question's card keeps
+  the tallest height it had until it is answered, its foot at the bottom. Not seen on screen.
+- **A sent message no longer stays queued** (done 2026-12-04 on `s-chat`): Claude Code records a
+  pasted picture as "[Image #3]text", with no space after the marker, so a message with a picture
+  never matched its bubble (nor its entry); the markers are now taken off first. Send now writes
+  only Claude Code's own key, so it sends nothing again. Not tried in a live session.
+- **The model chip follows `/model`** (done 2026-12-04 on `s-chat`): the reply's backticked
+  forms ("`Opus 5.5` for this session only", "… and saved as your default", "`sonnet (claude-sonnet-5-5)`")
+  were not read as a model; a JSON tab now takes the reply from its stream (replayed record or local
+  command), before the first message too. Not tried in a live session.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
   the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
@@ -1047,78 +1089,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   Never tried in the running app with real Claude Code (only the demo over fake-claude, for typing).
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
-
-- **The row menu's JSON entry is not what was asked.** 0.1.15 added a separate "Open in JSON mode
-  as…" entry after "Open as…" (c706c24b). The owner wanted no extra entry: while Shift is held
-  with the session's menu open, its existing open entries switch to JSON mode in place ("Open in
-  CLI" opens in JSON mode, "Open as…" offers the accounts and opens in JSON mode; the labels say
-  so while Shift is down, and go back when it is released). Entries with no JSON meaning ("Open in
-  Desktop", "Continue in another folder…", "Compact and open…" and the like) stay as they are or
-  go quiet while Shift is held; decide which by what each one opens. Remove "Open in JSON mode
-  as…". Shift+double-click on a row and the New session dialog's box stay as they are. Still one-off
-  and not remembered, with the same checks and fallback as now.
-- **The same "Open in JSON mode" box on the Compact and open dialog** (`compact_dialog`), as on
-  New session (08c40acf): shown only while Chat talks to Claude Code through the terminal, off each
-  time the dialog opens, never saved, footer left. It applies only when the handover opens a new
-  tab; with in place chosen it is quiet ("new tab only"), and In OpenCode ignores it. With it on,
-  the handover's new tab is a one-off JSON tab, not remembered. Check whether the Review handover
-  window that opens after a background handover shares the same Open path and should get it too.
-- **An in-place handover tends to close the Details panel.** After a handover continues in place,
-  the session's Details panel is often closed. It should stay as the user left it (open, on the
-  same view) while the tab follows the new session. Find what closes it: the session change after
-  `/clear`, the tab following the new id, or the layout switch to Chat.
-- **A stopped automatic handover also pops up the manual handover dialog** (owner's screenshot,
-  2026-12-04): the card read "Handover stopped · Received the agent's rollover note · Prepared the
-  summary · ! Waiting to save the handover · Stopped because Claude Code was not at rest (a turn, a
-  request or a queued message), so /clear was not sent. Nothing else was sent. The handover is saved
-  at …\handover\<id>.md; open it from the session's Handovers list." and the manual Compact and open
-  dialog opened as well. The card already says what happened and where the file is; the dialog on
-  top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
-  whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
-  summary is saved and still covers the session) rather than asking.
-- **A sent message can stay shown as queued** (owner's screenshot, 2026-12-04, a terminal tab in
-  Chat): the message (text and a pasted picture) appears in the conversation as sent, followed by
-  tool rows, yet a bubble with the same text stays at the bottom with "Queued — waiting for its
-  turn" and **Send now**. Seen "sometimes", for some commands. The queued bubble must go once the
-  transcript shows the message; check how a queued draft is matched to its echo (the picture
-  marker "[Picture]" against the transcript's image block, text normalisation) and whether a
-  pasted-picture message is never matched. Send now on it must not send it a second time.
-- **A question card's cut-off option text cannot be read** (owner's screenshot, 2026-12-04, a JSON
-  tab): a question with previews ("How should Settings be organised?") lists three options whose
-  descriptions end in "…" ("Merge into 4 sections: Appearance · Uninstall & leftovers…", "Drop the
-  left index entirely. One scrolling column with ca…", "Keep the approved mockup's 10-section index
-  as is; only…"), and nothing shows the rest: the preview pane beside them says "No preview for this
-  choice." The whole description must be readable: e.g. show the focused option's full
-  description in the preview pane when the option has no preview (and above the preview when it
-  has one), and/or wrap descriptions instead of cutting them, and a tooltip on hover. Check the
-  plain (no-preview) question card and the terminal tab's card for the same cut.
-- **The question card jumps in size while answering** (owner, 2026-12-04): as the user answers a
-  question with several parts, the card resizes from big to normal and back, so it jumps under the
-  pointer. It should keep one size for the whole question (e.g. sized once for its tallest part,
-  or growing only, until it is answered), so a click lands where the user aimed. Find what changes
-  the height between parts or after a choice (previews on and off, the "Chat about this" row, the
-  denials line, the density fit in `question::place`).
-- **The model chip does not follow the chosen model, in JSON and terminal tabs** (owner's
-  screenshot, 2026-12-04, a new session in JSON mode; the owner then saw the same in terminal
-  mode): the user chose a model with `/model`; the conversation shows "/model opus Set model to
-  `Opus 5.5` for this session only", but the chip still reads "Fable". The chip must show the model
-  the session runs on after a `/model` (typed, from the menu or the picker) and, in a JSON tab,
-  after `set_model`. Check what each engine reads the model from (JSON: `init.model`,
-  `system/status`, the `set_model` reply, the local command's output; terminal: the transcript's
-  assistant records, the `/model` local command output, the screen) and whether a new session's
-  chip takes the model only once at start or only from the first assistant reply. Also check that
-  the choice made in the picker before the first message reaches the session (and the chip) at all.
-- **Folder paths in Chat should be clickable** (owner, 2026-12-04): a path printed in the
-  conversation, e.g. `"C:\Users\kaank\Desktop\screenshot-tool\mockups\out\"` (quoted, ending in a
-  backslash), is not a link. Make Windows paths to folders clickable like file links (open the
-  folder in Explorer; Ctrl+click as for files), including quoted ones, ones with a trailing
-  backslash, `\\?\` and forward-slash forms, in messages and tool rows. Only paths that exist.
-- **A manual handover must keep the same agent** (owner, 2026-12-04): a handover started by hand
-  (the Compact and open dialog, `/switch-compact`, `compact --open`) must continue with the agent
-  the session ran as (`--agent`), as an in-place handover keeps it by keeping the process. Check
-  the new-tab path (DESIGN.md: "new tabs only: a session continued in place keeps its process and
-  agent" and the "agent was not found for that account" fallback), the dialog's "Open as"/account
-  choice, OpenCode, and JSON tabs; say in the dialog when the agent cannot be kept and why.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
