@@ -286,18 +286,11 @@ mod tree {
         }
     }
 
-    /// Holds every thread of the job's processes still.
+    /// The processes of the job (and `child` itself).
     #[cfg(windows)]
-    pub fn freeze(job: Option<&Job>, child: u32) -> Frozen {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        };
+    pub(super) fn job_pids(job: Option<&Job>, child: u32) -> Vec<u32> {
         use windows_sys::Win32::System::JobObjects::{
             JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
-        };
-        use windows_sys::Win32::System::Threading::{
-            OpenThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
         };
         let mut pids = vec![child];
         if let Some(job) = job {
@@ -315,61 +308,94 @@ mod tree {
                     let count = (*list).NumberOfProcessIdsInList as usize;
                     let ids = std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>();
                     for i in 0..count.min(512) {
-                        pids.push(*ids.add(i) as u32);
+                        let pid = *ids.add(i) as u32;
+                        if !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
                     }
                 }
             }
         }
+        pids
+    }
+
+    /// Holds every thread of the job's processes still. Passes repeat until one finds nothing
+    /// new (a thread or process started while the last pass ran is held too).
+    #[cfg(windows)]
+    pub fn freeze(job: Option<&Job>, child: u32) -> Frozen {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        };
         let mut held = Vec::new();
-        // SAFETY: a snapshot of the threads, checked and closed; the handles kept are closed by
-        // `release`.
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-                return Frozen(held);
-            }
-            let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-            let mut ok = Thread32First(snapshot, &mut t);
-            while ok != 0 {
-                if pids.contains(&t.th32OwnerProcessID) {
-                    let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, t.th32ThreadID);
-                    if !h.is_null() {
-                        if SuspendThread(h) != u32::MAX {
-                            // `SuspendThread` only asks; reading the context waits until the
-                            // thread has stopped, before the program's stamp is checked.
-                            settled(h);
-                            held.push(h);
-                        } else {
-                            CloseHandle(h);
+        let mut seen: Vec<u32> = Vec::new();
+        // At most 32 passes: a process that starts threads without end is held as far as it got.
+        for _ in 0..32 {
+            let pids = job_pids(job, child);
+            let mut found = false;
+            // SAFETY: a snapshot of the threads, checked and closed; the handles kept are closed
+            // by `release`.
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+                    break;
+                }
+                let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+                let mut ok = Thread32First(snapshot, &mut t);
+                while ok != 0 {
+                    if pids.contains(&t.th32OwnerProcessID) && !seen.contains(&t.th32ThreadID) {
+                        seen.push(t.th32ThreadID);
+                        found = true;
+                        let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, t.th32ThreadID);
+                        if !h.is_null() {
+                            if SuspendThread(h) != u32::MAX {
+                                // `SuspendThread` only asks; reading the context waits until the
+                                // thread has stopped, before the program's stamp is checked. A
+                                // thread whose context cannot be read stays held all the same
+                                // (its suspension was asked for).
+                                let _confirmed = (0..3).any(|_| settled(h));
+                                held.push(h);
+                            } else {
+                                CloseHandle(h);
+                            }
                         }
                     }
+                    ok = Thread32Next(snapshot, &mut t);
                 }
-                ok = Thread32Next(snapshot, &mut t);
+                CloseHandle(snapshot);
             }
-            CloseHandle(snapshot);
+            if !found {
+                break;
+            }
         }
         Frozen(held)
     }
 
     /// Waits until a suspended thread has really stopped: `GetThreadContext` returns only then.
+    /// False when the context could not be read (then nothing was waited for).
     #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn settled(thread: windows_sys::Win32::Foundation::HANDLE) {
+    pub(super) fn settled(thread: windows_sys::Win32::Foundation::HANDLE) -> bool {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
         #[cfg(target_arch = "x86_64")]
         const FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
         #[cfg(target_arch = "aarch64")]
         const FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_ARM64;
         // SAFETY: a zeroed CONTEXT is valid plain data; boxed for its alignment; the handle is
-        // open with THREAD_GET_CONTEXT (a failure only means no wait, as before).
+        // open with THREAD_GET_CONTEXT.
         unsafe {
             let mut context: Box<CONTEXT> = Box::new(std::mem::zeroed());
             context.ContextFlags = FLAGS;
-            GetThreadContext(thread, &mut *context);
+            GetThreadContext(thread, &mut *context) != 0
         }
     }
 
     #[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    fn settled(_thread: windows_sys::Win32::Foundation::HANDLE) {}
+    pub(super) fn settled(_thread: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        true
+    }
 
     #[cfg(not(windows))]
     pub fn freeze(_job: Option<&Job>, _child: u32) -> Frozen {
@@ -592,14 +618,34 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_frozen_installer_is_in_its_job_held_still_and_ended_with_it() {
+        use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+        // cmd starts ping: the installer and a process of its own, both in the job.
         let mut command = Command::new("cmd");
         command.args(["/c", "ping -n 30 127.0.0.1 >NUL"]);
         let (mut child, job) = tree::spawn(&mut command).unwrap();
         assert!(job.is_some(), "the installer was put in its job");
+        let until = Instant::now() + Duration::from_secs(10);
+        while tree::job_pids(job.as_ref(), child.id()).len() < 2 {
+            assert!(Instant::now() < until, "ping started in the job");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let frozen = tree::freeze(job.as_ref(), child.id());
-        assert!(!frozen.0.is_empty(), "its threads are held (and confirmed stopped)");
+        assert!(frozen.0.len() >= 2, "the threads of both processes are held");
+        for &h in &frozen.0 {
+            // SAFETY: a thread handle the freeze holds. Suspending again returns the earlier
+            // count: at least one, it was held; then the extra hold is taken back.
+            let before = unsafe { SuspendThread(h) };
+            unsafe { ResumeThread(h) };
+            assert!(before != u32::MAX && before >= 1, "suspended ({before})");
+            assert!(tree::settled(h), "its context reads (it has stopped)");
+        }
         frozen.release(true);
         tree::end(&mut child, job.as_ref());
         assert!(child.try_wait().unwrap().is_some());
+        let until = Instant::now() + Duration::from_secs(10);
+        while tree::job_pids(job.as_ref(), child.id()).len() > 1 {
+            assert!(Instant::now() < until, "ping ended with the job");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
