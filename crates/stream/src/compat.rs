@@ -670,6 +670,35 @@ mod tests {
     }
 
     #[test]
+    fn the_newer_recordings_by_the_current_recorder_pass_their_expectations() {
+        // Recorded by the recorder that writes what the app writes (wire::encode): CI run
+        // 47306198892 with 2.1.336, and `plan` by hand with 2.1.335 (2026-12-04).
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let recorded = [
+            ("2.1.336", "plain"),
+            ("2.1.336", "sends"),
+            ("2.1.336", "permission-allow"),
+            ("2.1.336", "permission-deny"),
+            ("2.1.336", "question"),
+            ("2.1.336", "picture"),
+            ("2.1.336", "clear"),
+            ("2.1.336", "stop"),
+            ("2.1.336", "rewind"),
+            ("2.1.335", "plan"),
+        ];
+        for (version, name) in recorded {
+            let read = |file: String| std::fs::read_to_string(dir.join(version).join(file)).expect("fixture");
+            let (out, stdin) = (read(format!("{name}.jsonl")), read(format!("{name}.stdin.jsonl")));
+            let r = replay(&out, &stdin, None);
+            assert_eq!(check(name, &r), Vec::<String>::new(), "{version}/{name}");
+        }
+        // The picture as Chat sends it: the text, then the image block.
+        let stdin = std::fs::read_to_string(dir.join("2.1.336/picture.stdin.jsonl")).unwrap();
+        let line = stdin.lines().find(|l| l.contains(r#""type":"image""#)).expect("the picture");
+        assert!(line.find(r#""type":"text""#) < line.find(r#""type":"image""#), "{line}");
+    }
+
+    #[test]
     fn names_are_looked_for_in_the_binary_and_public_ones_in_the_sdk() {
         let used = "[public]\ncan_use_tool\n# a note\n[internal]\nsend_now\n";
         assert_eq!(used_names(used), (vec!["can_use_tool"], vec!["send_now"]));
