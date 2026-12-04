@@ -150,7 +150,7 @@ fn an_empty_read_finishes_and_the_next_poll_can_show_codex_output() {
 }
 
 #[test]
-fn a_cold_output_stays_reading_until_its_first_large_record_is_complete() {
+fn a_cold_output_with_a_first_large_record_is_read_on_without_waiting_for_the_next_tick() {
     let scratch = crate::testing::Scratch::created("cs-workers-large-log");
     demo_jobs(&scratch, now_ms()).unwrap();
     let event = serde_json::json!({"type":"item.completed","item":{"type":"command_execution","command":"build",
@@ -160,11 +160,8 @@ fn a_cold_output_stays_reading_until_its_first_large_record_is_complete() {
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
-    w.poll(|| {});
-    settle(&mut w);
-    let output = w.output.as_ref().unwrap();
-    assert!(output.entries.is_empty() && output.tail.as_ref().unwrap().behind());
-    assert_eq!(output.empty_message, "Reading…");
+    // The first read of the output only finds the record unfinished (`behind`); the next one is
+    // started at once by `take`, not at the next tick of the feed timer.
     w.poll(|| {});
     settle(&mut w);
     let output = w.output.as_ref().unwrap();
@@ -283,6 +280,11 @@ fn polling_recovers_after_a_panicked_read_and_replaces_the_old_rows() {
     settle(&mut w);
     assert_eq!(w.output.as_ref().unwrap().empty_message, "The output read did not finish.");
     std::fs::write(&path, message("after")).unwrap();
+    // The poll right after a failure is let go by, so that a read that panics every time does not
+    // repeat the whole cold read each second; the next one reads.
+    w.poll(|| {});
+    settle(&mut w);
+    assert_eq!(w.output.as_ref().unwrap().empty_message, "The output read did not finish.");
     w.poll(|| {});
     settle(&mut w);
     let entries = &w.output.as_ref().unwrap().entries;
@@ -392,4 +394,100 @@ fn an_output_asked_for_that_the_scan_does_not_list_is_not_replaced_by_another_jo
     assert_eq!(w.selected_job().map(|j| j.id.as_str()), Some("job_k3x_2-search-fuzz"));
     w.select("job_k3x_1-crlf");
     assert!(!w.asked_is_gone() && w.asked.is_none());
+}
+
+#[test]
+fn a_read_that_fails_again_and_again_backs_off_and_one_that_works_ends_it() {
+    assert_eq!((1..=8).map(backoff).collect::<Vec<_>>(), [1, 2, 4, 8, 16, 30, 30, 30]);
+    let scratch = crate::testing::Scratch::created("cs-workers-backoff");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    w.select("job_k3x_4-tile-cache");
+    let output = w.output.as_mut().unwrap();
+    for _ in 0..3 {
+        output.failed();
+    }
+    assert_eq!((output.failures, output.wait), (3, 4));
+    // The polls during the wait start nothing; the tail stays where it is.
+    for left in [3, 2, 1, 0] {
+        output.poll_read(|| {});
+        assert!(output.reading.is_none());
+        assert_eq!(output.wait, left);
+    }
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_ref().unwrap();
+    assert_eq!((output.failures, output.wait), (0, 0), "a read that returned ends the back-off");
+    assert!(!output.entries.is_empty());
+}
+
+#[test]
+fn a_log_with_more_than_one_step_waiting_is_read_again_without_the_next_tick() {
+    use std::io::Write as _;
+    let scratch = crate::testing::Scratch::created("cs-workers-behind");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    w.select("job_k3x_4-tile-cache");
+    w.poll(|| {});
+    settle(&mut w);
+    // Two steps of lines appended after the first read: one poll takes the first, `take` the second.
+    let path = scratch.join("job_k3x_4-tile-cache.jsonl");
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let line = "{\"type\":\"text\",\"part\":{\"text\":\"more\"}}\n";
+    for _ in 0..(2 * log::STEP / line.len() + 10) {
+        file.write_all(line.as_bytes()).unwrap();
+    }
+    let before = w.output.as_ref().unwrap().entries.len();
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_ref().unwrap();
+    assert!(!output.behind, "nothing is left unread after one poll");
+    assert!(output.entries.len() > before);
+    assert!(output.tail.as_ref().is_some_and(|t| !t.behind()));
+}
+
+#[test]
+fn a_failed_read_leaves_no_behind_flag_and_another_jobs_wake_does_not_count_the_back_off_down() {
+    let scratch = crate::testing::Scratch::created("cs-workers-behind-failed");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    w.select("job_k3x_4-tile-cache");
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_mut().unwrap();
+    output.behind = true;
+    let tail = output.tail.take().unwrap();
+    output.reading = Some(
+        Job::start(
+            || {},
+            move |_, _| {
+                drop(tail);
+                panic!("simulated reader panic")
+            },
+        )
+        .unwrap(),
+    );
+    // The failed read goes through `take` as a wake would deliver it: no immediate re-read.
+    for _ in 0..200 {
+        w.take();
+        if w.output.as_ref().unwrap().reading.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = w.output.as_ref().unwrap();
+    assert!(!output.behind && output.reading.is_none() && output.wait == 1);
+    w.take();
+    w.take();
+    assert!(w.output.as_ref().unwrap().reading.is_none(), "wakes do not read, nor count the wait down");
+    assert_eq!(w.output.as_ref().unwrap().wait, 1);
 }

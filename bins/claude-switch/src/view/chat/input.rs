@@ -760,13 +760,18 @@ impl AppState {
     }
 
     pub(crate) fn detail_scroll_press(&mut self, target: Option<Target>, x: f32, y: f32) -> bool {
-        target == Some(Target::Chat(Control::DetailScroll))
-            && !self.picture_overlay()
-            && self
-                .tabs
-                .shown_mut()
-                .and_then(|tab| tab.pane.as_mut())
-                .is_some_and(|pane| pane.chat.details.scroll_press(x, y))
+        if target != Some(Target::Chat(Control::DetailScroll)) || self.picture_overlay() {
+            return false;
+        }
+        let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) else { return false };
+        let pressed = pane.chat.details.scroll_press(x, y);
+        if pressed {
+            // The press housekeeping of `chat_press`, without moving focus: no popup stays open.
+            pane.chat.commands.open = false;
+            pane.chat.popups.close();
+            pane.chat.question.previews.unselect();
+        }
+        pressed
     }
 
     pub fn chat_press(&mut self, cx: &Cx<'_, Msg>, target: Option<Target>, x: f32, y: f32, clicks: u32) -> bool {
@@ -1083,7 +1088,7 @@ impl AppState {
                     chat.side_reveal = false;
                 }
             }
-            Control::Remove(i) if i < chat.chips.len() && !chat.locked() => {
+            Control::Remove(i) if i < chat.chips.len() && !chat.editor_locked() => {
                 chat.remove_chip(i);
             }
             Control::MoreChips => chat.chip_page = (chat.chip_page + 1) % chat.attachment_pages(),
@@ -1259,9 +1264,7 @@ impl Chat {
     }
 
     pub(crate) fn end_drag(&mut self, point: Option<(f32, f32)>) -> bool {
-        if self.details.end_drag(point) {
-            return true;
-        }
+        let details = self.details.end_drag(point);
         if let Some((x, y)) = point {
             self.resize_drawer(y);
             if self.editor_drag {
@@ -1270,7 +1273,7 @@ impl Chat {
         }
         self.editor_words = None;
         let preview = self.question.previews.release(point);
-        self.resizing.take().is_some() | std::mem::take(&mut self.editor_drag) | preview
+        details | self.resizing.take().is_some() | std::mem::take(&mut self.editor_drag) | preview
     }
 
     /// A drag in the message box: by characters, or by whole words after a double click.

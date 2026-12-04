@@ -220,6 +220,19 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   a rename for a session the process does not run finishes with a reason; `Drained` is
   `#[must_use]`. The flood test waits for the fake's end (it now exits with `exit`) and counts the
   end's two wakes.
+- **Follow-ups of the panel, agents and worker-output reviews** (done on `fu-chat`). Panel: hiding
+  the Session view, a click on the panel scrollbar (it closes the slash picker and popups) and a
+  drag ended by a tab switch no longer leave a grab, an open picker or a stuck drag. Agents list:
+  the MCP card's arrow expands within 28 px of its edge, expanded rows are looked up without
+  cloning ids, `claude.ai` server names collapse and trim underscores like Claude Code's, and the
+  stream crate carries its own small MCP-launch matcher (a test keeps it equal to the core's; core
+  is now a dev-dependency only). Codex worker output: a read that fails again and again backs off
+  (1, 2, 4 ... 30 polls), a log with more waiting is read on at once, a huge record across the
+  window start is skipped when eight records follow it, and a preview cut does not begin with an
+  orphaned combining mark. Terminal Chat's effort panel: a wheel report closes the panel with the
+  checked Esc, the editor's menu and the chip's × follow `editor_locked()`, and a draft sent into
+  the panel saves no screen report. A sent message with a link or code in it links every existing
+  file of its row, not only Markdown.
 
 - **Chat's effort choices apply to this session only** (owner, 2026-12-02; done 2026-12-02 on
   `ultracode`). Claude Code 2.1.333 saves a typed `/effort <level>` as the account's default
@@ -1072,16 +1085,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
-- **Terminal Chat's session-only effort panel (review of `b6fbef18`):**
-  - A terminal mouse-wheel report interrupts the step without sending Esc, leaving the panel open.
-    Distinguish wheel reports from typed input or arrange a checked close.
-  - Context-menu Paste/Undo and the attachment chip's × still check `locked()`. Use the same
-    `editor_locked()` rule as the keyboard while the panel owns terminal writes.
-  - Enter on an ordinary draft during the panel can save a screen report on every press. Avoid
-    repeated reports for this expected wait.
-
-
-
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on
   `startup-update`: `tools/forgejo-mirror/mirror.yml` (a Forgejo Actions workflow: every 15 minutes
   and by hand, both files from GitHub's newest release, each checked as Switch reads it (16 KiB;
@@ -1094,11 +1097,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   (tested: accepted with its trailing slash, the file read beside it). The step's script runs in
   the recorder's tests against a local source and a local bare remote. Left: `claude-code-ok.txt`
   appears there once the check has passed a version (no API credit yet).
-- **A file path in a rendered message of the user's is not a link** (left from the rendered
-  messages, 2026-12-02). A plain bubble underlines any existing file it names (a `.png`, a `.pdf`);
-  once the message has a link or code in it, it is drawn by the answers' renderer, which links only
-  Markdown files and web addresses (`preview::markdown_paths`). Maybe: let `Preview::sent` link
-  every existing file of the row's `Files`, outside links and code.
 
 ## Later (the owner's list)
 
@@ -2537,14 +2535,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 ## Left from the panel tabs and scrollbar review
 
-- Hiding the Session view by keyboard during a details-scrollbar drag leaves the grab set (`view/mod.rs:444`,
-  `toggle_session_view`); call `details.hide_scrollbar()` there.
-- A click on the panel scrollbar skips Chat's press housekeeping (`app.rs:525`): the slash picker and popups stay
-  open; close them in `detail_scroll_press` without moving focus.
-- `Chat::end_drag` returns early after a details drag (`view/chat/input.rs:1184`); reset `resizing` and
-  `editor_drag` anyway.
-- Tests: the badge test rebuilds the badge with the same formula (no geometry check); nothing covers the Session
-  view tabs after the move to `Segment`, its details scrollbar, a drag ended by a tab switch, or the hover widening.
 
 ## Left from the JSON tab fixes review
 
@@ -2554,16 +2544,6 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 ## Left from the agents list and MCP warning review
 
-- Avoid cloning task and run IDs on each frame just to check the expanded set in
-  `chat/side/paint.rs` and `chat/side/workflows.rs` (`expanded_runs`).
-- Give the MCP card's expand arrow a larger hit target than its current 12-pixel strip.
-- Match Claude Code's normalization for `claude.ai` server names in `chat/mcp_warning.rs`:
-  it also collapses repeated underscores and trims leading and trailing underscores.
-- Keep the stream crate light: it depends on all of `claude-switch-core` just to recognize the
-  MCP launch result. A small matcher in `crates/stream` could remove that dependency.
-- Add tests for `Chat::agent_timer_area` on the Session-view Agents page, pressing the warning's
-  **Switch to the terminal** while a turn runs, and MCP and workflow cards with unknown start
-  times sorting last within their groups.
 
 ## Left from the JSON version gate and MCP task cards review
 
@@ -2729,11 +2709,5 @@ Left:
 
 ## Left from the Codex worker output reviews
 
-- A read that panics every time rebuilds the tail and repeats the whole cold read each 1 s poll
-  (`workers_tab.rs:129`); stop after about three failures with a Retry, or back off.
-- Catch-up after a cold open runs at the 1 s feed timer, so a window that backed up to its limit shows
-  "Reading…" or a partial view for up to about 5 s; re-poll at once while `behind`. When eight records
-  already fit, a multi-MiB record crossing the window start still pulls the start back (`log.rs:64`).
-- `output_tail` cuts by `char` and can split a grapheme (cosmetic).
 - `command_body` mirrors the bridge's `codexCommand` and its weak spots (`pwsh -Command 'a' ; 'b'`, doubled
   `''`, `bash -x script.sh`); change both together.

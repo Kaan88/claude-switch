@@ -79,7 +79,25 @@ enum Stage {
     Closing(&'static str),
 }
 
+/// What the box says when something other than the user's keys reached the terminal while the
+/// panel was being driven and the panel is then closed with Esc.
+pub(in crate::view::chat) const INTERRUPTED_CLOSED: &str =
+    "The terminal queue was interrupted, so Claude Code's effort panel was closed without a change.";
+
 impl EffortStep {
+    /// A pointer report reached the terminal mid-step: the panel may be open, so the step ends by
+    /// the checked close (`advance` presses Esc when the window takes writes and the panel is
+    /// shown) rather than being dropped. False when the step is past that (`s` went).
+    pub(in crate::view::chat) fn wind_down(&mut self, now: Instant) -> bool {
+        let open = matches!(self.stage, Stage::Opening | Stage::Moving);
+        if open {
+            self.stage = Stage::Closing(INTERRUPTED_CLOSED);
+            // The panel may not have drawn yet: it is waited for this long, then Esc closes it.
+            self.due = now + OPEN_WAIT;
+        }
+        open
+    }
+
     pub(in crate::view::chat) fn due(&self) -> Instant {
         self.due
     }
@@ -163,6 +181,17 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let keep = |tab: &mut Tab, step: EffortStep| tab.pane.as_mut().unwrap().chat.effort_step = Some(step);
     match step.stage {
         Stage::Closing(why) => {
+            if why == INTERRUPTED_CLOSED && !effort_panel_shown(&tab.term.screen) {
+                // Nothing to close yet, but `/effort` was entered and the panel may still open.
+                if now < step.due {
+                    return false;
+                }
+                if !may_write {
+                    return false;
+                }
+                close(tab, UNREADABLE);
+                return true;
+            }
             if !may_write {
                 return false;
             }

@@ -570,3 +570,33 @@ fn no_fixture_names_an_mcp_server_of_the_person_who_recorded_it() {
         }
     }
 }
+
+#[test]
+fn the_mcp_launch_matcher_agrees_with_the_transcript_readers() {
+    use serde_json::json;
+    let ok = "MCP tool \"srv/tool\" started server-side task job-1. It was moved to the background as task t_9-x.";
+    let blocks = [
+        json!({"type": "tool_result", "content": ok}),
+        json!({"type": "tool_result", "content": [{"type": "text", "text": ok}]}),
+        json!({"type": "tool_result", "is_error": true, "content": ok}),
+        json!({"type": "text", "content": ok}),
+        json!({"type": "tool_result", "content": "MCP tool \"srv/tool\" started server-side task a b. It was moved to the background as task t1."}),
+        json!({"type": "tool_result", "content": "MCP tool \"srv/tool\" started server-side task j. It was moved to the background as task !"}),
+        json!({"type": "tool_result", "content": "nothing"}),
+        json!({"type": "tool_result", "content": format!("MCP tool \"{}\" started server-side task j. It was moved to the background as task t1.", "n".repeat(201))}),
+        json!({"type": "tool_result", "content": format!("MCP tool \"s/t\" started server-side task j. It was moved to the background as task {}.", "i".repeat(97))}),
+        json!({"type": "tool_result", "content": format!("MCP tool \"s/t\" started server-side task {}. It was moved to the background as task {}.", "i".repeat(200), "i".repeat(96))}),
+        json!({"type": "tool_result", "content": "MCP tool \"s/t\" started server-side task j\"q. It was moved to the background as task t1."}),
+        json!({"type": "tool_result", "content": "  
+ MCP tool \"s/t\" started server-side task j. It was moved to the background as task t1."}),
+        json!({"type": "tool_result", "content": [{"type": "image", "source": {}}, {"type": "text", "text": ok}]}),
+    ];
+    for block in &blocks {
+        assert_eq!(
+            super::is_mcp_start_result(block),
+            claude_switch_core::transcript::is_mcp_start_result(block),
+            "{block}"
+        );
+    }
+    assert!(super::is_mcp_start_result(&blocks[0]) && !super::is_mcp_start_result(&blocks[2]));
+}

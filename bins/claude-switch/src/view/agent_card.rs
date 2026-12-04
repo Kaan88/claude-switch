@@ -13,6 +13,9 @@ use super::model::Model;
 
 pub(super) const HEAD: f32 = 31.0;
 pub(super) const INSET: f32 = 12.0;
+/// How far from the card's left edge a click still expands it: the arrow is 12 px wide to paint, too
+/// small to hit.
+pub(super) const ARROW_HIT: f32 = 28.0;
 pub(super) const BOTTOM: f32 = 12.0;
 pub(super) const GAP: f32 = 7.0;
 pub(super) const DETAIL_SIZE: f32 = 14.0;
