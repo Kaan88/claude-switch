@@ -1096,6 +1096,19 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Copy buttons gone, and copying rich text gives plain text** (owner's screenshot, 2026-12-04, a
+  Chat answer with a bulleted list and bold labels): no copy button shows on the message, and
+  selecting the text and copying it puts plain text on the clipboard (no Markdown, no rich
+  format). Find whether the message's copy button stopped drawing (hover, the answer's layout,
+  JSON vs terminal tab) and give a selection copy the Markdown, or HTML beside plain text, so
+  lists and bold survive a paste.
+- **Summarize for search by meaning should run in the background** (owner's screenshot,
+  2026-12-04): the "Asking the model..." dialog stays over the window while the summaries are made
+  (OpenCode deepseek-flash here). Run it as a background job with progress in a status line or the
+  panel and its own Cancel, so the dialog can go. Its text is also cut off: it says "Waiting for
+  <model>. The window stays usable; Cancel stops it." (`session_panel.rs:226`) but ends in "Cancel
+  st..." at that width; wrap it or shorten it.
+
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on
