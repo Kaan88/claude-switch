@@ -1004,6 +1004,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   description in the preview pane when the option has no preview (and above the preview when it
   has one), and/or wrap descriptions instead of cutting them, and a tooltip on hover. Check the
   plain (no-preview) question card and the terminal tab's card for the same cut.
+- **The question card jumps in size while answering** (owner, 2026-12-04): as the user answers a
+  question with several parts, the card resizes from big to normal and back, so it jumps under the
+  pointer. It should keep one size for the whole question (e.g. sized once for its tallest part,
+  or growing only, until it is answered), so a click lands where the user aimed. Find what changes
+  the height between parts or after a choice (previews on and off, the "Chat about this" row, the
+  denials line, the density fit in `question::place`).
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
