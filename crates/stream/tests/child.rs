@@ -79,7 +79,7 @@ fn quiet_lines_wake_nothing_and_wakes_are_coalesced() {
     let w = wakes.clone();
     // 2,000 lines in a second, one in fifty a real one, and a 5 MB request among them.
     let child = Child::spawn(
-        &fake(&["flood", "2000", "1", "5000000"]),
+        &fake(&["flood", "2000", "1", "5000000", "50", "request", "exit"]),
         Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         }),
@@ -89,15 +89,20 @@ fn quiet_lines_wake_nothing_and_wakes_are_coalesced() {
         request_id: "i".into(),
         body: claude_switch_stream::wire::Request::Initialize,
     });
-    std::thread::sleep(Duration::from_millis(2500));
+    // The fake ends after its flood: the reader marks the end of stdout after its last line, so
+    // waiting for that (not a fixed time) holds on a loaded PC too.
+    assert!(wait_for(|| child.closed() && !child.running(), 60), "the flood ends");
+    // The end of stdout and the exit each wake by themselves, pending wake or not.
+    assert!(wait_for(|| wakes.load(Ordering::SeqCst) >= 3, 10));
     let lines = child.drain();
     assert!(lines.iter().all(|l| !matches!(l, Incoming::Quiet)), "quiet lines are not kept");
     assert!(
         lines.iter().any(|l| matches!(l, Incoming::Ask(a) if a.input.get().len() > 5_000_000)),
         "the big request reads"
     );
-    // Nobody drained for 2.5 s: every line after the first wake found one pending.
-    assert_eq!(wakes.load(Ordering::SeqCst), 1, "one pending wake at a time");
+    // Nobody drained during the flood: every line after the first wake found one pending, so
+    // one wake for the flood and the two of the end.
+    assert_eq!(wakes.load(Ordering::SeqCst), 3, "one pending wake at a time");
     child.kill();
 }
 

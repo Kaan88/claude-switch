@@ -120,7 +120,9 @@ fn reset_lifecycle_and_replies() {
     };
     assert!(l.is_final());
     let ok = r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"cancelled":true}}}"#;
-    assert!(matches!(parse(ok), Incoming::Reply(Reply { request_id, result: Ok(_) }) if request_id == "req_1"));
+    assert!(
+        matches!(parse(ok), Incoming::Reply(Reply { request_id, result: Ok(_), error_code: None }) if request_id == "req_1")
+    );
     let err = r#"{"type":"control_response","response":{"subtype":"error","request_id":"req_2","error":"unsupported_request"}}"#;
     assert!(matches!(parse(err), Incoming::Reply(Reply { result: Err(e), .. }) if e == "unsupported_request"));
 }

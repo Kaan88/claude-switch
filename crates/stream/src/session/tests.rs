@@ -32,7 +32,32 @@ fn auto_mode_follows_the_recorded_status_and_stays_in_plan_when_disabled() {
         assert!(events.iter().any(|e| matches!(e, Event::Replied { what: AUTO_MODE, ok: reply, .. } if *reply == ok)));
         assert_eq!(session.mode.as_deref(), Some(mode));
         assert_eq!(session.auto_mode_refused, !ok);
+        // `get_settings` already said so: the chip could skip Auto without the refusal.
+        assert_eq!(session.auto_mode_disabled, !ok);
+        assert_eq!(session.skips_auto(), !ok);
     }
+}
+
+#[test]
+fn a_clear_forgets_a_refused_auto_but_another_refusal_never_sets_it() {
+    let mut s = ready("s1");
+    let now = t0();
+    for (code, skips) in [("", false), (r#","error_code":"auto_mode_settings""#, true)] {
+        s.request(Request::SetPermissionMode { mode: "auto".into() }, now);
+        let Some(Outgoing::Request { request_id, .. }) = s.take_outbox().pop() else { panic!() };
+        s.feed(
+            parse(&format!(
+                r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{request_id}","error":"no"{code}}}}}"#
+            )),
+            now,
+        );
+        assert_eq!(s.skips_auto(), skips);
+    }
+    s.feed(parse(r#"{"type":"conversation_reset","trigger":"clear","session_id":"s1"}"#), now);
+    assert_eq!(s.hold(), Some(Hold::Resetting));
+    s.feed(parse(&init("s2", &[])), now);
+    assert_eq!(s.session(), Some("s2"));
+    assert!(!s.skips_auto(), "a new session asks again");
 }
 
 #[test]

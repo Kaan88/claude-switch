@@ -15,6 +15,8 @@ pub(super) const UNRECORDED: &str = "JSON mode requires a checked Claude Code ve
 pub(crate) const IDENTITY: &str = "Claude Code named another session: Chat stopped sending to this tab.";
 const NO_REPLY: &str = "Claude Code did not answer a request from Chat.";
 const AUTO_REFUSED: &str = "Claude Code refused Auto mode. The mode chip will skip Auto for this session.";
+/// Auto refused for another reason than the settings (the model): the chip still offers it.
+const AUTO_REFUSED_NOW: &str = "Claude Code refused Auto mode.";
 const MODE_REFUSED: &str = "Claude Code refused the permission mode change.";
 const NO_STOP_REPLY: &str = "Claude Code did not answer Stop in time; press Stop again if the turn still runs.";
 /// `initialize` got no answer: what was typed meanwhile is back in the box, and nothing goes
@@ -58,6 +60,13 @@ impl super::Chat {
     /// A line in the composer's notice from the stream tab's window side (`stream_tab`).
     pub(crate) fn stream_notice(&mut self, text: &'static str) {
         self.refused(text, None);
+    }
+
+    /// A new process starts: an earlier one's version refusal and its notice go.
+    pub(crate) fn clear_json_refusal(&mut self) {
+        if self.json_refusal.take().is_some() && self.error == Some(UNRECORDED) {
+            self.error = None;
+        }
     }
 
     /// Settings › Chat turned next-prompt suggestions off: the one shown goes.
@@ -289,7 +298,9 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                     pane.chat.refused(MODE_REFUSED, None);
                 }
             }
-            Event::Replied { what: AUTO_MODE, ok: false, .. } => pane.chat.refused(AUTO_REFUSED, None),
+            Event::Replied { what: AUTO_MODE, ok: false, .. } => {
+                pane.chat.refused(if st.session.auto_mode_refused { AUTO_REFUSED } else { AUTO_REFUSED_NOW }, None)
+            }
             Event::Replied { what: PERMISSION_MODE, ok: false, .. } => pane.chat.refused(MODE_REFUSED, None),
             Event::Replied { what, ok: false, .. } => {
                 super::question::stream_card::background_failed(&mut pane.chat, what);
@@ -525,9 +536,13 @@ pub(super) fn cycle_mode(tab: &mut Tab, now: Instant) {
     if let Some(hold) = st.session.hold() {
         return pane.chat.refused(hold_text(hold), None);
     }
+    // An earlier refusal's notice is about that change, not this one.
+    if pane.chat.error.is_some_and(|e| [MODE_REFUSED, AUTO_REFUSED, AUTO_REFUSED_NOW].contains(&e)) {
+        pane.chat.error = None;
+    }
     let next = match st.session.mode.as_deref() {
         Some("acceptEdits") => "plan",
-        Some("plan") if !st.session.auto_mode_refused => "auto",
+        Some("plan") if !st.session.skips_auto() => "auto",
         Some("plan" | "auto" | "bypassPermissions" | "dontAsk") => "default",
         _ => "acceptEdits",
     };

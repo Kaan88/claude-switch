@@ -284,11 +284,9 @@ pub(super) fn bounded_text(content: &Value) -> String {
 impl Background {
     pub(super) fn tool(&mut self, tool: &str, item: ItemId, name: &str, input: &Value, timestamp: Option<&str>) {
         if name.starts_with("mcp__") {
-            let worker_call = matches!(
-                name,
-                "mcp__workers__run" | "mcp__workers__result" | "mcp__workers__cancel" | "mcp__workers__list"
-            )
-            .then(|| Arc::new(WorkerCall::from_input(input)));
+            // Only `run` names the job's worker, effort and folder; `result`, `cancel` and `list`
+            // take a job id and would show an empty worker call.
+            let worker_call = (name == "mcp__workers__run").then(|| Arc::new(WorkerCall::from_input(input)));
             self.mcp_calls
                 .insert(tool.into(), McpCall { tool: item, time: timestamp.and_then(chat::clock_ms), worker_call });
         }
@@ -1159,6 +1157,35 @@ mod tests {
         assert_eq!(reader.chat().latest, before, "a delivery leaves the composer's gate signal alone");
         assert!(reader.chat().delivery.is_some(), "no summary needed to start a delivery turn");
         assert_eq!(reader.chat().prompt, None, "the new turn is not a human prompt");
+    }
+
+    #[test]
+    fn only_a_workers_run_call_carries_a_worker_call() {
+        let dir = TempDir::new("background-worker-call");
+        let path = dir.0.join("session.jsonl");
+        let mut rows = String::new();
+        for (id, name) in
+            [("one", "mcp__workers__run"), ("two", "mcp__workers__result"), ("three", "mcp__workers__list")]
+        {
+            let call = json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":id,"name":name,"input":{"worker":"w1"}}
+            ]}});
+            let start = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":[
+                {"type":"text","text":format!("MCP tool \"workers/x\" started server-side task job_{id}. It was moved to the background as task k{id} and keeps running on the server.")}
+            ]}]}});
+            rows.push_str(&format!(
+                "{call}
+{start}
+"
+            ));
+        }
+        put(&path, &rows);
+        let reader = Reader::open(&path, 8192).unwrap();
+        let calls: Vec<_> = reader.mcp_tasks().iter().map(|t| (t.id.clone(), t.worker_call.is_some())).collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for (id, has) in calls {
+            assert_eq!(has, id == "kone", "{id}");
+        }
     }
 
     #[test]

@@ -238,7 +238,11 @@ pub struct Session {
     pub named: Option<String>,
     pub model: Option<String>,
     pub mode: Option<String>,
+    /// Auto was refused because the settings turn it off (`error_code: auto_mode_settings`); a
+    /// refusal for another reason (the model) does not set it. Cleared by a new session.
     pub auto_mode_refused: bool,
+    /// The newest `get_settings` reply said `permissions.disableAutoMode`.
+    pub auto_mode_disabled: bool,
     pub version: Option<String>,
     pub capabilities: Vec<String>,
     pub slash_commands: Vec<String>,
@@ -295,6 +299,7 @@ impl Session {
             model: None,
             mode: None,
             auto_mode_refused: false,
+            auto_mode_disabled: false,
             version: None,
             capabilities: Vec::new(),
             slash_commands: Vec::new(),
@@ -575,6 +580,12 @@ impl Session {
     /// Lines to write to the process, oldest first.
     pub fn take_outbox(&mut self) -> Vec<Outgoing> {
         std::mem::take(&mut self.outbox)
+    }
+
+    /// Whether the mode chip skips Auto: the settings turn it off, by a refusal or by
+    /// `get_settings`.
+    pub fn skips_auto(&self) -> bool {
+        self.auto_mode_refused || self.auto_mode_disabled
     }
 
     /// No turn, nothing sent and unfinished, nothing asked, phase idle. Sleep, a move, an automatic
@@ -1185,7 +1196,7 @@ impl Session {
             }));
         }
         if p.what == AUTO_MODE {
-            self.auto_mode_refused = !ok;
+            self.auto_mode_refused = !ok && reply.error_code.as_deref() == Some("auto_mode_settings");
         }
         if p.what == SETTINGS
             && let Ok(v) = &reply.result
@@ -1194,6 +1205,7 @@ impl Session {
             self.ultracode = applied["ultracode"].as_bool();
             self.ultracode_available = applied["ultracodeAvailable"].as_bool();
             self.effort = applied["effort"].as_str().map(str::to_owned);
+            self.auto_mode_disabled = v["effective"]["permissions"]["disableAutoMode"].as_str() == Some("disable");
         }
         if p.what == "initialize" {
             if let Ok(v) = &reply.result {

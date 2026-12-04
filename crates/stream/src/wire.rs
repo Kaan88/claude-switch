@@ -323,6 +323,8 @@ pub struct Reply {
     pub request_id: String,
     /// The `response` object, or the error text.
     pub result: Result<Value, String>,
+    /// An error reply's `error_code` (`auto_mode_settings`: Auto is off in the settings).
+    pub error_code: Option<String>,
 }
 
 /// A line to the CLI's stdin.
@@ -708,7 +710,8 @@ fn control_response(v: &Value) -> Incoming {
         Some("success") => Ok(response.get("response").cloned().unwrap_or(Value::Null)),
         _ => Err(text(&response, "error").unwrap_or_else(|| "error".into())),
     };
-    Incoming::Reply(Reply { request_id, result })
+    let error_code = if result.is_err() { text(&response, "error_code") } else { None };
+    Incoming::Reply(Reply { request_id, result, error_code })
 }
 
 /// One line, without its newline. Text is sent as given: nothing trimmed, nothing added.

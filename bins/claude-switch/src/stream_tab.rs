@@ -900,6 +900,11 @@ impl AppState {
                     st.closed_requests = closed_requests;
                     st.begin(link, now);
                 }
+                // A version refusal is about the process that was refused, not this one: until
+                // its Ready it would hide the end notice and keep the old words (review, 2026-12-04).
+                if let Some(pane) = tab.pane.as_mut() {
+                    pane.chat.clear_json_refusal();
+                }
                 self.show_closed_request(id);
                 true
             }

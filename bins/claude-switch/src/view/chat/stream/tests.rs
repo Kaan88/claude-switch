@@ -481,6 +481,10 @@ fn an_unrecorded_version_ends_the_stream_with_a_notice() {
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert_eq!(chat.error, Some(UNRECORDED));
     assert!(chat.json_refusal.as_deref().unwrap().contains("Claude Code 9.9.9"));
+    // A new process (`start_stream_tab`) starts without the old refusal and its notice.
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.clear_json_refusal();
+    assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));
 }
 
 #[test]
@@ -1015,21 +1019,31 @@ fn the_mode_chip_cycles_through_auto_and_shows_only_what_the_stream_reports() {
 }
 
 #[test]
-fn a_refused_mode_leaves_the_chip_as_reported_and_only_a_refused_auto_is_skipped() {
+fn a_refused_mode_leaves_the_chip_as_reported_and_only_a_settings_refusal_skips_auto() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
-    for (current, next, notice) in [("acceptEdits", "plan", MODE_REFUSED), ("plan", "auto", AUTO_REFUSED)] {
+    let refuse = |fake: &Fake, id: &str, code: &str| {
+        fake.push(&format!(
+            r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"mode unavailable"{code}}}}}"#
+        ));
+    };
+    for (current, next, notice, code) in [
+        ("acceptEdits", "plan", MODE_REFUSED, ""),
+        // Refused by the model, not the settings: Auto stays in the cycle.
+        ("plan", "auto", AUTO_REFUSED_NOW, ""),
+        ("plan", "auto", AUTO_REFUSED, r#","error_code":"auto_mode_settings""#),
+    ] {
         report_mode(&mut app, &fake, current);
         let id = click_mode(&mut app, &fake, next);
-        fake.push(&format!(
-            r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"{id}","error":"mode unavailable"}}}}"#
-        ));
+        refuse(&fake, &id, code);
         drain(&mut app);
         let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
         assert_eq!(chat.error, Some(notice));
         assert_eq!(chat.mode_shown, mode_label(Some(current)));
     }
+    // The next change clears the earlier refusal's notice before it is asked.
     let id = click_mode(&mut app, &fake, "default");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, None);
     reply(&mut app, &fake, &id, r#"{"mode":"default"}"#);
     report_mode(&mut app, &fake, "default");
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.mode_label(), "Mode: Default");

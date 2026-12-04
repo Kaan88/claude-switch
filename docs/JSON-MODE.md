@@ -1121,8 +1121,15 @@ Not built yet: what Stages 4 to 7 list.
   recorded). A picture still being read, or one that failed, holds the send. The text of a
   message with pictures is what a Stop puts back; the pictures are not put back.
 - **Permission mode chip:** a click asks for the next mode of Claude Code's own cycle (default,
-  accept edits, plan, default) by `set_permission_mode`; the chip shows the mode the stream reports
-  (`system/status`, `init`). Nothing is typed.
+  accept edits, plan, auto, default; bypass and don't ask go to default) by `set_permission_mode`;
+  the chip shows the mode the stream reports (`system/status`, `init`). Nothing is typed. A refused
+  change leaves the chip as it was and says so in the composer's notice ("Claude Code refused the
+  permission mode change.", or "Claude Code refused Auto mode."); the next click clears that notice
+  before it asks. Auto is skipped for the session when the settings turn it off: the newest
+  `get_settings` reply says `permissions.disableAutoMode`, or a refusal came with `error_code:
+  auto_mode_settings` (fixture `auto-mode-disabled`; the notice then says the chip will skip Auto).
+  A refusal for another reason (the model) leaves Auto in the cycle. A new session (`/clear`)
+  forgets a refusal.
 - **Model and effort chips:** a choice is sent as `/model <name>` or `/effort <level>` text (both
   seen to work as text). Print mode applies `/effort <level>` for the session only ("Set effort
   level to low (this session only)", fixture `commands`), where the terminal saves it as the
