@@ -352,6 +352,11 @@ impl AppState {
         changed
     }
 
+    /// A Compact dialog's job is still running (it may be writing a session file).
+    pub(crate) fn compact_dialog_working(&self) -> bool {
+        matches!(&self.dialog, Some(Dialog::Compact(dialog)) if dialog.job.as_ref().is_some_and(Job::running))
+    }
+
     pub fn cancel_compact_work(&mut self) -> bool {
         if let Some(Dialog::Compact(dialog)) = &mut self.dialog
             && let Some(job) = dialog.job.take()

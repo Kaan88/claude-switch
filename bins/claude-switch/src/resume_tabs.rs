@@ -1291,8 +1291,7 @@ mod tests {
     #[test]
     fn a_split_tab_is_saved_with_its_panes_and_reopens_with_them() {
         use crate::panes::saved;
-        let prefs = crate::winfile::WindowFile { restore_tabs: RestoreTabs::Never, ..Default::default() };
-        let mut app = AppState::new(Source::Demo, None, prefs);
+        let mut app = AppState::new(Source::Demo, None, Default::default());
         app.apply_scan(crate::demo::scan(&app.config));
         let tmp = std::env::temp_dir();
         let (left, right) = (tmp.join("pane-a"), tmp.join("pane-b"));
@@ -1322,10 +1321,7 @@ mod tests {
         old.panes = None;
         assert!(!encode([old.clone()]).contains("panes"));
         app.restore.pending = decode(&text);
-        app.restore.after_update = true;
-        assert!(app.restore_tabs_if_always(Instant::now()));
-        assert!(!app.restore.after_update);
-        assert_eq!(app.win_file.restore_tabs, RestoreTabs::Never);
+        app.begin_tab_restore(Instant::now());
         let tab = app.tabs.list.iter().find(|t| t.resume_id.as_deref() == Some(&entry.id)).unwrap();
         assert_eq!(tab.panes.count(), 3);
         assert_eq!(tab.panes.focus, 2);
@@ -1339,6 +1335,36 @@ mod tests {
             text(tab.panes.get(2).unwrap()).contains("pane-b")
                 || tab.panes.get(2).unwrap().screen.row_text(1).contains("pane-b")
         );
+    }
+
+    /// An update restart reopens the saved tabs once though the setting says Never, and leaves
+    /// the setting as it was.
+    #[test]
+    fn an_update_restart_reopens_the_tabs_once_whatever_the_setting() {
+        let prefs = crate::winfile::WindowFile { restore_tabs: RestoreTabs::Never, ..Default::default() };
+        let mut app = AppState::new(Source::Demo, None, prefs);
+        app.apply_scan(crate::demo::scan(&app.config));
+        let entry = Entry {
+            id: app.sessions[2].id.clone(),
+            account: "main".into(),
+            cwd: app.sessions[2].cwd.clone(),
+            active: true,
+            chat: None,
+            opencode: false,
+            panes: None,
+            draft: None,
+            rename: None,
+            offered: 0,
+            unverified: false,
+            engine: None,
+        };
+        app.restore.pending = [entry.clone()].into();
+        assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
+        app.restore.after_update = true;
+        assert!(app.restore_tabs_if_always(Instant::now()));
+        assert!(!app.restore.after_update, "only once");
+        assert_eq!(app.win_file.restore_tabs, RestoreTabs::Never);
+        assert!(app.tabs.list.iter().any(|t| t.resume_id.as_deref() == Some(&entry.id)));
     }
 
     #[test]

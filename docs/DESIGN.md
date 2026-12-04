@@ -3042,10 +3042,14 @@ a newer version, Check for updates, or a day later tries again, and a later inst
 forgets it. An install stopped because the executable changed is not remembered. A failed check
 or download is not remembered either (the next start tries again). The installer registers a fixed display name.
 The swap keeps the uninstall entry and shortcuts in place and updates the matching entry's
-display version.
+display version, and its `MajorVersion` and `MinorVersion` where the installer wrote them. Only
+the executable is replaced: `THIRD-PARTY-NOTICES`, the licence and the icon in the install folder
+stay as the installer left them, and the release's own `THIRD-PARTY-NOTICES` asset is the one that
+counts for the running version.
 
 The next launch uses the new executable. **Restart to update** is also available once it is
-ready. The restart waits for running tabs and background work to finish and requires the usual
+ready. The restart waits for running tabs and background work to finish (a Compact dialog's
+job too: the restart does not cancel it) and requires the usual
 safe saves of the tabs, drafts and window layout. The new process waits for the old window's
 handover channel to close and reopens the saved tabs once using the normal restore flow. It is
 started with `--restarted` and, when this window was started with `--theme light|dark`, the same
@@ -3074,7 +3078,8 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
   `/switch-compact` would fail in every open window until it restarts), and the old window giving
   its tabs the `.old` path.
 
-1. The Claude Code lookup runs on a job while the sessions are scanned. It reads
+1. The Claude Code lookup runs on a job once the app check above has returned, or at once when
+   that does not run (it used to start while the sessions were scanned). It reads
    `<base>/claude-code-ok.txt`, one GET through the toolkit's
    updater download (`mdshared_fetch::fetch_file`: https only, user agent `claude-switch`, no
    cookies, credentials or referrer, redirects followed by hand and never down to http, 16 KiB at
