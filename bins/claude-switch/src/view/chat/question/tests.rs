@@ -3334,4 +3334,29 @@ fn a_forms_card_keeps_its_tallest_height_while_its_questions_are_answered() {
     assert_eq!(second, first, "the card keeps its place and size");
     assert!(press(f.tab(), now, Hit::Back));
     assert_eq!(place(&mut f).0, first);
+    // The shorter page fits its kept box: the wheel is not taken from the conversation.
+    assert!(press(f.tab(), now, Hit::Next));
+    let (card, _) = place(&mut f);
+    assert!(f.chat().question.natural < card.h, "natural stays the content's height");
+    assert!(!f.chat().question.wheel_card(card.cx(), card.cy(), -1.0));
+    // Another width measures again.
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.chat.layout.box_frame = Rect::new(0.0, 910.0, 500.0, 90.0);
+    super::place(&mut pane.chat, &pane.model);
+    let narrow = pane.chat.question.natural;
+    assert!((pane.chat.question.rect.h - narrow).abs() < 0.5, "not the wide card's kept height");
+}
+
+#[test]
+fn a_kept_height_goes_with_another_call_and_with_no_question() {
+    let at = |offset| claude_switch_core::transcript::ItemId { offset, block: 0 };
+    let mut kept = None;
+    let key = Some((1, at(10), 700f32.to_bits(), 1f32.to_bits()));
+    assert_eq!(super::kept_height(&mut kept, key, 300.0), 300.0);
+    assert_eq!(super::kept_height(&mut kept, key, 200.0), 300.0, "kept while the same call");
+    let other = Some((1, at(20), 700f32.to_bits(), 1f32.to_bits()));
+    assert_eq!(super::kept_height(&mut kept, other, 200.0), 200.0, "another call starts again");
+    assert_eq!(super::kept_height(&mut kept, None, 150.0), 150.0, "answered: no question");
+    assert_eq!(kept, None);
+    assert_eq!(super::kept_height(&mut kept, key, 120.0), 120.0, "the old call is not remembered");
 }

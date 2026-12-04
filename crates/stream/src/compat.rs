@@ -560,6 +560,13 @@ mod tests {
         let local = r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to \u001b[1mOpus 5.5\u001b[22m for this session only</local-command-stdout>"}"#;
         let r = replay(&format!("{out}\n{local}\n"), &stdin, None);
         assert_eq!(r.session.model_set, Some((2, "Set model to Opus 5.5 for this session only".into())));
+        // A message quoting the output is no reply, and nothing before the init counts.
+        let quoted = r#"{"type":"user","message":{"role":"user","content":"see <local-command-stdout>Set model to `Haiku 5.5`</local-command-stdout>"}}"#;
+        let r = replay(&format!("{out}\n{quoted}\n"), &stdin, None);
+        assert_eq!(r.session.model_set.map(|(n, _)| n), Some(1));
+        let early = r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"<local-command-stdout>Set model to `Haiku 5.5`</local-command-stdout>"}}"#;
+        let r = replay(&format!("{early}\n{out}"), &stdin, None);
+        assert_eq!(r.session.model_set, Some((1, "Set model to `sonnet (claude-sonnet-5-5)`".into())));
     }
 
     #[test]

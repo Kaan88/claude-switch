@@ -269,12 +269,41 @@ fn note_layout(text: &str, pal: &Palette, scale: f32, width: f32) -> std::rc::Rc
         if let Some((_, layout)) = cache.iter().find(|((t, d, ink), _)| t == text && *d == dims && *ink == pal.text) {
             return layout.clone();
         }
+        #[cfg(test)]
+        NOTE_SHAPES.with(|n| n.set(n.get() + 1));
         let layout = std::rc::Rc::new(TextLayout::new(text, pal, scale, width.max(40.0), NOTE_SIZE, None, false));
-        if cache.len() >= 32 {
+        if cache.len() >= NOTES_KEPT {
             cache.remove(0);
         }
         cache.push(((text.into(), dims, pal.text), layout.clone()));
         layout
+    })
+}
+
+/// How many shaped descriptions are kept: more than a long menu shows at once, so drawing one
+/// does not shape again every frame.
+const NOTES_KEPT: usize = 128;
+
+#[cfg(test)]
+thread_local! { static NOTE_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// A description's wrapped height at `width`: the ink does not change it, so layout measures once
+/// whatever the theme draws it in.
+fn note_height(text: &str, scale: f32, width: f32) -> f32 {
+    type Entry = ((String, [u32; 2]), f32);
+    thread_local! { static HEIGHTS: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let dims = [scale.to_bits(), width.to_bits()];
+    HEIGHTS.with_borrow_mut(|cache| {
+        if let Some((_, h)) = cache.iter().find(|((t, d), _)| t == text && *d == dims) {
+            return *h;
+        }
+        let h =
+            TextLayout::new(text, &mdshared_ui::theme::DARK, scale, width.max(40.0), NOTE_SIZE, None, false).height();
+        if cache.len() >= 2 * NOTES_KEPT {
+            cache.remove(0);
+        }
+        cache.push(((text.into(), dims), h));
+        h
     })
 }
 
@@ -292,7 +321,7 @@ pub(super) fn wrap_notes(parts: &mut [Part], width: f32, scale: f32) {
             let list_w = side.map_or(width, |size| (width - size.w - preview::GAP).max(1.0));
             for choice in rows.iter_mut().filter(|c| !c.note.is_empty()) {
                 let w = (list_w - text_x(choice) - MARK).max(1.0);
-                choice.note_h = Some(note_layout(&choice.note, &mdshared_ui::theme::DARK, scale, w).height());
+                choice.note_h = Some(note_height(&choice.note, scale, w));
             }
         }
     }
@@ -1573,6 +1602,24 @@ mod tests {
         wrap_notes(&mut parts, 420.0, 1.0);
         let Part::Choices { rows, .. } = &parts[0] else { unreachable!() };
         assert!(rows[0].note_h.unwrap() > long_h);
+    }
+
+    /// A long menu's descriptions are shaped once, not again on every frame (review of `s-chat`).
+    #[test]
+    fn a_long_menus_descriptions_are_not_shaped_again_on_repaint() {
+        let mut pal = mdshared_ui::theme::DARK;
+        pal.text = pal.muted;
+        let notes: Vec<String> = (0..40).map(|i| format!("Description {i} of a long menu.")).collect();
+        let shape = || {
+            for note in &notes {
+                note_layout(note, &pal, 1.0, 300.0);
+                note_height(note, 1.0, 300.0);
+            }
+        };
+        shape();
+        let before = NOTE_SHAPES.with(|n| n.get());
+        shape();
+        assert_eq!(NOTE_SHAPES.with(|n| n.get()), before);
     }
 
     fn card_hits(st: &crate::state::AppState) -> Vec<(Rect, Hit)> {

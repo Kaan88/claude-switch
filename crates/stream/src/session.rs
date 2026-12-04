@@ -239,6 +239,8 @@ pub struct Session {
     pub model: Option<String>,
     /// The newest "Set model to …" line `/model` printed, with a count that grows with each one.
     pub model_set: Option<(u64, String)>,
+    /// A `system/init` came from this process.
+    inited: bool,
     pub mode: Option<String>,
     /// Auto was refused because the settings turn it off (`error_code: auto_mode_settings`); a
     /// refusal for another reason (the model) does not set it. Cleared by a new session.
@@ -300,6 +302,7 @@ impl Session {
             named: None,
             model: None,
             model_set: None,
+            inited: false,
             mode: None,
             auto_mode_refused: false,
             auto_mode_disabled: false,
@@ -341,8 +344,10 @@ impl Session {
     }
 
     /// A message the host wrote by other means (a recording's), noted as sent.
+    /// Only after this process's `system/init`: what came before it (a resumed session's history,
+    /// if it were replayed) says nothing of the model this launch runs on.
     fn note_model_set(&mut self, line: Option<String>) {
-        if let Some(line) = line {
+        if let Some(line) = line.filter(|_| self.inited) {
             let count = self.model_set.as_ref().map_or(1, |(n, _)| n + 1);
             self.model_set = Some((count, line));
         }
@@ -925,6 +930,7 @@ impl Session {
                 self.model = init.model.or(self.model.take());
                 self.mode = init.permission_mode.or(self.mode.take());
                 self.version = init.version.or(self.version.take());
+                self.inited = true;
                 self.capabilities = init.capabilities;
                 self.slash_commands = init.slash_commands;
                 self.terminal_slash_commands = init.terminal_slash_commands;

@@ -500,7 +500,8 @@ fn raw(v: &Value) -> Raw {
 /// without terminal escapes: how `/model` answers, in a replayed user record or a local command.
 fn model_set(content: &Value) -> Option<String> {
     const OPEN: &str = "<local-command-stdout>";
-    let text = content.as_str()?;
+    // Only a record that is a command's output, never a message quoting one.
+    let text = content.as_str().filter(|t| t.trim_start().starts_with(OPEN))?;
     let mut found = None;
     for (at, _) in text.match_indices(OPEN) {
         let rest = &text[at + OPEN.len()..];

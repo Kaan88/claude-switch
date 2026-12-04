@@ -1260,6 +1260,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_rows_folder_resolves_to_a_link_and_a_missing_one_does_not() {
+        use claude_switch_core::transcript::ToolCard;
+        let dir = crate::testing::Scratch::created("cs-tool-row-folder");
+        std::fs::create_dir(dir.join("out")).unwrap();
+        let there = format!(r"{}\out\", dir.display());
+        let gone = format!(r"{}\gone\", dir.display());
+        let item = Item {
+            timestamp: None,
+            kind: ItemKind::Tool {
+                id: "t".into(),
+                name: "Bash".into(),
+                summary: format!("ls \"{there}\""),
+                file_path: None,
+                state: ToolState::Ok,
+                duration_ms: None,
+                pictures: Vec::new(),
+                subagent: None,
+                card: Some(ToolCard::Shell { command: format!("ls \"{there}\""), result: vec![format!("not {gone}")] }),
+                denial: None,
+            },
+        };
+        let cwd = crate::testing::Scratch::created("cs-tool-row-cwd");
+        let mut refs = file_refs::FileRefs::default();
+        let (_, files) = refs.update(true, &[(ItemId { offset: 0, block: 0 }, item)], &cwd, |_| Vec::new()).remove(0);
+        assert!(files.get(&there).is_some_and(|f| f.available() && !f.supports_default_app()), "{files:?}");
+        assert!(!files.contains_key(&gone));
+    }
+
+    #[test]
     fn the_agents_badge_drops_when_the_transcript_reports_the_last_mcp_task_or_workflow_ended() {
         use claude_switch_core::transcript::{McpStatus, WorkflowEnd};
         let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});

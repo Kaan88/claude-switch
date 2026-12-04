@@ -479,9 +479,34 @@ mod tests {
         assert!(pointed.is_file(), "the fixture really leads to a file outside the session");
         let ordinary = resolve("alias/note.md", &cwd, &BTreeSet::new());
         let touched = resolve(pointed.to_str().unwrap(), &cwd, &BTreeSet::from([pointed.clone()]));
+        // A folder through the junction, or the junction itself, is no folder link either.
+        std::fs::create_dir(target.join("sub")).unwrap();
+        let through = resolve(&format!(r"{}\sub\", junction.display()), &cwd, &BTreeSet::new());
+        let itself = resolve(&format!("{}\\", junction.display()), &cwd, &BTreeSet::new());
         std::fs::remove_dir(junction).unwrap();
         assert!(ordinary.is_none());
         assert!(touched.is_none());
+        assert!(through.is_none() && itself.is_none());
+    }
+
+    #[test]
+    fn a_folder_link_refuses_parent_hops_network_paths_and_files() {
+        let dir = crate::testing::Scratch::created("cs-folder-refused");
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::write(dir.join("build.cmd"), "@echo no").unwrap();
+        std::fs::create_dir(dir.join("build")).unwrap();
+        let cwd = dir.join("a");
+        let base = dir.display().to_string();
+        let none = |name: String| assert!(resolve(&name, &cwd, &BTreeSet::new()).is_none(), "{name}");
+        none(format!(r"{base}\a\b\..\"));
+        none(r"..\".into());
+        none(r"\\server\share\folder\".into());
+        none(r"//server/share/folder/".into());
+        none(r"\\?\UNC\server\share\folder\".into());
+        none(format!(r"{base}\build.cmd"));
+        // The folder beside a script of its name is the folder, never the script.
+        let folder = resolve(&format!(r"{base}\build\"), &cwd, &BTreeSet::new()).unwrap();
+        assert!(folder.folder && folder.path().ends_with("build") && folder.path().is_dir());
     }
 
     #[test]

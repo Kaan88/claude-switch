@@ -562,7 +562,9 @@ pub(super) struct Card {
     /// The tallest a question's card has been while it is answered (the transcript's generation
     /// and its call): it does not shrink between its parts or after a choice, so a click lands
     /// where it was aimed (owner, 2026-12-04: the card jumped from big to normal and back).
-    tallest: Option<((u64, ItemId), f32)>,
+    /// Keyed also by the card's width and scale: another layout measures again. Only the card's
+    /// box uses it; `natural` stays the content's own height (for the wheel).
+    tallest: Option<(KeptKey, f32)>,
     scroll: f32,
     /// The scale the card was last painted at (0 before the first paint), and that it changed:
     /// the question is measured at it.
@@ -2375,6 +2377,22 @@ const PROMPT_SHARE: f32 = 0.86;
 /// a CLI menu, the list of blocked calls, a rewind) stands where the composer is, as wide as the
 /// composer's box, and the conversation ends over it. The background agents and the denied
 /// permissions do not stop a message: they sit over the composer.
+/// What a kept card height belongs to: the transcript's generation, the call, the card's inner
+/// width and scale (as bits).
+type KeptKey = (u64, ItemId, u32, u32);
+
+/// The height a question's card is given: the tallest `natural` seen for the same `key`, which
+/// is kept; another key (another call, width or scale) or none starts again.
+fn kept_height(kept: &mut Option<(KeptKey, f32)>, key: Option<KeptKey>, natural: f32) -> f32 {
+    let before = match (key, *kept) {
+        (Some(key), Some((was, h))) if was == key => h,
+        _ => 0.0,
+    };
+    let h = natural.max(before);
+    *kept = key.map(|key| (key, h));
+    h
+}
+
 pub(super) fn place(chat: &mut Chat, model: &Model) {
     chat.question.hit = None; // Only a field painted in this frame may take a drag.
     let frame = chat.layout.box_frame;
@@ -2431,6 +2449,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         chat.question.typed_away = false;
         chat.question.laid = None;
         chat.question.natural = 0.0;
+        chat.question.tallest = None;
         chat.question.scroll = 0.0;
         return;
     };
@@ -2449,14 +2468,9 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
             chat.question.natural = cards::height(parts, chat.question.density) + denied_row;
             let question = card_call(&chat.question, model)
                 .filter(|p| matches!(p.kind, Kind::Question(Some(_))))
-                .map(|p| (model.chat.generation, p.item));
-            let tallest = match (question, chat.question.tallest) {
-                (Some(key), Some((was, h))) if was == key => h,
-                _ => 0.0,
-            };
-            chat.question.natural = chat.question.natural.max(tallest);
-            chat.question.tallest = question.map(|key| (key, chat.question.natural));
-            h = chat.question.natural.min(room);
+                .map(|p| (model.chat.generation, p.item, inner_w.to_bits(), chat.question.scale().to_bits()));
+            let kept = kept_height(&mut chat.question.tallest, question, chat.question.natural);
+            h = kept.min(room);
         }
         chat.question.rect = Rect::new(frame.x, frame.bottom() - h, frame.w, h);
         conversation.h = (chat.question.rect.y - 10.0 - conversation.y).max(0.0);
