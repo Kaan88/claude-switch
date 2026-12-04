@@ -136,6 +136,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                     st.config.updates.base = base;
                     st.cc_update.typed_base = None;
                     st.save_config();
+                    st.cc_read_checked();
                     st.toast("Update address saved.".into(), std::time::Instant::now());
                 }
                 Err(why) => st.error("The update address was not saved", why),
@@ -145,6 +146,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.config.updates.base = DEFAULT_UPDATE_BASE.into();
             st.cc_update.typed_base = None;
             st.save_config();
+            st.cc_read_checked();
         }
         _ => return,
     }

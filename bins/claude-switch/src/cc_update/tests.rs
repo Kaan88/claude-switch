@@ -974,6 +974,39 @@ fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off
 }
 
 #[test]
+fn json_reads_the_remembered_list_again_before_refusing_and_drops_it_for_another_address() {
+    let dir = Scratch::created("cs-json-reread");
+    let base = served_text(
+        &dir,
+        "claude-code-ok: 1
+ok: 2.1.334
+",
+    );
+    // A window that started before any list was remembered.
+    let mut early = window(seams(&dir, None, Vec::new()));
+    early.config.updates.base.clone_from(&base);
+    early.config.updates.claude_code = false;
+    early.start_cc_update(Instant::now());
+    // Another window looks the list up and remembers it.
+    let program = stand_in(&dir, "2.1.334");
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base.clone_from(&base);
+    app.config.updates.claude_code = true;
+    app.cc_update.seams.as_mut().unwrap().native = Some(dir.join("native.exe"));
+    app.start_cc_update(Instant::now());
+    until_released(&mut app);
+    assert!(early.cc_update.json_refusal(Some("2.1.334")).is_none(), "read again before refusing");
+
+    // The address changes: the old address's list no longer counts.
+    app.config.updates.base = "https://other.example/cs".into();
+    app.cc_read_checked();
+    assert!(app.cc_update.json_refusal(Some("2.1.334")).unwrap().contains("not been checked"));
+    app.config.updates.base = base;
+    app.cc_read_checked();
+    assert!(app.cc_update.json_refusal(Some("2.1.334")).is_none());
+}
+
+#[test]
 fn a_list_in_which_nothing_counts_is_read_and_installs_nothing_without_a_failure() {
     let dir = Scratch::created("cs-cc-all-withdrawn");
     let program = stand_in(&dir, "2.1.333");

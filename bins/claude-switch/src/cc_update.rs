@@ -135,6 +135,10 @@ pub struct CcUpdate {
     seams: Option<Seams>,
     /// The compatibility results known from the configured source, including earlier withdrawals.
     checked: list::List,
+    /// The address `checked` belongs to, and the file it is remembered in (read again before a
+    /// version is refused, since another window may have looked it up since).
+    checked_base: String,
+    remembered_path: Option<PathBuf>,
     /// The list an installer or put-back job actually used for its final check.
     rechecked: Option<(String, std::sync::mpsc::Receiver<list::List>)>,
     /// The installed version as read at the start, or after an install.
@@ -196,12 +200,21 @@ impl CcUpdate {
         else {
             return Some(format!("Claude Code did not report a valid version for JSON mode. {reopen}"));
         };
-        if self.checked.withdrawn.contains(&version) {
-            Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"))
-        } else if self.checked.passed.contains(&version) || claude_switch_stream::caps::RECORDED.contains(&word) {
-            None
-        } else {
-            Some(format!("JSON mode has not been checked with Claude Code {version} yet. {reopen}"))
+        let refusal = |checked: &list::List| {
+            if checked.withdrawn.contains(&version) {
+                Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"))
+            } else if checked.passed.contains(&version) || claude_switch_stream::caps::RECORDED.contains(&word) {
+                None
+            } else {
+                Some(format!("JSON mode has not been checked with Claude Code {version} yet. {reopen}"))
+            }
+        };
+        refusal(&self.checked)?;
+        // Before refusing, read the remembered list once more: another window may have looked
+        // up a newer one since this window read it.
+        match self.remembered_path.as_deref().and_then(list::Remembered::read) {
+            Some(cache) => refusal(&cache.known_for(&self.checked_base)),
+            None => refusal(&self.checked),
         }
     }
 
@@ -226,8 +239,9 @@ impl AppState {
         }
     }
 
-    /// Read local compatibility results even in windows that skip the updater.
-    fn cc_read_checked(&mut self) {
+    /// Read local compatibility results even in windows that skip the updater. Also after the
+    /// update address is saved or reset, so JSON tabs never trust another address's list.
+    pub(crate) fn cc_read_checked(&mut self) {
         let path = match (&self.cc_update.seams, &self.source) {
             (Some(seams), _) => seams.remembered.clone(),
             (None, crate::source::Source::Real(roots)) => {
@@ -235,9 +249,14 @@ impl AppState {
             }
             _ => None,
         };
-        if let Some(cache) = path.as_deref().and_then(list::Remembered::read) {
-            self.cc_update.checked = cache.known_for(&self.config.updates.base);
-        }
+        let base = self.config.updates.base.clone();
+        self.cc_update.checked = match path.as_deref().and_then(list::Remembered::read) {
+            Some(cache) => cache.known_for(&base),
+            None if self.cc_update.checked_base == base => std::mem::take(&mut self.cc_update.checked),
+            None => list::List::default(),
+        };
+        self.cc_update.checked_base = base;
+        self.cc_update.remembered_path = path;
     }
 
     /// Starts the lookup, at the window's start. Not in the demo, a second window, or with the
@@ -395,6 +414,7 @@ impl AppState {
         }
         if self.config.updates.base == answer.base {
             self.cc_update.checked = answer.known;
+            self.cc_update.checked_base = answer.base.clone();
         }
         self.cc_update.checked_ms = answer.checked_ms;
         self.cc_update.looked_up = answer.looked_up;
