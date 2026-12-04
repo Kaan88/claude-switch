@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.15"
+  #define AppVersion "0.1.16"
 #endif
 #ifndef Exe
   #define Exe "..\target\release\claude-switch.exe"

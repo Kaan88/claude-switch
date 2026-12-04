@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.16 (2026-12-04)
+
+- **Shift on a session's menu opens it in JSON mode.** While Shift is held, "Open in CLI" and
+  "Open as…" read "Open in JSON mode" and "Open in JSON mode as…" and switch back when it is
+  released; "Open in Desktop" goes quiet meanwhile. The separate entry 0.1.15 added is gone.
+- **Handovers keep what you had.** A handover you start keeps the agent the session ran as, or
+  says why it cannot; an automatic rollover into a new tab does too. An in-place handover keeps
+  the Details panel open. The Compact and open dialog has the "Open in JSON mode" box for a
+  handover into a new tab. A stopped automatic handover in a JSON tab no longer also opens the
+  handover dialog: it waits until Claude Code is at rest and goes on with the saved summary.
+- **The model chip follows `/model`**, in terminal and JSON tabs.
+- A message with a pasted picture no longer stays shown as queued after it was sent.
+- **Question cards** show each option's whole description and keep one size while you answer a
+  question of several parts.
+- **Folder paths in Chat are links**: a click opens the folder in Explorer. Files you named in
+  your own messages are links too.
+- **Continue after the usage limit** (Settings › Chat, off by default): when Claude Code stops on
+  its usage limit and does not continue by itself, Switch continues once the limit resets, holds
+  a running goal's reminders until then, and shows when it will go with a Cancel button. It is off
+  until a real limit has been seen with it.
+- Fixes from four Fable reviews: updates (a withdrawn Claude Code version stays refused, the
+  remembered list follows the update address, quieter failed checks at start), JSON tabs (Auto
+  mode, the switch to the terminal, folder spelling, renames), handovers and goals (rollover
+  notes, nudge times and durations, monitors), and the panel, agents list and Workers tab.
+- Checked against Claude Code 2.1.336: new recordings of every screen and JSON script, which
+  found and fixed a queue hint read as typed text.
+
 ## 0.1.15 (2026-12-03)
 
 - **No more flashing cards while Claude works.** A card that said "✗ 0 permissions denied" no
