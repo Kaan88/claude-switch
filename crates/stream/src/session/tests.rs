@@ -61,6 +61,42 @@ fn a_clear_forgets_a_refused_auto_but_another_refusal_never_sets_it() {
 }
 
 #[test]
+fn a_final_task_update_ends_background_work_without_its_notification() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/2.1.333/background.jsonl");
+    let text = std::fs::read_to_string(&path).expect("fixture");
+    let stdin = std::fs::read_to_string(path.with_extension("").with_extension("stdin.jsonl")).unwrap();
+    let full = crate::compat::replay(&text, &stdin, None);
+    assert_eq!(full.session.background_hold(), None);
+    // Without the notifications, the shell's `task_updated` (`patch.status: completed`) ends it.
+    let text: String = text
+        .lines()
+        .filter(|l| !l.contains(r#""task_notification""#))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    assert!(text.contains(r#""task_updated""#));
+    let r = crate::compat::replay(&text, &stdin, None);
+    assert_eq!(r.session.background_hold(), None);
+    // Without the updates either, it is still open.
+    let text: String = text
+        .lines()
+        .filter(|l| !l.contains(r#""task_updated""#))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    let r = crate::compat::replay(&text, &stdin, None);
+    assert_eq!(r.session.background_hold(), Some("a background shell runs"));
+}
+
+#[test]
 fn a_message_from_another_session_opens_a_turn_by_itself() {
     let (s, events) = replay("messages-in", None);
     assert_eq!(events.iter().filter(|e| matches!(e, Event::TurnByItself)).count(), 1);

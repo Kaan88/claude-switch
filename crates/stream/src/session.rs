@@ -1005,7 +1005,7 @@ impl Session {
                     events.push(Event::McpStarted);
                 }
                 if let Some(id) = note.task_id {
-                    if note.subtype == "task_notification"
+                    if matches!(note.subtype.as_str(), "task_notification" | "task_updated")
                         && matches!(
                             note.status.as_deref(),
                             Some(

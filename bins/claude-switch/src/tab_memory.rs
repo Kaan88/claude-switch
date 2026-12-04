@@ -20,6 +20,7 @@
 use std::time::{Duration, Instant};
 
 use crate::state::AppState;
+use crate::stream_tab::LEAVE_WAIT;
 
 /// How long a tab sits idle before its memory is given back.
 pub const TRIM_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -62,6 +63,8 @@ pub struct Asleep {
     /// Flags the wake adds to the resume: what the ended JSON-mode process had set
     /// (`--permission-mode`).
     pub carry: Vec<String>,
+    /// A JSON-mode tab put to sleep where it stands (not moving): Chat has no terminal drawer.
+    pub json: bool,
 }
 
 /// A gentle end: `/exit` typed at the idle, empty prompt, Enter a moment later (as one write it
@@ -75,7 +78,13 @@ struct Leaving {
     /// The screen's epoch when `/exit` was typed: its echo is a later frame.
     epoch: u64,
     entered: bool,
+    /// A move's wait for the JSON process was explained on the tab.
+    told: bool,
 }
+
+/// What a move says on the tab once its JSON process has not left within [`LEAVE_WAIT`].
+pub(crate) const MOVE_WAITS: &str =
+    "Waiting for Claude Code's background work to end before the terminal starts. Closing the tab ends it.";
 
 /// How long Claude Code has to leave on its own after the Enter before the program is ended as
 /// closing the tab ends it (it saves its state, runs its SessionEnd hook and lets its lock go).
@@ -97,6 +106,7 @@ impl Asleep {
             leaving: None,
             moving: false,
             carry: Vec::new(),
+            json: false,
         }
     }
 
@@ -153,6 +163,7 @@ impl Rest {
             leaving: None,
             moving: true,
             carry: Vec::new(),
+            json: false,
         });
     }
 
@@ -342,19 +353,20 @@ impl AppState {
             leaving: None,
             moving,
             carry: Vec::new(),
+            json: tab.stream.is_some() && !moving,
         };
         if let Some(st) = tab.stream.as_mut() {
             // JSON mode: stdin closed, the process followed until it has gone (`finish_leaving`).
             asleep.carry = crate::stream_tab::carried(&st.session);
             st.leave(now);
-            asleep.leaving = Some(Leaving { since: now, epoch: 0, entered: true });
+            asleep.leaving = Some(Leaving { since: now, epoch: 0, entered: true, told: false });
             tab.memory.asleep = Some(asleep);
             return true;
         }
         use crate::view::chat::goal::{Exit, exit_type};
         match exit_type(tab, now) {
             // Asked to leave first (review F46); the program is dropped when it has, or in time.
-            Exit::Typed(epoch) => asleep.leaving = Some(Leaving { since: now, epoch, entered: false }),
+            Exit::Typed(epoch) => asleep.leaving = Some(Leaving { since: now, epoch, entered: false, told: false }),
             // Not Claude Code's idle, empty input now (review V3-N1): awake, tried at a later look.
             Exit::Held => return false,
             Exit::NotRunning => drop(tab.term.pty.take()),
@@ -390,6 +402,20 @@ impl AppState {
                     st.poll_leave(now);
                 }
                 if st.link.running() {
+                    if moving && !leaving.told && now.saturating_duration_since(leaving.since) >= LEAVE_WAIT {
+                        // Not a silent wait: the move holds for what still runs in it.
+                        tab.term.feed(
+                            format!(
+                                "[0m[?7h
+{MOVE_WAITS}
+"
+                            )
+                            .as_bytes(),
+                        );
+                        if let Some(asleep) = tab.memory.asleep.as_mut() {
+                            asleep.leaving = Some(Leaving { told: true, ..leaving });
+                        }
+                    }
                     any = true;
                     continue;
                 }

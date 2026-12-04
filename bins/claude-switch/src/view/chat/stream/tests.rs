@@ -739,6 +739,7 @@ fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mo
     assert!(fake.was_left(), "the clean end: stdin closed");
     let carry = app.tabs.get(id).unwrap().memory.asleep().map(|a| (a.carry.clone(), a.moving));
     assert_eq!(carry, Some((vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()], false)));
+    assert!(app.tabs.get(id).unwrap().memory.asleep().unwrap().json, "its chip offers no terminal drawer");
     app.drain_stream_tabs(now);
     assert_eq!(app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.error, None, "sleeping is not an end");
     app.finish_leaving(now);
@@ -777,6 +778,103 @@ fn enter_waits_for_rest_and_moves_the_requested_tab_even_if_hidden() {
     let t = app.tabs.get(id).unwrap();
     assert!(fake.was_left() && t.memory.asleep().unwrap().moving);
     assert!(!t.pane.as_ref().unwrap().chat.enabled && app.tabs.active.is_none());
+}
+
+#[test]
+fn the_dialog_goes_and_the_switch_happens_when_the_turn_ends_while_it_is_open() {
+    let (mut app, fake, id) = switch_during_turn();
+    end_turn(&fake);
+    app.drain_stream_tabs(Instant::now());
+    assert!(app.dialog.is_none(), "no stale \"a turn runs\" and Stop");
+    assert!(fake.was_left() && app.tabs.get(id).unwrap().memory.asleep().unwrap().moving);
+}
+
+#[test]
+fn a_waiting_switch_holds_while_the_user_types_and_backs_off_after_the_turn() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    app.typing.last_key = Some(now);
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(!fake.was_left(), "not while keys come");
+    let next = app.tabs.get(id).unwrap().stream.as_ref().unwrap().next_check.unwrap();
+    assert_eq!(next, now + crate::stream_tab::SWITCH_WAIT_STEP, "the turn is over: looked at less often");
+    app.drain_stream_tabs(next);
+    assert!(fake.was_left(), "typing paused: it moves");
+}
+
+#[test]
+fn a_move_that_waits_for_the_process_says_so_on_the_tab() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    // Background work keeps it running after stdin closed.
+    fake.hang();
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(fake.was_left());
+    let text = |app: &AppState| {
+        let t = app.tabs.get(id).unwrap();
+        (0..t.term.screen.rows()).map(|row| t.term.screen.row_text(row)).collect::<Vec<_>>().join("")
+    };
+    app.finish_leaving(now);
+    assert!(!text(&app).contains("background work"));
+    app.finish_leaving(now + crate::stream_tab::LEAVE_WAIT);
+    assert!(text(&app).contains("Closing the tab ends it"), "{}", text(&app));
+}
+
+#[test]
+fn a_switch_given_up_in_a_hidden_tab_keeps_its_notice_until_shown() {
+    let (mut app, _, id) = resting_app();
+    let now = Instant::now();
+    tab(&mut app).stream.as_mut().unwrap().session.lose_identity();
+    tab(&mut app).stream.as_mut().unwrap().switch_when_idle = true;
+    app.tabs.active = None;
+    app.drain_stream_tabs(now);
+    let until = app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.layout_notice.unwrap().1;
+    assert!(until > now + std::time::Duration::from_secs(3600), "kept while hidden");
+    app.tabs.active = Some(id);
+    let later = now + std::time::Duration::from_secs(60);
+    app.progress_chat_tabs(later, true);
+    let until = app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.layout_notice.unwrap().1;
+    assert_eq!(until, later + crate::stream_tab::LAYOUT_NOTICE, "its time starts when shown");
+}
+
+#[test]
+fn escape_in_the_switch_dialog_forgets_the_switch() {
+    let (mut app, fake, _) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::key(&mut app, now, &mdshared_ui::keys::KeyName::Escape, Default::default(), None);
+    assert!(app.dialog.is_none());
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.enabled && !fake.was_left());
+}
+
+#[test]
+fn a_request_still_pending_at_turn_end_goes_with_the_turn_and_the_switch_follows() {
+    let (mut app, fake, id) = switch_during_turn();
+    let now = Instant::now();
+    crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    fake.push(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}}"#);
+    app.drain_stream_tabs(now);
+    assert!(!fake.was_left(), "a card waits for its answer");
+    end_turn(&fake);
+    app.drain_stream_tabs(now);
+    // The turn's result ends its unanswered request: nothing waits any more.
+    let st = app.tabs.get(id).unwrap().stream.as_ref();
+    assert!(st.is_none_or(|st| st.session.ask("r1").is_none()));
+    assert!(fake.was_left());
+}
+
+#[test]
+fn a_waiting_switch_blocks_idle_sleep() {
+    let (mut app, fake, id) = resting_app();
+    let now = Instant::now();
+    tab(&mut app).stream.as_mut().unwrap().switch_when_idle = true;
+    app.tabs.active = None;
+    app.sleep_tab(id, now);
+    assert!(!fake.was_left() && app.tabs.get(id).unwrap().memory.asleep().is_none());
 }
 
 #[test]

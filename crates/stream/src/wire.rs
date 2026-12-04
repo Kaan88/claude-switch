@@ -584,7 +584,8 @@ fn system(v: &Value) -> Incoming {
             backgrounded: v.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
             task_id: text(v, "task_id"),
             task_type: text(v, "task_type"),
-            status: text(v, "status"),
+            // `task_updated` carries its status in `patch` (fixture `background`).
+            status: text(v, "status").or_else(|| v.get("patch").and_then(|p| text(p, "status"))),
         }),
         "" => Incoming::Malformed { name: "system".into(), why: "no subtype" },
         s => Incoming::Unknown { name: format!("system/{s}") },

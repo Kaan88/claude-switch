@@ -267,7 +267,8 @@ impl AppState {
         // A new session's greeting says what Claude Code's banner on the screen says.
         let greets = |t: &&crate::tabs::Tab| t.pane.as_ref().is_some_and(|p| p.chat.layout.greeting.h > 0.0);
         let banner = self.tabs.shown().filter(greets).and_then(|t| super::welcome::banner(&t.term.screen));
-        let stream = self.tabs.shown().is_some_and(|t| t.stream.is_some());
+        // An asleep JSON tab has no terminal drawer either (it wakes as a JSON tab).
+        let stream = self.tabs.shown().is_some_and(|t| t.stream.is_some() || t.memory.asleep().is_some_and(|a| a.json));
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
         let chat = &mut pane.chat;
         let l = chat.layout;
