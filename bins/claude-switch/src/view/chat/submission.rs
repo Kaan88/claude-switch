@@ -284,7 +284,14 @@ impl Chat {
     }
 
     pub(super) fn interrupt_staging_except_rename(&mut self) {
-        self.interrupt_staging_and_outbox(true);
+        self.interrupt_staging_and_outbox(true, false);
+    }
+
+    /// As [`Chat::interrupt_staging_except_rename`] for a pointer report: an effort step that has
+    /// not applied yet is not dropped with the panel perhaps open, it closes it with a checked Esc.
+    pub(super) fn interrupt_staging_for_pointer(&mut self) {
+        let closing = self.effort_step.as_mut().is_some_and(effort_step::EffortStep::wind_down);
+        self.interrupt_staging_and_outbox(true, closing);
     }
 
     /// Cancel is for a user operation, not for a rename that happens to be underway.
@@ -303,11 +310,13 @@ impl Chat {
     /// Terminal input that leaves card key sequences alone (a wheel report): what was staged for a
     /// send no longer knows the screen.
     pub(super) fn interrupt_staging(&mut self) {
-        self.interrupt_staging_and_outbox(false);
+        self.interrupt_staging_and_outbox(false, false);
     }
 
-    fn interrupt_staging_and_outbox(&mut self, keep_rename: bool) {
-        if self.effort_step.take().is_some() || !self.outbox.is_empty() {
+    fn interrupt_staging_and_outbox(&mut self, keep_rename: bool, keep_effort: bool) {
+        if keep_effort {
+            // `advance` ends the step and says why.
+        } else if self.effort_step.take().is_some() || !self.outbox.is_empty() {
             self.refused("The terminal queue was interrupted. Check the terminal before sending again.", None);
         }
         self.interrupt_staging_kind(keep_rename);

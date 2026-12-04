@@ -1083,7 +1083,7 @@ impl AppState {
                     chat.side_reveal = false;
                 }
             }
-            Control::Remove(i) if i < chat.chips.len() && !chat.locked() => {
+            Control::Remove(i) if i < chat.chips.len() && !chat.editor_locked() => {
                 chat.remove_chip(i);
             }
             Control::MoreChips => chat.chip_page = (chat.chip_page + 1) % chat.attachment_pages(),

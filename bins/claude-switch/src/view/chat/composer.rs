@@ -528,7 +528,7 @@ impl Draw<'_> {
                         (card.w - 12.0).max(0.0),
                     );
                 }
-                if !chat.locked() {
+                if !chat.editor_locked() {
                     self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::Remove(i), false);
                 }
                 x = card.right() + 6.0;
@@ -539,7 +539,7 @@ impl Draw<'_> {
             p.rbox(chip, 6.0, self.pal.bar);
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
             p.text(Face::Ui, 11.5, chip.x + 7.0, chip.cy(), name, self.pal.text, (chip.w - 26.0).max(0.0));
-            if !chat.locked() {
+            if !chat.editor_locked() {
                 self.hit(p, Rect::new(chip.right() - 19.0, chip.y, 19.0, chip.h), "×", Control::Remove(i), false);
             }
             x += slot + 6.0;

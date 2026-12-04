@@ -731,3 +731,57 @@ fn a_picture_in_a_queued_draft_keeps_the_tab_from_losing_it() {
     assert!(f.chat().chips.is_empty() && f.chat().editor.text.is_empty(), "queued behind the effort");
     assert!(f.chat().holds_pictures());
 }
+
+#[test]
+fn a_wheel_report_during_the_step_closes_the_open_panel_with_a_checked_esc() {
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    tab.term.screen = recorded(EFFORT_PANEL_MEDIUM);
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    writes(tab);
+    let info = claude_switch_core::transcript::ChatInfo::default();
+    tab.pane.as_mut().unwrap().chat.invalidate_pointer_input(&info, None);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.effort_step.is_some(), "the step is not dropped with the panel open");
+    // The window takes no writes now: it waits, and the box says it is closing.
+    assert!(!advance(tab, now, false));
+    assert_eq!(
+        tab.pane.as_ref().unwrap().chat.effort_step.as_ref().unwrap().notice(),
+        "Closing Claude Code's effort panel…"
+    );
+    assert!(advance(tab, now, true));
+    assert_eq!(writes(tab), [ESC.to_vec()]);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert!(chat.effort_step.is_none());
+    assert_eq!(chat.error, Some(INTERRUPTED_CLOSED));
+    // Once `s` went, the reply decides: a wheel report does not turn it into a close.
+    let mut applying = step(2, now);
+    applying.stage = Stage::Applying;
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(applying);
+    tab.pane.as_mut().unwrap().chat.invalidate_pointer_input(&info, None);
+    assert!(tab.pane.as_ref().unwrap().chat.effort_step.is_none());
+}
+
+#[test]
+fn the_box_stays_editable_while_the_panel_is_driven_but_not_behind_a_queued_send() {
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.effort_step = Some(step(2, now));
+    assert!(chat.locked() && !chat.editor_locked(), "the panel owns the terminal, not the box");
+    chat.effort_step = None;
+    chat.queue_draft(1);
+    assert!(chat.locked() && chat.editor_locked(), "a queued send locks the box");
+}
+
+#[test]
+fn a_draft_sent_into_the_panel_saves_no_screen_report() {
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    crate::view::chat::screen_report::save(tab, now, crate::view::chat::submission::MENU_OPEN);
+    assert!(tab.pane.as_ref().unwrap().chat.last_report.is_none(), "expected wait: nothing to keep");
+}
