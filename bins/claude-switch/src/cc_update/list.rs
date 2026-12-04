@@ -271,6 +271,12 @@ mod tests {
     /// The grammar's shared vectors (tools/claude-code-ok-grammar.txt), which the writer and the
     /// Forgejo mirror are tested against too.
     #[test]
+    fn only_one_carriage_return_before_a_line_feed_is_dropped() {
+        assert!(parse(b"claude-code-ok: 1\r\nok: 2.1.333\r\n").is_ok());
+        assert!(parse(b"claude-code-ok: 1\r\nok: 2.1.333\r\r\n").is_err());
+    }
+
+    #[test]
     fn the_list_follows_the_shared_grammar_vectors() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/claude-code-ok-grammar.txt");
         let text = std::fs::read_to_string(&path).unwrap();

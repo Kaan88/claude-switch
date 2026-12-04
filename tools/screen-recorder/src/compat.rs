@@ -2388,6 +2388,13 @@ exit 2
         assert!(ok);
         let up = up.unwrap();
         assert_eq!(up.lines().filter(|l| l.starts_with("ok: ")).collect::<Vec<_>>(), ["ok: 2.1.336"], "{up}");
+        // Only one CR before the LF is dropped: with `\r\r\n` the value keeps a CR and is not a
+        // version, so the list does not read (as in Switch and the mirror).
+        let (ok, up, _) =
+            publish("ok", "2.1.336", "v0.1.11", &[("v0.1.11", "claude-code-ok: 1\r\r\nok: 2.1.333\r\r\n")]);
+        assert!(ok);
+        let up = up.unwrap();
+        assert_eq!(up.lines().filter(|l| l.starts_with("ok: ")).collect::<Vec<_>>(), ["ok: 2.1.336"], "{up}");
     }
 
     /// A release made while the check ran has no list yet (release.yml carries it on after): the
@@ -2673,7 +2680,10 @@ withdrawn: 2.1.334
                 .output()
                 .expect("PowerShell runs the writer");
             let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success() && said.contains("vectors read as they should"), "{shell}: {said}");
+            assert!(
+                out.status.success() && said.trim() == "grammar: 49 vectors read as they should",
+                "{shell}: {said}"
+            );
         }
         let text = std::fs::read_to_string(root.join("tools").join("forgejo-mirror").join("mirror.yml")).unwrap();
         let step = steps(&text).into_iter().find(|s| s.contains("run: |")).expect("the mirror's step").to_owned();

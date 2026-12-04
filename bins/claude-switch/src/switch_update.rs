@@ -626,12 +626,13 @@ mod tests {
             }
             assert!(!state.updates_hold_start());
             assert_eq!(state.switch_update.feedback.as_deref(), Some("The test source did not answer."));
-            // The failure's notice closed: the New session queued during the start opens.
-            state.info = None;
-            state.cc_info_closed(now);
+            // An automatic failure says nothing over the window, so the New session queued
+            // during the start opens at once; a manual check's failure is a notice.
+            assert_eq!(state.info.is_none(), startup);
             let opened = matches!(state.dialog, Some(crate::dialogs::Dialog::NewSession(_)));
             assert_eq!(opened, startup, "the queued New session ran (only when it was queued)");
             state.dialog = None;
+            state.info = None;
         }
     }
 

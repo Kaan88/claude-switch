@@ -189,7 +189,7 @@ $paths = @($Existing | ForEach-Object { $_ -split ';' } | ForEach-Object { $_.Tr
 foreach ($path in $paths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
     $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path))
-    $lines = @($text -split "`n" | ForEach-Object { $_.TrimEnd("`r").Trim($Blank) } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
+    $lines = @($text -split "`n" | ForEach-Object { $(if ($_.EndsWith("`r")) { $_.Substring(0, $_.Length - 1) } else { $_ }).Trim($Blank) } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
     $found = New-Object System.Collections.Generic.List[string]
     $taken = New-Object System.Collections.Generic.List[string]
     $good = $lines.Count -gt 0 -and $lines[0] -ceq 'claude-code-ok: 1'
