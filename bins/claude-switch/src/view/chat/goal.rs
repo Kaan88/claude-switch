@@ -1094,6 +1094,7 @@ impl Tab {
         use crate::auto_handover::Note;
         let Some(note) = self.auto.note.take() else { return false };
         self.auto.note_turn = None;
+        self.auto.ask_seen = None;
         if matches!(note, Note::Sending { .. })
             && let Some(pane) = self.pane.as_mut()
         {
@@ -1507,10 +1508,13 @@ impl AppState {
         let Some(pane) = &tab.pane else { return false };
         // The ask belongs in the main conversation. Only a new process must also wait for jobs.
         if pane.model.agent.is_some() || new_tab && rollover_ask_waits_for_jobs(tab) {
-            // Its first time kept: the card's clock, and `ASK_WAIT` ends this wait too.
-            tab.auto.note = Some(Note::Ask { session, percent, since });
+            // `ASK_WAIT` counts from the jobs' end, as before: a job longer than it must not end
+            // the ask with no note. The card keeps the time the wait was first seen.
+            tab.auto.ask_seen.get_or_insert(since);
+            tab.auto.note = Some(Note::Ask { session, percent, since: now });
             return false;
         }
+        tab.auto.ask_seen = None;
         let tab = self.tabs.get(id).unwrap();
         let pane = tab.pane.as_ref().unwrap();
         let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);

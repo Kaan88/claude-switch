@@ -55,6 +55,9 @@ pub struct TabAuto {
     /// Where the turn that gave the kept note started: a user prompt recorded past it drops the
     /// note (hours of the user's own work must not end in a roll on an old note).
     pub(crate) note_turn: Option<u64>,
+    /// When an ask that waits for open jobs was first seen waiting: its card's clock (the ask's
+    /// own time restarts while the jobs run).
+    pub(crate) ask_seen: Option<Instant>,
     stamp: Option<Stamp>,
     background: Option<Waiting>,
     attachment: Option<Attachment>,
@@ -2112,7 +2115,7 @@ impl AppState {
                 if !rollover_in_place(self.config.compact.new_tab, tab, id)
                     && crate::view::chat::goal::rollover_ask_waits_for_jobs(tab) =>
             {
-                Some(Card::new(id, HandoverPhase::Background, *since))
+                Some(Card::new(id, HandoverPhase::Background, tab.auto.ask_seen.unwrap_or(*since)))
             }
             Note::Ask { since, .. } | Note::Sending { since, .. } => Some(Card::new(id, HandoverPhase::Note, *since)),
             Note::Asked { at, .. } => Some(Card::new(id, HandoverPhase::Note, *at)),
@@ -2900,6 +2903,54 @@ mod tests {
         tab.auto.note = Some(Note::Ready { session: "s".into(), note: None, elapsed: None });
         tab.auto.note_turn = Some(100);
         assert!(!overtaken(tab, &Sample { prompt: Some(500), ..sample(190_000, true) }));
+    }
+
+    #[test]
+    fn an_overtaken_note_is_dropped_before_the_sample_is_decided() {
+        use crate::{tabs::NewTab, term::Term};
+        let scratch = crate::testing::Scratch::created("rollover-overtaken");
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let file = scratch.join(format!("{session}.jsonl"));
+        std::fs::write(&file, "").unwrap();
+        let pane = st.new_session_pane(crate::view::model::Source::File(file.clone()), scratch.to_owned());
+        let mut term = Term::empty((80, 24));
+        term.program = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let id = st.tabs.open(new, term);
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.pane = Some(pane);
+        tab.auto.managed = true;
+        tab.auto.attach(&session, || 0, Some(&file), false);
+        tab.apply_live_identity(Some(&session));
+        let prefs = &mut st.config.compact;
+        prefs.auto = AutoHandover::Automatic;
+        prefs.trigger = rollover::Mode::Agent;
+        prefs.auto_percent = Some(50);
+        prefs.model = "test/summary".into();
+        prefs.consents.insert("test".into());
+        // The agent's note, from the turn at 100; then the user typed a message at 150.
+        let tab = st.tabs.get_mut(id).unwrap();
+        let noted = Sample { session: session.clone(), turn: Some(100), prompt: Some(100), ..sample(95_000, true) };
+        tab.auto.receive_note(&noted, Some("First note".into()), Instant::now());
+        let auto = &tab.auto;
+        let later = Sample {
+            session: session.clone(),
+            tab: id,
+            stamp: stamp(&file).unwrap(),
+            attachment_epoch: auto.attachment_epoch,
+            answer: Some("Did what you asked.".into()),
+            turn: Some(150),
+            prompt: Some(150),
+            background: Background::Clear,
+            ..sample(100_000, true)
+        };
+        st.apply_auto_samples(Instant::now(), vec![(file.clone(), later, Limits::default())]);
+        let tab = st.tabs.get(id).unwrap();
+        assert!(matches!(tab.auto.note, Some(Note::Ask { .. })), "{:?}", tab.auto.note);
+        assert!(tab.auto.done.is_none() && !st.auto_summary_pending(), "no handover on the old note");
     }
 
     #[test]

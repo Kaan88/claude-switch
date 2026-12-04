@@ -4372,3 +4372,35 @@ fn a_selected_subagent_does_not_hide_the_roots_running_monitor() {
     assert_eq!((pane.model.running.monitors, running_monitors(pane)), (0, 1));
     assert!(monitor_may_wake(pane));
 }
+
+#[test]
+fn a_new_process_ask_waits_out_a_job_longer_than_its_time_limit_then_is_sent() {
+    use crate::auto_handover::{ASK_WAIT, Note};
+    use claude_switch_core::transcript::{BackgroundShell, ShellStatus};
+    let mut f = live();
+    f.tab().pane.as_mut().unwrap().model.shells.push(BackgroundShell {
+        kind: claude_switch_core::transcript::ShellKind::Command,
+        tool: ItemId { offset: 10, block: 0 },
+        id: "build".into(),
+        command: "build".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    f.app.config.compact.new_tab = true;
+    ask_note(&mut f);
+    let first = f.now;
+    for _ in 0..3 {
+        assert!(!rollover_tick(&mut f, ASK_WAIT / 2 + SECOND));
+    }
+    assert!(matches!(f.tab().auto.note, Some(Note::Ask { .. })), "not given up while the job runs");
+    assert_eq!(f.tab().auto.ask_seen, Some(first), "the card keeps its first time");
+    f.tab().pane.as_mut().unwrap().model.shells.clear();
+    idle(&mut f);
+    assert!(rollover_tick(&mut f, SECOND));
+    assert_eq!(
+        f.writes(),
+        vec![format!("\x1b[200~{}\x1b[201~", claude_switch_core::rollover::ask(95, true)).into_bytes()]
+    );
+}
