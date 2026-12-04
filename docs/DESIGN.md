@@ -4780,6 +4780,9 @@ does not undo. Tasks: Claude Code keeps the tasks a replaced turn made (recorded
 task files right after the rewind and after the next prompt), so the Tasks page keeps native tasks
 (TaskCreate, TaskUpdate) from every branch, each marked "from a rewound turn" while its current
 state was set in a replaced turn; a later change on the active branch makes it the branch's again.
+Such a task left in progress does not count as running, also while its Claude Code still runs
+(decided 2026-12-04): the work that set it is off the branch, so it is neither highlighted nor in the
+Tasks count until a change on the active branch takes it up again.
 A TodoWrite plan is treated the same way (the plan in force, marked when it came from a replaced
 turn): the recording made no todo list, so whether Claude Code's goes back is not known. The
 changed files are the shown items' writes and edits, and also those of replaced turns, marked "from a

@@ -199,6 +199,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Panel running-highlight review follow-ups** (done 2026-12-04 on `fu-handover`): an in-progress
+  task from a rewound turn does not count as running while its parent runs (decided, DESIGN.md,
+  rewind); tests for that and for the Agents badge dropping when the last MCP task or workflow
+  ends (`view/model.rs`).
 - **Monitors review follow-ups** (done 2026-12-04 on `fu-handover`): carried monitor rows sort
   running first; running monitors counted from the root reader while a subagent is selected
   (`Update::root_shells`, `RunningCounts::root_monitors`); an error event ends `awaiting_monitors`;
@@ -2713,11 +2717,6 @@ Left:
 - `stream.rs:507`: an ordinary Rename tab whose session differs from the process's now stays on "Checking"
   instead of finishing with a reason; call `finish_cli_rename` with a status.
 - `stream.rs:112`: mark `Drained` `#[must_use]`.
-
-## Left from the panel running-highlight review
-
-- Decide whether an in-progress task from a rewound turn should count while its parent still runs.
-- Test the Agents badge when the transcript reports that the last MCP task or workflow has ended.
 
 ## Left from the Codex worker output reviews
 

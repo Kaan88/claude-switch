@@ -760,6 +760,11 @@ impl Model {
         match task.status {
             TaskStatus::Pending => TaskState::Pending,
             TaskStatus::Completed => TaskState::Completed,
+            // Its state was set in a turn a rewind replaced: Claude Code keeps the task, but the
+            // work that set it in progress is off the branch, so it does not count as running
+            // while the parent runs (it shows as "from a rewound turn"). A later change on the
+            // active branch makes it the branch's again.
+            TaskStatus::InProgress if task.rewound => TaskState::Inactive,
             TaskStatus::InProgress if matches!(self.parent, super::agent_status::Parent::Running(_)) => {
                 TaskState::Running
             }
@@ -1205,6 +1210,64 @@ mod tests {
     use super::*;
     use claude_switch_core::transcript::ToolState;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_agents_badge_drops_when_the_transcript_reports_the_last_mcp_task_or_workflow_ended() {
+        use claude_switch_core::transcript::{McpStatus, WorkflowEnd};
+        let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});
+        let (tx, rx) = mpsc::channel();
+        model.rx = rx;
+        let task = McpTask {
+            tool: ItemId { offset: 1, block: 0 },
+            id: "t1".into(),
+            job: "job".into(),
+            name: "server/tool".into(),
+            worker_call: None,
+            status: McpStatus::Running,
+            start_ms: None,
+            end_ms: None,
+            summary: None,
+            result: None,
+        };
+        let run = WorkflowRun {
+            at: ItemId { offset: 2, block: 0 },
+            call: None,
+            task_id: "w1".into(),
+            run_id: "r1".into(),
+            name: "review".into(),
+            description: String::new(),
+            start_ms: None,
+            end_ms: None,
+            end: None,
+            resumed: false,
+            found: false,
+            phases: Vec::new(),
+        };
+        let send = |model: &mut Model, tasks: Option<Vec<McpTask>>, runs: Option<Vec<WorkflowRun>>| {
+            tx.send(Event::Update(Box::new(Update { mcp_tasks: tasks, workflows: runs, ..Update::default() })))
+                .unwrap();
+            model.collect();
+            model.running.agents
+        };
+        assert_eq!(send(&mut model, Some(vec![task.clone()]), Some(vec![run.clone()])), 2);
+        let ended = McpTask { status: McpStatus::Completed, ..task };
+        assert_eq!(send(&mut model, Some(vec![ended]), None), 1, "the MCP task's end");
+        let over = WorkflowRun { end: Some(WorkflowEnd::Completed), ..run };
+        assert_eq!(send(&mut model, None, Some(vec![over])), 0, "the workflow's end");
+    }
+
+    #[test]
+    fn an_in_progress_task_from_a_rewound_turn_does_not_count_while_the_parent_runs() {
+        let mut model = Model::new(Source::Demo(PathBuf::from("absent.jsonl")), ".".into(), || {});
+        model.set_agent_parent(super::super::agent_status::Parent::Running(0));
+        model.tasks = vec![
+            Task { content: "Kept".into(), status: TaskStatus::InProgress, rewound: false },
+            Task { content: "Replaced".into(), status: TaskStatus::InProgress, rewound: true },
+        ];
+        model.recount();
+        assert_eq!(model.running.tasks, 1);
+        assert_eq!(model.task_state(&model.tasks[1]), TaskState::Inactive);
+    }
 
     #[test]
     fn windows_project_slugs_keep_roots_and_ignore_trailing_separators() {
