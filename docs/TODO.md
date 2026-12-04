@@ -1096,6 +1096,15 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Fable review before tagging 0.1.16** (owner, 2026-12-04: later): one review of
+  `ae42cab3..main` aimed at what no Fable review saw: the fix commits made after the first reviews
+  of fu-updates, fu-json, fu-chat, s-handover and s-chat (the folder link's "explore" verb among
+  them), the row menu's account and highlight fix (6ddc9fb2), the queue hint's `dim_input` change
+  on compat-336, live-checks (`limit::TEXT`, `redact.py`, tests), the recorder lock file, the
+  orphan test's wait, and the version commit and changelog. Then check CI on the version commit
+  (the watch was lost with the session) and tag `v0.1.16`. A local build is at
+  `D:\cs-target\exe-0.1.16\claude-switch.exe`.
+
 - **Copy buttons gone, and copying rich text gives plain text** (owner's screenshot, 2026-12-04, a
   Chat answer with a bulleted list and bold labels): no copy button shows on the message, and
   selecting the text and copying it puts plain text on the clipboard (no Markdown, no rich
