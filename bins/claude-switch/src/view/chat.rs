@@ -9,6 +9,7 @@ pub(crate) mod goal;
 mod in_place;
 mod input;
 mod layout;
+pub(crate) mod limit_wait;
 pub(crate) mod mcp_warning;
 mod paint;
 #[cfg(test)]

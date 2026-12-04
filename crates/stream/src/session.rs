@@ -276,6 +276,9 @@ pub struct Session {
     outbox: Vec<Outgoing>,
     next_request: u64,
     retry: Option<u32>,
+    /// The newest `rate_limit_event` said the usage limit stopped the run: the reset it named
+    /// (Unix seconds; 0 when it named none). Cleared by the next event that is not `rejected`.
+    pub limit_rejected: Option<i64>,
 }
 
 impl Session {
@@ -324,6 +327,7 @@ impl Session {
             outbox: Vec::new(),
             next_request: 0,
             retry: None,
+            limit_rejected: None,
         }
     }
 
@@ -1038,6 +1042,7 @@ impl Session {
                 }
             }
             Incoming::ApiRetry { attempt } => self.retry = Some(attempt),
+            Incoming::RateLimit { rejected_until } => self.limit_rejected = rejected_until,
             Incoming::LocalCommand => events.push(Event::Read),
             Incoming::Quiet | Incoming::Unknown { .. } => {}
             Incoming::Ask(ask) => {

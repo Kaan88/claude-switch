@@ -199,6 +199,12 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **Continue after a limit** (done 2026-12-04 on `s-limit`): a terminal or JSON tab stopped on the
+  usage limit continues by itself two minutes after the reset (read from the notice or the JSON
+  run's `rejected` `rate_limit_event`), through the goal's gate, with a "Usage limit · Continues
+  by itself at …" row and Cancel; a running goal's reminders wait and then are the continue; no
+  second continue when the limit hits again with nothing done. DESIGN.md, "Continue after a usage
+  limit". Not checked against a recorded limit notice.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
   the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
@@ -1060,11 +1066,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   the session's Details panel is often closed. It should stay as the user left it (open, on the
   same view) while the tab follows the new session. Find what closes it: the session change after
   `/clear`, the tab following the new id, or the layout switch to Chat.
-- **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
-  limit, the session (and a running goal) should be able to carry on by itself once the limit
-  resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
-  "resume at reset" offer) and say what is missing. The owner confirmed (2026-12-04) that the
-  usage limit is meant.
 - **A stopped automatic handover also pops up the manual handover dialog** (owner's screenshot,
   2026-12-04): the card read "Handover stopped · Received the agent's rollover note · Prepared the
   summary · ! Waiting to save the handover · Stopped because Claude Code was not at rest (a turn, a

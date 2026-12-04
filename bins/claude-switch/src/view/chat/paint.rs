@@ -34,6 +34,10 @@ impl AppState {
         // The goal Switch keeps for the session has its chip in the row the running shells' has.
         let limit = self.config.chat.goal_nudges;
         let goal = self.tabs.shown().and_then(|t| {
+            // Stopped on the usage limit: that line, with its Cancel, in place of the goal's.
+            if let Some(line) = super::limit_wait::line(t, super::goal::wall_now(std::time::Instant::now())) {
+                return Some(line);
+            }
             Some(super::goal::line(
                 t.goal.as_ref()?,
                 limit,

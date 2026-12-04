@@ -2611,6 +2611,58 @@ The tab has a small ring (the accent while it runs, grey otherwise) whose toolti
 line; the tab's menu has the same three entries. A tab with a running goal is read while hidden
 too: its transcript and its goal once a second (`goal::POLL`).
 
+## Continue after a usage limit
+
+What existed (2026-12-04): Claude Code's own `autoContinueAtUsageLimit` (Settings › Claude Code ›
+Advanced, on by default for claude.ai plans) waits for the reset and records an
+`auto_continuation` turn, which Switch already reads as a turn nobody typed (it wakes a waiting
+goal, see "A goal kept by Switch"). The limit's API error notice closes the turn
+(`turn_closed`), and the usage popup and warnings read the OAuth usage endpoint. Missing were: a
+terminal tab with that setting off, or a JSON (`-p`) run, where nothing carries on; a goal, which
+sent its next reminder straight into the limit (each counting toward its reminder limit); any
+line saying when the session goes on, or a way to stop it; and the JSON run's `rate_limit_event`,
+which was read as a quiet line.
+
+Built (`claude_switch_core::limit`, `view/chat/limit_wait.rs`):
+
+- **The stop** is read afresh on each look, never stored: the main conversation's newest item,
+  other notices skipped, is an API error notice whose text is the usage limit (`is_limit_text`:
+  "limit reached", "hit your … limit", "usage limit", "resets"; "You've used 90% of …" is a
+  warning, not a stop), and no prompt or delivery started a turn after it (Claude Code's own
+  continuation writes an `isMeta` record that shows no item, but moves `delivery`). A subagent's
+  conversation being open shows no stop.
+- **The reset** comes from a JSON run's newest `rate_limit_event` with status `rejected`
+  (`resetsAt`, Unix seconds; any other status clears it), else from the notice's text: the older
+  form `…|<unix seconds>`, or "resets 3pm", "resets 3:30pm", "reset at 3 pm", "resets 15:00",
+  "resets Dec 8, 9am", the next such time after the notice's own timestamp (so a restart reads the
+  same time). The clock time is taken as the machine's local time: Claude Code writes the user's
+  zone ("(local time)" or its IANA name, normally the machine's), and Switch has no zone database to
+  convert another zone; "UTC" is honoured. A notice with no readable time ("Claude usage limit
+  reached") sends nothing: the row says to continue by hand.
+- **The continue** goes at the reset plus two minutes (`GRACE`), so Claude Code's own
+  continuation, when it is on, goes first and Switch then sees the turn it started and stands
+  down. It is "Your usage limit has reset. Continue the task you were working on." (Claude Code's
+  own wording), sent as Switch's own paste through the same gate as a goal's reminder: never over
+  a draft, recent typing in the terminal, a card or menu (the rate-limit menu Chat copies into a
+  card holds it until answered), a queued send, a handover, a dialog over the window, and only
+  with the session at rest; Enter only on its echo. In a JSON tab it is one message (`say_text`).
+- **A running goal**: its reminders are held while the stop waits ("waiting for the usage limit
+  to reset"), or for good when it cannot continue ("stopped on the usage limit"); once due,
+  Switch sends nothing of its own and the goal's reminder is the continue.
+- **No loop**: each stop is continued from at most three times, three minutes apart, and only
+  while no turn has started (`RETRY`, `TRIES`). If the limit stops the session again with no
+  answer or tool call since Switch's continue, nothing more is sent ("Hit again right after the
+  continue"); a stop after Claude did work is a new stop and is continued like the first.
+- **Shown** in Chat's row over the toolbar, in place of the goal's: "Usage limit · Continues by
+  itself at 15:02" with **Cancel**, which drops the continue for that stop only (the next stop is
+  continued again); and in the tab's tooltip in either layout. The tab keeps only the cancel and
+  its continues (`limit::Tracker`), not across restarts: a restarted window continues an old stop
+  it reads once due.
+
+Not verified live: no limit notice or `rejected` event was recorded (running into a limit costs a
+paid session). The forms are the documented and field-reported ones; a recording should be added
+to the core's tests when one occurs.
+
 ## Pictures into the CLI
 
 Ctrl+V, Ctrl+Shift+V and the palette's Paste send clipboard text using the terminal's usual paste

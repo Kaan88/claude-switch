@@ -62,7 +62,7 @@ pub(super) struct Line {
     pub tone: Tone,
 }
 
-fn local_hm(seconds: i64) -> String {
+pub(super) fn local_hm(seconds: i64) -> String {
     let time = crate::local_clock::at(seconds);
     format!("{:02}:{:02}", time.hour, time.minute)
 }
@@ -102,7 +102,7 @@ fn when(at: mdshared_app::fmt::Civil, today: mdshared_app::fmt::Civil, days_ahea
 }
 
 /// The nudge's time in local time, with the weekday or date when it is not today.
-fn nudge_time(at: i64, wall: i64) -> String {
+pub(super) fn nudge_time(at: i64, wall: i64) -> String {
     // Only a time ahead gets a weekday: one already past (held, or yesterday's) gets its date.
     let days_ahead = if at >= wall { (at - wall) / 86_400 + 1 } else { -1 };
     when(crate::local_clock::at(at), crate::local_clock::at(wall), days_ahead)
@@ -232,7 +232,7 @@ fn goal_session(tab: &Tab) -> Option<String> {
 
 /// The session the tab runs as far as it is known, for a goal that is already set: a tab that
 /// went to a new chat (its transcript still to come) runs that one.
-fn current_session(tab: &Tab) -> Option<String> {
+pub(super) fn current_session(tab: &Tab) -> Option<String> {
     goal_session(tab).or_else(|| tab.session.clone())
 }
 
@@ -258,7 +258,7 @@ fn reads_as_answer(reason: Option<Reason>) -> bool {
 /// Why the composer's send would not take a reminder in this tab now. The same checks a typed
 /// message meets, and the goal's own: it never goes around a draft, a queued send, a card, a
 /// subagent's conversation or a handover.
-fn held(tab: &Tab, now: Instant, may_write: bool, handover: bool) -> Option<&'static str> {
+pub(super) fn held(tab: &Tab, now: Instant, may_write: bool, handover: bool) -> Option<&'static str> {
     let pane = tab.pane.as_ref()?;
     let chat = &pane.chat;
     if !may_write {
@@ -308,7 +308,7 @@ fn held(tab: &Tab, now: Instant, may_write: bool, handover: bool) -> Option<&'st
 
 /// No turn shows on the screen and nothing asks for an answer: the CLI's input is at rest (it
 /// may still hold a line whose Enter was swallowed), and Chat has no keys on their way.
-fn rests(tab: &Tab, now: Instant) -> bool {
+pub(super) fn rests(tab: &Tab, now: Instant) -> bool {
     let Some(pane) = tab.pane.as_ref() else { return false };
     let chat = &pane.chat;
     if let Some(st) = &tab.stream {
@@ -1207,6 +1207,7 @@ impl AppState {
                 })
         };
         held(tab, now, may_write, handover)
+            .or_else(|| super::limit_wait::hold(tab, wall_now(now)))
             .or_else(|| rollover().then_some(WAIT_ROLLOVER))
             .or_else(|| context_full().then_some(WAIT_CONTEXT))
     }

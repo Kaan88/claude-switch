@@ -427,7 +427,8 @@ pub enum Incoming {
     Lifecycle { uuid: String, state: SendState },                    // command_lifecycle
     Compacted, TitleChanged(String), TasksChanged, Task(TaskNote),
     PermissionDenied(Denied), ApiRetry { attempt: u32 },
-    Quiet,                      // thinking_tokens, rate_limit_event, keep_alive
+    RateLimit { rejected_until }, // rate_limit_event: the reset when `rejected`
+    Quiet,                      // thinking_tokens, keep_alive
     Ask(Ask),                   // control_request can_use_tool
     Request { request_id: String, subtype: String, server: Option<String> },
                                 // any other control_request from the CLI
@@ -701,7 +702,7 @@ stream tab, with what the user loses.
 | Handover into a new tab | Kept | Summary building and the pipe (`B/handover_pipe.rs`, `B/compact_open.rs`) unchanged. The first message goes to stdin instead of argv. `--allowedTools=Read(<file>)` and `--agent` stay flags. |
 | Handover in place | Replaced | `/clear` with a uuid; the reset that names that uuid; the next `init` gives the new session and its transcript confirms the parent; then the first message. The Clear, Follow, Prompt, Sending stages of `B/handover_in_place.rs` shrink to these exact steps. The one authorized Read of the handover file is answered by the same authorization as today: the `Ask` must be `Read` of exactly that file, once, in that turn; anything else is shown to the user. The handover skill as text (`/switch-handover:switch-compact`): to record. |
 | Auto handover | Kept, from Stage 5 | The watcher only sees `term.running()` tabs today (`B/auto_handover.rs:1272`). Until Stage 5 a stream tab is started without `DISABLE_AUTO_COMPACT`, so Claude Code compacts by itself and the tab cannot run into the context limit; the setting's page says auto handover does not cover JSON tabs yet. From Stage 5: the variable, the transcript sample, the threshold and the rollover hint files as now. A new-process handover waits for background work. In-place handover follows the 2026-12-03 decision in DESIGN.md. Whether hooks from `--settings` run under `-p`: to record (`--include-hook-events` shows it). |
-| Usage popup and warnings | Kept | Separate OAuth read. `rate_limit_event` and `result.usage` are ignored. |
+| Usage popup and warnings | Kept | Separate OAuth read. `result.usage` is ignored; `rate_limit_event` is read only for a `rejected` status's `resetsAt`, the reset the continue after a usage limit waits for (DESIGN.md, "Continue after a usage limit"). |
 | Context chip | Kept | From the transcript as now; `/context` as text for the table. |
 | Working line | Replaced | "Working" with time counted from the turn's start, "Retrying (n)" from `api_retry`, "Compacting". Lost: the CLI's own word and its token count. |
 | Next-prompt suggestion | Replaced (built, off by default) | A setting (Q7): with it on, `--prompt-suggestions`, and each `prompt_suggestion` is the terminal path's next-prompt chip under the empty box (Tab or a click fills the box; never sent). See "Suggestions as built". |

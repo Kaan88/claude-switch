@@ -28,6 +28,7 @@ pub mod fulltext;
 pub mod goal;
 pub mod grouping;
 pub mod launch;
+pub mod limit;
 pub mod marks;
 pub mod meaning;
 mod merge;
