@@ -37,11 +37,6 @@ pub(super) fn worth(notice: &str) -> bool {
 /// than [`GAP`]. Never fails the caller: a report that cannot be written is skipped.
 pub(super) fn save(tab: &mut Tab, now: Instant, why: &str) {
     let Some(pane) = tab.pane.as_mut() else { return };
-    // While Chat drives Claude Code's effort panel the screen is the panel, and a draft sent into
-    // it waits by design: there is nothing misread to keep.
-    if pane.chat.effort_step.is_some() {
-        return;
-    }
     if pane.chat.demo || pane.chat.last_report.is_some_and(|at| now.saturating_duration_since(at) < GAP) {
         return;
     }

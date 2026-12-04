@@ -139,7 +139,6 @@ impl Output {
     /// Starts a read of what was appended, unless one runs.
     fn read(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         if self.tail.is_some() && self.wait > 0 {
-            self.wait -= 1;
             return;
         }
         let Some(mut tail) = self.tail.take() else { return };
@@ -156,11 +155,21 @@ impl Output {
         }
     }
 
+    /// The feed timer's turn: a back-off counts down here only, not on another job's wake.
+    fn poll_read(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        if self.tail.is_some() && self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
+        self.read(wake);
+    }
+
     /// A read that did not return: the next ones wait 1, 2, 4 ... up to 30 polls, so that a read
     /// that panics every time does not repeat the whole cold read each second.
     fn failed(&mut self) {
         self.failures = self.failures.saturating_add(1);
         self.wait = backoff(self.failures);
+        self.behind = false;
     }
 
     /// A worker that did not return its tail also lost its push numbers and measured rows.
@@ -288,7 +297,7 @@ impl WorkersTab {
             .ok();
         }
         if let Some(output) = &mut self.output {
-            output.read(wake);
+            output.poll_read(wake);
         }
     }
 
@@ -318,6 +327,7 @@ impl WorkersTab {
             changed |= output.take();
             // More of the log waits: do not leave it to the next tick of the feed timer.
             if output.behind
+                && output.wait == 0
                 && let Some(wake) = self.wake.clone()
             {
                 output.read(move || wake());

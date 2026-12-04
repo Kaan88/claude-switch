@@ -581,6 +581,13 @@ fn the_mcp_launch_matcher_agrees_with_the_transcript_readers() {
         json!({"type": "tool_result", "content": "MCP tool \"srv/tool\" started server-side task a b. It was moved to the background as task t1."}),
         json!({"type": "tool_result", "content": "MCP tool \"srv/tool\" started server-side task j. It was moved to the background as task !"}),
         json!({"type": "tool_result", "content": "nothing"}),
+        json!({"type": "tool_result", "content": format!("MCP tool \"{}\" started server-side task j. It was moved to the background as task t1.", "n".repeat(201))}),
+        json!({"type": "tool_result", "content": format!("MCP tool \"s/t\" started server-side task j. It was moved to the background as task {}.", "i".repeat(97))}),
+        json!({"type": "tool_result", "content": format!("MCP tool \"s/t\" started server-side task {}. It was moved to the background as task {}.", "i".repeat(200), "i".repeat(96))}),
+        json!({"type": "tool_result", "content": "MCP tool \"s/t\" started server-side task j\"q. It was moved to the background as task t1."}),
+        json!({"type": "tool_result", "content": "  
+ MCP tool \"s/t\" started server-side task j. It was moved to the background as task t1."}),
+        json!({"type": "tool_result", "content": [{"type": "image", "source": {}}, {"type": "text", "text": ok}]}),
     ];
     for block in &blocks {
         assert_eq!(

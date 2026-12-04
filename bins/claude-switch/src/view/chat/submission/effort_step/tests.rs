@@ -2,7 +2,7 @@ use super::*;
 use crate::view::chat::question::screens::EffortPanel;
 use crate::view::chat::question::screens::recorded::{
     EFFORT_PANEL_HIGH, EFFORT_PANEL_MEDIUM, EFFORT_PANEL_XHIGH, EFFORT_SESSION_SET, EFFORT_ULTRACODE_ON,
-    EFFORT_ULTRACODE_PANEL, MENU_EFFORT, recorded,
+    EFFORT_ULTRACODE_PANEL, MENU_EFFORT, PLAIN_IDLE as PLAIN_NO_PANEL, recorded,
 };
 
 #[test]
@@ -777,11 +777,63 @@ fn the_box_stays_editable_while_the_panel_is_driven_but_not_behind_a_queued_send
 }
 
 #[test]
-fn a_draft_sent_into_the_panel_saves_no_screen_report() {
+fn a_draft_blocked_by_the_panel_saves_no_screen_report_but_one_blocked_otherwise_does() {
     let mut app = crate::view::chat::tests::demo();
     let tab = app.tabs.shown_mut().unwrap();
     let now = Instant::now();
+    tab.pane.as_mut().unwrap().chat.demo = false;
     tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
-    crate::view::chat::screen_report::save(tab, now, crate::view::chat::submission::MENU_OPEN);
+    crate::view::chat::submission::report_blocked_draft(tab, now, crate::view::chat::submission::MENU_OPEN);
     assert!(tab.pane.as_ref().unwrap().chat.last_report.is_none(), "expected wait: nothing to keep");
+    tab.pane.as_mut().unwrap().chat.effort_step = None;
+    crate::view::chat::submission::report_blocked_draft(tab, now, crate::view::chat::submission::MENU_OPEN);
+    assert!(tab.pane.as_ref().unwrap().chat.last_report.is_some(), "the control: no step, a report");
+}
+
+#[test]
+fn a_wheel_report_before_the_panel_has_drawn_waits_for_it_then_closes_it() {
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let info = claude_switch_core::transcript::ChatInfo::default();
+    tab.term.screen = recorded(PLAIN_NO_PANEL);
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    writes(tab);
+    tab.pane.as_mut().unwrap().chat.invalidate_pointer_input(&info, None);
+    assert!(tab.pane.as_ref().unwrap().chat.effort_step.is_some());
+    assert!(!advance(tab, now, true), "no panel yet: wait for it");
+    assert!(writes(tab).is_empty());
+    tab.term.screen = recorded(EFFORT_PANEL_MEDIUM);
+    assert!(advance(tab, now, true));
+    assert_eq!(writes(tab), [ESC.to_vec()], "it drew: closed with Esc");
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(INTERRUPTED_CLOSED));
+    // A panel that never draws ends at the deadline and says to check the terminal.
+    tab.term.screen = recorded(PLAIN_NO_PANEL);
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    tab.pane.as_mut().unwrap().chat.invalidate_pointer_input(&info, None);
+    assert!(advance(tab, Instant::now() + OPEN_WAIT * 2, true));
+    assert!(writes(tab).is_empty());
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE));
+}
+
+#[test]
+fn a_wheel_report_while_effort_is_still_being_typed_keeps_the_commands_interruption() {
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    let info = claude_switch_core::transcript::ChatInfo::default();
+    let stamp = crate::view::chat::submission::stages::Stamp::at(tab);
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.effort_step = Some(step(2, now));
+    chat.staging.echo = Some(crate::view::chat::submission::stages::EchoWait {
+        blocked: None,
+        stamp,
+        due: now,
+        line: "/effort".into(),
+        from_editor: false,
+        rename: false,
+        read: Default::default(),
+    });
+    chat.invalidate_pointer_input(&info, None);
+    assert!(chat.effort_step.is_none(), "the ordinary interruption took it");
 }

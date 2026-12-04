@@ -413,7 +413,7 @@ fn a_read_that_fails_again_and_again_backs_off_and_one_that_works_ends_it() {
     assert_eq!((output.failures, output.wait), (3, 4));
     // The polls during the wait start nothing; the tail stays where it is.
     for left in [3, 2, 1, 0] {
-        output.read(|| {});
+        output.poll_read(|| {});
         assert!(output.reading.is_none());
         assert_eq!(output.wait, left);
     }
@@ -450,4 +450,44 @@ fn a_log_with_more_than_one_step_waiting_is_read_again_without_the_next_tick() {
     assert!(!output.behind, "nothing is left unread after one poll");
     assert!(output.entries.len() > before);
     assert!(output.tail.as_ref().is_some_and(|t| !t.behind()));
+}
+
+#[test]
+fn a_failed_read_leaves_no_behind_flag_and_another_jobs_wake_does_not_count_the_back_off_down() {
+    let scratch = crate::testing::Scratch::created("cs-workers-behind-failed");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkersTab::new(scratch.to_path_buf());
+    w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
+    w.poll(|| {});
+    settle(&mut w);
+    w.select("job_k3x_4-tile-cache");
+    w.poll(|| {});
+    settle(&mut w);
+    let output = w.output.as_mut().unwrap();
+    output.behind = true;
+    let tail = output.tail.take().unwrap();
+    output.reading = Some(
+        Job::start(
+            || {},
+            move |_, _| {
+                drop(tail);
+                panic!("simulated reader panic")
+            },
+        )
+        .unwrap(),
+    );
+    // The failed read goes through `take` as a wake would deliver it: no immediate re-read.
+    for _ in 0..200 {
+        w.take();
+        if w.output.as_ref().unwrap().reading.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = w.output.as_ref().unwrap();
+    assert!(!output.behind && output.reading.is_none() && output.wait == 1);
+    w.take();
+    w.take();
+    assert!(w.output.as_ref().unwrap().reading.is_none(), "wakes do not read, nor count the wait down");
+    assert_eq!(w.output.as_ref().unwrap().wait, 1);
 }

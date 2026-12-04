@@ -289,8 +289,10 @@ impl Chat {
 
     /// As [`Chat::interrupt_staging_except_rename`] for a pointer report: an effort step that has
     /// not applied yet is not dropped with the panel perhaps open, it closes it with a checked Esc.
-    pub(super) fn interrupt_staging_for_pointer(&mut self) {
-        let closing = self.effort_step.as_mut().is_some_and(effort_step::EffortStep::wind_down);
+    pub(super) fn interrupt_staging_for_pointer(&mut self, now: Instant) {
+        // While `/effort` is still being typed or entered, the ordinary interruption applies.
+        let typing = self.staging.echo.is_some() || self.staging.command.is_some();
+        let closing = !typing && self.effort_step.as_mut().is_some_and(|step| step.wind_down(now));
         self.interrupt_staging_and_outbox(true, closing);
     }
 
@@ -660,6 +662,15 @@ fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clip
     chat.retry = None;
 }
 
+/// A draft that could not go because of what the screen shows: kept as a screen report, except
+/// while Chat drives Claude Code's effort panel, where the draft waits by design.
+pub(super) fn report_blocked_draft(tab: &mut Tab, now: Instant, why: &str) {
+    if tab.pane.as_ref().is_some_and(|p| p.chat.effort_step.is_some()) {
+        return;
+    }
+    super::screen_report::save(tab, now, why);
+}
+
 impl AppState {
     pub(super) fn chat_send(tab: &mut Tab, now: Instant, force: bool) {
         // Over a subagent's conversation the box sends to that agent.
@@ -742,7 +753,7 @@ impl AppState {
         let drafted =
             tab.pane.as_ref().is_some_and(|p| !p.chat.editor.text.trim().is_empty() || !p.chat.chips.is_empty());
         if drafted && let Some(error) = error.filter(|e| super::screen_report::worth(e)) {
-            super::screen_report::save(tab, now, error);
+            report_blocked_draft(tab, now, error);
         }
         let stamp = Stamp::at(tab);
         // Into a running turn, as the gate reads it now: Send now also goes into an idle input (no
