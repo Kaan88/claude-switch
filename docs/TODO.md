@@ -1096,6 +1096,15 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Goal ignores agents' answers and pauses** (owner, 2026-12-04, happens constantly): while
+  background agents run, the goal sends its 20-minute "has waited for background work" nudge; the
+  session answers with `GOAL STATUS: WAITING - ...` again and again. When an agent then reports
+  (or answers a message), the goal does not see it as progress, never resumes the work, and later
+  pauses itself (seen: "Goal 0 of 5", "waiting for background tasks to report", then Pause, though
+  the agent had answered). Find why a task notification or agent reply does not clear the waiting
+  state or count as activity, why repeated WAITING ends in a pause rather than a wait for the
+  report, and make the nudge name only tasks that are really still running.
+
 - **MCP servers in Settings** (owner, 2026-12-04): a Settings page to see and edit Claude Code's
   MCP servers for every account at once. Each account keeps its own list (`mcpServers` in each
   `.claude-accounts\<name>\cli\.claude.json`, beside the default `~/.claude.json` and project
