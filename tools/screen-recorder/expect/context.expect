@@ -12,7 +12,8 @@ kind = idle
 input =
 send = yes
 
-# Chat must find /context's output in <local-command-stdout>. Claude Code also writes this
-# without colour codes (as in the 20261129-181208 recording); there are no colours to recover.
+# Chat must find /context's output in <local-command-stdout>, with its colour codes: under the
+# recorder's styled launch Claude Code writes the coloured grid (2.1.336, 2026-12-04; the plain
+# output of the 20261129-181208 recording came from the older, unstyled launch).
 [transcript]
-outputs = /context: colours || /context: plain
+outputs = /context: colours

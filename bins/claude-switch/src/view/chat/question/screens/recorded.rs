@@ -863,33 +863,57 @@ fn probe_recordings() {
     }
 }
 
+/// The six states of the queue scripts where the input is empty while a turn runs, recorded with
+/// their styles from Claude Code 2.1.336 (`recorder compat`, 2026-12-04): `queued` sent,
+/// `queued-esc` and `queued-now` waiting, `queued-text` one, two and long sent.
+const QUEUED_EMPTY: [&str; 6] = [
+    include_str!("../fixtures/queued_sent.ansi"),
+    include_str!("../fixtures/queued_esc_waiting.ansi"),
+    include_str!("../fixtures/queued_now_waiting.ansi"),
+    include_str!("../fixtures/queued_text_one_sent.ansi"),
+    include_str!("../fixtures/queued_text_two_sent.ansi"),
+    include_str!("../fixtures/queued_text_long_sent.ansi"),
+];
+
+/// The text without its SGR codes, as the older recorder wrote its snapshots.
+fn unstyled(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\u{1b}[") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let end = after.find(|c: char| !(c.is_ascii_digit() || c == ';')).unwrap_or(after.len());
+        rest = if after[end..].starts_with('m') { &after[end + 1..] } else { &rest[at + 1..] };
+        if !after[end..].starts_with('m') {
+            out.push('\u{1b}');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[test]
 fn the_queue_hint_needs_its_dim_attribute_to_read_as_empty() {
     use crate::view::chat::submission::screen;
-    // The 2026-11-29 compat run did not capture styles in these six snapshots. Replay both
-    // the originals and the same rows with the dim run from the older QUEUED_TWO recording.
-    for raw in [
-        include_str!("../fixtures/queued_sent_no_style.ansi"),
-        include_str!("../fixtures/queued_esc_waiting_no_style.ansi"),
-        include_str!("../fixtures/queued_now_waiting_no_style.ansi"),
-        include_str!("../fixtures/queued_text_one_sent_no_style.ansi"),
-        include_str!("../fixtures/queued_text_two_sent_no_style.ansi"),
-        include_str!("../fixtures/queued_text_long_sent_no_style.ansi"),
-    ] {
-        let hint = screen::QUEUED_HINT;
-        let unstyled = recorded(raw);
-        assert_eq!(screen::prompt(&unstyled).as_deref(), Some(hint));
-        assert!(screen::shows_lines(&unstyled, hint));
-        let styled = recorded(&raw.replace(hint, &format!("\x1b[2m{hint}\x1b[0m")));
+    let hint = screen::QUEUED_HINT;
+    for raw in QUEUED_EMPTY {
+        // As recorded: the hint is dim, sometimes word by word with plain spaces between.
+        assert!(raw.contains("\u{1b}[0;2mPress"), "the recording keeps the dim attribute");
+        let styled = recorded(raw);
         assert_eq!(screen::prompt(&styled).as_deref(), Some(""));
         assert!(!screen::shows_lines(&styled, hint), "neither input reader can confirm it as a draft");
         assert!(screen::shows_some_input(&styled) && input_box(&styled).is_some());
+        // Stop (a turn runs) and Send now (a message waits) are both offered.
         assert!(screen::working(&styled) && screen::send_now_offered(&styled));
         assert!(!screen::at_input(&styled) && !screen::idle_slash_prompt(&styled, true));
         assert!(crate::view::chat::popups::next_prompt(&styled).is_none(), "not a prompt suggestion");
+        // Without its styles the same row is text the user typed.
+        let plain = recorded(&unstyled(raw));
+        assert_eq!(screen::prompt(&plain).as_deref(), Some(hint));
+        assert!(screen::shows_lines(&plain, hint));
     }
     // A plain tail after a partly dim prefix must not be swallowed by the multi-row reader.
-    let mixed = QUEUED_TWO.replace("edit queued messages", "\x1b[22medit queued messages");
+    let mixed = QUEUED_TWO.replace("edit queued messages", "\u{1b}[22medit queued messages");
     assert!(screen::shows_lines(&recorded(&mixed), screen::QUEUED_HINT));
 }
 

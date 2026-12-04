@@ -1,0 +1,4 @@
+{"type":"control_request","request_id":"req_1_7f199e2d","request":{"subtype":"initialize","perTaskStopAffordance":true}}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word one and nothing else."},"parent_tool_use_id":null,"session_id":"","uuid":"1f2da205-a5f3-4d67-b27d-a5a0715d97f6"}
+{"type":"user","message":{"role":"user","content":"/clear"},"parent_tool_use_id":null,"session_id":"","uuid":"3af27c0e-7a15-459a-b9a7-95afa625258d"}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word two and nothing else."},"parent_tool_use_id":null,"session_id":"","uuid":"f066f0bf-7a4f-444d-beda-051f446d2e4e"}
