@@ -9,7 +9,6 @@ description = "Claude Code's JSON mode (stream-json over pipes): wire types, the
 name = "claude_switch_stream"
 
 [dependencies]
-claude-switch-core = { path = "../core" }
 # preserve_order and arbitrary_precision: a permission request's input is sent back as it came.
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 
@@ -35,3 +34,5 @@ required-features = ["fake"]
 [dev-dependencies]
 # The tests of the child run fake-claude over real pipes.
 claude-switch-stream = { path = ".", features = ["fake"] }
+# Only to check that the small matcher in `wire` agrees with the transcript reader's.
+claude-switch-core = { path = "../core" }

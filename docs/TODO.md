@@ -234,6 +234,41 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   wait, `/rename` is compared trimmed, the safe misses are in DESIGN.md (Handover, rename), and
   core tests cover `rename_reply`, `rename_started`/`rename_confirmed`, the `local_command` record,
   ANSI and two-block replies and `Marks::handover_rename` with missing or mistyped fields.
+- **JSON review follow-ups** (done 2026-12-04 on `fu-json`): the Auto mode, terminal switch, tab
+  fixes and handover rename reviews' items, three of the version gate and MCP cards review, and the
+  updaters review's flood test. The mode chip skips Auto only when the settings turn it off (the
+  `auto_mode_settings` error code, or `get_settings`' `disableAutoMode`), clears an earlier refusal's
+  notice before the next change, and a `/clear` forgets it; JSON-MODE.md says so; `redact.py` gives
+  `user_output_styles_dir` one spelling. Terminal switch: a move held by background work says so on
+  the tab after `LEAVE_WAIT`; only backgrounded agents take Stop out of the dialog (no test: the pane
+  model's agents come from subagent files); the dialog goes and the switch happens when nothing
+  holds it any more (decided: the user asked for the switch and the dialog only said "not yet"); the
+  wait looks every 5 s once the turn is over; a hidden tab's notice waits until shown; the shown tab
+  does not switch within 3 s of a key; a final `task_updated` (`patch.status`) ends background work;
+  an asleep JSON tab's chip says "Terminal" without a drawer. Tab fixes: absolute non-verbatim
+  folders go through `std::path::absolute`; a volume GUID path keeps its prefix (checked: stripped,
+  it would be relative); closed-request markers go with a deleted session, older than 30 days are
+  pruned once per run, and none is filed after an identity loss. The expanded MCP card is muted
+  again (decided: its lines are facts like the shell and workflow details, as before the change;
+  no test for a colour); only `mcp__workers__run` gets a `WorkerCall`; a new process clears an
+  earlier version refusal. Handover rename: waits only behind a job that may target its session;
+  a rename for a session the process does not run finishes with a reason; `Drained` is
+  `#[must_use]`. The flood test waits for the fake's end (it now exits with `exit`) and counts the
+  end's two wakes.
+- **Follow-ups of the panel, agents and worker-output reviews** (done on `fu-chat`). Panel: hiding
+  the Session view, a click on the panel scrollbar (it closes the slash picker and popups) and a
+  drag ended by a tab switch no longer leave a grab, an open picker or a stuck drag. Agents list:
+  the MCP card's arrow expands within 28 px of its edge, expanded rows are looked up without
+  cloning ids, `claude.ai` server names collapse and trim underscores like Claude Code's, and the
+  stream crate carries its own small MCP-launch matcher (a test keeps it equal to the core's; core
+  is now a dev-dependency only). Codex worker output: a read that fails again and again backs off
+  (1, 2, 4 ... 30 polls), a log with more waiting is read on at once, a huge record across the
+  window start is skipped when eight records follow it, and a preview cut does not begin with an
+  orphaned combining mark. Terminal Chat's effort panel: a wheel report closes the panel with the
+  checked Esc, the editor's menu and the chip's × follow `editor_locked()`, and a draft sent into
+  the panel saves no screen report. A sent message with a link or code in it links every existing
+  file of its row, not only Markdown.
+
 - **Chat's effort choices apply to this session only** (owner, 2026-12-02; done 2026-12-02 on
   `ultracode`). Claude Code 2.1.333 saves a typed `/effort <level>` as the account's default
   ("saved as your default for new sessions", `effortLevel` in its `settings.json`); its `/effort`
@@ -718,6 +753,22 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 - The two CLI login records have the same account UUID. The Accounts dialog reads them separately
   and does not invoke `claude auth status`; no status-routing change was needed.
 
+- **Update follow-ups** (done 2026-12-04 on `fu-updates`). JSON gate: the remembered list carries
+  its address, is read again when the address is saved or reset and once before a version is
+  refused; `real.rs` accepts any valid version; JSON-MODE.md says the list has no age limit with
+  updates off and no longer calls `caps.rs` the only version-dependent code (test
+  `json_reads_the_remembered_list_again_before_refusing…`). Installer: each held thread is
+  confirmed stopped with `GetThreadContext` before the stamp is read, and a failed
+  `AssignProcessToJobObject` drops the job (test `a_frozen_installer_is_in_its_job…`). List
+  grammar: Switch, the writer and the mirror trim spaces and tabs only (vectors for NBSP, `\v` and
+  tabs), CI runs the writer and mirror vectors, the mirror's loop reads CRLF vectors (tested).
+  Self-update: an automatic app check's failure goes to the Settings row, a folder address is not
+  checked automatically, the restart waits for a Compact dialog's job, `MajorVersion` and
+  `MinorVersion` follow `DisplayVersion`, DESIGN.md says the release's notices asset counts and when
+  the Claude Code lookup starts; tests: the queued New session opens after a failed start check,
+  `switch_restart_allowed`, the split-tab test back on the normal restore with its own after-update
+  test. `child.rs`'s flood test waits for the flood's end.
+
 ## Tried by hand on 2026-11-26 (second pass)
 
 Driven by window messages posted to the app and screenshots (the drive script is not in the repository).
@@ -1069,16 +1120,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
-- **Terminal Chat's session-only effort panel (review of `b6fbef18`):**
-  - A terminal mouse-wheel report interrupts the step without sending Esc, leaving the panel open.
-    Distinguish wheel reports from typed input or arrange a checked close.
-  - Context-menu Paste/Undo and the attachment chip's × still check `locked()`. Use the same
-    `editor_locked()` rule as the keyboard while the panel owns terminal writes.
-  - Enter on an ordinary draft during the panel can save a screen report on every press. Avoid
-    repeated reports for this expected wait.
-
-
-
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on
   `startup-update`: `tools/forgejo-mirror/mirror.yml` (a Forgejo Actions workflow: every 15 minutes
   and by hand, both files from GitHub's newest release, each checked as Switch reads it (16 KiB;
@@ -1091,11 +1132,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   (tested: accepted with its trailing slash, the file read beside it). The step's script runs in
   the recorder's tests against a local source and a local bare remote. Left: `claude-code-ok.txt`
   appears there once the check has passed a version (no API credit yet).
-- **A file path in a rendered message of the user's is not a link** (left from the rendered
-  messages, 2026-12-02). A plain bubble underlines any existing file it names (a `.png`, a `.pdf`);
-  once the message has a link or code in it, it is drawn by the answers' renderer, which links only
-  Markdown files and web addresses (`preview::markdown_paths`). Maybe: let `Preview::sent` link
-  every existing file of the row's `Files`, outside links and code.
 
 ## Later (the owner's list)
 
@@ -2531,89 +2567,21 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
 
 - If an older release becomes latest, or any publisher fails or is cancelled, run **Claude Code withdrawals**
   by hand on `main` to republish the latest release's list.
-- Skip: `SuspendThread` is asynchronous. Use `GetThreadContext` to confirm suspension before
-  checking the program's stamp, and handle a failed `AssignProcessToJobObject` (its result is ignored).
-- CI does not run the writer and mirror grammar vectors: their tests live in the recorder crate,
-  outside the workspace. The mirror's bash loop also needs to handle CRLF vectors.
-- Make whitespace trimming agree across Rust, .NET and bash, including NBSP and vertical tab (`\v`).
-
-## Left from the JSON Auto mode review
-
-- `docs/JSON-MODE.md` (about line 1038) still describes the chip cycle without Auto; add Auto and the
-  refusal notice.
-- A refused mode change leaves "Claude Code refused the permission mode change." on screen after a later
-  change succeeds: clear that notice in `cycle_mode` before sending the next request.
-- Any Auto refusal sets the skip flag, also one caused by the model; set it only for
-  `auto_mode_settings`, or clear it when the model changes.
-- The `get_settings` reply already shows `disableAutoMode`; use it to skip Auto without the first refusal.
-- No test covers the skip flag being cleared by `/clear` (Init in the Resetting phase).
-- The new Auto fixtures keep a temp `user_output_styles_dir`; `redact.py` could normalise it like the others.
-
-## Left from the JSON terminal switch review
-
-- A move waits for the JSON process to exit without a word (`tab_memory.rs:388`); after `LEAVE_WAIT`, say on the tab
-  that it waits for background work and that closing the tab ends it.
-- A foreground subagent of the running turn counts as background work (`stream_tab.rs:548`), so the dialog drops
-  "Stop the turn and switch" during any turn that uses Task; count only backgrounded agents.
-- While a switch waits, the app wakes every second and refreshes the transcript (`stream_tab.rs:826, 902`); back off
-  once the turn is over.
-- A hidden tab can lose its waiting switch with a 4-second notice nobody sees (`stream_tab.rs:614`); keep that notice
-  until the tab is shown.
-- Background entries clear only on `task_notification` (`crates/stream/src/session.rs:872`); also clear on
-  `task_updated` with a final status, and test with a recorded fixture.
-- A switch fires at turn end even while the user is typing in the composer; hold it while there are recent keystrokes.
-- The dialog keeps "a turn runs" and Stop after the turn ended while it is open (`stream_tab.rs:816`).
-- An asleep JSON tab's composer chip shows "Terminal ▴" and opens a drawer it does not have (`composer.rs:752`).
-- Not covered by tests: a permission or question card pending at turn end with a switch waiting, sleep blocked while
-  a switch waits, Escape in the dialog.
 
 ## Left from the panel tabs and scrollbar review
 
-- Hiding the Session view by keyboard during a details-scrollbar drag leaves the grab set (`view/mod.rs:444`,
-  `toggle_session_view`); call `details.hide_scrollbar()` there.
-- A click on the panel scrollbar skips Chat's press housekeeping (`app.rs:525`): the slash picker and popups stay
-  open; close them in `detail_scroll_press` without moving focus.
-- `Chat::end_drag` returns early after a details drag (`view/chat/input.rs:1184`); reset `resizing` and
-  `editor_drag` anyway.
-- Tests: the badge test rebuilds the badge with the same formula (no geometry check); nothing covers the Session
-  view tabs after the move to `Segment`, its details scrollbar, a drag ended by a tab switch, or the hover widening.
 
 ## Left from the JSON tab fixes review
 
-- Use `std::path::absolute` on non-verbatim folder paths (`recent_folders.rs:80`). A path ending in a dot or
-  space, or containing `..`, can pass `is_dir` but give the child a different folder spelling and slug.
 - Check the slug for a UNC share root against a real Claude Code run. Switch gives `\\server\share` the slug
-  `--server-share-` (`view/model.rs:1011`).
-- Check verbatim volume paths: Switch no longer strips the prefix from `\\?\Volume{…}`.
-- Delete the closed-request marker with the session or prune old markers at startup. It is removed only on
-  reopen; if session identity is lost, it is filed under the tab's own ID.
-- Add tests that an explicit rename beats a live title and that opening another session does not show the
-  closed-request notice.
+  `--server-share-` (`view/model.rs:1011`). Left on `fu-json` (2026-12-04): needs a real Claude Code
+  run on a share, not done without a paid session.
 
 ## Left from the agents list and MCP warning review
 
-- Avoid cloning task and run IDs on each frame just to check the expanded set in
-  `chat/side/paint.rs` and `chat/side/workflows.rs` (`expanded_runs`).
-- Give the MCP card's expand arrow a larger hit target than its current 12-pixel strip.
-- Match Claude Code's normalization for `claude.ai` server names in `chat/mcp_warning.rs`:
-  it also collapses repeated underscores and trims leading and trailing underscores.
-- Keep the stream crate light: it depends on all of `claude-switch-core` just to recognize the
-  MCP launch result. A small matcher in `crates/stream` could remove that dependency.
-- Add tests for `Chat::agent_timer_area` on the Session-view Agents page, pressing the warning's
-  **Switch to the terminal** while a turn runs, and MCP and workflow cards with unknown start
-  times sorting last within their groups.
 
 ## Left from the JSON version gate and MCP task cards review
 
-- `json_refusal` (`cc_update.rs:180`) does not match the remembered list to the current update address; after the
-  address changes, JSON tabs trust the old list until restart. Store the base with the list, or clear it on save/reset.
-- The remembered list is read once per window (`cc_update.rs:226`); re-read it once before refusing a version.
-- With updates off, the remembered list has no age limit for JSON acceptance; say so in `docs/JSON-MODE.md`.
-- `crates/stream/tests/real.rs:69` still asserts `Version::recorded`, so it fails on a published version; and
-  `docs/JSON-MODE.md` still calls `caps.rs` the only version-dependent code.
-- The expanded MCP card text uses `pal.text` where it used `pal.muted` (`side/paint.rs:696`); check it is intended.
-- `mcp__workers__result`/`cancel`/`list` also get a `WorkerCall` (`transcript/background.rs:254`); match `run` only.
-- `json_refusal` lasts until the next Ready (`view/chat/stream.rs:239`); clear it when a new stream starts.
 
 ## Left from the handover progress card review
 
@@ -2631,28 +2599,21 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
   `resume_tabs_autosave.rs:456`): an old second window can claim it, or the old process can take over 15 s
   to exit, and then nothing is restored; with reopen set to Never the inheriting window writes `[]` over the
   restart's rows. Write an "update restart pending" marker beside the tabs file and leave the rows alone
-  while it exists.
+  while it exists. Left (`fu-updates`): it changes the handover and autosave paths of every window and
+  needs a two-window check in the running app.
 - Two primaries of different Windows users (an elevated other admin) can race on `claude-switch.exe.new`:
   take an exclusive lock around stage and swap, create `.new` with `create_new` and no write sharing.
+  Left (`fu-updates`): the stage is written inside the toolkit's `updater::install`.
 - A crash between the two renames in the toolkit's `selfupdate::swap_one` leaves no `claude-switch.exe`
   (microseconds); add a roadmap row in the toolkit or recovery in the installer.
 - "Restart to update" waits for every open Claude tab, idle ones too (`switch_update.rs:233`); check that
   ended tabs reopen and say "End the Claude Code sessions in your tabs (they reopen after the update)".
-- The restart skips `cancel_compact_work()` (`app/events.rs:578`): block it while a Compact dialog's job
-  is still writing.
-- Offline starts wait about 10 s (the app check and the Claude Code lookup run one after the other) and
-  warn twice; a folder base warns at every start. Fetch both lists at once, keep automatic failures to the
-  Settings row, skip the app check quietly for a folder base.
-- `THIRD-PARTY-NOTICES`, LICENSE and the icon in the install folder are never refreshed by a self-update;
-  embed the notices in the exe or say the release asset is authoritative.
-- `record_version` updates only `DisplayVersion`; Inno's `MajorVersion`/`MinorVersion` stay old.
-- Tests weaker than their names: the failed-start-check test does not assert the queued NewSession ran;
-  the restart test covers only `restart_blocker`, not `switch_restart_allowed`; the failed-swap case fails
-  before any rename; `a_split_tab_is_saved_with_its_panes…` moved onto `after_update` (add a new test
-  instead).
-- `docs/DESIGN.md` still says the Claude Code lookup runs while sessions are scanned; it now starts after
-  the app check. (Done 2026-12-03, review B3: a release is published not as the newest and made the
-  newest after its carry, so `latest/download/` never names an exe still uploading.)
+  Left (`fu-updates`): it needs the reopen seen in the running app before the text promises it.
+- Offline starts wait about 10 s (the app check and the Claude Code lookup run one after the other):
+  fetch both lists at once. Left (`fu-updates`): the lookup is started after the app check on purpose
+  (review B3 and the start order in DESIGN.md); running them together changes that order.
+- The failed-swap test case fails before any rename (a `.old` directory in the way); a failure between
+  the two renames is inside the toolkit's `swap_one` and cannot be staged from the app.
 
 ## Left from the updaters review (2026-12-03, section B)
 
@@ -2687,9 +2648,6 @@ Left:
   not a number says neither newer nor older. Left (U5, accepted): a download whose size or SHA-256
   does not match is also held for a day as a failed install (Check for updates tries it at once).
   Not run: any workflow.
-- `crates/stream/tests/child.rs` `quiet_lines_wake_nothing_and_wakes_are_coalesced` sleeps a fixed 2.5 s for a
-  2,000-line flood with a 5 MB request; on a loaded PC (the 0.1.12 combined check) the big line had not
-  arrived yet. Wait for the flood's end (the fake's exit or a last marker line) instead of a fixed sleep.
 
 ## Left from the rollover-with-running-work review
 
@@ -2703,26 +2661,12 @@ Left:
 
 ## Left from the JSON handover rename review
 
-- `view/chat/rename.rs:228` waits while any in-place job holds the tab (`tab.in_place.is_some()`), not the
-  one for this rename: when another handover's job is put back (`in_place.rs` ~546), the rename for `new`
-  waits behind it and is dropped when that job moves the session on. Wait only while the job targets
-  `rename.session`.
-- No stream test for `rename_for_handover` with a success reply during `Resetting` or after
-  `conversation_reset` + `init(C)` (only the `identity_lost` guard is covered).
 - Unchecked: whether Claude Code answers `rename_session` during a turn; the only recording
   (`crates/stream/fixtures/2.1.333/commands.jsonl:85`) is at rest. If it waits for the turn end, the 5 s
-  `REPLY_TIME` runs out on most JSON handovers. Record one sent during a turn.
-- `stream.rs:507`: an ordinary Rename tab whose session differs from the process's now stays on "Checking"
-  instead of finishing with a reason; call `finish_cli_rename` with a status.
-- `stream.rs:112`: mark `Drained` `#[must_use]`.
+  `REPLY_TIME` runs out on most JSON handovers. Record one sent during a turn. Left on `fu-json`
+  (2026-12-04): needs a recording, not made without a paid session.
 
 ## Left from the Codex worker output reviews
 
-- A read that panics every time rebuilds the tail and repeats the whole cold read each 1 s poll
-  (`workers_tab.rs:129`); stop after about three failures with a Retry, or back off.
-- Catch-up after a cold open runs at the 1 s feed timer, so a window that backed up to its limit shows
-  "Reading…" or a partial view for up to about 5 s; re-poll at once while `behind`. When eight records
-  already fit, a multi-MiB record crossing the window start still pulls the start back (`log.rs:64`).
-- `output_tail` cuts by `char` and can split a grapheme (cosmetic).
 - `command_body` mirrors the bridge's `codexCommand` and its weak spots (`pwsh -Command 'a' ; 'b'`, doubled
   `''`, `bash -x script.sh`); change both together.

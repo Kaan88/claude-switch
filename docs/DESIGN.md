@@ -2943,8 +2943,8 @@ withdrawn) is a list with nothing to install, not a broken one.
 
 The grammar is one, written down as test vectors in `tools/claude-code-ok-grammar.txt` that its
 three readers are tested against: Switch (`cc_update/list.rs`), the writer
-(`write-claude-code-ok.ps1 -CheckGrammar`) and the Forgejo mirror (`CHECK_GRAMMAR`). Lines are
-trimmed; the keys `ok:` and `withdrawn:` are case-sensitive, the colon right after them; a value
+(`write-claude-code-ok.ps1 -CheckGrammar`) and the Forgejo mirror (`CHECK_GRAMMAR`); CI runs
+all three. Lines are trimmed of spaces and tabs only (not a no-break space or a vertical tab); the keys `ok:` and `withdrawn:` are case-sensitive, the colon right after them; a value
 is a version as `mdshared_app::update::Version` reads one (three numbers without leading zeros,
 at most 9 digits each, an optional pre-release of at most 32 characters whose numeric identifiers
 follow the same rule; no build metadata), else the whole list is refused.
@@ -3071,12 +3071,19 @@ and the time; review B4): for a day the automatic check at the start does not do
 version again, and Settings › Claude Code › Updates and About say why and when it is tried again;
 a newer version, Check for updates, or a day later tries again, and a later install that works
 forgets it. An install stopped because the executable changed is not remembered. A failed check
-or download is not remembered either (the next start tries again). The installer registers a fixed display name.
+or download is not remembered either (the next start tries again). A failed automatic check (often
+only offline) is said in the Settings and About row, not as a notice; the automatic check skips a
+folder address without a word, and an http one with a line in the Settings row (only an https
+address can serve the app's manifest). The installer registers a fixed display name.
 The swap keeps the uninstall entry and shortcuts in place and updates the matching entry's
-display version.
+display version, and its `MajorVersion` and `MinorVersion` where the installer wrote them. Only
+the executable is replaced: `THIRD-PARTY-NOTICES`, the licence and the icon in the install folder
+stay as the installer left them, and the release's own `THIRD-PARTY-NOTICES` asset is the one that
+counts for the running version.
 
 The next launch uses the new executable. **Restart to update** is also available once it is
-ready. The restart waits for running tabs and background work to finish and requires the usual
+ready. The restart waits for running tabs and background work to finish (a Compact dialog's
+job too: the restart does not cancel it) and requires the usual
 safe saves of the tabs, drafts and window layout. The new process waits for the old window's
 handover channel to close and reopens the saved tabs once using the normal restore flow. It is
 started with `--restarted` and, when this window was started with `--theme light|dark`, the same
@@ -3105,7 +3112,8 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
   `/switch-compact` would fail in every open window until it restarts), and the old window giving
   its tabs the `.old` path.
 
-1. The Claude Code lookup runs on a job while the sessions are scanned. It reads
+1. The Claude Code lookup runs on a job once the app check above has returned, or at once when
+   that does not run (it used to start while the sessions were scanned). It reads
    `<base>/claude-code-ok.txt`, one GET through the toolkit's
    updater download (`mdshared_fetch::fetch_file`: https only, user agent `claude-switch`, no
    cookies, credentials or referrer, redirects followed by hand and never down to http, 16 KiB at
@@ -5223,7 +5231,7 @@ only when it shows the panel's title or footer ("Chat could not read Claude Code
 so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
 terminal, press Esc there"). An Esc the screen refuses is said as such ("Chat could not close
 Claude Code's effort panel. Press Esc in the terminal"). When the window takes no writes, the Esc waits for it rather than
-leave the panel open. Enter in the panel is never pressed: it saves the default. `effort-session` records
+leave the panel open. A mouse-wheel report reaching the terminal mid-step does the same: the step closes the panel with that checked Esc (and says so) instead of being dropped with the panel open, unless `s` already went. Enter in the panel is never pressed: it saves the default. `effort-session` records
 the steps for each new Claude Code version. A JSON tab sends `/effort <level>` as text: print mode
 answers it "(this session only)" (recorded), and the chip reads the applied level from
 `get_settings`.

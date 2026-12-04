@@ -143,12 +143,7 @@ pub(in crate::view) fn agent_header(model: &Model, id: &str) -> Option<(String, 
 impl Details {
     /// The runs with a row open: their agents are read for their model and last call.
     pub(super) fn expanded_runs(&self, model: &Model) -> Vec<String> {
-        model
-            .workflows
-            .iter()
-            .filter(|run| self.expanded.contains(&Key::Workflow(run.run_id.clone())))
-            .map(|run| run.run_id.clone())
-            .collect()
+        model.workflows.iter().filter(|run| self.workflow_open(&run.run_id)).map(|run| run.run_id.clone()).collect()
     }
 
     pub(super) fn workflow_action(&self, model: &Model, at: ItemId, part: Part) -> Option<Action> {

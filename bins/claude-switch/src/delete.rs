@@ -239,6 +239,10 @@ impl AppState {
         if let Err(e) = self.forget_meaning_of(id) {
             problems.push(format!("its kept summary was not removed ({e})."));
         }
+        // Its "request declined because the tab was closed" notice goes with it, once the rest did.
+        if problems.is_empty() {
+            self.forget_closed_request(id);
+        }
         self.drop_session(id);
         if problems.is_empty() { Deleted::Done } else { Deleted::Partly(problems.join(" ")) }
     }

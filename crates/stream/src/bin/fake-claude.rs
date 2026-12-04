@@ -91,6 +91,8 @@ fn main() {
             let big: usize = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0);
             let wake_every: u64 = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(50).max(1);
             let big_request = args.get(5).is_none_or(|k| k != "assistant");
+            // `exit`: end after the flood, so a test can wait for the end of stdout.
+            let exit = args.get(6).is_some_and(|a| a == "exit");
             let mut stdin = std::io::stdin().lock().lines().map_while(Result::ok);
             if let Some(line) = stdin.next() {
                 answer_initialize(&line);
@@ -119,7 +121,9 @@ fn main() {
                 }
                 std::thread::sleep(pause);
             }
-            for _ in stdin {}
+            if !exit {
+                for _ in stdin {}
+            }
         }
         "hang" => {
             let mut stdin = std::io::stdin().lock().lines().map_while(Result::ok);

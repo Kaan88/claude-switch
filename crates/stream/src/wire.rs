@@ -323,6 +323,8 @@ pub struct Reply {
     pub request_id: String,
     /// The `response` object, or the error text.
     pub result: Result<Value, String>,
+    /// An error reply's `error_code` (`auto_mode_settings`: Auto is off in the settings).
+    pub error_code: Option<String>,
 }
 
 /// A line to the CLI's stdin.
@@ -506,9 +508,7 @@ pub fn parse(line: &str) -> Incoming {
             session_id: text(&v, "session_id"),
             parent_tool_use_id: text(&v, "parent_tool_use_id"),
             is_replay: v.get("isReplay").and_then(Value::as_bool).unwrap_or(false),
-            mcp_start: v["message"]["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(claude_switch_core::transcript::is_mcp_start_result)),
+            mcp_start: v["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().any(is_mcp_start_result)),
         }),
         "result" => turn_result(&v),
         "conversation_reset" => Incoming::Reset(Reset {
@@ -582,7 +582,8 @@ fn system(v: &Value) -> Incoming {
             backgrounded: v.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
             task_id: text(v, "task_id"),
             task_type: text(v, "task_type"),
-            status: text(v, "status"),
+            // `task_updated` carries its status in `patch` (fixture `background`).
+            status: text(v, "status").or_else(|| v.get("patch").and_then(|p| text(p, "status"))),
         }),
         "" => Incoming::Malformed { name: "system".into(), why: "no subtype" },
         s => Incoming::Unknown { name: format!("system/{s}") },
@@ -708,7 +709,8 @@ fn control_response(v: &Value) -> Incoming {
         Some("success") => Ok(response.get("response").cloned().unwrap_or(Value::Null)),
         _ => Err(text(&response, "error").unwrap_or_else(|| "error".into())),
     };
-    Incoming::Reply(Reply { request_id, result })
+    let error_code = if result.is_err() { text(&response, "error_code") } else { None };
+    Incoming::Reply(Reply { request_id, result, error_code })
 }
 
 /// One line, without its newline. Text is sent as given: nothing trimmed, nothing added.
@@ -821,6 +823,33 @@ fn request_body(body: &Request) -> Value {
             "last_seen_user_message_uuid": last_seen,
         }),
     }
+}
+
+/// Whether a tool-result block holds Claude Code's server-side MCP task launch record
+/// (`MCP tool "server/tool" started server-side task JOB. It was moved to the background as task ID`).
+/// A copy of the transcript reader's matcher, so that this crate does not depend on the core;
+/// a test keeps the two in step.
+fn is_mcp_start_result(block: &Value) -> bool {
+    let texts = block["content"].as_str().into_iter().chain(
+        block["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten()),
+    );
+    block["type"] == "tool_result" && block["is_error"] != true && texts.into_iter().any(mcp_start)
+}
+
+fn mcp_start(text: &str) -> bool {
+    let valid_id = |id: &str| {
+        (1..=96).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let Some(rest) = text.trim_start().strip_prefix("MCP tool \"") else { return false };
+    let Some((name, rest)) = rest.split_once("\" started server-side task ") else { return false };
+    let Some((job, rest)) = rest.split_once(". It was moved to the background as task ") else { return false };
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
+    let plain = |s: &str| (1..=200).contains(&s.len()) && !s.chars().any(|c| c.is_control() || c == '"');
+    plain(name) && plain(job) && !job.contains(' ') && valid_id(&rest[..end])
 }
 
 #[cfg(test)]

@@ -37,6 +37,8 @@ const FIRST_TURN: &str = "Waiting for a completed turn in the new session.";
 /// stops waiting for one. A turn that runs draws its working line well within this.
 const FIRST_TURN_IDLE: Duration = Duration::from_secs(30);
 const TRANSCRIPT: &str = "Waiting for the session transcript.";
+/// A JSON tab's process runs another session than the one renamed: nothing is sent.
+pub(crate) const OTHER_SESSION: &str = "Claude Code runs another session in this tab now; the name was not sent to it.";
 const PAUSED: &str = "Waiting until the window is restored and dialogs are closed.";
 const CHECKING: &str = "Waiting to verify the running session.";
 const OTHER_KEYS: &str = "Waiting for another send or answer to finish.";
@@ -226,8 +228,17 @@ impl AppState {
             // JSON mode: a request, not a typed `/rename` (docs/JSON-MODE.md, "Rename").
             // The early link queues the name before the first message. A JSON reply can arrive
             // immediately, so send once the completed handover can keep its confirmation.
-            if rename.after_handover && tab.in_place.is_some() {
+            if rename.after_handover && tab.in_place.as_ref().is_some_and(|job| job.may_target(&rename.session)) {
                 tab.cli_rename_status = Some("Waiting for the handover's first message.");
+                return false;
+            }
+            // The process runs another session now (a reset the tab did not follow): never
+            // rename that one, and say so rather than checking for ever.
+            if !rename.after_handover
+                && let Some(running) = tab.stream.as_ref().and_then(|st| st.session.session())
+                && !running.eq_ignore_ascii_case(&rename.session)
+            {
+                tab.finish_cli_rename(now, Some(OTHER_SESSION));
                 return false;
             }
             if super::stream::rename(tab, now, &rename) {

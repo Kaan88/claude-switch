@@ -57,6 +57,8 @@ SYNCED = "anthropic-skills"
 # The shell's path names the person's package manager; Claude Code reads it, the app does not.
 PWSH = "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
 NAME = r"[A-Za-z0-9_.-]"
+# The output styles folder every fixture shows, whatever config folder the run used.
+STYLES = "C:\\Users\\me\\.claude\\output-styles"
 
 
 class Names:
@@ -360,6 +362,9 @@ def scrub(v, mcp):
                 x = [n for n in x if not (isinstance(n, str) and n in own_skills)]
             elif k in ("commands", "agents") and isinstance(x, list) and x and isinstance(x[0], dict):
                 x = [c for c in x if c.get("name") not in own_skills and "(user)" not in str(c.get("description", ""))][:12]
+            elif k == "user_output_styles_dir" and isinstance(x, str):
+                # A run with its own config folder (the Auto recordings) names a temp folder.
+                x = STYLES
             elif k == "models" and isinstance(x, list):
                 x = x[:4]
             elif k == "mcp_servers" and isinstance(x, list):

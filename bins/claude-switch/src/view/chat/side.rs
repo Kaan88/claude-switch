@@ -180,6 +180,15 @@ impl Details {
         self.offset = (self.offset - dy).clamp(0.0, self.max);
     }
 
+    /// Whether an open row matches, without building a key (this runs for every card on every frame).
+    fn is_open(&self, matches: impl Fn(&Key) -> bool) -> bool {
+        self.expanded.iter().any(matches)
+    }
+
+    fn workflow_open(&self, run_id: &str) -> bool {
+        self.is_open(|k| matches!(k, Key::Workflow(id) if id == run_id))
+    }
+
     pub(in crate::view) fn hide_scrollbar(&mut self) {
         self.scrollbar = None;
         self.grab = None;

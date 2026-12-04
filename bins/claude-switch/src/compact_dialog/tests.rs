@@ -420,3 +420,30 @@ fn footer_buttons_narrow_to_their_labels_before_they_overflow() {
     assert!(narrowed.iter().zip(&sizes).all(|(w, s)| *w >= s.1 && *w <= s.0));
     assert_eq!(dialogs::fit(&sizes, 10.0, 8.0), vec![80.0, 60.0, 50.0], "never below a label");
 }
+
+#[test]
+fn a_restart_for_an_update_waits_for_a_compact_dialogs_running_job() {
+    let mut st = app();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    dialog.job = Some(
+        Job::start(
+            || {},
+            move |_, _| {
+                let _ = rx.recv();
+                Err("stopped".into())
+            },
+        )
+        .unwrap(),
+    );
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    assert!(st.compact_dialog_working());
+    assert!(st.switch_restart_allowed().unwrap_err().contains("background work"));
+    tx.send(()).unwrap();
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    while st.compact_dialog_working() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(st.switch_restart_allowed().is_ok());
+}

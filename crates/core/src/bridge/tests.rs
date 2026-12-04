@@ -297,6 +297,16 @@ fn codex_command_previews_are_bounded_and_failures_remain_readable() {
 }
 
 #[test]
+fn a_command_preview_cut_does_not_begin_with_a_mark_that_belongs_to_a_character_it_cut_off() {
+    // The last 300 characters would begin with the combining acute of the "e" before them.
+    let text = format!("ae\u{301}{}", "y".repeat(299));
+    let event = json!({"type":"item.completed","item":{"type":"command_execution","command":"build",
+        "aggregated_output":text,"exit_code":0,"status":"completed"}});
+    let shown = parse_line(event.to_string().as_bytes());
+    assert_eq!(shown[1].text, format!("…{}", "y".repeat(299)));
+}
+
+#[test]
 fn codex_messages_and_command_previews_strip_terminal_sequences_before_display_limits() {
     let text = "one\u{1b}[2K\u{7}two\u{1b}[31m!\u{1b}[0m";
     let message = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
@@ -490,6 +500,24 @@ fn a_cold_tail_keeps_the_record_starting_at_or_straddling_the_nominal_offset() {
         assert_eq!(tail.entries[0].text, "first");
         assert_eq!(tail.entries.back().unwrap().text, "last");
     }
+}
+
+#[test]
+fn a_cold_tail_does_not_back_up_over_a_huge_record_when_eight_records_follow_it() {
+    let t = TempDir::new("bridge-cold-huge");
+    let path = t.0.join("job_a_1.jsonl");
+    let huge = text_line(&"x".repeat(log::START as usize * 3));
+    let last = text_line("last");
+    put(&path, &format!("{}{huge}{}", text_line("outside"), last.repeat(8)));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap() && tail.cut);
+    assert_eq!(tail.entries.len(), 8, "the record across the window start is left out");
+    assert!(tail.entries.iter().all(|e| e.text == "last"));
+    // With fewer than eight after it, it is still read so that the tail shows something before them.
+    put(&path, &format!("{}{huge}{}", text_line("outside"), last.repeat(3)));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.entries.len(), 5);
 }
 
 #[test]

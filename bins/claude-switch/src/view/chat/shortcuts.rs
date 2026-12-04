@@ -56,15 +56,15 @@ impl AppState {
             chat.editor.point(fx, fy, false);
         }
         let selected = !chat.editor.selection().is_empty();
-        let editable = !chat.locked();
+        let editable = !chat.editor_locked();
         // As in Windows text boxes: Undo and Redo first, then the clipboard.
         let items = vec![
             Item::new(UNDO, "Undo").hint("Ctrl+Z").enabled(editable && chat.editor.history.can_undo()),
             Item::new(REDO, "Redo").hint("Ctrl+Y").enabled(editable && chat.editor.history.can_redo()).sep(),
-            Item::new(0, "Cut").enabled(selected && !chat.locked()),
+            Item::new(0, "Cut").enabled(selected && editable),
             Item::new(1, "Copy").enabled(selected),
-            Item::new(2, "Paste").hint("Ctrl+V").enabled(!chat.locked()),
-            Item::new(PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V").enabled(!chat.locked()),
+            Item::new(2, "Paste").hint("Ctrl+V").enabled(editable),
+            Item::new(PASTE_PLAIN, "Paste as plain text").hint("Ctrl+Shift+V").enabled(editable),
             Item::new(3, "Select all").enabled(!chat.editor.text.is_empty()).sep(),
             Item::new(GOAL, if tab.goal.is_some() { "Edit goal…" } else { "Set goal…" }).sep(),
         ];
@@ -117,12 +117,12 @@ impl AppState {
             MenuMode::Goal => {}
             MenuMode::Editor => {
                 match index {
-                    0 if !chat.locked() => chat.editor_copy(true),
+                    0 if !chat.editor_locked() => chat.editor_copy(true),
                     1 => chat.editor_copy(false),
-                    2 if !chat.locked() => chat.paste_clipboard(false),
-                    PASTE_PLAIN if !chat.locked() => chat.paste_plain(),
+                    2 if !chat.editor_locked() => chat.paste_clipboard(false),
+                    PASTE_PLAIN if !chat.editor_locked() => chat.paste_plain(),
                     3 => chat.editor.select_all(),
-                    UNDO | REDO if !chat.locked() => {
+                    UNDO | REDO if !chat.editor_locked() => {
                         chat.undo_or_redo(index == REDO);
                     }
                     _ => (),

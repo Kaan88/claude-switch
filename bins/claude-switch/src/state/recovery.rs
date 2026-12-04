@@ -9,6 +9,13 @@ impl AppState {
         }
     }
 
+    /// The checked list follows the configured update address: read again when it changed.
+    pub(crate) fn cc_follow_base(&mut self) {
+        if self.cc_update.checked_base() != self.config.updates.base {
+            self.cc_read_checked();
+        }
+    }
+
     pub fn save_config(&mut self) {
         if self.config_damaged {
             return;
@@ -22,6 +29,7 @@ impl AppState {
                 }
                 self.config_baseline = config.clone();
                 self.config = config;
+                self.cc_follow_base();
                 if workers_changed {
                     self.sync_worker_accounts();
                 }
@@ -31,6 +39,7 @@ impl AppState {
                 self.config_damaged = damaged;
                 self.config_baseline = config.clone();
                 self.config = config;
+                self.cc_follow_base();
                 if !self.config.show_usage {
                     self.disable_usage();
                 }
@@ -48,6 +57,7 @@ impl AppState {
             Ok(config) => {
                 self.config_baseline = config.clone();
                 self.config = config;
+                self.cc_follow_base();
                 self.config_damaged = false;
                 self.disable_usage();
                 self.info = None;

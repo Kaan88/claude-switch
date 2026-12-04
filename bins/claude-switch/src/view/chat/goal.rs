@@ -885,6 +885,24 @@ pub(crate) fn background_hold(pane: &crate::view::Pane) -> Option<&'static str> 
     None
 }
 
+/// [`background_hold`] without the running turn's own subagents: what a Stop of the turn would
+/// not end (a backgrounded agent, a shell, a task). The terminal switch's dialog offers Stop
+/// unless this holds.
+pub(crate) fn backgrounded_hold(pane: &crate::view::Pane) -> Option<&'static str> {
+    let model = &pane.model;
+    let backgrounded = |id: &str| model.launched.iter().any(|t| t.kind == LaunchKind::Agent && t.id == id);
+    if model.agents.iter().any(|agent| backgrounded(&agent.id) && model.recorded_agent_status(agent).running()) {
+        return Some("a subagent runs");
+    }
+    if live_shells(pane).next().is_some() {
+        return Some("a background shell runs");
+    }
+    if open_tasks(pane).next().is_some() {
+        return Some("a background task has not reported");
+    }
+    None
+}
+
 /// Reads a hidden tab's transcript for `tab_memory` (review F16): the progress loop leaves a tab
 /// alone once it is hidden and has no work, goal or notice, so its model kept saying that the
 /// turn it was left in still ran and its transcript sample stayed old: it was never idle, never

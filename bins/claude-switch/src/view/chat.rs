@@ -689,7 +689,7 @@ impl Chat {
     /// As [`Chat::invalidate_input`], for a mouse report that cannot type or pick anything by
     /// itself: card key sequences in flight go on, each re-checking the screen before its key.
     pub(super) fn invalidate_pointer_input(&mut self, info: &ChatInfo, end: Option<u64>) {
-        self.interrupt_staging_except_rename();
+        self.interrupt_staging_for_pointer(std::time::Instant::now());
         self.watermark_input(info, end);
     }
 

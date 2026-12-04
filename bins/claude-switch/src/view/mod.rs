@@ -466,6 +466,10 @@ impl AppState {
         if !self.chat_active() && self.tabs.shown().is_some_and(|tab| tab.pane.is_some()) {
             self.win_file.session_view = Some(!self.session_visible(self.session_view.area.w));
             self.session_view.text_focus = false;
+            // A scrollbar drag in the panel ends with the view that held it.
+            if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+                pane.chat.details.hide_scrollbar();
+            }
             self.save_window();
         }
     }

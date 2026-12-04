@@ -76,15 +76,27 @@ fn under(key: &str, roots: &[String]) -> bool {
 }
 
 /// One spelling for a Windows path: backslashes, no verbatim prefix, no repeated or trailing
-/// separator and no `.` component. The disk is not read.
+/// separator and no `.` component. An absolute path without a verbatim prefix is also made as
+/// Windows reads it (`std::path::absolute`: `..` resolved, trailing dots and spaces of a name
+/// dropped), so the folder's spelling and slug are the ones Claude Code gets; a drive or share
+/// path given with the verbatim prefix is read the same way once stripped. A volume GUID path
+/// keeps its prefix and its names as written. The disk is not read.
 pub fn clean(cwd: &Path) -> PathBuf {
     let text = cwd.to_string_lossy().replace('/', "\\");
     let text = match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
-        Some(rest) => rest.strip_prefix(r"UNC\").map_or_else(|| text.clone(), |share| format!(r"\\{share}")),
-        None => text,
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => absolute(rest.to_string()),
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or_else(|| text.clone(), |share| absolute(format!(r"\\{share}"))),
+        None => absolute(text),
     };
     Path::new(&text).components().collect()
+}
+
+/// An absolute path as Windows reads it (`std::path::absolute`); any other as it is.
+fn absolute(text: String) -> String {
+    if !Path::new(&text).is_absolute() {
+        return text;
+    }
+    std::path::absolute(&text).map_or(text, |p| p.to_string_lossy().into_owned())
 }
 
 /// Which `folders` are not directories now, and which are in a linked worktree. Reads the disk.
