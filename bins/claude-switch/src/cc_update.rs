@@ -187,6 +187,11 @@ impl CcUpdate {
     }
 
     /// The newest version the check passed, as far as known.
+    /// The address the known list belongs to.
+    pub(crate) fn checked_base(&self) -> &str {
+        &self.checked_base
+    }
+
     pub fn newest(&self) -> Option<&Version> {
         self.checked.passed.iter().max()
     }
@@ -200,22 +205,27 @@ impl CcUpdate {
         else {
             return Some(format!("Claude Code did not report a valid version for JSON mode. {reopen}"));
         };
-        let refusal = |checked: &list::List| {
-            if checked.withdrawn.contains(&version) {
-                Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"))
-            } else if checked.passed.contains(&version) || claude_switch_stream::caps::RECORDED.contains(&word) {
-                None
-            } else {
-                Some(format!("JSON mode has not been checked with Claude Code {version} yet. {reopen}"))
-            }
-        };
-        refusal(&self.checked)?;
-        // Before refusing, read the remembered list once more: another window may have looked
-        // up a newer one since this window read it.
-        match self.remembered_path.as_deref().and_then(list::Remembered::read) {
-            Some(cache) => refusal(&cache.known_for(&self.checked_base)),
-            None => refusal(&self.checked),
+        let withdrawn = || Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"));
+        if self.checked.withdrawn.contains(&version) {
+            return withdrawn();
         }
+        if self.checked.passed.contains(&version) || claude_switch_stream::caps::RECORDED.contains(&word) {
+            return None;
+        }
+        // Before refusing, read the remembered list once more: another window may have looked
+        // up a newer one since. It can only turn "not checked yet" into a pass, and a withdrawal
+        // in either list is final.
+        if let Some(again) =
+            self.remembered_path.as_deref().and_then(list::Remembered::read).map(|c| c.known_for(&self.checked_base))
+        {
+            if again.withdrawn.contains(&version) {
+                return withdrawn();
+            }
+            if again.passed.contains(&version) {
+                return None;
+            }
+        }
+        Some(format!("JSON mode has not been checked with Claude Code {version} yet. {reopen}"))
     }
 
     /// For tests: the program, list and running check to use instead of the real ones.
@@ -239,8 +249,9 @@ impl AppState {
         }
     }
 
-    /// Read local compatibility results even in windows that skip the updater. Also after the
-    /// update address is saved or reset, so JSON tabs never trust another address's list.
+    /// Read local compatibility results even in windows that skip the updater. Also whenever the
+    /// configured address changes (Settings, or another window's save merged in `save_config`),
+    /// so JSON tabs never trust another address's list.
     pub(crate) fn cc_read_checked(&mut self) {
         let path = match (&self.cc_update.seams, &self.source) {
             (Some(seams), _) => seams.remembered.clone(),

@@ -997,12 +997,18 @@ ok: 2.1.334
     until_released(&mut app);
     assert!(early.cc_update.json_refusal(Some("2.1.334")).is_none(), "read again before refusing");
 
-    // The address changes: the old address's list no longer counts.
+    // A withdrawal this window knows is final, whatever the file says.
+    let known = std::mem::take(&mut early.cc_update.checked);
+    early.cc_update.checked.withdrawn.push(v("2.1.334"));
+    assert!(early.cc_update.json_refusal(Some("2.1.334")).unwrap().contains("withdrawn"));
+    early.cc_update.checked = known;
+
+    // The address changes (here as another window's save merged in): the old list no longer counts.
     app.config.updates.base = "https://other.example/cs".into();
-    app.cc_read_checked();
+    app.cc_follow_base();
     assert!(app.cc_update.json_refusal(Some("2.1.334")).unwrap().contains("not been checked"));
     app.config.updates.base = base;
-    app.cc_read_checked();
+    app.cc_follow_base();
     assert!(app.cc_update.json_refusal(Some("2.1.334")).is_none());
 }
 

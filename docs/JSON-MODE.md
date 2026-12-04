@@ -599,8 +599,9 @@ covered by the bundled recordings (`caps::RECORDED`) and versions on the updater
 passed list. A withdrawal overrides both. Switch also reads the remembered list for its configured
 source when startup updates are off; with updates off that list has no age limit for JSON
 acceptance (it is trusted until a later lookup replaces it). The list is read again once before a
-version is refused, and again when the update address is saved or reset (a list remembered from
-another address never counts). The compatibility workflow publishes a pass only after the
+version is refused (that read can only turn "not checked yet" into a pass; a withdrawal in either
+list is final), and again whenever the configured update address changes, also by another window's
+save (a list remembered from another address never counts). The compatibility workflow publishes a pass only after the
 terminal screens, protocol names and JSON recording replays all pass in a full run.
 
 If the version is unknown or withdrawn, Switch returns queued text to the composer, closes the
