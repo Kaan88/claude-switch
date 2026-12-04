@@ -53,6 +53,9 @@ pub const OPEN_JSON: u32 = 34;
 /// "Open in JSON mode as…": the row menu's "Open as…" while Shift is held (the accounts, each opening
 /// the selected session in JSON mode); never a separate entry.
 pub const OPEN_JSON_AS: u32 = 35;
+/// "Open in JSON mode": the row menu's "Open in CLI" while Shift is held. It opens as the account
+/// "Open in CLI" uses (the current one), so Shift changes only the engine.
+pub const OPEN_JSON_CLI: u32 = 36;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
 const MEANING_INDEX: u32 = 240;
@@ -85,6 +88,7 @@ pub fn on_selected_session(id: u32) -> bool {
         OPEN_AS,
         OPEN_JSON,
         OPEN_JSON_AS,
+        OPEN_JSON_CLI,
         OPEN_COPY,
         OPEN_LAST,
         MOVE_FOLDER,
@@ -294,6 +298,12 @@ impl AppState {
                     self.open_json(now, &id, account);
                 }
             }
+            OPEN_JSON_CLI => {
+                let account = self.current().slug.clone();
+                if let Some(s) = self.selected.clone() {
+                    self.open_json(now, &s, account);
+                }
+            }
             OPEN_JSON_AS => {
                 if self.selected.is_some() {
                     let anchor = anchor.unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
@@ -361,20 +371,24 @@ impl AppState {
     }
 
     /// The row menu with Shift held or not (owner, 2026-12-04): while Shift is down the open entries
-    /// switch in place to JSON mode ("Open in CLI" opens in JSON mode as the folder's account, "Open
+    /// switch in place to JSON mode ("Open in CLI" opens in JSON mode as the same account, "Open
     /// as…" offers the accounts and opens in JSON mode); "Open in Desktop" has no JSON meaning and
     /// goes quiet. Called when the menu opens and whenever Shift is pressed or released with it open.
     pub fn row_menu_shift(&mut self, shift: bool) {
         let Some((MenuKind::Row, menu)) = &mut self.menu else { return };
         for item in &mut menu.items {
             match (item.id, shift) {
-                (OPEN_CLI, true) => (item.id, item.label) = (OPEN_JSON, "Open in JSON mode".into()),
-                (OPEN_JSON, false) => (item.id, item.label) = (OPEN_CLI, "Open in CLI".into()),
+                (OPEN_CLI, true) => (item.id, item.label) = (OPEN_JSON_CLI, "Open in JSON mode".into()),
+                (OPEN_JSON_CLI, false) => (item.id, item.label) = (OPEN_CLI, "Open in CLI".into()),
                 (OPEN_AS, true) => (item.id, item.label) = (OPEN_JSON_AS, "Open in JSON mode as…".into()),
                 (OPEN_JSON_AS, false) => (item.id, item.label) = (OPEN_AS, "Open as…".into()),
                 (OPEN_DESKTOP, _) => item.enabled = !shift,
                 _ => {}
             }
+        }
+        // A highlighted row that Shift just greyed out must not stay chosen for Enter or Space.
+        if menu.hover.is_some_and(|k| menu.items.get(k).is_none_or(|i| !i.enabled)) {
+            menu.hover = None;
         }
     }
 

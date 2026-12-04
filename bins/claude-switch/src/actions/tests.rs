@@ -256,7 +256,7 @@ fn the_row_menu_switches_its_open_entries_to_json_mode_in_place_while_shift_is_h
     s.row_menu_shift(true);
     let held = labels(&s);
     assert_eq!(held.len(), plain.len(), "entries switch in place, none is added");
-    assert!(held.contains(&(OPEN_JSON, "Open in JSON mode".into(), true)));
+    assert!(held.contains(&(OPEN_JSON_CLI, "Open in JSON mode".into(), true)));
     assert!(held.contains(&(OPEN_JSON_AS, "Open in JSON mode as…".into(), true)));
     assert!(held.iter().any(|(id, _, on)| *id == OPEN_DESKTOP && !on), "Desktop has no JSON meaning");
     s.row_menu_shift(false);
@@ -276,6 +276,22 @@ fn the_row_menu_switches_its_open_entries_to_json_mode_in_place_while_shift_is_h
     }
     crate::dialogs::click(&mut s, Instant::now(), crate::dialogs::OK, 0.0);
     assert!(s.toasts.find(|t| t.contains("in JSON mode as Work")).is_some());
+}
+
+#[test]
+fn shift_drops_the_highlight_from_open_in_desktop_and_open_in_json_mode_keeps_the_account() {
+    let (mut s, id) = json_once_app();
+    s.row_menu(s.entry_of(&id).unwrap(), Rect::new(0.0, 0.0, 0.0, 0.0));
+    let desktop = s.menu.as_ref().unwrap().1.items.iter().position(|i| i.id == OPEN_DESKTOP).unwrap();
+    s.menu.as_mut().unwrap().1.hover = Some(desktop);
+    s.row_menu_shift(true);
+    assert_eq!(s.menu.as_ref().unwrap().1.hover, None, "a greyed-out row is not left chosen");
+    s.menu = None;
+    let account = s.current().slug.clone();
+    s.command(Instant::now(), OPEN_JSON_CLI, None);
+    let opened = s.toasts.find(|t| t.contains("JSON mode")).is_some()
+        || matches!(&s.dialog, Some(Dialog::Confirm { then: Pending::OpenJson { account: a, .. }, .. }) if *a == account);
+    assert!(opened, "Open in JSON mode opens as the current account");
 }
 
 #[test]
