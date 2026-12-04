@@ -6,6 +6,8 @@ use crate::state::AppState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    /// Switch is still reading the transcript for open work; nothing is known to run yet.
+    Scan,
     Background,
     Note,
     Summary,
@@ -17,6 +19,7 @@ pub(crate) enum Phase {
 impl Phase {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Scan => "Checking for background work",
             Self::Background => "Waiting for background work",
             Self::Note => "Waiting for the agent’s rollover note",
             Self::Summary => "Preparing the compact model summary",
@@ -28,7 +31,7 @@ impl Phase {
 
     pub fn finished(self) -> &'static str {
         match self {
-            Self::Background => "Confirmed no outstanding background work",
+            Self::Scan | Self::Background => "Confirmed no outstanding background work",
             Self::Note => "Received the agent’s rollover note",
             Self::Summary => "Prepared the summary",
             Self::Save => "Saved the handover",
@@ -98,7 +101,8 @@ impl AppState {
             self.show_sessions();
             self.select(&id);
             self.reveal_selected();
-            self.details_scroll.conversation = true;
+            // Taken only when the details draw: never left set for a later, unrelated showing.
+            self.details_scroll.conversation = self.details_shown();
         }
     }
 

@@ -1164,7 +1164,11 @@ for the user's Enter have a stationary indicator.
   and output positions and the output record's UUID. A JSON confirmation includes the request ID.
   Later tab names do not change this history.
 * With **A new tab**, the source shows preparation. The destination gets its divider when
-  the session scan finds the reserved ID at the expected transcript path.
+  the session scan finds the reserved ID at the expected transcript path. Until the pin is
+  finished the percent waits as `launchPercent` on the new session; the Switch that finishes the
+  pin moves it into the completion mark and removes it. An older Switch that finishes the pin
+  does not know the key and leaves it in the mark: harmless, as nothing reads it once the
+  completion mark exists, and the divider then shows no percent.
 
 **Compact and open** reads a full sequential snapshot through the existing JSONL decoder with no
 subagent files. A local reducer collects prompts and timestamps, the latest known task list,

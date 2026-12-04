@@ -2020,14 +2020,20 @@ impl AppState {
         if let Some(w) = &tab.auto.background
             && w.session == id
         {
-            let mut card = Card::new(id, HandoverPhase::Background, w.until - BACKGROUND_WAIT);
+            // While Switch only scans, nothing is known to run: the card says it checks.
+            let phase =
+                if matches!(w.work, Background::Scanning) { HandoverPhase::Scan } else { HandoverPhase::Background };
+            let mut card = Card::new(id, phase, w.until - BACKGROUND_WAIT);
             if let Some(Note::Ready { session, note: Some(_), elapsed }) = &tab.auto.note
                 && session == id
             {
                 card.done.push((HandoverPhase::Note, *elapsed));
             }
             card.waiting = match w.work {
-                Background::Open(_) => w.paused.then_some(HandoverPhase::Background.label()),
+                // Paused with open work: say which work, not the card's own label again.
+                Background::Open(_) => w.work.why().filter(|_| w.paused),
+                // The phase already says it checks.
+                Background::Scanning => None,
                 other => other.why(),
             };
             return Some(card);
@@ -2394,20 +2400,22 @@ impl AppState {
         let result = result.map(|made| made.map(|(text, basis)| (rollover::compose(note.as_deref(), &text), basis)));
         let result = match result {
             // Nothing was summarized yet: sample again at no cost.
+            // A harmless sample again shows no card: a "stopped" card could stay for good if the
+            // retry never fires (the handover is no longer due).
             Ok(None) => {
-                self.stop_handover_card(
-                    tab,
-                    "The session changed before the summary was made. Switch will sample it again.",
-                );
+                if let Some(t) = self.tabs.get_mut(tab) {
+                    t.handover_card = None;
+                }
                 self.auto_retry(tab, &session.id);
                 return None;
             }
             Ok(Some(_)) if !covers(&session.file, sampled) => {
-                self.stop_handover_card(
-                    tab,
-                    "The session changed while its summary was made. Switch will sample it again.",
-                );
-                self.auto_retry_changed(tab, &session.id, now);
+                // Only giving up after too many tries leaves a card (`auto_failed`).
+                if self.auto_retry_changed(tab, &session.id, now)
+                    && let Some(t) = self.tabs.get_mut(tab)
+                {
+                    t.handover_card = None;
+                }
                 return None;
             }
             Ok(Some((text, basis))) => {
@@ -2825,6 +2833,45 @@ mod tests {
                 "{mode:?}, new tab {new_tab}, lost left {lost_left}"
             );
         }
+    }
+
+    #[test]
+    fn the_background_card_says_it_checks_while_scanning_and_names_the_work_when_paused() {
+        use crate::{tabs::NewTab, term::Term};
+        let scratch = crate::testing::Scratch::created("rollover-card-scan");
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let file = scratch.join(format!("{session}.jsonl"));
+        std::fs::write(&file, "").unwrap();
+        let pane = st.new_session_pane(crate::view::model::Source::File(file.clone()), scratch.to_owned());
+        let mut term = Term::empty((80, 24));
+        term.program = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let id = st.tabs.open(new, term);
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.pane = Some(pane);
+        tab.auto.managed = true;
+        tab.auto.attach(&session, || 0, Some(&file), false);
+        tab.apply_live_identity(Some(&session));
+        let prefs = &mut st.config.compact;
+        prefs.auto = AutoHandover::Automatic;
+        prefs.model = "test/summary".into();
+        prefs.consents.insert("test".into());
+        let until = Instant::now() + BACKGROUND_WAIT;
+        let set = |st: &mut AppState, work, paused| {
+            st.tabs.get_mut(id).unwrap().auto.background =
+                Some(Waiting { session: session.clone(), work, until, paused });
+            let card = st.rollover_card(st.tabs.get(id).unwrap(), &session).unwrap();
+            (card.current.label(), card.waiting)
+        };
+        assert_eq!(set(&mut st, Background::Scanning, false), ("Checking for background work", None));
+        assert_eq!(set(&mut st, Background::Open(BackgroundWork::Shell), false), ("Waiting for background work", None));
+        assert_eq!(
+            set(&mut st, Background::Open(BackgroundWork::Shell), true),
+            ("Waiting for background work", Some("a background shell is still running"))
+        );
     }
 
     #[test]

@@ -1794,6 +1794,10 @@ mod tests {
         assert!(r.tab().cli_rename.is_none(), "taken");
         list_old(&mut r);
         let index = r.st.by_id[OLD];
+        // A source no longer at that row (gone, or the list moved): nothing opens.
+        let before = r.st.selected.clone();
+        r.st.open_handover_source(index + 1000);
+        assert_eq!((r.st.selected.clone(), r.st.details_scroll.conversation), (before, false));
         r.st.open_handover_source(index);
         assert_eq!(r.st.selected.as_deref(), Some(OLD));
         assert!(r.st.details_shown() && r.st.details_scroll.conversation);
@@ -2407,6 +2411,7 @@ mod tests {
                 r.st.in_place_tick(now);
             } else {
                 r.st.take_auto_handover(now);
+                assert!(r.tab().handover_card.is_none(), "a harmless sample again shows no stopped card");
             }
             assert!(r.stage().is_none() && r.chat().writes.is_empty());
             assert!(r.tab().auto.done.is_none() && !r.tab().auto.ask);
