@@ -202,6 +202,10 @@ no identity for rename, goals and handover (`B/resume_tabs.rs:612`).
    or MCP servers are declared. The process emits nothing by itself before the first user message
    (seen), so this reply is how the tab knows it is up. It gives the version, command list, model
    list and current permission mode.
+   The model chip follows `/model`'s reply ("Set model to …", a record whose content is a
+   `<local-command-stdout>`), taken only after this process's first `system/init`. Whether a
+   `--resume` replays older `/model` replies before that init is unchecked (not recorded); if it
+   did, they are ignored, so they cannot beat the launch's model.
 3. The tab shows "Starting Claude Code…" in the composer's notice until the reply. A message sent
    meanwhile waits in Chat (held, as a draft is held today) and goes out after the reply.
 4. Start times: `initialize` answered in 0.45 s (seen). The first `system/init` after a message

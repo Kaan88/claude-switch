@@ -125,6 +125,8 @@ fn safe_document(raw: &str) -> Document {
 /// `any` every kind of file (the caller keeps those that exist). A sent message links any file
 /// its row names, as the plain bubble underlines them.
 fn markdown_paths(doc: &Document, any: bool) -> Vec<(Range<usize>, String)> {
+    // An answer links Markdown files and folders (owner, 2026-12-04), when they exist.
+    let named = |name: &str| links::is_markdown(std::path::Path::new(name)) || links::folder_shaped(name);
     let mut excluded: Vec<_> = doc
         .spans
         .iter()
@@ -160,8 +162,7 @@ fn markdown_paths(doc: &Document, any: bool) -> Vec<(Range<usize>, String)> {
         .map(|s| s.start as usize..s.end as usize)
         .filter_map(|r| {
             let name = doc.text.get(r.clone())?;
-            (links::target(name) && !links::url(name) && (any || links::is_markdown(std::path::Path::new(name))))
-                .then(|| (r, name.to_owned()))
+            (links::target(name) && !links::url(name) && (any || named(name))).then(|| (r, name.to_owned()))
         })
         .collect();
     paths.retain(|(r, _)| outside(r));
@@ -169,10 +170,7 @@ fn markdown_paths(doc: &Document, any: bool) -> Vec<(Range<usize>, String)> {
     let code: Vec<_> = paths.iter().map(|(r, _)| r.clone()).collect();
     paths.extend(links::detect(&doc.text).into_iter().filter(|(r, name)| {
         let at = code.partition_point(|e| e.end <= r.start);
-        !links::url(name)
-            && (any || links::is_markdown(std::path::Path::new(name)))
-            && outside(r)
-            && code.get(at).is_none_or(|e| r.end <= e.start)
+        !links::url(name) && (any || named(name)) && outside(r) && code.get(at).is_none_or(|e| r.end <= e.start)
     }));
     paths.sort_unstable_by_key(|(r, _)| r.start);
     paths

@@ -522,6 +522,7 @@ impl Draw<'_> {
                     number: Some(i + 1),
                     label: choice.clone(),
                     wrapped: None,
+                    note_h: None,
                     note: String::new(),
                     hit: Hit::Option(i),
                     on: false,

@@ -38,6 +38,8 @@ pub(in crate::view::chat) struct CliReport {
     pub ultracode: Option<bool>,
     /// The output epoch the screen was last read at for it.
     ultracode_read: Option<u64>,
+    /// The count of the JSON session's last `/model` reply applied (`Session::model_set`).
+    stream_model: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,9 +126,26 @@ pub(in crate::view::chat) fn reported_ultracode(line: &str) -> Option<bool> {
     }
 }
 
-pub(super) fn reported_model(line: &str) -> Option<String> {
+/// The model a "Set model to …" line names. Claude Code writes it plain ("Opus 5.5 (default)",
+/// "Sonnet 5.5 (this session only)"), quoted in backticks with a tail ("`Opus 5.5` for this session
+/// only", "`Opus 5.5` and saved as your default for new sessions"), or with the id beside the alias
+/// ("`sonnet (claude-sonnet-5-5)`", 2.1.333 in JSON mode), whose id is then the model.
+pub(in crate::view::chat) fn reported_model(line: &str) -> Option<String> {
     let value = line.strip_prefix("Set model to ")?;
-    let value = value.split_once(" (").map_or(value, |(name, _)| name).trim();
+    let value = match value.strip_prefix('`') {
+        Some(rest) => &rest[..rest.find('`')?],
+        None => {
+            let value = value.split_once(" (").map_or(value, |(name, _)| name);
+            [" for this session", " and saved as"]
+                .iter()
+                .fold(value, |v, tail| v.split_once(tail).map_or(v, |(n, _)| n))
+        }
+    };
+    let value = match value.split_once(" (") {
+        Some((alias, id)) => id.strip_suffix(')').filter(|id| id.starts_with("claude-")).unwrap_or(alias),
+        None => value,
+    }
+    .trim();
     (!value.is_empty()
         && value.len() <= 70
         && value.chars().all(|c| c.is_ascii_alphanumeric() || " .-_:[]".contains(c)))
@@ -142,6 +161,25 @@ impl Chat {
     /// The model the tab's launch names, for the model chip of a new session.
     pub(crate) fn set_starting_model(&mut self, model: Option<String>) {
         self.cli_report.start_model = model;
+    }
+
+    /// A JSON tab's `/model` reply (typed, from the menu or the picker, before the first message
+    /// too): the chip follows it at once, as the terminal's does from the screen. `true` if the
+    /// chip changed.
+    pub(in crate::view::chat) fn observe_stream_model(&mut self, set: Option<&(u64, String)>) -> bool {
+        let report = &mut self.cli_report;
+        let Some((count, line)) = set.filter(|(count, _)| *count != report.stream_model) else {
+            return false;
+        };
+        report.stream_model = *count;
+        let Some(model) = reported_model(line) else {
+            return false;
+        };
+        report.model_seen = true;
+        report.confirmed |= report.expects == Some(Choice::Model);
+        let changed = report.model.as_ref() != Some(&model);
+        report.model = Some(model);
+        changed
     }
 
     /// The model chip's model: a `/model` reported since, else the transcript's, else the one the

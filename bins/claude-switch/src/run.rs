@@ -205,6 +205,17 @@ pub fn command_for(launch: &Launch, program: &Path) -> Command {
     cmd
 }
 
+/// The verb and target `open_folder` hands the shell: "explore" and the folder with a trailing
+/// separator, so the shell opens the folder itself and never resolves `C:\proj\build` to a
+/// sibling `build.exe`, `.bat` or `.cmd` (review of `s-chat`, 2026-12-04).
+pub(crate) fn folder_shell_call(folder: &Path) -> (&'static str, OsString) {
+    let mut target = folder.as_os_str().to_owned();
+    if !target.to_string_lossy().ends_with(['\\', '/']) {
+        target.push("\\");
+    }
+    ("explore", target)
+}
+
 /// Opens `folder` in Explorer through the shell, as a double-click would. Only an existing folder
 /// with an absolute path: never a file, so nothing can be started this way.
 pub fn open_folder(folder: &Path) -> io::Result<()> {
@@ -214,8 +225,9 @@ pub fn open_folder(folder: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt as _;
-        let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        let (verb, target) = folder_shell_call(folder);
+        let path: Vec<u16> = target.encode_wide().chain([0]).collect();
+        let verb: Vec<u16> = verb.encode_utf16().chain([0]).collect();
         // SAFETY: both strings are NUL-terminated and outlive the call; the other pointers may be
         // null. The return value is a status code, not a handle to close.
         let status = unsafe {
@@ -318,6 +330,21 @@ pub fn resolve(program: &Path, path: &OsString, pathext: &OsString) -> Option<Pa
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_folder_opens_as_a_folder_never_as_a_sibling_program() {
+        // `C:\proj\build` beside `build.cmd`: "open" on the bare name could run the script.
+        let dir = crate::testing::Scratch::created("cs-open-folder");
+        let folder = dir.join("build");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(dir.join("build.cmd"), "@echo should never run").unwrap();
+        let (verb, target) = folder_shell_call(&folder);
+        assert_eq!(verb, "explore");
+        assert_eq!(target, OsString::from(format!("{}\\", folder.display())));
+        let (_, kept) = folder_shell_call(&PathBuf::from(target.clone()));
+        assert_eq!(kept, target, "a trailing separator is not doubled");
+        assert!(open_folder(&dir.join("build.cmd")).is_err(), "a file is refused");
+    }
 
     fn launch(place: Place) -> Launch {
         let mut env = BTreeMap::new();

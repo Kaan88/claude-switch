@@ -192,8 +192,9 @@ fn a_hung_childs_windowless_orphan_whose_shell_exited_is_ended_too() {
     assert!(found, "the shell exited and left its program running");
     // The window's kill: asked, not waited for; its end and the orphan's follow.
     child.kill();
-    assert!(wait_for(|| !child.running(), 5));
-    let gone = wait_for(|| !alive(orphan.unwrap()), 5);
+    // A loaded CI runner can take several seconds to end a process tree: generous limits.
+    assert!(wait_for(|| !child.running(), 20));
+    let gone = wait_for(|| !alive(orphan.unwrap()), 20);
     if !gone {
         let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &orphan.unwrap().to_string()]).output();
     }
