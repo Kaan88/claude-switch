@@ -1,0 +1,10 @@
+{"type":"control_request","request_id":"req_1_ff012bfa","request":{"subtype":"initialize","perTaskStopAffordance":true}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 20\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"68fd2041-4a68-4a5d-b2cb-ac7e67a44433"}
+{"type":"user","message":{"role":"user","content":"Also reply with exactly the word second."},"parent_tool_use_id":null,"session_id":"","uuid":"96ab2b90-03d8-492b-ae3a-7a264ca02650"}
+{"type":"user","message":{"role":"user","content":"And reply with exactly the word third."},"parent_tool_use_id":null,"session_id":"","uuid":"67e69dee-1f22-4a9b-b06b-6791fad2f655"}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 15\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"b22741a3-e418-421b-bdeb-2753bb0f8ddb"}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word five."},"parent_tool_use_id":null,"session_id":"","uuid":"5b9bf773-0417-4363-992b-bd73e8567e36"}
+{"type":"control_request","request_id":"req_2_9508a3c9","request":{"subtype":"cancel_async_message","message_uuid":"5b9bf773-0417-4363-992b-bd73e8567e36"}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 15\" in the foreground (not in the background), then reply with exactly the word done."},"parent_tool_use_id":null,"session_id":"","uuid":"1a3cc3d2-004e-4a2f-bd76-07c7c76c9679"}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word seven."},"parent_tool_use_id":null,"session_id":"","uuid":"083c6077-431f-49cc-a4ef-27f3c19c65ea"}
+{"type":"control_request","request_id":"req_3_4673aafb","request":{"subtype":"interrupt","send_now":true,"message_uuid":"083c6077-431f-49cc-a4ef-27f3c19c65ea"}}

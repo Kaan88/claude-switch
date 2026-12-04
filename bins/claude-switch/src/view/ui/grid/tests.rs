@@ -99,6 +99,26 @@ fn context_output_keeps_its_colours_and_its_columns() {
     assert_eq!(g.height(), 14.0 * 15.0, "a heading, ten grid rows, a blank line and two lines");
 }
 
+/// The start of `/context`'s output as Claude Code 2.1.336 wrote it into the transcript under
+/// `recorder compat`'s styled launch (2026-12-04): its heading, the grid, the legend.
+const CONTEXT_336: &str = include_str!("context_336.ansi");
+
+#[test]
+fn recorded_context_output_keeps_its_colours_and_its_legend_column() {
+    let g = grid(CONTEXT_336, 100);
+    let rows = |text: &str| text.lines().map(|l| l.trim_end().to_owned()).collect::<Vec<_>>();
+    assert_eq!(rows(g.text()), rows(&strip(CONTEXT_336)), "the text, up to trailing blanks");
+    assert!(g.screen.cell(0, 1).attrs.contains(Attrs::BOLD), "the heading");
+    // The grid's first cell in its true colour, and a free cell in the grey.
+    assert_eq!(g.screen.cell(1, 0).ch, '⛁');
+    assert_eq!(g.screen.cell(1, 0).fg, Color::Rgb(136, 136, 136));
+    assert_eq!(g.screen.cell(2, 0).ch, '⛶');
+    assert_eq!(g.screen.cell(2, 0).fg, Color::Rgb(153, 153, 153));
+    // The legend's words start in one column, beside the grid and under it.
+    let legend: Vec<_> = (6..=13).map(|row| first_letter(&g, row)).collect();
+    assert!(legend.iter().all(|c| c.is_some() && *c == legend[0]), "{legend:?}");
+}
+
 #[test]
 fn a_narrow_box_wraps_its_lines_and_copies_them_whole() {
     let wide = grid(&context_fixture(), 100);

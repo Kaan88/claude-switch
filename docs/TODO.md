@@ -31,17 +31,6 @@ Written 2026-11-26, when work was stopped for the night. Read `DESIGN.md` first.
   `tools/cli-compat.ps1` (by hand) or the `cli-compat` workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the
   fallback).
 
-## Fresh compatibility recordings needed
-
-- `queued`, `queued-esc`, `queued-now`, `queued-text`: the 2026-11-29 run has no dim attribute on
-  the queue hint. Record again with styling; check the six empty-input states, including Stop
-  and Send now. The old recordings cannot distinguish the hint from typed text.
-- `context`: the old transcript passes the plain-output check. Record again to see whether
-  Claude Code also writes the coloured grid under the recorder's styled launch.
-- `symlink-write`: the old run never made the junction. Record again in manual (`default`)
-  permission mode and check the whole prompt, its clipped and regrown forms, and the declined
-  state. The native junction setup is tested separately without Claude Code.
-
 ## Review later: the Chat redesign (released in 0.1.5 unreviewed)
 
 The ten changes of the redesign study (branch `design/chat-redesign`, `docs/chat-redesign.md`) were
@@ -234,6 +223,17 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
   wait, `/rename` is compared trimmed, the safe misses are in DESIGN.md (Handover, rename), and
   core tests cover `rename_reply`, `rename_started`/`rename_confirmed`, the `local_command` record,
   ANSI and two-block replies and `Marks::handover_rename` with missing or mistyped fields.
+- **Fresh compatibility recordings** (done 2026-12-04 on `compat-336`, CI run 47306198892 with
+  Claude Code 2.1.336 and `plan` by hand with 2.1.335). The six empty-input queue states keep the
+  dim hint (now fixtures, `recorded::QUEUED_EMPTY`), with Stop and Send now read on each; three
+  dim it word by word with plain spaces, which `shows_lines` took for a typed draft, so
+  `dim_input` now lets plain blanks through. `/context` writes the coloured grid under the styled
+  launch (`context.expect` asks for colours only; the grid is a fixture, `grid/context_336.ansi`).
+  `symlink-write` made the junction and caught the manual-mode prompt, its clipped and regrown
+  forms and the declined state (fixtures, checked against the expect file by
+  `the_recorded_fixtures_read_as_their_scripts_expect`). The JSON scripts plain, sends,
+  permission-allow, permission-deny, question, picture, clear, stop and rewind (2.1.336) and plan
+  (2.1.335) are stream fixtures, all passing their expectations.
 - **JSON review follow-ups** (done 2026-12-04 on `fu-json`): the Auto mode, terminal switch, tab
   fixes and handover rename reviews' items, three of the version gate and MCP cards review, and the
   updaters review's flood test. The mode chip skips Auto only when the settings turn it off (the

@@ -1,0 +1,12 @@
+{"type":"control_request","request_id":"req_1_f4f1162e","request":{"subtype":"initialize","perTaskStopAffordance":true}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool in the foreground: ping -n 26 127.0.0.1"},"parent_tool_use_id":null,"session_id":"","uuid":"07ea8f0e-fd7c-4be1-b709-208e5ee2c9b6"}
+{"type":"control_request","request_id":"req_2_151d5905","request":{"subtype":"interrupt","for_user_message_uuids":["07ea8f0e-fd7c-4be1-b709-208e5ee2c9b6"],"spare_background_tasks":true}}
+{"type":"user","message":{"role":"user","content":"Run the Bash command \"sleep 300\" with run_in_background set to true, then reply with exactly the word started and stop."},"parent_tool_use_id":null,"session_id":"","uuid":"9887ccd6-04f7-43f5-8048-efb0986bf986"}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool in the foreground: ping -n 26 127.0.0.1"},"parent_tool_use_id":null,"session_id":"","uuid":"71e083f7-b2eb-4c8b-8562-74ab323fe4b9"}
+{"type":"control_request","request_id":"req_3_03fe58ee","request":{"subtype":"interrupt","for_user_message_uuids":["71e083f7-b2eb-4c8b-8562-74ab323fe4b9"],"spare_background_tasks":true}}
+{"type":"control_request","request_id":"req_4_444bd322","request":{"subtype":"stop_task","task_id":"byesypiu5"}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool in the foreground: ping -n 21 127.0.0.1"},"parent_tool_use_id":null,"session_id":"","uuid":"60686284-24ca-4242-9b2a-f0dea2f2b26a"}
+{"type":"user","message":{"role":"user","content":"Reply with exactly the word five."},"parent_tool_use_id":null,"session_id":"","uuid":"cfcc23df-b1f2-4623-ad2d-7ca452c1d309"}
+{"type":"control_request","request_id":"req_5_e7c44b5c","request":{"subtype":"interrupt","for_user_message_uuids":["60686284-24ca-4242-9b2a-f0dea2f2b26a"],"spare_background_tasks":true,"cancel_queued":true}}
+{"type":"user","message":{"role":"user","content":"Run exactly this with the Bash tool and nothing else: mkdir probe_asked"},"parent_tool_use_id":null,"session_id":"","uuid":"6c4416b9-ec4f-479c-8f46-1c5fa4f46a9a"}
+{"type":"control_request","request_id":"req_6_05b93ac5","request":{"subtype":"interrupt","for_user_message_uuids":["6c4416b9-ec4f-479c-8f46-1c5fa4f46a9a"],"spare_background_tasks":true}}
