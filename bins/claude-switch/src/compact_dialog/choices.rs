@@ -4,11 +4,39 @@ impl Compact {
     pub(super) fn reset_agents(&mut self) {
         self.agents.clear();
         self.agents_loaded = false;
-        self.agent = usize::from(self.default_agent.is_some());
+        self.agent = usize::from(self.preset_agent().is_some());
         self.agent_focus = self.agent;
-        if let Some(name) = &self.default_agent {
-            // Preselected until the account's list is read; kept only if that list has it.
+        // Preselected until the account's list is read; kept only if that list has it.
+        if let Some(name) = &self.session_agent {
+            self.agents
+                .push(agents::Agent { name: name.clone(), description: "The session's agent; checking…".into() });
+        } else if let Some(name) = &self.default_agent {
             self.agents.push(agents::Agent { name: name.clone(), description: "From Settings; checking…".into() });
+        }
+    }
+
+    /// What a new tab starts as unless the user picks another: the session's own agent, else the
+    /// Settings default.
+    fn preset_agent(&self) -> Option<&str> {
+        self.session_agent.as_deref().or(self.default_agent.as_deref())
+    }
+
+    /// The line under the choices about the agent: kept, dropped, or not kept where it cannot be.
+    pub(super) fn agent_note(&self) -> String {
+        const CLI_ONLY: &str = "Agent choice (Alt+A) is CLI-only. There is no supported Desktop launch option.";
+        let Some(own) = self.session_agent.as_deref() else { return CLI_ONLY.into() };
+        if self.in_place {
+            return format!("Continues in this tab, which keeps its process and the agent “{own}”.");
+        }
+        let account = self.accounts.get(self.account).map_or("this account", |a| a.1.as_str());
+        let opencode = "In OpenCode starts without it (OpenCode does not run Claude Code agents).";
+        match self.agent_name() {
+            Some(name) if name == own => format!("Keeps the session's agent “{own}”. {opencode}"),
+            _ if self.agents_loaded && !self.agents.iter().any(|a| a.name == own) => format!(
+                "The session ran as “{own}”, which was not found for {account} in its folder, so the new chat starts as {}. {opencode}",
+                self.agent_label()
+            ),
+            _ => format!("The session ran as “{own}”; the new chat starts as {} as chosen.", self.agent_label()),
         }
     }
 
@@ -17,7 +45,13 @@ impl Compact {
         let (chosen, focus) = (name_at(self.agent), name_at(self.agent_focus));
         self.agents = agents;
         let account = self.accounts.get(self.account).map_or("this account", |a| a.1.as_str());
-        if let Some(default) = &self.default_agent
+        if let Some(own) = &self.session_agent
+            && chosen.as_deref() == Some(own.as_str())
+            && let Err(notice) = agents::checked_session_agent(own, &self.agents, account)
+        {
+            self.message = Some((notice, false));
+        } else if let Some(default) = &self.default_agent
+            && self.session_agent.is_none()
             && chosen.as_deref() == Some(default.as_str())
             && let Err(notice) = agents::checked_default(default, &self.agents, account)
         {

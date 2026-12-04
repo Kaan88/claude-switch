@@ -2437,6 +2437,23 @@ impl AppState {
         true
     }
 
+    /// One more try of the session's automatic handover, counted with the summaries dropped
+    /// (`AUTO_RETRIES`): whether it is still within that budget.
+    pub(crate) fn auto_count_try(&mut self, tab: u64, session: &str) -> bool {
+        let Some(t) = self.tabs.get_mut(tab) else { return false };
+        let tries = match &mut t.auto.retries {
+            Some((of, tries)) if of == session => {
+                *tries += 1;
+                *tries
+            }
+            other => {
+                *other = Some((session.to_owned(), 1));
+                1
+            }
+        };
+        tries <= AUTO_RETRIES
+    }
+
     pub(crate) fn auto_retry(&mut self, tab: u64, session: &str) {
         if let Some(t) = self.tabs.get_mut(tab)
             && t.auto.done.as_deref() == Some(session)
@@ -2709,12 +2726,20 @@ impl AppState {
             card.advance(HandoverPhase::Fresh, Instant::now());
             card.percent
         });
-        let agent = self.config.compact.default_agent.clone().filter(|default| {
-            let found = claude_switch_core::account(&self.config, account)
+        // As a manual handover: the session's own agent first, then the Settings default.
+        let own = claude_switch_core::sessions::agent_setting(&session.file);
+        let found = || {
+            claude_switch_core::account(&self.config, account)
                 .map(|target| crate::compact_dialog::agents::discover(&roots, target, &session.cwd, || false))
-                .unwrap_or_default();
-            crate::compact_dialog::agents::checked_default(default, &found, account).is_ok()
-        });
+                .unwrap_or_default()
+        };
+        let (agent, _) = crate::compact_dialog::agents::pick(
+            None,
+            own.as_deref(),
+            self.config.compact.default_agent.as_deref(),
+            found,
+            account,
+        );
         let request = crate::compact_open::prepare(
             &roots,
             &self.config,
@@ -4254,6 +4279,85 @@ ROLLOVER: READY",
         st.tabs.get_mut(tab).unwrap().auto.stamp = Some(Stamp(std::time::UNIX_EPOCH, 1));
         st.auto_handover_due(tab, &session, 96, false);
         assert_eq!(st.tabs.get(tab).unwrap().auto.done.as_deref(), Some(session.as_str()));
+    }
+
+    /// Owner, 2026-12-04: an automatic handover stopped because a JSON tab's Claude Code was not
+    /// at rest also opened the handover dialog. It keeps its saved summary and waits for rest.
+    #[test]
+    fn an_automatic_handover_stopped_for_a_busy_tab_waits_instead_of_asking() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        st.tabs.active = Some(tab);
+        st.config.compact.auto = AutoHandover::Automatic;
+        st.config.compact.model = "fake/model".into();
+        st.config.compact.consents.insert("fake".into());
+        let reason = "Claude Code was not at rest (a turn, a request or a queued message), so /clear was not sent";
+        let t = st.tabs.get_mut(tab).unwrap();
+        t.auto.done = Some(session.clone());
+        t.in_place = Some(crate::handover_in_place::InPlace {
+            from_session: session.clone(),
+            from_name: "Old".into(),
+            name: "Old".into(),
+            prompt: "## Goal".into(),
+            saved: PathBuf::from("h.md"),
+            file_prompt: false,
+            cwd: PathBuf::from("."),
+            basis: 0,
+            pending_auto: None,
+            auto_basis: Some((PathBuf::from("t.jsonl"), Stamp(std::time::UNIX_EPOCH, 1))),
+            reused: false,
+            stage: crate::handover_in_place::Stage::Clear,
+            since: Instant::now(),
+            delete_original: false,
+            goal: None,
+            token: crate::handover_in_place::token(),
+            seen: Default::default(),
+            linked: None,
+        });
+        st.in_place_failed(tab, reason);
+        let auto = &st.tabs.get(tab).unwrap().auto;
+        assert!(!auto.ask, "not asked with the dialog from now on");
+        assert!(auto.kept.as_ref().is_some_and(|k| k.session == session), "the saved summary is the next try's");
+        assert!(auto.waiting_status(Some(&session)).is_some_and(|(_, why)| why.contains("at rest")));
+        assert!(st.dialog.is_none());
+        // The next poll does not open the dialog either.
+        st.auto_handover_due(tab, &session, 96, true);
+        assert!(!matches!(st.dialog, Some(crate::dialogs::Dialog::Compact(_))));
+        // A manual handover's stop is not turned into an automatic one.
+        assert_eq!(crate::view::chat::rest_blocker("something else"), None);
+        // Each such stop counts against the retries: a tab never at rest asks in the end.
+        for n in 2..=AUTO_RETRIES + 1 {
+            let t = st.tabs.get_mut(tab).unwrap();
+            t.auto.done = Some(session.clone());
+            t.in_place = Some(crate::handover_in_place::InPlace {
+                from_session: session.clone(),
+                from_name: "Old".into(),
+                name: "Old".into(),
+                prompt: "## Goal".into(),
+                saved: PathBuf::from("h.md"),
+                file_prompt: false,
+                cwd: PathBuf::from("."),
+                basis: 0,
+                pending_auto: None,
+                auto_basis: Some((PathBuf::from("t.jsonl"), Stamp(std::time::UNIX_EPOCH, 1))),
+                reused: true,
+                stage: crate::handover_in_place::Stage::Clear,
+                since: Instant::now(),
+                delete_original: false,
+                goal: None,
+                token: crate::handover_in_place::token(),
+                seen: Default::default(),
+                linked: None,
+            });
+            st.in_place_failed(tab, reason);
+            let asks = st.tabs.get(tab).unwrap().auto.ask;
+            assert_eq!(asks, n > AUTO_RETRIES, "stop {n}");
+        }
     }
 
     #[test]

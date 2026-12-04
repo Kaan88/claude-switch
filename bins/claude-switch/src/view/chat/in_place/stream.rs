@@ -11,7 +11,8 @@ use crate::handover_in_place::Stage;
 use crate::state::AppState;
 
 /// Why `/clear` waited in a JSON tab, said when its deadline passes.
-const NOT_AT_REST: &str = "Claude Code was not at rest (a turn, a request or a queued message), so /clear was not sent";
+pub(super) const NOT_AT_REST: &str =
+    "Claude Code was not at rest (a turn, a request or a queued message), so /clear was not sent";
 
 impl AppState {
     pub(super) fn stream_in_place_step(&mut self, id: u64, now: Instant) -> Step {

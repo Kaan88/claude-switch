@@ -2782,3 +2782,31 @@ fn plan_with_text_and_no_answer_gives_the_line_back_and_sends_nothing() {
     assert_eq!((chat.editor.text.as_str(), chat.error), ("/plan later", Some(NO_REPLY)));
     assert_eq!(mode_requests(&fake), (Vec::new(), Vec::new()));
 }
+
+/// Review (M3): an automatic handover stopped because the JSON tab was busy waits before it is
+/// tried again while Claude Code is still busy, and goes on once it is at rest.
+#[test]
+fn a_rollover_stopped_for_a_busy_json_tab_waits_until_it_is_at_rest() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let id = tab(&mut app).id;
+    tab(&mut app).resume_id = Some(SID.into());
+    let reason = "Claude Code was not at rest (a turn, a request or a queued message), so /clear was not sent";
+    let (why, _) = crate::view::chat::rest_blocker(reason).unwrap();
+    tab(&mut app).auto.blocked = Some((SID.into(), why));
+    // A turn runs.
+    tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("busy");
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    let busy = says(&fake).remove(0).0;
+    fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["{busy}"]}}"#));
+    drain(&mut app);
+    assert_eq!(app.in_place_blocker(id, SID), Some(why), "still busy: waits, nothing paid");
+    fake.push(&format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{SID}","user_message_uuids":["{busy}"]}}"#
+    ));
+    drain(&mut app);
+    assert_eq!(app.in_place_blocker(id, SID), None, "at rest: the kept summary goes on");
+    // Without the earlier stop, a busy tab is not held here (it waits at /clear as before).
+    tab(&mut app).auto.blocked = None;
+    assert_eq!(app.in_place_blocker(id, SID), None);
+}

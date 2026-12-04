@@ -188,6 +188,25 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **"Open in JSON mode" on the handover dialog** (done 2026-12-04 on `s-handover`): New session's
+  one-off box on the Compact and open review (Alt+J), shown only on the terminal engine, off each
+  time, quiet with in place, ignored by In OpenCode; a new tab's handover then opens as a one-off
+  JSON tab (`start_json_once`). The Review handover window is the same dialog. Not seen opening a
+  real JSON tab (needs a Claude Code session).
+- **A manual handover keeps the session's agent** (done 2026-12-04 on `s-handover`): nothing knew
+  which agent a session ran as, so a new tab started with the Settings default or plain Claude.
+  Claude Code records it as an `agent-setting` transcript record (`sessions::agent_setting`); the
+  Compact and open dialog and `compact --open` (so `/switch-compact`) now preselect it before the
+  Settings default, checked against the target account and folder, and say when it is dropped. The
+  dialog's note says In OpenCode starts without it and in place keeps it. JSON tabs pass `--agent`.
+- **An in-place handover keeps the Details panel open** (done 2026-12-04 on `s-handover`): the
+  panel opens by itself while the session has something to list, and the tab following `/clear`'s
+  new, empty session closed it. Following another session now holds an open panel open on the same
+  tab (`Chat::keep_side`), and the sections the user folded stay folded across the new transcript.
+- **A stopped automatic handover no longer also opens the handover dialog** (done 2026-12-04 on
+  `s-handover`): a JSON tab's in-place handover stopped because Claude Code was not at rest set the
+  tab to ask with the dialog, which opened at the next poll over the card. It now keeps the saved
+  summary and waits for rest, in front as behind (`rest_blocker`), then rolls over with it.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
   the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
@@ -1050,30 +1069,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   go quiet while Shift is held; decide which by what each one opens. Remove "Open in JSON mode
   as…". Shift+double-click on a row and the New session dialog's box stay as they are. Still one-off
   and not remembered, with the same checks and fallback as now.
-- **The same "Open in JSON mode" box on the Compact and open dialog** (`compact_dialog`), as on
-  New session (08c40acf): shown only while Chat talks to Claude Code through the terminal, off each
-  time the dialog opens, never saved, footer left. It applies only when the handover opens a new
-  tab; with in place chosen it is quiet ("new tab only"), and In OpenCode ignores it. With it on,
-  the handover's new tab is a one-off JSON tab, not remembered. Check whether the Review handover
-  window that opens after a background handover shares the same Open path and should get it too.
-- **An in-place handover tends to close the Details panel.** After a handover continues in place,
-  the session's Details panel is often closed. It should stay as the user left it (open, on the
-  same view) while the tab follows the new session. Find what closes it: the session change after
-  `/clear`, the tab following the new id, or the layout switch to Chat.
 - **Continue after a limit** (if it is not already possible). When Claude Code stops on a usage
   limit, the session (and a running goal) should be able to carry on by itself once the limit
   resets. First check what exists (the usage warnings, the goal's handling of a limit message, any
   "resume at reset" offer) and say what is missing. The owner confirmed (2026-12-04) that the
   usage limit is meant.
-- **A stopped automatic handover also pops up the manual handover dialog** (owner's screenshot,
-  2026-12-04): the card read "Handover stopped · Received the agent's rollover note · Prepared the
-  summary · ! Waiting to save the handover · Stopped because Claude Code was not at rest (a turn, a
-  request or a queued message), so /clear was not sent. Nothing else was sent. The handover is saved
-  at …\handover\<id>.md; open it from the session's Handovers list." and the manual Compact and open
-  dialog opened as well. The card already says what happened and where the file is; the dialog on
-  top is unwanted (likely `auto_ask_again` opening the dialog after `in_place_failed`). Decide
-  whether a not-at-rest stop should retry by itself when Claude Code is at rest again (the
-  summary is saved and still covers the session) rather than asking.
 - **A sent message can stay shown as queued** (owner's screenshot, 2026-12-04, a terminal tab in
   Chat): the message (text and a pasted picture) appears in the conversation as sent, followed by
   tool rows, yet a bubble with the same text stays at the bottom with "Queued — waiting for its
@@ -1111,13 +1111,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   backslash), is not a link. Make Windows paths to folders clickable like file links (open the
   folder in Explorer; Ctrl+click as for files), including quoted ones, ones with a trailing
   backslash, `\\?\` and forward-slash forms, in messages and tool rows. Only paths that exist.
-- **A manual handover must keep the same agent** (owner, 2026-12-04): a handover started by hand
-  (the Compact and open dialog, `/switch-compact`, `compact --open`) must continue with the agent
-  the session ran as (`--agent`), as an in-place handover keeps it by keeping the process. Check
-  the new-tab path (DESIGN.md: "new tabs only: a session continued in place keeps its process and
-  agent" and the "agent was not found for that account" fallback), the dialog's "Open as"/account
-  choice, OpenCode, and JSON tabs; say in the dialog when the agent cannot be kept and why.
-
 ## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
 
 - **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on

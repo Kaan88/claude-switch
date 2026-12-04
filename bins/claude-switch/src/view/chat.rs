@@ -37,7 +37,7 @@ mod welcome;
 
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;
-pub(crate) use in_place::{clear_may_have_run, visible_blocker};
+pub(crate) use in_place::{clear_may_have_run, rest_blocker, visible_blocker};
 pub use input::Control;
 pub use input::layout_shortcut;
 pub use layout::Layout;
@@ -1015,6 +1015,17 @@ impl Chat {
         self.call_over = None;
         self.watermark_input(info, Some(end));
         self.next_floor = Some(end);
+        self.keep_side();
+    }
+
+    /// The Details panel stays as the user left it when the tab follows another session (an
+    /// in-place handover's `/clear`): open on the same tab, rather than closed because the new
+    /// session has nothing to list yet (owner, 2026-12-04). Held open only when it was laid out
+    /// (a tab never drawn has no panel to keep); the tab shown is left to the first-useful-tab rule.
+    pub(super) fn keep_side(&mut self) {
+        if !self.side_hidden && self.layout.side.w > 0.0 {
+            self.side_choice = Some(true);
+        }
     }
 
     /// As `react`, and when the terminal opens for a question Chat cannot answer (Claude Code may

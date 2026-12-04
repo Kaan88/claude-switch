@@ -447,3 +447,77 @@ fn a_restart_for_an_update_waits_for_a_compact_dialogs_running_job() {
     }
     assert!(st.switch_restart_allowed().is_ok());
 }
+
+/// Owner, 2026-12-04: a manual handover into a new tab keeps the agent the session ran as, before
+/// the Settings default; where the target account has no such agent, it says so and starts plain.
+#[test]
+fn the_sessions_own_agent_is_kept_before_the_settings_default_and_its_loss_is_said() {
+    let mut st = app();
+    st.config.compact.set_default_agent("deepseek-flash").unwrap();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    dialog.session_agent = Some("main-reviewer".into());
+    dialog.reset_agents();
+    dialog.apply(&mut st, Ok(Update::Preview("handover".into())));
+    assert_eq!(dialog.agent_name(), Some("main-reviewer"), "the session's agent, not the Settings one");
+    assert_eq!(dialog.check_agents_now(&st), None, "the main account has it");
+    assert_eq!(dialog.agent_name(), Some("main-reviewer"));
+    assert!(dialog.agent_note().contains("Keeps the session's agent “main-reviewer”"), "{}", dialog.agent_note());
+    assert!(dialog.agent_note().contains("OpenCode"));
+    // Another account lacks it: plain Claude, and both the notice and the note say why.
+    let now = Instant::now();
+    dialog.click(&mut st, now, ACCOUNT, 0.0);
+    dialog.click(&mut st, now, OPTION + 1, 0.0);
+    assert_eq!(dialog.agent_name(), Some("main-reviewer"), "reset to the session's agent");
+    let notice = dialog.check_agents_now(&st).unwrap();
+    assert!(notice.contains("ran as the agent “main-reviewer”") && notice.contains("plain Claude"), "{notice}");
+    assert_eq!(dialog.agent_name(), None);
+    assert!(dialog.agent_note().contains("was not found"), "{}", dialog.agent_note());
+    // In place keeps the process, and with it the agent.
+    dialog.in_place = true;
+    assert!(dialog.agent_note().contains("keeps its process and the agent “main-reviewer”"));
+    // A plain session keeps the earlier behaviour.
+    dialog.session_agent = None;
+    dialog.in_place = false;
+    assert!(dialog.agent_note().contains("CLI-only"));
+}
+
+/// Owner, 2026-12-04: New session's one-off "Open in JSON mode" box on the handover dialog: off
+/// each time, only while Chat talks through the terminal, and quiet when it continues in place.
+#[test]
+fn the_json_box_is_offered_for_a_new_tab_only_and_starts_off() {
+    use claude_switch_core::config::ChatEngine;
+    let mut st = app();
+    st.config.chat.engine = Some(ChatEngine::Terminal);
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    dialog.apply(&mut st, Ok(Update::Preview("handover".into())));
+    assert!(dialog.json_offered && !dialog.json, "offered, off");
+    let now = Instant::now() + std::time::Duration::from_secs(5);
+    let alt = Mods { alt: true, ..Mods::default() };
+    assert_eq!(dialog.key(&KeyName::Char('j'), alt, None), Some(JSON_BOX));
+    dialog.click(&mut st, now, JSON_BOX, 0.0);
+    assert!(dialog.json_wanted());
+    dialog.in_place = true;
+    assert!(!dialog.json_enabled() && !dialog.json_wanted(), "in place: quiet and ignored");
+    assert_eq!(dialog.key(&KeyName::Char('j'), alt, None), None);
+    dialog.click(&mut st, now, JSON_BOX, 0.0);
+    assert!(dialog.json, "a quiet box does not change");
+    // On JSON, a new tab opens in JSON mode anyway: no box.
+    st.config.chat.engine = Some(ChatEngine::Json);
+    let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    assert!(!dialog.json_offered && !dialog.json_wanted());
+}
+
+/// Review: Open checks again where the handover continues; a ticked box shown for a new tab is
+/// not dropped silently (here the stale in-place flag is cleared, as no tab runs the session).
+#[test]
+fn open_judges_in_place_again_before_using_the_json_box() {
+    use claude_switch_core::config::ChatEngine;
+    let mut st = app();
+    st.config.chat.engine = Some(ChatEngine::Terminal);
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), Some("main"));
+    dialog.apply(&mut st, Ok(Update::Preview("handover".into())));
+    dialog.in_place = true;
+    dialog.json = true;
+    assert!(dialog.open(&mut st, Instant::now()).is_ok());
+    assert!(!dialog.in_place, "judged again at Open");
+}

@@ -423,7 +423,7 @@ impl AppState {
     /// Runs `start` as a one-off JSON opening (`stream_tab::JsonOnce`): when nothing refused it
     /// (`refused`, [`Self::json_once_refused`]), the next tab opened is a JSON tab in the Chat
     /// layout; a launch that still opened through the terminal says why. Gives `start`'s answer.
-    fn start_json_once(
+    pub(crate) fn start_json_once(
         &mut self,
         now: Instant,
         refused: Option<&'static str>,
