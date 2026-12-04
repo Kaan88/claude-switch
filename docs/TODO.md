@@ -199,6 +199,10 @@ Found in the reviews of 0.1.9 and left on purpose; none is a regression.
 
 ## Completed follow-ups
 
+- **The model chip follows `/model`** (done 2026-12-04 on `s-chat`): the reply's backticked
+  forms ("`Opus 5.5` for this session only", "… and saved as your default", "`sonnet (claude-sonnet-5-5)`")
+  were not read as a model; a JSON tab now takes the reply from its stream (replayed record or local
+  command), before the first message too. Not tried in a live session.
 - **Handover progress card review follow-ups, part** (done 2026-12-04 on `fu-handover`): a harmless
   sample again shows no stopped card (only giving up leaves one), Open on a handover's source sets
   the details scroll only when the details show, DESIGN.md notes the `launchPercent` an older
@@ -1096,16 +1100,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   or growing only, until it is answered), so a click lands where the user aimed. Find what changes
   the height between parts or after a choice (previews on and off, the "Chat about this" row, the
   denials line, the density fit in `question::place`).
-- **The model chip does not follow the chosen model, in JSON and terminal tabs** (owner's
-  screenshot, 2026-12-04, a new session in JSON mode; the owner then saw the same in terminal
-  mode): the user chose a model with `/model`; the conversation shows "/model opus Set model to
-  `Opus 5.5` for this session only", but the chip still reads "Fable". The chip must show the model
-  the session runs on after a `/model` (typed, from the menu or the picker) and, in a JSON tab,
-  after `set_model`. Check what each engine reads the model from (JSON: `init.model`,
-  `system/status`, the `set_model` reply, the local command's output; terminal: the transcript's
-  assistant records, the `/model` local command output, the screen) and whether a new session's
-  chip takes the model only once at start or only from the first assistant reply. Also check that
-  the choice made in the picker before the first message reaches the session (and the chip) at all.
 - **Folder paths in Chat should be clickable** (owner, 2026-12-04): a path printed in the
   conversation, e.g. `"C:\Users\kaank\Desktop\screenshot-tool\mockups\out\"` (quoted, ending in a
   backslash), is not a link. Make Windows paths to folders clickable like file links (open the

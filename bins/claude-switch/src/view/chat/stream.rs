@@ -348,6 +348,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
     let (gate, reason) = gate(&st.session);
     let chat = &mut pane.chat;
     changed |= std::mem::replace(&mut chat.cli_report.ultracode, st.session.ultracode) != st.session.ultracode;
+    changed |= chat.observe_stream_model(st.session.model_set.as_ref());
     // The level `get_settings` says is applied: a JSON tab's `/effort <level>` is for this session
     // only (print mode answers "(this session only)"), and the chip shows what Claude Code applies.
     let level = st.session.effort.as_deref().and_then(|e| super::commands::EFFORT.iter().copied().find(|l| *l == e));
