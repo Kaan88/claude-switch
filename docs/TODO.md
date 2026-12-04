@@ -1096,6 +1096,21 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **The rollover setting is ignored** (handover-starts.log, 2026-12-04/05; owner: must not happen):
+  `compact.auto.percent` is 25 in config.json, yet no rollover used it. Before 18:07 entries logged
+  50% (500K), at 18:07 40%, and from 18:12 on (around the update to 0.1.16) "Claude Code's point"
+  with a window of 438K or 400K for Opus 5.5 and Fable, whose window is 1M. Find why the setting is
+  not read (or is overridden), why the window is taken as 400K, and log which source decided.
+- **The same session rolls over again and again** (handover-starts.log): `2e3e97cf` rolled over
+  automatically three times in about 8 minutes (17:56, 17:59, 18:03 on 2026-12-04), each with the
+  agent's note; `f008e681` showed the handover dialog four times in 4 minutes at the same context
+  (248K). Once a handover has started for a session, do not start or offer another for it; find
+  why the first one was not recorded as done.
+- **Chat stopped on a misread screen** (screen report 2026-12-04 16:15): "The CLI input line is not
+  visibly empty", while the same report says the screen showed no prompt at all and the session
+  was neither idle nor working. Tell "no input line found" from "input line not empty", and wait or
+  retry instead of stopping.
+
 - **In-place handovers leave the old session behind** (owner, 2026-12-05): after a handover that
   continues in the same tab, the old session stays in the session list (and on disk) instead of
   being deleted or hidden as handed over. Remove it, or mark it as replaced by the new one, the
