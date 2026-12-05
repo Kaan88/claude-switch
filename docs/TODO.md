@@ -1101,7 +1101,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   from a Claude session (as today) and open it as the first message of a new Codex CLI session or
   a new chat in the ChatGPT desktop app. Find the supported way to start each with a prompt (a
   command-line argument, a file, or the clipboard plus opening the app) and keep the note's
-  transcript link usable from there.
+  transcript link usable from there. Both open with the session's working folder set (Codex started
+  in that folder; for ChatGPT desktop, the folder or project its Codex/work mode uses, where it has one).
 
 - **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the
   `cc-fable` and `api-haiku` rows show no effort, while `gpt-6.2-astra` shows "high". First look:
