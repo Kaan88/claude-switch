@@ -1096,16 +1096,14 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **"This session belongs to another account" on resume** (owner's screenshots, 2026-12-06, new):
-  opening a session can start Claude Code under a different account from the one the session was
-  started with; Claude Code then asks to exit, change login, or "Copy to <account> and continue".
-  Copy makes a second session (seen: the Bones conform session and a "## Goal > ..." copy beside it,
-  both under .claude), so the list fills with duplicates. Open a session with the account it was
-  started as (read it from the transcript or Switch's own record); when the user picks a different
-  account on purpose, say so first; and after a copy, link the copy to its original (hide or mark
-  the original, give the copy the original's title, not the first line of its goal). Find what
-  changed that made this start happening.
-
+- **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
+  the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
+  asks "This session belongs to another account" and its "Copy to <account> and continue" makes a
+  second session (seen: the Bones conform session and a "## Goal > ..." copy beside it), so the list
+  fills with duplicates. Make the switch one step in Switch: answer that prompt with Copy (or copy
+  the transcript the same way first), then treat the copy as the same session: keep its title,
+  star and pin, hide or archive the original with a link to the copy, and never offer the original
+  again under the old account. Check what changed that made the prompt start appearing.
 - **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05, urgent): Claude Code
   kills idle sessions' background commands when the machine is low on memory (seen killing a
   release watch); it is turned off only by `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` in the
