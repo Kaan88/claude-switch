@@ -1096,6 +1096,14 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the
+  `cc-fable` and `api-haiku` rows show no effort, while `gpt-6.2-astra` shows "high". First look:
+  the workers server passes `--effort` to the Claude CLI only when the job or the worker's entry in
+  `workers.json` names one (`server.mjs` `claudeArgs`), and `cc-fable`, `cc-opus`, `cc-sonnet` and
+  `cc-haiku` name none, so those jobs run at the CLI's default and the row has nothing to show.
+  Find out whether that is the whole cause; then show the effort the job really ran at (the
+  default by name when none was given), and consider a default effort per Claude worker.
+
 - **The rollover setting is ignored** (handover-starts.log, 2026-12-04/05; owner: must not happen):
   `compact.auto.percent` is 25 in config.json, yet no rollover used it. Before 18:07 entries logged
   50% (500K), at 18:07 40%, and from 18:12 on (around the update to 0.1.16) "Claude Code's point"
