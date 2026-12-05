@@ -1096,6 +1096,16 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **"This session belongs to another account" on resume** (owner's screenshots, 2026-12-06, new):
+  opening a session can start Claude Code under a different account from the one the session was
+  started with; Claude Code then asks to exit, change login, or "Copy to <account> and continue".
+  Copy makes a second session (seen: the Bones conform session and a "## Goal > ..." copy beside it,
+  both under .claude), so the list fills with duplicates. Open a session with the account it was
+  started as (read it from the transcript or Switch's own record); when the user picks a different
+  account on purpose, say so first; and after a copy, link the copy to its original (hide or mark
+  the original, give the copy the original's title, not the first line of its goal). Find what
+  changed that made this start happening.
+
 - **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05, urgent): Claude Code
   kills idle sessions' background commands when the machine is low on memory (seen killing a
   release watch); it is turned off only by `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` in the
