@@ -1096,6 +1096,13 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05): a "compact and open" for them,
+  beside the existing OpenCode one, rather than a full session conversion: make the handover note
+  from a Claude session (as today) and open it as the first message of a new Codex CLI session or
+  a new chat in the ChatGPT desktop app. Find the supported way to start each with a prompt (a
+  command-line argument, a file, or the clipboard plus opening the app) and keep the note's
+  transcript link usable from there.
+
 - **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the
   `cc-fable` and `api-haiku` rows show no effort, while `gpt-6.2-astra` shows "high". First look:
   the workers server passes `--effort` to the Claude CLI only when the job or the worker's entry in
