@@ -1098,6 +1098,13 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 - **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05, urgent): Claude Code
   kills idle sessions' background commands when the machine is low on memory (seen killing a
+  release watch); it is turned off only by `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` in the
+  CLI's environment. Switch does not expose it. Add a setting (on by default: do not reap) that
+  starts every tab with it set, and show it next to the other Claude Code settings. Until then it is
+  set by hand in each account's `settings.json` `env` (2026-12-05); check that this takes effect.
+
+- **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05, urgent): Claude Code
+  kills idle sessions' background commands when the machine is low on memory (seen killing a
   release watch); only `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` in the CLI's environment
   turns it off, and Switch does not expose it. Add a setting (default: do not reap) that starts
   every tab with it set, shown next to the other Claude Code settings; check it takes effect.
