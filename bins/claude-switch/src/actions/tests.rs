@@ -407,7 +407,11 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
         OpenIntent { id: id.clone(), account: "main".into(), app: App::Cli, json: false, folder: Some(folder) };
     app.dialog = Some(Dialog::About);
     app.open_settled(Instant::now(), intent.clone());
-    assert_eq!(app.held_open.as_ref(), Some(&intent), "held, nothing opened under the dialog");
+    assert_eq!(app.held_open.front(), Some(&intent), "held, nothing opened under the dialog");
+    let second = OpenIntent { id: app.sessions[1].id.clone(), ..intent.clone() };
+    app.open_settled(Instant::now(), second.clone());
+    app.open_settled(Instant::now(), intent.clone());
+    assert_eq!(app.held_open, [intent.clone(), second], "a second one waits too, each once, in order");
     assert!(!app.release_held_open(Instant::now()), "still under the dialog");
     app.dialog = None;
     // Reopened with the folder already chosen: the choice is handed to the opening, not asked.
@@ -415,7 +419,8 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
     app.reopen(Instant::now(), intent, false);
     assert!(app.gone_folder_choice.is_none(), "the opening took the choice made before");
     assert!(!matches!(app.dialog, Some(Dialog::Confirm { .. })), "the folder question is not asked again");
-    app.held_open = Some(OpenIntent { id, account: "main".into(), app: App::Cli, json: false, folder: None });
+    app.held_open.clear();
+    app.held_open.push_back(OpenIntent { id, account: "main".into(), app: App::Cli, json: false, folder: None });
     assert!(app.release_held_open(Instant::now()));
-    assert!(app.held_open.is_none());
+    assert!(app.held_open.is_empty());
 }

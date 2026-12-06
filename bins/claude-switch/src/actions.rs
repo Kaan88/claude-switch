@@ -763,23 +763,26 @@ impl AppState {
     }
 
     /// The running check settled for an opening it refused: tried again now, or held while
-    /// something is over the window, so it never opens under a dialog shown meanwhile.
+    /// something is over the window, so it never opens under a dialog shown meanwhile. Several
+    /// held ones wait in order (the same one once), each run once nothing is over the window.
     pub(crate) fn open_settled(&mut self, now: Instant, intent: OpenIntent) {
-        if self.nothing_over() {
+        if self.nothing_over() && self.held_open.is_empty() {
             self.reopen(now, intent, true);
-        } else {
-            self.held_open = Some(intent);
+        } else if !self.held_open.contains(&intent) {
+            self.held_open.push_back(intent);
         }
     }
 
-    /// The held opening (`open_settled`), once nothing is over the window. True when it ran.
+    /// The held openings (`open_settled`), oldest first, while nothing is over the window: one
+    /// that shows a dialog keeps the rest waiting. True when any ran.
     pub(crate) fn release_held_open(&mut self, now: Instant) -> bool {
-        if !self.nothing_over() {
-            return false;
+        let mut ran = false;
+        while self.nothing_over() {
+            let Some(intent) = self.held_open.pop_front() else { break };
+            self.reopen(now, intent, true);
+            ran = true;
         }
-        let Some(intent) = self.held_open.take() else { return false };
-        self.reopen(now, intent, true);
-        true
+        ran
     }
 
     /// An opening refused because the running check could not read everything. The first time,

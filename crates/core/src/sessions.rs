@@ -400,20 +400,24 @@ pub struct Group {
 pub fn agent_setting(file: &Path) -> Option<String> {
     let mut f = File::open(file).ok()?;
     let len = f.metadata().ok()?.len();
-    let mut known = AGENT_KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || AGENT_KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Read before, and only grown since: only the new end is read (a record there is newer), the
     // last line read before again in case it was still being written (review M4: a 64 MiB read
-    // each time the handover dialog opened, on the window's thread).
-    let floor = match known.get(file) {
-        Some(&(at, ref found)) if at == len => return found.clone(),
-        Some(&(at, _)) if at < len => at.saturating_sub(CHUNK),
+    // each time the handover dialog opened, on the window's thread). The lock is not held while
+    // the file is read.
+    let earlier = lock().get(file).cloned();
+    let floor = match &earlier {
+        Some((at, found)) if *at == len => return found.clone(),
+        Some((at, _)) if *at < len => at.saturating_sub(CHUNK),
         _ => 0,
     };
-    let found = match scan_agent(&mut f, len, floor) {
+    // A read that failed is not remembered: the next call reads again.
+    let found = match scan_agent(&mut f, len, floor).ok()? {
         Some(found) => found,
-        None if floor > 0 => known.get(file).and_then(|(_, found)| found.clone()),
+        None if floor > 0 => earlier.and_then(|(_, found)| found),
         None => None,
     };
+    let mut known = lock();
     if known.len() >= AGENT_KNOWN_MAX {
         known.clear();
     }
@@ -429,16 +433,16 @@ const AGENT_KNOWN_MAX: usize = 256;
 
 /// The newest `agent-setting` record between `floor` and `len`, within [`AGENT_SCAN`] of the end:
 /// `Some` with its usable name (or `None` for a name Switch would not pass), `None` when there is
-/// no record there.
-fn scan_agent(f: &mut File, len: u64, floor: u64) -> Option<Option<String>> {
+/// no record there; an error when the file could not be read.
+fn scan_agent(f: &mut File, len: u64, floor: u64) -> std::io::Result<Option<Option<String>>> {
     let mut end = len;
     // Bytes of a line cut at the start of the chunk read last, carried into the next one back.
     let mut carry: Vec<u8> = Vec::new();
     while end > floor && len - end < AGENT_SCAN {
         let start = end.saturating_sub(CHUNK).max(floor);
         let mut buf = vec![0; (end - start) as usize];
-        f.seek(SeekFrom::Start(start)).ok()?;
-        f.read_exact(&mut buf).ok()?;
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut buf)?;
         buf.extend_from_slice(&carry);
         let (first, whole) = match buf.iter().position(|&b| b == b'\n') {
             Some(i) if start > 0 => (buf[..i].to_vec(), &buf[i + 1..]),
@@ -451,16 +455,16 @@ fn scan_agent(f: &mut File, len: u64, floor: u64) -> Option<Option<String>> {
             .filter_map(parse)
             .find(|v| str_field(v, "type") == Some("agent-setting"));
         if let Some(v) = found {
-            return Some(
+            return Ok(Some(
                 str_field(&v, "agentSetting")
                     .map(str::to_owned)
                     .filter(|name| crate::launch::session_agent_args(name).is_ok()),
-            );
+            ));
         }
         carry = first;
         end = start;
     }
-    None
+    Ok(None)
 }
 
 /// How far back from a transcript's end [`agent_setting`] looks.
