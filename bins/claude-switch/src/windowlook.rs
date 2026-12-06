@@ -90,9 +90,27 @@ fn menu_switches<T: Clone + PartialEq>(p: &mut Painter, pal: &Palette, menu: &Me
 pub fn draw_tip(st: &AppState, p: &mut Painter, window: Rect) {
     if let Some(over) = st.tip.shown() {
         let pal = *st.pal();
+        // A shortcut at the end, "Read the sessions again (F5)", stands apart in the muted ink.
+        if let Some((label, keys)) = split_shortcut(&over.text) {
+            let tip = mdshared_ui::overlay::Bubble::tip_shortcut(p, label, keys, over.anchor, window.w, window.h);
+            Cards::for_frame(st, p).draw(p, tip.rect(), pal.popup, |p| tip.draw(p, &pal));
+            return;
+        }
         let tip = mdshared_ui::overlay::Bubble::tip(p, &over.text, over.anchor, window.w, window.h);
         Cards::for_frame(st, p).draw(p, tip.rect, pal.popup, |p| tip.draw(p, &pal));
     }
+}
+
+/// A tooltip's text and the shortcut in brackets at its end ("Match case (Alt+C)"), when it
+/// ends with one: one word that is a key or a chord. Sentences in brackets stay in the text.
+pub fn split_shortcut(text: &str) -> Option<(&str, &str)> {
+    let open = text.strip_suffix(')')?.rfind(" (")?;
+    let keys = &text[open + 2..text.len() - 1];
+    let key = keys.rsplit('+').next().unwrap_or(keys);
+    let chord = keys.contains('+') && ["Ctrl+", "Alt+", "Shift+"].iter().any(|m| keys.starts_with(m));
+    let named = ["Enter", "Esc", "Escape", "Tab", "Space", "Delete"].contains(&key)
+        || key.strip_prefix('F').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    (!keys.contains(' ') && (chord || named)).then(|| (&text[..open], keys))
 }
 
 pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, window: Rect) {
@@ -151,6 +169,20 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
 mod tests {
     use super::*;
     use mdshared_ui::{appearance::AccentFrom, cover::contrast, gfx::mix, theme};
+
+    #[test]
+    fn a_tooltip_shortcut_at_the_end_is_split_off() {
+        assert_eq!(split_shortcut("Read the sessions again (F5)"), Some(("Read the sessions again", "F5")));
+        assert_eq!(split_shortcut("Toggle session view (Ctrl+Shift+E)"), Some(("Toggle session view", "Ctrl+Shift+E")));
+        assert_eq!(split_shortcut("Match case (Alt+C)"), Some(("Match case", "Alt+C")));
+        assert_eq!(split_shortcut("Close (Escape)"), Some(("Close", "Escape")));
+        assert_eq!(split_shortcut("Next match, below (Shift+Enter)"), Some(("Next match, below", "Shift+Enter")));
+        assert_eq!(split_shortcut("* Brewing... (Escape to interrupt)"), None);
+        assert_eq!(split_shortcut("Switch Chat / Terminal (F6 works while this list is open)"), None);
+        assert_eq!(split_shortcut("Sessions (archived)"), None);
+        assert_eq!(split_shortcut("No brackets"), None);
+        assert_eq!(split_shortcut("(F5)"), None, "nothing before the shortcut");
+    }
 
     #[test]
     fn a_menu_switch_keeps_the_row_label_and_shortcut_in_place() {
