@@ -18,7 +18,8 @@ Written 2026-11-26, when work was stopped for the night. Read `DESIGN.md` first.
   item 62's single-opacity option wait for it. OpenCode tabs (59) were tried by the owner and run
   well; nearly everything else in 0.1.2 and 0.1.3 has not been seen in the running app.
 - **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
-  previous tag. The owner calls it a must.
+  previous tag. The owner calls it a must. Also before every release tag: deal with every open pull
+  request (merge, fix or close with a reason; owner, 2026-12-06).
 
 - Build: `cargo build -p claude-switch`.
 - Hidden flags for trying things: `--demo`, `--theme light|dark`, `--shell <program>`, `--type <text>`,
