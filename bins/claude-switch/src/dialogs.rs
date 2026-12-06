@@ -203,6 +203,13 @@ pub(crate) fn new_opencode_dialog(st: &AppState) -> Dialog {
     Dialog::NewSession(Box::new(newsession::NewSession::for_opencode(st)))
 }
 
+/// What the goal dialog says before "Start goal": what Switch will do and how to stop it.
+fn goal_explainer(limit: u8) -> String {
+    format!(
+        "After each turn Switch sends Claude a follow-up reminder until the goal is met, at most {limit} in a row \n         (Settings › Chat). Pause or clear the goal from the goal chip or the tab menu."
+    )
+}
+
 pub(crate) fn name_dialog(title: &str, text: &str, then: NameFor) -> Dialog {
     let mut field = TextField::new();
     field.set_text(text);
@@ -463,7 +470,11 @@ pub fn draw_with(
             d.footer(p, footer, &buttons);
         }
         Dialog::Name { title, field, hit, error, then } => {
-            let card = dialog_card(420.0, 120.0 + DIALOG_FOOTER, w, h);
+            let goal_note = matches!(then, NameFor::Goal(_)).then(|| goal_explainer(st.config.chat.goal_nudges));
+            let note_h = goal_note.as_ref().map_or(0.0, |n| {
+                p.paragraph_height_wrapped(Face::Ui, 12.0, 420.0 - 2.0 * DIALOG_PAD, n, Wrap::Words) + 12.0
+            });
+            let card = dialog_card(420.0, 120.0 + note_h + DIALOG_FOOTER, w, h);
             let footer = d.card(p, card);
             d.title(p, card, title);
             let fr = Rect::new(card.x + DIALOG_PAD, card.y + 58.0, card.w - 2.0 * DIALOG_PAD, 32.0);
@@ -482,7 +493,11 @@ pub fn draw_with(
             if let Some(e) = error {
                 p.text(Face::Ui, 12.0, fr.x, fr.bottom() + 14.0, e, pal.danger, fr.w);
             }
-            d.footer(p, footer, &[("OK", true, OK), ("Cancel", false, CANCEL)]);
+            if let Some(note) = &goal_note {
+                p.paragraph_wrapped(Face::Ui, 12.0, fr.x, fr.bottom() + 24.0, fr.w, note, pal.muted, Wrap::Words);
+            }
+            let ok = if goal_note.is_some() { "Start goal" } else { "OK" };
+            d.footer(p, footer, &[(ok, true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
             let card = dialog_card(420.0, 200.0, w, h);

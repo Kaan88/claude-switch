@@ -11,9 +11,11 @@ use mdshared_ui::infobar::{Hit, draw_infobar};
 use mdshared_ui::textfield::FieldColors;
 use mdshared_ui::window;
 
+use crate::list::model::Filter;
 use crate::state::{AppState, Focus, Msg, Target};
 use crate::tabs;
 use crate::usage_ui;
+use claude_switch_core::grouping::Mode;
 
 pub struct Bar {
     pub row: Rect,
@@ -268,7 +270,17 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         Target::SearchClear => "Clear the search",
         Target::Search => SEARCH_TIP,
         Target::SearchInConversations => "Look for these words in prompts and replies (Ctrl+Shift+F)",
-        Target::SearchConversation => "In conversations (Ctrl+Shift+F) — toggle full-text search",
+        Target::SearchConversation => "In chats: look inside prompts and replies (Ctrl+Shift+F)",
+        Target::ListMode(mode) => match mode {
+            Mode::Recent => "Every session, newest first",
+            Mode::Projects => "Sessions grouped under their project folder",
+            Mode::Threads => "Sessions that continue one another are folded into one thread",
+            Mode::Topics => "Sessions grouped by the topic you gave them, or by meaning",
+        },
+        Target::ListGrouping => {
+            "Group Recent into sittings (sessions in one project within 30 minutes), or change the grouping"
+        }
+        Target::ListFilter(Filter::Archived) => "Sessions archived in Switch, not the Desktop app's archive",
         Target::Account => "The account sessions are opened as",
         Target::SessionToggle => "Toggle session view (Ctrl+Shift+E)",
         Target::Find(control) => return crate::termfind::tip_of(control),

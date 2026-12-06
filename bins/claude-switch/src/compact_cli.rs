@@ -162,7 +162,7 @@ fn ready(options: &Options) -> Result<Ready, String> {
     let provider = compact::provider(&model).ok_or("Choose a provider/model in the window or specify --model.")?;
     if !config.compact.consents.contains(provider) {
         return Err(format!(
-            "No consent for {provider}. Run Compact and open once from the window and approve this provider."
+            "No consent for {provider}. Run Hand over once from the window and approve this provider."
         ));
     }
     let program = compact_runner::opencode()?;

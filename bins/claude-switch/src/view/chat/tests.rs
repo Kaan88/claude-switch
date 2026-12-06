@@ -498,7 +498,7 @@ fn picture_timeout_and_permission_never_press_enter_and_keep_the_draft() {
         assert!(AppState::advance_submission(tab, when, true));
         let chat = &tab.pane.as_ref().unwrap().chat;
         let err = chat.error.unwrap();
-        assert!(err.contains(if permission { "interrupted" } else { "No image marker" }));
+        assert!(err.contains(if permission { "interrupted" } else { "did not reach Claude Code" }));
         assert_eq!(chat.writes, [b"\x1bv".to_vec()]);
         assert_eq!(chat.editor.text, "keep this");
         assert_eq!(chat.chips, [Chip::Clipboard(clipboard::Picture::sample(42))]);
@@ -670,7 +670,7 @@ name: switch-compact
 }
 
 /// Settings › Chat: the Compact chip runs Switch's handover by default, through the same command
-/// as "Compact and open…" (the handover dialog for the shown tab); with "Claude Code /compact" it
+/// as "Hand over…" (the handover dialog for the shown tab); with "Claude Code /compact" it
 /// is the CLI's `/compact` with its confirmation, as before.
 #[test]
 fn the_compact_chip_types_the_plugin_skill_or_claude_codes_compact() {

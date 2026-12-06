@@ -22,7 +22,7 @@ pub fn toggle(st: &mut AppState, p: &mut Painter, r: Rect) {
         pal.field
     };
     p.frame(r, 5.0, fill, if on { pal.accent } else { pal.line });
-    let text = if r.w < 100.0 { "Chat" } else { "In conversations" };
+    let text = if r.w < 100.0 { "In chats" } else { "In conversations" };
     p.text_center(Face::Semibold, 11.5, r, text, if on { pal.text } else { pal.muted });
     st.hits.push((r, target));
 }

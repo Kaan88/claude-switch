@@ -36,7 +36,7 @@ const PICTURE_TOO_LARGE: &str =
 /// The largest picture JSON mode sends, as PNG bytes: its base64 stays within the API's 5 MB per
 /// image. Claude Code's own limits on an image block are not recorded (Stage 0 sent 32×32).
 const PICTURE_MAX: usize = 3 * 1024 * 1024 + 768 * 1024;
-const TERMINAL_ONLY: &str = "This command needs the terminal; it is not available in JSON mode.";
+const TERMINAL_ONLY: &str = "This command only works in a terminal tab, so it was not sent. Open the session in the terminal (Settings › Chat › Chat talks to Claude Code › Through the terminal, or untick Open in JSON mode).";
 /// `/rewind` typed: JSON mode rewinds from the message itself (`question::rewind::stream`).
 const REWIND_FROM_MESSAGE: &str =
     "In JSON mode, rewind from the message itself: Rewind under it, or \"Rewind to here…\" in its right-click menu.";

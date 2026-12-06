@@ -138,21 +138,21 @@ pub(super) fn line(goal: &Goal, limit: u8, wait_minutes: u8, watch: Watch) -> Li
         let noun = if monitors == 1 { "monitor" } else { "monitors" };
         Some(format!("Claude is waiting · {monitors} {noun} running"))
     } else if waiting && wait_minutes == 0 {
-        Some("Claude is waiting · nudges off".into())
+        Some("Claude is waiting · reminders off".into())
     } else if let Some(hold) = goal.waiting_held() {
-        Some(format!("Claude is waiting · nudge due, held: {hold}"))
+        Some(format!("Claude is waiting · reminder due, held: {hold}"))
     } else if let Some(deadline) = goal.waiting_deadline(wait_minutes) {
         // While a carried transcript's monitors are still being read, `due` already uses the
         // monitors' two-hour ceiling: say that time.
         let deadline =
             if watch.awaiting { goal.waiting_monitored_deadline(wait_minutes).unwrap_or(deadline) } else { deadline };
-        Some(format!("Claude is waiting · nudge at {}", at(deadline)))
+        Some(format!("Claude is waiting · reminder at {}", at(deadline)))
     } else if waiting && let Some(deadline) = goal.background_deadline(wait_minutes) {
-        Some(format!("Claude is waiting · nudge at {}", at(deadline)))
+        Some(format!("Claude is waiting · reminder at {}", at(deadline)))
     } else if let (Some(deadline), Some(hold)) = (goal.background_deadline(wait_minutes), goal.state_note()) {
-        Some(format!("{hold} · nudge at {}", at(deadline)))
+        Some(format!("{hold} · reminder at {}", at(deadline)))
     } else if let (true, 0, Some(hold)) = (goal.background_holding(), wait_minutes, goal.state_note()) {
-        Some(format!("{hold} · nudges off"))
+        Some(format!("{hold} · reminders off"))
     } else {
         goal.state_note()
     };
@@ -1485,7 +1485,7 @@ impl AppState {
             Note::Ask { session, percent, since }
         });
         if entered {
-            self.toast(format!("Context at {percent}%: Rollover, asking the agent for its note…"), now);
+            self.toast(format!("Context at {percent}%: automatic handover, asking the agent for its note…"), now);
         }
         true
     }
@@ -1559,7 +1559,7 @@ impl AppState {
         if chat.demo && chat.error.is_none() && chat.editor.text.is_empty() {
             // The demo has no CLI to show it.
             tab.auto.note = Some(Note::Asked { session, from, at: now });
-            self.toast(format!("Context at {percent}%: Rollover, asking the agent for its note…"), now);
+            self.toast(format!("Context at {percent}%: automatic handover, asking the agent for its note…"), now);
             return true;
         }
         if chat.goal_echo_pending() {
@@ -1682,7 +1682,8 @@ impl AppState {
             return;
         }
         let text = tab.goal.as_ref().map_or("", |goal| goal.text.as_str());
-        self.dialog = Some(dialogs::name_dialog("Goal for this session", text, NameFor::Goal(id)));
+        self.dialog =
+            Some(dialogs::name_dialog(if text.is_empty() { "Set goal" } else { "Edit goal" }, text, NameFor::Goal(id)));
     }
 
     /// Sets the tab's goal (blank text clears it). It starts running, with the counter at nought.

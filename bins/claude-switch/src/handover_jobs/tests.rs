@@ -10,13 +10,13 @@ fn app() -> AppState {
     st
 }
 
-/// The setup dialog for the `n`th session, as **Compact and open…** opens it.
+/// The setup dialog for the `n`th session, as **Hand over…** opens it.
 fn ask(st: &mut AppState, n: usize) {
     let session = st.sessions[n].clone();
     st.ask_compact_for(session, Some("work"), false);
 }
 
-/// Presses Make handover with a worker that returns `result` once `gate` lets it (or is
+/// Presses Hand over with a worker that returns `result` once `gate` lets it (or is
 /// cancelled), as the real one returns the model's text.
 fn make(st: &mut AppState, gate: std::sync::mpsc::Receiver<Result<String, String>>) {
     let wake = st.wake_fn();

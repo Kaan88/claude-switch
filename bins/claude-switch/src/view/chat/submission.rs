@@ -102,8 +102,10 @@ pub(crate) const WITHHELD_CLEAR_LEFT: &str =
 /// In the box when the handover's `/clear` is left on the CLI input.
 pub(super) const CLEAR_LEFT: &str =
     "The handover's /clear could not be entered and is still on the CLI input: clear it in the terminal.";
-pub(super) const NO_QUIET_PROMPT: &str = "No quiet, empty Claude Code prompt is visible. Check the terminal.";
-pub(super) const NOT_EMPTY: &str = "The CLI input line is not visibly empty. Wait or use the terminal.";
+pub(super) const NO_QUIET_PROMPT: &str =
+    "Claude Code's prompt is not ready, so the message was not sent. Check the terminal and send again.";
+pub(super) const NOT_EMPTY: &str =
+    "The input line in the terminal is not empty, so the message was not sent. Wait, or clear it in the terminal.";
 pub(super) const INPUT_HAS_TEXT: &str =
     "The CLI input line already contains text or an attachment. Check the terminal.";
 /// Stop while a row offering Esc to apply the blocked calls' marks is on screen.
@@ -113,8 +115,8 @@ pub(super) const MENU_OPEN: &str = "Close the CLI menu in the terminal before se
 pub(super) const ANSWER_LIKE: &str =
     "A message this short could answer a prompt of the running call: it waits for the call to end.";
 pub(super) const BAD_TEXT: &str = "The draft has unsupported control characters.";
-const IMAGE_TIMEOUT_NOTICE: &str = "No image marker yet. The CLI may hold pictures; check the terminal. Draft kept.";
-const IMAGE_INTERRUPTED: &str = "Image send interrupted. The CLI may hold pictures; check the terminal. Draft kept.";
+const IMAGE_TIMEOUT_NOTICE: &str = "The picture did not reach Claude Code in time, so the message was not sent. Your draft is kept; check the terminal, then send again.";
+const IMAGE_INTERRUPTED: &str = "Sending the picture was interrupted and the message was not sent. Your draft is kept; check the terminal, then send again.";
 /// After Enter, how long a command Chat typed on its own may stay on the input before Chat takes
 /// Enter for lost; and how long Chat follows it in all (the input may be under a prompt).
 const ENTER_CONFIRM: Duration = Duration::from_secs(3);
@@ -138,8 +140,9 @@ const GOAL_WITHDRAWING: &str = "Switch's message not sent. Waiting to take it of
 const GOAL_LEFT: &str = "Switch's message not sent. Check the terminal for text left on its input line.";
 const GOAL_WITHDRAWN: &str = "Switch's message not sent. Claude Code's input is clear.";
 const ENTER_ONLY: &str = "Input is already in the CLI. Use Press Enter to submit without pasting again.";
-const ENTER_WAIT: &str = "Staged input not confirmed. Check the terminal; Press Enter will not paste again.";
-const NO_PASTE: &str = "Bracketed paste is unavailable. Open the terminal to check.";
+const ENTER_WAIT: &str = "Claude Code has not confirmed the pasted text. Nothing was sent; Press Enter will not paste it again. Check the terminal.";
+const NO_PASTE: &str =
+    "This terminal cannot take a paste, so the message was not sent. Open the terminal and type it there.";
 const ALTERNATE: &str = "The terminal is showing a full-screen view. Return to the CLI prompt first.";
 pub(super) const FULLSCREEN: &str = "Claude Code is drawing its full-screen view, where Chat cannot send. Type \
     /tui default in the terminal, or turn on Settings › Sessions › Classic terminal view and open a new tab.";

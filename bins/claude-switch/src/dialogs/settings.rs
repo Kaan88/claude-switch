@@ -521,13 +521,13 @@ fn handovers(st: &AppState) -> Vec<Row> {
             st.config.compact.auto.index(),
         )
         .help("Tabs started from now on, same account."),
-        Row::choice(SET_AUTO_PERCENT, "Roll over at (of context)", &percent_labels, percent_value).help(percent_help),
+        Row::choice(SET_AUTO_PERCENT, "Hand over at (of context)", &percent_labels, percent_value).help(percent_help),
         Row::choice(SET_AUTO_SOFT, "Earlier, when quiet, from", &soft_labels, soft_value).help(soft_help),
         Row::choice(SET_AUTO_QUIET, "Quiet means", &quiet_labels, quiet_value).help("Nothing typed or new this long."),
         Row::choice(CLAUDE_POINT, "Claude Code would compact", &[claude_point.as_str()], 0).help(claude_help),
         Row::choice(
             SET_ROLLOVER_TRIGGER,
-            "Rollover moment",
+            "Automatic handover moment",
             &claude_switch_core::rollover::Mode::OPTIONS.map(|(_, _, label)| label),
             st.config.compact.trigger.index(),
         )

@@ -106,7 +106,7 @@ impl AppState {
             first.separator_before = true;
         }
         items.extend([
-            Item::new(COMPACT, "Compact and open as…").enabled(tab.resume_id.is_some()),
+            Item::new(COMPACT, "Hand over as…").enabled(tab.resume_id.is_some()),
             Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
             Item::new(FIND, "Find…").hint("Ctrl+Shift+F"),
             Item::new(SPLIT_RIGHT, "Split right").enabled(self.can_split(id)),

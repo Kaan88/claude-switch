@@ -122,6 +122,9 @@ impl Welcome {
         y += 32.0 + 8.0;
         let w = p.measure(Face::Ui, 13.0, &self.facts).min(area.w);
         p.text(Face::Ui, 13.0, area.x + (area.w - w) / 2.0, y + 10.0, &self.facts, pal.muted, w + 1.0);
+        let note = "Chat types into the real Claude Code; the CLI button or the Terminal tab shows it.";
+        let w = p.measure(Face::Ui, 12.0, note).min(area.w);
+        p.text(Face::Ui, 12.0, area.x + (area.w - w) / 2.0, y + 32.0, note, pal.muted, w + 1.0);
         // The starts, centred under the box; those that do not fit the row are left out.
         let widths: Vec<f32> = self.starts.iter().map(|(label, _)| p.measure(Face::Ui, 12.5, label) + 26.0).collect();
         let mut shown = widths.len();

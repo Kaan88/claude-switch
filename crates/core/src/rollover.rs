@@ -91,7 +91,7 @@ pub fn effective(mode: Mode, band: &Band) -> Mode {
 }
 
 /// The notice a tab gets once when the agent mode is chosen but its window is too small.
-pub const SMALL_WINDOW: &str = "Rollover: this model's context is too small for the agent to choose the moment; this tab rolls over at the fixed point.";
+pub const SMALL_WINDOW: &str = "Automatic handover: this model's context is too small for the agent to choose the moment; this tab rolls over at the fixed point.";
 
 pub fn band(window: u64, threshold: u64) -> Band {
     let at = threshold;
@@ -401,7 +401,7 @@ pub fn hook_reply(
         HookEvent::PostToolUse => {
             if take(session, Hint::Force).is_some() {
                 return Some(
-                    json!({"continue": false, "stopReason": "Rollover: Claude Switch stopped the turn at the hard limit."})
+                    json!({"continue": false, "stopReason": "Automatic handover: Claude Switch stopped the turn at the hard limit."})
                         .to_string(),
                 );
             }

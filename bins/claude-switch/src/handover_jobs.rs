@@ -1,4 +1,4 @@
-//! Handovers written in the background. **Compact and open…** closes its dialog when the model
+//! Handovers written in the background. **Hand over…** closes its dialog when the model
 //! starts writing; the dialog itself, with every choice made in it, waits here while its worker
 //! runs, and opens again as the Review handover window by itself when the handover is written, as
 //! soon as nothing modal is open. The Sessions column's strip shows the ones being written, the

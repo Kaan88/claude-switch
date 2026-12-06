@@ -49,7 +49,7 @@ impl Compact {
             p,
             card,
             match self.phase {
-                Phase::Setup => "Compact and open",
+                Phase::Setup => "Hand over",
                 Phase::Consent => "Allow this provider?",
                 Phase::Preview => "Review handover",
                 Phase::History => "Handovers",
@@ -123,7 +123,7 @@ impl Compact {
         };
         p.text(Face::Ui, 12.0, body.x, footer.y - 33.0, note, d.pal.muted, body.w);
         // Shown even when it cannot run, so the user sees what is missing rather than no button.
-        let mut buttons = vec![("Make handover", true, OK), ("Cancel", false, CANCEL)];
+        let mut buttons = vec![("Hand over", true, OK), ("Cancel", false, CANCEL)];
         if !busy {
             buttons.push(("Refresh models", false, REFRESH));
         }

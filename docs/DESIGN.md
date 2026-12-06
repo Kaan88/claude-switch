@@ -1181,7 +1181,7 @@ for the user's Enter have a stationary indicator.
   does not know the key and leaves it in the mark: harmless, as nothing reads it once the
   completion mark exists, and the divider then shows no percent.
 
-**Compact and open** reads a full sequential snapshot through the existing JSONL decoder with no
+**Hand over** reads a full sequential snapshot through the existing JSONL decoder with no
 subagent files. A local reducer collects prompts and timestamps, the latest known task list,
 Write/Edit paths, the last 15 shell calls, and six recent turns. A prompt is capped at 4,000 Unicode
 characters with a marker. User image blocks become `[picture]`. Only assistant text and fixed tool
@@ -1429,9 +1429,9 @@ The plugin retains its fallback to the default per-user installation.
 
 ### Writing in the background
 
-**Compact and open…** (session menu, palette, details pane, tab menu, the usage pop-up's offer and
+**Hand over…** (session menu, palette, details pane, tab menu, the usage pop-up's offer and
 Automatic handover's **Ask first**, which all open the same dialog) keeps its setup step: model,
-account, focus and provider consent, all checked as before. **Make handover** (or **Allow and make
+account, focus and provider consent, all checked as before. **Hand over** (or **Allow and hand over
 handover**) starts the worker and closes the dialog at once; the dialog itself, with every choice
 made in it, waits while the model writes, so the app can be used meanwhile. Several handovers can
 be written at once, one a session: asking again for a session whose handover is being written says
@@ -1788,8 +1788,8 @@ stays.
 ### Rollover: the agent chooses the moment
 
 User-facing texts call a handover that continues the same work in a fresh session a
-**Rollover** (owner, 2026-12-01: "handover" suggests passing the work to someone else); the code
-keeps its handover names. **Settings → Handovers → Rollover moment** is **At the threshold**
+**Automatic handover** (the feature was once called rollover; the UI says "handover"); the code
+keeps its handover names. **Settings → Handovers → Automatic handover moment** is **At the threshold**
 (`compact.auto.trigger: "fixed"`, the default) or **Chosen by the agent** (`"agent"`). The fixed
 mode is the rule above, unchanged. The decision for each sample is one pure function,
 `rollover::decide` in the core; the fixed mode is its threshold rule and nothing else.

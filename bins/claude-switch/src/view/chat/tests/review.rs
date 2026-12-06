@@ -202,7 +202,7 @@ fn background_queue_and_image_respect_window_vetoes_but_still_progress_or_expire
             if timeout {
                 assert_eq!(chat.writes, [b"\x1bv"]);
                 assert_eq!(chat.editor.text, "background");
-                assert!(chat.error.unwrap().contains("No image marker"));
+                assert!(chat.error.unwrap().contains("did not reach Claude Code"));
             } else {
                 assert!(chat.editor.text.is_empty());
                 assert_eq!(chat.writes.last().unwrap(), b"\r");

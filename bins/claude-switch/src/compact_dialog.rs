@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 pub const COMMAND: u32 = 913;
-pub const LABEL: &str = "Compact and open…";
+pub const LABEL: &str = "Hand over…";
 const MODEL: u32 = 10;
 /// Said in the handover window when OpenCode, which writes the summary, is not installed.
 /// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
@@ -463,7 +463,7 @@ impl Compact {
         self.message.as_ref().map(|(text, _)| text.as_str())
     }
 
-    /// Why "Make handover" cannot run now, said in the dialog beside the disabled button. `None`
+    /// Why "Hand over" cannot run now, said in the dialog beside the disabled button. `None`
     /// while the window still reads OpenCode's models, and once a model can be chosen.
     pub(crate) fn make_blocked(&self) -> Option<&'static str> {
         if self.job.is_some() || !self.models.is_empty() {
