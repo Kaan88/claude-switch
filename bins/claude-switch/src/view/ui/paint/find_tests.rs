@@ -78,7 +78,7 @@ fn the_current_match_is_scrolled_into_view_and_a_long_conversation_waits_for_the
     draw(&mut ui, &mut model, (-1.0, -1.0), now);
     assert!(ui.offset > 0.0 && ui.offset == ui.max, "the conversation follows its end");
     ui.find_open();
-    ui.find_pretend_large();
+    ui.find_small_limit(100);
     type_query(&mut ui, "counters", now);
     draw(&mut ui, &mut model, (-1.0, -1.0), now);
     assert_eq!(ui.find_matches(), 0, "typing in a long conversation waits");

@@ -287,6 +287,13 @@ impl AppState {
     fn key(&mut self, cx: &mut Cx<'_, Msg>, k: KeyPress) {
         let now = cx.now();
         let Some(name) = k.name.clone() else {
+            // A find bar with the keyboard takes the text such a key typed.
+            if self.find_focused() {
+                if let Some(text) = k.text.as_deref() {
+                    self.find_text(text);
+                }
+                return;
+            }
             // A key the toolkit has no name for may still have typed text for a program.
             if !self.chat_key(cx, &k) && self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
                 self.term_key(now, &k);

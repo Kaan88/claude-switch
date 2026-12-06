@@ -513,8 +513,11 @@ impl AppState {
 
     /// Moves to the match above or below and scrolls to it.
     pub fn find_step(&mut self, up: bool) {
-        self.find_changed();
         let chat = self.chat_find_mode();
+        // Stepping is not an edit: in Chat only a query still waiting is searched first.
+        if !chat {
+            self.find_changed();
+        }
         let Some(tab) = self.tabs.shown_mut() else { return };
         if chat && let Some(pane) = &mut tab.pane {
             pane.ui.find_step(up, std::time::Instant::now());

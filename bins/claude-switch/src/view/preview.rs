@@ -621,16 +621,18 @@ impl Preview {
             return None;
         }
         let blocks = &self.doc.blocks;
+        // The blanks between blocks, and the zero-width paragraph kept for a code header, are no text.
+        let blank = |c: char| c.is_whitespace() || c == '\u{200b}';
         let at = |offset: usize| {
             blocks.iter().rposition(|b| {
                 let t = b.text.usize();
-                t.start <= offset && offset < t.end
+                t.start <= offset && offset < t.end && !self.text().get(t).is_some_and(|text| text.chars().all(blank))
             })
         };
-        // The blanks between blocks do not belong to any: start at the first letter, end at the last.
+        // Start at the first letter and end at the last.
         let picked = self.text().get(range.clone())?;
-        let start = range.start + (picked.len() - picked.trim_start().len());
-        let end = range.end - (picked.len() - picked.trim_end().len());
+        let start = range.start + (picked.len() - picked.trim_start_matches(blank).len());
+        let end = range.end - (picked.len() - picked.trim_end_matches(blank).len());
         if start >= end {
             return None;
         }
@@ -639,7 +641,13 @@ impl Preview {
             return None;
         }
         let from = blocks[first].line;
-        let to = blocks.get(blocks[last].end as usize).map_or(u32::MAX, |next| next.line.saturating_sub(1));
+        // Up to the line before the next block that starts on a later line: the cells of a table row
+        // (one source line) are one unit, so the row is never cut short.
+        let after = blocks[last].end as usize;
+        let to = blocks
+            .get(after..)
+            .and_then(|rest| rest.iter().find(|b| b.line > blocks[last].line))
+            .map_or(u32::MAX, |next| next.line.saturating_sub(1));
         let spacer = |n: u32| self.inserted.iter().any(|s| n + 1 >= *s && n <= s + 1);
         let mut lines: Vec<&str> = Vec::new();
         for (i, line) in self.source.split_inclusive('\n').enumerate() {
@@ -1052,5 +1060,27 @@ shot.png
                 );
             });
         }
+    }
+
+    #[test]
+    fn a_copy_ending_in_a_table_cell_keeps_its_whole_row_and_a_code_header_is_no_text() {
+        let raw = "Intro\n\n| a | b |\n|---|---|\n| c | d |\n| e | f |\n\nOutro";
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let text = p.text().to_owned();
+        let from = text.find("Intro").unwrap();
+        let to = text.find('c').unwrap() + 1;
+        assert_eq!(p.copy_range(from..to), "Intro\n\n| a | b |\n|---|---|\n| c | d |");
+        let to = text.find('a').unwrap() + 1;
+        assert_eq!(p.copy_range(from..to), "Intro\n\n| a | b |\n|---|---|", "ending in the header keeps its row");
+        let (a, b) = (text.find('a').unwrap(), text.find('b').unwrap() + 1);
+        assert_eq!(p.copy_range(a..b), "| a | b |\n|---|---|", "two header cells are the row and its rule");
+        let (c, d) = (text.find('c').unwrap(), text.find('d').unwrap() + 1);
+        assert_eq!(p.copy_range(c..d), "| c | d |", "two cells of a body row are the row");
+        // A drag that starts in the header room of a code block does not take what is before it.
+        let raw = "Text\n\n```sh\necho hi\n```";
+        let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
+        let at = p.text().find(SPACER).unwrap();
+        let copied = p.copy_range(at..p.text().len());
+        assert!(!copied.contains(SPACER) && !copied.contains("Text"), "{copied:?}");
     }
 }

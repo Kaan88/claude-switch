@@ -31,7 +31,8 @@ const EDGE: f32 = 56.0;
 /// Rectangles drawn for the matches of one row at most.
 const MARKED: usize = 500;
 
-type Key = (u64, f32, f32, Palette);
+/// A layout of the rows: the number [`Ui::rows_gen`] had when they were built.
+type Key = u64;
 
 /// The find bar over the conversation and what it found.
 pub(crate) struct ConvFind {
@@ -39,10 +40,10 @@ pub(crate) struct ConvFind {
     /// The characters of each row's text, by row, for the layout `built` names.
     texts: Vec<Vec<char>>,
     built: Option<Key>,
-    /// The characters in all.
-    total: usize,
+    /// A conversation of up to this many bytes of text is searched on each key.
+    small: usize,
     /// What the matches were found for.
-    searched: Option<(String, Options, Option<Key>)>,
+    searched: Option<(String, Options, Key)>,
     /// The query or a toggle changed at this time and is not searched yet.
     edited: Option<Instant>,
     last: Option<Instant>,
@@ -59,7 +60,7 @@ impl ConvFind {
             find: Find::new(),
             texts: Vec::new(),
             built: None,
-            total: 0,
+            small: SMALL,
             searched: None,
             edited: None,
             last: None,
@@ -99,7 +100,7 @@ impl Ui {
 
     /// When a search that waits for its time may run.
     pub(crate) fn find_deadline(&self) -> Option<Instant> {
-        self.find.as_ref()?.due
+        self.find.as_ref().filter(|_| !self.find_hidden)?.due
     }
 
     /// To the match above (`up`) or below, round from either end, scrolled into view.
@@ -113,7 +114,8 @@ impl Ui {
     /// Brings the matches up to date with the query and the conversation, when they are due (or
     /// `force`), and scrolls to the match a changed query chose.
     pub(super) fn find_refresh(&mut self, now: Instant, force: bool) {
-        if self.page != Page::Conversation {
+        // Hidden (the drawer has the keyboard): nothing is searched or marked until it shows again.
+        if self.page != Page::Conversation || self.find_hidden {
             return;
         }
         let Some(c) = self.find.as_mut() else { return };
@@ -121,13 +123,14 @@ impl Ui {
             .searched
             .as_ref()
             .is_some_and(|(q, o, _)| q == c.find.field.text() && *o == c.find.options && c.edited.is_none());
-        let content_same = c.searched.as_ref().is_some_and(|(_, _, key)| *key == self.cache);
+        let content_same = c.searched.as_ref().is_some_and(|(_, _, key)| *key == self.rows_gen);
         if query_same && content_same {
             c.due = None;
             return;
         }
         let due = if !query_same {
-            if c.total <= SMALL { now } else { c.edited.unwrap_or(now) + TYPING }
+            let size: usize = self.rows.iter().filter_map(|r| r.body.as_ref()).map(|b| b.text().len()).sum();
+            if size <= c.small { now } else { c.edited.unwrap_or(now) + TYPING }
         } else {
             c.last.map_or(now, |last| last + STREAMING)
         };
@@ -138,14 +141,13 @@ impl Ui {
         c.due = None;
         let query = c.find.field.text().to_owned();
         let matcher = if query_same { c.find.compiled() } else { c.find.compile() };
-        if matcher.is_some() && c.built != self.cache {
+        if matcher.is_some() && c.built != Some(self.rows_gen) {
             c.texts = self
                 .rows
                 .iter()
                 .map(|r| r.body.as_ref().map_or_else(Vec::new, |b| b.text().chars().collect()))
                 .collect();
-            c.total = c.texts.iter().map(Vec::len).sum();
-            c.built = self.cache;
+            c.built = Some(self.rows_gen);
         }
         // The current match, to keep when only the conversation changed: its row and place in it.
         let kept = query_same
@@ -170,8 +172,13 @@ impl Ui {
                 let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
                 let first = hits.len();
                 for &(a, b) in &found {
+                    // Positions of the characters searched are the text's own; a mismatch is skipped, never indexed.
+                    let Some(&start) = starts.get(a) else { continue };
                     let end = starts.get(b + 1).copied().unwrap_or(text.len());
-                    hits.push(Hit { start: Point::new(i as u64, starts[a]), end: Point::new(i as u64, end) });
+                    hits.push(Hit { start: Point::new(i as u64, start), end: Point::new(i as u64, end) });
+                }
+                if hits.len() == first {
+                    continue;
                 }
                 by_row.insert(self.rows[i].id.clone(), (first..hits.len(), text.len()));
             }
@@ -192,7 +199,7 @@ impl Ui {
         let hits = c.find.matches().to_vec();
         c.find.install(hits, current);
         c.by_row = by_row;
-        c.searched = Some((query, c.find.options, self.cache));
+        c.searched = Some((query, c.find.options, self.rows_gen));
         c.edited = None;
         c.last = Some(now);
         if !query_same && current.is_some() {
@@ -203,6 +210,10 @@ impl Ui {
     /// Scrolls the conversation so that the current match shows, a third of the way down, unless
     /// it already shows.
     fn find_reveal(&mut self) {
+        // The matches name rows of the layout they were found in.
+        if self.find.as_ref().is_none_or(|c| c.searched.as_ref().is_none_or(|(_, _, key)| *key != self.rows_gen)) {
+            return;
+        }
         let Some(hit) = self.find.as_ref().and_then(|c| c.find.current()) else { return };
         let Some(row) = self.rows.get(hit.start.line as usize) else { return };
         let Some(body) = &row.body else { return };
@@ -233,7 +244,9 @@ impl Ui {
         let (others, current) = if pal.dark { (0.38, 0.62) } else { (0.45, 0.62) };
         let matches = c.find.matches();
         let shown = c.find.current_index();
-        for i in range.clone().take(MARKED) {
+        // The first MARKED matches of a row, and the current one wherever it is.
+        let current_late = shown.filter(|i| range.contains(i) && *i >= range.start + MARKED);
+        for i in range.clone().take(MARKED).chain(current_late) {
             let Some(hit) = matches.get(i) else { break };
             let (colour, alpha) = if shown == Some(i) { (pal.find_current, current) } else { (pal.find_mark, others) };
             for r in text.text_rects(hit.start.col..hit.end.col) {
@@ -254,15 +267,42 @@ impl Ui {
 
 #[cfg(test)]
 impl Ui {
-    /// Makes the next search behave as in a conversation too long to search on each key.
-    pub(super) fn find_pretend_large(&mut self) {
+    /// A conversation of more than `bytes` of text counts as too long to search on each key.
+    pub(super) fn find_small_limit(&mut self, bytes: usize) {
         if let Some(c) = &mut self.find {
-            c.total = SMALL + 1;
+            c.small = bytes;
         }
     }
 
     /// When the matches were last searched, and whether a search waits.
     pub(super) fn find_state(&self) -> (Option<Instant>, Option<Instant>) {
         self.find.as_ref().map_or((None, None), |c| (c.last, c.due))
+    }
+}
+
+impl Ui {
+    /// The conversation's bar is not the one in use: it is not marked or searched while hidden.
+    pub(crate) fn set_find_hidden(&mut self, hidden: bool) {
+        self.find_hidden = hidden;
+    }
+}
+
+#[cfg(test)]
+impl Ui {
+    /// Opens or closes the first tool line or group, as a click on it does: the rows are built again.
+    pub(crate) fn toggle_first_fold(&mut self) -> bool {
+        let Some(id) = self.rows.iter().find_map(|r| match r.id {
+            Id::Tool(id) | Id::Group(id) => Some(id),
+            _ => None,
+        }) else {
+            return false;
+        };
+        for set in [&mut self.expanded, &mut self.tool_expanded] {
+            if !set.remove(&id) {
+                set.insert(id);
+            }
+        }
+        self.cache = None;
+        true
     }
 }

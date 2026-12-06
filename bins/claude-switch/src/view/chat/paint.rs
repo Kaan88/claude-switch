@@ -249,6 +249,7 @@ impl AppState {
         let details_active = self.nothing_over() && !self.picture_overlay() && !self.usage.popup.open;
         let hover = self.hover;
         let mouse = self.background_pointer();
+        let find_hidden = !self.chat_find_mode();
         let diff = crate::view::look::Diff::from_ansi(&self.term_colours.0.ansi);
         let scheme = self.term_colours.0;
         let focused = window_focused
@@ -295,6 +296,7 @@ impl AppState {
         let popup = if suggestions.is_none() && !docked { chat.popup_plan(&pane.model) } else { None };
         let transcript_mouse = suggestions.as_ref().map_or(mouse, |popup| popup.pointer_behind(mouse));
         let transcript_mouse = popup.as_ref().map_or(transcript_mouse, |popup| popup.pointer_behind(transcript_mouse));
+        pane.ui.set_find_hidden(find_hidden);
         pane.ui.set_chat_reading(crate::view::Reading::from_key(&self.win_file.chat_reading));
         // A card that asks says what Claude waits for; the working line does not repeat it.
         let asking = chat.question.visible() && !chat.question.only_denials();
