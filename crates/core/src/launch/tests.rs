@@ -93,7 +93,7 @@ fn a_copy_forks_the_session_also_while_it_runs_but_needs_a_login() {
     let history = std::fs::read_to_string(roots.appdata.join("claude-switch").join("history.json")).unwrap();
     assert_eq!(history.matches(ID).count(), 1);
     std::fs::remove_file(config.accounts[1].cli_dir.join(".credentials.json")).unwrap();
-    assert_eq!(fork(&roots, &config, &s, "work", COPY), Err(Refusal::NotLoggedIn("Work".into())));
+    assert_eq!(fork(&roots, &config, &s, "work", COPY), Err(Refusal::NotLoggedIn("Work".into(), "work".into())));
     assert!(matches!(fork(&roots, &config, &s, "nobody", COPY), Err(Refusal::NoSuchAccount(_))));
 }
 
@@ -297,7 +297,10 @@ fn a_gone_folder_resumes_in_the_home_folder_and_a_missing_login_is_refused() {
     assert_eq!(resume(&roots, &config, &s, "main", App::Cli, &[]).unwrap().cwd, Some(roots.home.clone()));
     assert!(matches!(resume(&roots, &config, &s, "nobody", App::Cli, &[]), Err(Refusal::NoSuchAccount(_))));
     config.accounts.push(crate::util::testing::further(&roots, "new", "New"));
-    assert_eq!(resume(&roots, &config, &s, "new", App::Cli, &[]), Err(Refusal::NotLoggedIn("New".into())));
+    assert_eq!(
+        resume(&roots, &config, &s, "new", App::Cli, &[]),
+        Err(Refusal::NotLoggedIn("New".into(), "new".into()))
+    );
 }
 
 /// A further account's desktop app does not use its CLI, so the CLI's sign-in is not asked for; the
@@ -309,11 +312,17 @@ fn a_further_accounts_desktop_resume_does_not_need_its_cli_signed_in() {
     let (roots, config) = setup(&t);
     let s = session(&t.0);
     std::fs::remove_file(config.accounts[1].cli_dir.join(".credentials.json")).unwrap();
-    assert_eq!(resume(&roots, &config, &s, "work", App::Cli, &[]), Err(Refusal::NotLoggedIn("Work".into())));
+    assert_eq!(
+        resume(&roots, &config, &s, "work", App::Cli, &[]),
+        Err(Refusal::NotLoggedIn("Work".into(), "work".into()))
+    );
     let desktop = resume(&roots, &config, &s, "work", App::Desktop, &[]).unwrap();
     assert!(is_desktop_request(&desktop));
     std::fs::remove_file(config.accounts[0].cli_dir.join(".credentials.json")).unwrap();
-    assert_eq!(resume(&roots, &config, &s, "main", App::Desktop, &[]), Err(Refusal::NotLoggedIn("Main".into())));
+    assert_eq!(
+        resume(&roots, &config, &s, "main", App::Desktop, &[]),
+        Err(Refusal::NotLoggedIn("Main".into(), "main".into()))
+    );
 }
 
 #[test]

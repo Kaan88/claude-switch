@@ -117,7 +117,7 @@ impl AppState {
         let account = tab.account.as_deref().and_then(|slug| claude_switch_core::account(&self.config, slug).ok());
         let dir = account.map_or_else(|| primary.clone(), |a| a.cli_dir.clone());
         let Some(cwd) = tab.pane.as_ref().map(|pane| pane.cwd.clone()) else { return false };
-        super::commands::handover_plugin_installed(Some(&dir), Some(&primary), &cwd)
+        super::commands::handover_plugin_installed_cached(Some(&dir), Some(&primary), &cwd)
     }
 }
 

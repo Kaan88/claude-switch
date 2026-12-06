@@ -235,6 +235,8 @@ impl Picker {
                 .name("chat-commands".into())
                 .spawn(move || {
                     let _ = tx.send(discover(account.as_deref(), primary.as_deref(), &cwd));
+                    // Off the window's thread: the Handover chip's next click reads this answer.
+                    handover_plugin_installed(account.as_deref(), primary.as_deref(), &cwd);
                 })
                 .is_ok()
             {
@@ -475,6 +477,47 @@ pub(super) const HANDOVER_COMMAND: &str = "switch-handover:switch-compact";
 /// off in the account's `settings.json` (`enabledPlugins`). The installer ships only Switch
 /// itself, so without it the chip opens Switch's own dialog.
 pub(crate) fn handover_plugin_installed(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> bool {
+    let found = plugin_installed_now(account, primary, cwd);
+    if let Some(account) = account {
+        remember_plugin(account, cwd, found, std::time::Instant::now());
+    }
+    found
+}
+
+/// [`handover_plugin_installed`] for a click on the window's thread: the answer of the last
+/// look at that account and folder (by the command picker's discovery thread, or an earlier
+/// click) while it is younger than [`PLUGIN_FRESH`]; only then is the walk done again (review L6).
+/// Only "installed" is trusted so: a plugin installed a moment ago counts at once, and without
+/// it the click opens a dialog anyway.
+pub(crate) fn handover_plugin_installed_cached(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> bool {
+    let now = std::time::Instant::now();
+    if let Some(account) = account
+        && remembered_plugin(account, cwd, now) == Some(true)
+    {
+        return true;
+    }
+    handover_plugin_installed(account, primary, cwd)
+}
+
+/// How long a look at the Handover plugin stands for clicks.
+const PLUGIN_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+type PluginLooks = std::collections::HashMap<(PathBuf, PathBuf), (std::time::Instant, bool)>;
+static PLUGIN_LOOKS: std::sync::LazyLock<std::sync::Mutex<PluginLooks>> = std::sync::LazyLock::new(Default::default);
+
+fn remember_plugin(account: &Path, cwd: &Path, found: bool, now: std::time::Instant) {
+    let mut looks = PLUGIN_LOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    looks.retain(|_, (at, _)| now.saturating_duration_since(*at) < PLUGIN_FRESH);
+    looks.insert((account.to_owned(), cwd.to_owned()), (now, found));
+}
+
+fn remembered_plugin(account: &Path, cwd: &Path, now: std::time::Instant) -> Option<bool> {
+    let looks = PLUGIN_LOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (at, found) = looks.get(&(account.to_owned(), cwd.to_owned()))?;
+    (now.saturating_duration_since(*at) < PLUGIN_FRESH).then_some(*found)
+}
+
+fn plugin_installed_now(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> bool {
     let Some(account) = account.filter(|p| plain_root(p)) else { return false };
     let disabled = read_json(&account.join("settings.json")).is_some_and(|settings| {
         settings["enabledPlugins"].as_object().is_some_and(|plugins| {
@@ -812,5 +855,13 @@ Body",
             .unwrap();
         assert!(!has(), "switched off");
         assert!(!handover_plugin_installed(None, None, &cwd));
+        // A click reads the last look while it is fresh, without walking the folders again.
+        assert!(!handover_plugin_installed_cached(Some(&account), None, &cwd));
+        fs::remove_file(account.join("settings.json")).unwrap();
+        assert!(handover_plugin_installed_cached(Some(&account), None, &cwd), "missing is looked at again");
+        fs::write(account.join("settings.json"), r#"{"enabledPlugins":{"switch-handover@claude-switch":false}}"#)
+            .unwrap();
+        assert!(handover_plugin_installed_cached(Some(&account), None, &cwd), "installed: the remembered answer");
+        assert!(!has(), "a full look updates it");
     }
 }

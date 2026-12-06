@@ -402,4 +402,14 @@ fn the_newest_agent_setting_wins_in_a_large_transcript() {
     let file = transcript(&dir.0, "big", &lines);
     assert!(std::fs::metadata(&file).unwrap().len() > 3 * CHUNK);
     assert_eq!(agent_setting(&file).as_deref(), Some("new"));
+    // Grown: only the new end is read, and a newer record there wins; none keeps the known one.
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(f, "{}", filler[0]).unwrap();
+    assert_eq!(agent_setting(&file).as_deref(), Some("new"));
+    writeln!(f, "{}", setting("newer")).unwrap();
+    assert_eq!(agent_setting(&file).as_deref(), Some("newer"));
+    // Rewritten shorter: read again from the end.
+    let file = transcript(&dir.0, "big", &[setting("short")]);
+    assert_eq!(agent_setting(&file).as_deref(), Some("short"));
 }

@@ -49,6 +49,9 @@ impl App for AppState {
         };
         crate::keytrace::begin(what, key);
         self.handle_event(cx, event);
+        if self.release_held_open(cx.now()) {
+            cx.request_redraw_all();
+        }
         crate::keytrace::end();
     }
 
@@ -549,7 +552,7 @@ impl AppState {
                 cx.request_redraw_all();
             }
             Msg::OpenSettled(intent) => {
-                self.reopen(cx.now(), intent, true);
+                self.open_settled(cx.now(), intent);
                 cx.request_redraw_all();
             }
             Msg::BranchWritten(job, written) => {

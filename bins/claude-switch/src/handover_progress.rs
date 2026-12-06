@@ -67,6 +67,9 @@ pub(crate) struct Card {
 pub(crate) struct Retry {
     pub names: (String, String),
     pub basis: u64,
+    /// The session's transcript as it stood when the handover stopped: Try again is refused once
+    /// conversation was added since (review L2), not only a newer prompt.
+    pub transcript: Option<(std::path::PathBuf, crate::auto_handover::Stamp)>,
 }
 
 impl Card {
@@ -164,6 +167,15 @@ impl AppState {
         let source = card.source.clone();
         // One handover a session at a time: a written or failed one in the background opens instead.
         if self.background_handover_of(&source, Instant::now()) {
+            return;
+        }
+        if let Some((file, at)) = &retry.transcript
+            && crate::auto_handover::coverage(file, *at) == crate::auto_handover::Cover::Changed
+        {
+            self.warn(
+                "Could not try again",
+                "The session went on after this handover stopped, so the handover no longer covers it. Make a new handover.".into(),
+            );
             return;
         }
         let Some(session) = self.by_id.get(&source).and_then(|&i| self.sessions.get(i)).cloned() else {

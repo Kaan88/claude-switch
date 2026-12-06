@@ -182,6 +182,9 @@ pub struct AppState {
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
     /// The opening being started, and whether the running check already settled for it.
     pub(crate) opening: Option<(crate::actions::OpenIntent, bool)>,
+    /// An opening to try again once the running check settled, held while something is over
+    /// the window (a dialog, a menu): it goes on once nothing is (review L3).
+    pub(crate) held_open: std::collections::VecDeque<crate::actions::OpenIntent>,
     /// The session whose opening is being tried again after the running check settled.
     pub(crate) settled_for: Option<String>,
     /// The folder the user chose for the next opening of this session whose folder is gone:
@@ -356,6 +359,7 @@ impl AppState {
             check_again: None,
             gone_folder_choice: None,
             opening: None,
+            held_open: Default::default(),
             settled_for: None,
             tokens,
             high_contrast,

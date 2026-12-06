@@ -175,6 +175,10 @@ fn add_with_claim(
         let _ = crate::share::apply(roots, &account);
     } else {
         config.settings_share.set_separate(&account.slug, true);
+        // Its own settings get the updater key when Switch manages updates (review M2); a file
+        // that cannot be written does not stop the add, and the Updates screen says "Off in n of m".
+        let before = crate::settings_sync::updater::state(config);
+        let _ = crate::settings_sync::updater::follow_for_new(roots, &before, &account);
     }
     config.accounts.push(account.clone());
     Ok(account)
@@ -353,6 +357,25 @@ mod tests {
         assert_eq!(config.accounts.len(), 3);
         let projects = crate::share::status(&roots, &a).into_iter().find(|s| s.name == "projects").unwrap();
         assert_eq!(projects.state, crate::share::LinkState::Linked);
+    }
+
+    #[test]
+    fn an_account_kept_separate_gets_the_updater_key_when_switch_manages_updates() {
+        let t = TempDir::new("acc-separate-updater");
+        let roots = t.roots();
+        put(&roots.primary_cli_dir().join("settings.json"), r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#);
+        let mut config = crate::config::load(&roots);
+        let a = add_sharing(&roots, &mut config, "Own", false).unwrap();
+        let v = crate::util::read_json(&a.cli_dir.join("settings.json")).unwrap();
+        assert_eq!(v, serde_json::json!({"env": {"DISABLE_AUTOUPDATER": "1"}}), "only the key");
+        assert!(crate::settings_sync::updater::state(&config).all_off());
+        // Updates left to Claude Code: nothing is written.
+        let t = TempDir::new("acc-separate-updater-on");
+        let roots = t.roots();
+        put(&roots.primary_cli_dir().join("settings.json"), r#"{"model":"opus"}"#);
+        let mut config = crate::config::load(&roots);
+        let a = add_sharing(&roots, &mut config, "Own", false).unwrap();
+        assert!(!a.cli_dir.join("settings.json").exists());
     }
 
     #[test]

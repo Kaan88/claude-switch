@@ -637,6 +637,9 @@ impl AppState {
         let cancelled = given == crate::handover_progress::CANCELLED;
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
+            // An automatic one the user cancelled is watched again, asking first, but only once
+            // the context has grown (`rollover::REGROW`): not at once (review M1).
+            None if cancelled && automatic => self.auto_rearm_after_cancel(tab, &job.from_session),
             None if cancelled => {}
             None => self.auto_ask_again(tab, &job.from_session),
         }
@@ -692,6 +695,17 @@ impl AppState {
         .then(|| crate::handover_progress::Retry {
             names: (job.from_name.clone(), job.name.clone()),
             basis: job.basis,
+            transcript: self
+                .by_id
+                .get(&job.from_session)
+                .and_then(|&i| self.sessions.get(i))
+                .map(|s| s.file.clone())
+                .or_else(|| {
+                    let pane = self.tabs.get(tab)?.pane.as_ref()?;
+                    let file = pane.verified_transcript()?;
+                    (pane.pinned_id() == Some(job.from_session.as_str())).then(|| file.to_owned())
+                })
+                .and_then(|file| crate::auto_handover::stamp(&file).map(|at| (file, at))),
         });
         if !job.prompt.is_empty() && may_have_cleared && given != TAB_CLOSED {
             match self.offer_after_clear(tab, job) {
@@ -717,7 +731,12 @@ impl AppState {
             t.handover_card = Some(card);
         }
         if cancelled {
-            self.toast("Handover cancelled. Nothing was cleared.".into(), Instant::now());
+            let text = if automatic {
+                "Handover cancelled. Nothing was cleared. Switch will ask again later, once the context has grown."
+            } else {
+                "Handover cancelled. Nothing was cleared."
+            };
+            self.toast(text.into(), Instant::now());
             return;
         }
         let title = self.not_continued_title(tab, &job_name);

@@ -98,6 +98,10 @@ pub struct TabAuto {
     /// The last automatic in-place handover of this session stopped only because the tab showed
     /// its terminal: the next one waits until the tab shows the Chat view again.
     pub(crate) chat_off: Option<String>,
+    /// The user cancelled an automatic handover of this session: it is watched again, asking
+    /// first, once its context grew [`rollover::REGROW`] past the first sample after (the base,
+    /// `None` until seen).
+    pub(crate) regrow: Option<(String, Option<u64>)>,
     /// The summary of an automatic in-place handover that stopped before `/clear` only for what
     /// its tab behind showed, saved: the next try continues with it while the session's transcript
     /// is still as it saw it, instead of paying for another.
@@ -697,7 +701,51 @@ enum BackgroundGate {
     Paused(&'static str),
 }
 
+/// The context a cancelled automatic handover waits for: [`rollover::REGROW`] above `base`, but
+/// never past halfway from the threshold `at` to the window, so it is always reached before the
+/// window is full (review of M1).
+fn regrow_level(base: u64, window: u64, at: u64) -> u64 {
+    let cap = at.max(at + window.saturating_sub(at) / 2);
+    base.saturating_add(rollover::REGROW).min(cap)
+}
+
 impl TabAuto {
+    /// Whether a sample of `session` at `context` may be decided on: always, unless an automatic
+    /// handover of it was cancelled and the context has not yet reached [`regrow_level`] above
+    /// the lowest sample since the cancel (the base; review M1). The gate goes once passed, or
+    /// when the context fell well below the base (compacted): the normal threshold applies then.
+    pub(crate) fn regrown(&mut self, session: &str, context: u64, (window, at): (u64, u64)) -> bool {
+        let Some((of, base)) = &mut self.regrow else { return true };
+        if !of.eq_ignore_ascii_case(session) {
+            self.regrow = None;
+            return true;
+        }
+        let base = base.get_or_insert(context);
+        if context.saturating_add(rollover::REGROW) < *base {
+            self.regrow = None;
+            return true;
+        }
+        *base = (*base).min(context);
+        if context >= regrow_level(*base, window, at) {
+            self.regrow = None;
+            return true;
+        }
+        false
+    }
+
+    /// [`Self::regrown`] without changing anything, for the goal's checks: true while the
+    /// watcher would skip this sample (the tab is not about to hand over then).
+    pub(crate) fn held_by_regrow(&self, session: &str, context: u64, (window, at): (u64, u64)) -> bool {
+        match &self.regrow {
+            Some((of, base)) if of.eq_ignore_ascii_case(session) => match base {
+                None => true,
+                Some(base) if context.saturating_add(rollover::REGROW) < *base => false,
+                Some(base) => context < regrow_level((*base).min(context), window, at),
+            },
+            _ => false,
+        }
+    }
+
     fn receive_note(&mut self, sample: &Sample, note: Option<String>, now: Instant) {
         self.note = Some(Note::received(self.note.as_ref(), sample, note, now));
         self.note_turn = sample.turn;
@@ -1723,6 +1771,9 @@ impl AppState {
                         if Some(sampled) == old {
                             return None;
                         }
+                        // Here, off the window's thread, so the handover dialog's look at the
+                        // session's agent reads only what was added since (review M4).
+                        let _ = claude_switch_core::sessions::agent_setting(&file);
                         let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
                             if prefs.trigger == rollover::Mode::Agent {
                                 read_answer(&file, floor)?
@@ -1887,7 +1938,9 @@ impl AppState {
             return false;
         }
         let limits = self.cached_limits(tab, model);
-        context >= point(model, context, &limits, self.config.compact.auto_percent).1
+        let points = point(model, context, &limits, self.config.compact.auto_percent);
+        // A cancelled one is not looked at until the context grew: not about to hand over.
+        context >= points.1 && !tab.resume_id.as_deref().is_some_and(|s| tab.auto.held_by_regrow(s, context, points))
     }
 
     /// Whether the main session's latest ended turn (`answer`, with its transcript offset) carries
@@ -1917,6 +1970,9 @@ impl AppState {
         }
         let limits = self.cached_limits(tab, model);
         let (window, at) = point(model, context, &limits, self.config.compact.auto_percent);
+        if tab.auto.held_by_regrow(session, context, (window, at)) {
+            return false; // The watcher skips this sample after a cancel (review of M1).
+        }
         let band = rollover::band(window, at);
         // A window too small for the band runs the fixed rule: no marker counts there.
         band.has_room() && context >= band.open
@@ -1973,6 +2029,10 @@ impl AppState {
             toasts.extend(small_window_notice(tab, self.config.compact.trigger, &band));
             if agent {
                 tab.auto.chain.observe(&sample.session, sample.context);
+            }
+            let points = point(sample.model.as_deref(), sample.context, &limits, self.config.compact.auto_percent);
+            if !tab.auto.regrown(&sample.session, sample.context, points) {
+                continue;
             }
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
                 tab.drop_rollover_note(now);
@@ -2276,6 +2336,8 @@ impl AppState {
             if data.basis() != sampled.1 || stamp(&file) != Some(sampled) {
                 return Ok(None);
             }
+            // Read here, off the window's thread: the new tab's agent is then known (review M4).
+            let _ = claude_switch_core::sessions::agent_setting(&file);
             let focus = data.chosen_focus(&prefs).1;
             crate::compact_runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled())
                 .map(|text| Some((text, data.basis())))
@@ -2381,6 +2443,15 @@ impl AppState {
         let text = format!("{why} Compaction stays off in this tab, so Switch asks with the handover dialog instead.");
         self.stop_handover_card(tab, &text);
         self.warn("Automatic handover failed", text);
+    }
+
+    /// The user cancelled an automatic handover of `session`: watch it again, asking first, but
+    /// only once its context has grown (`TabAuto::regrown`), so the dialog does not pop at once.
+    pub(crate) fn auto_rearm_after_cancel(&mut self, tab: u64, session: &str) {
+        self.auto_ask_again(tab, session);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.auto.regrow = Some((session.to_owned(), None));
+        }
     }
 
     /// Watch `session` in `tab` again, asking first.
@@ -2807,6 +2878,62 @@ mod tests {
         assert!(notice(&st, old));
         // A JSON tab runs through its program link, as these tabs do: it is told the same way.
         assert!(st.tabs.get(old).unwrap().term.program.is_some());
+    }
+
+    #[test]
+    fn a_cancelled_automatic_handover_waits_for_the_context_to_grow() {
+        let big = (1_000_000, 800_000);
+        let mut auto = TabAuto { regrow: Some(("s".into(), None)), ..Default::default() };
+        assert!(auto.held_by_regrow("s", 150_000, big), "just cancelled");
+        assert!(!auto.regrown("s", 150_000, big), "the first sample sets the base");
+        assert!(!auto.regrown("S", 150_000 + rollover::REGROW - 1, big));
+        assert!(auto.held_by_regrow("s", 150_000 + rollover::REGROW - 1, big));
+        assert!(auto.regrown("s", 150_000 + rollover::REGROW, big), "grown: decided on again");
+        assert!(auto.regrow.is_none() && auto.regrown("s", 1, big));
+        let mut auto = TabAuto { regrow: Some(("s".into(), Some(10))), ..Default::default() };
+        assert!(auto.regrown("other", 10, big), "another session is not held");
+        // A small window near its threshold: the level stays below the window.
+        let small = (200_000, 190_000);
+        let mut auto = TabAuto { regrow: Some(("s".into(), None)), ..Default::default() };
+        assert!(!auto.regrown("s", 190_000, small));
+        assert!(auto.regrown("s", 195_000, small), "reached before the window is full");
+        // Compacted after the cancel: the normal threshold applies again.
+        let mut auto = TabAuto { regrow: Some(("s".into(), Some(400_000))), ..Default::default() };
+        assert!(!auto.held_by_regrow("s", 50_000, big));
+        assert!(auto.regrown("s", 50_000, big) && auto.regrow.is_none());
+    }
+
+    #[test]
+    fn a_tab_held_after_a_cancel_is_not_about_to_hand_over_in_either_mode() {
+        use crate::{tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.config.compact.auto_percent = Some(60);
+        let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: Some("main".into()) };
+        let tab = st.tabs.open(new, Term::empty((8, 4)));
+        {
+            let t = st.tabs.get_mut(tab).unwrap();
+            t.auto.managed = true;
+            t.resume_id = Some("s".into());
+        }
+        let model = None; // A 200K window: the threshold at 120K, room for the band.
+        let context = 125_000;
+        let text = format!("Step 3 is next; the tests pass so far.\n{}", rollover::MARKER);
+        let answer = Some((u64::MAX, text.as_str()));
+        for mode in [rollover::Mode::Fixed, rollover::Mode::Agent] {
+            st.config.compact.trigger = mode;
+            st.tabs.get_mut(tab).unwrap().auto.regrow = None;
+            let t = st.tabs.get(tab).unwrap();
+            let before =
+                (st.auto_handover_reached(t, context, model), st.auto_rollover_marked(t, context, model, answer));
+            st.tabs.get_mut(tab).unwrap().auto.regrow = Some(("s".into(), Some(context)));
+            let t = st.tabs.get(tab).unwrap();
+            assert!(!st.auto_handover_reached(t, context, model), "{mode:?}: held, not reached");
+            assert!(!st.auto_rollover_marked(t, context, model, answer), "{mode:?}: held, no marker counts");
+            assert!(before.0, "{mode:?}: reached without the gate");
+            if mode == rollover::Mode::Agent {
+                assert!(before.1, "agent: the marker counts without the gate");
+            }
+        }
     }
 
     #[test]

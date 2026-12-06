@@ -131,6 +131,16 @@ pub fn set(roots: &Roots, config: &Config, off: bool) -> Result<Written, Refusal
     Ok(out)
 }
 
+/// A new account that keeps its own settings, added while the updater is off in every account
+/// (Switch manages Claude Code's updates): the key is written into it too, as [`set`] would, so
+/// it cannot update the shared `claude.exe` by itself. False when nothing was written.
+pub(crate) fn follow_for_new(roots: &Roots, before: &State, account: &Account) -> Result<bool, String> {
+    if !before.all_off() {
+        return Ok(false);
+    }
+    edit(roots, account, true)
+}
+
 /// Sets or removes the one key in one account's file; false when it already said it.
 fn edit(roots: &Roots, account: &Account, off: bool) -> Result<bool, String> {
     let file = account.cli_dir.join("settings.json");
