@@ -125,6 +125,7 @@ pub fn config() -> Config {
         compact: Default::default(),
         meaning: Default::default(),
         updates: Default::default(),
+        welcome_seen: true,
     }
 }
 

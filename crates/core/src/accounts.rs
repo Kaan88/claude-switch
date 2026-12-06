@@ -105,24 +105,38 @@ fn account_folders(roots: &Roots) -> Result<Vec<String>, Refusal> {
         .collect())
 }
 
+/// The checks [`add`] makes on a name before anything is made, for asking questions first.
+pub fn check_name(name: &str) -> Result<(), Refusal> {
+    if name.trim().is_empty() {
+        return Err(Refusal::Invalid("An account needs a name.".into()));
+    }
+    Ok(())
+}
+
 /// Adds an account: makes its slug (one that no account and no folder under `<accounts_dir>` has, so
 /// a removed account's login is never picked up again), picks the next colour of a fixed list, creates
 /// `<accounts_dir>/<slug>/cli` and `…/desktop`, sets up the shared links ([`crate::share::apply`]) and
 /// pushes it onto `config.accounts`. Does not save the config. An empty name is [`Refusal::Invalid`].
 pub fn add(roots: &Roots, config: &mut Config, name: &str) -> Result<Account, Refusal> {
-    add_with_claim(roots, config, name, |path| std::fs::create_dir(path))
+    add_sharing(roots, config, name, true)
+}
+
+/// As [`add`], with the owner's answer to "share with the first account?": with `share` false the
+/// account is kept separate ([`crate::settings_sync::Share::set_separate`]): nothing is linked and
+/// its settings are never synced, until the owner changes it in Accounts.
+pub fn add_sharing(roots: &Roots, config: &mut Config, name: &str, share: bool) -> Result<Account, Refusal> {
+    add_with_claim(roots, config, name, share, |path| std::fs::create_dir(path))
 }
 
 fn add_with_claim(
     roots: &Roots,
     config: &mut Config,
     name: &str,
+    share: bool,
     claim: impl Fn(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<Account, Refusal> {
+    check_name(name)?;
     let name = name.trim();
-    if name.is_empty() {
-        return Err(Refusal::Invalid("An account needs a name.".into()));
-    }
     let folders = account_folders(roots)?;
     let taken: Vec<&str> = config
         .accounts
@@ -155,8 +169,13 @@ fn add_with_claim(
     for dir in [&account.cli_dir, &account.desktop_dir] {
         std::fs::create_dir(dir).map_err(|e| io_refusal("create the folder", dir, &e))?;
     }
-    // A link that cannot be made now is tried again before every launch; it does not stop the add.
-    let _ = crate::share::apply(roots, &account);
+    if share {
+        config.settings_share.set_separate(&account.slug, false);
+        // A link that cannot be made now is tried again before every launch; it does not stop the add.
+        let _ = crate::share::apply(roots, &account);
+    } else {
+        config.settings_share.set_separate(&account.slug, true);
+    }
     config.accounts.push(account.clone());
     Ok(account)
 }
@@ -186,6 +205,9 @@ pub fn remove(config: &mut Config, slug: &str) -> Result<(), Refusal> {
     if config.current == slug {
         config.current = config.accounts.first().map_or_else(|| "main".to_string(), |a| a.slug.clone());
     }
+    // A later account given the same slug must not inherit these choices.
+    config.settings_share.separate.retain(|s| s != slug);
+    config.settings_share.off.retain(|s| s != slug);
     if config.workers == WorkersUse::Account(slug.to_string()) {
         config.workers = WorkersUse::Same;
     }
@@ -334,6 +356,46 @@ mod tests {
     }
 
     #[test]
+    fn an_account_kept_separate_gets_no_links_and_no_sync_until_it_shares() {
+        let t = TempDir::new("acc-separate");
+        let roots = t.roots();
+        std::fs::create_dir_all(roots.primary_cli_dir().join("projects")).unwrap();
+        put(&roots.primary_cli_dir().join("settings.json"), r#"{"model":"opus"}"#);
+        let mut config = crate::config::load(&roots);
+        let a = add_sharing(&roots, &mut config, "Own", false).unwrap();
+        assert!(config.settings_share.is_separate(&a.slug));
+        assert!(!config.settings_share.shares(&a.slug));
+        crate::config::save(&roots, &config).unwrap();
+        let config = crate::config::load(&roots);
+        assert!(config.settings_share.is_separate(&a.slug), "the choice is kept");
+        let linked = |config: &Config| {
+            crate::share::status(&roots, config.accounts.iter().find(|x| x.slug == a.slug).unwrap())
+                .into_iter()
+                .any(|s| s.state == crate::share::LinkState::Linked)
+        };
+        assert!(!linked(&config));
+        // A launch neither links nor syncs it.
+        crate::launch::new_session(&roots, &config, &a.slug, crate::App::Cli, &roots.home).unwrap();
+        let _ = crate::settings_sync::sync(&roots, &config, &config.settings_share);
+        assert!(!linked(&config));
+        assert!(!a.cli_dir.join("settings.json").exists());
+        // Changed in Accounts: it shares again, and the next launch links it.
+        let mut config = config;
+        config.settings_share.set_separate(&a.slug, false);
+        assert!(config.settings_share.shares(&a.slug));
+        crate::launch::new_session(&roots, &config, &a.slug, crate::App::Cli, &roots.home).unwrap();
+        assert!(linked(&config));
+        // Removed, its slug carries no choice to a later account.
+        config.settings_share.set_separate(&a.slug, true);
+        config.settings_share.off.push(a.slug.clone());
+        remove(&mut config, &a.slug).unwrap();
+        assert!(config.settings_share.separate.is_empty() && config.settings_share.off.is_empty());
+        let share = crate::settings_sync::Share::read(&serde_json::json!({"master": "x", "separate": ["x"]}));
+        assert_eq!(share.master, "main", "a separate account is never the master");
+        assert!(!share.shares("x"));
+    }
+
+    #[test]
     fn account_slug_claim_skips_occupied_entries_not_in_the_folder_listing() {
         let t = TempDir::new("acc-claim");
         let roots = t.roots();
@@ -351,7 +413,7 @@ mod tests {
         let barrier = std::sync::Barrier::new(2);
         let add = || {
             let mut config = crate::config::load(&roots);
-            add_with_claim(&roots, &mut config, "Work", |path| {
+            add_with_claim(&roots, &mut config, "Work", true, |path| {
                 if path.ends_with("work") {
                     barrier.wait();
                 }

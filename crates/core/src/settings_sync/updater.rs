@@ -179,7 +179,7 @@ mod tests {
         let t = TempDir::new("updater-off");
         let roots = t.roots();
         let mut config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
-        config.settings_share = Share { master: "main".into(), off: vec!["home".into()] };
+        config.settings_share = Share { master: "main".into(), off: vec!["home".into()], separate: Vec::new() };
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
         let shared = r#"{"model":"opus","autoUpdatesChannel":"latest","env":{"FOO":"bar"}}"#;
         put(&settings(main), shared);
@@ -227,7 +227,8 @@ mod tests {
         let t = TempDir::new("updater-bad");
         let roots = t.roots();
         let mut config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
-        config.settings_share = Share { master: "main".into(), off: vec!["work".into(), "home".into()] };
+        config.settings_share =
+            Share { master: "main".into(), off: vec!["work".into(), "home".into()], separate: Vec::new() };
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
         put(&settings(work), "{ broken");
         put(&settings(home), r#"{"env":"not an object"}"#);

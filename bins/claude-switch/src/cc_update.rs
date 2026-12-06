@@ -43,6 +43,8 @@ const SKIP: u32 = 77;
 pub const PUT_BACK: u32 = 0x4600_0001;
 /// The info bar's button that copies the install line.
 pub const COPY_INSTALL: u32 = 0x4600_0002;
+/// The PowerShell line that installs Claude Code.
+pub const INSTALL_LINE: &str = install::REINSTALL;
 
 /// A notice of the update, shown in the info bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,7 +411,8 @@ impl AppState {
     /// once what was over the window has closed (a dialog closes only on such an event, so
     /// nothing polls for it). Nothing but a flag is looked at when none waits.
     pub(crate) fn cc_after_event(&mut self, now: Instant) -> bool {
-        self.cc_update.new_session_after && self.cc_after_check(now)
+        // The welcome of a first start comes before a New session asked for meanwhile.
+        self.welcome_on_first_start() || (self.cc_update.new_session_after && self.cc_after_check(now))
     }
 
     fn cc_bar_seconds(&self, now: Instant) -> Option<u64> {

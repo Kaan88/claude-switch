@@ -59,6 +59,14 @@ pub struct ActivityUpdate {
 }
 
 impl Source {
+    /// The real folders; `None` in the demo.
+    pub fn roots(&self) -> Option<&claude_switch_core::Roots> {
+        match self {
+            Source::Real(roots) => Some(roots),
+            Source::Demo => None,
+        }
+    }
+
     pub fn is_demo(&self) -> bool {
         matches!(self, Source::Demo)
     }
@@ -252,10 +260,15 @@ impl Source {
         }
     }
 
-    pub fn add_account(&self, c: &mut Config, name: &str) -> Result<Account, Refusal> {
+    /// Adds an account; with `share` false it is kept separate (no links, no settings sync).
+    pub fn add_account(&self, c: &mut Config, name: &str, share: bool) -> Result<Account, Refusal> {
         match self {
-            Source::Real(roots) => accounts::add(roots, c, name),
-            Source::Demo => demo::add_account(c, name),
+            Source::Real(roots) => accounts::add_sharing(roots, c, name, share),
+            Source::Demo => demo::add_account(c, name).inspect(|a| {
+                if !share {
+                    c.settings_share.set_separate(&a.slug, true);
+                }
+            }),
         }
     }
 

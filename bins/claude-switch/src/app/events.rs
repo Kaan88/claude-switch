@@ -469,6 +469,7 @@ impl AppState {
                     | self.take_workers()
                     | self.take_usage_jobs(cx.now())
                     | self.take_desktop_job(cx.now())
+                    | self.take_welcome_job()
                     | self.take_compact_jobs()
                     | self.take_background_handovers()
                     | self.autosave_collect(cx.now())

@@ -231,7 +231,7 @@ fn launch_never_seeds_an_account_with_sharing_off() {
 #[test]
 fn launch_seeds_only_the_elected_servers_even_when_main_is_private() {
     let mut r = Rig::new();
-    r.cfg.settings_share = Share { master: "work".into(), off: vec!["main".into()] };
+    r.cfg.settings_share = Share { master: "work".into(), off: vec!["main".into()], separate: Vec::new() };
     put(&r.path(0, true), r#"{"mcpServers":{"private":{}}}"#);
     put(&r.path(1, true), "\u{feff}{\"mcpServers\":{\"shared\":{}},\"oauthAccount\":{\"local\":1}}");
     std::fs::remove_file(r.path(2, true)).unwrap();

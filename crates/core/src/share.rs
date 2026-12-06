@@ -232,9 +232,16 @@ pub fn apply(roots: &Roots, account: &Account) -> Result<Vec<ShareState>, Refusa
     }
 }
 
-pub(crate) fn prepare_cli(roots: &Roots, account: &Account, session: Option<&crate::Session>) -> Result<(), Refusal> {
+/// Before a launch: makes the account's missing links and checks the session's transcript is
+/// reachable. An account kept `separate` gets no links; it uses its own folders as they are.
+pub(crate) fn prepare_cli(
+    roots: &Roots,
+    account: &Account,
+    session: Option<&crate::Session>,
+    separate: bool,
+) -> Result<(), Refusal> {
     let projects = account.cli_dir.join("projects");
-    if account.primary {
+    if account.primary || separate {
         return check_transcript(&projects, account, session);
     }
     let primary = roots.primary_cli_dir().join("projects");

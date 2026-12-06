@@ -79,6 +79,8 @@ pub const SPLIT_RIGHT: u32 = 244;
 pub const SPLIT_DOWN: u32 = 245;
 pub const CLOSE_PANE: u32 = 246;
 pub const NEXT_PANE: u32 = 247;
+/// The welcome screen (`welcome`), from the "⋯" menu and the palette.
+pub const WELCOME: u32 = 248;
 
 /// The confirmation before a session the desktop app still lists is opened in the CLI.
 pub const DESKTOP_WARNING: &str =
@@ -159,6 +161,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(ACCOUNTS, "app.accounts", "Accounts…"),
     Command::new(SETTINGS, "app.settings", "Settings…"),
     Command::new(ABOUT, "app.about", "About"),
+    Command::new(WELCOME, "app.welcome", "Welcome…"),
     Command::new(ARCHIVE_OLD, "session.archive_old", "Archive older sessions…"),
 ];
 
@@ -228,6 +231,7 @@ impl AppState {
             ACCOUNTS => self.dialog = Some(dialogs::accounts(self, now)),
             SETTINGS => self.opencode_settings(false),
             ABOUT => self.dialog = Some(Dialog::About),
+            WELCOME => self.open_welcome(),
             PALETTE => self.open_palette(),
             SWITCHER => self.quick_switcher(),
             RENAME => self.ask_rename_session(),
@@ -979,6 +983,7 @@ impl AppState {
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
             Item::new(PALETTE, "Command palette").hint(k(PALETTE)).sep(),
+            Item::new(WELCOME, "Welcome…"),
             Item::new(ABOUT, "About"),
         ];
         let mut menu = Menu::new(items, 0.0, 0.0, true).around(anchor).min_width(200.0);

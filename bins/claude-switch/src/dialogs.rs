@@ -37,11 +37,17 @@ pub const CANCEL: u32 = 2;
 pub(crate) const STOP_AND_SWITCH: u32 = 3;
 /// "Open in home folder" when a session's folder is gone ([`Pending::FolderGone`]).
 pub(crate) const HOME_FOLDER: u32 = 7;
+/// "Keep separate" when an account is added ([`Pending::AddAccount`]).
+pub(crate) const KEEP_SEPARATE: u32 = 8;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
 const ACCOUNT: u32 = 100;
 const APP_UPDATE: u32 = 6;
+/// About's "Welcome…": the welcome screen again.
+const WELCOME: u32 = 9;
+/// About's width: its three footer buttons fit at their natural width with the longest label.
+pub(crate) const ABOUT_W: f32 = 480.0;
 const ACT_LOGIN: u32 = 0;
 const ACT_DESKTOP: u32 = 1;
 const ACT_RENAME: u32 = 2;
@@ -50,6 +56,8 @@ const ACT_LINK: u32 = 4;
 const ACT_REFRESH_USAGE: u32 = 5;
 const ACT_MASTER: u32 = 6;
 const ACT_SHARE: u32 = 7;
+/// Keep a further account wholly separate, or let it share again.
+const ACT_SEPARATE: u32 = 8;
 
 /// What a confirmation leads to.
 #[derive(Clone, Debug)]
@@ -76,6 +84,14 @@ pub enum Pending {
         id: String,
     },
     Remove {
+        slug: String,
+    },
+    /// Add an account named so: "Share" (OK) or "Keep separate" ([`KEEP_SEPARATE`]).
+    AddAccount {
+        name: String,
+    },
+    /// Let an account kept separate share again ("Share" in Accounts).
+    ShareAgain {
         slug: String,
     },
     /// Open the account's CLI sign-in in a terminal.
@@ -189,6 +205,8 @@ pub enum Dialog {
     About,
     /// Claude Code's install at the start, with "Skip this time" (`cc_update`).
     CcUpdate,
+    /// The welcome screen (`welcome`).
+    Welcome(Box<crate::welcome::Welcome>),
 }
 
 pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
@@ -459,6 +477,9 @@ pub fn draw_with(
             if matches!(then, Pending::FolderGone(_)) {
                 buttons.push(("Open in home folder", false, HOME_FOLDER));
             }
+            if matches!(then, Pending::AddAccount { .. }) {
+                buttons.push(("Keep separate", false, KEEP_SEPARATE));
+            }
             buttons.push(("Cancel", !primary, CANCEL));
             d.footer(p, footer, &buttons);
         }
@@ -485,7 +506,7 @@ pub fn draw_with(
             d.footer(p, footer, &[("OK", true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
-            let card = dialog_card(420.0, 200.0, w, h);
+            let card = dialog_card(ABOUT_W, 200.0, w, h);
             let footer = d.card(p, card);
             d.title(p, card, "Claude Switch");
             let x = card.x + DIALOG_PAD;
@@ -502,7 +523,11 @@ pub fn draw_with(
                 ),
                 pal.text,
             );
-            d.footer(p, footer, &[("Close", true, CANCEL), (st.switch_update.label(), false, APP_UPDATE)]);
+            d.footer(
+                p,
+                footer,
+                &[("Close", true, CANCEL), (st.switch_update.label(), false, APP_UPDATE), ("Welcome…", false, WELCOME)],
+            );
         }
         Dialog::Accounts { scroll, shares } => {
             draw_accounts((&st.config, &st.statuses, &usage), &mut d, p, w, h, scroll, shares)
@@ -514,6 +539,7 @@ pub fn draw_with(
         Dialog::Compact(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Session(panel) => panel.draw(&mut d, p, window),
         Dialog::Settings(_) => {}
+        Dialog::Welcome(welcome) => welcome.draw((&st.config, &st.statuses), &mut d, p, w, h),
         Dialog::CcUpdate => {
             let moving = crate::cc_update::draw_dialog(&st.cc_update, &mut d, p, anim, now, (w, h));
             st.dialog = Some(dialog);
@@ -626,7 +652,21 @@ fn draw_accounts(
             }
             y += u.height();
         }
-        if !a.primary {
+        let separate = config.settings_share.is_separate(&a.slug);
+        if !a.primary && separate {
+            let label = "Share";
+            let bw = (p.measure(Face::Ui, 13.0, label) + 24.0).round();
+            let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
+            let text = separate_text(states);
+            let clip = p.clip(Rect::new(x + 18.0, y - 12.0, tw - bw - 26.0, 44.0));
+            p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, tw - bw - 26.0, &text, pal.text, Wrap::Words);
+            p.restore(clip);
+            let r = Rect::new(x + tw - bw, y - 6.0, bw, 28.0);
+            if r.y >= body.y && r.bottom() <= body.bottom() {
+                d.button(p, r, label, false, base + ACT_SEPARATE);
+            }
+            y += SHARE_BLOCK;
+        } else if !a.primary {
             let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
             let names =
                 |want: LinkState| -> Vec<&str> { states.iter().filter(|s| s.state == want).map(|s| s.name).collect() };
@@ -639,14 +679,23 @@ fn draw_accounts(
             if !missing.is_empty() {
                 text.push_str(&format!(". Not linked yet: {}", missing.join(", ")));
             }
-            let lw = if missing.is_empty() { tw - 18.0 } else { tw - 120.0 };
+            let keep = "Keep separate";
+            let kw = (p.measure(Face::Ui, 13.0, keep) + 24.0).round();
+            let lw = if missing.is_empty() { tw - kw - 26.0 } else { tw - kw - 128.0 };
+            // Two lines at most: the conflict line is below.
+            let clip = p.clip(Rect::new(x + 18.0, y - 12.0, lw, 44.0));
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, lw, &text, pal.text, Wrap::Anywhere);
+            p.restore(clip);
             if !conflict.is_empty() {
                 let c = format!("{} is this account's own and is left alone.", conflict.join(", "));
                 p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &c, pal.warn, tw - 18.0);
             }
+            let r = Rect::new(x + tw - kw, y - 6.0, kw, 28.0);
+            if r.y >= body.y && r.bottom() <= body.bottom() {
+                d.button(p, r, keep, false, base + ACT_SEPARATE);
+            }
             if !missing.is_empty() {
-                let r = Rect::new(x + tw - 92.0, y - 6.0, 92.0, 28.0);
+                let r = Rect::new(x + tw - kw - 100.0, y - 6.0, 92.0, 28.0);
                 if r.y >= body.y && r.bottom() <= body.bottom() {
                     d.button(p, r, "Link now", true, base + ACT_LINK);
                 }
@@ -656,7 +705,9 @@ fn draw_accounts(
         if config.accounts.len() > 1 {
             let share = &config.settings_share;
             let master = settings_master(config);
-            let text = if a.slug == master {
+            let text = if separate {
+                "Claude Code settings: this account's own (kept separate)."
+            } else if a.slug == master {
                 "Claude Code settings: the master. A change in any sharing account goes to the others."
             } else if share.shares(&a.slug) {
                 "Claude Code settings: shared with the other accounts."
@@ -665,7 +716,7 @@ fn draw_accounts(
             };
             let colour = if share.shares(&a.slug) || a.slug == master { pal.text } else { pal.muted };
             let mut bx = x + tw;
-            if a.slug != master {
+            if a.slug != master && !separate {
                 for (label, act) in
                     [(if share.shares(&a.slug) { "Keep own" } else { "Share" }, ACT_SHARE), ("Make master", ACT_MASTER)]
                 {
@@ -733,6 +784,21 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.dialog = Some(accounts(st, now));
             }
             (CANCEL, Pending::Remove { .. }) => st.dialog = Some(accounts(st, now)),
+            (OK | KEEP_SEPARATE, Pending::AddAccount { name }) => add_account(st, now, &name, id == OK),
+            (CANCEL, Pending::AddAccount { .. } | Pending::ShareAgain { .. }) => st.dialog = Some(accounts(st, now)),
+            (OK, Pending::ShareAgain { slug }) => {
+                st.config.settings_share.set_separate(&slug, false);
+                st.save_config();
+                if let Some(a) = st.config.accounts.iter().find(|a| a.slug == slug).cloned()
+                    && let Err(e) = st.source.share_apply(&a)
+                {
+                    st.error("Not every link was made", e.to_string());
+                }
+                if let Err(e) = st.source.settings_sync(&st.config) {
+                    st.error("Not every account's settings were brought in line", e.to_string());
+                }
+                st.dialog = Some(accounts(st, now));
+            }
             (CANCEL, Pending::Quit) => st.restore_prompt_after_cancelled_quit(now),
             (CANCEL, _) => {}
             (_, then) => st.dialog = Some(Dialog::Confirm { title, text, ok, then }),
@@ -749,6 +815,9 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             }
             if id == APP_UPDATE {
                 st.switch_update_action(now);
+            }
+            if id == WELCOME {
+                st.open_welcome();
             }
         }
         Dialog::Accounts { scroll, shares } => match id {
@@ -779,6 +848,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         }
         d @ Dialog::Settings(_) => st.dialog = Some(d),
         Dialog::CcUpdate => st.cc_update_click(id),
+        Dialog::Welcome(mut welcome) => {
+            if welcome.click(st, now, id) {
+                st.dialog = Some(Dialog::Welcome(welcome));
+            }
+        }
     }
 }
 
@@ -845,6 +919,21 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             }
             st.dialog = Some(accounts(st, now));
         }
+        ACT_SEPARATE if st.config.settings_share.is_separate(&a.slug) => {
+            let first = st.config.accounts.first().map_or("the first account", |a| a.name.as_str());
+            st.dialog = Some(Dialog::Confirm {
+                title: format!("Share {} with {first}?", a.name),
+                text: share_question(first),
+                ok: "Share".into(),
+                then: Pending::ShareAgain { slug: a.slug },
+            });
+        }
+        ACT_SEPARATE => {
+            st.config.settings_share.set_separate(&a.slug, true);
+            st.save_config();
+            st.toast(format!("{} is kept separate; links made earlier stay", a.name), now);
+            st.dialog = Some(accounts(st, now));
+        }
         ACT_REFRESH_USAGE => {
             st.refresh(now);
             st.request_usage(now, Demand::Refresh, Some(&a.slug));
@@ -855,9 +944,21 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
 
 fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<FieldHit>, then: NameFor, title: String) {
     let name = field.text().trim().to_string();
-    let mut added = None;
     let result = match &then {
-        NameFor::Add => st.source.add_account(&mut st.config, &name).map(|a| added = Some(a.slug)),
+        NameFor::Add if claude_switch_core::accounts::check_name(&name).is_err() => {
+            claude_switch_core::accounts::check_name(&name)
+        }
+        NameFor::Add => {
+            // Nothing is linked or synced before the owner has answered.
+            let first = st.config.accounts.first().map_or("the first account", |a| a.name.as_str());
+            st.dialog = Some(Dialog::Confirm {
+                title: format!("Share with {first}?"),
+                text: share_question(first),
+                ok: "Share".into(),
+                then: Pending::AddAccount { name },
+            });
+            return;
+        }
         NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name),
         NameFor::Tab(id) => {
             st.rename_tab(now, *id, &name);
@@ -871,15 +972,56 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
     match result {
         Ok(()) => {
             accounts_changed(st, now);
+            st.dialog = Some(accounts(st, now));
+        }
+        Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) }),
+    }
+}
+
+/// The Accounts line of an account kept separate: what is still linked from before is named, as
+/// Switch never removes a link.
+pub(crate) fn separate_text(states: &[ShareState]) -> String {
+    let linked: Vec<&str> = states.iter().filter(|s| s.state == LinkState::Linked).map(|s| s.name).collect();
+    let start = if linked.is_empty() {
+        "Kept separate: nothing is linked to the first account and no settings are copied.".to_owned()
+    } else {
+        format!("Kept separate: no settings are copied. Still linked from before: {}.", linked.join(", "))
+    };
+    format!("{start} Switch's Claude Code update setting still applies.")
+}
+
+/// What the question on adding an account says is shared, who wins and where backups go.
+pub(crate) fn share_question(first: &str) -> String {
+    let linked = claude_switch_core::share::SHARED.join(", ");
+    format!(
+        "Share: the new account uses {first}'s {linked} (linked, so a change shows in both). \
+         Claude Code's settings.json, {} of its preferences and your user MCP servers are copied \
+         between the sharing accounts before each launch; on the first sync {first}'s win. A replaced \
+         settings.json is backed up in %APPDATA%\\claude-switch\\settings-backups.\n\n\
+         Keep separate: nothing is linked or copied; the account starts empty.\n\n\
+         You can change this later in Accounts.",
+        claude_switch_core::settings_sync::PREFS.len()
+    )
+}
+
+/// Adds the account named so, shared or kept separate, then starts its sign-in.
+fn add_account(st: &mut AppState, now: Instant, name: &str, share: bool) {
+    match st.source.add_account(&mut st.config, name, share) {
+        Ok(a) => {
+            accounts_changed(st, now);
             // A new account has no login yet: its sign-in starts at once.
-            if let Some(slug) = added
-                && sign_in(st, now, &slug)
-            {
+            if sign_in(st, now, &a.slug) {
                 return;
             }
             st.dialog = Some(accounts(st, now));
         }
-        Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) }),
+        Err(e) => {
+            // The typed name stays, with the reason under it.
+            let Dialog::Name { title, field, hit, then, .. } = name_dialog("Add an account", name, NameFor::Add) else {
+                unreachable!("name_dialog makes a Name dialog")
+            };
+            st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) });
+        }
     }
 }
 
@@ -950,6 +1092,8 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
             Some(Dialog::Archive(_) | Dialog::ArchiveReport(crate::archive_report::Report::Saved(_))) => {
                 click(st, now, CANCEL, 0.0)
             }
+            // The share question has no default: Enter typed after the name must not answer it.
+            Some(Dialog::Confirm { then: Pending::AddAccount { .. } | Pending::ShareAgain { .. }, .. }) => {}
             Some(Dialog::Confirm { then, .. }) if !then.ok_is_primary() => click(st, now, CANCEL, 0.0),
             _ => click(st, now, OK, 0.0),
         },
