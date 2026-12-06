@@ -138,7 +138,7 @@ pub enum Pending {
         piece: crate::helpers_offer::Piece,
         yes_then: Option<&'static str>,
     },
-    RestartOpenCode(crate::opencode_workers::Restart),
+    RestartOpenCode(crate::opencode_status::Restart),
     ManageShell {
         tab: u64,
         generation: u64,

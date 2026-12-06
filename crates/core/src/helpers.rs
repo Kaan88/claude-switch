@@ -284,7 +284,7 @@ pub fn workers_notes(p: &Pieces) -> Vec<String> {
     }
     if !p.opencode && p.opencode_workers > 0 {
         notes.push(format!(
-            "OpenCode is not installed: jobs for the {} OpenCode worker(s) fail; other workers run. Install it from https://opencode.ai.",
+            "OpenCode is not installed: jobs for the {} worker(s) that run on OpenCode fail; other workers run. Install it from https://opencode.ai.",
             p.opencode_workers
         ));
     }

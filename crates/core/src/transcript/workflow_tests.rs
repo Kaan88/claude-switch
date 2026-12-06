@@ -294,6 +294,37 @@ fn agent_files_are_read_only_for_a_run_that_is_watched_and_only_while_the_agent_
 }
 
 #[test]
+fn an_agents_effort_comes_from_its_records_and_the_head_is_read_once() {
+    let folder = Folder::new("effort");
+    let mut reader = open(&folder, launch("t1", "w1", RUN, Some(SCRIPT), "2026-12-01T10:00:00Z"), LIVE);
+    let dir = folder.run(RUN);
+    let reply = |effort: &str| {
+        json!({"isSidechain":true,"type":"assistant","effort":effort,"message":{"stop_reason":"tool_use","content":[
+            {"type":"tool_use","id":format!("toolu_{effort}"),"name":"Bash","input":{"command":"ls"}}]}})
+        .to_string()
+            + "
+"
+    };
+    // An agent that is not followed: its effort from the head of its file, once.
+    fs::write(dir.join(format!("agent-{HOST}.jsonl")), reply("medium")).unwrap();
+    fs::write(dir.join(format!("agent-{ENGINE}.jsonl")), RUNNING_AGENT).unwrap();
+    let agent = |reader: &Reader, id: &str| reader.workflows()[0].agents().find(|a| a.id == id).unwrap().clone();
+    reader.poll().unwrap();
+    assert_eq!(agent(&reader, HOST).effort, None, "nothing is read for a folded run");
+    reader.watch_workflows([RUN.to_owned()].into()).unwrap();
+    assert_eq!(agent(&reader, HOST).effort.as_deref(), Some("medium"));
+    fs::write(dir.join(format!("agent-{HOST}.jsonl")), reply("max")).unwrap();
+    reader.poll().unwrap();
+    reader.watch_workflows(BTreeSet::new()).unwrap();
+    reader.watch_workflows([RUN.to_owned()].into()).unwrap();
+    assert_eq!(agent(&reader, HOST).effort.as_deref(), Some("medium"), "the head is read once");
+    // A followed agent: each assistant record's effort through `agent_line`.
+    append(&dir.join(format!("agent-{ENGINE}.jsonl")), &reply("xhigh"));
+    reader.poll().unwrap();
+    assert_eq!(agent(&reader, ENGINE).effort.as_deref(), Some("xhigh"));
+}
+
+#[test]
 fn a_running_workflow_agent_that_gave_its_answer_while_its_own_work_runs_is_waiting() {
     let folder = Folder::new("waiting");
     let mut reader = open(&folder, launch("t1", "w1", RUN, Some(SCRIPT), "2026-12-01T10:00:00Z"), LIVE);

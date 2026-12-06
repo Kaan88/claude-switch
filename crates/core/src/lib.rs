@@ -44,6 +44,7 @@ pub mod stats;
 pub mod transcript;
 pub mod usage;
 mod util;
+pub mod workers;
 pub use util::lock_beside as lock_app_file;
 pub use util::write_atomic as write_app_file;
 pub use util::write_recovery_file;

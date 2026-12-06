@@ -45,8 +45,8 @@ mod keytrace;
 mod list;
 mod local_clock;
 mod meaning;
+mod opencode_status;
 mod opencode_tab;
-mod opencode_workers;
 mod panes;
 mod recent_folders;
 mod resume_tabs;
@@ -81,6 +81,7 @@ mod view;
 mod welcome;
 mod windowlook;
 mod winfile;
+mod workers_page;
 mod workers_tab;
 
 use claude_switch_core::Roots;

@@ -46,6 +46,7 @@ const PAGES: &[Page] = &[
     (USAGE, usage),
     (HANDOVERS, handovers),
     (OPENCODE, opencode),
+    (crate::workers_page::WORKERS, crate::workers_page::rows),
     ("Notification area", notifications),
 ];
 
@@ -233,12 +234,13 @@ fn save_handover_prefs(st: &mut AppState, change: impl FnOnce(&mut claude_switch
     }
 }
 
-/// Shows the helpers' rows again (a test ended, a switch changed) on the open OpenCode or
-/// Handovers page.
+/// Shows the helpers' rows again (a test ended, a switch changed) on the open OpenCode,
+/// Handovers or Workers page.
 pub(crate) fn refresh_helper_rows(st: &mut AppState) {
     let rows = match &st.dialog {
         Some(Dialog::Settings(s)) if s.category() == OPENCODE => opencode(st),
         Some(Dialog::Settings(s)) if s.category() == "Handovers" => handovers(st),
+        Some(Dialog::Settings(s)) if s.category() == crate::workers_page::WORKERS => crate::workers_page::rows(st),
         _ => return,
     };
     if let Some(Dialog::Settings(settings)) = &mut st.dialog {
@@ -278,6 +280,9 @@ pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog
 fn prepare_page(st: &mut AppState, index: usize) {
     if PAGES[index].0 == cc_advanced::ADVANCED {
         cc_advanced::load(st);
+    }
+    if PAGES[index].0 == crate::workers_page::WORKERS {
+        crate::workers_page::load(st);
     }
     if PAGES[index].0 == cc_status::STATUS {
         cc_status::load(st);
@@ -327,6 +332,7 @@ fn page_form(st: &AppState, index: usize) -> Form {
         // Changes stay in the picker until Apply, Enter or a press outside; Escape restores.
         form.show_as_colour_with_confirmation(id);
     }
+    crate::workers_page::mark(&mut form);
     form
 }
 
@@ -634,6 +640,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
     }
     match o {
         Outcome::Closed => st.dialog = None,
+        Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
         Outcome::Changed { id, value } if chat_page::owns(id) => {
             chat_page::apply(st, id, Some(value));
         }
@@ -1157,10 +1164,15 @@ mod tests {
                 opencode_rows::STUDIO,
                 SYNC_WORKERS,
             ],
+            // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
+            &[],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],
         ];
         assert_eq!(PAGES.len(), expected.len());
         for (index, ids) in expected.iter().enumerate() {
+            if PAGES[index].0 == crate::workers_page::WORKERS {
+                continue;
+            }
             prepare_page(&mut st, index);
             let form = page_form(&st, index);
             assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), *ids);

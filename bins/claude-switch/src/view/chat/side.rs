@@ -41,7 +41,7 @@ enum Part {
     Call,
     /// A section's head in Chat's panel: fold or unfold it.
     Fold,
-    /// An OpenCode job's row: its output in the Workers tab.
+    /// A worker job's row: its output in the Workers tab.
     Workers,
     /// An agent of a workflow run, by a hash of its id: its transcript.
     WfAgent(u64),
@@ -129,7 +129,7 @@ enum Action {
     ShellFull(ItemId),
     ShellStop(ItemId),
     McpResult(String),
-    /// The OpenCode bridge's job, by its id, shown in the Workers tab.
+    /// The workers bridge's job, by its id, shown in the Workers tab.
     WorkerJob(String),
     /// Fold or unfold a section of Chat's panel.
     Fold(Side),

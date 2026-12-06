@@ -156,7 +156,7 @@ fn workers_page_says_what_is_missing() {
     let notes = workers_notes(&p).join("\n");
     assert!(notes.contains("Node.js is not installed"));
     assert!(notes.contains("GPT worker(s) are hidden"));
-    assert!(notes.contains("OpenCode worker(s) fail"));
+    assert!(notes.contains("worker(s) that run on OpenCode fail"));
     let p = Pieces { workers: true, node: true, codex: true, opencode: true, codex_workers: 1, ..Default::default() };
     assert_eq!(workers_notes(&p), vec!["GPT workers with \"network\": true can push and post even in read-only jobs."]);
     let p = Pieces { workers: true, node: true, ..Default::default() };

@@ -1,4 +1,5 @@
-//! OpenCode settings state and background jobs. No CLI or Studio launch in demo.
+//! Settings › OpenCode: what the OpenCode CLI reports and its background jobs (refresh, restart,
+//! open Config Studio). No CLI or Studio launch in demo. Not the workers: those are claude-workers' (`workers_page`).
 use crate::dialogs::{Dialog, Pending};
 use crate::state::AppState;
 use claude_switch_core::{Place, launch};
@@ -9,14 +10,14 @@ use std::process::Command;
 use std::time::Instant;
 
 #[derive(Default)]
-pub struct Workers {
+pub struct OpenCodeState {
     pub status: Option<Status>,
     pub studio_installed: bool,
     job: Option<Job<Update>>,
     restarting: bool,
 }
 
-impl Workers {
+impl OpenCodeState {
     pub(crate) fn job_pending(&self) -> bool {
         self.job.is_some()
     }
@@ -70,7 +71,7 @@ fn restart_if_unchanged(
     }
 }
 
-impl Workers {
+impl OpenCodeState {
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -142,7 +143,7 @@ impl AppState {
                 self.opencode.job = Some(job);
                 self.opencode.restarting = restarting;
             }
-            Err(_) => self.toast("Could not start the OpenCode worker.".into(), Instant::now()),
+            Err(_) => self.toast("Could not start the OpenCode check.".into(), Instant::now()),
         }
         crate::dialogs::update_opencode_rows(self);
     }
@@ -150,7 +151,7 @@ impl AppState {
     pub fn take_opencode_job(&mut self, now: Instant) -> bool {
         let Some(job) = self.opencode.job.take_if(|job| !job.running()) else { return false };
         self.opencode.restarting = false;
-        match job.take().unwrap_or(Update::Failed("The OpenCode worker stopped unexpectedly.")) {
+        match job.take().unwrap_or(Update::Failed("The OpenCode check stopped unexpectedly.")) {
             Update::Refreshed(status, studio) => {
                 self.opencode.status = Some(status);
                 self.opencode.studio_installed = studio;

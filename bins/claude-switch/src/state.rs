@@ -252,10 +252,12 @@ pub struct AppState {
     pub details_reader: Option<crate::view::reader::Reader>,
     /// When the shown details conversation and the Workers tab are read again.
     pub feed_poll: Option<Instant>,
-    /// The OpenCode bridge's jobs (the Workers tab).
+    /// The workers bridge's jobs (the Workers tab).
     pub workers: crate::workers_tab::WorkersTab,
     /// A test call to OpenCode or claude-workers before Switch relies on it (`helpers_offer`).
     pub helper_probes: Vec<crate::helpers_offer::Probe>,
+    /// Settings › Workers' tests, by worker.
+    pub worker_tests: crate::workers_page::Tests,
     /// Tests set what is installed (`helpers_found`).
     pub helper_found: Option<(bool, bool)>,
     pub last_account: Option<(String, String)>,
@@ -280,7 +282,7 @@ pub struct AppState {
     pub cc_status: crate::dialogs::CcRead,
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
-    pub opencode: crate::opencode_workers::Workers,
+    pub opencode: crate::opencode_status::OpenCodeState,
     pub menu: Option<(MenuKind, Menu<u32>)>,
     pub context_folder: Option<String>,
     pub palette: Option<Palette>,
@@ -420,6 +422,7 @@ impl AppState {
             feed_poll: None,
             workers: Default::default(),
             helper_probes: Vec::new(),
+            worker_tests: Default::default(),
             helper_found: None,
             last_account: None,
             scan_job: None,
