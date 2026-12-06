@@ -162,3 +162,61 @@ fn a_separate_account_names_what_is_still_linked_from_before() {
     assert!(separate_text(&[]).contains("nothing is linked"));
     assert!(text.contains("update setting still applies"));
 }
+
+#[test]
+fn the_share_questions_draw_no_primary_button() {
+    for then in [Pending::AddAccount { name: "x".into() }, Pending::ShareAgain { slug: "x".into() }] {
+        let buttons = confirm_buttons("Share", &then);
+        assert!(buttons.len() >= 2 && buttons.iter().all(|b| !b.1), "{buttons:?}");
+    }
+    // Other questions keep theirs.
+    assert!(confirm_buttons("Remove", &Pending::Remove { slug: "x".into() }).iter().any(|b| b.1));
+    let text = share_question("Main");
+    assert!(text.lines().count() >= 8 && text.lines().all(|l| l.len() < 90), "short lines: {text}");
+}
+
+#[test]
+fn the_share_buttons_end_where_refresh_and_the_rows_end() {
+    let config = crate::demo::config();
+    let usages: Vec<_> = (0..2)
+        .map(|_| AccountUsage {
+            plan: None,
+            reading: None,
+            attempt: None,
+            signed_in: Some(true),
+            running: 0,
+            refresh: true,
+        })
+        .collect();
+    let (w, h) = (1280.0, 900.0);
+    let mut gfx = Gfx::new();
+    let mut bitmap = Bitmap::new(w as u32, h as u32);
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let mut hits = Vec::new();
+    let mut draw = Draw { hits: &mut hits, hover: None, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
+    let mut scroll = 0.0;
+    draw_accounts((&config, &Default::default(), &usages), &mut draw, &mut painter, w, h, &mut scroll, &[]);
+    let edge = |act: u32| {
+        let id = ACCOUNT + 10 + act;
+        hits.iter().find(|(_, t)| *t == Target::Dialog(id)).map(|(r, _)| r.right()).unwrap_or_else(|| panic!("{act}"))
+    };
+    let refresh = edge(ACT_REFRESH_USAGE);
+    assert_eq!(edge(ACT_SEPARATE), refresh, "Keep separate");
+    assert!(edge(ACT_MASTER) < refresh, "Make master sits left of the pair");
+    assert_eq!(edge(ACT_SHARE), refresh, "Keep own");
+}
+
+#[test]
+fn a_session_id_too_long_for_its_column_keeps_one_line() {
+    let mut gfx = Gfx::new();
+    let mut bitmap = Bitmap::new(300, 100);
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let id = "5cb9b0f3-4a2e-4c8d-9d7e-123456783323";
+    let full = p.measure(Face::Ui, mdshared_ui::propgrid::TEXT, id);
+    assert_eq!(crate::details::elide_middle(&mut p, id, full + 1.0), id);
+    for room in [full - 10.0, 150.0, 120.0] {
+        let shown = crate::details::elide_middle(&mut p, id, room);
+        assert!(p.measure(Face::Ui, mdshared_ui::propgrid::TEXT, &shown) <= room, "{shown}");
+        assert!(shown.contains('\u{2026}') && shown.starts_with("5cb") && shown.ends_with("3323"), "{shown}");
+    }
+}

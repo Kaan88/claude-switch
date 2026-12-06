@@ -555,3 +555,24 @@ fn without_opencode_make_handover_says_why_and_stays_visible_but_disabled() {
     dialog.models = vec!["demo/summary".into()];
     assert_eq!(dialog.make_blocked(), None);
 }
+
+#[test]
+fn a_full_focus_row_is_drawn_without_its_hanging_space_so_no_word_is_cut() {
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Face, Gfx, Painter};
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(200, 100);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let cell = p.measure(Face::Mono, 13.0, "M");
+    let (columns, width) = (12, 12.0 * cell);
+    let mut e = Editor::default();
+    e.set("German audio plus back to back support styles".into());
+    e.wrap(columns);
+    let mut hung = false;
+    for row in &e.rows {
+        let text = &e.text[row.clone()];
+        assert!(p.measure(Face::Mono, 13.0, text.trim_end()) <= width + 0.5, "{text:?}");
+        hung |= p.measure(Face::Mono, 13.0, text) > width + 0.5;
+    }
+    assert!(hung, "a row's trailing space is what used to push it past the edge");
+}

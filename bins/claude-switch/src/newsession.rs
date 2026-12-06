@@ -244,6 +244,10 @@ impl NewSession {
         y += 18.0;
         let chosen = folder_key(&clean(Path::new(self.field.text().trim())));
         self.list.draw(d, p, Rect::new(x, y, width, list_height), &chosen, self.focus == LIST);
+        if unused {
+            // The folder is not used for Desktop: the list is quiet.
+            p.rbox_a(Rect::new(x - 1.0, y - 1.0, width + 2.0, list_height + 2.0), 5.0, pal.popup, 0.6);
+        }
         y += list_height + 10.0;
         if self.opencode {
             let note = "Your own OpenCode setup, in a terminal tab. Not a Claude session.";
