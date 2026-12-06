@@ -171,7 +171,8 @@ impl AppState {
             super::side::Activated::Workers(job) => {
                 self.workers.select_asked(&job);
                 if !self.tabs.activate(crate::tabs::WORKERS) {
-                    let off = "The Workers tab is off: turn it on in Settings to see the job's output.";
+                    let off =
+                        "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";
                     self.toast(off.into(), std::time::Instant::now());
                 }
             }

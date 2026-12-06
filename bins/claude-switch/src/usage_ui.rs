@@ -77,15 +77,28 @@ fn reset(limit: &Limit, now: u64) -> String {
     reset_at(limit.reset, (now / 1000) as i64, crate::local_clock::at)
 }
 
+/// What went wrong with a usage reading, in plain words and what to do.
+fn plain(err: Error) -> &'static str {
+    match err {
+        Error::NoFile | Error::NotLoggedIn => "Not signed in",
+        Error::Expired => "Login expired. Open a session in this account to refresh it.",
+        Error::Network => "Could not reach Anthropic. Check the connection and try again.",
+        Error::Http(401 | 403) => {
+            "Anthropic did not accept the login. Open a session in this account to sign in again."
+        }
+        Error::Http(429) => "Too many requests. Try again in a few minutes.",
+        Error::Http(500..=599) => "Anthropic's server had a problem. Try again later.",
+        Error::Http(_) | Error::NotUnderstood => "Usage could not be read. Try again later.",
+        Error::SettingsBusy => "Usage settings are busy. Try again.",
+        Error::SettingsUnavailable => "Usage is off in Settings.",
+    }
+}
+
 fn state(reading: Option<&Reading>, attempt: Option<&Attempt>, signed_in: Option<bool>, now: u64) -> String {
     let info = if attempt.is_some_and(|a| a.busy) {
         "Reading usage…".into()
     } else if let Some(err) = attempt.and_then(Attempt::error) {
-        match err {
-            Error::NoFile | Error::NotLoggedIn => "Not signed in".into(),
-            Error::Expired => "Open a session to refresh".into(),
-            err => format!("Could not read usage ({err})"),
-        }
+        plain(err).into()
     } else if reading.is_some_and(|r| r.limits.is_empty()) {
         "No limits reported".into()
     } else if reading.is_none() && signed_in == Some(false) {
@@ -246,7 +259,7 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
     }
     for (i, limit) in limits.iter().enumerate() {
         let y = view.y + (i + usize::from(missing)) as f32 * ROW + ROW / 2.0 - scroll;
-        let description = format!("{:.0}% left · {}", 100.0 - limit.used, reset(limit, clock));
+        let description = format!("{:.0}% used · {}", limit.used, reset(limit, clock));
         p.text(Face::Ui, 12.0, x, y, &limit.label, pal.text, 132.0);
         p.text(
             Face::Ui,
@@ -356,7 +369,7 @@ mod tests {
         let reading = Reading { read_at: 0, limits: vec![], breakdown: vec![] };
         assert_eq!(
             state(Some(&reading), Some(&attempt), Some(true), 180_000),
-            "Read 3 min ago · Open a session to refresh"
+            "Read 3 min ago · Login expired. Open a session in this account to refresh it."
         );
     }
 }

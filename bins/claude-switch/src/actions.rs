@@ -415,7 +415,7 @@ impl AppState {
             return;
         }
         if let Some(r) = self.running_of(id) {
-            let text = Refusal::AlreadyRunning(r.clone()).to_string();
+            let text = self.already_open_text(r);
             self.warn("Already open", text);
             return;
         }
@@ -438,8 +438,11 @@ impl AppState {
         }
         let refused = self.json_once_refused();
         let launch = match self.prepare_resume(&session, account, App::Cli) {
-            Err(r @ Refusal::AlreadyRunning(_)) => return self.warn("Already open", r.to_string()),
-            Err(r) => return self.error("Not opened", r.to_string()),
+            Err(Refusal::AlreadyRunning(r)) => {
+                let text = self.already_open_text(&r);
+                return self.warn("Already open", text);
+            }
+            Err(r) => return self.refused("Not opened", r),
             Ok(l) => l,
         };
         let (title, name) = (self.title_of(&session).to_owned(), self.account_name(account));
@@ -492,7 +495,7 @@ impl AppState {
             return;
         }
         if let Some(r) = self.running_of(id) {
-            let text = Refusal::AlreadyRunning(r.clone()).to_string();
+            let text = self.already_open_text(r);
             self.warn("Already open", text);
             return;
         }
@@ -537,7 +540,7 @@ impl AppState {
             Err(e) => return self.error("Not opened", e),
         };
         match self.source.fork(&self.config, &session, account, &copy_id) {
-            Err(r) => self.error("Not opened", r.to_string()),
+            Err(r) => self.refused("Not opened", r),
             Ok(l) => {
                 if !self.source.is_demo() && !self.record_copy(&copy_id, id) {
                     return;
@@ -590,7 +593,7 @@ impl AppState {
         };
         let launch = match self.source.branch(&self.config, &session, &account, &new_id) {
             Ok(launch) => launch,
-            Err(r) => return self.error("Not branched", r.to_string()),
+            Err(r) => return self.refused("Not branched", r),
         };
         let job = BranchJob { launch, account, session, source, new_id, cut };
         if self.source.is_demo() {
@@ -647,8 +650,11 @@ impl AppState {
             return;
         }
         match self.prepare_resume(&session, account, app) {
-            Err(r @ Refusal::AlreadyRunning(_)) => self.warn("Already open", r.to_string()),
-            Err(r) => self.error("Not opened", r.to_string()),
+            Err(Refusal::AlreadyRunning(r)) => {
+                let text = self.already_open_text(&r);
+                self.warn("Already open", text)
+            }
+            Err(r) => self.refused("Not opened", r),
             Ok(l) => {
                 let done = resume_status(app, self.title_of(&session), &self.account_name(account));
                 if self.start_with_result(now, &l, Some((id, account)), Some(account), done, Some((&session.cwd, app)))
@@ -701,7 +707,7 @@ impl AppState {
         let (started, history) = match self.start_launch(l, note, account, in_tab) {
             Ok(outcome) => outcome,
             Err(r) => {
-                self.error("Not opened", r.to_string());
+                self.refused("Not opened", r);
                 return false;
             }
         };
@@ -718,6 +724,22 @@ impl AppState {
             self.error("Could not finish the launch record", error.to_string());
         }
         success
+    }
+
+    /// A refusal as the window says it; an account that is not signed in gets a Sign in button.
+    pub fn refused(&mut self, title: &str, r: Refusal) {
+        if let Refusal::NotLoggedIn(name) = &r
+            && let Some(a) = self.config.accounts.iter().find(|a| &a.name == name)
+        {
+            self.dialog = Some(Dialog::Confirm {
+                title: "Sign in first".into(),
+                text: r.to_string(),
+                ok: "Sign in".into(),
+                then: Pending::SignIn { slug: a.slug.clone() },
+            });
+            return;
+        }
+        self.error(title, r.to_string());
     }
 
     fn start_desktop_handoff(&mut self, launch: Launch, note: Option<(String, String)>, done: String) {
@@ -829,7 +851,7 @@ impl AppState {
                     self.remember_folder_open(cwd, account, app);
                 }
             }
-            Err(r) => self.error("Not started", r.to_string()),
+            Err(r) => self.refused("Not started", r),
         }
     }
 

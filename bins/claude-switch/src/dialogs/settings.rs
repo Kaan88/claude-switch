@@ -547,7 +547,7 @@ pub(super) fn set_handover_agent(st: &mut AppState, name: &str) -> Result<(), cl
 }
 
 fn opencode(st: &AppState) -> Vec<Row> {
-    let mut options = vec!["Same account as the session".to_string(), "The other account".to_string()];
+    let mut options = vec!["Same account as the session".to_string(), "The next account".to_string()];
     options.extend(st.config.accounts.iter().map(|a| format!("Always {}", a.name)));
     let value = match &st.config.workers {
         WorkersUse::Same => 0,
@@ -555,11 +555,12 @@ fn opencode(st: &AppState) -> Vec<Row> {
         WorkersUse::Account(slug) => st.config.accounts.iter().position(|a| &a.slug == slug).map_or(0, |k| k + 2),
     };
     let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-    [Row::choice(SET_WORKERS, "Account the bridge's workers use", &refs, value)]
-        .into_iter()
-        .chain(opencode_rows::rows(st))
-        .chain([Row::action(SYNC_WORKERS, "Sync bridge account settings", "Sync")])
-        .collect()
+    [Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
+        .help("GPT, OpenCode and API-key workers ignore this.")]
+    .into_iter()
+    .chain(opencode_rows::rows(st))
+    .chain([Row::action(SYNC_WORKERS, "Sync bridge account settings", "Sync")])
+    .collect()
 }
 
 fn notifications(st: &AppState) -> Vec<Row> {
