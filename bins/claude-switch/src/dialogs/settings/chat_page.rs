@@ -99,7 +99,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             &ENGINE_CHOICES,
             usize::from(prefs.engine() == ChatEngine::Json),
         )
-        .help("Directly: MCP questions are declined; some commands need the terminal."),
+        .help("Direct: MCP questions are declined."),
     );
     rows.push(
         Row::toggle(SET_SUGGESTIONS, "Suggest the next prompt", prefs.prompt_suggestions)

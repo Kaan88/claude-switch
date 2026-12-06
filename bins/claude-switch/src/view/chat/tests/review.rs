@@ -50,7 +50,7 @@ fn timed_out_image_blocks_plain_overrides_and_slashes_until_a_fresh_clean_input_
     }
     AppState::submit_slash(tab, later, "/context", false);
     assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [b"\x1bv"]);
-    assert!(tab.pane.as_ref().unwrap().chat.notice(&Default::default()).unwrap().contains("may hold pictures"));
+    assert!(tab.pane.as_ref().unwrap().chat.notice(&Default::default()).unwrap().contains("was interrupted"));
     tab.term.feed("\r\n❯ ".as_bytes());
     assert!(!AppState::advance_submission(tab, later, true), "a cached empty row cannot remove the guard");
     tab.pane.as_mut().unwrap().chat.output(later, true, false);
@@ -73,7 +73,7 @@ fn direct_terminal_input_cancels_image_wait_but_cannot_clear_the_staged_picture_
     let chat = &tab.pane.as_ref().unwrap().chat;
     assert_eq!(chat.writes, [b"\x1bv"]);
     assert_eq!(chat.editor.text, "caption");
-    assert!(chat.error.unwrap().contains("may hold pictures"));
+    assert!(chat.error.unwrap().contains("was interrupted"));
 }
 
 #[test]

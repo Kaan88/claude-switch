@@ -201,7 +201,9 @@ impl Recovery {
         match self {
             Self::Picture(_) => IMAGE_INTERRUPTED,
             Self::Command(_) => COMMAND_INTERRUPTED,
-            Self::Manual(_, true) => "The CLI may hold pictures or pasted text. Check the terminal before sending.",
+            Self::Manual(_, true) => {
+                "Nothing was sent: the CLI may hold pictures or pasted text. Check the terminal, then send again."
+            }
             Self::Manual(_, false) => "Text may still be on the CLI input line. Check the terminal before sending.",
         }
     }
