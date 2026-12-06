@@ -642,7 +642,8 @@ fn in_codex_and_in_chatgpt_never_delete_the_original() {
         let mut dialog = Compact::new(&st, source.clone(), None);
         dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
         dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
-        assert!(dialog.click(&mut st, now, DELETE_ORIGINAL, 0.0));
+        // The box is on by default now; make sure it is ticked whatever the default.
+        dialog.delete_original = true;
         assert!(!dialog.click(&mut st, now, id, 0.0), "opened and closed");
         assert!(st.by_id.contains_key(&source.id));
         assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_some(), "says the original was kept");
