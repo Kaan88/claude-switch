@@ -570,7 +570,7 @@ fn a_requeued_picture_override_uses_the_override_gate_not_the_draft_gate() {
 
     f.tab().term = Term::empty((100, 40));
     f.tab().term.feed(b"\x1b[?2004h");
-    assert_eq!(blocked(f.tab(), now, Intent::Override), Some(NOT_EMPTY));
+    assert_eq!(blocked(f.tab(), now, Intent::Override), Some(NO_INPUT_LINE));
     assert!(!clean_prompt(&f.tab().term.screen));
     assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
     assert!(AppState::advance_submission(f.tab(), now, true));
@@ -2414,4 +2414,100 @@ fn a_clear_not_shown_is_final_once_not_taken_back_cleanly() {
     f.chat().staging.result = Some(CommandResult::Withdrawn);
     assert!(settle_job_clear(f.tab()));
     assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_SHOWN));
+}
+
+/// Screen report 2026-12-04 16:15: a panel (`/skills`) held the keys, no input line could be
+/// read, and Chat stopped saying the input was not empty. No input line is its own case: nothing
+/// is typed, the draft waits, and it goes once the empty input is back.
+#[test]
+fn send_anyway_with_no_input_line_waits_for_it_instead_of_stopping() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    f.tab().term = Term::empty((100, 40));
+    f.tab().term.feed("\x1b[?2004h  \u{2315} Search skills\u{2026}\r\n".as_bytes());
+    let now = f.now;
+    assert_eq!(blocked(f.tab(), now, Intent::Override), Some(NO_INPUT_LINE));
+    assert_eq!(blocked(f.tab(), now, Intent::Now), Some(NO_INPUT_LINE));
+    f.chat().editor.set("after the panel".into());
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.writes().is_empty(), "nothing is typed without an input line");
+    assert_eq!(f.chat().error, None);
+    assert!(f.chat().queue.is_some(), "the draft waits");
+
+    // Text on a found input line is still the other refusal.
+    f.show(PLAIN_TYPED);
+    assert_ne!(blocked(f.tab(), now, Intent::Override), Some(NO_INPUT_LINE));
+    assert!(f.writes().is_empty());
+
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    assert_eq!(f.writes(), message("after the panel"));
+    assert!(f.chat().queue.is_none());
+}
+
+/// Owner, 2026-12-06: a skill followed by pasted notes over several lines goes as Claude Code
+/// takes it typed, one paste with its line breaks, and only after the turn: never refused as
+/// "a single slash command".
+#[test]
+fn a_command_with_lines_goes_as_one_paste_and_a_control_character_is_named() {
+    let text = "/turkish-subtitle-translation Sfera, check project notes first:\n\nNotes\nhttps://example.com/x";
+    assert!(slash_with_lines(text) && !slash_with_lines("/model sonnet") && !slash_with_lines("hi\n/x"));
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    f.send(text);
+    let chat = f.chat();
+    assert_eq!(chat.error, None);
+    assert!(chat.staging.lines.is_some(), "Enter waits for the lines to show");
+    let writes = f.writes();
+    assert_eq!(writes.len(), 1, "the paste alone, no Enter yet");
+    let paste = String::from_utf8(writes[0].clone()).unwrap();
+    assert!(paste.starts_with("\x1b[200~/turkish-subtitle-translation Sfera, check project notes first:"), "{paste:?}");
+
+    // While a turn runs it is held for the turn's end, not typed into it.
+    let mut f = Live::new();
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(SECOND);
+    f.send("/skill-name do this\nand this");
+    assert!(f.writes().is_empty());
+    assert!(f.chat().queue.as_ref().is_some_and(|q| q.intent == Intent::Draft));
+
+    // A real control character is refused, by name.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    f.send("/skill notes\nrule \u{c} here");
+    assert!(f.writes().is_empty());
+    let error = f.chat().error.unwrap();
+    assert!(error.contains("U+000C") && control_error(error), "{error}");
+    // Attachments would go in front of the command.
+    f.chat().chips.push(Chip::Path("C:/notes.txt".into()));
+    f.send("/skill notes\nmore");
+    assert_eq!(f.chat().error, Some(REMOVE_ATTACHMENTS));
+    assert!(f.writes().is_empty());
+}
+
+/// Owner, 2026-12-06: a command that opens a panel in the terminal runs there, the drawer open
+/// with the keyboard in it; one Chat reads (`/context`) leaves the drawer as it is.
+#[test]
+fn a_panel_command_opens_the_drawer_and_is_typed_there() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    let now = f.now;
+    assert!(AppState::prepare_slash(f.tab(), now, "/context", true).is_none());
+    assert_eq!(f.chat().drawer, crate::view::chat::Drawer::Closed);
+    f.writes();
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    let now = f.now;
+    assert!(AppState::prepare_slash(f.tab(), now, "/mcp", true).is_none());
+    let chat = f.chat();
+    assert!(chat.drawer != crate::view::chat::Drawer::Closed && chat.drawer_focus);
+    assert_eq!(f.writes(), [b"/mcp".to_vec()], "typed into the terminal through the command gate");
+    assert!(super::super::commands::opens_panel("/settings") && super::super::commands::opens_panel("/MCP list"));
+    assert!(!super::super::commands::opens_panel("/model") && !super::super::commands::opens_panel("/my-skill"));
 }

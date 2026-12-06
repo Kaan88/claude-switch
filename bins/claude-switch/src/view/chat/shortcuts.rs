@@ -195,8 +195,8 @@ impl AppState {
         chat.clear_clipboard_offer();
         chat.recall.cancel_load();
         chat.shell_from_text();
-        if chat.error == Some(super::submission::BAD_TEXT)
-            && !chat.editor.text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        if chat.error.is_some_and(super::submission::control_error)
+            && super::submission::control_refusal(&chat.editor.text).is_none()
         {
             chat.error = None;
         }
@@ -328,19 +328,16 @@ impl AppState {
                 chat.editor.set(line.to_owned());
                 chat.editor.move_to(line.len(), false);
             }
-            chat.refused(
-                match instead {
-                    super::stream::Instead::Sessions => super::stream::RESUME_FROM_LIST,
-                    super::stream::Instead::Appearance => super::stream::THEME_IN_SETTINGS,
-                },
-                None,
-            );
+            chat.refused(instead.notice(), None);
         }
+        use super::stream::Instead;
         match instead {
-            super::stream::Instead::Sessions => self.show_sessions(),
-            super::stream::Instead::Appearance => {
-                self.dialog = Some(crate::dialogs::settings(self, Some("Appearance")))
-            }
+            Instead::Sessions => self.show_sessions(),
+            Instead::Appearance => self.dialog = Some(crate::dialogs::settings(self, Some("Appearance"))),
+            Instead::Mcp => self.dialog = Some(crate::dialogs::settings(self, Some(crate::dialogs::MCP_SERVERS))),
+            Instead::Config => self.dialog = Some(crate::dialogs::settings(self, Some(crate::dialogs::CLAUDE_CODE))),
+            Instead::Model => self.chat_choice_menu(Control::Model),
+            Instead::Effort => self.chat_choice_menu(Control::Effort),
         }
         true
     }
@@ -395,6 +392,11 @@ impl AppState {
                 },
             })
         } else {
+            // A command that opens a panel in the terminal is typed there with the drawer open
+            // and the keyboard in it, so its panel can be used (owner, 2026-12-06).
+            if tab.stream.is_none() && commands::opens_panel(line) {
+                chat.open_drawer();
+            }
             Self::submit_user_slash(tab, now, line, from_editor);
             None
         }

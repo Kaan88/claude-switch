@@ -182,6 +182,11 @@ fn own_from_chunked(path: &Path, launch: i64, chunk: usize) -> u64 {
 }
 
 impl Pane {
+    /// The session's working folder.
+    pub(crate) fn folder(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
     /// What a branch at the message `item` copies: the transcript the reader reads (its file and
     /// the session id it verified) and where to cut it (`Model::branch_cut`). Why not, otherwise.
     pub(crate) fn branch_plan(

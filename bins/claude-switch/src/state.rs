@@ -278,6 +278,8 @@ pub struct AppState {
     pub cc_page: crate::dialogs::CcPage,
     /// What Settings › Claude Code › Status read.
     pub cc_status: crate::dialogs::CcRead,
+    /// Settings › Claude Code › MCP servers, as last read.
+    pub mcp_servers: crate::dialogs::McpRead,
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
     pub opencode: crate::opencode_workers::Workers,
@@ -436,6 +438,7 @@ impl AppState {
             settings_category: None,
             cc_page: Default::default(),
             cc_status: Default::default(),
+            mcp_servers: Default::default(),
             confirm_scroll: 0.0,
             compact: Default::default(),
             opencode: Default::default(),

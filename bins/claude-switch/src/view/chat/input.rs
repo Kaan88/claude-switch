@@ -1132,7 +1132,13 @@ impl AppState {
         if !chat.enabled {
             return;
         }
-        if control == Control::Send && !chat.editor_locked() && chat.editor.text.trim_start().starts_with('/') {
+        // One command line goes through the command gate; a command followed by more lines (a
+        // skill and pasted notes) goes as a message, which keeps its line breaks.
+        if control == Control::Send
+            && !chat.editor_locked()
+            && chat.editor.text.trim_start().starts_with('/')
+            && (tab.stream.is_some() || !super::submission::slash_with_lines(&chat.editor.text))
+        {
             let line = chat.editor.text.clone();
             self.chat_run_slash(cx, line, true);
             return;

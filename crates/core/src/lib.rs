@@ -31,6 +31,7 @@ pub mod helpers;
 pub mod launch;
 pub mod limit;
 pub mod marks;
+pub mod mcp_servers;
 pub mod meaning;
 mod merge;
 pub mod naming;

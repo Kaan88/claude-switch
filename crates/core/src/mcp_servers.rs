@@ -1,0 +1,199 @@
+//! Claude Code's MCP servers for every account at once, read from its files without running it
+//! (owner, 2026-12-04): the user scope (`mcpServers` in each account's `.claude.json`), the local
+//! scope (`projects.<folder>.mcpServers` there) and the project scope (`.mcp.json` in a folder).
+//!
+//! Only what can be shown safely leaves this module: a server's name, its transport, the file name
+//! of its command (never its arguments or environment) or the host of its address (never its path,
+//! query, user or headers). Values of `env` and `headers` can hold keys and are never read.
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::{Account, Roots};
+
+/// Where a server is set.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    /// The account's own list, for every folder.
+    User,
+    /// One folder, kept in the account's `.claude.json`.
+    Local(String),
+    /// A folder's `.mcp.json`, shared by every account that opens it.
+    Project(String),
+}
+
+impl Scope {
+    pub fn label(&self) -> String {
+        match self {
+            Scope::User => "User".into(),
+            Scope::Local(folder) => format!("Local, {folder}"),
+            Scope::Project(folder) => format!("Project, {folder}"),
+        }
+    }
+}
+
+/// One server, with the accounts that have it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    pub name: String,
+    /// `stdio`, `http`, `sse` or what the file says.
+    pub transport: String,
+    pub scope: Scope,
+    /// The command's file name or the address's host: nothing that can hold a secret.
+    pub target: Option<String>,
+    /// The accounts' names; empty for the project scope (every account reads the file).
+    pub accounts: Vec<String>,
+}
+
+/// Every account's servers, and those of `folder`'s `.mcp.json` when given. A file that cannot be
+/// read adds nothing. Sorted by scope, then name.
+pub fn list(roots: &Roots, accounts: &[Account], folder: Option<&Path>) -> Vec<Server> {
+    let mut found: BTreeMap<(Scope, String, String, Option<String>), Vec<String>> = BTreeMap::new();
+    for account in accounts {
+        let path = crate::accounts::claude_json(roots, account);
+        let Ok(Some(json)) = crate::cc_config::read(&path) else { continue };
+        let mut add = |scope: Scope, servers: Option<&Value>| {
+            for (name, server) in servers.and_then(Value::as_object).into_iter().flatten() {
+                let (transport, target) = describe(server);
+                let names = found.entry((scope.clone(), name.clone(), transport, target)).or_default();
+                if !names.contains(&account.name) {
+                    names.push(account.name.clone());
+                }
+            }
+        };
+        add(Scope::User, json.get("mcpServers"));
+        for (folder, project) in json.get("projects").and_then(Value::as_object).into_iter().flatten() {
+            add(Scope::Local(folder.clone()), project.get("mcpServers"));
+        }
+    }
+    if let Some(folder) = folder
+        && let Ok(Some(json)) = crate::cc_config::read(&folder.join(".mcp.json"))
+    {
+        let shown = folder.to_string_lossy().replace('\\', "/");
+        for (name, server) in json.get("mcpServers").and_then(Value::as_object).into_iter().flatten() {
+            let (transport, target) = describe(server);
+            found.entry((Scope::Project(shown.clone()), name.clone(), transport, target)).or_default();
+        }
+    }
+    found
+        .into_iter()
+        .map(|((scope, name, transport, target), accounts)| Server { name, transport, scope, target, accounts })
+        .collect()
+}
+
+/// A server's transport and safe target.
+fn describe(server: &Value) -> (String, Option<String>) {
+    let url = server.get("url").and_then(Value::as_str);
+    let transport = server
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| if url.is_some() { "http" } else { "stdio" }.to_owned());
+    let target = match url {
+        Some(url) => host(url),
+        None => server.get("command").and_then(Value::as_str).and_then(command_name),
+    };
+    (transport, target)
+}
+
+/// The host (and port) of an address: no scheme, user, path, query or fragment.
+fn host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host: String =
+        host.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')).collect();
+    (!host.is_empty()).then_some(host)
+}
+
+/// The file name of a command: `npx`, `node.exe`, `uvx`. A command written with its arguments
+/// in one string gives only its first word.
+fn command_name(command: &str) -> Option<String> {
+    let first = command.split_whitespace().next()?;
+    let name = first.rsplit(['/', '\\']).next()?.trim_matches('"');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(roots: &Roots, slug: &str, primary: bool) -> Account {
+        let cli_dir = roots.home.join(".claude-accounts").join(slug).join("cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        Account {
+            slug: slug.into(),
+            name: slug.to_uppercase(),
+            color: [0; 3],
+            primary,
+            cli_dir,
+            desktop_dir: roots.home.join("d").join(slug),
+        }
+    }
+
+    #[test]
+    fn every_account_and_scope_is_listed_and_no_secret_is_read() {
+        let dir = crate::util::testing::TempDir::new("mcp-servers");
+        let roots = dir.roots();
+        let home = roots.home.clone();
+        let main = account(&roots, "main", true);
+        let work = account(&roots, "work", false);
+        let secret = "sk-SECRET-123";
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "files": {"command": "C:\\tools\\npx.cmd", "args": ["--token", secret], "env": {"KEY": secret}},
+                    "web": {"type": "http", "url": format!("https://user:{secret}@api.example.com:8443/mcp?key={secret}"),
+                            "headers": {"Authorization": secret}}
+                },
+                "projects": {"C:/src/app": {"mcpServers": {"db": {"command": format!("uvx --key {secret}")}}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            work.cli_dir.join(".claude.json"),
+            serde_json::json!({"mcpServers": {"files": {"command": "C:\\tools\\npx.cmd", "env": {"KEY": "other"}}}})
+                .to_string(),
+        )
+        .unwrap();
+        let folder = home.join("proj");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(".mcp.json"),
+            r#"{"mcpServers":{"shared":{"type":"sse","url":"http://localhost:9/x"}}}"#,
+        )
+        .unwrap();
+
+        let servers = list(&roots, &[main, work], Some(&folder));
+        let shown: Vec<_> = servers
+            .iter()
+            .map(|s| {
+                (s.scope.label(), s.name.as_str(), s.transport.as_str(), s.target.as_deref(), s.accounts.join(","))
+            })
+            .collect();
+        let project = format!("Project, {}", folder.to_string_lossy().replace('\\', "/"));
+        assert_eq!(
+            shown,
+            [
+                ("User".to_owned(), "files", "stdio", Some("npx.cmd"), "MAIN,WORK".to_owned()),
+                ("User".to_owned(), "web", "http", Some("api.example.com:8443"), "MAIN".to_owned()),
+                ("Local, C:/src/app".to_owned(), "db", "stdio", Some("uvx"), "MAIN".to_owned()),
+                (project, "shared", "sse", Some("localhost:9"), String::new()),
+            ]
+        );
+        assert!(!format!("{servers:?}").contains("SECRET"), "no argument, env, header, user or query is read");
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_adds_nothing() {
+        let dir = crate::util::testing::TempDir::new("mcp-servers-none");
+        let roots = dir.roots();
+        let home = roots.home.clone();
+        let main = account(&roots, "main", true);
+        std::fs::write(home.join(".claude.json"), "not json").unwrap();
+        assert!(list(&roots, &[main], Some(&home.join("nowhere"))).is_empty());
+    }
+}
