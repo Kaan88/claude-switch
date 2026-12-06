@@ -242,7 +242,9 @@ pub(crate) fn saved_config(roots: &Roots) -> Result<Option<Config>, Refusal> {
     if let Some(share) = raw.get("settingsShare")
         && (!share.is_object()
             || share.get("master").is_some_and(|m| !m.is_string())
-            || share.get("off").is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
+            || ["off", "separate"]
+                .iter()
+                .any(|k| share.get(*k).is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))))
     {
         return Err(Refusal::Invalid("The saved sharing choices could not be read; nothing was synced.".into()));
     }
@@ -331,6 +333,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         compact: crate::compact::Preferences::read(&file["compact"]),
         meaning: crate::meaning::Prefs::read(&file["meaning"]),
         updates: UpdatePrefs::read(&file["updates"]),
+        welcome_seen: flag("welcomeSeen", !file.is_null()),
     }
 }
 
@@ -493,6 +496,7 @@ fn config_value(config: &Config) -> Value {
         "compact": config.compact.json(),
         "meaning": config.meaning.json(),
         "updates": config.updates.json(),
+        "welcomeSeen": config.welcome_seen,
     })
 }
 
@@ -556,6 +560,21 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), old);
+    }
+
+    #[test]
+    fn the_welcome_shows_on_a_first_start_only() {
+        let t = TempDir::new("cfg-welcome");
+        let roots = t.roots();
+        let mut c = load(&roots);
+        assert!(!c.welcome_seen, "no settings yet: a first start");
+        save(&roots, &c).unwrap();
+        assert!(!load(&roots).welcome_seen, "kept unseen until shown");
+        c.welcome_seen = true;
+        save(&roots, &c).unwrap();
+        assert!(load(&roots).welcome_seen);
+        put(&roots.config_file(), r#"{"current":"main"}"#);
+        assert!(load(&roots).welcome_seen, "an install from before the welcome is not a first start");
     }
 
     #[test]

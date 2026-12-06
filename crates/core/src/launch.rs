@@ -189,7 +189,7 @@ fn resume_checked(
     if uses_cli && !crate::accounts::status(roots, account).cli_logged_in {
         return Err(Refusal::NotLoggedIn(account.name.clone()));
     }
-    crate::share::prepare_cli(roots, account, Some(session))?;
+    crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let folder = folder_name(&session.cwd);
@@ -245,7 +245,7 @@ pub fn fork(roots: &Roots, config: &Config, session: &Session, account: &str, ne
     if !crate::accounts::status(roots, account).cli_logged_in {
         return Err(Refusal::NotLoggedIn(account.name.clone()));
     }
-    crate::share::prepare_cli(roots, account, Some(session))?;
+    crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Copy", account.name, folder_name(&session.cwd));
@@ -279,7 +279,7 @@ pub fn branch(
     if !crate::accounts::status(roots, account).cli_logged_in {
         return Err(Refusal::NotLoggedIn(account.name.clone()));
     }
-    crate::share::prepare_cli(roots, account, Some(session))?;
+    crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Branch", account.name, folder_name(&session.cwd));
@@ -323,7 +323,7 @@ pub fn new_session(roots: &Roots, config: &Config, account: &str, app: App, cwd:
         return open_desktop(config, account);
     }
     let account = find_account(config, account)?;
-    crate::share::prepare_cli(roots, account, None)?;
+    crate::share::prepare_cli(roots, account, None, config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let label = format!("{} · {} · New", account.name, folder_name(cwd));
     Ok(session_launch(roots, account, &[], cwd.to_path_buf(), Place::Terminal, label))
@@ -395,7 +395,7 @@ pub const FILE_CHECKPOINTING: (&str, &str) = ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECK
 /// `claude auth login` for the account, in a terminal.
 pub fn login(roots: &Roots, config: &Config, account: &str) -> Result<Launch, Refusal> {
     let account = find_account(config, account)?;
-    crate::share::prepare_cli(roots, account, None)?;
+    crate::share::prepare_cli(roots, account, None, config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let label = format!("{} · Sign in", account.name);
     Ok(cli_launch(account, &["auth", "login"], roots.home.clone(), Place::Terminal, label))

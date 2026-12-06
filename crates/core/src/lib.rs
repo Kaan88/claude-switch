@@ -336,6 +336,9 @@ pub struct Config {
     pub meaning: meaning::Prefs,
     /// Claude Code updates at the start, and where they are looked up (`config::UpdatePrefs`).
     pub updates: config::UpdatePrefs,
+    /// The welcome screen was shown (or skipped). A config written before it existed counts as
+    /// seen: only a first start shows it by itself.
+    pub welcome_seen: bool,
 }
 
 /// Convenience for callers: the account with this slug.

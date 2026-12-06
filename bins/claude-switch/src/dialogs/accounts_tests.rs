@@ -78,3 +78,33 @@ fn an_account_is_made_master_or_keeps_its_own_claude_code_settings() {
     st.config.settings_share.master = "gone".into();
     assert_eq!(settings_master(&st.config), "main");
 }
+
+#[test]
+fn adding_an_account_asks_before_sharing_and_keep_separate_keeps_it_apart() {
+    let now = Instant::now();
+    for (button, separate) in [(OK, false), (KEEP_SEPARATE, true)] {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        let before = st.config.accounts.len();
+        st.dialog = Some(name_dialog("Add an account", "Own", NameFor::Add));
+        click(&mut st, now, OK, 0.0);
+        match &st.dialog {
+            Some(Dialog::Confirm { text, ok, then: Pending::AddAccount { name }, .. }) => {
+                assert_eq!((name.as_str(), ok.as_str()), ("Own", "Share"));
+                assert!(
+                    text.contains("projects") && text.contains("settings-backups") && text.contains("Keep separate")
+                );
+            }
+            _ => panic!("expected the question before anything is added"),
+        }
+        assert_eq!(st.config.accounts.len(), before, "nothing is added before the answer");
+        click(&mut st, now, button, 0.0);
+        let added = st.config.accounts.last().unwrap().slug.clone();
+        assert_eq!(st.config.accounts.len(), before + 1);
+        assert_eq!(st.config.settings_share.is_separate(&added), separate);
+        assert_eq!(st.config.settings_share.shares(&added), !separate);
+        // Changeable later in Accounts.
+        let k = st.config.accounts.len() - 1;
+        account_action(&mut st, now, k, ACT_SEPARATE);
+        assert_eq!(st.config.settings_share.is_separate(&added), !separate);
+    }
+}
