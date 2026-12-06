@@ -26,7 +26,7 @@ const MODEL: u32 = 10;
 /// Said in the handover window when OpenCode, which writes the summary, is not installed.
 /// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
 pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
-pub(crate) const NO_OPENCODE: &str = "The handover summary is written by OpenCode, which was not found. Install it from      opencode.ai and press Refresh models, or set OPENCODE_EXE to its full path. Switch's other features work without it.";
+pub(crate) const NO_OPENCODE: &str = "The handover summary is written by OpenCode, which was not found. Install it from opencode.ai and press Refresh models, or set OPENCODE_EXE to its full path. Switch's other features work without it.";
 const ACCOUNT: u32 = 11;
 const REFRESH: u32 = 12;
 pub(crate) const EDITOR: u32 = 13;
@@ -911,7 +911,8 @@ impl Compact {
                 self.new_name.handle_key(k, mods, text, true);
             }
         } else if *k == KeyName::Enter && mods.ctrl && self.phase == Phase::Setup {
-            return Some(OK);
+            // As the button: nothing while it is disabled (`make_blocked`).
+            return (self.make_blocked().is_none() && self.job.is_none()).then_some(OK);
         } else if self.phase == Phase::Preview || (self.phase == Phase::Setup && self.job.is_none()) {
             self.editor().key(k, mods, text);
         }

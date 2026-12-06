@@ -545,6 +545,8 @@ fn without_opencode_make_handover_says_why_and_stays_visible_but_disabled() {
     dialog.models.clear();
     dialog.program = None;
     assert_eq!(dialog.make_blocked(), Some(NO_OPENCODE));
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    assert_eq!(dialog.key(&KeyName::Enter, ctrl, None), None, "Ctrl+Enter does nothing while disabled");
     let hits = draw_review(&mut dialog, 900.0, 640.0, 1.0, None);
     assert!(!hits.iter().any(|(_, t)| *t == Target::Dialog(OK)), "no hit on the disabled button");
     assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(REFRESH)), "Refresh models stays");

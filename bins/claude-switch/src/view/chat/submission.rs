@@ -82,6 +82,9 @@ pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the 
 pub(crate) const WITHHELD_TERMINAL_NOT_TAKEN: &str = "Claude Code did not take /clear after its Enter, and you \
     typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI input (if your own \
     Enter ran it, the session was cleared without the handover)";
+/// Terminal input while Switch took back a `/clear` that never showed in time (no Enter of
+/// Switch's was written; only the user's own Enter could have run it).
+pub(crate) const WITHHELD_TERMINAL_NOT_SHOWN: &str = "/clear did not show on the CLI input in time, and you typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI input (if your own Enter ran it, the session was cleared without the handover)";
 /// Terminal input while Switch took back a `/clear` whose Enter could not be written.
 pub(crate) const WITHHELD_TERMINAL_ENTER_FAILED: &str = "the Enter for /clear could not be written to the \
     terminal, and you typed in the terminal while Switch was taking it back off, so /clear may still be on the CLI \
@@ -1526,7 +1529,8 @@ impl AppState {
             read: Reading::Other,
         });
         if let Some(guard) = guard {
-            chat.job_clear = Some(super::JobClear { guard, typed: Instant::now(), enter_failed: false });
+            chat.job_clear =
+                Some(super::JobClear { guard, typed: Instant::now(), enter_failed: false, entered: false });
             chat.staging.result = None;
         }
     }
@@ -1624,8 +1628,10 @@ impl Chat {
         let owned = self.staging.owned.as_ref()?;
         matches!(owned.step, OwnedStep::Withdraw { .. }).then_some(if clear.enter_failed {
             WITHHELD_TERMINAL_ENTER_FAILED
-        } else {
+        } else if clear.entered {
             WITHHELD_TERMINAL_NOT_TAKEN
+        } else {
+            WITHHELD_TERMINAL_NOT_SHOWN
         })
     }
 
@@ -2512,6 +2518,9 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
         && tab.pane.as_ref().and_then(|p| p.chat.job_clear.as_ref()).is_some_and(|clear| clear.guard.job == job.token)
     {
         job.seen.clear_entered = true;
+        if let Some(clear) = tab.pane.as_mut().and_then(|p| p.chat.job_clear.as_mut()) {
+            clear.entered = true;
+        }
     }
     let first_read = if job_own && !input.into_turn { super::in_place::FirstRead::submitted(tab) } else { None };
     if job_own && let Some(job) = &mut tab.in_place {

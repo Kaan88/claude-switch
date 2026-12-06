@@ -24,6 +24,7 @@ const FULLSCREEN: &str = "Claude Code draws its full-screen view in this tab, wh
     (type /tui default there, or set Where it continues to A new tab)";
 
 /// A saved automatic handover whose session changed before `/clear` ran: clearing would lose it.
+const SAVED_CHANGING: &str = "the old session changed while saving the handover";
 const SAVED_CHANGED: &str = "the old session changed after the handover was saved";
 
 /// The tab's session could not be verified until the deadline: `/clear` was never sent.
@@ -69,10 +70,15 @@ const WAITS_TERMINAL: &str = "the tab shows its terminal; it starts once the tab
 const WAITS_REST: &str =
     "Claude Code is busy (a turn, a request or a queued message); it starts once Claude Code is at rest";
 
-/// While the tab waits to follow the CLI, the running records are read this often.
 /// How often in all a handover types its `/clear` when it does not show on the input in time.
 pub(crate) const CLEAR_TRIES: u8 = 3;
-const CLEAR_NOT_SHOWN: &str = "Claude Code did not take /clear: it did not show on its input line after 3 tries,     so Switch took it back off each time and nothing was cleared";
+/// How long after a `/clear` that did not show the input must stay quiet and empty before it is
+/// typed again: a late echo of the first shows within it.
+pub(crate) const CLEAR_SETTLE: Duration = Duration::from_secs(3);
+const CLEAR_NOT_SHOWN: &str =
+    "Claude Code did not take /clear: it did not show on its input line after 3 tries, and nothing was cleared";
+const CLEAR_LATE: &str = "/clear did not show on Claude Code's input in time, and text appeared there afterwards, so Switch typed nothing more and nothing was cleared: check the terminal and clear its input";
+/// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
 
@@ -124,9 +130,16 @@ pub(crate) fn rest_blocker(reason: &str) -> Option<(&'static str, bool)> {
 }
 
 /// The reason a handover stopped for says that its `/clear` may have run (`in_place_failed`).
+/// The handover stopped because its summary no longer covers the session (something happened
+/// after it was made): it must not be started again as it is.
+pub(crate) fn no_longer_covers(reason: &str) -> bool {
+    [STALE, SAVED_CHANGED, SAVED_CHANGING, super::submission::WITHHELD_CHANGED].contains(&reason)
+}
+
 pub(crate) fn clear_may_have_run(reason: &str) -> bool {
     use super::submission::{
-        WITHHELD_ENTER_UNSURE, WITHHELD_TERMINAL, WITHHELD_TERMINAL_ENTER_FAILED, WITHHELD_TERMINAL_NOT_TAKEN,
+        WITHHELD_ENTER_UNSURE, WITHHELD_TERMINAL, WITHHELD_TERMINAL_ENTER_FAILED, WITHHELD_TERMINAL_NOT_SHOWN,
+        WITHHELD_TERMINAL_NOT_TAKEN,
     };
     [
         FOLLOW_NOT_SHOWN,
@@ -134,6 +147,8 @@ pub(crate) fn clear_may_have_run(reason: &str) -> bool {
         WITHHELD_TERMINAL,
         WITHHELD_TERMINAL_ENTER_FAILED,
         WITHHELD_TERMINAL_NOT_TAKEN,
+        // Still counted: the user's own Enter in the terminal could have run it.
+        WITHHELD_TERMINAL_NOT_SHOWN,
     ]
     .contains(&reason)
 }
@@ -634,41 +649,68 @@ impl AppState {
         changed
     }
 
-    /// The user came back to the tab of a running job (it was behind at the last tick): the
-    /// keyboard leaves its terminal drawer, where it may have stayed since the handover's skill
-    /// was typed there, so the gate, which writes nothing to the tab in front while its drawer
-    /// has the keyboard, goes on. A click into the drawer after that is the user's, and holds the
-    /// job as before (`DRAWER`, `Held::Drawer`).
-    /// The job's `/clear` did not show on the input in time (its Enter never written): once the
-    /// gate has taken exactly that line back off, the job types it again from `Stage::Clear`,
-    /// with every check of the first try, up to [`CLEAR_TRIES`] in all. Taken back not cleanly
-    /// (`settle_job_clear` then says "did not take"), or tried too often, the job stops.
+    /// The job's `/clear` did not show on the input in time, and its Enter was never written.
+    /// Once the gate is done with that line (taken back, or never seen), the job waits
+    /// [`CLEAR_SETTLE`] and types it again from `Stage::Clear`, with every check of the first
+    /// try, only if the CLI then shows a quiet, empty input: a late echo of the first `/clear`
+    /// (or anything else on the input) stops the job instead, so `/clear` is never typed twice
+    /// on one line nor left there unowned. Up to [`CLEAR_TRIES`] in all.
     fn clear_not_shown(tab: &mut crate::tabs::Tab, now: Instant) -> Step {
-        let in_flight = tab.pane.as_ref().is_some_and(|pane| pane.chat.job_clear.is_some());
-        if in_flight {
-            // Still being taken back: wait for how that ends.
+        let keep = |tab: &mut crate::tabs::Tab| {
             if let Some(pane) = tab.pane.as_mut() {
                 pane.chat.clear_withheld = Some(super::submission::WITHHELD_NOT_SHOWN);
             }
-            return Step::Wait;
+            Step::Wait
+        };
+        if tab.pane.as_ref().is_some_and(|pane| pane.chat.job_clear.is_some()) {
+            return keep(tab); // Still being taken back: wait for how that ends.
         }
         let Some(job) = tab.in_place.as_mut() else { return Step::Wait };
         if job.seen.clear_tries + 1 >= CLEAR_TRIES {
             return Step::Fail(CLEAR_NOT_SHOWN);
         }
+        let since = *job.seen.not_shown.get_or_insert(now);
+        if now < since + CLEAR_SETTLE {
+            return keep(tab);
+        }
+        let demo = tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
+        let input = super::submission::screen::prompt(&tab.term.screen);
+        let quiet = demo
+            || tab.pane.as_ref().is_some_and(|pane| {
+                pane.chat.last_output.is_none_or(|at| now.saturating_duration_since(at) >= super::QUIET)
+            });
+        match input.as_deref() {
+            Some("") if quiet => {}
+            // Something arrived on the input after all (the first /clear, late): not Switch's to
+            // type over or take back without seeing it whole.
+            Some(text) if !text.is_empty() && !demo => return Step::Fail(CLEAR_LATE),
+            _ => return keep(tab), // Not readable or not quiet yet; the step's deadline decides.
+        }
+        let job = tab.in_place.as_mut().unwrap();
         job.seen.clear_tries += 1;
+        job.seen.not_shown = None;
         job.seen.typed = None;
         job.seen.refused = None;
         job.stage = Stage::Clear;
         job.since = now;
         if let Some(pane) = tab.pane.as_mut() {
-            // The gate's own notice about the line it took back is about this try only.
-            pane.chat.error = None;
-            pane.chat.retry = None;
+            // Only the gate's own notice about that line; anything else in the box stays.
+            let chat = &mut pane.chat;
+            if chat
+                .error
+                .is_some_and(|e| e == super::submission::COMMAND_TIMEOUT || e == super::submission::COMMAND_WITHDRAWN)
+            {
+                chat.error = None;
+            }
         }
         Step::Wait
     }
 
+    /// The user came back to the tab of a running job (it was behind at the last tick): the
+    /// keyboard leaves its terminal drawer, where it may have stayed since the handover's skill
+    /// was typed there, so the gate, which writes nothing to the tab in front while its drawer
+    /// has the keyboard, goes on. A click into the drawer after that is the user's, and holds the
+    /// job as before (`DRAWER`, `Held::Drawer`).
     fn in_place_front(&mut self, id: u64) {
         let shown = self.tabs.active == Some(id);
         let Some(tab) = self.tabs.get_mut(id) else { return };
@@ -947,7 +989,7 @@ impl AppState {
                         return Step::SaveFailed(why);
                     }
                     match job.auto_basis.as_ref().map(|(file, stamp)| crate::auto_handover::coverage(file, *stamp)) {
-                        Some(Cover::Changed) => return Step::Fail("the old session changed while saving the handover"),
+                        Some(Cover::Changed) => return Step::Fail(SAVED_CHANGING),
                         // Saved now; the next tick checks it again before /clear.
                         Some(Cover::Unsettled) => return Step::Wait,
                         _ => {}
@@ -1668,6 +1710,7 @@ mod tests {
             guard: super::super::ClearGuard { job: token, basis: None },
             typed: now,
             enter_failed: false,
+            entered: false,
         });
         r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
         r.st.in_place_tick(now);
@@ -1675,9 +1718,13 @@ mod tests {
         assert_eq!(r.chat().clear_withheld, Some(super::super::submission::WITHHELD_NOT_SHOWN));
         // Taken back: the job goes back to typing /clear, with every check of a first try.
         r.chat().job_clear = None;
+        let mut now = now;
         for tries in 1..CLEAR_TRIES {
             r.tab().in_place.as_mut().unwrap().stage = Stage::Follow;
             r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
+            r.st.in_place_tick(now);
+            assert_eq!(r.stage(), Some(Stage::Follow), "waits for a quiet input first");
+            now += CLEAR_SETTLE;
             r.st.in_place_tick(now);
             assert_eq!(r.stage(), Some(Stage::Clear), "try {tries}");
             let job = r.tab().in_place.as_ref().unwrap();
@@ -1694,6 +1741,64 @@ mod tests {
         r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
         assert!(r.st.in_place_tick(now));
         assert!(r.tab().in_place.is_none());
+    }
+
+    /// Try again is offered only for a manual handover that never cleared and still covers the
+    /// session; Cancel works only before /clear is typed, and asks nothing again.
+    #[test]
+    fn the_stopped_cards_try_again_and_the_running_cards_cancel() {
+        let now = Instant::now();
+        let retry_after = |reason: &'static str, automatic: bool| {
+            let mut r = Real::new("card-retry");
+            cleared(&mut r, Stage::Clear, now);
+            if automatic {
+                let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+                let stamp = crate::auto_handover::stamp(&file).unwrap();
+                r.tab().in_place.as_mut().unwrap().auto_basis = Some((file, stamp));
+            }
+            let id = r.id;
+            r.st.in_place_failed(id, reason);
+            r.tab().handover_card.as_ref().unwrap().retry.is_some()
+        };
+        assert!(retry_after("the tab's program ended", false));
+        for reason in [STALE, SAVED_CHANGED, SAVED_CHANGING, super::super::submission::WITHHELD_CHANGED] {
+            assert!(!retry_after(reason, false), "{reason}");
+        }
+        assert!(!retry_after("the tab's program ended", true), "automatic: never");
+        assert!(!retry_after(FOLLOW_NOT_SHOWN, false), "may have cleared: never");
+
+        // Try again with the session gone from the list: said, nothing started.
+        let mut r = Real::new("card-retry-missing");
+        cleared(&mut r, Stage::Clear, now);
+        let saved = r.root.join("kept.md");
+        std::fs::write(
+            &saved,
+            "## Goal
+
+Continue.",
+        )
+        .unwrap();
+        r.tab().in_place.as_mut().unwrap().saved = saved;
+        let id = r.id;
+        r.st.in_place_failed(id, "the tab's program ended");
+        let since = r.tab().handover_card.as_ref().unwrap().since;
+        r.st.retry_stopped_handover(since);
+        assert!(r.tab().in_place.is_none());
+        assert!(r.notice().contains("not in the list"), "{}", r.notice());
+
+        // Cancel: only before /clear is typed; it stops with no question asked again.
+        let mut r = Real::new("card-cancel");
+        cleared(&mut r, Stage::Follow, now);
+        r.st.cancel_handover();
+        assert!(r.tab().in_place.is_some(), "after /clear was typed: no Cancel");
+        let mut r = Real::new("card-cancel-clear");
+        cleared(&mut r, Stage::Clear, now);
+        r.tab().auto.done = Some(OLD.into());
+        r.st.cancel_handover();
+        assert!(r.tab().in_place.is_none());
+        assert!(!r.tab().auto.ask, "a user's cancel does not ask again");
+        let card = r.tab().handover_card.as_ref().unwrap();
+        assert!(card.failure.as_deref().is_some_and(|f| f.contains("cancelled")));
     }
 
     #[test]

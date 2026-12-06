@@ -145,9 +145,10 @@ detects "owner GONE" but does not close the job by itself.
   the composer's "The command did not appear on the CLI input line" says the gate's 5-second wait
   for `/clear` to show on the input ran out, so its Enter was never written; a busy screen (a running
   subagent, a goal's line) is the likely reason, not proven, as no recording of that screen exists.
-  The handover now types `/clear` again, up to 3 times in all, once the gate has taken exactly that
-  line back off (`WITHHELD_NOT_SHOWN`, `in_place::clear_not_shown`); never after an Enter, never while
-  the take-back runs. A stopped card offers Open handover, Show terminal and (when no `/clear` ran)
+  The handover now types `/clear` again, up to 3 times in all, once the gate is done with that line
+  and the input has stayed quiet and empty for 3 seconds (`WITHHELD_NOT_SHOWN`,
+  `in_place::clear_not_shown`); never after an Enter, never while the take-back runs, and a late echo
+  stops it. A stopped card offers Open handover, Show terminal and (when no `/clear` ran)
   Try again.
 - **Live checks** (done 2026-12-04 on `live-checks`, Claude Code 2.1.335, haiku): `rename_session` sent
   during a turn is answered at once (5 ms; fixture `2.1.335/rename-turn`), so `REPLY_TIME` stands; a

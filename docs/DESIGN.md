@@ -1157,8 +1157,13 @@ for the user's Enter have a stationary indicator.
   the card leaves the existing draft recovery and retry behaviour available. A running in-place card
   has **Cancel** until its `/clear` is typed.
 * A `/clear` that does not show on the CLI input within the gate's wait (a busy screen) has no
-  Enter written; once the gate has taken exactly that line back off, the handover types it again,
-  3 times in all, before it stops.
+  Enter written. Once the gate is done with that line (taken back exactly, or never seen), the
+  handover waits 3 seconds and types it again from its first step, with every check, only if the
+  input is then quiet and empty; 3 tries in all. Text appearing on the input meanwhile (a late echo
+  of the first `/clear`) stops the handover without typing anything more. Terminal input while it
+  is taken back stops it as before (the user's own Enter could have run it). Try again is not
+  offered for an automatic handover nor for one whose summary no longer covers the session, and
+  Cancel asks nothing again.
 * The divider belongs to the destination's first page of messages. Its completion mark in
   `marks.json` records the source ID and, for an automatic handover, its sampled percentage.
   The early continuation link alone is insufficient after a crash. Older links without

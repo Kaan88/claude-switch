@@ -467,19 +467,24 @@ fn one_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).take(140).collect()
 }
 
-/// Whether the account's Claude Code has the `switch-handover` plugin installed (its
-/// `installed_plugins.json`), which the Handover chip's `/switch-handover:switch-compact` needs.
-/// The installer ships only Switch itself, so without it the chip opens Switch's own dialog.
-pub(super) fn handover_plugin_installed(account: Option<&Path>, primary: Option<&Path>) -> bool {
+/// The Handover chip's command, from the `switch-handover` plugin.
+pub(super) const HANDOVER_COMMAND: &str = "switch-handover:switch-compact";
+
+/// Whether the account's Claude Code offers the Handover chip's command in `cwd`: found by the
+/// same discovery as the command picker (scope, project folder, install path), and not switched
+/// off in the account's `settings.json` (`enabledPlugins`). The installer ships only Switch
+/// itself, so without it the chip opens Switch's own dialog.
+pub(super) fn handover_plugin_installed(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> bool {
     let Some(account) = account.filter(|p| plain_root(p)) else { return false };
-    let root = shared_dir(account, primary, "plugins");
-    let Some(data) = read_json(&root.join("installed_plugins.json")) else { return false };
-    data["plugins"].as_object().is_some_and(|plugins| {
-        plugins.iter().any(|(key, versions)| {
-            key.split_once('@').is_some_and(|(name, _)| name == "switch-handover")
-                && versions.as_array().is_some_and(|v| !v.is_empty())
+    let disabled = read_json(&account.join("settings.json")).is_some_and(|settings| {
+        settings["enabledPlugins"].as_object().is_some_and(|plugins| {
+            plugins.iter().any(|(key, on)| key.starts_with("switch-handover@") && on.as_bool() == Some(false))
         })
-    })
+    });
+    !disabled
+        && discover(Some(account), primary, cwd)
+            .iter()
+            .any(|command| command.name.trim_start_matches('/') == HANDOVER_COMMAND)
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -777,18 +782,35 @@ mod tests {
     }
 
     #[test]
-    fn the_handover_plugin_counts_only_when_installed_for_the_account() {
+    fn the_handover_plugin_counts_as_the_picker_finds_it_and_only_while_switched_on() {
         let scratch = crate::testing::Scratch::new("cs-handover-plugin");
         let account = scratch.join("acct");
-        std::fs::create_dir_all(account.join("plugins")).unwrap();
-        assert!(!handover_plugin_installed(Some(&account), None), "no plugin list");
-        let list = account.join("plugins").join("installed_plugins.json");
-        std::fs::write(&list, r#"{"plugins":{"other@market":[{"scope":"user"}]}}"#).unwrap();
-        assert!(!handover_plugin_installed(Some(&account), None));
-        std::fs::write(&list, r#"{"plugins":{"switch-handover@claude-switch":[]}}"#).unwrap();
-        assert!(!handover_plugin_installed(Some(&account), None), "no install of it");
-        std::fs::write(&list, r#"{"plugins":{"switch-handover@claude-switch":[{"scope":"user"}]}}"#).unwrap();
-        assert!(handover_plugin_installed(Some(&account), None));
-        assert!(!handover_plugin_installed(None, None));
+        let cwd = scratch.join("project");
+        let install = account.join("plugins/cache/claude-switch/switch-handover/1.0");
+        fs::create_dir_all(install.join("skills/switch-compact")).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(
+            install.join("skills/switch-compact/SKILL.md"),
+            "---
+name: switch-compact
+---
+Body",
+        )
+        .unwrap();
+        let has = || handover_plugin_installed(Some(&account), None, &cwd);
+        assert!(!has(), "no plugin list");
+        let list = account.join("plugins/installed_plugins.json");
+        let write = |entry: serde_json::Value| {
+            let data = serde_json::json!({"plugins": {"switch-handover@claude-switch": [entry]}});
+            fs::write(&list, data.to_string()).unwrap();
+        };
+        write(serde_json::json!({"installPath": install, "scope": "local", "projectPath": scratch.join("other")}));
+        assert!(!has(), "installed for another project only");
+        write(serde_json::json!({"installPath": install, "scope": "user"}));
+        assert!(has());
+        fs::write(account.join("settings.json"), r#"{"enabledPlugins":{"switch-handover@claude-switch":false}}"#)
+            .unwrap();
+        assert!(!has(), "switched off");
+        assert!(!handover_plugin_installed(None, None, &cwd));
     }
 }

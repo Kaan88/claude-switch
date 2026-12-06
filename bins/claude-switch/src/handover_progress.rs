@@ -162,6 +162,10 @@ impl AppState {
         let Some((tab, card)) = self.stopped_card(since) else { return };
         let (Some(retry), Some(saved)) = (card.retry.clone(), card.saved.clone()) else { return };
         let source = card.source.clone();
+        // One handover a session at a time: a written or failed one in the background opens instead.
+        if self.background_handover_of(&source, Instant::now()) {
+            return;
+        }
         let Some(session) = self.by_id.get(&source).and_then(|&i| self.sessions.get(i)).cloned() else {
             self.warn("Could not try again", "The session is not in the list. Refresh and try again.".into());
             return;

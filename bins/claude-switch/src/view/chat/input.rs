@@ -97,6 +97,18 @@ pub enum Control {
 }
 
 impl AppState {
+    /// The Handover chip when its skill is not installed: Switch's own handover dialog for the
+    /// shown tab instead of a command Claude Code would not know. False when the skill is there.
+    pub(super) fn handover_chip_dialog(&mut self) -> bool {
+        if self.handover_plugin_ready() {
+            return false;
+        }
+        if let Some(id) = self.tabs.shown().map(|t| t.id) {
+            self.ask_tab_compact(id, None);
+        }
+        true
+    }
+
     /// The Handover chip's plugin is there for the shown tab's account (always in the demo).
     pub(super) fn handover_plugin_ready(&self) -> bool {
         let crate::source::Source::Real(roots) = &self.source else { return true };
@@ -104,7 +116,8 @@ impl AppState {
         let primary = roots.primary_cli_dir();
         let account = tab.account.as_deref().and_then(|slug| claude_switch_core::account(&self.config, slug).ok());
         let dir = account.map_or_else(|| primary.clone(), |a| a.cli_dir.clone());
-        super::commands::handover_plugin_installed(Some(&dir), Some(&primary))
+        let Some(cwd) = tab.pane.as_ref().map(|pane| pane.cwd.clone()) else { return false };
+        super::commands::handover_plugin_installed(Some(&dir), Some(&primary), &cwd)
     }
 }
 
@@ -1046,14 +1059,7 @@ impl AppState {
                 }
                 return self.arm_chat_tick(cx);
             }
-            Control::Handover if !self.handover_plugin_ready() => {
-                // The chip's skill is not installed: Switch's own handover dialog instead of a
-                // command Claude Code would not know.
-                if let Some(id) = self.tabs.shown().map(|t| t.id) {
-                    self.ask_tab_compact(id, None);
-                }
-                return;
-            }
+            Control::Handover if self.handover_chip_dialog() => return,
             Control::Context | Control::Compact | Control::Handover | Control::Clear => {
                 let line = chip_slash(control).unwrap_or_default();
                 return self.chat_run_slash(cx, line.into(), false);
