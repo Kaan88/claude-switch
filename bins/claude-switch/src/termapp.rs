@@ -459,7 +459,6 @@ impl AppState {
 
     /// A key press while a terminal tab is shown and nothing is over it.
     pub fn term_key(&mut self, now: Instant, k: &KeyPress) {
-        self.flush_drop_before_input();
         let Some(tab) = self.tabs.shown() else { return };
         let id = tab.id;
         let pane = tab.focused_pane();
@@ -521,7 +520,6 @@ impl AppState {
     pub fn term_text(&mut self, text: &str) {
         self.typing.frame = crate::typing::KeyFrame::Terminal;
         crate::keytrace::to_terminal();
-        self.flush_drop_before_input();
         self.note_chat_terminal_input();
         let demo_echo = self.source.is_demo() && self.usage.demo_echo;
         if let Some(tab) = self.tabs.shown_mut() {
@@ -552,7 +550,6 @@ impl AppState {
         if self.tabs.shown().is_none_or(|tab| tab.focused_term().ended.is_some()) {
             return;
         }
-        self.flush_drop_before_input();
         self.note_chat_terminal_input();
         let text = clipboard_text();
         if let Some(tab) = self.tabs.shown_mut() {

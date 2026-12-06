@@ -52,7 +52,6 @@ pub struct Window {
     area: Rect,
     pane_area: Rect,
     text_focus: bool,
-    pub drops: attach::DropBatch,
     pub demo_permission: bool,
     pub demo_working: bool,
 }
@@ -69,7 +68,6 @@ impl Window {
             area: Rect::default(),
             pane_area: Rect::default(),
             text_focus: false,
-            drops: Default::default(),
             demo_permission: false,
             demo_working: false,
         }

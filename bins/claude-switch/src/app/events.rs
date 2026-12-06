@@ -242,6 +242,11 @@ impl AppState {
                 }
             }
             Event::Key(k) => crate::keytrace::time("handle", || self.key(cx, k)),
+            Event::FilesDropped(drop) => {
+                if !self.files_dropped(&drop.paths) {
+                    return;
+                }
+            }
             // The Menu key does what Shift+F10 does (`key`); the palette takes it as that key.
             Event::MenuKey { .. } => {
                 if let Some(p) = &mut self.palette {
@@ -315,7 +320,6 @@ impl AppState {
                 if self.start_conversation_search(now) {
                     cx.request_redraw_all();
                 }
-                self.terminal_drop_due(cx, now);
                 // Also the tick a key or terminal output put off (`typing`).
                 let output = self.typing.take(now).unwrap_or(false);
                 self.session_tick(cx, output);
@@ -464,9 +468,6 @@ impl AppState {
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
             self.capture_window(cx);
             self.autosave_soon(cx.now());
-        }
-        if let winit::event::WindowEvent::DroppedFile(file) = event {
-            self.terminal_drop(cx, file.clone());
         }
     }
 
