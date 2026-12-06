@@ -274,7 +274,9 @@ impl AppState {
             let anchor = match kind {
                 MenuKind::Main => self.rect_of(Target::MenuButton),
                 MenuKind::OpenAs => self.rect_of(Target::OpenAs),
-                MenuKind::Row => Some(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)),
+                MenuKind::Row => {
+                    Some(self.row_anchor.take().unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)))
+                }
                 MenuKind::Tab(tab) => return self.tab_menu_chosen(cx.now(), tab, id),
                 MenuKind::Chat(tab, mode) => return self.chat_menu_chosen(cx, tab, mode, id),
                 MenuKind::Field(field) => return self.field_menu_chosen(field, id),
@@ -506,7 +508,9 @@ impl AppState {
         }
         let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else { return false };
         let Some(row) = self.rect_of(Target::Entry(entry)) else { return false };
-        self.row_menu(entry, Rect::new(row.x + 12.0, row.bottom(), 0.0, 0.0));
+        let anchor = Rect::new(row.x + 12.0, row.bottom(), 0.0, 0.0);
+        self.row_menu(entry, anchor);
+        self.row_anchor = Some(anchor);
         true
     }
 

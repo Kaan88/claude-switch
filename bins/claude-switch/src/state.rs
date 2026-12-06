@@ -289,6 +289,9 @@ pub struct AppState {
     /// A Chat press belongs to this tab and, on a card, to the painted revision and page.
     pub chat_press_subject: Option<(u64, Option<(u64, usize)>)>,
     pub mouse: (f32, f32),
+    /// Where the keyboard opened the row menu (`context_key`): its follow-up menus hang there,
+    /// not at the pointer.
+    pub row_anchor: Option<Rect>,
     pub blink: Option<Duration>,
     /// The caret of the find bar over the conversation is lit in this frame.
     pub chat_find_caret: bool,
@@ -441,6 +444,7 @@ impl AppState {
             pressed: None,
             chat_press_subject: None,
             mouse: (-1.0, -1.0),
+            row_anchor: None,
             blink: mdshared_ui::platform::caret_blink_time(),
             chat_find_caret: false,
             session_view: crate::view::Window::new(&win_file),

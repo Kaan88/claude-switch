@@ -91,7 +91,7 @@ pub fn draw_tip(st: &AppState, p: &mut Painter, window: Rect) {
     if let Some(over) = st.tip.shown() {
         let pal = *st.pal();
         // A shortcut at the end, "Read the sessions again (F5)", stands apart in the muted ink.
-        if let Some((label, keys)) = split_shortcut(&over.text) {
+        if let Some((label, keys)) = split_shortcut(&over.text).filter(|_| static_tip(&over.text)) {
             let tip = mdshared_ui::overlay::Bubble::tip_shortcut(p, label, keys, over.anchor, window.w, window.h);
             Cards::for_frame(st, p).draw(p, tip.rect(), pal.popup, |p| tip.draw(p, &pal));
             return;
@@ -99,6 +99,33 @@ pub fn draw_tip(st: &AppState, p: &mut Painter, window: Rect) {
         let tip = mdshared_ui::overlay::Bubble::tip(p, &over.text, over.anchor, window.w, window.h);
         Cards::for_frame(st, p).draw(p, tip.rect, pal.popup, |p| tip.draw(p, &pal));
     }
+}
+
+/// Whether `text` is one of the app's own tooltips with a shortcut, never a tip that shows
+/// user data (a folder named "Report (F1)" keeps its brackets).
+pub fn static_tip(text: &str) -> bool {
+    use crate::state::Target;
+    use crate::termfind::FindControl;
+    let bar = [
+        Target::Refresh,
+        Target::NewSession,
+        Target::SearchInConversations,
+        Target::SearchConversation,
+        Target::SessionToggle,
+    ]
+    .into_iter()
+    .filter_map(crate::topbar::tip_of);
+    let find = [
+        FindControl::Case,
+        FindControl::Word,
+        FindControl::Regex,
+        FindControl::Previous,
+        FindControl::Next,
+        FindControl::Close,
+    ]
+    .into_iter()
+    .filter_map(crate::termfind::tip_of);
+    bar.chain(find).any(|tip| tip == text)
 }
 
 /// A tooltip's text and the shortcut in brackets at its end ("Match case (Alt+C)"), when it
@@ -182,6 +209,9 @@ mod tests {
         assert_eq!(split_shortcut("Sessions (archived)"), None);
         assert_eq!(split_shortcut("No brackets"), None);
         assert_eq!(split_shortcut("(F5)"), None, "nothing before the shortcut");
+        assert!(static_tip("Read the sessions again (F5)") && static_tip("Match case (Alt+C)"));
+        assert!(!static_tip(r"D:\work\Report (F1)"), "a folder's name is user data");
+        assert!(split_shortcut(r"D:\work\Report (F1)").is_some(), "which split_shortcut alone would cut");
     }
 
     #[test]

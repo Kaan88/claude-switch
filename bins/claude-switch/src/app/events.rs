@@ -187,6 +187,7 @@ impl AppState {
                     }
                     Some(Target::Entry(e) | Target::Pin(e) | Target::ArchivePick(e)) if button == Button::Right => {
                         self.mouse = (x, y);
+                        self.row_anchor = None;
                         self.focus = Focus::List;
                         self.row_menu(e, Rect::new(x, y, 0.0, 0.0));
                         self.row_menu_shift(cx.mods().shift);

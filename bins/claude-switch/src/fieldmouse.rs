@@ -558,6 +558,7 @@ mod tests {
         app.hits = vec![(Rect::new(0.0, 100.0, 300.0, 60.0), Target::Entry(entry))];
         assert!(app.context_key());
         assert!(matches!(app.menu, Some((MenuKind::Row, _))));
+        assert_eq!(app.row_anchor, Some(Rect::new(12.0, 160.0, 0.0, 0.0)), "follow-ups hang under the row");
     }
 
     #[test]
