@@ -2535,6 +2535,12 @@ search box, rich text with selection, list rows.
   `f70174ed` is about 520 commits behind the toolkit's main. The newer toolkit brings the menu
   swatch and file drop with points, which Switch could then use in place of its own workarounds.
   Needs a full build, the third-party notices audit (`$reviewedGit`) and a look at the running app.
+  With it (toolkit session, 2026-12-06): CS19 is merged (markdown-shared-rs #309, main `cd8436e`;
+  `docs/features/cs19-windows-update-lock.md`). Adopt `updater::Guarded` for Switch's Windows updates
+  (UI `Updates::finished_guarded`, CLI `install_and_restart_guarded`; a second updater gets Busy;
+  handle InstallerRequired and InstallationChanged), add `<exe>.lck` (made beside the exe by
+  `Guarded::clean_up`) to the installer's uninstall-delete list, and for CS20 make re-running Setup
+  restore a missing exe (installer repair). The toolkit's one-step swap comes with a later pin.
 
 ## The bridge (`claude-workers`)
 
