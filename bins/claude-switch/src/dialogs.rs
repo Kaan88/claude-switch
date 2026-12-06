@@ -76,6 +76,10 @@ pub enum Pending {
     Remove {
         slug: String,
     },
+    /// Open the account's CLI sign-in in a terminal.
+    SignIn {
+        slug: String,
+    },
     /// Close a terminal tab whose program runs.
     CloseTab(u64),
     /// A pane of a tab: (tab, pane).
@@ -462,7 +466,7 @@ pub fn draw_with(
                 card.y + 78.0,
                 tw,
                 st.switch_update.feedback.as_deref().unwrap_or(
-                    "Lists the Claude Code sessions on this computer and opens them in the CLI or the desktop app, as either account.",
+                    "Lists the Claude Code sessions on this computer and opens them in the CLI or the desktop app, as any of your accounts.",
                 ),
                 pal.text,
             );
@@ -684,6 +688,9 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::MeaningAsk { question }) => st.start_meaning_question(question),
             (OK, Pending::UnarchiveAll) => st.unarchive(now, None),
             (OK | CANCEL, Pending::RestartOpenCode(request)) => st.confirm_restart_opencode(request, id == OK),
+            (OK, Pending::SignIn { slug }) => {
+                sign_in(st, now, &slug);
+            }
             (OK, Pending::Remove { slug }) => {
                 match st.source.remove(&mut st.config, &slug) {
                     Ok(()) => accounts_changed(st, now),
@@ -741,13 +748,27 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     }
 }
 
+/// Opens the sign-in of an account's CLI in a terminal; false when it could not be started.
+fn sign_in(st: &mut AppState, now: Instant, slug: &str) -> bool {
+    let name = st.account_name(slug);
+    match st.source.login(&st.config, slug) {
+        Ok(l) => {
+            st.start(now, &l, None, Some(slug), format!("Opened the sign-in for {name} in a terminal"));
+            true
+        }
+        Err(e) => {
+            st.error("Not started", e.to_string());
+            false
+        }
+    }
+}
+
 fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
     let Some(a) = st.config.accounts.get(k).cloned() else { return };
     match act {
-        ACT_LOGIN => match st.source.login(&st.config, &a.slug) {
-            Ok(l) => st.start(now, &l, None, Some(&a.slug), format!("Opened the sign-in for {} in a terminal", a.name)),
-            Err(e) => st.error("Not started", e.to_string()),
-        },
+        ACT_LOGIN => {
+            sign_in(st, now, &a.slug);
+        }
         ACT_DESKTOP => match st.source.open_desktop(&st.config, &a.slug) {
             Ok(l) => st.start(now, &l, None, Some(&a.slug), format!("Opened the desktop app as {}", a.name)),
             Err(e) => st.error("Not started", e.to_string()),
@@ -800,8 +821,9 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
 
 fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<FieldHit>, then: NameFor, title: String) {
     let name = field.text().trim().to_string();
+    let mut added = None;
     let result = match &then {
-        NameFor::Add => st.source.add_account(&mut st.config, &name).map(drop),
+        NameFor::Add => st.source.add_account(&mut st.config, &name).map(|a| added = Some(a.slug)),
         NameFor::Rename(slug) => st.source.rename(&mut st.config, slug, &name),
         NameFor::Tab(id) => {
             st.rename_tab(now, *id, &name);
@@ -815,6 +837,12 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
     match result {
         Ok(()) => {
             accounts_changed(st, now);
+            // A new account has no login yet: its sign-in starts at once.
+            if let Some(slug) = added
+                && sign_in(st, now, &slug)
+            {
+                return;
+            }
             st.dialog = Some(accounts(st, now));
         }
         Err(e) => st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) }),

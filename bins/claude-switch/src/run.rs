@@ -184,7 +184,7 @@ fn native_on_path(program: &Path, path: &OsString) -> io::Result<PathBuf> {
         None
     };
     found.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "A native .exe is required; batch shims are not supported")
+        io::Error::new(io::ErrorKind::NotFound, "Claude Code was not found. Switch needs the native claude.exe; npm and batch copies do not count. Install it in PowerShell with: irm https://claude.ai/install.ps1 | iex")
     })
 }
 

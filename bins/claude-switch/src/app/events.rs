@@ -583,7 +583,7 @@ impl AppState {
             if let Err(why) = self.switch_restart_allowed() {
                 self.switch_update.restarting = false;
                 self.quit = false;
-                self.toast(why.into(), cx.now());
+                self.toast(why, cx.now());
                 cx.request_redraw_all();
                 return true;
             }

@@ -323,13 +323,13 @@ impl SwitchUpdate {
     }
 }
 
-fn restart_blocker(second_window: bool, busy: bool, save_blocked: bool) -> Result<(), &'static str> {
+fn restart_blocker(second_window: bool, busy: Option<String>, save_blocked: bool) -> Result<(), String> {
     if second_window {
-        Err("Use the main Claude Switch window.")
-    } else if busy {
-        Err("Finish running tabs and background work before restarting.")
+        Err("Use the main Claude Switch window.".into())
+    } else if let Some(why) = busy {
+        Err(format!("{why} Restart to update when it is done."))
     } else if save_blocked {
-        Err("Claude Switch needs to be able to save your tabs and layout before restarting.")
+        Err("Claude Switch needs to be able to save your tabs and layout before restarting.".into())
     } else {
         Ok(())
     }
@@ -355,9 +355,9 @@ impl AppState {
                     self.quit = true;
                 }
                 Err(why) => {
-                    self.switch_update.feedback = Some(why.into());
+                    self.switch_update.feedback = Some(why.clone());
                     if self.dialog.is_none() {
-                        self.toast(why.into(), now);
+                        self.toast(why, now);
                     }
                 }
             }
@@ -366,24 +366,38 @@ impl AppState {
         }
     }
 
-    pub(crate) fn switch_restart_allowed(&self) -> Result<(), &'static str> {
-        restart_blocker(
-            self.restore.second_window,
-            self.tabs.running() != 0
-                || self.restore.restoring()
-                || self.cc_update.holds()
-                || self.cc_update.repairing()
-                || self.desktop_job.is_some()
-                || self.naming_job.is_some()
-                || self.branch_jobs != 0
-                || self.opencode.job_pending()
-                || self.workers.cancel_pending()
-                || self.handover_close_note().is_some()
-                || !self.compact.retiring.is_empty()
-                // The restart skips `cancel_compact_work`: wait for a Compact dialog's job.
-                || self.compact_dialog_working(),
-            self.autosave.unread || self.autosave.blocked,
-        )
+    /// What keeps the restart from happening now, said as the thing to wait for.
+    fn restart_busy(&self) -> Option<String> {
+        if let Some(tab) = self.tabs.list.iter().find(|t| t.any_running()) {
+            return Some(format!("Tab \"{}\" is still working.", tab.title()));
+        }
+        let why = if self.restore.restoring() {
+            "Your tabs are still opening."
+        } else if self.cc_update.holds() || self.cc_update.repairing() {
+            "Claude Code is being updated."
+        } else if self.desktop_job.is_some() {
+            "The desktop app is still starting."
+        } else if self.naming_job.is_some() {
+            "A name is still being suggested."
+        } else if self.branch_jobs != 0 {
+            "A branch is still being made."
+        } else if self.opencode.job_pending() {
+            "OpenCode is still being checked."
+        } else if self.workers.cancel_pending() {
+            "A worker is still being stopped."
+        } else if self.handover_close_note().is_some() || !self.compact.retiring.is_empty() {
+            "A handover is still finishing its background work."
+        } else if self.compact_dialog_working() {
+            // The restart skips `cancel_compact_work`: wait for a Compact dialog's job.
+            "The Compact dialog is still doing background work."
+        } else {
+            return None;
+        };
+        Some(why.to_owned())
+    }
+
+    pub(crate) fn switch_restart_allowed(&self) -> Result<(), String> {
+        restart_blocker(self.restore.second_window, self.restart_busy(), self.autosave.unread || self.autosave.blocked)
     }
 
     fn check_switch_update(&mut self, startup: bool) {
@@ -618,10 +632,10 @@ mod tests {
 
     #[test]
     fn restart_needs_the_primary_window_idle_and_able_to_save() {
-        assert!(restart_blocker(false, false, false).is_ok());
-        assert!(restart_blocker(true, false, false).is_err());
-        assert!(restart_blocker(false, true, false).is_err());
-        assert!(restart_blocker(false, false, true).is_err());
+        assert!(restart_blocker(false, None, false).is_ok());
+        assert!(restart_blocker(true, None, false).is_err());
+        assert!(restart_blocker(false, Some("x".into()), false).is_err());
+        assert!(restart_blocker(false, None, true).is_err());
     }
 
     #[test]
@@ -680,7 +694,7 @@ mod tests {
         let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
         assert!(state.switch_restart_allowed().is_ok());
         state.restore.second_window = true;
-        assert_eq!(state.switch_restart_allowed(), Err("Use the main Claude Switch window."));
+        assert_eq!(state.switch_restart_allowed(), Err("Use the main Claude Switch window.".to_string()));
         state.restore.second_window = false;
         state.autosave.blocked = true;
         assert!(state.switch_restart_allowed().unwrap_err().contains("save your tabs"));

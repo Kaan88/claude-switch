@@ -72,7 +72,7 @@ transparency, and tabs that reopen after a restart.
 2. Have the [Claude Code CLI](https://docs.claude.com/en/docs/claude-code) installed (the native
    `claude.exe` on `PATH`) and, if you use it, the Claude desktop app.
 3. Start Claude Switch. Your existing sessions and login are found on their own; add more accounts
-   under **Accounts**.
+   from the **⋯** menu, under **Accounts**.
 
 Want to look around first? `claude-switch --demo` starts it with made-up sessions and accounts.
 
@@ -113,8 +113,12 @@ have to approve the summary model's provider once in Claude Switch first.
 
 ## Privacy
 
-Claude Switch has no telemetry. It talks to the network only when you ask:
+Claude Switch has no telemetry. Some things run on their own, each with a setting to turn it off
+(in Settings); the rest only when you ask:
 
+- **Update checks** (on by default): when it opens, Claude Switch looks on GitHub for its own update and
+  for the newest Claude Code version that was tested with this Switch version, and installs that
+  Claude Code version before your tabs open (never a downgrade). Nothing about you is sent.
 - **Usage figures** (Settings → Usage, on by default): reads each account's CLI login token and
   sends it only to Anthropic over HTTPS to ask for subscription usage. The figures are cached, the
   token is not. The endpoint is undocumented and may stop working.

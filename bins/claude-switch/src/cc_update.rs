@@ -41,6 +41,8 @@ pub const LOOKUP_LIMIT: Duration = Duration::from_secs(5);
 const SKIP: u32 = 77;
 /// The info bar's button that puts a missing program back (below the handover retries' ids).
 pub const PUT_BACK: u32 = 0x4600_0001;
+/// The info bar's button that copies the install line.
+pub const COPY_INSTALL: u32 = 0x4600_0002;
 
 /// A notice of the update, shown in the info bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +458,7 @@ impl AppState {
         let installed = match answer.installed {
             Ok(v) => v,
             Err(_) if said => return self.cc_release(now),
+            Err(why) if why == lookup::NOT_FOUND => return self.cc_not_found(now),
             Err(why) => return self.cc_fail(format!("its version could not be read: {why}"), now),
         };
         let passed = match answer.passed {
@@ -600,7 +603,7 @@ impl AppState {
             return;
         }
         let (Some(program), Some(seams)) = (self.cc_update.program.clone(), self.cc_seams()) else {
-            return self.cc_fail("no claude.exe was found".into(), now);
+            return self.cc_not_found(now);
         };
         let shared = Arc::new(install::Shared::default());
         // The installer looks at the running processes itself, right before it starts.
@@ -665,6 +668,27 @@ impl AppState {
         self.cc_update.phase = Phase::Idle;
         self.cc_told(why);
         self.cc_release(now);
+    }
+
+    /// No native `claude.exe` anywhere: said with the install line and a Copy button.
+    fn cc_not_found(&mut self, now: Instant) {
+        self.cc_update.phase = Phase::Idle;
+        self.cc_update.outcome = Some("Claude Code was not found.".to_owned());
+        self.cc_notice_with(
+            Notice::Warn,
+            "Claude Code was not found",
+            format!(
+                "Switch found no claude.exe. A copy installed with npm or a batch file does not count. To install                  it, in PowerShell run: {}",
+                install::REINSTALL
+            ),
+            Some((COPY_INSTALL, "Copy the install line".to_owned())),
+        );
+        self.cc_release(now);
+    }
+
+    /// The Copy button of the "not found" notice.
+    pub fn cc_copy_install(&mut self) {
+        mdshared_ui::platform::set_clipboard_text(install::REINSTALL);
     }
 
     fn cc_told(&mut self, why: String) {

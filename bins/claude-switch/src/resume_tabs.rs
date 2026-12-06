@@ -935,7 +935,7 @@ impl AppState {
                         if let Some(r) =
                             self.source.running(&self.config).into_iter().find(|r| r.session_id == entry.id)
                         {
-                            self.restore_failed(&entry, &Refusal::AlreadyRunning(r).to_string());
+                            self.restore_failed(&entry, &self.already_open_text(&r));
                             continue;
                         }
                         self.restore.waiting = Some(entry);

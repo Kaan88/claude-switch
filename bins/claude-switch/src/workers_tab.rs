@@ -701,7 +701,7 @@ fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     if let Some(error) = &st.workers.error {
         p.paragraph_wrapped(Face::Ui, 12.0, rows.x + 18.0, rows.y + 14.0, rows.w - 36.0, error, pal.warn, Wrap::Words);
     } else if st.workers.scanned && st.workers.jobs.is_empty() {
-        p.text(Face::Ui, 13.0, rows.x + 18.0, rows.y + 24.0, "The bridge has no jobs.", pal.muted, rows.w - 36.0);
+        p.text(Face::Ui, 13.0, rows.x + 18.0, rows.y + 24.0, "No jobs yet. Workers are background tasks a session hands to other agents; they appear here when one starts.", pal.muted, rows.w - 36.0);
     }
     let now = now_ms();
     let first = (offset / ROW_H) as usize;
