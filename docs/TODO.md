@@ -1,39 +1,52 @@
 # Where this stands and what is next
 
-Written 2026-11-26, when work was stopped for the night. Read `DESIGN.md` first.
+Updated 2026-12-07. Read `DESIGN.md` first.
 
 ## State
 
-- `crates/core`: session index, launch safeguards and incremental transcript reader. Real-data and
-  manual timing checks are ignored by the ordinary workspace test run.
-- `bins/claude-switch`: terminal tabs, session view and clipboard/file attachment input.
-- The toolkit (`markdown-shared-rs`) is a git dependency pinned to a revision of its `main`; raise the
-  revision in `bins/claude-switch/Cargo.toml` to take a newer toolkit. A new pin must also be audited
-  and added to `$reviewedGit` in `tools/write-third-party-notices.ps1` (licence still MIT, no new
-  embedded files in the crates Switch ships), or the release run stops at "Unaudited git source"
-  after the build, as 0.1.2's first run did. The script needs PowerShell 7 (`pwsh`).
-- Released: 0.1.2 on 2026-11-27 (tag `v0.1.2`, items 22, 47, 49, 53, 56, 59, 61, 63-72 and the Chat
-  cards) and 0.1.3 the same day (tag `v0.1.3`, items 73-77 and the Chat send gate rebuilt from the
-  screen; CHANGELOG.md). Toolkit work is finished for now (owner, 2026-11-27): item 32 (fonts) and
-  item 62's single-opacity option wait for it. OpenCode tabs (59) were tried by the owner and run
-  well; nearly everything else in 0.1.2 and 0.1.3 has not been seen in the running app.
+- **Last release:** 0.1.16 (tag `v0.1.16`). `main` holds about 100 commits since, unreleased.
+- **Merged since 0.1.16 (2026-12-06/07), none seen in the running app yet:** the UX batches 1-5 and
+  polish; the review fixes of `ae42cab3..main`; keep background shells (setting, on by default; the
+  hand-set variable in the first account's `settings.json` was removed 2026-12-07, backup
+  `settings.json.bak-bgshell`); background tasks in the side panel and goals waiting on work; Chat
+  search (Ctrl+Shift+F) and Copy on every answer; toolkit pin `010ac7e` with its pieces (undo in
+  fields, Menu key, tooltip shortcuts, batched drops, usage bars, guarded updater); Claude Code alone
+  by default (OpenCode and claude-workers opt-in, tested before use, changeable in Settings); the
+  Workers page with plain names and effort levels.
+- **In progress (2026-12-07):** branches `feat/chat-send` (multi-line slash commands, terminal-only
+  commands from Chat, MCP servers page, the misread-screen stop), `fix/handover-dups` (automatic
+  handover trigger, duplicates after handovers and account switches, search summaries in the
+  background), `feat/codex-open` (hand over and open in Codex CLI and the ChatGPT app; its per-branch
+  review is done, fixes in progress). From now on batches merge on a green full test run and Fable
+  reviews them as a whole (owner, 2026-12-07); that whole review is due once these three are in.
+- **Owed before the next release:** the whole Fable review above and its fixes; a look at the new
+  screens in the running app (Workers page, helper questions and Settings rows, Chat search, the
+  Codex and ChatGPT buttons, the MCP page once merged); a real run of each helper test call
+  (OpenCode, `workers.mjs list` and `test`) and of a Haiku-written handover; the open-PR check below.
+- **Not verified anywhere:** two real updater processes racing (only the in-process lock test); the
+  ChatGPT app taking `codex://new` `prompt` and `path` as documented; a Codex installed only through
+  npm; a Codex tab reopened after a restart (not built).
+- **Housekeeping:** locked worktree folders under `Desktop/cs-wt` (`b1-reap`, `b4-bg`, `fix-review`,
+  `claude-first`, `workers-page`, `ux-dead-ends`, `ux-opening`, `ux-words`) hold merged work; delete
+  them once nothing holds them. `E:/cargo-target/main-check` (8.3 GB) and `main-merge` are check
+  builds and can go. The workers bridge lists 14 dead jobs from other projects' sessions (owners
+  gone); the owner asked to be reminded, not to cancel them.
+- **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (open, the owner's to
+  merge); the app-pin table PR #314 is merged.
 - **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
   previous tag. The owner calls it a must. Also before every release tag: deal with every open pull
   request (merge, fix or close with a reason; owner, 2026-12-06).
+- The toolkit (`markdown-shared-rs`) is a git dependency pinned to a revision of its `main`; raise the
+  revision in `bins/claude-switch/Cargo.toml` to take a newer toolkit. A new pin must also be audited
+  and added to `$reviewedGit` in `tools/write-third-party-notices.ps1` (licence still MIT, no new
+  embedded files in the crates Switch ships), or the release run stops at "Unaudited git source". The
+  script needs PowerShell 7 (`pwsh`). Then send the toolkit a PR for its app-pin table.
 
 - Build: `cargo build -p claude-switch`.
 - Hidden flags for trying things: `--demo`, `--theme light|dark`, `--shell <program>`, `--type <text>`,
   `--sessions-tab`.
-
-- In 0.1.3 (2026-11-27): Chat's readiness from the screen, `TERM` for Claude tabs, held drafts, the
-  question and permission cards from the screen, typed answers, denied permissions, the take-back
-  after an early Stop (DESIGN.md, "What counts as ready", "Questions", "Renderer", "What still needs
-  the terminal"). Checked by tests over screens recorded from Claude Code 2.1.332 and two review
-  loops, never in the running app: the first things to try there are a plain send in a resumed
-  tab, a send while a turn runs, Stop right after a send, a question from Claude, and a pasted
-  picture (its marker was not recorded). A new Claude Code version is checked with
-  `tools/cli-compat.ps1` (by hand) or the `cli-compat` workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the
-  fallback).
+- A new Claude Code version is checked with `tools/cli-compat.ps1` (by hand) or the `cli-compat`
+  workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the fallback).
 
 ## Review later: the Chat redesign (released in 0.1.5 unreviewed)
 
@@ -2513,7 +2526,7 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## For the toolkit
 
-The gaps Switch works around are tracked in the toolkit's `docs/ROADMAP.md`, rows CS1 to CS20
+The gaps Switch works around are tracked in the toolkit's `docs/ROADMAP.md`, rows CS1 to CS20, and CS21 to CS25 in PR #316
 (the updater's lock and crash recovery are CS19 and CS20, added 2026-12-06 in markdown-shared-rs
 PR #307). Done there since: the colour swatch on menu items, buttons outside dialogs, badge and
 label/value grid, translucent terminal background, cursor shape, file drop with a point; partly:

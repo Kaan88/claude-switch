@@ -64,7 +64,7 @@ Not suggested, no matching code: TK-23c/d (the app has no `Search` results list;
 
 ## For the owner: toolkit roadmap lines from this adoption (2026-12-06)
 
-Gaps found while adopting the rows above, one line each for the toolkit's `docs/ROADMAP.md` (not sent; toolkit changes go through its pull requests):
+Gaps found while adopting the rows above, sent as roadmap rows CS21-CS24 in markdown-shared-rs PR #316 (CS25 there is the clipboard's HTML):
 
 - `TextField`: a public caret point (`FieldInput`'s `caret_point` is private), so an app that routes a bare field itself can open the keyboard's edit menu at the caret, not at the field's left edge.
 - `Dropdown::input_event` / `MenuButton::input_event`: a public route that takes no host `Cx` (the one the toolkit's own tests use), so an app can test its wiring.
