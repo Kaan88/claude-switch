@@ -71,6 +71,10 @@ pub(crate) const WITHHELD_CHANGED: &str = "the old session changed after the han
 pub(in crate::view::chat) const CLEAR_UNSETTLED: &str =
     "Claude Code is still writing the session's last record. The handover's /clear waits for it.";
 pub(crate) const WITHHELD_NOT_TAKEN: &str = "Claude Code did not take /clear";
+/// The handover's `/clear` did not show on the input in time, so its Enter was never written.
+/// Once Switch has taken exactly that line back off, the handover types it again
+/// (`in_place::CLEAR_TRIES`): a busy screen (a subagent's output, a goal's line) can hold the echo.
+pub(crate) const WITHHELD_NOT_SHOWN: &str = "Claude Code did not show /clear on its input line in time";
 /// Terminal input while the handover's `/clear` waited for its Enter: Switch let go of it.
 pub(crate) const WITHHELD_TERMINAL: &str = "you typed in the terminal while the handover's /clear waited for its \
     Enter, so Switch did not enter it (if your own Enter ran it, the session was cleared without the handover)";
@@ -1156,6 +1160,7 @@ impl AppState {
                     chat.clear_withheld = Some(match *error {
                         CLEAR_CHANGED => WITHHELD_CHANGED,
                         CLEAR_INPUT => WITHHELD_INPUT,
+                        COMMAND_TIMEOUT => WITHHELD_NOT_SHOWN,
                         _ => WITHHELD_NOT_TAKEN,
                     });
                 }
@@ -1557,6 +1562,13 @@ impl AppState {
 /// What became of the handover's own `/clear`, once the gate recorded it: taken (or, after terminal
 /// input following its Enter, most likely taken) ends the tracking; withdrawn, left, or gone with
 /// nothing in flight (terminal input before its Enter) is a `/clear` not taken, for the step.
+/// Only a `/clear` taken back exactly off the input keeps [`WITHHELD_NOT_SHOWN`] (typed again).
+fn not_shown_is_final(chat: &mut Chat) {
+    if chat.clear_withheld == Some(WITHHELD_NOT_SHOWN) {
+        chat.clear_withheld = Some(WITHHELD_NOT_TAKEN);
+    }
+}
+
 fn settle_job_clear(tab: &mut Tab) -> bool {
     let Some(pane) = tab.pane.as_mut() else { return false };
     let chat = &mut pane.chat;
@@ -1567,7 +1579,8 @@ fn settle_job_clear(tab: &mut Tab) -> bool {
     let in_flight = staging.echo.is_some() || staging.owned.is_some() || staging.retry.is_some();
     let enter_failed = chat.job_clear.as_ref().is_some_and(|clear| clear.enter_failed);
     match staging.result {
-        Some(CommandResult::Taken | CommandResult::Unknown) => {}
+        // Not taken back cleanly: a /clear that never showed is no longer one to type again.
+        Some(CommandResult::Taken | CommandResult::Unknown) => not_shown_is_final(chat),
         Some(CommandResult::Withdrawn) if enter_failed => {
             chat.clear_withheld.get_or_insert(WITHHELD_ENTER_FAILED);
         }
@@ -1577,7 +1590,11 @@ fn settle_job_clear(tab: &mut Tab) -> bool {
             }
             chat.clear_withheld.get_or_insert(WITHHELD_CLEAR_LEFT);
         }
-        Some(CommandResult::Withdrawn | CommandResult::Left | CommandResult::Partial | CommandResult::Other) => {
+        Some(CommandResult::Withdrawn) => {
+            chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
+        }
+        Some(CommandResult::Left | CommandResult::Partial | CommandResult::Other) => {
+            not_shown_is_final(chat);
             chat.clear_withheld.get_or_insert(WITHHELD_NOT_TAKEN);
         }
         None if !in_flight => {

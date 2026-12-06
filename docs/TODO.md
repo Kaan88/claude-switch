@@ -141,6 +141,14 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Handover stopped: "Claude Code did not take /clear"** (owner, 2026-12-06; done on `ux/handover`):
+  the composer's "The command did not appear on the CLI input line" says the gate's 5-second wait
+  for `/clear` to show on the input ran out, so its Enter was never written; a busy screen (a running
+  subagent, a goal's line) is the likely reason, not proven, as no recording of that screen exists.
+  The handover now types `/clear` again, up to 3 times in all, once the gate has taken exactly that
+  line back off (`WITHHELD_NOT_SHOWN`, `in_place::clear_not_shown`); never after an Enter, never while
+  the take-back runs. A stopped card offers Open handover, Show terminal and (when no `/clear` ran)
+  Try again.
 - **Live checks** (done 2026-12-04 on `live-checks`, Claude Code 2.1.335, haiku): `rename_session` sent
   during a turn is answered at once (5 ms; fixture `2.1.335/rename-turn`), so `REPLY_TIME` stands; a
   session at the share root `\\localhost\C$` writes the cwd `\\localhost\C$\` and the folder
@@ -2020,14 +2028,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   The same for handovers in general (owner, 2026-12-06): either stop handovers from leaving
   duplicate sessions, or make it easy to prune them (for example a "Clean up duplicates" action in
   the session list that shows what it would delete first).
-- **Handover stopped: "Claude Code did not take /clear"** (owner, 2026-12-06, screenshot): in a Chat
-  tab at 96% context, the handover summary was prepared and saved, then "Starting a fresh session"
-  stopped; the composer also showed "The command did not appear on the CLI input line". A goal was
-  active and a background subagent was still running, and a second "Compact and open" dialog was
-  open at the same time. Find out why `/clear` was not taken (busy turn, the running subagent, the
-  open dialog, or the screen check misreading the input line) and make the step wait or retry
-  instead of stopping.
-
 - **Hard to grasp for a new user, workers most of all** (owner, 2026-12-06): too many ideas at once
   (accounts, tabs, rollover, goals, Chat, side panel, MCP settings), and workers confuse even the
   owner. Workers are no longer OpenCode: Switch uses the claude-workers MCP server

@@ -8,6 +8,21 @@ use std::time::{Duration, Instant};
 
 const DIVIDER: f32 = 34.0;
 const ROW: f32 = 24.0;
+/// The row of a stopped card's actions under its reason.
+const ACTIONS: f32 = 30.0;
+
+/// A stopped card's actions, left to right: what it offers given what it kept.
+fn stopped_actions(card: &Card) -> Vec<(&'static str, Control)> {
+    let mut actions = Vec::new();
+    if card.saved.is_some() {
+        actions.push(("Open handover", Control::OpenStoppedHandover(card.since)));
+    }
+    actions.push(("Show terminal", Control::HandoverTerminal));
+    if card.retry.is_some() {
+        actions.push(("Try again", Control::RetryHandover(card.since)));
+    }
+    actions
+}
 
 pub(in crate::view) struct Divider {
     pub heading: String,
@@ -61,7 +76,9 @@ impl Ui {
         let height =
             self.cut.card.as_ref().filter(|_| show && (!self.cut.before || !m.has_earlier)).map_or(0.0, |card| {
                 let reason = card.failure.as_ref().map_or(0.0, |why| {
-                    p.paragraph_height_wrapped(Face::Ui, 12.0, (self.body.w - 32.0).max(1.0), why, Wrap::Words) + 10.0
+                    p.paragraph_height_wrapped(Face::Ui, 12.0, (self.body.w - 32.0).max(1.0), why, Wrap::Words)
+                        + 10.0
+                        + ACTIONS
                 });
                 46.0 + ROW * (card.done.len() + 1 + self.cut.pending().len()) as f32 + reason
             });
@@ -116,7 +133,7 @@ impl Ui {
                 p.frame(r, 9.0, pal.pane, pal.line);
                 let x = r.x + 16.0;
                 let title = if card.failure.is_some() { "Handover stopped" } else { "Handing over to a fresh session" };
-                let right = if card.failure.is_some() { 78.0 } else { 16.0 };
+                let right = if card.failure.is_some() || card.cancellable { 78.0 } else { 16.0 };
                 p.text(Face::Semibold, 14.0, x, r.y + 18.0, title, pal.text, (r.w - right - 16.0).max(0.0));
                 let mut cy = r.y + 43.0;
                 for (phase, duration) in &card.done {
@@ -145,6 +162,17 @@ impl Ui {
                         pal.text,
                         Wrap::Words,
                     );
+                    let mut ax = x - 4.0;
+                    let ay = r.bottom() - ACTIONS + 2.0;
+                    for (label, control) in stopped_actions(card) {
+                        let w = p.measure(Face::Semibold, 12.0, label) + 16.0;
+                        let hit_r = Rect::new(ax, ay, w, 26.0);
+                        p.text_center(Face::Semibold, 12.0, hit_r, label, pal.accent);
+                        if let Some(hit) = intersection(hit_r, body) {
+                            self.cut_hits.push((hit, control));
+                        }
+                        ax += w + 6.0;
+                    }
                 } else if card.waiting.is_some() {
                     mdshared_ui::slider::draw_spinner_at(p, pal, x + 6.0, cy, 6.0, None);
                 } else {
@@ -153,6 +181,13 @@ impl Ui {
                     mdshared_ui::slider::draw_spinner_at(p, pal, x + 6.0, cy, 6.0, phase);
                     p.text_right(Face::Mono, 11.0, r.right() - 16.0, cy, &elapsed(time), pal.muted);
                     self.cut_deadline = Some(card.since + Duration::from_secs(seconds + 1));
+                }
+                if card.failure.is_none() && card.cancellable {
+                    let cancel = Rect::new(r.right() - 75.0, r.y + 4.0, 68.0, 28.0);
+                    p.text_center(Face::Semibold, 12.0, cancel, "Cancel", pal.accent);
+                    if let Some(hit) = intersection(cancel, body) {
+                        self.cut_hits.push((hit, Control::CancelHandover));
+                    }
                 }
                 p.text(
                     Face::Semibold,
@@ -212,6 +247,25 @@ mod tests {
         draw(&mut ui, &mut model);
         assert_eq!(ui.cut_deadline, None);
         assert_eq!(ui.cut_hits[0].1, Control::DismissHandover(now));
+        let actions = |ui: &Ui| ui.cut_hits.iter().map(|h| h.1).collect::<Vec<_>>();
+        assert_eq!(actions(&ui)[1..], [Control::HandoverTerminal], "nothing kept: only the terminal");
+        let card = ui.cut.card.as_mut().unwrap();
+        card.saved = Some("old-1.md".into());
+        card.retry = Some(crate::handover_progress::Retry { names: ("a".into(), "b".into()), basis: 0 });
+        draw(&mut ui, &mut model);
+        assert_eq!(
+            actions(&ui)[1..],
+            [Control::OpenStoppedHandover(now), Control::HandoverTerminal, Control::RetryHandover(now)]
+        );
+        // Running and before /clear: Cancel; once /clear is typed, none.
+        let mut running = Card::new("old", Phase::Fresh, now);
+        running.cancellable = true;
+        ui.cut.card = Some(running);
+        draw(&mut ui, &mut model);
+        assert_eq!(actions(&ui), [Control::CancelHandover]);
+        ui.cut.card.as_mut().unwrap().cancellable = false;
+        draw(&mut ui, &mut model);
+        assert!(ui.cut_hits.is_empty());
         ui.cut.card = None;
         ui.cut.divider = Some(Divider {
             heading: "Handed over at 46%".into(),

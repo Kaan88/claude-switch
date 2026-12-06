@@ -70,6 +70,9 @@ const WAITS_REST: &str =
     "Claude Code is busy (a turn, a request or a queued message); it starts once Claude Code is at rest";
 
 /// While the tab waits to follow the CLI, the running records are read this often.
+/// How often in all a handover types its `/clear` when it does not show on the input in time.
+pub(crate) const CLEAR_TRIES: u8 = 3;
+const CLEAR_NOT_SHOWN: &str = "Claude Code did not take /clear: it did not show on its input line after 3 tries,     so Switch took it back off each time and nothing was cleared";
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_secs(120);
 
@@ -636,6 +639,36 @@ impl AppState {
     /// was typed there, so the gate, which writes nothing to the tab in front while its drawer
     /// has the keyboard, goes on. A click into the drawer after that is the user's, and holds the
     /// job as before (`DRAWER`, `Held::Drawer`).
+    /// The job's `/clear` did not show on the input in time (its Enter never written): once the
+    /// gate has taken exactly that line back off, the job types it again from `Stage::Clear`,
+    /// with every check of the first try, up to [`CLEAR_TRIES`] in all. Taken back not cleanly
+    /// (`settle_job_clear` then says "did not take"), or tried too often, the job stops.
+    fn clear_not_shown(tab: &mut crate::tabs::Tab, now: Instant) -> Step {
+        let in_flight = tab.pane.as_ref().is_some_and(|pane| pane.chat.job_clear.is_some());
+        if in_flight {
+            // Still being taken back: wait for how that ends.
+            if let Some(pane) = tab.pane.as_mut() {
+                pane.chat.clear_withheld = Some(super::submission::WITHHELD_NOT_SHOWN);
+            }
+            return Step::Wait;
+        }
+        let Some(job) = tab.in_place.as_mut() else { return Step::Wait };
+        if job.seen.clear_tries + 1 >= CLEAR_TRIES {
+            return Step::Fail(CLEAR_NOT_SHOWN);
+        }
+        job.seen.clear_tries += 1;
+        job.seen.typed = None;
+        job.seen.refused = None;
+        job.stage = Stage::Clear;
+        job.since = now;
+        if let Some(pane) = tab.pane.as_mut() {
+            // The gate's own notice about the line it took back is about this try only.
+            pane.chat.error = None;
+            pane.chat.retry = None;
+        }
+        Step::Wait
+    }
+
     fn in_place_front(&mut self, id: u64) {
         let shown = self.tabs.active == Some(id);
         let Some(tab) = self.tabs.get_mut(id) else { return };
@@ -962,6 +995,9 @@ impl AppState {
                     // Taken back after its Enter was written: Claude Code may still read that
                     // Enter later and run /clear, so it is not said that it did not.
                     let entered = tab.in_place.as_ref().is_some_and(|job| job.seen.clear_entered);
+                    if why == super::submission::WITHHELD_NOT_SHOWN && !entered {
+                        return Self::clear_not_shown(tab, now);
+                    }
                     if entered && why == super::submission::WITHHELD_NOT_TAKEN {
                         return Step::Fail(FOLLOW_NOT_SHOWN);
                     }
@@ -1615,6 +1651,49 @@ mod tests {
         r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_TAKEN);
         assert!(r.st.in_place_tick(now));
         assert!(r.notice().contains("did not take /clear") && r.tab().handover_offer.is_none());
+    }
+
+    /// TODO "Handover stopped: Claude Code did not take /clear" (owner, 2026-12-06): a `/clear`
+    /// that did not show on a busy input in time (no Enter written) is typed again once taken back
+    /// exactly, up to `CLEAR_TRIES`; never while the take-back runs, and never after an Enter.
+    #[test]
+    fn a_clear_that_did_not_show_is_typed_again_once_taken_back_and_stops_after_its_tries() {
+        let mut r = Real::new("not-shown-retry");
+        let now = Instant::now();
+        cleared(&mut r, Stage::Follow, now);
+        r.tab().in_place.as_mut().unwrap().seen.clear_entered = false;
+        let token = r.tab().in_place.as_ref().unwrap().token;
+        // Still being taken back off the input: nothing typed, the reason kept for later.
+        r.chat().job_clear = Some(super::super::JobClear {
+            guard: super::super::ClearGuard { job: token, basis: None },
+            typed: now,
+            enter_failed: false,
+        });
+        r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
+        r.st.in_place_tick(now);
+        assert_eq!(r.stage(), Some(Stage::Follow));
+        assert_eq!(r.chat().clear_withheld, Some(super::super::submission::WITHHELD_NOT_SHOWN));
+        // Taken back: the job goes back to typing /clear, with every check of a first try.
+        r.chat().job_clear = None;
+        for tries in 1..CLEAR_TRIES {
+            r.tab().in_place.as_mut().unwrap().stage = Stage::Follow;
+            r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
+            r.st.in_place_tick(now);
+            assert_eq!(r.stage(), Some(Stage::Clear), "try {tries}");
+            let job = r.tab().in_place.as_ref().unwrap();
+            assert_eq!((job.seen.clear_tries, job.seen.typed), (tries, None));
+        }
+        r.tab().in_place.as_mut().unwrap().stage = Stage::Follow;
+        r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none(), "stops after its tries");
+        assert!(r.notice().contains("did not take /clear") && r.notice().contains("3 tries"), "{}", r.notice());
+        // After an Enter it may still run: never typed again.
+        let mut r = Real::new("not-shown-after-enter");
+        cleared(&mut r, Stage::Follow, now);
+        r.chat().clear_withheld = Some(super::super::submission::WITHHELD_NOT_SHOWN);
+        assert!(r.st.in_place_tick(now));
+        assert!(r.tab().in_place.is_none());
     }
 
     #[test]

@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 use crate::handover_in_place::{InPlace, Stage};
 use crate::state::AppState;
 
+/// The reason a handover the user cancelled stopped with.
+pub(crate) const CANCELLED: &str = "you cancelled it before /clear";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     /// Switch is still reading the transcript for open work; nothing is known to run yet.
@@ -51,6 +54,19 @@ pub(crate) struct Card {
     pub waiting: Option<&'static str>,
     pub percent: Option<u8>,
     pub destination: Option<String>,
+    /// A stopped handover's kept file, for the card's Open handover.
+    pub saved: Option<std::path::PathBuf>,
+    /// A stopped handover that can start again as it was: no `/clear` ran (or may have).
+    pub retry: Option<Retry>,
+    /// A running in-place handover whose `/clear` has not been typed: Cancel stops it cleanly.
+    pub cancellable: bool,
+}
+
+/// What Try again on a stopped card needs to start the same handover again in its tab.
+#[derive(Clone, Debug)]
+pub(crate) struct Retry {
+    pub names: (String, String),
+    pub basis: u64,
 }
 
 impl Card {
@@ -64,6 +80,9 @@ impl Card {
             waiting: None,
             percent: None,
             destination: None,
+            saved: None,
+            retry: None,
+            cancellable: false,
         }
     }
 
@@ -114,6 +133,62 @@ impl AppState {
         }
     }
 
+    /// The shown tab's stopped card drawn at `since`, if it is still there.
+    fn stopped_card(&self, since: Instant) -> Option<(u64, &Card)> {
+        let t = self.tabs.shown()?;
+        let card = t.handover_card.as_ref().filter(|c| c.since == since && c.failure.is_some())?;
+        Some((t.id, card))
+    }
+
+    /// Open handover on a stopped card: its kept Markdown file, in the user's editor.
+    pub(crate) fn open_stopped_handover(&mut self, since: Instant) {
+        let Some(saved) = self.stopped_card(since).and_then(|(_, c)| c.saved.clone()) else { return };
+        if !mdshared_ui::platform::open_file(&saved, &["md"]) {
+            self.warn("Could not open the handover", format!("It is kept at {}.", saved.display()));
+        }
+    }
+
+    /// Show terminal on a handover card: the shown tab's terminal drawer, to see what Claude Code shows.
+    pub(crate) fn show_handover_terminal(&mut self) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) {
+            pane.chat.show_terminal();
+        }
+    }
+
+    /// Try again on a stopped card: the same kept handover, in the same tab, with every check of
+    /// a new start (the tab still runs the session, nothing was sent since the handover was made).
+    /// Offered only when no `/clear` ran or may have, so the session was never cleared.
+    pub(crate) fn retry_stopped_handover(&mut self, since: Instant) {
+        let Some((tab, card)) = self.stopped_card(since) else { return };
+        let (Some(retry), Some(saved)) = (card.retry.clone(), card.saved.clone()) else { return };
+        let source = card.source.clone();
+        let Some(session) = self.by_id.get(&source).and_then(|&i| self.sessions.get(i)).cloned() else {
+            self.warn("Could not try again", "The session is not in the list. Refresh and try again.".into());
+            return;
+        };
+        let text = match std::fs::read_to_string(&saved) {
+            Ok(text) => text,
+            Err(e) => {
+                self.warn("Could not try again", format!("Could not read {}: {e}", saved.display()));
+                return;
+            }
+        };
+        if let Err(why) = self.continue_in_place(tab, &session, retry.names, &text, (saved, retry.basis)) {
+            self.warn("Could not try again", why);
+        }
+    }
+
+    /// Cancel on a running card: only while its `/clear` has not been typed, so the session is
+    /// untouched; the handover stops as any other would, and its kept file is named.
+    pub(crate) fn cancel_handover(&mut self) {
+        let Some(t) = self.tabs.shown() else { return };
+        let cancellable = t.in_place.as_ref().is_some_and(|job| job.stage == Stage::Clear && job.seen.typed.is_none());
+        if cancellable {
+            let id = t.id;
+            self.in_place_failed(id, CANCELLED);
+        }
+    }
+
     pub(crate) fn stop_handover_card(&mut self, tab: u64, why: &str) {
         if let Some(card) = self.tabs.get_mut(tab).and_then(|t| t.handover_card.as_mut()) {
             card.stop(why);
@@ -123,6 +198,8 @@ impl AppState {
     pub(crate) fn progress_card(&self, tab: &crate::tabs::Tab) -> Option<Card> {
         if let Some(job) = &tab.in_place {
             let mut card = job.seen.progress.clone().unwrap_or_else(|| Card::for_job(job));
+            // Before `/clear` is typed nothing of the session has changed: Cancel is safe then.
+            card.cancellable = job.stage == Stage::Clear && job.seen.typed.is_none();
             card.waiting = if job.seen.held.is_some() {
                 Some("Waiting for Chat to be available")
             } else if job.stage == Stage::Sending && tab.pane.as_ref().is_some_and(|p| p.chat.enter_only()) {

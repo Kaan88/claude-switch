@@ -75,6 +75,11 @@ pub enum Control {
     SendQueued,
     OpenHandover(usize),
     DismissHandover(Instant),
+    /// A stopped handover card's actions (by the card's start) and a running one's Cancel.
+    OpenStoppedHandover(Instant),
+    RetryHandover(Instant),
+    HandoverTerminal,
+    CancelHandover,
     /// A JSON tab's queued message `n` as the last frame drew it: Send now, or Cancel.
     QueuedNow(usize),
     QueuedCancel(usize),
@@ -89,6 +94,18 @@ pub enum Control {
     Screen(super::terminal_card::Hit),
     /// An entry of the switcher in the drawer's header of a split tab: the pane to show.
     DrawerPane(crate::panes::PaneId),
+}
+
+impl AppState {
+    /// The Handover chip's plugin is there for the shown tab's account (always in the demo).
+    pub(super) fn handover_plugin_ready(&self) -> bool {
+        let crate::source::Source::Real(roots) = &self.source else { return true };
+        let Some(tab) = self.tabs.shown() else { return false };
+        let primary = roots.primary_cli_dir();
+        let account = tab.account.as_deref().and_then(|slug| claude_switch_core::account(&self.config, slug).ok());
+        let dir = account.map_or_else(|| primary.clone(), |a| a.cli_dir.clone());
+        super::commands::handover_plugin_installed(Some(&dir), Some(&primary))
+    }
 }
 
 /// The slash command a chip sends as a direct command (with its checks and confirmation).
@@ -994,6 +1011,16 @@ impl AppState {
             }
             Control::OpenHandover(index) => return self.open_handover_source(index),
             Control::DismissHandover(since) => return self.dismiss_handover_card(since),
+            Control::OpenStoppedHandover(since) => return self.open_stopped_handover(since),
+            Control::RetryHandover(since) => {
+                self.retry_stopped_handover(since);
+                return self.arm_chat_tick(cx);
+            }
+            Control::HandoverTerminal => return self.show_handover_terminal(),
+            Control::CancelHandover => {
+                self.cancel_handover();
+                return self.arm_chat_tick(cx);
+            }
             Control::SendQueued => {
                 // As Send: read the newest screen before the checks.
                 self.term_woke(cx);
@@ -1018,6 +1045,14 @@ impl AppState {
                     AppState::chat_mode(tab, cx.now());
                 }
                 return self.arm_chat_tick(cx);
+            }
+            Control::Handover if !self.handover_plugin_ready() => {
+                // The chip's skill is not installed: Switch's own handover dialog instead of a
+                // command Claude Code would not know.
+                if let Some(id) = self.tabs.shown().map(|t| t.id) {
+                    self.ask_tab_compact(id, None);
+                }
+                return;
             }
             Control::Context | Control::Compact | Control::Handover | Control::Clear => {
                 let line = chip_slash(control).unwrap_or_default();

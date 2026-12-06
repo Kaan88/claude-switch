@@ -233,6 +233,22 @@ impl Draw<'_> {
         self.footer_split(p, footer, buttons, &[], 0);
     }
 
+    /// As [`Draw::footer`], with the buttons whose ids are in `disabled` drawn muted and given no
+    /// hit: shown so the user sees the action exists, with the reason said elsewhere.
+    pub fn footer_disabled(&mut self, p: &mut Painter, footer: Rect, buttons: &[(&str, bool, u32)], disabled: &[u32]) {
+        let layout = footer_layout(p, footer, buttons, &[]);
+        let y = footer.y + (DIALOG_FOOTER - 32.0) / 2.0;
+        for (&(label, primary, id), (x, w)) in buttons.iter().zip(&layout.right) {
+            let r = Rect::new(*x, y, *w, 32.0);
+            if disabled.contains(&id) {
+                p.frame(r, 6.0, self.pal.field, self.pal.line);
+                p.text_center(Face::Semibold, 13.0, r, label, self.pal.muted);
+            } else {
+                self.button(p, r, label, primary, id);
+            }
+        }
+    }
+
     /// A footer with a group on the left too: `right` from the right edge as [`Draw::footer`],
     /// `left` from the left edge in the order given. When both groups do not fit side by side,
     /// the left group folds into one “More ▾” button with the id `more`, and true is returned

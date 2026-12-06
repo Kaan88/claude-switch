@@ -467,6 +467,21 @@ fn one_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).take(140).collect()
 }
 
+/// Whether the account's Claude Code has the `switch-handover` plugin installed (its
+/// `installed_plugins.json`), which the Handover chip's `/switch-handover:switch-compact` needs.
+/// The installer ships only Switch itself, so without it the chip opens Switch's own dialog.
+pub(super) fn handover_plugin_installed(account: Option<&Path>, primary: Option<&Path>) -> bool {
+    let Some(account) = account.filter(|p| plain_root(p)) else { return false };
+    let root = shared_dir(account, primary, "plugins");
+    let Some(data) = read_json(&root.join("installed_plugins.json")) else { return false };
+    data["plugins"].as_object().is_some_and(|plugins| {
+        plugins.iter().any(|(key, versions)| {
+            key.split_once('@').is_some_and(|(name, _)| name == "switch-handover")
+                && versions.as_array().is_some_and(|v| !v.is_empty())
+        })
+    })
+}
+
 fn read_json(path: &Path) -> Option<Value> {
     if !plain_meta(path).is_some_and(|m| m.is_file()) {
         return None;
@@ -759,5 +774,21 @@ mod tests {
             ]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_handover_plugin_counts_only_when_installed_for_the_account() {
+        let scratch = crate::testing::Scratch::new("cs-handover-plugin");
+        let account = scratch.join("acct");
+        std::fs::create_dir_all(account.join("plugins")).unwrap();
+        assert!(!handover_plugin_installed(Some(&account), None), "no plugin list");
+        let list = account.join("plugins").join("installed_plugins.json");
+        std::fs::write(&list, r#"{"plugins":{"other@market":[{"scope":"user"}]}}"#).unwrap();
+        assert!(!handover_plugin_installed(Some(&account), None));
+        std::fs::write(&list, r#"{"plugins":{"switch-handover@claude-switch":[]}}"#).unwrap();
+        assert!(!handover_plugin_installed(Some(&account), None), "no install of it");
+        std::fs::write(&list, r#"{"plugins":{"switch-handover@claude-switch":[{"scope":"user"}]}}"#).unwrap();
+        assert!(handover_plugin_installed(Some(&account), None));
+        assert!(!handover_plugin_installed(None, None));
     }
 }
