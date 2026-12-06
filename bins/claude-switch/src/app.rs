@@ -66,6 +66,7 @@ impl AppState {
             self.usage.popup.due,
             self.usage.cache_retry_at().filter(|_| self.config.show_usage),
             self.field_deadline(),
+            self.folder_scroll_deadline(),
             self.palette.as_ref().and_then(|p| p.text_deadline()),
             self.handover_held(cx.now()),
             self.typing.due(),
@@ -536,7 +537,7 @@ impl AppState {
             return;
         }
         if self.dialog.is_some() {
-            if self.folder_scroll_press(x, y) {
+            if self.folder_scroll_press(x, y, cx.now()) {
                 return;
             }
             self.pressed = if self.field_press(x, y, cx.mods(), cx.now()) { None } else { hover };
@@ -627,7 +628,7 @@ impl AppState {
             self.palette_outcome(cx, o);
             return;
         }
-        if self.field_release(x, y, cx.now()) || self.folder_scroll_release() {
+        if self.field_release(x, y, cx.now()) || self.folder_scroll_release(x, y) {
             return;
         }
         if self.chat_end_drag(Some((x, y))) {
@@ -697,7 +698,7 @@ impl AppState {
     pub(crate) fn pointer_lost(&mut self) {
         self.pressed = None;
         self.field_mouse.cancel();
-        self.folder_scroll_release();
+        self.folder_scroll_cancel();
         self.tabs.drag = None;
         self.chat_end_drag(None);
         if self.splitter.release() {

@@ -258,15 +258,33 @@ fn the_wheel_and_the_scrollbar_scroll_and_only_rows_in_view_take_a_click() {
 
     paint(&mut st, (900.0, 700.0), 1.0);
     let (track, thumb) = picker(&st).list.track().unwrap();
-    assert!(!st.folder_scroll_press(track.x - 20.0, thumb.y), "the rows are not the scrollbar");
-    assert!(st.folder_scroll_press(thumb.cx(), thumb.y + 4.0));
+    let t0 = Instant::now();
+    assert!(!st.folder_scroll_press(track.x - 20.0, thumb.y, t0), "the rows are not the scrollbar");
+    st.folder_scroll_release(track.x - 20.0, thumb.y);
+    assert!(st.folder_scroll_press(thumb.cx(), thumb.y + 4.0, t0));
     assert_eq!(picker(&st).list.scroll(), 0.0, "taking the thumb does not move it");
-    assert!(st.folder_scroll_drag(track.bottom() + 50.0));
+    assert!(st.folder_scroll_drag(thumb.cx(), track.bottom() + 50.0));
     assert_eq!(picker(&st).list.scroll(), max);
-    assert!(st.folder_scroll_release());
-    assert!(!st.folder_scroll_drag(track.y), "released");
-    assert!(st.folder_scroll_press(track.cx(), track.y + 1.0), "a press on the track jumps there");
-    assert_eq!(picker(&st).list.scroll(), 0.0);
+    assert!(st.folder_scroll_release(thumb.cx(), track.bottom() + 50.0));
+    assert!(!st.folder_scroll_drag(thumb.cx(), track.y), "released");
+
+    // A press on the track pages once, then again every 50 ms after 200 ms while held.
+    let view = ROWS as f32 * ROW_H;
+    paint(&mut st, (900.0, 700.0), 1.0);
+    let (track, _) = picker(&st).list.track().unwrap();
+    assert!(st.folder_scroll_press(track.cx(), track.y + 1.0, t0), "a press on the track pages");
+    let paged = picker(&st).list.scroll();
+    assert!(paged < max && paged >= (max - view).max(0.0) - 1.0, "{paged} after {max}");
+    let due = st.folder_scroll_deadline().expect("the repeat is due");
+    assert_eq!(due, t0 + Duration::from_millis(200));
+    assert!(st.folder_scroll_tick(due) || paged == 0.0);
+    assert!(picker(&st).list.scroll() <= paged);
+    // Focus lost while held: the repeat stops and the offset stays.
+    let kept = picker(&st).list.scroll();
+    assert!(st.folder_scroll_cancel());
+    assert_eq!(st.folder_scroll_deadline(), None);
+    assert!(!st.folder_scroll_tick(due + Duration::from_secs(1)));
+    assert_eq!(picker(&st).list.scroll(), kept);
 }
 
 #[test]

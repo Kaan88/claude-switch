@@ -4,7 +4,9 @@
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::pane::draw_row_fill;
-use mdshared_ui::scroll::{draw_scrollbar, offset_for_thumb, scrollbar};
+use mdshared_ui::scroll::{BarPointer, Bars, draw_scrollbar, scrollbar};
+use mdshared_ui::viewport::Viewport;
+use std::time::Instant;
 
 use super::{Draw, ROW};
 use crate::list::{ago, now_ms};
@@ -26,8 +28,9 @@ pub struct List {
     /// What the last frame laid out.
     area: Rect,
     track: Option<(Rect, Rect)>,
-    /// Where the pointer holds the dragged thumb, below its top.
-    drag: Option<f32>,
+    /// The scrollbar's mouse: the held thumb, and the track's paging that repeats while held
+    /// (toolkit `scroll::BarPointer`, 2026-12-06).
+    bar: BarPointer,
 }
 
 impl List {
@@ -41,7 +44,7 @@ impl List {
             scroll: 0.0,
             area: Rect::new(0.0, 0.0, 0.0, ROWS as f32 * ROW_H),
             track: None,
-            drag: None,
+            bar: BarPointer::default(),
         }
     }
 
@@ -141,28 +144,59 @@ impl List {
         self.clamp();
     }
 
-    /// A press on the scrollbar: the thumb is taken, or brought under the pointer first.
-    pub fn scroll_press(&mut self, x: f32, y: f32) -> bool {
-        let Some((track, thumb)) = self.track.filter(|(track, _)| track.contains(x, y)) else { return false };
-        let grab = if y >= thumb.y && y < thumb.bottom() { y - thumb.y } else { thumb.h / 2.0 };
-        self.drag = Some(grab);
-        self.drag_to(track, thumb, y - grab);
-        true
-    }
-
-    pub fn scroll_drag(&mut self, y: f32) -> bool {
-        let (Some(grab), Some((track, thumb))) = (self.drag, self.track) else { return false };
-        self.drag_to(track, thumb, y - grab);
-        true
-    }
-
-    pub fn scroll_release(&mut self) -> bool {
-        self.drag.take().is_some()
-    }
-
-    fn drag_to(&mut self, track: Rect, thumb: Rect, top: f32) {
+    fn viewport(&self) -> Viewport {
         let content = self.shown.len() as f32 * ROW_H;
-        self.scroll = offset_for_thumb(track, thumb.h, top, content, self.area.h);
+        Viewport {
+            content: (0.0, f64::from(content)),
+            view: (0.0, f64::from(self.area.h)),
+            offset: (0.0, f64::from(self.scroll)),
+        }
+    }
+
+    /// Runs `f` on the bar with the list's viewport and keeps the offset it leaves.
+    fn with_bar<R>(&mut self, f: impl FnOnce(&mut BarPointer, &mut Viewport, Bars) -> R) -> R {
+        let mut vp = self.viewport();
+        let bars = (self.track, None);
+        let out = f(&mut self.bar, &mut vp, bars);
+        self.scroll = vp.offset.1 as f32;
+        self.clamp();
+        out
+    }
+
+    /// A press on the scrollbar: the thumb is taken where it was pressed, or the track pages
+    /// once towards the press and again while it is held. True when the bar took it.
+    pub fn scroll_press(&mut self, x: f32, y: f32, now: Instant) -> bool {
+        self.with_bar(|bar, vp, bars| bar.press(vp, bars, x, y, now).over)
+    }
+
+    /// The pointer moved; true while the bar holds a press (the thumb follows the pointer).
+    pub fn scroll_drag(&mut self, x: f32, y: f32) -> bool {
+        self.with_bar(|bar, vp, bars| bar.pointer_move(vp, bars, x, y).over && bar.held().is_some())
+    }
+
+    /// The button went up; true when the bar held the press.
+    pub fn scroll_release(&mut self, x: f32, y: f32) -> bool {
+        let held = self.bar.held().is_some();
+        let bars = (self.track, None);
+        let out = self.bar.release(bars, x, y);
+        held || out.over
+    }
+
+    /// The press was lost (focus went): nothing more pages; the offset stays.
+    pub fn scroll_cancel(&mut self) -> bool {
+        let held = self.bar.held().is_some();
+        self.bar.cancel();
+        held
+    }
+
+    /// When the held track pages next.
+    pub fn scroll_deadline(&self) -> Option<Instant> {
+        self.bar.deadline()
+    }
+
+    /// The held track's next page, when due. True when the list moved.
+    pub fn scroll_tick(&mut self, now: Instant) -> bool {
+        self.with_bar(|bar, vp, bars| bar.tick(vp, bars, now).scrolled)
     }
 
     /// Draws the rows in view into `area`. `chosen` is the key of the folder in the field.
@@ -212,7 +246,7 @@ impl List {
         }
         p.restore(old);
         if let Some((track, thumb)) = self.track {
-            draw_scrollbar(p, &pal, track, thumb, self.drag.is_some());
+            draw_scrollbar(p, &pal, track, thumb, self.bar.dragging().is_some());
         }
     }
 }

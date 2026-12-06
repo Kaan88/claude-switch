@@ -112,7 +112,7 @@ impl AppState {
                 return if let Some(Dialog::Settings(form)) = &mut self.dialog {
                     form.pointer_move(x, y)
                 } else {
-                    self.folder_scroll_drag(y)
+                    self.folder_scroll_drag(x, y)
                 };
             }
             Layer::Usage => return false,
