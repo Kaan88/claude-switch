@@ -146,3 +146,27 @@ fn every_answer_has_copy_and_a_selection_across_a_list_copies_its_markdown() {
     ui.selection = Some(select::Selection::within(Id::Message(id), 0, text.len()));
     assert_eq!(ui.selected_text().unwrap(), LIST);
 }
+
+#[test]
+fn the_session_view_neither_marks_nor_searches_the_conversations_find() {
+    let scratch = crate::testing::Scratch::new("cs-find-session");
+    let path = fixture(&scratch, &[]);
+    let mut model = model(&path, &scratch);
+    let mut ui = Ui::default();
+    let now = Instant::now();
+    draw(&mut ui, &mut model, (-1.0, -1.0), now);
+    ui.find_open();
+    type_query(&mut ui, "caption", now);
+    draw(&mut ui, &mut model, (-1.0, -1.0), now);
+    assert_eq!(ui.find_matches(), 2);
+    // The tab goes to the terminal layout: the Session view draws the same rows.
+    ui.set_chat(false);
+    type_query(&mut ui, "plates", now);
+    let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(900, 900));
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (pal, view) = (&mdshared_ui::theme::DARK, Rect::new(0.0, 0.0, 900.0, 900.0));
+    ui.draw(&mut p, pal, view, &mut model, (-1.0, -1.0), now, false);
+    assert_eq!(ui.find_matches(), 2, "not searched while the Session view is drawn");
+    assert_eq!(ui.find_deadline(), None);
+    assert!(ui.find_off());
+}

@@ -190,7 +190,7 @@ impl Ui {
                     p.frame(r, 8.0, text.grid_background(&self.grid, pal).unwrap_or(pal.field), pal.line);
                 }
                 text.draw(p, Rect::new(tx, py, geo.tw, text.height()), body, range.clone(), pal, &mut self.grid);
-                if !self.find_hidden {
+                if !(self.find_hidden || !self.chat) {
                     Self::find_marks(&self.find, p, pal, &row.id, text, (tx, py), body);
                 }
                 for block in text.code_blocks() {

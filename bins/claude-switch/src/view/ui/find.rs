@@ -100,7 +100,7 @@ impl Ui {
 
     /// When a search that waits for its time may run.
     pub(crate) fn find_deadline(&self) -> Option<Instant> {
-        self.find.as_ref().filter(|_| !self.find_hidden)?.due
+        self.find.as_ref().filter(|_| !self.find_off())?.due
     }
 
     /// To the match above (`up`) or below, round from either end, scrolled into view.
@@ -115,7 +115,7 @@ impl Ui {
     /// `force`), and scrolls to the match a changed query chose.
     pub(super) fn find_refresh(&mut self, now: Instant, force: bool) {
         // Hidden (the drawer has the keyboard): nothing is searched or marked until it shows again.
-        if self.page != Page::Conversation || self.find_hidden {
+        if self.page != Page::Conversation || self.find_off() {
             return;
         }
         let Some(c) = self.find.as_mut() else { return };
@@ -277,6 +277,13 @@ impl Ui {
     /// When the matches were last searched, and whether a search waits.
     pub(super) fn find_state(&self) -> (Option<Instant>, Option<Instant>) {
         self.find.as_ref().map_or((None, None), |c| (c.last, c.due))
+    }
+}
+
+impl Ui {
+    /// The bar is not in use: the drawer has the keyboard, or the Session view (not Chat) is drawn.
+    pub(super) fn find_off(&self) -> bool {
+        self.find_hidden || !self.chat
     }
 }
 

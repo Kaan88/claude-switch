@@ -745,6 +745,7 @@ impl AppState {
         let diff = look::Diff::from_ansi(&self.term_colours.0.ansi);
         let scheme = self.term_colours.0;
         if let Some(pane) = self.shown_pane(area.w) {
+            pane.ui.set_find_hidden(true);
             pane.ui.set_diff_colours(diff);
             pane.ui.set_terminal_colours(scheme);
             pane.chat.details.refresh_all(&pane.model, &pane.cwd);
