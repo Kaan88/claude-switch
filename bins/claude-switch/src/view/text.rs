@@ -128,21 +128,28 @@ impl TextLayout {
         self.links.iter().find(|(r, _)| r.contains(&i)).map(|(_, link)| link.as_str())
     }
 
+    /// The rectangles `range` of the text covers, one for each line, from the text's top left corner.
+    pub fn rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let from = Cursor::from_byte_index(&self.layout, range.start, Affinity::Downstream);
+        let to = Cursor::from_byte_index(&self.layout, range.end, Affinity::Upstream);
+        Selection::new(from, to)
+            .geometry(&self.layout)
+            .into_iter()
+            .map(|(b, _)| {
+                Rect::new(
+                    b.x0 as f32 / self.scale,
+                    b.y0 as f32 / self.scale,
+                    (b.x1 - b.x0) as f32 / self.scale,
+                    (b.y1 - b.y0) as f32 / self.scale,
+                )
+            })
+            .collect()
+    }
+
     pub fn draw(&self, p: &mut Painter, x: f32, y: f32, selection: Option<Range<usize>>, pal: &Palette) {
         if let Some(r) = selection.filter(|r| !r.is_empty()) {
-            let from = Cursor::from_byte_index(&self.layout, r.start, Affinity::Downstream);
-            let to = Cursor::from_byte_index(&self.layout, r.end, Affinity::Upstream);
-            for (b, _) in Selection::new(from, to).geometry(&self.layout) {
-                p.fill_a(
-                    Rect::new(
-                        x + b.x0 as f32 / self.scale,
-                        y + b.y0 as f32 / self.scale,
-                        (b.x1 - b.x0) as f32 / self.scale,
-                        (b.y1 - b.y0) as f32 / self.scale,
-                    ),
-                    pal.selection,
-                    0.36,
-                );
+            for b in self.rects(r) {
+                p.fill_a(Rect::new(x + b.x, y + b.y, b.w, b.h), pal.selection, 0.36);
             }
         }
         p.rich_text(&self.layout, x, y);

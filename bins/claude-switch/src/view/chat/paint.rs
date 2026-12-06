@@ -216,6 +216,14 @@ impl AppState {
 
     pub fn draw_chat(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect, pal: &Palette) {
         let (now, motion, focused) = (cx.now(), cx.anim().animates(), cx.focused());
+        let (blink, keyed) = (self.blink, focused && self.find_focused() && self.chat_find_mode());
+        self.chat_find_caret = self
+            .chat_find_field()
+            .map(|field| field.blink_caret(cx.anim(), "chat-find-caret", blink, keyed))
+            .unwrap_or(false);
+        if keyed && blink.is_some() && motion {
+            cx.animating(area);
+        }
         let (deadline, moving) = self.draw_chat_with(p, area, pal, now, motion, focused);
         if let Some(deadline) = deadline {
             cx.wake_at(deadline);
@@ -243,7 +251,11 @@ impl AppState {
         let mouse = self.background_pointer();
         let diff = crate::view::look::Diff::from_ansi(&self.term_colours.0.ansi);
         let scheme = self.term_colours.0;
-        let focused = window_focused && self.chat_takes_input() && self.nothing_over() && !self.picture_overlay();
+        let focused = window_focused
+            && self.chat_takes_input()
+            && self.nothing_over()
+            && !self.picture_overlay()
+            && !self.find_focused();
         // A split tab's drawer has a switcher between its panes, the shown one picked.
         let switcher = self
             .tabs
@@ -323,6 +335,10 @@ impl AppState {
         pane.ui.set_diff_colours(diff);
         pane.ui.set_terminal_colours(scheme);
         pane.ui.draw(p, pal, l.conversation, &mut pane.model, transcript_mouse, now, motion);
+        let caret = self.chat_find_caret;
+        self.draw_chat_find_bar(p, l.conversation, caret);
+        let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
+        let chat = &mut pane.chat;
         if welcome {
             super::welcome::Welcome::read(chat, &pane.cwd, banner.as_ref(), &self.win_file.chat_pins).draw(
                 p,

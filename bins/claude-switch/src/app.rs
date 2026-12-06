@@ -517,6 +517,9 @@ impl AppState {
             return;
         }
         self.usage.popup = Default::default();
+        if !matches!(hover, Some(Target::Find(_))) {
+            self.blur_chat_find();
+        }
         if let Some(Target::Find(control)) = hover {
             // In the box the toolkit places the caret, selects and drags, as in other fields.
             if !(control == crate::termfind::FindControl::Text && self.field_press(x, y, cx.mods(), cx.now())) {

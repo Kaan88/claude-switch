@@ -114,7 +114,7 @@ pub struct Pane {
     /// the launch time (Unix seconds): a session it `/resume`d before that read is not its own
     /// from the start, only from its first record at or after the launch (round 3, R3-N1).
     launched_new: Option<i64>,
-    ui: ui::Ui,
+    pub(crate) ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
     next: Option<Instant>,

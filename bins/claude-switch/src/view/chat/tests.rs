@@ -634,6 +634,7 @@ fn compact_and_clear_only_write_after_confirmation() {
     }
 }
 
+mod find;
 mod redesign;
 mod review;
 

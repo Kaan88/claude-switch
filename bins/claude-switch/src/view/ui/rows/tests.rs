@@ -812,8 +812,8 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
         // Branch only where a turn ended, before the next prompt typed at an idle input: not under
         // an answer the turn went on after (3, before a message sent during it), nor in the newest
         // turn while it has not ended (6, 7).
-        // An answer that goes on into tool calls has none; each turn's last has them.
-        assert_eq!(actions(1), None);
+        // An answer that goes on into tool calls has Copy too (no Branch: the turn has not ended).
+        assert_eq!(actions(1), Some(Actions { rewind: false, newest: false, branch: false }));
         assert_eq!(actions(3), Some(Actions { rewind: false, newest: false, branch: false }));
         assert_eq!(actions(5), Some(Actions { rewind: false, newest: false, branch: true }));
         assert_eq!(actions(7), Some(Actions { rewind: false, newest: true, branch: false }));

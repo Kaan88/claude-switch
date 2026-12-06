@@ -129,7 +129,7 @@ impl Matcher {
     }
 
     /// The matches in one logical line, as (first, last) character indices.
-    fn find(&self, text: &[char], out: &mut Vec<(usize, usize)>) {
+    pub(crate) fn find(&self, text: &[char], out: &mut Vec<(usize, usize)>) {
         match self {
             Matcher::Text { needle, match_case, whole_word } => {
                 let n = needle.len();
@@ -234,8 +234,35 @@ impl Find {
         self.current()
     }
 
-    fn last_before(&self, at: Point) -> Option<usize> {
+    pub(crate) fn last_before(&self, at: Point) -> Option<usize> {
         self.matches.partition_point(|h| h.start < at).checked_sub(1)
+    }
+
+    /// Compiles the box's text with the toggles, as the next search needs it. `None` for an empty
+    /// query or a pattern that does not compile ([`invalid`](Self::invalid) says which).
+    pub(crate) fn compile(&mut self) -> Option<Matcher> {
+        self.matcher = Matcher::new(self.field.text(), self.options).transpose();
+        self.matcher.as_ref().and_then(|m| m.as_ref().ok()).cloned()
+    }
+
+    /// Takes matches found elsewhere (the conversation in Chat), sorted by start, and the one that
+    /// is current among them.
+    pub(crate) fn install(&mut self, matches: Vec<Hit>, current: Option<usize>) {
+        self.current = current.filter(|i| *i < matches.len());
+        self.matches = matches;
+    }
+
+    /// The matcher the last [`compile`](Self::compile) made, while the query is valid.
+    pub(crate) fn compiled(&self) -> Option<Matcher> {
+        self.matcher.as_ref().and_then(|m| m.as_ref().ok()).cloned()
+    }
+
+    pub(crate) fn matches(&self) -> &[Hit] {
+        &self.matches
+    }
+
+    pub(crate) fn current_index(&self) -> Option<usize> {
+        self.current
     }
 
     /// Moves to the match above (`up`, older output) or below, round from either end.
@@ -393,38 +420,89 @@ impl Bar {
 }
 
 impl AppState {
-    /// The find bar of the terminal shown has the keyboard.
-    pub fn find_focused(&self) -> bool {
-        self.terminal_shown()
-            && self.nothing_over()
-            && self.tabs.shown().is_some_and(|tab| tab.focused_term().find.as_ref().is_some_and(|f| f.focused))
-            && !self.chat_takes_input()
+    /// The find bar over the conversation is the one in use: the conversation (Chat) has the
+    /// keyboard, not the terminal drawer. Ctrl+Shift+F, the keys and the bar's buttons all go to
+    /// it; the drawer's bar has them while the drawer has the keyboard.
+    pub fn chat_find_mode(&self) -> bool {
+        self.chat_takes_input()
     }
 
-    /// Opens the find bar of the terminal shown (or gives it the keyboard), its text selected.
-    /// In Chat the terminal drawer opens for it.
-    pub fn open_find(&mut self) {
-        let Some(tab) = self.tabs.shown_mut() else { return };
-        if let Some(pane) = &mut tab.pane
-            && pane.chat.enabled
-        {
-            pane.chat.show_terminal();
+    /// The find bar of the conversation (`chat`) or of the terminal shown, while it is open.
+    fn find_of(&mut self, chat: bool) -> Option<&mut Find> {
+        let tab = self.tabs.shown_mut()?;
+        if chat { tab.pane.as_mut()?.ui.find_mut() } else { tab.focused_term_mut().find.as_mut() }
+    }
+
+    /// The box of the conversation's bar, while it is open.
+    pub(crate) fn chat_find_field(&mut self) -> Option<&mut TextField> {
+        self.find_of(true).map(|f| &mut f.field)
+    }
+
+    /// The bar the keyboard and the mouse act on now.
+    fn active_find(&mut self) -> Option<&mut Find> {
+        let chat = self.chat_find_mode();
+        self.find_of(chat)
+    }
+
+    /// The find bar in use has the keyboard.
+    pub fn find_focused(&self) -> bool {
+        if !(self.terminal_shown() && self.nothing_over()) {
+            return false;
         }
-        let find = tab.focused_term_mut().find.get_or_insert_with(Find::new);
-        find.focused = true;
-        find.field.select_all();
+        let Some(tab) = self.tabs.shown() else { return false };
+        if self.chat_find_mode() {
+            tab.pane.as_ref().is_some_and(|p| p.ui.find().is_some_and(|f| f.focused))
+        } else {
+            tab.focused_term().find.as_ref().is_some_and(|f| f.focused)
+        }
+    }
+
+    /// A press elsewhere takes the keyboard back from the conversation's bar (the bar stays).
+    pub fn blur_chat_find(&mut self) {
+        if let Some(find) = self.find_of(true) {
+            find.focused = false;
+        }
+    }
+
+    /// Opens the find bar in use (or gives it the keyboard), its text selected: over the
+    /// conversation in Chat, otherwise over the terminal shown; in Chat with the drawer holding the
+    /// keyboard, the drawer's terminal.
+    pub fn open_find(&mut self) {
+        let chat = self.chat_find_mode();
+        let Some(tab) = self.tabs.shown_mut() else { return };
+        if chat && let Some(pane) = &mut tab.pane {
+            pane.ui.find_open();
+        } else {
+            if let Some(pane) = &mut tab.pane
+                && pane.chat.enabled
+            {
+                pane.chat.show_terminal();
+            }
+            let find = tab.focused_term_mut().find.get_or_insert_with(Find::new);
+            find.focused = true;
+            find.field.select_all();
+        }
         self.clear_session_text_focus();
     }
 
     pub fn close_find(&mut self) {
-        if let Some(tab) = self.tabs.shown_mut() {
+        let chat = self.chat_find_mode();
+        let Some(tab) = self.tabs.shown_mut() else { return };
+        if chat && let Some(pane) = &mut tab.pane {
+            pane.ui.find_close();
+        } else {
             tab.focused_term_mut().find = None;
         }
     }
 
     /// Finds again after the query changed and scrolls to the match it chose.
     fn find_changed(&mut self) {
+        let chat = self.chat_find_mode();
         let Some(tab) = self.tabs.shown_mut() else { return };
+        if chat && let Some(pane) = &mut tab.pane {
+            pane.ui.find_edited(std::time::Instant::now());
+            return;
+        }
         let t = tab.focused_term_mut();
         let bottom = t.view(false).top_line(&t.screen) + t.screen.rows() as u64;
         let changes = t.changes;
@@ -436,7 +514,12 @@ impl AppState {
     /// Moves to the match above or below and scrolls to it.
     pub fn find_step(&mut self, up: bool) {
         self.find_changed();
+        let chat = self.chat_find_mode();
         let Some(tab) = self.tabs.shown_mut() else { return };
+        if chat && let Some(pane) = &mut tab.pane {
+            pane.ui.find_step(up, std::time::Instant::now());
+            return;
+        }
         let t = tab.focused_term_mut();
         if let Some(hit) = t.find.as_mut().and_then(|f| f.step(up)) {
             t.reveal(hit.start.line);
@@ -460,9 +543,7 @@ impl AppState {
             KeyName::Char('r' | 'R') if mods.alt && !mods.ctrl => self.toggle_find(FindControl::Regex),
             KeyName::Char('f' | 'F') if mods.ctrl && mods.shift && !mods.alt => self.open_find(),
             _ => {
-                let Some(find) = self.tabs.shown_mut().and_then(|tab| tab.focused_term_mut().find.as_mut()) else {
-                    return true;
-                };
+                let Some(find) = self.active_find() else { return true };
                 if find.field.handle_key(name, mods, text, true) == Some(true) {
                     self.find_changed();
                 }
@@ -473,7 +554,7 @@ impl AppState {
 
     /// Text an input method committed while the bar has the keyboard.
     pub fn find_text(&mut self, text: &str) {
-        if let Some(find) = self.tabs.shown_mut().and_then(|tab| tab.focused_term_mut().find.as_mut())
+        if let Some(find) = self.active_find()
             && find.field.insert(text)
         {
             self.find_changed();
@@ -481,7 +562,7 @@ impl AppState {
     }
 
     fn toggle_find(&mut self, control: FindControl) {
-        if let Some(find) = self.tabs.shown_mut().and_then(|tab| tab.focused_term_mut().find.as_mut()) {
+        if let Some(find) = self.active_find() {
             let o = &mut find.options;
             match control {
                 FindControl::Case => o.match_case = !o.match_case,
@@ -498,20 +579,21 @@ impl AppState {
         self.find_changed();
     }
 
-    /// The box of the focused pane's bar and where it was drawn, for the mouse.
+    /// The box of the bar in use and where it was drawn, for the mouse.
     pub(crate) fn find_field(&mut self) -> Option<(&mut TextField, Option<FieldHit>)> {
-        let find = self.tabs.shown_mut()?.focused_term_mut().find.as_mut()?;
+        let find = self.active_find()?;
         Some((&mut find.field, find.hit))
     }
 
     /// A press on a control of the bar.
     pub fn find_press(&mut self, control: FindControl) {
+        let chat = self.chat_find_mode();
         match control {
             FindControl::Field | FindControl::Text => {
-                if let Some(find) = self.tabs.shown_mut().and_then(|tab| tab.focused_term_mut().find.as_mut()) {
+                if let Some(find) = self.active_find() {
                     find.focused = true;
                 }
-                if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+                if !chat && let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
                     pane.chat.show_terminal();
                 }
                 self.clear_session_text_focus();
@@ -523,12 +605,27 @@ impl AppState {
         }
     }
 
-    /// Draws the bar of the terminal shown over its `area`, when it is open.
+    /// Draws the bar of the terminal shown over its `area`, when it is open (and the conversation's
+    /// bar is not the one in use).
     pub fn draw_find_bar(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
+        if self.chat_find_mode() {
+            return;
+        }
+        self.paint_find(p, area, caret_on, false);
+    }
+
+    /// Draws the bar over the conversation in `area`, when it is open and in use.
+    pub fn draw_chat_find_bar(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
+        if self.chat_find_mode() {
+            self.paint_find(p, area, caret_on, true);
+        }
+    }
+
+    fn paint_find(&mut self, p: &mut Painter, area: Rect, caret_on: bool, chat: bool) {
         let pal = *self.pal();
         let hover = self.hover;
         let focused = self.window_focused && self.find_focused();
-        let Some(find) = self.tabs.shown_mut().and_then(|tab| tab.focused_term_mut().find.as_mut()) else { return };
+        let Some(find) = self.find_of(chat) else { return };
         let bar = Bar::layout(area);
         if bar.card.w < 2.0 * BUTTON {
             return;

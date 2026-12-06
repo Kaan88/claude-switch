@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_copies_plain_text_and_the_message_action_copies_markdown() {
+    fn a_drag_across_blocks_copies_markdown_and_inside_one_block_the_words() {
         use crate::view::model::{Model, Source};
         use mdshared_text::bitmap::Bitmap;
         use mdshared_ui::gfx::{Gfx, Painter};
@@ -362,7 +362,8 @@ mod tests {
         assert!(ui.moved(x1 + 400.0, y1));
         ui.release(x1, y1, Mods::default(), &mut model);
         let copied = ui.selected_text().expect("a selection");
-        let whole = ui.rows[second].body.as_ref().unwrap().text().to_owned();
+        // Across blocks the source is copied: the heading and the bold words keep their marks.
+        let whole = ui.rows[second].body.as_ref().unwrap().raw().trim_end().to_owned();
         assert!(copied.ends_with(&whole), "{copied:?}");
         assert!(copied.contains("\n\n"));
 
@@ -388,7 +389,10 @@ mod tests {
         assert_eq!(ui.message_source(&id), Some(raw.as_str()));
         assert_eq!(ui.menu_text(COPY), Some(all));
         ui.selection = Some(Selection::within(id, 0, text.len()));
-        assert_eq!(ui.menu_text(COPY), Some(text));
+        assert_eq!(ui.menu_text(COPY), Some(raw.trim_end().to_owned()), "several blocks copy as Markdown");
+        let id = ui.rows[answer].id.clone();
+        ui.selection = Some(Selection::within(id, 0, 5));
+        assert_eq!(ui.menu_text(COPY).as_deref(), Some(&text[..5]), "inside one block, the words");
         assert!(ui.context_menu(view.right() + 10.0, 5.0).is_none());
 
         // Code blocks carry their own Copy button with the code alone.

@@ -2,6 +2,7 @@
 pub(in crate::view) mod grid;
 mod handover;
 pub(super) use handover::{Cut, Divider};
+mod find;
 mod input;
 mod markdown;
 mod paint;
@@ -106,6 +107,8 @@ pub struct Ui {
     markdown_visibility: Visibility,
     chat_reading: Reading,
     selection: Option<select::Selection>,
+    /// Find in the conversation (Chat), while its bar is open.
+    find: Option<find::ConvFind>,
     /// The message a right-click menu was opened on.
     menu_row: Option<Id>,
     /// The message with buttons the pointer is over (or over its buttons): they show.
@@ -551,6 +554,7 @@ impl Ui {
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
             self.measure_cut(p, m);
             self.layout(m, pal, p.scale);
+            self.find_refresh(now, false);
             self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
             if let Some(line) = self.visible_empty_line(m) {
                 p.text(Face::Ui, 13.0, self.body.x, self.body.y + 14.0, line, pal.muted, self.body.w);
@@ -1019,7 +1023,10 @@ impl Ui {
     }
 
     pub fn scroll_deadline(&self) -> Option<Instant> {
-        [self.conversation_visibility.deadline(), self.markdown_visibility.deadline()].into_iter().flatten().min()
+        [self.conversation_visibility.deadline(), self.markdown_visibility.deadline(), self.find_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 

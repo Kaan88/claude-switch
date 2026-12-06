@@ -73,6 +73,10 @@ pub struct Preview {
     underlines: Vec<Range<usize>>,
     spacers: Vec<Range<usize>>,
     code: Vec<CodePosition>,
+    /// What the document was parsed from, and the lines of it that [`with_header_room`] inserted:
+    /// the Markdown a selection across blocks copies. Empty for a sent message (it is copied as typed).
+    source: String,
+    inserted: Vec<u32>,
     /// How wide its content is, in logical px: the widest line, or the whole width when a block
     /// fills it (a code box). Measured only for a sent message ([`Preview::sent`]).
     widest: f32,
@@ -556,7 +560,21 @@ impl Preview {
             (top, end.unwrap_or(end_of_page).ceil().max(top), code, widest)
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self { id, doc, options, top, end, local, underlines, spacers, code, widest }
+        let source = if sent { String::new() } else { raw.to_owned() };
+        Self {
+            id,
+            doc,
+            options,
+            top,
+            end,
+            local,
+            underlines,
+            spacers,
+            code,
+            widest,
+            source,
+            inserted: inserted.to_vec(),
+        }
     }
 
     fn active<R>(&self, f: impl FnOnce(&mut Active) -> R) -> R {
@@ -583,7 +601,6 @@ impl Preview {
     }
 
     /// Renderer selection rectangles in the same logical coordinates as `code_blocks`.
-    #[cfg(test)]
     pub(super) fn text_rects(&self, range: Range<usize>) -> Vec<Rect> {
         let scale = self.options.scale;
         self.active(|a| {
@@ -595,8 +612,55 @@ impl Preview {
         })
     }
 
-    /// Copy the selected bytes except the renderer paragraphs we inserted ourselves.
+    /// The Markdown source of what `range` of the text covers when it takes in more than one
+    /// block (a list, several paragraphs, a heading and what follows): whole lines of the source,
+    /// so that lists, bold and code survive a paste. `None` inside one block, where the selected
+    /// words are what the user means.
+    fn markdown_of(&self, range: &Range<usize>) -> Option<String> {
+        if self.source.is_empty() || range.is_empty() {
+            return None;
+        }
+        let blocks = &self.doc.blocks;
+        let at = |offset: usize| {
+            blocks.iter().rposition(|b| {
+                let t = b.text.usize();
+                t.start <= offset && offset < t.end
+            })
+        };
+        // The blanks between blocks do not belong to any: start at the first letter, end at the last.
+        let picked = self.text().get(range.clone())?;
+        let start = range.start + (picked.len() - picked.trim_start().len());
+        let end = range.end - (picked.len() - picked.trim_end().len());
+        if start >= end {
+            return None;
+        }
+        let (first, last) = (at(start)?, at(end - 1)?);
+        if first == last {
+            return None;
+        }
+        let from = blocks[first].line;
+        let to = blocks.get(blocks[last].end as usize).map_or(u32::MAX, |next| next.line.saturating_sub(1));
+        let spacer = |n: u32| self.inserted.iter().any(|s| n + 1 >= *s && n <= s + 1);
+        let mut lines: Vec<&str> = Vec::new();
+        for (i, line) in self.source.split_inclusive('\n').enumerate() {
+            let n = i as u32 + 1;
+            if n >= from && n <= to && !spacer(n) {
+                lines.push(line.trim_end_matches(['\n', '\r']));
+            }
+        }
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// What `range` of the text copies: the Markdown it comes from when it takes in several blocks
+    /// ([`markdown_of`](Self::markdown_of)), else the selected text without the renderer paragraphs
+    /// we inserted ourselves.
     pub fn copy_range(&self, range: Range<usize>) -> String {
+        if let Some(markdown) = self.markdown_of(&range) {
+            return markdown;
+        }
         let mut at = range.start;
         let mut out = String::new();
         for r in self.spacers.iter().filter(|r| r.start < range.end && r.end > range.start) {
@@ -910,7 +974,13 @@ shot.png
         let raw = "Run this:\n\n```\ncargo test\n```\n\nThen this:\n```\ncargo fmt\n```";
         let p = Preview::with_code_headers(raw, &LIGHT, 1.0, 400.0, 16.0, None);
         let plain = Preview::new(raw, &LIGHT, 1.0, 400.0, 16.0, None);
-        assert_eq!(p.copy_range(0..p.text().len()), plain.text());
+        // Several blocks copy as their Markdown source, which has no header room in it.
+        assert_eq!(p.copy_range(0..p.text().len()), raw);
+        assert!(!p.copy_range(0..p.text().len()).contains(SPACER));
+        // Inside one block it is the selected text, and the renderer's plain text has no header room either.
+        assert!(!plain.text().contains(SPACER));
+        let one = p.text().find("cargo test").unwrap();
+        assert_eq!(p.copy_range(one..one + 10), "cargo test");
     }
 
     #[test]
