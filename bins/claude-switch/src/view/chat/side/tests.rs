@@ -366,6 +366,7 @@ pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result
         end_ms: (status != McpStatus::Running).then_some(126_000),
         summary: result.map(|_| format!("MCP task job_{offset} (fixture/long_job) completed.")),
         result: result.map(str::to_owned),
+        expires_ms: None,
     }
 }
 

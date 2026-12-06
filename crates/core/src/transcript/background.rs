@@ -91,6 +91,30 @@ pub struct McpTask {
     /// The notification's summary and result, when it ended with one (at most 64 KiB).
     pub summary: Option<String>,
     pub result: Option<String>,
+    /// A task the transcript itself cannot end (one carried from the session a handover left,
+    /// or a worker job known only from a `result` call on it) is closed as reported at this time
+    /// when nothing has said more of it: a phantom must not hold the goal or the panel for ever.
+    pub expires_ms: Option<i64>,
+}
+
+/// How long a task without its own start in the transcript stays running after its last sign of
+/// life (its start, or a `result` call that said it still runs). The workers' own limit is at
+/// most a few hours; one not heard of for this long is taken as over.
+pub const UNSEEN_TASK_MS: i64 = 4 * 3600 * 1000;
+
+/// A worker job named by a `result` (or `cancel`) call whose start is not in this transcript:
+/// it was started by the session a handover left, or before a `/clear`.
+#[derive(Clone, Debug)]
+struct JobSeen {
+    /// The first call that named it: the row's place and identity (the goal's back-off keys on
+    /// it, so it must not move with each look).
+    first: ItemId,
+    /// The newest call that said something of it.
+    tool: ItemId,
+    /// The newest time a call's result said it still runs, else the first call's time.
+    alive_ms: Option<i64>,
+    /// What a call's result said of its end.
+    end: Option<McpEnd>,
 }
 
 /// What a tool call's result moved to the background (`toolUseResult.status: "async_launched"`).
@@ -200,6 +224,13 @@ pub(super) struct Background {
     agent_names: BTreeMap<String, String>,
     /// The agent a launch result named, by the Agent call's id, so a name read after it still links.
     agent_launch_ids: BTreeMap<String, String>,
+    /// `mcp__workers__result` and `cancel` calls by tool use id: their row, time, the jobs they
+    /// name and whether they cancel.
+    wait_calls: BTreeMap<String, (ItemId, Option<i64>, Vec<String>, bool)>,
+    /// Worker jobs named by such calls, by job id.
+    jobs_seen: BTreeMap<String, JobSeen>,
+    /// MCP task notifications by the server's job id (the summary names it).
+    job_ends: BTreeMap<String, McpEnd>,
 }
 
 #[derive(Clone)]
@@ -270,6 +301,7 @@ pub(super) fn bounded_text(content: &Value) -> String {
                 .into_iter()
                 .any(|scheme| raw.as_bytes().windows(scheme.len()).any(|window| window.eq_ignore_ascii_case(scheme)))
             && !raw.lines().any(|line| saved_path(line).is_some())
+            && !worker_status(start)
         {
             continue;
         }
@@ -289,6 +321,21 @@ impl Background {
             let worker_call = (name == "mcp__workers__run").then(|| Arc::new(WorkerCall::from_input(input)));
             self.mcp_calls
                 .insert(tool.into(), McpCall { tool: item, time: timestamp.and_then(chat::clock_ms), worker_call });
+        }
+        if matches!(name, "mcp__workers__result" | "mcp__workers__cancel") {
+            let mut jobs: Vec<String> = ["job", "job_id"]
+                .iter()
+                .filter_map(|key| input[*key].as_str())
+                .chain(input["jobs"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                .filter(|job| valid_id(job))
+                .map(str::to_owned)
+                .take(32)
+                .collect();
+            jobs.dedup();
+            if !jobs.is_empty() {
+                let time = timestamp.and_then(chat::clock_ms);
+                self.wait_calls.insert(tool.into(), (item, time, jobs, name == "mcp__workers__cancel"));
+            }
         }
         if name == "Workflow" {
             let meta = input["script"].as_str().and_then(super::workflow::parse_meta);
@@ -338,6 +385,51 @@ impl Background {
         }
     }
 
+    /// A `result` or `cancel` call's result: what it says of each job it named, read per job
+    /// ([`job_word`]). A job the answer does not clearly end or keep running stays as it was.
+    pub(super) fn waited(&mut self, tool: &str, details: &ResultDetails, ok: bool) {
+        let Some((item, time, jobs, cancel)) = self.wait_calls.get(tool).cloned() else { return };
+        let time = details.timestamp.as_deref().and_then(chat::clock_ms).or(time);
+        let lone = jobs.len() == 1;
+        for job in jobs {
+            let word = match job_word(&details.text, &job) {
+                // A cancel that went through ends it, whatever it says.
+                _ if cancel && ok => JobWord::Ended(McpStatus::Stopped),
+                _ if cancel => JobWord::Silent,
+                JobWord::Silent if lone && ok => JobWord::Ended(McpStatus::Completed),
+                // One job's answer marked as an error is its end (failed, timed out, lost, unknown).
+                JobWord::Silent if lone => JobWord::Ended(McpStatus::Failed),
+                word => word,
+            };
+            if word == JobWord::Silent && !self.jobs_seen.contains_key(&job) {
+                continue;
+            }
+            let seen = self.jobs_seen.entry(job.clone()).or_insert(JobSeen {
+                first: item,
+                tool: item,
+                alive_ms: time,
+                end: None,
+            });
+            seen.first = seen.first.min(item);
+            if item < seen.tool {
+                // An older call read later (history pages backwards): it says nothing newer.
+                continue;
+            }
+            match word {
+                JobWord::Alive => {
+                    seen.tool = item;
+                    seen.alive_ms = time.max(seen.alive_ms);
+                    seen.end = None;
+                }
+                JobWord::Ended(status) => {
+                    seen.tool = item;
+                    seen.end = Some(McpEnd { at: item, status, time, summary: None, result: None });
+                }
+                JobWord::Silent => {}
+            }
+        }
+    }
+
     /// A shell call's result says Claude Code moved the command to the background.
     pub(super) fn moved(&mut self, tool: &str, start: Start) {
         self.starts.insert(tool.into(), start);
@@ -348,6 +440,7 @@ impl Background {
         if !self.starts.contains_key(tool) && self.launches.get(tool).is_some_and(|(_, _, _, asked)| !asked) {
             self.launches.remove(tool);
         }
+        self.waited(tool, details, ok);
         if ok {
             self.mcp_started(tool, at, details);
             if let Some((id, timeout)) = monitor_start(&details.text, structured) {
@@ -613,6 +706,9 @@ impl Background {
             }
             let origin = if value["type"] == "attachment" { &attachment["origin"] } else { &value["origin"] };
             if let Some((id, end)) = mcp_notification(at, raw, origin, time) {
+                if let Some(job) = end.summary.as_deref().and_then(summary_job) {
+                    self.job_ends.insert(job.into(), end.clone());
+                }
                 self.mcp_end(id, end);
             } else if let Some(id) = field(head, "task-id").filter(|id| valid_id(id)) {
                 self.note_notification(at, id, field(head, "status"), time);
@@ -665,6 +761,60 @@ impl Background {
         }
     }
 
+    /// The MCP tasks, running ones first, then newest first, with those the transcript holds no
+    /// start of: the open ones `carried` from the session left before it, and worker jobs only a
+    /// `result` call names (owner, 2026-12-04: a session opened from a handover showed none of
+    /// the eight tasks the CLI counted). Those end by a notification, a call's answer, or
+    /// [`UNSEEN_TASK_MS`] after their last sign of life.
+    pub(super) fn mcp_tasks_with(&self, carried: &BTreeMap<String, watch::CarriedMcp>, now_ms: i64) -> Vec<McpTask> {
+        let mut tasks = self.mcp_tasks();
+        let known: std::collections::BTreeSet<&str> = self.mcp_starts.values().map(|s| s.job.as_str()).collect();
+        let mut extra = Vec::new();
+        for (index, (id, task)) in carried.iter().enumerate() {
+            if self.mcp_starts.contains_key(id) || known.contains(task.job.as_str()) {
+                continue;
+            }
+            let seen = self.jobs_seen.get(&task.job);
+            let alive = seen.and_then(|s| s.alive_ms).max(task.alive_ms).max(task.start_ms);
+            let end = self
+                .mcp_ends
+                .get(id)
+                .or_else(|| self.notifications.get(id))
+                .or_else(|| self.job_ends.get(&task.job))
+                .or_else(|| seen.and_then(|s| s.end.as_ref()));
+            let tool = ItemId { offset: u64::MAX, block: index };
+            extra.push(unseen(
+                tool,
+                id.clone(),
+                task.job.clone(),
+                task.name.clone(),
+                task.start_ms,
+                alive,
+                end,
+                now_ms,
+            ));
+        }
+        for (job, seen) in &self.jobs_seen {
+            if known.contains(job.as_str()) || carried.values().any(|t| &t.job == job) {
+                continue;
+            }
+            let end = self.job_ends.get(job).filter(|e| e.at > seen.tool).or(seen.end.as_ref());
+            extra.push(unseen(
+                seen.first,
+                job.clone(),
+                job.clone(),
+                "workers/run".into(),
+                seen.alive_ms,
+                seen.alive_ms,
+                end,
+                now_ms,
+            ));
+        }
+        tasks.extend(extra);
+        tasks.sort_by_key(|t| (t.status != McpStatus::Running, std::cmp::Reverse(t.tool)));
+        tasks
+    }
+
     /// The MCP tasks, running ones first, then newest first.
     pub(super) fn mcp_tasks(&self) -> Vec<McpTask> {
         let mut tasks: Vec<McpTask> = self
@@ -687,6 +837,7 @@ impl Background {
                     end_ms: end.and_then(|e| e.time),
                     summary: end.and_then(|e| e.summary.clone()),
                     result: end.and_then(|e| e.result.clone()),
+                    expires_ms: None,
                 }
             })
             .collect();
@@ -925,6 +1076,106 @@ fn mcp_notification(at: ItemId, raw: &str, origin: &Value, time: Option<&str>) -
     Some((id.into(), McpEnd { at, status, time: time.and_then(chat::clock_ms), summary, result }))
 }
 
+/// A task the transcript holds no start of, as a row: ended by `end`, else running until
+/// [`UNSEEN_TASK_MS`] after `alive_ms`, then reported.
+#[allow(clippy::too_many_arguments)]
+fn unseen(
+    tool: ItemId,
+    id: String,
+    job: String,
+    name: String,
+    start_ms: Option<i64>,
+    alive_ms: Option<i64>,
+    end: Option<&McpEnd>,
+    now_ms: i64,
+) -> McpTask {
+    let expires_ms = alive_ms.map(|at| at.saturating_add(UNSEEN_TASK_MS));
+    let (status, end_ms, expires_ms) = match (end, expires_ms) {
+        (Some(end), _) => (end.status, end.time, None),
+        (None, Some(expires)) if expires <= now_ms => (McpStatus::Reported, Some(expires), None),
+        // No time at all: it cannot expire, so it is not shown as running.
+        (None, None) => (McpStatus::Reported, None, None),
+        (None, expires) => (McpStatus::Running, None, expires),
+    };
+    McpTask {
+        tool,
+        id,
+        job,
+        name,
+        worker_call: None,
+        status,
+        start_ms,
+        end_ms,
+        summary: end.and_then(|e| e.summary.clone()),
+        result: end.and_then(|e| e.result.clone()),
+        expires_ms,
+    }
+}
+
+/// A block of the workers' `result` answer that speaks of jobs: a line that starts with a job id
+/// ("JOB still running …", "## JOB · done", "JOB: unknown", "JOB, JOB still running.") or the
+/// server's "unknown job …".
+fn worker_status(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("## ").unwrap_or(line);
+        line.starts_with("job_") || line.starts_with("unknown job")
+    })
+}
+
+/// What an answer of the workers' `result` says of one job (the bridge's own wording).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JobWord {
+    /// "JOB still running …", "JOB still queued …", "A, JOB still running."
+    Alive,
+    /// "## JOB · state", "JOB: state, reply already returned …", "JOB: unknown", "unknown job JOB".
+    Ended(McpStatus),
+    /// Nothing about it.
+    Silent,
+}
+
+pub(super) fn job_word(text: &str, job: &str) -> JobWord {
+    let state = |word: &str| match word.trim_end_matches([',', '.']) {
+        "done" => McpStatus::Completed,
+        word => mcp_status(Some(word)),
+    };
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(rest) =
+            line.strip_prefix("## ").and_then(|l| l.strip_prefix(job)).and_then(|r| r.strip_prefix(" · "))
+        {
+            return JobWord::Ended(state(rest.split_whitespace().next().unwrap_or("")));
+        }
+        if let Some(rest) = line.strip_prefix(job) {
+            if rest.starts_with(" still running") || rest.starts_with(" still queued") {
+                return JobWord::Alive;
+            }
+            if let Some(rest) = rest.strip_prefix(": ") {
+                return JobWord::Ended(state(rest.split_whitespace().next().unwrap_or("")));
+            }
+        }
+        // The task-mode second look: "A, B still running. Its reply is delivered …".
+        if let Some((ids, _)) = line.split_once(" still running.")
+            && ids.split(", ").any(|id| id == job)
+            && ids.split(", ").all(valid_id)
+        {
+            return JobWord::Alive;
+        }
+        if let Some(ids) = line.strip_prefix("unknown jobs ").or_else(|| line.strip_prefix("unknown job "))
+            && ids.split(" (").next().unwrap_or("").split(", ").any(|id| id == job)
+        {
+            return JobWord::Ended(McpStatus::Reported);
+        }
+    }
+    JobWord::Silent
+}
+
+/// The job a notification's summary names: "MCP task JOB (server/tool) completed."
+fn summary_job(summary: &str) -> Option<&str> {
+    let job = summary.strip_prefix("MCP task ")?.split_whitespace().next()?;
+    valid_id(job).then_some(job)
+}
+
 fn mcp_status(status: Option<&str>) -> McpStatus {
     match status {
         Some("completed" | "finished") => McpStatus::Completed,
@@ -1116,6 +1367,267 @@ mod tests {
         reader.poll().unwrap();
         let failed = reader.mcp_tasks().into_iter().find(|t| t.id == "kfixture2").unwrap();
         assert_eq!((failed.status, failed.result.as_deref()), (McpStatus::Failed, Some("boom")));
+    }
+
+    fn workers_result(id: &str, jobs: &[&str], at: &str) -> serde_json::Value {
+        json!({"type":"assistant","timestamp":at,
+            "message":{"content":[{"id":id,"type":"tool_use","name":"mcp__workers__result","input":{"jobs":jobs,"wait_seconds":0}}]}})
+    }
+
+    fn answer(id: &str, text: &str, at: &str) -> serde_json::Value {
+        json!({"type":"user","timestamp":at,
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":[{"type":"text","text":text}]}]}})
+    }
+
+    fn clock(at: &str) -> i64 {
+        chat::clock_ms(at).unwrap()
+    }
+
+    /// Owner, 2026-12-04: a session a handover opened in place showed Tasks 0 while the CLI
+    /// counted eight background tasks. The jobs were started in the session left; the new one
+    /// held only `result` calls and, later, their notifications.
+    #[test]
+    fn a_handed_over_session_shows_the_jobs_the_left_one_started_until_they_report() {
+        let dir = TempDir::new("background-carry-mcp");
+        let (old, new) = (dir.0.join("old.jsonl"), dir.0.join("new.jsonl"));
+        let lines = |records: &[serde_json::Value]| {
+            records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{r}
+"
+                    )
+                })
+                .collect::<String>()
+        };
+        put(
+            &old,
+            &lines(&[
+                json!({"type":"assistant","timestamp":"2026-12-04T10:00:00Z",
+                    "message":{"content":[{"id":"run","type":"tool_use","name":"mcp__workers__run","input":{"worker":"w","prompt":"p"}}]}}),
+                answer(
+                    "run",
+                    "MCP tool \"workers/run\" started server-side task job_ab_1-review. It was moved to the background as task kcarried1 and keeps running on the server; you'll receive a notification with the result when it completes.",
+                    "2026-12-04T10:00:01Z",
+                ),
+            ]),
+        );
+        let mut watch = BackgroundWatch::new(&old, 0).unwrap();
+        while watch.poll(|| false).unwrap() == BackgroundProgress::Scanning {}
+        let carry = watch.carry_at(clock("2026-12-04T10:01:00Z"));
+        assert_eq!(carry.open(), Some(BackgroundWork::Mcp));
+        // The watch's own hold ends by the same rule as the panel's row.
+        let late = clock("2026-12-04T10:00:01Z") + UNSEEN_TASK_MS;
+        assert_eq!(watch.carry_at(late).open(), None, "no phantom holds the goal for ever");
+
+        put(
+            &new,
+            &lines(&[
+                workers_result("w1", &["job_ab_1-review"], "2026-12-04T10:30:00Z"),
+                answer("w1", "job_ab_1-review still running 1800s, last output 3s ago", "2026-12-04T10:30:01Z"),
+            ]),
+        );
+        let mut reader = Reader::open(&new, 1024 * 1024).unwrap();
+        let now = clock("2026-12-04T10:31:00Z");
+        let tasks = reader.mcp_tasks_with(carry.monitors(), now);
+        assert_eq!(tasks.len(), 1, "the carried task, not a second one for its `result` call: {tasks:?}");
+        let task = &tasks[0];
+        assert_eq!(
+            (task.id.as_str(), task.job.as_str(), task.status),
+            ("kcarried1", "job_ab_1-review", McpStatus::Running)
+        );
+        assert_eq!(task.name, "workers/run");
+        assert_eq!(task.expires_ms, Some(clock("2026-12-04T10:30:01Z") + UNSEEN_TASK_MS), "from its last sign of life");
+        // Without the carry the `result` call alone still shows the job, under its job id.
+        let alone = reader.mcp_tasks_with(&MonitorCarry::default(), now);
+        assert_eq!(alone.len(), 1);
+        assert_eq!((alone[0].id.as_str(), alone[0].status), ("job_ab_1-review", McpStatus::Running));
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&new).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"user","timestamp":"2026-12-04T10:40:00Z",
+            "origin":{"kind":"task-notification","taskKind":"mcp-task"},
+            "message":{"role":"user","content":"<task-notification>
+<task-id>kcarried1</task-id>
+<status>completed</status>
+<summary>MCP task job_ab_1-review (workers/run) completed.</summary>
+<result>ok</result>
+</task-notification>"}})
+        )
+        .unwrap();
+        reader.poll().unwrap();
+        let task = reader.mcp_tasks_with(carry.monitors(), now).remove(0);
+        assert_eq!((task.status, task.result.as_deref(), task.expires_ms), (McpStatus::Completed, Some("ok"), None));
+    }
+
+    #[test]
+    fn a_job_only_a_result_call_names_runs_while_it_says_so_and_ends_by_its_answer_or_the_end_rule() {
+        let dir = TempDir::new("background-unseen-job");
+        let path = dir.0.join("session.jsonl");
+        let lines = |records: &[serde_json::Value]| {
+            records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{r}
+"
+                    )
+                })
+                .collect::<String>()
+        };
+        put(
+            &path,
+            &lines(&[
+                workers_result("w1", &["job_x_1-a", "job_x_2-b"], "2026-12-04T10:00:00Z"),
+                answer(
+                    "w1",
+                    "job_x_1-a still running 69s, last output 20s ago
+job_x_2-b still running 69s, last output 3s ago
+2 still running. Call `result` again to keep waiting.",
+                    "2026-12-04T10:00:02Z",
+                ),
+            ]),
+        );
+        let mut reader = Reader::open(&path, 1024 * 1024).unwrap();
+        let alive = clock("2026-12-04T10:00:02Z");
+        let none = MonitorCarry::default();
+        let tasks = reader.mcp_tasks_with(&none, alive + 1000);
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|t| t.status == McpStatus::Running && t.expires_ms == Some(alive + UNSEEN_TASK_MS)));
+        // Nothing more heard of them: the end rule closes them.
+        let late = reader.mcp_tasks_with(&none, alive + UNSEEN_TASK_MS);
+        assert!(late.iter().all(|t| t.status == McpStatus::Reported && t.expires_ms.is_none()), "{late:?}");
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for record in [
+            workers_result("w2", &["job_x_1-a", "job_x_2-b"], "2026-12-04T11:00:00Z"),
+            answer(
+                "w2",
+                "## job_x_2-b · failed
+boom
+job_x_1-a still running 3600s, last output 1s ago",
+                "2026-12-04T11:00:01Z",
+            ),
+        ] {
+            writeln!(file, "{record}").unwrap();
+        }
+        reader.poll().unwrap();
+        let tasks = reader.mcp_tasks_with(&none, alive + UNSEEN_TASK_MS);
+        let a = tasks.iter().find(|t| t.job == "job_x_1-a").unwrap();
+        let b = tasks.iter().find(|t| t.job == "job_x_2-b").unwrap();
+        assert_eq!((a.status, b.status), (McpStatus::Running, McpStatus::Failed), "a later sign of life keeps it");
+        for record in [
+            workers_result("w3", &["job_x_1-a"], "2026-12-04T11:30:00Z"),
+            answer("w3", "[{\"finding\":1}]", "2026-12-04T11:30:01Z"),
+        ] {
+            writeln!(file, "{record}").unwrap();
+        }
+        reader.poll().unwrap();
+        let a = reader.mcp_tasks_with(&none, alive).into_iter().find(|t| t.job == "job_x_1-a").unwrap();
+        assert_eq!(a.status, McpStatus::Completed, "a lone job's reply without a header is its end");
+    }
+
+    /// Each answer shape of the workers bridge (`server.mjs`, `result`), read per job.
+    #[test]
+    fn the_workers_answers_are_read_per_job() {
+        use JobWord::*;
+        let still = "job_a_1-x still running 69s, last output 20s ago, last tool shell (limit 5400s, idle 1200s, 2700s with a tool in flight). Call `result` again to keep waiting (one call, no status message in between).";
+        let queued = "job_a_1-x still queued (waiting for a slot), last output 2s ago (limit 5400s, idle 1200s, 1200s with a tool in flight)";
+        let repeat = "job_a_1-x: done, reply already returned (result { job: \"job_a_1-x\" } returns it again)
+job_a_2-y still running 120s (limit 5400s, idle 1200s, 1200s with a tool in flight)
+job_a_3-z still queued, last output 1s ago (limit 5400s, idle 1200s, 1200s with a tool in flight)
+2 still running. Call `result` again to keep waiting (one call, no status message in between).";
+        let parts = "## job_a_1-x · failed
+boom
+
+job_a_2-y: unknown
+job_a_3-z still running 5s (limit 1s, idle 1s, 1s with a tool in flight)
+1 still running. Call `result` again.";
+        let task_look = "job_a_1-x, job_a_2-y still running. Its reply is delivered to you when it ends. Do not look again: carry on with other work, or end the turn if nothing else is left.";
+        let unknown = "unknown jobs job_a_1-x, job_a_2-y (no state in C:/state; any edits made are still on disk)";
+        for (text, job, word) in [
+            (still, "job_a_1-x", Alive),
+            (queued, "job_a_1-x", Alive),
+            (repeat, "job_a_1-x", Ended(McpStatus::Completed)),
+            (repeat, "job_a_2-y", Alive),
+            (repeat, "job_a_3-z", Alive),
+            (parts, "job_a_1-x", Ended(McpStatus::Failed)),
+            (parts, "job_a_2-y", Ended(McpStatus::Reported)),
+            (parts, "job_a_3-z", Alive),
+            (task_look, "job_a_1-x", Alive),
+            (task_look, "job_a_2-y", Alive),
+            (task_look, "job_a_3-z", Silent),
+            (unknown, "job_a_2-y", Ended(McpStatus::Reported)),
+            ("All done.", "job_a_1-x", Silent),
+            ("job_a_1-xy still running 5s", "job_a_1-x", Silent),
+        ] {
+            assert_eq!(job_word(text, job), word, "{job} in {text}");
+            assert!(text == "All done." || worker_status(text), "kept for reading: {text}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_look_an_error_answer_and_a_queued_job_keep_each_job_as_it_is() {
+        let dir = TempDir::new("background-worker-answers");
+        let path = dir.0.join("session.jsonl");
+        let lines = |records: &[serde_json::Value]| {
+            records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{r}
+"
+                    )
+                })
+                .collect::<String>()
+        };
+        let error = |id: &str, text: &str, at: &str| json!({"type":"user","timestamp":at,"message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":[{"type":"text","text":text}]}]}});
+        put(
+            &path,
+            &lines(&[
+                workers_result("w1", &["job_r_1-a", "job_r_2-b", "job_r_3-c"], "2026-12-04T10:00:00Z"),
+                answer(
+                    "w1",
+                    "job_r_1-a: done, reply already returned (result { job: \"job_r_1-a\" } returns it again)
+job_r_2-b still running 60s (limit 5400s, idle 1200s, 1200s with a tool in flight)
+job_r_3-c still queued (limit 5400s, idle 1200s, 1200s with a tool in flight)
+2 still running. Call `result` again.",
+                    "2026-12-04T10:00:01Z",
+                ),
+                workers_result("w2", &["job_r_4-d"], "2026-12-04T10:01:00Z"),
+                error(
+                    "w2",
+                    "status: failed
+boom",
+                    "2026-12-04T10:01:01Z",
+                ),
+                workers_result("w3", &["job_r_2-b", "job_r_3-c"], "2026-12-04T10:10:00Z"),
+                answer(
+                    "w3",
+                    "job_r_2-b, job_r_3-c still running. Its reply is delivered to you when it ends.",
+                    "2026-12-04T10:10:01Z",
+                ),
+            ]),
+        );
+        let reader = Reader::open(&path, 1024 * 1024).unwrap();
+        let now = clock("2026-12-04T10:20:00Z");
+        let tasks = reader.mcp_tasks_with(&MonitorCarry::default(), now);
+        let of = |job: &str| tasks.iter().find(|t| t.job == job).unwrap();
+        assert_eq!(of("job_r_1-a").status, McpStatus::Completed);
+        assert_eq!(of("job_r_2-b").status, McpStatus::Running);
+        assert_eq!(of("job_r_3-c").status, McpStatus::Running, "queued is alive");
+        assert_eq!(
+            (of("job_r_4-d").status, of("job_r_4-d").expires_ms),
+            (McpStatus::Failed, None),
+            "an error answer ends it"
+        );
+        // The row keeps the first call's place: its identity does not move with each look.
+        let first = of("job_r_2-b").tool;
+        assert!(first < of("job_r_4-d").tool, "{first:?}");
+        assert_eq!(of("job_r_2-b").expires_ms, Some(clock("2026-12-04T10:10:01Z") + UNSEEN_TASK_MS));
     }
 
     #[test]
