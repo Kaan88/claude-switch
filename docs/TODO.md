@@ -141,6 +141,17 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Welcome screen on first start** (owner, 2026-12-06; done on `ux/accounts`): `welcome.rs`, shown
+  by itself once (`welcomeSeen`; a config from before counts as seen), again from About and the "⋯"
+  menu. Step 1: Claude Code's CLI found or the install line to copy, the accounts and whether each is
+  signed in, Add account. Step 2: OpenCode, claude-workers, the handover plugin and the desktop app,
+  found or not, one line each and an Install or How-to link. Skip on both steps.
+- **Adding an account shared everything silently** (review, 2026-12-06; done on `ux/accounts`): Add
+  account now asks "Share with Main?" before anything is linked or synced, listing the linked
+  folders and files, the copied settings and preferences, that the first account's settings win and
+  where backups go. "Keep separate" (`settingsShare.separate`) makes no links and no sync, and Accounts
+  switches it either way. Accounts set up before keep sharing.
+
 - **"Not opened: Could not verify that the session is closed in every account"** (done 2026-12-06 on
   `ux/opening`): a refusal names the account and the record or process that failed; an open refused so is tried
   again once after the check settles for about a second off the window's thread and without the lock
@@ -2020,6 +2031,16 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Claude writes the handover when OpenCode is missing** (usability review, 2026-12-06; left from
+  batch 4): today the handover summary needs an OpenCode model, so a user with only Claude Code
+  cannot hand over. Offer Claude itself as the writer beside the OpenCode models, reusing
+  `naming::ask_claude` (`crates/core/src/meaning.rs`), keeping every handover safety rule.
+
+- **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view, with the
+  same key as the terminal's find bar (Ctrl+Shift+F, `termfind`): next and previous, matches
+  highlighted and scrolled into view. Today Ctrl+Shift+F finds only in the terminal view (and in
+  the session list it searches all conversations).
+
 - **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
   `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
   (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a
@@ -2050,12 +2071,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   leans on: Claude Code CLI, Claude desktop app, OpenCode (tabs, handover in OpenCode, summarizer
   models), claude-workers and its engines (Codex, DeepSeek), the Switch plugin for `/switch-compact`,
   and the undocumented usage endpoint: one place (Settings or About) lists each with found / not
-  found, its version, what in Switch needs it, and how to get it.
-  Owner (2026-12-06): make this a welcome screen on first start (and reachable later from About):
-  step 1 the essentials (Claude Code CLI found, accounts found, sign in another); step 2 optional
-  extras as a checklist, each with one line on what it adds and an Install or How-to button
-  (OpenCode, claude-workers, the `/switch-compact` plugin, Claude desktop); "Skip" always there,
-  and features whose piece is missing stay hidden or say why instead of failing.
+  found, its version, what in Switch needs it, and how to get it. (The welcome screen is done:
+  see "Completed follow-ups"; left: versions, the usage endpoint, Codex and DeepSeek, and features
+  whose piece is missing staying hidden or saying why.)
 
 - **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
   the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then

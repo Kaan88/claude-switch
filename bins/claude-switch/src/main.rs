@@ -77,6 +77,7 @@ mod usage_shape;
 mod usage_ui;
 mod usage_warnings;
 mod view;
+mod welcome;
 mod windowlook;
 mod winfile;
 mod workers_tab;

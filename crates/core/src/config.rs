@@ -242,11 +242,21 @@ pub(crate) fn saved_config(roots: &Roots) -> Result<Option<Config>, Refusal> {
     if let Some(share) = raw.get("settingsShare")
         && (!share.is_object()
             || share.get("master").is_some_and(|m| !m.is_string())
-            || share.get("off").is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
+            || ["off", "separate"]
+                .iter()
+                .any(|k| share.get(*k).is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))))
     {
         return Err(Refusal::Invalid("The saved sharing choices could not be read; nothing was synced.".into()));
     }
     Ok((!raw.is_null()).then(|| parse(roots, raw, false)))
+}
+
+/// Whether Switch has run here before without writing `config.json` (an owner who never changed a
+/// setting): any other file of its own beside where that file goes counts.
+fn app_files_exist(roots: &Roots) -> bool {
+    let path = roots.config_file();
+    let Some(dir) = path.parent() else { return false };
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| e.path() != path))
 }
 
 fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
@@ -331,6 +341,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         compact: crate::compact::Preferences::read(&file["compact"]),
         meaning: crate::meaning::Prefs::read(&file["meaning"]),
         updates: UpdatePrefs::read(&file["updates"]),
+        welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
     }
 }
 
@@ -493,6 +504,7 @@ fn config_value(config: &Config) -> Value {
         "compact": config.compact.json(),
         "meaning": config.meaning.json(),
         "updates": config.updates.json(),
+        "welcomeSeen": config.welcome_seen,
     })
 }
 
@@ -556,6 +568,28 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), old);
+    }
+
+    #[test]
+    fn the_welcome_shows_on_a_first_start_only() {
+        let t = TempDir::new("cfg-welcome");
+        let roots = t.roots();
+        let mut c = load(&roots);
+        assert!(!c.welcome_seen, "no settings yet: a first start");
+        save(&roots, &c).unwrap();
+        assert!(!load(&roots).welcome_seen, "kept unseen until shown");
+        c.welcome_seen = true;
+        save(&roots, &c).unwrap();
+        assert!(load(&roots).welcome_seen);
+        put(&roots.config_file(), r#"{"current":"main"}"#);
+        assert!(load(&roots).welcome_seen, "an install from before the welcome is not a first start");
+        put(&roots.config_file(), "{not json");
+        assert!(load(&roots).welcome_seen, "a damaged file is not a first start");
+        // Switch ran before but never wrote config.json: its other files count.
+        let t = TempDir::new("cfg-welcome-files");
+        let roots = t.roots();
+        put(&roots.config_file().with_file_name("settings-sync.json"), "{}");
+        assert!(load(&roots).welcome_seen);
     }
 
     #[test]

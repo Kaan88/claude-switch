@@ -78,3 +78,87 @@ fn an_account_is_made_master_or_keeps_its_own_claude_code_settings() {
     st.config.settings_share.master = "gone".into();
     assert_eq!(settings_master(&st.config), "main");
 }
+
+#[test]
+fn adding_an_account_asks_before_sharing_and_keep_separate_keeps_it_apart() {
+    let now = Instant::now();
+    for (button, separate) in [(OK, false), (KEEP_SEPARATE, true)] {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        let before = st.config.accounts.len();
+        st.dialog = Some(name_dialog("Add an account", "Own", NameFor::Add));
+        click(&mut st, now, OK, 0.0);
+        match &st.dialog {
+            Some(Dialog::Confirm { text, ok, then: Pending::AddAccount { name }, .. }) => {
+                assert_eq!((name.as_str(), ok.as_str()), ("Own", "Share"));
+                assert!(
+                    text.contains("projects") && text.contains("settings-backups") && text.contains("Keep separate")
+                );
+            }
+            _ => panic!("expected the question before anything is added"),
+        }
+        assert_eq!(st.config.accounts.len(), before, "nothing is added before the answer");
+        click(&mut st, now, button, 0.0);
+        let added = st.config.accounts.last().unwrap().slug.clone();
+        assert_eq!(st.config.accounts.len(), before + 1);
+        assert_eq!(st.config.settings_share.is_separate(&added), separate);
+        assert_eq!(st.config.settings_share.shares(&added), !separate);
+        // Changeable later in Accounts.
+        let k = st.config.accounts.len() - 1;
+        account_action(&mut st, now, k, ACT_SEPARATE);
+        if separate {
+            // Sharing again asks first, with the same question.
+            assert!(matches!(&st.dialog, Some(Dialog::Confirm { then: Pending::ShareAgain { .. }, .. })));
+            assert!(st.config.settings_share.is_separate(&added), "nothing before the answer");
+            click(&mut st, now, OK, 0.0);
+        }
+        assert_eq!(st.config.settings_share.is_separate(&added), !separate);
+    }
+}
+
+#[test]
+fn abouts_three_buttons_fit_with_the_longest_update_label() {
+    let mut gfx = Gfx::new();
+    let mut bitmap = Bitmap::new(800, 600);
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let card = dialog_card(ABOUT_W, 200.0, 800.0, 600.0);
+    let footer = Rect::new(card.x, card.bottom() - DIALOG_FOOTER, card.w, DIALOG_FOOTER);
+    for label in ["Check for updates", "Checking…", "Preparing update…", "Restart to update"] {
+        let buttons = [("Close", true, CANCEL), (label, false, APP_UPDATE), ("Welcome…", false, WELCOME)];
+        let layout = footer_layout(&mut p, footer, &buttons, &[]);
+        for (&(text, _, _), &(x, w)) in buttons.iter().zip(&layout.right) {
+            assert!(w >= dialog_button_w(&mut p, text), "{text} is narrowed");
+            assert!(x >= card.x + DIALOG_PAD - 0.5, "{text} leaves the card");
+        }
+    }
+}
+
+#[test]
+fn cancelling_the_share_question_adds_nothing_and_enter_does_not_answer_it() {
+    let now = Instant::now();
+    let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    let before = st.config.accounts.len();
+    st.dialog = Some(name_dialog("Add an account", "Own", NameFor::Add));
+    click(&mut st, now, OK, 0.0);
+    key(&mut st, now, &KeyName::Enter, Mods::default(), None);
+    assert!(matches!(st.dialog, Some(Dialog::Confirm { then: Pending::AddAccount { .. }, .. })), "Enter is no answer");
+    assert_eq!(st.config.accounts.len(), before);
+    click(&mut st, now, CANCEL, 0.0);
+    assert_eq!(st.config.accounts.len(), before, "nothing added");
+    assert!(matches!(st.dialog, Some(Dialog::Accounts { .. })));
+    // A blank name is refused before the question, keeping the dialog.
+    st.dialog = Some(name_dialog("Add an account", "  ", NameFor::Add));
+    click(&mut st, now, OK, 0.0);
+    assert!(matches!(&st.dialog, Some(Dialog::Name { error: Some(_), .. })));
+}
+
+#[test]
+fn a_separate_account_names_what_is_still_linked_from_before() {
+    let states = [
+        ShareState { name: "projects", state: LinkState::Linked },
+        ShareState { name: "skills", state: LinkState::Missing },
+    ];
+    let text = separate_text(&states);
+    assert!(text.contains("Still linked from before: projects") && !text.contains("nothing is linked"));
+    assert!(separate_text(&[]).contains("nothing is linked"));
+    assert!(text.contains("update setting still applies"));
+}

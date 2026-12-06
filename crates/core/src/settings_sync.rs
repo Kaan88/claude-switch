@@ -61,11 +61,14 @@ pub struct Share {
     pub master: String,
     /// The slugs of accounts that keep settings of their own.
     pub off: Vec<String>,
+    /// The slugs of accounts kept wholly separate: no links to the first account's folders and
+    /// no settings sync (chosen when the account was added, or later in Accounts).
+    pub separate: Vec<String>,
 }
 
 impl Default for Share {
     fn default() -> Self {
-        Share { master: "main".into(), off: Vec::new() }
+        Share { master: "main".into(), off: Vec::new(), separate: Vec::new() }
     }
 }
 
@@ -74,20 +77,47 @@ impl Share {
     /// settings (`memoryDirs`, `memoryDirsAdded`, `memoryDirsFaults`, `memoryDirsRemoved`) are
     /// ignored, and gone at the next save.
     pub(crate) fn read(value: &Value) -> Share {
-        let master = value["master"].as_str().filter(|s| !s.is_empty()).unwrap_or("main").to_owned();
+        let master = value["master"].as_str().filter(|s| !s.is_empty()).unwrap_or("main");
         let off = value["off"]
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-        Share { master, off }
+        let separate = value["separate"]
+            .as_array()
+            .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        // A separate account is never the master.
+        let master = if separate.iter().any(|s| s == master) { "main" } else { master }.to_owned();
+        Share { master, off, separate }
     }
 
     pub(crate) fn json(&self) -> Value {
-        serde_json::json!({"master": self.master, "off": self.off})
+        let mut v = serde_json::json!({"master": self.master, "off": self.off});
+        if !self.separate.is_empty() {
+            v["separate"] = serde_json::json!(self.separate);
+        }
+        v
     }
 
-    /// Whether `slug` takes part. The master always does.
+    /// Whether `slug` takes part. The master always does; an account kept separate never does.
     pub fn shares(&self, slug: &str) -> bool {
-        slug == self.master || !self.off.iter().any(|s| s == slug)
+        !self.is_separate(slug) && (slug == self.master || !self.off.iter().any(|s| s == slug))
+    }
+
+    /// Whether `slug` is kept wholly separate: no links and no settings sync.
+    pub fn is_separate(&self, slug: &str) -> bool {
+        self.separate.iter().any(|s| s == slug)
+    }
+
+    /// Keeps `slug` separate (no links, no sync) or lets it share again. A separate account
+    /// cannot be the master; the master falls back to the first account. "Keep own" (`off`) is
+    /// left as it was.
+    pub fn set_separate(&mut self, slug: &str, separate: bool) {
+        self.separate.retain(|s| s != slug);
+        if separate {
+            self.separate.push(slug.to_owned());
+            if self.master == slug {
+                self.master = "main".into();
+            }
+        }
     }
 }
 
@@ -234,7 +264,15 @@ pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
 /// The master's slug as the sync takes it, and the accounts that share.
 fn members<'a>(config: &'a Config, share: &Share) -> (&'a str, Vec<&'a Account>) {
     let master = config.accounts.iter().find(|a| a.slug == share.master).map_or("main", |a| a.slug.as_str());
-    (master, config.accounts.iter().filter(|a| a.slug == master || share.shares(&a.slug)).collect())
+    let master = if share.is_separate(master) { "main" } else { master };
+    (
+        master,
+        config
+            .accounts
+            .iter()
+            .filter(|a| !share.is_separate(&a.slug) && (a.slug == master || share.shares(&a.slug)))
+            .collect(),
+    )
 }
 
 /// Brings every sharing account's settings to the same state (module docs). Errors writing one
@@ -456,7 +494,7 @@ mod tests {
         let roots = t.roots();
         let config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
-        let share = Share { master: "work".into(), off: vec!["home".into(), "work".into()] };
+        let share = Share { master: "work".into(), off: vec!["home".into(), "work".into()], separate: Vec::new() };
         assert!(share.shares("work"), "the master always shares");
         write(main, json!({"model": "opus"}));
         write(work, json!({"model": "sonnet"}));
@@ -661,7 +699,7 @@ mod setting_tests {
         let t = TempDir::new("sync-set");
         let roots = t.roots();
         let mut config = config_with(&roots, &[("work", "Work"), ("home", "Home")]);
-        config.settings_share = Share { master: "work".into(), off: vec!["home".into()] };
+        config.settings_share = Share { master: "work".into(), off: vec!["home".into()], separate: Vec::new() };
         let [main, work, home] = [&config.accounts[0], &config.accounts[1], &config.accounts[2]];
         put(&home.cli_dir.join("settings.json"), r#"{"model":"haiku"}"#);
         put(&crate::accounts::claude_json(&roots, main), r#"{"numStartups":3}"#);
@@ -852,7 +890,7 @@ mod fill_tests {
             "memoryDirsRemoved": ["C:/a/projects"],
         });
         let share = Share::read(&old);
-        assert_eq!(share, Share { master: "work".into(), off: vec!["home".into()] });
+        assert_eq!(share, Share { master: "work".into(), off: vec!["home".into()], separate: Vec::new() });
         assert_eq!(share.json(), json!({"master": "work", "off": ["home"]}));
 
         // Through the config file: it loads, the next change of the sharing drops the records, and

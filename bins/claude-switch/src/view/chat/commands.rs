@@ -474,7 +474,7 @@ pub(super) const HANDOVER_COMMAND: &str = "switch-handover:switch-compact";
 /// same discovery as the command picker (scope, project folder, install path), and not switched
 /// off in the account's `settings.json` (`enabledPlugins`). The installer ships only Switch
 /// itself, so without it the chip opens Switch's own dialog.
-pub(super) fn handover_plugin_installed(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> bool {
+pub(crate) fn handover_plugin_installed(account: Option<&Path>, primary: Option<&Path>, cwd: &Path) -> bool {
     let Some(account) = account.filter(|p| plain_root(p)) else { return false };
     let disabled = read_json(&account.join("settings.json")).is_some_and(|settings| {
         settings["enabledPlugins"].as_object().is_some_and(|plugins| {

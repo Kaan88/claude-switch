@@ -36,6 +36,7 @@ mod terminal_card;
 mod undo;
 mod welcome;
 
+pub(crate) use commands::handover_plugin_installed;
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;
 pub(crate) use in_place::{clear_may_have_run, no_longer_covers, rest_blocker, visible_blocker};
