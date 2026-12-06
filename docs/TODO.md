@@ -2018,6 +2018,7 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 - **Run terminal-only slash commands from Chat (open the CLI drawer and type it), not only point to the CLI button** (owner, 2026-12-06): they are shown as text
   instead of working as they do in the terminal. Today `/mcp` and similar are shown as text instead of working as they do in the terminal; they should run from Chat by opening the CLI drawer and typing the command there, not only point to the CLI button.
+  - JSON tabs (owner, 2026-12-06): a terminal-only command opens Switch's own screen where one exists (`/mcp` the MCP servers page of item 15, `/config` the Claude Code settings pages, `/model` and `/effort` their chips; `/resume`, `/theme`, `/rewind` as today). Anything without a Switch screen keeps the refusal with the CLI button. The tab never switches to the CLI by itself.
 - **Handovers leave duplicate sessions (in place and manual): stop it, or add a "Clean up duplicates" action that shows what it would delete** (owner, 2026-12-05 and 2026-12-06):
   - Manual compact and in-place compact leave the old session behind as a duplicate, even with "delete" ticked.
   - After a handover that continues in the same tab, the old session stays in the session list (and on
