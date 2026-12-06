@@ -53,32 +53,34 @@ pub struct Extra {
 }
 
 /// The step-2 rows, in order.
-pub fn extras(found: &Found) -> Vec<Extra> {
+/// `None`: still looking, every row unknown.
+pub fn extras(found: Option<&Found>) -> Vec<Extra> {
+    let known = |f: fn(&Found) -> bool| found.map(f);
     vec![
         Extra {
             name: "OpenCode",
-            found: Some(found.opencode),
+            found: known(|f| f.opencode),
             adds: "OpenCode tabs, and the models that write handover summaries.",
             button: "Install",
             action: Action::Open("https://opencode.ai"),
         },
         Extra {
             name: "claude-workers",
-            found: Some(found.workers),
+            found: known(|f| f.workers),
             adds: "An MCP server that lets Claude hand tasks to workers (Claude CLI, OpenCode, Codex).",
             button: "How to",
             action: Action::Open("https://github.com/Kaan88/claude-workers"),
         },
         Extra {
             name: "Handover plugin",
-            found: Some(found.plugin),
+            found: known(|f| f.plugin),
             adds: "/switch-compact inside Claude Code, and the Handover chip in Chat.",
             button: "How to",
             action: Action::Open("https://github.com/Kaan88/claude-switch#switch-compact-inside-claude-code"),
         },
         Extra {
             name: "Claude desktop app",
-            found: found.desktop,
+            found: found.and_then(|f| f.desktop),
             adds: "Opens sessions in the desktop app as any of your accounts.",
             button: "Install",
             action: Action::Open("https://claude.ai/download"),
@@ -86,42 +88,51 @@ pub fn extras(found: &Found) -> Vec<Extra> {
     ]
 }
 
+/// What is installed, looked for on a worker thread (`PATH` walks, the plugin's discovery and the
+/// desktop app's signature check).
+fn detect(roots: &claude_switch_core::Roots, account: Option<PathBuf>) -> Found {
+    let native = roots.home.join(".local").join("bin").join("claude.exe");
+    let claude = crate::compact_runner::native_program("claude").or_else(|| native.is_file().then_some(native));
+    let primary = roots.primary_cli_dir();
+    Found {
+        claude,
+        opencode: crate::compact_runner::opencode().is_ok(),
+        workers: primary.join("mcp-servers").join("workers").is_dir() || roots.workers_file().is_file(),
+        plugin: crate::view::chat::handover_plugin_installed(
+            Some(account.as_deref().unwrap_or(&primary)),
+            Some(&primary),
+            &roots.home,
+        ),
+        desktop: Some(claude_switch_core::launch::detect_desktop()),
+    }
+}
+
 pub struct Welcome {
     step: u8,
-    found: Found,
+    /// `None` until the look on a worker thread has ended.
+    found: Option<Found>,
+    job: Option<mdshared_app::job::Job<Found>>,
 }
 
 impl Welcome {
-    pub fn new(found: Found) -> Self {
-        Welcome { step: 1, found }
-    }
-
-    /// What is installed now.
-    pub fn detect(st: &AppState) -> Found {
-        let Some(roots) = st.source.roots() else {
-            return Found {
+    /// Starts the look on a worker thread; the rows show "…" until it ends
+    /// ([`AppState::take_welcome_job`]). The demo knows at once.
+    pub fn start(st: &AppState) -> Self {
+        let Some(roots) = st.source.roots().cloned() else {
+            let found = Found {
                 claude: Some(PathBuf::from("claude.exe")),
                 opencode: true,
                 workers: false,
                 plugin: false,
                 desktop: Some(true),
             };
+            return Welcome { step: 1, found: Some(found), job: None };
         };
-        let native = roots.home.join(".local").join("bin").join("claude.exe");
-        let claude = crate::compact_runner::native_program("claude").or_else(|| native.is_file().then_some(native));
-        let primary = roots.primary_cli_dir();
         let account = st.config.accounts.iter().find(|a| a.slug == st.config.current).map(|a| a.cli_dir.clone());
-        Found {
-            claude,
-            opencode: crate::compact_runner::opencode().is_ok(),
-            workers: primary.join("mcp-servers").join("workers").is_dir() || roots.workers_file().is_file(),
-            plugin: crate::view::chat::handover_plugin_installed(
-                Some(account.as_deref().unwrap_or(&primary)),
-                Some(&primary),
-                &roots.home,
-            ),
-            desktop: claude_switch_core::launch::desktop_installed(),
-        }
+        let job = mdshared_app::job::Job::start(st.wake_fn(), move |_, _| detect(&roots, account)).ok();
+        // A worker that could not start: look here once rather than never.
+        let found = job.is_none().then(|| detect(st.source.roots().expect("real source"), None));
+        Welcome { step: 1, found, job }
     }
 
     pub fn draw(
@@ -149,7 +160,8 @@ impl Welcome {
                        ok: Option<bool>,
                        name: &str,
                        text: &str,
-                       button: Option<(&str, u32)>| {
+                       button: Option<(&str, u32)>,
+                       wrap: Wrap| {
             let (mark, colour) = match ok {
                 Some(true) => ("✓", pal.accent),
                 Some(false) => ("–", pal.warn),
@@ -159,22 +171,27 @@ impl Welcome {
             let bw = button.map_or(0.0, |(label, _)| (p.measure(Face::Ui, 13.0, label) + 24.0).round());
             let lw = tw - 24.0 - if bw > 0.0 { bw + 12.0 } else { 0.0 };
             p.text(Face::Semibold, 13.0, x + 24.0, y + 4.0, name, pal.text, lw);
-            p.paragraph_wrapped(Face::Ui, 12.0, x + 24.0, y + 12.0, lw, text, pal.muted, Wrap::Words);
+            let clip = p.clip(Rect::new(x + 24.0, y + 8.0, lw, 50.0));
+            p.paragraph_wrapped(Face::Ui, 12.0, x + 24.0, y + 12.0, lw, text, pal.muted, wrap);
+            p.restore(clip);
             if let Some((label, id)) = button {
                 d.button(p, Rect::new(x + tw - bw, y - 8.0, bw, 28.0), label, false, id);
             }
             y += 66.0;
         };
         if self.step == 1 {
-            let claude = match &self.found.claude {
-                Some(path) => format!("Found: {}", path.display()),
-                None => format!(
+            let claude_found = self.found.as_ref().map(|f| f.claude.is_some());
+            let claude = match self.found.as_ref().map(|f| &f.claude) {
+                None => "Looking…".to_owned(),
+                Some(Some(path)) => format!("Found: {}", path.display()),
+                Some(None) => format!(
                     "Not found. Switch opens your sessions in it. In PowerShell, run: {}",
                     crate::cc_update::INSTALL_LINE
                 ),
             };
-            let copy = self.found.claude.is_none().then_some(("Copy the install line", COPY_INSTALL));
-            row(p, d, Some(self.found.claude.is_some()), "Claude Code CLI", &claude, copy);
+            let copy = (claude_found == Some(false)).then_some(("Copy the install line", COPY_INSTALL));
+            // A path has no spaces to break at.
+            row(p, d, claude_found, "Claude Code CLI", &claude, copy, Wrap::Anywhere);
             let names: Vec<String> = config
                 .accounts
                 .iter()
@@ -188,17 +205,17 @@ impl Welcome {
                 names.join(", ")
             );
             let any = statuses.values().any(|s| s.cli_logged_in);
-            row(p, d, Some(any), "Accounts", &accounts, Some(("Add account…", ADD)));
+            row(p, d, Some(any), "Accounts", &accounts, Some(("Add account…", ADD)), Wrap::Words);
             d.footer(p, footer, &[("Next", true, OK), ("Skip", false, CANCEL)]);
         } else {
-            for (i, e) in extras(&self.found).iter().enumerate() {
+            for (i, e) in extras(self.found.as_ref()).iter().enumerate() {
                 let state = match e.found {
                     Some(true) => "Found. ",
                     Some(false) => "Not found. ",
                     None => "Looking… ",
                 };
-                let button = (e.found != Some(true)).then_some((e.button, EXTRA + i as u32));
-                row(p, d, e.found, e.name, &format!("{state}{}", e.adds), button);
+                let button = (e.found == Some(false)).then_some((e.button, EXTRA + i as u32));
+                row(p, d, e.found, e.name, &format!("{state}{}", e.adds), button, Wrap::Words);
             }
             d.footer(p, footer, &[("Done", true, OK), ("Back", false, BACK), ("Skip", false, CANCEL)]);
         }
@@ -209,7 +226,6 @@ impl Welcome {
         match id {
             OK if self.step == 1 => {
                 self.step = 2;
-                self.found = Welcome::detect(st);
                 true
             }
             OK | CANCEL => false,
@@ -226,7 +242,9 @@ impl Welcome {
                 true
             }
             _ if id >= EXTRA => {
-                if let Some(Extra { action: Action::Open(url), .. }) = extras(&self.found).get((id - EXTRA) as usize) {
+                if let Some(Extra { action: Action::Open(url), .. }) =
+                    extras(self.found.as_ref()).get((id - EXTRA) as usize)
+                {
                     mdshared_ui::platform::open_url(url);
                     st.toast(format!("Opened {url}"), now);
                 }
@@ -246,12 +264,23 @@ pub fn due(seen: bool, demo: bool, busy: bool) -> bool {
 impl AppState {
     /// Opens the welcome screen and remembers that it was shown.
     pub fn open_welcome(&mut self) {
-        let found = Welcome::detect(self);
-        self.dialog = Some(Dialog::Welcome(Box::new(Welcome::new(found))));
+        self.dialog = Some(Dialog::Welcome(Box::new(Welcome::start(self))));
         if !self.config.welcome_seen {
             self.config.welcome_seen = true;
             self.save_config();
         }
+    }
+
+    /// The welcome's look has ended: its rows are filled in. True when something changed.
+    pub(crate) fn take_welcome_job(&mut self) -> bool {
+        let Some(Dialog::Welcome(w)) = &mut self.dialog else { return false };
+        if !w.job.as_ref().is_some_and(|job| !job.running()) {
+            return false;
+        }
+        let found = w.job.take().and_then(|job| job.take());
+        // A worker that stopped leaves nothing to show as found.
+        w.found = Some(found.unwrap_or_default());
+        true
     }
 
     /// The welcome on the first start; true when it was opened.
@@ -291,9 +320,29 @@ mod tests {
     }
 
     #[test]
+    fn a_real_install_with_an_old_config_opens_no_welcome_and_a_new_one_does() {
+        let dir = crate::testing::Scratch::new("welcome-old");
+        let roots = claude_switch_core::Roots { home: dir.join("home"), appdata: dir.join("appdata") };
+        let file = roots.config_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"current":"main"}"#).unwrap();
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        st.source = crate::source::Source::Real(roots.clone());
+        st.config = st.source.load_config().0;
+        st.dialog = None;
+        assert!(!st.welcome_on_first_start());
+        assert!(st.dialog.is_none());
+        std::fs::remove_file(&file).unwrap();
+        st.config = st.source.load_config().0;
+        assert!(st.welcome_on_first_start(), "a first start");
+        assert!(matches!(&st.dialog, Some(Dialog::Welcome(w)) if w.found.is_none() == w.job.is_some()));
+    }
+
+    #[test]
     fn the_extras_say_what_was_found_and_offer_a_way_to_get_the_rest() {
         let found = Found { claude: None, opencode: true, workers: false, plugin: false, desktop: None };
-        let rows = extras(&found);
+        let rows = extras(Some(&found));
+        assert!(extras(None).iter().all(|e| e.found.is_none()), "still looking: nothing claimed");
         let names: Vec<_> = rows.iter().map(|e| e.name).collect();
         assert_eq!(names, ["OpenCode", "claude-workers", "Handover plugin", "Claude desktop app"]);
         assert_eq!(rows.iter().map(|e| e.found).collect::<Vec<_>>(), [Some(true), Some(false), Some(false), None]);

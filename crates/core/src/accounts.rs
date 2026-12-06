@@ -105,6 +105,14 @@ fn account_folders(roots: &Roots) -> Result<Vec<String>, Refusal> {
         .collect())
 }
 
+/// The checks [`add`] makes on a name before anything is made, for asking questions first.
+pub fn check_name(name: &str) -> Result<(), Refusal> {
+    if name.trim().is_empty() {
+        return Err(Refusal::Invalid("An account needs a name.".into()));
+    }
+    Ok(())
+}
+
 /// Adds an account: makes its slug (one that no account and no folder under `<accounts_dir>` has, so
 /// a removed account's login is never picked up again), picks the next colour of a fixed list, creates
 /// `<accounts_dir>/<slug>/cli` and `…/desktop`, sets up the shared links ([`crate::share::apply`]) and
@@ -127,10 +135,8 @@ fn add_with_claim(
     share: bool,
     claim: impl Fn(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<Account, Refusal> {
+    check_name(name)?;
     let name = name.trim();
-    if name.is_empty() {
-        return Err(Refusal::Invalid("An account needs a name.".into()));
-    }
     let folders = account_folders(roots)?;
     let taken: Vec<&str> = config
         .accounts
@@ -164,6 +170,7 @@ fn add_with_claim(
         std::fs::create_dir(dir).map_err(|e| io_refusal("create the folder", dir, &e))?;
     }
     if share {
+        config.settings_share.set_separate(&account.slug, false);
         // A link that cannot be made now is tried again before every launch; it does not stop the add.
         let _ = crate::share::apply(roots, &account);
     } else {
@@ -198,6 +205,9 @@ pub fn remove(config: &mut Config, slug: &str) -> Result<(), Refusal> {
     if config.current == slug {
         config.current = config.accounts.first().map_or_else(|| "main".to_string(), |a| a.slug.clone());
     }
+    // A later account given the same slug must not inherit these choices.
+    config.settings_share.separate.retain(|s| s != slug);
+    config.settings_share.off.retain(|s| s != slug);
     if config.workers == WorkersUse::Account(slug.to_string()) {
         config.workers = WorkersUse::Same;
     }
@@ -375,6 +385,14 @@ mod tests {
         assert!(config.settings_share.shares(&a.slug));
         crate::launch::new_session(&roots, &config, &a.slug, crate::App::Cli, &roots.home).unwrap();
         assert!(linked(&config));
+        // Removed, its slug carries no choice to a later account.
+        config.settings_share.set_separate(&a.slug, true);
+        config.settings_share.off.push(a.slug.clone());
+        remove(&mut config, &a.slug).unwrap();
+        assert!(config.settings_share.separate.is_empty() && config.settings_share.off.is_empty());
+        let share = crate::settings_sync::Share::read(&serde_json::json!({"master": "x", "separate": ["x"]}));
+        assert_eq!(share.master, "main", "a separate account is never the master");
+        assert!(!share.shares("x"));
     }
 
     #[test]

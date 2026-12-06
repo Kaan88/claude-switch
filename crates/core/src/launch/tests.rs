@@ -565,3 +565,24 @@ fn a_session_launch_becomes_a_stream_launch_with_its_id_and_without_its_prompt()
     assert!(stream(login, &flags, id).is_err());
     assert!(stream(Launch { place: Place::Detached, ..new.clone() }, &flags, id).is_err());
 }
+
+#[test]
+fn login_and_resume_of_an_account_kept_separate_make_no_links_and_copy_nothing() {
+    let t = TempDir::new("launch-kept-separate");
+    let roots = t.roots();
+    std::fs::create_dir_all(roots.primary_cli_dir().join("projects")).unwrap();
+    put(&roots.home.join(".claude.json"), r#"{"mcpServers":{"one":{}}}"#);
+    let mut config = crate::config::load(&roots);
+    let own = crate::accounts::add_sharing(&roots, &mut config, "Own", false).unwrap();
+    let linked = || crate::share::status(&roots, &own).into_iter().any(|s| s.state == crate::share::LinkState::Linked);
+    login(&roots, &config, &own.slug).unwrap();
+    assert!(!linked());
+    assert!(!own.cli_dir.join(".claude.json").exists(), "no MCP servers copied in");
+    crate::util::testing::log_in(&roots, &own);
+    let mut s = session(&t.0);
+    s.file = own.cli_dir.join("projects/project").join(format!("{ID}.jsonl"));
+    put(&s.file, "own data");
+    resume(&roots, &config, &s, &own.slug, App::Cli, &[]).unwrap();
+    fork(&roots, &config, &s, &own.slug, "00000000-0000-4000-8000-0000000000ff").unwrap();
+    assert!(!linked());
+}

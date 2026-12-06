@@ -251,6 +251,14 @@ pub(crate) fn saved_config(roots: &Roots) -> Result<Option<Config>, Refusal> {
     Ok((!raw.is_null()).then(|| parse(roots, raw, false)))
 }
 
+/// Whether Switch has run here before without writing `config.json` (an owner who never changed a
+/// setting): any other file of its own beside where that file goes counts.
+fn app_files_exist(roots: &Roots) -> bool {
+    let path = roots.config_file();
+    let Some(dir) = path.parent() else { return false };
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| e.path() != path))
+}
+
 fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
     let entries: &[Value] = file.get("accounts").and_then(Value::as_array).map_or(&[], Vec::as_slice);
     let main_entry = entries.iter().find(|e| str_field(e, "slug") == Some("main"));
@@ -333,7 +341,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         compact: crate::compact::Preferences::read(&file["compact"]),
         meaning: crate::meaning::Prefs::read(&file["meaning"]),
         updates: UpdatePrefs::read(&file["updates"]),
-        welcome_seen: flag("welcomeSeen", !file.is_null()),
+        welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
     }
 }
 
@@ -575,6 +583,13 @@ mod tests {
         assert!(load(&roots).welcome_seen);
         put(&roots.config_file(), r#"{"current":"main"}"#);
         assert!(load(&roots).welcome_seen, "an install from before the welcome is not a first start");
+        put(&roots.config_file(), "{not json");
+        assert!(load(&roots).welcome_seen, "a damaged file is not a first start");
+        // Switch ran before but never wrote config.json: its other files count.
+        let t = TempDir::new("cfg-welcome-files");
+        let roots = t.roots();
+        put(&roots.config_file().with_file_name("settings-sync.json"), "{}");
+        assert!(load(&roots).welcome_seen);
     }
 
     #[test]

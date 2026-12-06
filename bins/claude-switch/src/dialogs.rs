@@ -46,6 +46,8 @@ const ACCOUNT: u32 = 100;
 const APP_UPDATE: u32 = 6;
 /// About's "Welcome…": the welcome screen again.
 const WELCOME: u32 = 9;
+/// About's width: its three footer buttons fit at their natural width with the longest label.
+pub(crate) const ABOUT_W: f32 = 480.0;
 const ACT_LOGIN: u32 = 0;
 const ACT_DESKTOP: u32 = 1;
 const ACT_RENAME: u32 = 2;
@@ -87,6 +89,10 @@ pub enum Pending {
     /// Add an account named so: "Share" (OK) or "Keep separate" ([`KEEP_SEPARATE`]).
     AddAccount {
         name: String,
+    },
+    /// Let an account kept separate share again ("Share" in Accounts).
+    ShareAgain {
+        slug: String,
     },
     /// Open the account's CLI sign-in in a terminal.
     SignIn {
@@ -158,7 +164,6 @@ impl Pending {
                 | Pending::SignIn { .. }
                 | Pending::SwitchTerminal { .. }
                 | Pending::FolderGone(_)
-                | Pending::AddAccount { .. }
         )
     }
 }
@@ -501,7 +506,7 @@ pub fn draw_with(
             d.footer(p, footer, &[("OK", true, OK), ("Cancel", false, CANCEL)]);
         }
         Dialog::About => {
-            let card = dialog_card(420.0, 200.0, w, h);
+            let card = dialog_card(ABOUT_W, 200.0, w, h);
             let footer = d.card(p, card);
             d.title(p, card, "Claude Switch");
             let x = card.x + DIALOG_PAD;
@@ -651,8 +656,11 @@ fn draw_accounts(
         if !a.primary && separate {
             let label = "Share";
             let bw = (p.measure(Face::Ui, 13.0, label) + 24.0).round();
-            let text = "Kept separate: nothing is linked to the first account and no settings are copied.";
-            p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, tw - bw - 26.0, text, pal.text, Wrap::Words);
+            let states = shares.iter().find(|(s, _)| s == &a.slug).map_or(&[][..], |(_, v)| v.as_slice());
+            let text = separate_text(states);
+            let clip = p.clip(Rect::new(x + 18.0, y - 12.0, tw - bw - 26.0, 44.0));
+            p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, tw - bw - 26.0, &text, pal.text, Wrap::Words);
+            p.restore(clip);
             let r = Rect::new(x + tw - bw, y - 6.0, bw, 28.0);
             if r.y >= body.y && r.bottom() <= body.bottom() {
                 d.button(p, r, label, false, base + ACT_SEPARATE);
@@ -674,7 +682,10 @@ fn draw_accounts(
             let keep = "Keep separate";
             let kw = (p.measure(Face::Ui, 13.0, keep) + 24.0).round();
             let lw = if missing.is_empty() { tw - kw - 26.0 } else { tw - kw - 128.0 };
+            // Two lines at most: the conflict line is below.
+            let clip = p.clip(Rect::new(x + 18.0, y - 12.0, lw, 44.0));
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, lw, &text, pal.text, Wrap::Anywhere);
+            p.restore(clip);
             if !conflict.is_empty() {
                 let c = format!("{} is this account's own and is left alone.", conflict.join(", "));
                 p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &c, pal.warn, tw - 18.0);
@@ -774,7 +785,20 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             }
             (CANCEL, Pending::Remove { .. }) => st.dialog = Some(accounts(st, now)),
             (OK | KEEP_SEPARATE, Pending::AddAccount { name }) => add_account(st, now, &name, id == OK),
-            (CANCEL, Pending::AddAccount { .. }) => st.dialog = Some(accounts(st, now)),
+            (CANCEL, Pending::AddAccount { .. } | Pending::ShareAgain { .. }) => st.dialog = Some(accounts(st, now)),
+            (OK, Pending::ShareAgain { slug }) => {
+                st.config.settings_share.set_separate(&slug, false);
+                st.save_config();
+                if let Some(a) = st.config.accounts.iter().find(|a| a.slug == slug).cloned()
+                    && let Err(e) = st.source.share_apply(&a)
+                {
+                    st.error("Not every link was made", e.to_string());
+                }
+                if let Err(e) = st.source.settings_sync(&st.config) {
+                    st.error("Not every account's settings were brought in line", e.to_string());
+                }
+                st.dialog = Some(accounts(st, now));
+            }
             (CANCEL, Pending::Quit) => st.restore_prompt_after_cancelled_quit(now),
             (CANCEL, _) => {}
             (_, then) => st.dialog = Some(Dialog::Confirm { title, text, ok, then }),
@@ -895,20 +919,19 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
             }
             st.dialog = Some(accounts(st, now));
         }
+        ACT_SEPARATE if st.config.settings_share.is_separate(&a.slug) => {
+            let first = st.config.accounts.first().map_or("the first account", |a| a.name.as_str());
+            st.dialog = Some(Dialog::Confirm {
+                title: format!("Share {} with {first}?", a.name),
+                text: share_question(first),
+                ok: "Share".into(),
+                then: Pending::ShareAgain { slug: a.slug },
+            });
+        }
         ACT_SEPARATE => {
-            let separate = !st.config.settings_share.is_separate(&a.slug);
-            st.config.settings_share.set_separate(&a.slug, separate);
+            st.config.settings_share.set_separate(&a.slug, true);
             st.save_config();
-            if separate {
-                st.toast(format!("{} is kept separate; links made earlier stay", a.name), now);
-            } else {
-                if let Err(e) = st.source.share_apply(&a) {
-                    st.error("Not every link was made", e.to_string());
-                }
-                if let Err(e) = st.source.settings_sync(&st.config) {
-                    st.error("Not every account's settings were brought in line", e.to_string());
-                }
-            }
+            st.toast(format!("{} is kept separate; links made earlier stay", a.name), now);
             st.dialog = Some(accounts(st, now));
         }
         ACT_REFRESH_USAGE => {
@@ -922,7 +945,9 @@ fn account_action(st: &mut AppState, now: Instant, k: usize, act: u32) {
 fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<FieldHit>, then: NameFor, title: String) {
     let name = field.text().trim().to_string();
     let result = match &then {
-        NameFor::Add if name.is_empty() => Err(claude_switch_core::Refusal::Invalid("An account needs a name.".into())),
+        NameFor::Add if claude_switch_core::accounts::check_name(&name).is_err() => {
+            claude_switch_core::accounts::check_name(&name)
+        }
         NameFor::Add => {
             // Nothing is linked or synced before the owner has answered.
             let first = st.config.accounts.first().map_or("the first account", |a| a.name.as_str());
@@ -953,6 +978,18 @@ fn submit_name(st: &mut AppState, now: Instant, field: TextField, hit: Option<Fi
     }
 }
 
+/// The Accounts line of an account kept separate: what is still linked from before is named, as
+/// Switch never removes a link.
+pub(crate) fn separate_text(states: &[ShareState]) -> String {
+    let linked: Vec<&str> = states.iter().filter(|s| s.state == LinkState::Linked).map(|s| s.name).collect();
+    let start = if linked.is_empty() {
+        "Kept separate: nothing is linked to the first account and no settings are copied.".to_owned()
+    } else {
+        format!("Kept separate: no settings are copied. Still linked from before: {}.", linked.join(", "))
+    };
+    format!("{start} Switch's Claude Code update setting still applies.")
+}
+
 /// What the question on adding an account says is shared, who wins and where backups go.
 pub(crate) fn share_question(first: &str) -> String {
     let linked = claude_switch_core::share::SHARED.join(", ");
@@ -979,8 +1016,11 @@ fn add_account(st: &mut AppState, now: Instant, name: &str, share: bool) {
             st.dialog = Some(accounts(st, now));
         }
         Err(e) => {
-            st.error("Not added", e.to_string());
-            st.dialog = Some(accounts(st, now));
+            // The typed name stays, with the reason under it.
+            let Dialog::Name { title, field, hit, then, .. } = name_dialog("Add an account", name, NameFor::Add) else {
+                unreachable!("name_dialog makes a Name dialog")
+            };
+            st.dialog = Some(Dialog::Name { title, field, hit, then, error: Some(e.to_string()) });
         }
     }
 }
@@ -1052,6 +1092,8 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
             Some(Dialog::Archive(_) | Dialog::ArchiveReport(crate::archive_report::Report::Saved(_))) => {
                 click(st, now, CANCEL, 0.0)
             }
+            // The share question has no default: Enter typed after the name must not answer it.
+            Some(Dialog::Confirm { then: Pending::AddAccount { .. } | Pending::ShareAgain { .. }, .. }) => {}
             Some(Dialog::Confirm { then, .. }) if !then.ok_is_primary() => click(st, now, CANCEL, 0.0),
             _ => click(st, now, OK, 0.0),
         },

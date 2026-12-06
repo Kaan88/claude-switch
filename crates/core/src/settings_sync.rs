@@ -77,13 +77,15 @@ impl Share {
     /// settings (`memoryDirs`, `memoryDirsAdded`, `memoryDirsFaults`, `memoryDirsRemoved`) are
     /// ignored, and gone at the next save.
     pub(crate) fn read(value: &Value) -> Share {
-        let master = value["master"].as_str().filter(|s| !s.is_empty()).unwrap_or("main").to_owned();
+        let master = value["master"].as_str().filter(|s| !s.is_empty()).unwrap_or("main");
         let off = value["off"]
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
         let separate = value["separate"]
             .as_array()
             .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        // A separate account is never the master.
+        let master = if separate.iter().any(|s| s == master) { "main" } else { master }.to_owned();
         Share { master, off, separate }
     }
 
@@ -97,7 +99,7 @@ impl Share {
 
     /// Whether `slug` takes part. The master always does; an account kept separate never does.
     pub fn shares(&self, slug: &str) -> bool {
-        slug == self.master || !(self.off.iter().any(|s| s == slug) || self.is_separate(slug))
+        !self.is_separate(slug) && (slug == self.master || !self.off.iter().any(|s| s == slug))
     }
 
     /// Whether `slug` is kept wholly separate: no links and no settings sync.
@@ -106,10 +108,10 @@ impl Share {
     }
 
     /// Keeps `slug` separate (no links, no sync) or lets it share again. A separate account
-    /// cannot be the master; the master falls back to the first account.
+    /// cannot be the master; the master falls back to the first account. "Keep own" (`off`) is
+    /// left as it was.
     pub fn set_separate(&mut self, slug: &str, separate: bool) {
         self.separate.retain(|s| s != slug);
-        self.off.retain(|s| s != slug);
         if separate {
             self.separate.push(slug.to_owned());
             if self.master == slug {
@@ -262,7 +264,15 @@ pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
 /// The master's slug as the sync takes it, and the accounts that share.
 fn members<'a>(config: &'a Config, share: &Share) -> (&'a str, Vec<&'a Account>) {
     let master = config.accounts.iter().find(|a| a.slug == share.master).map_or("main", |a| a.slug.as_str());
-    (master, config.accounts.iter().filter(|a| a.slug == master || share.shares(&a.slug)).collect())
+    let master = if share.is_separate(master) { "main" } else { master };
+    (
+        master,
+        config
+            .accounts
+            .iter()
+            .filter(|a| !share.is_separate(&a.slug) && (a.slug == master || share.shares(&a.slug)))
+            .collect(),
+    )
 }
 
 /// Brings every sharing account's settings to the same state (module docs). Errors writing one
