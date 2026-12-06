@@ -44,6 +44,9 @@ Name: "{autodesktop}\Claude Switch"; Filename: "{app}\claude-switch.exe"; Workin
 [UninstallDelete]
 Type: files; Name: "{app}\claude-switch.exe.old"
 Type: files; Name: "{app}\claude-switch.exe.new"
+; The updater's permanent lock (toolkit CS19, made beside the exe), then the folder if empty.
+Type: files; Name: "{app}\claude-switch.exe.lck"
+Type: dirifempty; Name: "{app}"
 
 ; User settings and Claude profiles are not installed or uninstalled by this script.
 
