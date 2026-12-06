@@ -32,3 +32,15 @@ right-click menu; a menu in English in a Turkish app; drags that stayed held aft
    `docs/CATALOGUE.md`.
 6. **A widget that is hard to wire right is the toolkit's bug.** Fix it there, or add a roadmap
    row there (`docs/ROADMAP.md`), and say so in this app's pull request.
+
+## The TODO list (`docs/TODO.md`)
+
+The list grew stale once (2026-12-06: over 80 "open" items were already built, and about 30 were
+review leftovers nobody acted on), so (owner):
+
+1. **A review finding is fixed in the same loop or dropped.** Do not write minor findings,
+   "nice to have" ideas, missing tests or "not tried yet" notes into the TODO. Only a real bug that
+   cannot be fixed in that loop goes in, with how to see it.
+2. **Close what you finish.** When work lands, move its TODO item to "Completed follow-ups" in the
+   same commit.
+3. **Toolkit gaps go to the toolkit**, as a row in its `docs/ROADMAP.md`, not into this file.
