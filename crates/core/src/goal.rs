@@ -537,7 +537,7 @@ impl Goal {
             lost: None,
             unsettled: None,
             requeued: false,
-            held: 0,
+            held: self.held,
             generation: None,
         })
     }
@@ -2486,6 +2486,15 @@ mod tests {
         // Resume starts both counts again.
         g.resume(10_000, None);
         assert_eq!((g.total, g.held), (0, 0));
+    }
+
+    #[test]
+    fn the_nudges_given_back_carry_over_a_handover() {
+        let mut g = goal();
+        g.held = 20;
+        g.total = 3;
+        let carried = g.carried(T, None).unwrap();
+        assert_eq!((carried.held, carried.total), (20, 3), "a handover grants no new free nudges");
     }
 
     #[test]

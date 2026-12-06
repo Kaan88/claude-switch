@@ -21,14 +21,27 @@ pub enum BackgroundWork {
 
 #[derive(Clone)]
 enum Call {
-    Agent { background: bool },
-    Shell { background: bool },
-    Monitor { label: String, start_ms: Option<i64> },
+    Agent {
+        background: bool,
+    },
+    Shell {
+        background: bool,
+    },
+    Monitor {
+        label: String,
+        start_ms: Option<i64>,
+    },
     Mcp,
+    /// A workers `result` call on these jobs.
+    WorkerWait(Vec<String>),
     Workflow,
     Other,
     Send(String),
-    Observe { task: String, stop: bool, monitor_only: bool },
+    Observe {
+        task: String,
+        stop: bool,
+        monitor_only: bool,
+    },
 }
 
 /// One run of an agent: its id (if known) and when the result that started it was recorded.
@@ -69,6 +82,16 @@ pub struct CarriedMcp {
     pub job: String,
     pub name: String,
     pub start_ms: Option<i64>,
+    /// The newest time a workers `result` answer said it still runs.
+    pub alive_ms: Option<i64>,
+}
+
+impl CarriedMcp {
+    /// Open by the same end rule as the panel's: [`super::UNSEEN_TASK_MS`] after its last sign of
+    /// life. Without any time on record it cannot be judged and stays open.
+    fn live(&self, now_ms: i64) -> bool {
+        self.alive_ms.max(self.start_ms).is_none_or(|at| at.saturating_add(super::UNSEEN_TASK_MS) > now_ms)
+    }
 }
 
 #[derive(Clone)]
@@ -141,7 +164,8 @@ impl BackgroundCarry {
     }
 
     pub fn open(&self) -> Option<BackgroundWork> {
-        self.0.open()
+        // `carry_at` already dropped what had expired then.
+        self.0.open(None)
     }
 }
 
@@ -214,6 +238,7 @@ impl BackgroundWatch {
     pub fn carry_at(&self, now_ms: i64) -> BackgroundCarry {
         let mut work = Work { calls: HashMap::new(), ..self.work.clone() };
         work.monitors.open.retain(|_, m| m.expires_ms.is_none_or(|end| end > now_ms));
+        work.mcp.retain(|_, task| task.live(now_ms));
         work.monitors.mcp.clone_from(&work.mcp);
         BackgroundCarry(work)
     }
@@ -262,7 +287,7 @@ impl BackgroundWatch {
         if self.unreadable {
             Err(io::Error::new(io::ErrorKind::InvalidData, "Transcript record exceeds 48 MiB"))
         } else if complete {
-            Ok(BackgroundProgress::Ready(self.work.open()))
+            Ok(BackgroundProgress::Ready(self.work.open(Some(crate::usage::now_ms() as i64))))
         } else if yield_now() {
             Ok(BackgroundProgress::Scanning)
         } else {
@@ -343,6 +368,16 @@ impl Work {
                         }
                     }
                     "Workflow" => Call::Workflow,
+                    "mcp__workers__result" => Call::WorkerWait(
+                        ["job", "job_id"]
+                            .iter()
+                            .filter_map(|key| input[*key].as_str())
+                            .chain(input["jobs"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                            .filter(|job| valid_id(job))
+                            .map(str::to_owned)
+                            .take(32)
+                            .collect(),
+                    ),
                     _ if name.starts_with("mcp__") => Call::Mcp,
                     _ => Call::Other,
                 };
@@ -421,8 +456,32 @@ impl Work {
             }
             Call::Mcp => {
                 if let Some((name, job, id)) = chat::result_text(content).find_map(mcp_start) {
-                    self.mcp.insert(id.into(), CarriedMcp { job: job.into(), name: name.into(), start_ms: at });
+                    self.mcp.insert(
+                        id.into(),
+                        CarriedMcp { job: job.into(), name: name.into(), start_ms: at, alive_ms: None },
+                    );
                 }
+            }
+            Call::WorkerWait(jobs) => {
+                let text: Vec<&str> = chat::result_text(content).collect();
+                let text = text.join(
+                    "
+",
+                );
+                let lone = jobs.len() == 1;
+                self.mcp.retain(|_, task| {
+                    if !jobs.contains(&task.job) {
+                        return true;
+                    }
+                    match super::job_word(&text, &task.job) {
+                        super::JobWord::Alive => {
+                            task.alive_ms = at.max(task.alive_ms);
+                            true
+                        }
+                        super::JobWord::Ended(_) => false,
+                        super::JobWord::Silent => !lone,
+                    }
+                });
             }
             Call::Observe { task, stop, monitor_only } => {
                 let stopped = stop
@@ -487,9 +546,9 @@ impl Work {
         self.agents.retain(|_, run| run.id != id || run.at.zip(at).is_some_and(|(began, report)| began > report));
     }
 
-    fn open(&self) -> Option<BackgroundWork> {
+    fn open(&self, now_ms: Option<i64>) -> Option<BackgroundWork> {
         let task = |kind| self.tasks.values().any(|(open, _)| *open == kind);
-        if !self.mcp.is_empty() {
+        if self.mcp.values().any(|task| now_ms.is_none_or(|now| task.live(now))) {
             Some(BackgroundWork::Mcp)
         } else if task(BackgroundWork::Workflow) {
             Some(BackgroundWork::Workflow)

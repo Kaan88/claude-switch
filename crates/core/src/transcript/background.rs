@@ -106,7 +106,10 @@ pub const UNSEEN_TASK_MS: i64 = 4 * 3600 * 1000;
 /// it was started by the session a handover left, or before a `/clear`.
 #[derive(Clone, Debug)]
 struct JobSeen {
-    /// The newest call that named it.
+    /// The first call that named it: the row's place and identity (the goal's back-off keys on
+    /// it, so it must not move with each look).
+    first: ItemId,
+    /// The newest call that said something of it.
     tool: ItemId,
     /// The newest time a call's result said it still runs, else the first call's time.
     alive_ms: Option<i64>,
@@ -382,26 +385,47 @@ impl Background {
         }
     }
 
-    /// A `result` or `cancel` call's result: what it says of each job it named. Only "JOB still
-    /// running" keeps a job alive; any other answer (its reply, an end, an unknown job, a cancel)
-    /// is its end, as the call returns only once a job is over or with that line.
+    /// A `result` or `cancel` call's result: what it says of each job it named, read per job
+    /// ([`job_word`]). A job the answer does not clearly end or keep running stays as it was.
     pub(super) fn waited(&mut self, tool: &str, details: &ResultDetails, ok: bool) {
         let Some((item, time, jobs, cancel)) = self.wait_calls.get(tool).cloned() else { return };
         let time = details.timestamp.as_deref().and_then(chat::clock_ms).or(time);
+        let lone = jobs.len() == 1;
         for job in jobs {
-            let alive = ok && !cancel && running_line(&details.text, &job);
-            let seen = self.jobs_seen.entry(job.clone()).or_insert(JobSeen { tool: item, alive_ms: time, end: None });
+            let word = match job_word(&details.text, &job) {
+                // A cancel that went through ends it, whatever it says.
+                _ if cancel && ok => JobWord::Ended(McpStatus::Stopped),
+                _ if cancel => JobWord::Silent,
+                JobWord::Silent if lone && ok => JobWord::Ended(McpStatus::Completed),
+                // One job's answer marked as an error is its end (failed, timed out, lost, unknown).
+                JobWord::Silent if lone => JobWord::Ended(McpStatus::Failed),
+                word => word,
+            };
+            if word == JobWord::Silent && !self.jobs_seen.contains_key(&job) {
+                continue;
+            }
+            let seen = self.jobs_seen.entry(job.clone()).or_insert(JobSeen {
+                first: item,
+                tool: item,
+                alive_ms: time,
+                end: None,
+            });
+            seen.first = seen.first.min(item);
             if item < seen.tool {
                 // An older call read later (history pages backwards): it says nothing newer.
                 continue;
             }
-            seen.tool = item;
-            if alive {
-                seen.alive_ms = time.max(seen.alive_ms);
-                seen.end = None;
-            } else if ok {
-                let status = if cancel { McpStatus::Stopped } else { job_status(&details.text, &job) };
-                seen.end = Some(McpEnd { at: item, status, time, summary: None, result: None });
+            match word {
+                JobWord::Alive => {
+                    seen.tool = item;
+                    seen.alive_ms = time.max(seen.alive_ms);
+                    seen.end = None;
+                }
+                JobWord::Ended(status) => {
+                    seen.tool = item;
+                    seen.end = Some(McpEnd { at: item, status, time, summary: None, result: None });
+                }
+                JobWord::Silent => {}
             }
         }
     }
@@ -751,7 +775,7 @@ impl Background {
                 continue;
             }
             let seen = self.jobs_seen.get(&task.job);
-            let alive = seen.and_then(|s| s.alive_ms).max(task.start_ms);
+            let alive = seen.and_then(|s| s.alive_ms).max(task.alive_ms).max(task.start_ms);
             let end = self
                 .mcp_ends
                 .get(id)
@@ -776,7 +800,7 @@ impl Background {
             }
             let end = self.job_ends.get(job).filter(|e| e.at > seen.tool).or(seen.end.as_ref());
             extra.push(unseen(
-                seen.tool,
+                seen.first,
                 job.clone(),
                 job.clone(),
                 "workers/run".into(),
@@ -1088,27 +1112,62 @@ fn unseen(
     }
 }
 
-/// A block of the workers' `result` answer: "JOB still running …" or "## JOB · done".
+/// A block of the workers' `result` answer that speaks of jobs: a line that starts with a job id
+/// ("JOB still running …", "## JOB · done", "JOB: unknown", "JOB, JOB still running.") or the
+/// server's "unknown job …".
 fn worker_status(text: &str) -> bool {
-    let text = text.strip_prefix("## ").unwrap_or(text);
-    text.starts_with("job_") && text.split_whitespace().next().is_some_and(valid_id)
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("## ").unwrap_or(line);
+        line.starts_with("job_") || line.starts_with("unknown job")
+    })
 }
 
-/// The answer says `job` still runs: a line "JOB still running …".
-fn running_line(text: &str, job: &str) -> bool {
-    text.lines().any(|line| line.trim_start().strip_prefix(job).is_some_and(|rest| rest.starts_with(" still running")))
+/// What an answer of the workers' `result` says of one job (the bridge's own wording).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JobWord {
+    /// "JOB still running …", "JOB still queued …", "A, JOB still running."
+    Alive,
+    /// "## JOB · state", "JOB: state, reply already returned …", "JOB: unknown", "unknown job JOB".
+    Ended(McpStatus),
+    /// Nothing about it.
+    Silent,
 }
 
-/// How the answer says `job` ended: its "## JOB · state" header, else completed.
-fn job_status(text: &str, job: &str) -> McpStatus {
-    let state = text.lines().find_map(|line| {
-        let rest = line.trim_start().strip_prefix("## ")?.strip_prefix(job)?.strip_prefix(" · ")?;
-        rest.split_whitespace().next()
-    });
-    match state {
-        Some("done") | None => McpStatus::Completed,
-        Some(state) => mcp_status(Some(state)),
+pub(super) fn job_word(text: &str, job: &str) -> JobWord {
+    let state = |word: &str| match word.trim_end_matches([',', '.']) {
+        "done" => McpStatus::Completed,
+        word => mcp_status(Some(word)),
+    };
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(rest) =
+            line.strip_prefix("## ").and_then(|l| l.strip_prefix(job)).and_then(|r| r.strip_prefix(" · "))
+        {
+            return JobWord::Ended(state(rest.split_whitespace().next().unwrap_or("")));
+        }
+        if let Some(rest) = line.strip_prefix(job) {
+            if rest.starts_with(" still running") || rest.starts_with(" still queued") {
+                return JobWord::Alive;
+            }
+            if let Some(rest) = rest.strip_prefix(": ") {
+                return JobWord::Ended(state(rest.split_whitespace().next().unwrap_or("")));
+            }
+        }
+        // The task-mode second look: "A, B still running. Its reply is delivered …".
+        if let Some((ids, _)) = line.split_once(" still running.")
+            && ids.split(", ").any(|id| id == job)
+            && ids.split(", ").all(valid_id)
+        {
+            return JobWord::Alive;
+        }
+        if let Some(ids) = line.strip_prefix("unknown jobs ").or_else(|| line.strip_prefix("unknown job "))
+            && ids.split(" (").next().unwrap_or("").split(", ").any(|id| id == job)
+        {
+            return JobWord::Ended(McpStatus::Reported);
+        }
     }
+    JobWord::Silent
 }
 
 /// The job a notification's summary names: "MCP task JOB (server/tool) completed."
@@ -1358,6 +1417,9 @@ mod tests {
         while watch.poll(|| false).unwrap() == BackgroundProgress::Scanning {}
         let carry = watch.carry_at(clock("2026-12-04T10:01:00Z"));
         assert_eq!(carry.open(), Some(BackgroundWork::Mcp));
+        // The watch's own hold ends by the same rule as the panel's row.
+        let late = clock("2026-12-04T10:00:01Z") + UNSEEN_TASK_MS;
+        assert_eq!(watch.carry_at(late).open(), None, "no phantom holds the goal for ever");
 
         put(
             &new,
@@ -1466,6 +1528,106 @@ job_x_1-a still running 3600s, last output 1s ago",
         reader.poll().unwrap();
         let a = reader.mcp_tasks_with(&none, alive).into_iter().find(|t| t.job == "job_x_1-a").unwrap();
         assert_eq!(a.status, McpStatus::Completed, "a lone job's reply without a header is its end");
+    }
+
+    /// Each answer shape of the workers bridge (`server.mjs`, `result`), read per job.
+    #[test]
+    fn the_workers_answers_are_read_per_job() {
+        use JobWord::*;
+        let still = "job_a_1-x still running 69s, last output 20s ago, last tool shell (limit 5400s, idle 1200s, 2700s with a tool in flight). Call `result` again to keep waiting (one call, no status message in between).";
+        let queued = "job_a_1-x still queued (waiting for a slot), last output 2s ago (limit 5400s, idle 1200s, 1200s with a tool in flight)";
+        let repeat = "job_a_1-x: done, reply already returned (result { job: \"job_a_1-x\" } returns it again)
+job_a_2-y still running 120s (limit 5400s, idle 1200s, 1200s with a tool in flight)
+job_a_3-z still queued, last output 1s ago (limit 5400s, idle 1200s, 1200s with a tool in flight)
+2 still running. Call `result` again to keep waiting (one call, no status message in between).";
+        let parts = "## job_a_1-x · failed
+boom
+
+job_a_2-y: unknown
+job_a_3-z still running 5s (limit 1s, idle 1s, 1s with a tool in flight)
+1 still running. Call `result` again.";
+        let task_look = "job_a_1-x, job_a_2-y still running. Its reply is delivered to you when it ends. Do not look again: carry on with other work, or end the turn if nothing else is left.";
+        let unknown = "unknown jobs job_a_1-x, job_a_2-y (no state in C:/state; any edits made are still on disk)";
+        for (text, job, word) in [
+            (still, "job_a_1-x", Alive),
+            (queued, "job_a_1-x", Alive),
+            (repeat, "job_a_1-x", Ended(McpStatus::Completed)),
+            (repeat, "job_a_2-y", Alive),
+            (repeat, "job_a_3-z", Alive),
+            (parts, "job_a_1-x", Ended(McpStatus::Failed)),
+            (parts, "job_a_2-y", Ended(McpStatus::Reported)),
+            (parts, "job_a_3-z", Alive),
+            (task_look, "job_a_1-x", Alive),
+            (task_look, "job_a_2-y", Alive),
+            (task_look, "job_a_3-z", Silent),
+            (unknown, "job_a_2-y", Ended(McpStatus::Reported)),
+            ("All done.", "job_a_1-x", Silent),
+            ("job_a_1-xy still running 5s", "job_a_1-x", Silent),
+        ] {
+            assert_eq!(job_word(text, job), word, "{job} in {text}");
+            assert!(text == "All done." || worker_status(text), "kept for reading: {text}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_look_an_error_answer_and_a_queued_job_keep_each_job_as_it_is() {
+        let dir = TempDir::new("background-worker-answers");
+        let path = dir.0.join("session.jsonl");
+        let lines = |records: &[serde_json::Value]| {
+            records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{r}
+"
+                    )
+                })
+                .collect::<String>()
+        };
+        let error = |id: &str, text: &str, at: &str| json!({"type":"user","timestamp":at,"message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":[{"type":"text","text":text}]}]}});
+        put(
+            &path,
+            &lines(&[
+                workers_result("w1", &["job_r_1-a", "job_r_2-b", "job_r_3-c"], "2026-12-04T10:00:00Z"),
+                answer(
+                    "w1",
+                    "job_r_1-a: done, reply already returned (result { job: \"job_r_1-a\" } returns it again)
+job_r_2-b still running 60s (limit 5400s, idle 1200s, 1200s with a tool in flight)
+job_r_3-c still queued (limit 5400s, idle 1200s, 1200s with a tool in flight)
+2 still running. Call `result` again.",
+                    "2026-12-04T10:00:01Z",
+                ),
+                workers_result("w2", &["job_r_4-d"], "2026-12-04T10:01:00Z"),
+                error(
+                    "w2",
+                    "status: failed
+boom",
+                    "2026-12-04T10:01:01Z",
+                ),
+                workers_result("w3", &["job_r_2-b", "job_r_3-c"], "2026-12-04T10:10:00Z"),
+                answer(
+                    "w3",
+                    "job_r_2-b, job_r_3-c still running. Its reply is delivered to you when it ends.",
+                    "2026-12-04T10:10:01Z",
+                ),
+            ]),
+        );
+        let reader = Reader::open(&path, 1024 * 1024).unwrap();
+        let now = clock("2026-12-04T10:20:00Z");
+        let tasks = reader.mcp_tasks_with(&MonitorCarry::default(), now);
+        let of = |job: &str| tasks.iter().find(|t| t.job == job).unwrap();
+        assert_eq!(of("job_r_1-a").status, McpStatus::Completed);
+        assert_eq!(of("job_r_2-b").status, McpStatus::Running);
+        assert_eq!(of("job_r_3-c").status, McpStatus::Running, "queued is alive");
+        assert_eq!(
+            (of("job_r_4-d").status, of("job_r_4-d").expires_ms),
+            (McpStatus::Failed, None),
+            "an error answer ends it"
+        );
+        // The row keeps the first call's place: its identity does not move with each look.
+        let first = of("job_r_2-b").tool;
+        assert!(first < of("job_r_4-d").tool, "{first:?}");
+        assert_eq!(of("job_r_2-b").expires_ms, Some(clock("2026-12-04T10:10:01Z") + UNSEEN_TASK_MS));
     }
 
     #[test]
