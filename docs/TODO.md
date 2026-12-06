@@ -1105,6 +1105,14 @@ as the second account, Windows Terminal, the desktop hand-over.
   workers and goals hidden until switched on); a Workers page with one row per worker showing its
   engine, the account or key it bills, model and effort, with a Test button and readable names;
   a default effort per worker, always shown; a short "How Switch works" page from Settings.
+  The Settings row "Account the bridge's workers use" becomes "Account for Claude workers" and says
+  that GPT, OpenCode and API-key workers ignore it. When claude-workers is not installed (or the
+  OpenCode or Codex CLI a worker needs is missing), the Workers page says so and gives directions
+  to install it, instead of empty rows or a failure later. The same for every outside piece Switch
+  leans on: Claude Code CLI, Claude desktop app, OpenCode (tabs, handover in OpenCode, summarizer
+  models), claude-workers and its engines (Codex, DeepSeek), the Switch plugin for `/switch-compact`,
+  and the undocumented usage endpoint: one place (Settings or About) lists each with found / not
+  found, its version, what in Switch needs it, and how to get it.
 
 - **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
   the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
