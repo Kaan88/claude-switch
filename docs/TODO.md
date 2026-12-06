@@ -1113,6 +1113,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   models), claude-workers and its engines (Codex, DeepSeek), the Switch plugin for `/switch-compact`,
   and the undocumented usage endpoint: one place (Settings or About) lists each with found / not
   found, its version, what in Switch needs it, and how to get it.
+  Owner (2026-12-06): make this a welcome screen on first start (and reachable later from About):
+  step 1 the essentials (Claude Code CLI found, accounts found, sign in another); step 2 optional
+  extras as a checklist, each with one line on what it adds and an Install or How-to button
+  (OpenCode, claude-workers, the `/switch-compact` plugin, Claude desktop); "Skip" always there,
+  and features whose piece is missing stay hidden or say why instead of failing.
 
 - **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
   the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
