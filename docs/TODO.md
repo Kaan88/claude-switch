@@ -2314,7 +2314,7 @@ as the second account, Windows Terminal, the desktop hand-over.
     from the docs only.
   - **Built** (`feature/rollover`, 2026-12-01): step 2 (`rollover::decide` in the core, `due()` on it
     in the fixed mode), step 3 (setting `compact.auto.trigger` `fixed | agent`, Settings › Handovers ›
-    Rollover moment, default fixed; the ask through the goal's send, the capped note on top, the
+    Automatic handover moment, default fixed; the ask through the goal's send, the capped note on top, the
     closing line, the goal held, the loop guard) and step 4 (hooks file and rule at the launch seam,
     the window/threshold line, the Stop-hook ask, the force; the reader takes a hook's stop as the
     turn's end). Left, and why: not tried in the running app or in an interactive Claude tab (whether
