@@ -2020,6 +2020,9 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view (Ctrl+F,
+  next and previous, matches highlighted, scrolled into view), as the terminal view can.
+
 - **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
   `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
   (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a
