@@ -80,7 +80,15 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     for (label, value) in &facts {
         grid.row(label, value);
     }
-    let layout = propgrid::measure(p, &pal, &grid, x, y, w);
+    let mut layout = propgrid::measure(p, &pal, &grid, x, y, w);
+    // The session id stays on one line: a column too narrow for it shows its two ends.
+    let id_row = facts.len() - 1;
+    if let Some(room) = layout.place(id_row).map(|place| place.value.w)
+        && p.measure(Face::Ui, propgrid::TEXT, &s.id) > room
+    {
+        grid.set_value(id_row, &elide_middle(p, &s.id, room));
+        layout = propgrid::measure(p, &pal, &grid, x, y, w);
+    }
     propgrid::draw(p, &pal, &grid, &layout, false);
     if let Some(cell) = layout.place(LAST_RAN_AS).map(|place| place.value) {
         let cy = cell.y + propgrid::line_height(p) / 2.0;
@@ -182,6 +190,34 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         st.hits.truncate(first_hit);
         draw(st, p, area);
     }
+}
+
+/// `text` cut in the middle with an ellipsis so that it is at most `room` wide (as the grid's
+/// values are drawn); the whole text when it fits.
+pub(crate) fn elide_middle(p: &mut Painter, text: &str, room: f32) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let width = |p: &mut Painter, s: &str| p.measure(Face::Ui, propgrid::TEXT, s);
+    if width(p, text) <= room {
+        return text.to_owned();
+    }
+    // The most characters kept at the two ends that still fit, the front one a character longer.
+    let make = |keep: usize| {
+        let (front, back) = (keep.div_ceil(2), keep / 2);
+        format!(
+            "{}\u{2026}{}",
+            chars[..front].iter().collect::<String>(),
+            chars[chars.len() - back..].iter().collect::<String>()
+        )
+    };
+    let mut best = make(0);
+    for keep in 1..chars.len() {
+        let shown = make(keep);
+        if width(p, &shown) > room {
+            break;
+        }
+        best = shown;
+    }
+    best
 }
 
 /// The details conversation's height in a pane `h` tall: the pane less the room of its heading,

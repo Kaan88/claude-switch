@@ -476,18 +476,7 @@ pub fn draw_with(
             if th > body {
                 p.text(Face::Ui, 11.0, r.x, r.bottom() + 14.0, "Scroll to review the full list.", pal.muted, tw);
             }
-            let primary = then.ok_is_primary();
-            let mut buttons = vec![(ok.as_str(), primary, OK)];
-            if stop {
-                buttons.push(("Stop the turn and switch", false, STOP_AND_SWITCH));
-            }
-            if matches!(then, Pending::FolderGone(_)) {
-                buttons.push(("Open in home folder", false, HOME_FOLDER));
-            }
-            if matches!(then, Pending::AddAccount { .. }) {
-                buttons.push(("Keep separate", false, KEEP_SEPARATE));
-            }
-            buttons.push(("Cancel", !primary, CANCEL));
+            let buttons = confirm_buttons(ok, then);
             d.footer(p, footer, &buttons);
         }
         Dialog::Name { title, field, hit, error, then } => {
@@ -565,6 +554,25 @@ pub fn draw_with(
     false
 }
 
+/// The footer of a confirmation, the first button rightmost. The share questions have no
+/// default: none of their buttons is primary.
+pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &Pending) -> Vec<(&'a str, bool, u32)> {
+    let primary = then.ok_is_primary();
+    let mut buttons = vec![(ok, primary, OK)];
+    if matches!(then, Pending::SwitchTerminal { turn: Some(_), .. }) {
+        buttons.push(("Stop the turn and switch", false, STOP_AND_SWITCH));
+    }
+    if matches!(then, Pending::FolderGone(_)) {
+        buttons.push(("Open in home folder", false, HOME_FOLDER));
+    }
+    if matches!(then, Pending::AddAccount { .. }) {
+        buttons.push(("Keep separate", false, KEEP_SEPARATE));
+    }
+    let asks = matches!(then, Pending::AddAccount { .. } | Pending::ShareAgain { .. });
+    buttons.push(("Cancel", !primary && !asks, CANCEL));
+    buttons
+}
+
 type StView<'a> = (
     &'a claude_switch_core::Config,
     &'a std::collections::HashMap<String, claude_switch_core::AccountStatus>,
@@ -610,6 +618,8 @@ fn draw_accounts(
     let x = card.x + DIALOG_PAD;
     let tw = card.w - 2.0 * DIALOG_PAD;
     let mut y = body.y - *scroll;
+    // The right edge of the Refresh button: every button pair ends there too.
+    let rx = x + tw - 8.0;
     for (k, a) in config.accounts.iter().enumerate() {
         let base = ACCOUNT + k as u32 * 10;
         p.rbox(Rect::new(x, y + 7.0, 10.0, 10.0), 5.0, a.color);
@@ -676,7 +686,7 @@ fn draw_accounts(
             let clip = p.clip(Rect::new(x + 18.0, y - 12.0, tw - bw - 26.0, 44.0));
             p.paragraph_wrapped(Face::Ui, 12.0, x + 18.0, y - 8.0, tw - bw - 26.0, &text, pal.text, Wrap::Words);
             p.restore(clip);
-            let r = Rect::new(x + tw - bw, y - 6.0, bw, 28.0);
+            let r = Rect::new(rx - bw, y - 6.0, bw, 28.0);
             if r.y >= body.y && r.bottom() <= body.bottom() {
                 d.button(p, r, label, false, base + ACT_SEPARATE);
             }
@@ -705,12 +715,12 @@ fn draw_accounts(
                 let c = format!("{} is this account's own and is left alone.", conflict.join(", "));
                 p.text(Face::Ui, 12.0, x + 18.0, y + 34.0, &c, pal.warn, tw - 18.0);
             }
-            let r = Rect::new(x + tw - kw, y - 6.0, kw, 28.0);
+            let r = Rect::new(rx - kw, y - 6.0, kw, 28.0);
             if r.y >= body.y && r.bottom() <= body.bottom() {
                 d.button(p, r, keep, false, base + ACT_SEPARATE);
             }
             if !missing.is_empty() {
-                let r = Rect::new(x + tw - kw - 100.0, y - 6.0, 92.0, 28.0);
+                let r = Rect::new(rx - kw - 100.0, y - 6.0, 92.0, 28.0);
                 if r.y >= body.y && r.bottom() <= body.bottom() {
                     d.button(p, r, "Link now", true, base + ACT_LINK);
                 }
@@ -730,7 +740,7 @@ fn draw_accounts(
                 "Claude Code settings: this account's own."
             };
             let colour = if share.shares(&a.slug) || a.slug == master { pal.text } else { pal.muted };
-            let mut bx = x + tw;
+            let mut bx = rx;
             if a.slug != master && !separate {
                 for (label, act) in
                     [(if share.shares(&a.slug) { "Keep own" } else { "Share" }, ACT_SHARE), ("Make master", ACT_MASTER)]
@@ -748,10 +758,14 @@ fn draw_accounts(
             y += SETTINGS_BLOCK;
         }
         if k + 1 < config.accounts.len() {
-            p.fill(Rect::new(x, y - 10.0, tw, p.px()), pal.line);
+            p.fill(Rect::new(x, y - 10.0, rx - x, p.px()), pal.line);
         }
     }
     p.restore(old);
+    // The list scrolls: say so with the toolkit's overlay bar (drawn at rest, thin).
+    if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(body, content, body.h, *scroll) {
+        mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, false);
+    }
     d.footer(p, footer, &[("Close", true, CANCEL), ("Add account…", false, ADD)]);
 }
 
@@ -1009,11 +1023,13 @@ pub(crate) fn separate_text(states: &[ShareState]) -> String {
 pub(crate) fn share_question(first: &str) -> String {
     let linked = claude_switch_core::share::SHARED.join(", ");
     format!(
-        "Share: the new account uses {first}'s {linked} (linked, so a change shows in both). \
-         Claude Code's settings.json, {} of its preferences and your user MCP servers are copied \
-         between the sharing accounts before each launch; on the first sync {first}'s win. A replaced \
-         settings.json is backed up in %APPDATA%\\claude-switch\\settings-backups.\n\n\
-         Keep separate: nothing is linked or copied; the account starts empty.\n\n\
+        "Share:\n\
+         - Linked from {first}, so a change shows in both:\n   {linked}\n\
+         - Copied before each launch: settings.json, {} preferences and your user MCP servers.\n\
+         - On the first copy, {first}'s win.\n\
+         - A replaced settings.json is backed up in %APPDATA%\\claude-switch\\settings-backups.\n\n\
+         Keep separate:\n\
+         - Nothing is linked or copied; the account starts empty.\n\n\
          You can change this later in Accounts.",
         claude_switch_core::settings_sync::PREFS.len()
     )

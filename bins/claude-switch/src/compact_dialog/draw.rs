@@ -354,7 +354,9 @@ impl Compact {
             }
             let text = &editor.text[row.clone()];
             let colour = if preview && text.starts_with("## ") { d.pal.accent } else { d.pal.text };
-            p.text(Face::Mono, FONT, inner.x, y + LINE / 2.0, text, colour, inner.w);
+            // The spaces a row breaks after hang past the edge: drawn, they would make a full row
+            // too wide and cut its last word with an ellipsis. The clip is the edge.
+            p.text(Face::Mono, FONT, inner.x, y + LINE / 2.0, text.trim_end(), colour, inner.w + cell);
             if i == caret_row && caret {
                 let x = inner.x + prefix_w(p, editor.caret.min(row.end));
                 p.fill(Rect::new(x, y + 2.0, p.px().max(1.0), LINE - 4.0), d.pal.accent);

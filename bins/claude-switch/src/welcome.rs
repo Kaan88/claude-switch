@@ -135,6 +135,11 @@ impl Welcome {
         Welcome { step: 1, found, job }
     }
 
+    /// The card below the title: one height for both steps, so Skip and the primary button stay put.
+    fn body_height(&self) -> f32 {
+        400.0
+    }
+
     pub fn draw(
         &self,
         (config, statuses): (
@@ -147,7 +152,7 @@ impl Welcome {
         h: f32,
     ) {
         let pal = d.pal;
-        let card = dialog_card(600.0, 400.0 + DIALOG_FOOTER, w, h);
+        let card = dialog_card(600.0, self.body_height() + DIALOG_FOOTER, w, h);
         let footer = d.card(p, card);
         d.title(p, card, "Welcome to Claude Switch");
         let x = card.x + DIALOG_PAD;
@@ -155,6 +160,8 @@ impl Welcome {
         let step = if self.step == 1 { "Step 1 of 2: what Switch needs" } else { "Step 2 of 2: optional extras" };
         p.text(Face::Ui, 13.0, x, card.y + 60.0, step, pal.muted, tw);
         let mut y = card.y + 92.0;
+        // Two rows on step 1 are spread over the card; four on step 2 fill it.
+        let pitch = if self.step == 1 { 108.0 } else { 66.0 };
         let mut row = |p: &mut Painter,
                        d: &mut Draw<'_>,
                        ok: Option<bool>,
@@ -177,7 +184,7 @@ impl Welcome {
             if let Some((label, id)) = button {
                 d.button(p, Rect::new(x + tw - bw, y - 8.0, bw, 28.0), label, false, id);
             }
-            y += 66.0;
+            y += pitch;
         };
         if self.step == 1 {
             let claude_found = self.found.as_ref().map(|f| f.claude.is_some());
@@ -206,7 +213,16 @@ impl Welcome {
             );
             let any = statuses.values().any(|s| s.cli_logged_in);
             row(p, d, Some(any), "Accounts", &accounts, Some(("Add account…", ADD)), Wrap::Words);
-            d.footer(p, footer, &[("Next", true, OK), ("Skip", false, CANCEL)]);
+            p.text(
+                Face::Ui,
+                12.0,
+                x,
+                footer.y - 24.0,
+                "Next shows optional extras. This screen is in About too.",
+                pal.muted,
+                tw,
+            );
+            d.footer_split(p, footer, &[("Next", true, OK), ("Skip", false, CANCEL)], &[], 0);
         } else {
             for (i, e) in extras(self.found.as_ref()).iter().enumerate() {
                 let state = match e.found {
@@ -217,7 +233,8 @@ impl Welcome {
                 let button = (e.found == Some(false)).then_some((e.button, EXTRA + i as u32));
                 row(p, d, e.found, e.name, &format!("{state}{}", e.adds), button, Wrap::Words);
             }
-            d.footer(p, footer, &[("Done", true, OK), ("Back", false, BACK), ("Skip", false, CANCEL)]);
+            // Back sits on the left, so Skip and the primary button stay where they are on step 1.
+            d.footer_split(p, footer, &[("Done", true, OK), ("Skip", false, CANCEL)], &[("Back", false, BACK)], 0);
         }
     }
 
@@ -350,6 +367,32 @@ mod tests {
         assert!(rows.iter().all(|e| !e.adds.is_empty()));
     }
 
+    /// Skip and the primary button of the step, as drawn at 800 x 600.
+    fn footer_hits(step: u8) -> (Rect, Rect, Rect) {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::Gfx;
+        let mut welcome = Welcome { step, found: Some(Found::default()), job: None };
+        welcome.found = Some(Found { claude: Some("claude.exe".into()), ..Default::default() });
+        let config = crate::demo::config();
+        let mut gfx = Gfx::new();
+        let mut bitmap = Bitmap::new(800, 600);
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let mut hits = Vec::new();
+        let mut d = Draw::for_test(&mut hits, mdshared_ui::theme::DARK);
+        welcome.draw((&config, &Default::default()), &mut d, &mut p, 800.0, 600.0);
+        let find = |id: u32| hits.iter().find(|(_, t)| *t == crate::state::Target::Dialog(id)).map(|(r, _)| *r);
+        (find(OK).unwrap(), find(CANCEL).unwrap(), find(BACK).unwrap_or_default())
+    }
+
+    #[test]
+    fn skip_and_the_primary_button_stay_put_between_the_steps() {
+        let (ok1, skip1, back1) = footer_hits(1);
+        let (ok2, skip2, back2) = footer_hits(2);
+        assert_eq!((ok1.x, ok1.y, ok1.w), (ok2.x, ok2.y, ok2.w));
+        assert_eq!((skip1.x, skip1.y, skip1.w), (skip2.x, skip2.y, skip2.w));
+        assert_eq!(back1.w, 0.0, "no Back on step 1");
+        assert!(back2.w > 0.0 && back2.right() < skip2.x, "Back is on the left of step 2");
+    }
     #[test]
     fn next_goes_to_the_extras_and_back_returns() {
         let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
