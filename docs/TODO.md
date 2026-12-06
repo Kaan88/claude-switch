@@ -13,21 +13,27 @@ Updated 2026-12-07. Read `DESIGN.md` first.
   fields, Menu key, tooltip shortcuts, batched drops, usage bars, guarded updater); Claude Code alone
   by default (OpenCode and claude-workers opt-in, tested before use, changeable in Settings); the
   Workers page with plain names and effort levels.
-- **In progress (2026-12-07):** branches `feat/chat-send` (multi-line slash commands, terminal-only
-  commands from Chat, MCP servers page, the misread-screen stop), `fix/handover-dups` (automatic
-  handover trigger, duplicates after handovers and account switches, search summaries in the
-  background), `feat/codex-open` (hand over and open in Codex CLI and the ChatGPT app; its per-branch
-  review is done, fixes in progress). From now on batches merge on a green full test run and Fable
-  reviews them as a whole (owner, 2026-12-07); that whole review is due once these three are in.
-- **Owed before the next release:** the whole Fable review above and its fixes; a look at the new
+- **Also merged 2026-12-07:** Chat sending (multi-line slash commands, terminal-only commands from
+  Chat, read-only MCP server list on Settings › Claude Code › Status, waiting on a missing input
+  line), handovers and duplicates ("Hand over at" in tokens, default 250K, or a percentage 25-95, or
+  Claude Code's point; the early "quiet" point removed; originals to the Recycle Bin once the new
+  session is verified and covers them; account copies recognised), search summaries in the
+  background, hand over and open in Codex CLI and the ChatGPT app. Fable reviewed these as a whole
+  (2026-12-07, nothing serious); all its findings are fixed and merged. From now on batches merge on
+  a green full test run and Fable reviews them as a whole (owner, 2026-12-07).
+- **Not built, from the MCP item:** connection state, add/remove/turn off, `alwaysLoad`, the per-tab
+  "Artifacts tools" switch. About 70 duplicate pairs left from before the fix still need deleting by
+  hand.
+- **Owed before the next release:** a Fable review of everything since 0.1.16 (release rule); a look at the new
   screens in the running app (Workers page, helper questions and Settings rows, Chat search, the
-  Codex and ChatGPT buttons, the MCP page once merged); a real run of each helper test call
+  Codex and ChatGPT buttons, the MCP list, the search-summary strip), a live handover and account
+  switch with the new delete rules, `/mcp` from Chat and a multi-line `/compact`; a real run of each helper test call
   (OpenCode, `workers.mjs list` and `test`) and of a Haiku-written handover; the open-PR check below.
 - **Not verified anywhere:** two real updater processes racing (only the in-process lock test); the
   ChatGPT app taking `codex://new` `prompt` and `path` as documented; a Codex installed only through
   npm; a Codex tab reopened after a restart (not built).
 - **Housekeeping:** locked worktree folders under `Desktop/cs-wt` (`b1-reap`, `b4-bg`, `fix-review`,
-  `claude-first`, `workers-page`, `ux-dead-ends`, `ux-opening`, `ux-words`) hold merged work; delete
+  `claude-first`, `workers-page`, `handover-dups`, `ux-dead-ends`, `ux-opening`, `ux-words`) hold merged work; delete
   them once nothing holds them. `E:/cargo-target/main-check` (8.3 GB) and `main-merge` are check
   builds and can go. The workers bridge lists 14 dead jobs from other projects' sessions (owners
   gone); the owner asked to be reminded, not to cancel them.
