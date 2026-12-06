@@ -51,6 +51,14 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// [`Layout::new`] with the notice's measured height, as the frame lays it out once the bar
+    /// was measured (`paint.rs`).
+    #[cfg(test)]
+    pub fn measured(area: Rect, panel: bool, drawer: bool, chips: bool, notice: f32) -> Self {
+        let left = super::composer::left_group(&super::composer::DEFAULT_CHIPS);
+        Self::with_shells(area, panel, drawer, None, chips, notice, false, false, 1, left, None, false)
+    }
+
     #[cfg(test)]
     pub fn new(area: Rect, panel: bool, drawer: bool, height: Option<f32>, chips: bool, notice: bool) -> Self {
         let left = super::composer::left_group(&super::composer::DEFAULT_CHIPS);

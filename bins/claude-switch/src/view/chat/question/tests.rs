@@ -306,7 +306,7 @@ fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     assert!(f.app.field_menu(area.x + 2.0, area.cy(), later));
     assert!(matches!(f.app.menu, Some((crate::state::MenuKind::Field(FieldId::Question), _))));
     f.app.menu = None;
-    f.app.field_menu_chosen(FieldId::Question, 3);
+    f.app.field_menu_chosen(FieldId::Question, 5);
     assert_eq!(f.chat().question.field.selected_text(), "one two");
     // A menu edit counts as typing: the card's last error goes, as a key's edit clears it.
     f.chat().question.error = Some(UNANSWERED);

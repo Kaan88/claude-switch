@@ -1075,6 +1075,10 @@ mod tests {
         let mut bitmap = Bitmap::new(1140, 720);
         let mut gfx = Gfx::new();
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.5);
+        // The frame measures the bar and lays the composer out again with its height.
+        let area = Rect::new(0.0, 0.0, 760.0, 480.0);
+        let measured = notice_height(&mut p, chat, &ChatInfo::default(), chat.layout.notice.w);
+        chat.layout = Layout::measured(area, true, false, true, measured);
         let mut hits = Vec::new();
         Draw {
             pal: &pal,
@@ -1428,12 +1432,17 @@ mod tests {
             let pins = ["model".into()];
             let suggestions = chat.suggestion_plan(&pins);
             let popup = suggestions.as_ref().unwrap();
+            let list = popup.bounds;
             assert_eq!(popup.pointer_behind((popup.bounds.cx(), popup.bounds.cy())), (-1.0, -1.0));
             let above = (popup.bounds.cx(), popup.bounds.y - 1.0);
             assert_eq!(popup.pointer_behind(above), above);
             let mut hits = Vec::new();
             let mut bitmap = Bitmap::new(width, 480);
             let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            // The frame measures the notice and lays the composer out again with its height.
+            let measured = notice_height(&mut p, &chat, &info, chat.layout.notice.w);
+            chat.layout = Layout::measured(area, true, false, true, measured);
+            let layout = chat.layout;
             assert_eq!(model_label(&mut p, info.model.as_deref().unwrap()), "Sonnet 5.5 ▾");
             assert_eq!(model_label(&mut p, "claude-sonnet-5-5"), "Sonnet 5.5 ▾");
             // The banner's row over a new chat names the model with its effort and plan.
@@ -1469,10 +1478,14 @@ mod tests {
                 && layout.attachments.contains(r.cx(), r.cy())));
             assert!(hits.iter().any(|(_, t)| *t == Target::Chat(Control::Override)));
             assert_eq!(hits.iter().filter(|(_, t)| matches!(t, Target::Chat(Control::Argument(_, _)))).count(), 6);
-            let pixel =
-                ((layout.attachments.y + 21.0) as usize * width as usize + (layout.attachments.x + 36.0) as usize) * 4;
-            assert_eq!(&bitmap.pixels[pixel..pixel + 4], &[0, 0, 161, 255]);
-            assert_eq!(&bitmap.pixels[pixel + 71 * 4..pixel + 72 * 4], &[0, 0, 84, 255]);
+            // The chips' pictures, where the command list (opened above the field) leaves them
+            // in view: a measured notice two lines tall lifts the box under the list at 760 px.
+            let (cx, cy) = (layout.attachments.x + 36.0, layout.attachments.y + 21.0);
+            if !list.contains(cx, cy) && !list.contains(cx + 71.0, cy) {
+                let pixel = (cy as usize * width as usize + cx as usize) * 4;
+                assert_eq!(&bitmap.pixels[pixel..pixel + 4], &[0, 0, 161, 255]);
+                assert_eq!(&bitmap.pixels[pixel + 71 * 4..pixel + 72 * 4], &[0, 0, 84, 255]);
+            }
             if width == 1100
                 && let Some(root) = std::env::var_os("CS_COMPOSER_SHOTS")
             {
