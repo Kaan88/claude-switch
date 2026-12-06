@@ -2031,11 +2031,21 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **Claude writes the handover when OpenCode is missing** (usability review, 2026-12-06; left from
-  batch 4): today the handover summary needs an OpenCode model, so a user with only Claude Code
-  cannot hand over. Offer Claude itself as the writer beside the OpenCode models, reusing
-  `naming::ask_claude` (`crates/core/src/meaning.rs`), keeping every handover safety rule.
-
+- **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner,
+  2026-12-06; replaces "Claude writes the handover when OpenCode is missing"):
+  - By default every feature runs on Claude Code alone: the handover summary, Suggest names, search
+    by meaning and anything else that today needs an OpenCode model use Claude (a small model such
+    as Haiku, through `naming::ask_claude`, `crates/core/src/meaning.rs`), on the user's plan, and
+    the UI says so where it matters. Workers are the only feature that needs claude-workers.
+  - OpenCode and claude-workers are opt-in: when found (welcome screen, Settings), Switch asks once
+    whether to use them, and for what (the handover writer, names, workers); until the user says
+    yes, nothing changes.
+  - Found is not working: before Switch relies on OpenCode or a worker engine, it checks that it
+    actually runs (a short test call with the chosen model; claude-workers answering) and shows the
+    result; a failed check keeps Claude in use and says why. A failure mid-run (model error,
+    timeout) offers "Do it with Claude instead" on the card; it never switches silently.
+  - Automatic handovers follow the same order (the chosen writer, else Claude); if both fail they
+    stop as today. Handover safety rules unchanged (summary saved before /clear, review step).
 - **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view, with the
   same key as the terminal's find bar (Ctrl+Shift+F, `termfind`): next and previous, matches
   highlighted and scrolled into view. Today Ctrl+Shift+F finds only in the terminal view (and in
