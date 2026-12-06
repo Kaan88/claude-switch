@@ -113,7 +113,7 @@ long time.
 live jobs), one opencode bridge per tab about 65 MB, Switch 265 MB. About 450 MB is the floor of any
 `claude.exe`; only fewer live processes save much. Ideas from cc-fable (high, docs and code only,
 nothing measured by it), best first:
-1. Sleep idle tabs: end the CLI after N idle minutes and restart with `--resume` on focus or send;
+1. Done (built as the Later item "Memory of Claude tabs", idea 1). Sleep idle tabs: end the CLI after N idle minutes and restart with `--resume` on focus or send;
    0.7–0.95 GB per tab. Never while a turn, background agents, shells or MCP jobs, a question, an
    active goal, a handover, or terminal typing is open, and also not with state that lives only in
    the process: `/loop` and cron wakeups, Monitor watches, "allow for this session" permissions,
@@ -138,37 +138,6 @@ credentials; keep it local).
 **The bridge** (separate project): nine jobs show "running" for 1 to 2.5 days with no output and no
 process, eight of them with their owner session gone (`list`, 2026-11-29); the bridge
 detects "owner GONE" but does not close the job by itself.
-
-## Left from the 0.1.9 reviews (for later)
-
-Found in the reviews of 0.1.9 and left on purpose; none is a regression.
-
-- **Handover pin**
-  - Done (branch `fix/left-019`, 2026-12-01): the "ghost pin" when a new tab never writes its
-    session (the reservation is taken back when the tab ends with no transcript; one left by a
-    window that closed or restarted first can still stay), and the misleading "pinned" notice
-    after a failed in-place save (it now says the pin's move is not saved yet).
-  - b6f0588 had no second review.
-- **Goal**
-  - Done (branch `fix/left-019`, 2026-12-01): a slash command typed during the reminder's turn
-    no longer costs one reminder, nor do two deliveries before the read.
-  - By design, not to change: a pending ScheduleWakeup holds nothing. A wake-up may be hours
-    away and the reminder's WAITING is already its answer; holding for it would stall the goal
-    (DESIGN.md, "Background work").
-  - By design, not to change: background-task holds can last up to ten minutes. Each task has
-    its own ten-minute wait, after which the goal pauses with a note rather than prompting Claude
-    to poll; Resume checks again (DESIGN.md, "Background work"; CHANGELOG).
-  - The fixes in 76da506 had no second review.
-- **Blocked list:** 14dcaa5 had no second review. The layouts still to record are already listed
-  in this file.
-- **Accounts**
-  - Done (branch `fix/left-019`, 2026-12-01): the compat script's `project_name(work)` named the
-    wrong folder for an 8.3-style `%TEMP%` path; the work folder is now resolved to its long path
-    first, with a test that makes a real 8.3 name.
-  - Not yet run: the `memory-write` and `symlink-write` recordings, and the in-app memory save as
-    a further account.
-- **Handover:** the "Handover waiting" bar, the tab mark and the close confirmations were never
-  opened in the running app.
 
 ## Completed follow-ups
 
@@ -2678,8 +2647,6 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
   or the percent, and a hidden card stays in the source tab. Pass the source tab along and move its card.
   (Not done 2026-12-04: the manual path picks its target with `in_place_target` in `compact_open.rs`
   `run_loaded`, and which card is the source's there needs a closer look than this round had.)
-- Tests missing: the card from `drop_unwritten_launch` (needs a `Source::Real` fixture with marks awaiting
-  a pin), two tabs handing over at once.
 
 ## Left from the app self-update review
 
@@ -2695,8 +2662,6 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
 - Offline starts wait about 10 s (the app check and the Claude Code lookup run one after the other):
   fetch both lists at once. Left (`fu-updates`): the lookup is started after the app check on purpose
   (review B3 and the start order in DESIGN.md); running them together changes that order.
-- The failed-swap test case fails before any rename (a `.old` directory in the way); a failure between
-  the two renames is inside the toolkit's `swap_one` and cannot be staged from the app.
 
 ## Left from the updaters review (2026-12-03, section B)
 
@@ -2708,35 +2673,7 @@ Code's update), B7 in part (a request of another protocol version is refused wit
 B8 (the mirror reads the update manifest as Switch does, redirects over https only), B9 (the restart
 keeps `--theme`). Not run: any workflow (the compatibility check, a release, the mirror on Forgejo).
 Left:
-- B1, B4 and B5 stay as they are (owner, 2026-12-04, on the recommendation that each only costs a
-  delay that Check for updates already gets around): B1, a change to how the workflow calls a
-  release's recorder takes effect from the next release; B5, a window that takes over the channel
-  waits for Check for updates or the next start; B4, below.
 - B7: a newer `claude-switch.exe` still runs the old window's rollover hooks and, on the same request
   version, its handovers; that is by design (the contracts are versioned, DESIGN.md "A window older than
   its file"). Not seen in the running app: the refusal notice of another version.
-- B4 (kept, see above): the failure is remembered per version, not per cause: an unwritable folder fixed by hand still
-  waits a day unless Check for updates is used.
-- Second review (2026-12-03, fixed on the same branch): a pass published while a release's carry ran
-  is carried again after the release becomes the newest, and a publish that sees another newest
-  release after its upload fails without a marker; the newest release never moves backwards; the
-  mirror and Switch read the update manifest from one set of cases; handover requests wait only for
-  the installer and say so when they time out; the version notice says older or newer. Left: a held
-  request keeps the channel's one instance busy while the installer runs.
-- Review round 2 (2026-12-03, `fix2-rest`): the test fixtures are `-text` (a CRLF checkout on the
-  Windows runners failed the manifest-vector test, CI on e50eab69); a mismatch is marked only while
-  the checked release is the newest; an unchanged `claude-code-ok.txt` is not uploaded again; a
-  re-run of the release job sends `make_latest` only for a new release; a request version that is
-  not a number says neither newer nor older. Left (U5, accepted): a download whose size or SHA-256
-  does not match is also held for a day as a failed install (Check for updates tries it at once).
-  Not run: any workflow.
 
-## Left from the rollover-with-running-work review
-
-- Tests: the JSON test checks the stream crate's `background_hold()`, not that `drain`'s `attach(.., true)`
-  carries the open job into the TabAuto cursor (tried 2026-12-04: the test's open shell exists only as a
-  stream `task_started` event, not in the left transcript, so the tab's own watch has nothing to carry;
-  the fixture needs the launch written to the transcript first); the in-place cases of
-  `automatic_handover_uses_the_note_and_waits_only_for_a_different_process` use `Source::Demo`, so the
-  routing, the carry and the hooks' Line/Ask suppression are not exercised (needs a `Source::Real`
-  fixture with hook state).
