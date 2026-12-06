@@ -8,7 +8,7 @@ use claude_switch_core::config::{UpdatePrefs, file_at, is_address};
 use mdshared_app::job::Job;
 use mdshared_app::relaunch;
 use mdshared_app::update::{Download, MAX_MANIFEST_BYTES, Platform, UpdateManifest, Version, newer};
-use mdshared_app::updater::{self, App, Fetch, Files, Offer};
+use mdshared_app::updater::{self, App, Fetch, Files, Guarded, InstallError, Offer};
 
 use crate::cc_update::Notice;
 use crate::state::AppState;
@@ -88,8 +88,15 @@ fn source_is_current(updates: &UpdatePrefs, second: bool, automatic: bool, base:
     may_check(automatic, updates.app, second) && updates.base == base
 }
 
+/// This process's installation, noted at the start: the executable's paths, the toolkit's
+/// guarded updater session (CS19, 2026-12-06) and the file's identity for the check's own early
+/// word. The session takes the installation's permanent lock (`claude-switch.exe.lck`) for every
+/// write, so a second Switch process, or a second install in this one, cannot stage over the
+/// first, and it checks the identity under that lock before staging and again before the swap:
+/// an older process never installs over a newer file.
 struct Installation {
     files: Files,
+    session: Guarded,
     original: same_file::Handle,
 }
 
@@ -99,20 +106,46 @@ impl Installation {
         if !cfg!(windows) {
             return None;
         }
-        let original = same_file::Handle::from_path(&files.app).ok()?;
-        Some(Self { files, original })
+        Self::of(files)
     }
 
+    fn of(files: Files) -> Option<Self> {
+        let original = same_file::Handle::from_path(&files.app).ok()?;
+        // The toolkit records no version (APP has no uninstall key): `record_version` does,
+        // only where the installer's entry names this executable.
+        let session = Guarded::new(APP, files.clone()).ok()?;
+        Some(Self { files, session, original })
+    }
+
+    /// The executable is still the one this process started from: only for the check's early
+    /// word; the install itself relies on the session's check under the lock.
     fn unchanged(&self) -> bool {
         same_file::Handle::from_path(&self.files.app).is_ok_and(|current| current == self.original)
     }
 }
 
-fn install(offer: &Offer, files: &Files, bytes: Vec<u8>) -> Result<(), String> {
-    // The toolkit checks the size and hash, syncs the verified .new file, swaps it in,
-    // and removes an incomplete stage on failure. The HTTP body has no on-disk partial.
+/// What another Switch installing at the same time leaves this one with: nothing to remember.
+const BUSY: &str = "Another Claude Switch is installing an update. Try again later.";
+/// What an installation this account cannot lock (or write) needs.
+const INSTALLER: &str = "Run the Claude Switch installer to update this installation.";
+
+/// The words for a refused or failed install. `CHANGED` and `BUSY` are not failures of the version.
+fn install_error(error: InstallError) -> String {
+    match error {
+        InstallError::InstallationChanged => CHANGED.into(),
+        InstallError::Busy => BUSY.into(),
+        InstallError::InstallerRequired => INSTALLER.into(),
+        InstallError::Failed(why) => format!("Could not install the update ({why})."),
+        other => format!("Could not install the update ({other})."),
+    }
+}
+
+fn install(offer: &Offer, session: &Guarded, bytes: Vec<u8>) -> Result<(), InstallError> {
+    // The toolkit checks the size and hash, writes the verified .new file under the lock,
+    // checks the executable again, swaps it in, and removes an incomplete stage on failure. The
+    // HTTP body has no on-disk partial.
     let body = std::cell::Cell::new(Some(bytes));
-    updater::install(offer, files, &|_, _, _| body.take().ok_or_else(|| "Missing download.".into()))
+    session.install(offer, &|_, _, _| body.take().ok_or_else(|| "Missing download.".into()))
 }
 
 #[cfg(windows)]
@@ -438,7 +471,7 @@ impl AppState {
         let address = base.clone();
         match Job::start(self.wake_fn(), move |_, _| {
             if installation.unchanged() {
-                updater::clean_up(&installation.files);
+                installation.session.clean_up();
                 check(&address, &APP.current_version(), &fetch)
             } else {
                 Err(CHANGED.into())
@@ -461,7 +494,7 @@ impl AppState {
     fn remember_install(&self, version: &Version, failed: Option<&String>) {
         let Some(path) = self.switch_update.failed_file.as_deref() else { return };
         match failed {
-            Some(why) if why == CHANGED => {}
+            Some(why) if why == CHANGED || why == BUSY => {}
             Some(why) => {
                 let failed =
                     Failed { version: version.clone(), why: why.clone(), at_ms: claude_switch_core::usage::now_ms() };
@@ -549,7 +582,7 @@ impl AppState {
                             self.switch_update_notice("The updated executable could not be found.".into());
                         }
                     }
-                    Err(why) if why == CHANGED => self.switch_update_notice(why),
+                    Err(why) if why == CHANGED || why == BUSY || why == INSTALLER => self.switch_update_notice(why),
                     Err(why) => self.switch_update_notice(format!("{why} {}", retry_note(&offer.version))),
                 }
             }
@@ -572,11 +605,7 @@ impl AppState {
         let Some(installation) = self.switch_update.installation.clone() else { return };
         let download = offer.clone();
         match Job::start(self.wake_fn(), move |_, _| {
-            if !installation.unchanged() {
-                return Err(CHANGED.into());
-            }
-            install(&download, &installation.files, bytes)
-                .map_err(|why| format!("Could not install the update ({why})."))?;
+            install(&download, &installation.session, bytes).map_err(install_error)?;
             record_version(&installation.files, &download.version);
             Ok(())
         }) {
@@ -682,10 +711,9 @@ mod tests {
         let dir = Scratch::created("cs-switch-folder-base");
         let files = Files { app: dir.join(EXE), engine: None, extras: Vec::new() };
         fs::write(&files.app, "old").unwrap();
-        let original = same_file::Handle::from_path(&files.app).unwrap();
         let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
         state.config.updates.base = r"C:\mirror\cs".into();
-        state.switch_update.installation = Some(Arc::new(Installation { original, files }));
+        state.switch_update.installation = Some(Arc::new(Installation::of(files).unwrap()));
         state.check_switch_update(true);
         assert!(matches!(state.switch_update.phase, Phase::Idle), "nothing read, nothing said");
         assert!(state.switch_update.feedback.is_none() && state.info.is_none());
@@ -783,27 +811,85 @@ mod tests {
         let stage = selfupdate::staged(&files.app);
         let retired = selfupdate::retired(&files.app);
         fs::write(&files.app, "old").unwrap();
-        let installation =
-            Installation { original: same_file::Handle::from_path(&files.app).unwrap(), files: files.clone() };
-        let offer = look("1.0.0", "2.0.0").unwrap();
-        assert!(install(&offer, &files, b"a".to_vec()).unwrap_err().contains("bytes long"));
-        assert!(install(&offer, &files, b"xyz".to_vec()).unwrap_err().contains("SHA-256"));
+        let installation = Installation::of(files.clone()).unwrap();
+        let session = &installation.session;
+        // The offer is newer than this build, as a real one is.
+        let offer = look("0.0.1", "99.0.0").unwrap();
+        let why = |e: InstallError| install_error(e);
+        assert!(why(install(&offer, session, b"a".to_vec()).unwrap_err()).contains("bytes long"));
+        assert!(why(install(&offer, session, b"xyz".to_vec()).unwrap_err()).contains("SHA-256"));
         assert!(!stage.exists());
         assert!(!retired.exists());
         fs::create_dir(&retired).unwrap();
-        assert!(install(&offer, &files, b"abc".to_vec()).is_err());
+        assert!(install(&offer, session, b"abc".to_vec()).is_err());
         assert_eq!(fs::read(&files.app).unwrap(), b"old");
         assert!(!stage.exists());
         fs::remove_dir(&retired).unwrap();
         assert!(installation.unchanged());
-        install(&offer, &files, b"abc".to_vec()).unwrap();
+        install(&offer, session, b"abc".to_vec()).unwrap();
         assert!(!installation.unchanged());
         assert_eq!(fs::read(&files.app).unwrap(), b"abc");
         assert_eq!(fs::read(&retired).unwrap(), b"old");
         assert!(!stage.exists());
+        // This session's executable is gone: a second install from it is refused and changes
+        // nothing, and its clean-up leaves the retired copy alone.
+        let refused = install(&offer, session, b"abc".to_vec()).unwrap_err();
+        assert_eq!(refused, InstallError::InstallationChanged);
+        assert_eq!(install_error(refused), CHANGED);
+        session.clean_up();
+        assert!(retired.exists());
+        // The next start's session cleans up after the swap.
         drop(installation);
-        updater::clean_up(&files);
+        Installation::of(files.clone()).unwrap().session.clean_up();
         assert!(!retired.exists());
+    }
+
+    #[test]
+    fn a_second_install_waits_for_the_one_holding_the_lock() {
+        let dir = Scratch::created("cs-switch-update-busy");
+        let files = Files { app: dir.join(EXE), engine: None, extras: Vec::new() };
+        fs::write(&files.app, "old").unwrap();
+        let installation = Installation::of(files.clone()).unwrap();
+        let offer = look("0.0.1", "99.0.0").unwrap();
+        // Another process installing holds the permanent lock beside the executable.
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{EXE}.lck")))
+            .unwrap();
+        lock.lock().unwrap();
+        let busy = install(&offer, &installation.session, b"abc".to_vec()).unwrap_err();
+        assert_eq!(busy, InstallError::Busy);
+        assert_eq!(fs::read(&files.app).unwrap(), b"old", "nothing staged or swapped");
+        assert!(!selfupdate::staged(&files.app).exists());
+        lock.unlock().unwrap();
+        drop(lock);
+        install(&offer, &installation.session, b"abc".to_vec()).unwrap();
+        assert_eq!(fs::read(&files.app).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn install_errors_have_the_app_s_words_and_only_real_failures_are_remembered() {
+        assert_eq!(install_error(InstallError::InstallationChanged), CHANGED);
+        assert_eq!(install_error(InstallError::Busy), BUSY);
+        assert_eq!(install_error(InstallError::InstallerRequired), INSTALLER);
+        assert_eq!(
+            install_error(InstallError::Failed("disk full".into())),
+            "Could not install the update (disk full)."
+        );
+
+        let dir = Scratch::created("cs-switch-update-busy-memory");
+        let file = dir.join(FAILED_FILE);
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        state.switch_update.failed_file = Some(file.clone());
+        applying(&mut state, "0.2.0", Err(BUSY.into()));
+        assert!(!file.exists(), "a busy installation is not a failure of the version");
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(BUSY));
+        applying(&mut state, "0.2.0", Err(INSTALLER.into()));
+        assert!(file.exists(), "a locked-out account fails the same way next time");
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(INSTALLER));
     }
 
     /// Runs the job a phase waits for to its end and hands its result to the state.
@@ -895,10 +981,7 @@ mod tests {
         let dir = Scratch::created("cs-switch-update-takeover");
         let app = dir.join(EXE);
         fs::write(&app, "old").unwrap();
-        let installation = Installation {
-            original: same_file::Handle::from_path(&app).unwrap(),
-            files: Files { app: app.clone(), engine: None, extras: Vec::new() },
-        };
+        let installation = Installation::of(Files { app: app.clone(), engine: None, extras: Vec::new() }).unwrap();
         let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
         state.switch_update.installation = Some(Arc::new(installation));
         state.restore.second_window = true;

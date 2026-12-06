@@ -6,7 +6,7 @@ use mdshared_ui::chrome::{TITLE_H, WinButton};
 use mdshared_ui::dropdown::Outcome as DdOutcome;
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::{Button, Cx, KeyPress};
-use mdshared_ui::keys::KeyName;
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::palette::Outcome as PalOutcome;
 use mdshared_ui::splitter::Axis;
 
@@ -66,6 +66,7 @@ impl AppState {
             self.usage.popup.due,
             self.usage.cache_retry_at().filter(|_| self.config.show_usage),
             self.field_deadline(),
+            self.folder_scroll_deadline(),
             self.palette.as_ref().and_then(|p| p.text_deadline()),
             self.handover_held(cx.now()),
             self.typing.due(),
@@ -273,7 +274,9 @@ impl AppState {
             let anchor = match kind {
                 MenuKind::Main => self.rect_of(Target::MenuButton),
                 MenuKind::OpenAs => self.rect_of(Target::OpenAs),
-                MenuKind::Row => Some(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)),
+                MenuKind::Row => {
+                    Some(self.row_anchor.take().unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)))
+                }
                 MenuKind::Tab(tab) => return self.tab_menu_chosen(cx.now(), tab, id),
                 MenuKind::Chat(tab, mode) => return self.chat_menu_chosen(cx, tab, mode, id),
                 MenuKind::Field(field) => return self.field_menu_chosen(field, id),
@@ -336,6 +339,9 @@ impl AppState {
         if self.accounts_dd.is_open() {
             let o = self.accounts_dd.key(bar.account, &name, mods);
             self.dropdown_outcome(now, o);
+            return;
+        }
+        if shift_f10(&name, mods) && self.context_key() {
             return;
         }
         if let Some((_, menu)) = &mut self.menu {
@@ -486,6 +492,28 @@ impl AppState {
         }
     }
 
+    /// The Menu key or Shift+F10 (toolkit `Event::MenuKey`, 2026-12-06): the context menu of
+    /// what has the keyboard, as a right press there opens it. A single-line field's edit menu
+    /// opens under its text; the focused session row's menu opens under the row. True when a
+    /// menu opened; otherwise the key goes on (a terminal program may use Shift+F10).
+    pub(crate) fn context_key(&mut self) -> bool {
+        if self.menu.is_some() || self.accounts_dd.is_open() || self.palette.is_some() {
+            return false;
+        }
+        if self.field_menu_from_keyboard() {
+            return true;
+        }
+        if self.focus != Focus::List || !self.nothing_over() || self.terminal_shown() || self.tabs.workers_shown() {
+            return false;
+        }
+        let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else { return false };
+        let Some(row) = self.rect_of(Target::Entry(entry)) else { return false };
+        let anchor = Rect::new(row.x + 12.0, row.bottom(), 0.0, 0.0);
+        self.row_menu(entry, anchor);
+        self.row_anchor = Some(anchor);
+        true
+    }
+
     fn press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) {
         let hover = self.hit(x, y);
         self.tip.press(hover);
@@ -513,7 +541,7 @@ impl AppState {
             return;
         }
         if self.dialog.is_some() {
-            if self.folder_scroll_press(x, y) {
+            if self.folder_scroll_press(x, y, cx.now()) {
                 return;
             }
             self.pressed = if self.field_press(x, y, cx.mods(), cx.now()) { None } else { hover };
@@ -604,7 +632,7 @@ impl AppState {
             self.palette_outcome(cx, o);
             return;
         }
-        if self.field_release(x, y, cx.now()) || self.folder_scroll_release() {
+        if self.field_release(x, y, cx.now()) || self.folder_scroll_release(x, y) {
             return;
         }
         if self.chat_end_drag(Some((x, y))) {
@@ -674,7 +702,7 @@ impl AppState {
     pub(crate) fn pointer_lost(&mut self) {
         self.pressed = None;
         self.field_mouse.cancel();
-        self.folder_scroll_release();
+        self.folder_scroll_cancel();
         self.tabs.drag = None;
         self.chat_end_drag(None);
         if self.splitter.release() {
@@ -697,4 +725,9 @@ impl AppState {
             dialogs::settings_event(self, o);
         }
     }
+}
+
+/// Shift+F10 with no Ctrl and no Alt: the keyboard's way to a context menu, as the Menu key.
+pub(crate) fn shift_f10(name: &KeyName, mods: Mods) -> bool {
+    *name == KeyName::F(10) && mods.shift && !mods.ctrl && !mods.control && !mods.alt
 }

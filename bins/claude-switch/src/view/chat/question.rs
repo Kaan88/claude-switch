@@ -748,6 +748,7 @@ impl Card {
 
     /// The answer field and where it was last drawn, for the pointer.
     pub(super) fn field_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {
+        self.field.set_undo(true);
         (&mut self.field, self.hit)
     }
 
@@ -2300,6 +2301,7 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
             chat.question.focus = false;
         }
         _ => {
+            chat.question.field.set_undo(true);
             if chat.question.field.handle_key(name, mods, text, true).is_some() {
                 chat.question.error = None;
             }
@@ -2315,6 +2317,7 @@ pub(super) fn text(chat: &mut Chat, text: &str) -> bool {
     if !chat.question.focus {
         return false;
     }
+    chat.question.field.set_undo(true);
     chat.question.field.insert(text);
     true
 }

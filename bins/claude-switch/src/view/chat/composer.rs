@@ -1075,6 +1075,10 @@ mod tests {
         let mut bitmap = Bitmap::new(1140, 720);
         let mut gfx = Gfx::new();
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.5);
+        // The frame measures the bar and lays the composer out again with its height.
+        let area = Rect::new(0.0, 0.0, 760.0, 480.0);
+        let measured = notice_height(&mut p, chat, &ChatInfo::default(), chat.layout.notice.w);
+        chat.layout = Layout::measured(area, true, false, true, measured);
         let mut hits = Vec::new();
         Draw {
             pal: &pal,
@@ -1426,14 +1430,19 @@ mod tests {
             chat.editor.set("/model".into());
             chat.commands.open = true;
             let pins = ["model".into()];
+            let mut hits = Vec::new();
+            let mut bitmap = Bitmap::new(width, 480);
+            let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            // The frame measures the notice and lays the composer out again with its height;
+            // the command list is planned on that layout.
+            let measured = notice_height(&mut p, &chat, &info, chat.layout.notice.w);
+            chat.layout = Layout::measured(area, true, false, true, measured);
+            let layout = chat.layout;
             let suggestions = chat.suggestion_plan(&pins);
             let popup = suggestions.as_ref().unwrap();
             assert_eq!(popup.pointer_behind((popup.bounds.cx(), popup.bounds.cy())), (-1.0, -1.0));
             let above = (popup.bounds.cx(), popup.bounds.y - 1.0);
             assert_eq!(popup.pointer_behind(above), above);
-            let mut hits = Vec::new();
-            let mut bitmap = Bitmap::new(width, 480);
-            let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
             assert_eq!(model_label(&mut p, info.model.as_deref().unwrap()), "Sonnet 5.5 ▾");
             assert_eq!(model_label(&mut p, "claude-sonnet-5-5"), "Sonnet 5.5 ▾");
             // The banner's row over a new chat names the model with its effort and plan.

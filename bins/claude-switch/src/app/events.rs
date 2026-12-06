@@ -187,6 +187,7 @@ impl AppState {
                     }
                     Some(Target::Entry(e) | Target::Pin(e) | Target::ArchivePick(e)) if button == Button::Right => {
                         self.mouse = (x, y);
+                        self.row_anchor = None;
                         self.focus = Focus::List;
                         self.row_menu(e, Rect::new(x, y, 0.0, 0.0));
                         self.row_menu_shift(cx.mods().shift);
@@ -242,6 +243,21 @@ impl AppState {
                 }
             }
             Event::Key(k) => crate::keytrace::time("handle", || self.key(cx, k)),
+            Event::FilesDropped(drop) => {
+                if !self.files_dropped(&drop.paths) {
+                    return;
+                }
+            }
+            // The Menu key does what Shift+F10 does (`key`); the palette takes it as that key.
+            Event::MenuKey { .. } => {
+                if let Some(p) = &mut self.palette {
+                    let shift = Mods { shift: true, ..Mods::default() };
+                    let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&KeyName::F(10), shift, None, gfx));
+                    self.palette_outcome(cx, o);
+                } else if !self.context_key() {
+                    return;
+                }
+            }
             Event::Text(t) => crate::keytrace::time("handle", || {
                 if self.dialog.is_some() {
                     dialogs::text_input(self, &t);
@@ -289,6 +305,9 @@ impl AppState {
                 if self.palette.as_mut().is_some_and(|p| crate::fieldmouse::with_gfx(|gfx| p.tick_text(now, gfx))) {
                     cx.request_redraw_all();
                 }
+                if self.folder_scroll_tick(now) {
+                    cx.request_redraw_all();
+                }
                 if self.scroll_wake_due(now) {
                     cx.request_redraw_all();
                 }
@@ -302,7 +321,6 @@ impl AppState {
                 if self.start_conversation_search(now) {
                     cx.request_redraw_all();
                 }
-                self.terminal_drop_due(cx, now);
                 // Also the tick a key or terminal output put off (`typing`).
                 let output = self.typing.take(now).unwrap_or(false);
                 self.session_tick(cx, output);
@@ -451,9 +469,6 @@ impl AppState {
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
             self.capture_window(cx);
             self.autosave_soon(cx.now());
-        }
-        if let winit::event::WindowEvent::DroppedFile(file) = event {
-            self.terminal_drop(cx, file.clone());
         }
     }
 

@@ -20,7 +20,8 @@ use std::time::Instant;
 use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::keys::Mods;
 use mdshared_ui::menu::{Item, Menu};
-use mdshared_ui::textfield::{ContextAction, FieldHit, Pointer, TextField};
+use mdshared_ui::textarea::MenuAction;
+use mdshared_ui::textfield::{FieldHit, Pointer, TextField};
 
 use crate::dialogs::{self, Dialog};
 use crate::state::{AppState, Focus, MenuKind, Target};
@@ -45,9 +46,17 @@ pub enum FieldId {
     TermFind,
 }
 
-/// The menu's items in the order the toolkit lists them; a menu id is an index here.
-const ACTIONS: [ContextAction; 4] =
-    [ContextAction::Cut, ContextAction::Copy, ContextAction::Paste, ContextAction::SelectAll];
+/// The edit menu's items in the order the toolkit lists them; a menu id is an index here.
+/// Undo and Redo are there because every field has undo on (toolkit `TextField::set_undo`).
+const ACTIONS: [MenuAction; 6] =
+    [MenuAction::Undo, MenuAction::Redo, MenuAction::Cut, MenuAction::Copy, MenuAction::Paste, MenuAction::SelectAll];
+
+/// A single-line field with undo and redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, and the edit menu).
+pub fn undoable() -> TextField {
+    let mut field = TextField::new();
+    field.set_undo(true);
+    field
+}
 
 /// The hit geometry of a field drawn with the UI face at `size` into `area` (its text rectangle,
 /// already inset from the box).
@@ -143,16 +152,22 @@ impl FieldMouse {
     }
 }
 
-/// The toolkit's menu for `field` with the app's menu ids.
+/// The toolkit's edit menu for `field` (Undo and Redo first when it has undo) with the app's
+/// menu ids.
 pub fn menu_items(field: &TextField) -> Vec<Item<u32>> {
-    field.context_menu().into_iter().map(|item| relabel(item.id, item)).collect()
+    field.edit_menu().into_iter().map(relabel).collect()
 }
 
-fn relabel(action: ContextAction, item: Item<ContextAction>) -> Item<u32> {
-    let index = ACTIONS.iter().position(|a| *a == action).unwrap_or(0) as u32;
+fn relabel(item: Item<MenuAction>) -> Item<u32> {
+    let index = ACTIONS.iter().position(|a| *a == item.id).unwrap_or(0) as u32;
     let mut out = Item::new(index, item.label).enabled(item.enabled);
     out.separator_before = item.separator_before;
     out
+}
+
+/// Where a menu opened from the keyboard stands: under the field's text, at its left edge.
+fn keyboard_anchor(hit: Option<FieldHit>) -> Option<(f32, f32)> {
+    hit.map(|hit| (hit.area.x, hit.area.bottom()))
 }
 
 impl AppState {
@@ -335,7 +350,7 @@ impl AppState {
         let items = if let FieldId::Settings(_) = id {
             let Some(Dialog::Settings(form)) = &mut self.dialog else { return false };
             let Some(items) = form.text_menu(x, y) else { return false };
-            items.into_iter().map(|item| relabel(item.id, item)).collect()
+            items.into_iter().map(relabel).collect()
         } else {
             let mut mouse = std::mem::take(&mut self.field_mouse);
             let items = self.with_field(id, |field, hit| {
@@ -367,12 +382,51 @@ impl AppState {
         }
         let edited = self.with_field(id, |field, _| {
             let before = field.text().to_owned();
-            field.apply_context_action(action);
+            field.apply_edit_action(action);
             field.text() != before
         });
         if edited == Some(true) {
             self.field_edited(id);
         }
+    }
+
+    /// The single-line field that has the keyboard, if one does.
+    pub(crate) fn focused_field(&self) -> Option<FieldId> {
+        match &self.dialog {
+            Some(Dialog::Settings(form)) => form.focused_text_id().map(FieldId::Settings),
+            Some(Dialog::Name { .. }) => Some(FieldId::Name),
+            Some(Dialog::NewSession(picker)) => picker.folder_focused().then_some(FieldId::NewSession),
+            Some(Dialog::Session(panel)) => panel.focused_field(),
+            Some(Dialog::Compact(compact)) => compact.name_has_keys().then_some(FieldId::CompactName),
+            Some(_) => None,
+            None if self.palette.is_some() || self.menu.is_some() => None,
+            None if self.find_focused() => Some(FieldId::TermFind),
+            None if self.question_focused() => Some(FieldId::Question),
+            None if self.focus == Focus::Search && !self.terminal_shown() && !self.tabs.workers_shown() => {
+                Some(FieldId::Search)
+            }
+            None => None,
+        }
+    }
+
+    /// The Menu key or Shift+F10: the edit menu of the field with the keyboard, under its text.
+    /// True when a menu opened.
+    pub(crate) fn field_menu_from_keyboard(&mut self) -> bool {
+        let Some(id) = self.focused_field() else { return false };
+        self.field_mouse.cancel();
+        let (items, at) = if let FieldId::Settings(_) = id {
+            let Some(Dialog::Settings(form)) = &mut self.dialog else { return false };
+            let Some((items, at)) = form.focused_text_menu() else { return false };
+            (items.into_iter().map(relabel).collect::<Vec<_>>(), at)
+        } else {
+            let Some((items, at)) = self.with_field(id, |field, hit| (menu_items(field), keyboard_anchor(hit))) else {
+                return false;
+            };
+            let Some(at) = at else { return false };
+            (items, at)
+        };
+        self.menu = Some((MenuKind::Field(id), Menu::new(items, at.0, at.1, false)));
+        true
     }
 
     /// The I-beam: over every field that takes the mouse now.
@@ -448,11 +502,74 @@ mod tests {
         assert!(matches!(app.menu, Some((MenuKind::Field(FieldId::Search), _))));
         assert!(app.field_under(hit.area.x + 3.0, hit.area.cy()).is_none(), "the menu is in front now");
         app.menu = None;
-        app.field_menu_chosen(FieldId::Search, 3);
+        app.field_menu_chosen(FieldId::Search, 5);
         assert_eq!(app.search.selected_text(), "alpha beta gamma");
         let labels: Vec<_> = menu_items(&app.search).into_iter().map(|i| (i.id, i.label, i.enabled)).collect();
-        assert_eq!(labels[0], (0, "Cut".into(), true));
-        assert_eq!(labels[3], (3, "Select all".into(), true));
+        assert_eq!(labels[0], (0, "Undo".into(), false), "nothing typed yet");
+        assert_eq!(labels[1], (1, "Redo".into(), false));
+        assert_eq!(labels[2], (2, "Cut".into(), true));
+        assert_eq!(labels[5], (5, "Select all".into(), true));
+    }
+
+    #[test]
+    fn undo_and_redo_from_the_menu_go_through_the_owner() {
+        let (mut app, _) = search_app();
+        app.search.insert(" delta");
+        assert_eq!(app.search.text(), "alpha beta gamma delta");
+        let enabled = |app: &AppState| -> Vec<bool> { menu_items(&app.search).iter().map(|i| i.enabled).collect() };
+        assert_eq!(&enabled(&app)[..2], &[true, false], "Undo, not Redo");
+        app.field_menu_chosen(FieldId::Search, 0);
+        assert_eq!(app.search.text(), "alpha beta gamma");
+        assert_eq!(&enabled(&app)[..2], &[false, true], "Redo now");
+        app.field_menu_chosen(FieldId::Search, 1);
+        assert_eq!(app.search.text(), "alpha beta gamma delta");
+    }
+
+    #[test]
+    fn every_single_line_field_is_made_with_undo() {
+        let app = AppState::new(Source::Demo, None, Default::default());
+        assert!(app.search.has_undo());
+        assert!(crate::termfind::Find::new().field.has_undo());
+        assert!(undoable().has_undo());
+    }
+
+    #[test]
+    fn the_menu_key_opens_the_focused_field_menu_under_its_text() {
+        let (mut app, hit) = search_app();
+        app.focus = Focus::List;
+        assert_eq!(app.focused_field(), None, "the list has the keyboard");
+        app.focus = Focus::Search;
+        assert_eq!(app.focused_field(), Some(FieldId::Search));
+        assert!(app.context_key());
+        let Some((MenuKind::Field(FieldId::Search), menu)) = &app.menu else { panic!("no field menu") };
+        assert_eq!(menu.items[0].label, "Undo");
+        assert_eq!(keyboard_anchor(Some(hit)), Some((hit.area.x, hit.area.bottom())), "under the text");
+        assert!(!app.context_key(), "an open menu takes the key as its own");
+    }
+
+    #[test]
+    fn the_menu_key_opens_the_focused_row_menu() {
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        app.select_first();
+        app.focus = Focus::List;
+        let entry = app.entry_of(app.selected.as_deref().expect("a demo session")).unwrap();
+        assert!(!app.context_key(), "the row was never drawn");
+        app.hits = vec![(Rect::new(0.0, 100.0, 300.0, 60.0), Target::Entry(entry))];
+        assert!(app.context_key());
+        assert!(matches!(app.menu, Some((MenuKind::Row, _))));
+        assert_eq!(app.row_anchor, Some(Rect::new(12.0, 160.0, 0.0, 0.0)), "follow-ups hang under the row");
+    }
+
+    #[test]
+    fn shift_f10_is_the_menu_key_only_without_ctrl_or_alt() {
+        use mdshared_ui::keys::KeyName;
+        let m = |shift, ctrl, alt| Mods { shift, ctrl, alt, ..Mods::default() };
+        assert!(crate::app::shift_f10(&KeyName::F(10), m(true, false, false)));
+        assert!(!crate::app::shift_f10(&KeyName::F(10), m(false, false, false)));
+        assert!(!crate::app::shift_f10(&KeyName::F(10), m(true, true, false)));
+        assert!(!crate::app::shift_f10(&KeyName::F(10), m(true, false, true)));
+        assert!(!crate::app::shift_f10(&KeyName::F(9), m(true, false, false)));
     }
 
     #[test]

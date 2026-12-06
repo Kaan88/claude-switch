@@ -226,6 +226,7 @@ fn main() {
         .size(win_file.w, win_file.h)
         .min_size(760.0, 480.0)
         .app_id("claude-switch")
+        .file_drop_points(true)
         .dark(state.pal().dark);
     let result = host::run(config, state);
     // The window is gone; JSON tabs' processes are still being ended (a clean end, then the hang

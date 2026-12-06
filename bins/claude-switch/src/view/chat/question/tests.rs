@@ -267,6 +267,27 @@ fn text_for_the_composer_is_kept_until_it_lands_there() {
 }
 
 #[test]
+fn the_menu_key_reaches_the_answer_field_only_while_it_has_the_keyboard() {
+    use crate::fieldmouse::FieldId;
+    let mut f = Fixture::tool("cargo test --workspace");
+    f.screen(&prompt("cargo test --workspace", 0, None), Instant::now());
+    f.sync();
+    f.chat().question.rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    f.chat().question.focus = true;
+    assert!(f.app.question_focused());
+    assert_eq!(f.app.focused_field(), Some(FieldId::Question));
+    // The drawer took the keyboard: Shift+F10 is the program's again.
+    f.chat().drawer = crate::view::chat::Drawer::Manual;
+    f.chat().drawer_focus = true;
+    assert!(!f.app.question_focused());
+    f.chat().drawer_focus = false;
+    assert!(f.app.question_focused());
+    // The usage popup over the window keeps the key from the card.
+    f.app.usage.popup.open = true;
+    assert!(!f.app.question_focused());
+}
+
+#[test]
 fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     use crate::fieldmouse::FieldId;
     let mut f = Fixture::tool("cargo test --workspace");
@@ -306,7 +327,7 @@ fn the_answer_field_takes_clicks_drags_shift_clicks_and_its_edit_menu() {
     assert!(f.app.field_menu(area.x + 2.0, area.cy(), later));
     assert!(matches!(f.app.menu, Some((crate::state::MenuKind::Field(FieldId::Question), _))));
     f.app.menu = None;
-    f.app.field_menu_chosen(FieldId::Question, 3);
+    f.app.field_menu_chosen(FieldId::Question, 5);
     assert_eq!(f.chat().question.field.selected_text(), "one two");
     // A menu edit counts as typing: the card's last error goes, as a key's edit clears it.
     f.chat().question.error = Some(UNANSWERED);

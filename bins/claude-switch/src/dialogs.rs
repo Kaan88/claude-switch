@@ -229,7 +229,7 @@ fn goal_explainer(limit: u8) -> String {
 }
 
 pub(crate) fn name_dialog(title: &str, text: &str, then: NameFor) -> Dialog {
-    let mut field = TextField::new();
+    let mut field = crate::fieldmouse::undoable();
     field.set_text(text);
     field.select_all();
     Dialog::Name { title: title.into(), field, hit: None, then, error: None }

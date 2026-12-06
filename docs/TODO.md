@@ -145,6 +145,10 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Raise Switch's toolkit pin** (2026-12-06, `feat/toolkit-adopt`): pinned to `010ac7e`;
+  `$reviewedGit` and THIRD-PARTY-NOTICES updated; `updater::Guarded` adopted and the `.lck` added
+  to the uninstall list. The rows taken are in `docs/toolkit-suggestions-2026-12.md`.
+
 - **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05; done on
   `feat/bg-shell-reap`): Settings > Claude Code > "Keep background commands running", on by default
   (`keepBackgroundShells`). While on, every session Switch starts (new, resume, copy, branch, the
@@ -2537,16 +2541,10 @@ PR #307). Done there since: the colour swatch on menu items, buttons outside dia
 label/value grid, translucent terminal background, cursor shape, file drop with a point; partly:
 search box, rich text with selection, list rows.
 
-- **Raise Switch's toolkit pin** (owner, 2026-12-06; do it alongside the other TODO work): the pin
-  `f70174ed` is about 520 commits behind the toolkit's main. The newer toolkit brings the menu
-  swatch and file drop with points, which Switch could then use in place of its own workarounds.
-  Needs a full build, the third-party notices audit (`$reviewedGit`) and a look at the running app.
-  With it (toolkit session, 2026-12-06): CS19 is merged (markdown-shared-rs #309, main `cd8436e`;
-  `docs/features/cs19-windows-update-lock.md`). Adopt `updater::Guarded` for Switch's Windows updates
-  (UI `Updates::finished_guarded`, CLI `install_and_restart_guarded`; a second updater gets Busy;
-  handle InstallerRequired and InstallationChanged), add `<exe>.lck` (made beside the exe by
-  `Guarded::clean_up`) to the installer's uninstall-delete list, and for CS20 make re-running Setup
-  restore a missing exe (installer repair). The toolkit's one-step swap comes with a later pin.
+- **Installer repair for a missing exe** (CS20; narrowed 2026-12-06 when the pin moved to
+  `010ac7e` on `feat/toolkit-adopt` with `updater::Guarded`, the notices audit and the `.lck` in the
+  uninstall list): re-running Setup should restore a missing `claude-switch.exe` (the toolkit keeps
+  `.old` as the backup of a missing target). The pin move itself is in "Completed follow-ups".
 
 ## The bridge (`claude-workers`)
 

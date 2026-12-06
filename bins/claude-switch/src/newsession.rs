@@ -117,18 +117,36 @@ impl AppState {
     }
 
     /// A press on the folder list's scrollbar; true when it took it.
-    pub(crate) fn folder_scroll_press(&mut self, x: f32, y: f32) -> bool {
-        self.folder_list().is_some_and(|list| list.scroll_press(x, y))
+    pub(crate) fn folder_scroll_press(&mut self, x: f32, y: f32, now: std::time::Instant) -> bool {
+        self.folder_list().is_some_and(|list| list.scroll_press(x, y, now))
     }
 
     /// The pointer moved; true while it drags the folder list's scrollbar.
-    pub(crate) fn folder_scroll_drag(&mut self, y: f32) -> bool {
-        self.folder_list().is_some_and(|list| list.scroll_drag(y))
+    pub(crate) fn folder_scroll_drag(&mut self, x: f32, y: f32) -> bool {
+        self.folder_list().is_some_and(|list| list.scroll_drag(x, y))
     }
 
-    /// Ends a drag of the folder list's scrollbar; true when there was one.
-    pub(crate) fn folder_scroll_release(&mut self) -> bool {
-        self.folder_list().is_some_and(|list| list.scroll_release())
+    /// Ends a press on the folder list's scrollbar; true when there was one.
+    pub(crate) fn folder_scroll_release(&mut self, x: f32, y: f32) -> bool {
+        self.folder_list().is_some_and(|list| list.scroll_release(x, y))
+    }
+
+    /// A lost press on the folder list's scrollbar: the paging stops.
+    pub(crate) fn folder_scroll_cancel(&mut self) -> bool {
+        self.folder_list().is_some_and(|list| list.scroll_cancel())
+    }
+
+    /// When the folder list's held track pages next.
+    pub(crate) fn folder_scroll_deadline(&self) -> Option<std::time::Instant> {
+        match &self.dialog {
+            Some(Dialog::NewSession(picker)) => picker.list.scroll_deadline(),
+            _ => None,
+        }
+    }
+
+    /// The held track's repeat; true when the list moved.
+    pub(crate) fn folder_scroll_tick(&mut self, now: std::time::Instant) -> bool {
+        self.folder_list().is_some_and(|list| list.scroll_tick(now))
     }
 
     /// Puts a picked folder into the New session dialog, if it is still open.
@@ -163,7 +181,7 @@ fn creatable(path: &Path) -> bool {
 impl NewSession {
     fn new(st: &AppState) -> Self {
         let accounts: Vec<_> = st.config.accounts.iter().map(|a| (a.slug.clone(), a.name.clone())).collect();
-        let mut field = TextField::new();
+        let mut field = crate::fieldmouse::undoable();
         let selected = st.selected_session().map(|s| &s.cwd).filter(|p| !p.as_os_str().is_empty());
         field.set_text(&selected.cloned().unwrap_or_else(|| st.source.home()).to_string_lossy());
         field.select_all();
@@ -501,6 +519,11 @@ impl NewSession {
 
     pub(crate) fn focus_folder(&mut self) {
         self.focus = FOLDER;
+    }
+
+    /// The folder box has the keyboard.
+    pub(crate) fn folder_focused(&self) -> bool {
+        self.focus == FOLDER
     }
 
     /// The folder changed other than by typing (the right-click menu).

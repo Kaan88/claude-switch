@@ -120,10 +120,10 @@ pub struct Panel {
 
 impl Panel {
     fn dialog(mode: Mode, text: &str) -> Dialog {
-        let mut field = TextField::new();
+        let mut field = crate::fieldmouse::undoable();
         field.set_text(text);
         field.select_all();
-        let mut topic = TextField::new();
+        let mut topic = crate::fieldmouse::undoable();
         if let Mode::Review { current, .. } = &mode
             && let Some(label) = &current.topic
         {
@@ -325,6 +325,11 @@ impl Panel {
 
     pub(crate) fn field_parts(&mut self, topic: bool) -> (&mut TextField, Option<FieldHit>) {
         if topic { (&mut self.topic, self.topic_hit) } else { (&mut self.field, self.hit) }
+    }
+
+    /// The box that has the keyboard, if the panel shows one.
+    pub(crate) fn focused_field(&self) -> Option<crate::fieldmouse::FieldId> {
+        if self.topic_focus { self.field_of(TOPIC_FIELD) } else { self.field_of(FIELD) }
     }
 
     pub(crate) fn focus_topic(&mut self, topic: bool) {
