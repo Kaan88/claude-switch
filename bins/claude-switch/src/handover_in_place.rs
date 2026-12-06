@@ -697,6 +697,7 @@ impl AppState {
         .then(|| crate::handover_progress::Retry {
             names: (job.from_name.clone(), job.name.clone()),
             basis: job.basis,
+            delete: job.delete_original,
             transcript: self
                 .by_id
                 .get(&job.from_session)
@@ -849,7 +850,9 @@ impl AppState {
         };
         self.toast(text, Instant::now());
         if job.delete_original {
-            self.delete_after_in_place(tab, (&job.from_session, job.seen.original), &job.from_name, new);
+            // What the summary covered at most: turns past its basis keep the original.
+            let covered = job.seen.original.or(Some(crate::auto_handover::Stamp::covered_to(job.basis)));
+            self.delete_after_in_place(tab, (&job.from_session, covered), &job.from_name, new);
         }
     }
 

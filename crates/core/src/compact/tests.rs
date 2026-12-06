@@ -8,6 +8,7 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
     let tokens = HardPoint::Tokens(DEFAULT_TOKENS);
     assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 96})).auto_point, tokens);
     assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 9})).auto_point, tokens);
+    assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 24})).auto_point, tokens, "floor 25");
     // The owner's 25 % set by hand is read, not dropped (2026-12-04, handover-starts.log).
     assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 25})).auto_point, HardPoint::Percent(25));
     assert_eq!(read(serde_json::json!({"percent": null})).auto_point, tokens, "tokens by default");

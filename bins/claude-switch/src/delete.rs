@@ -250,6 +250,8 @@ impl AppState {
     /// Removes a deleted session's kept summary, in memory and in `meaning.json`.
     fn forget_meaning_of(&mut self, id: &str) -> Result<(), String> {
         self.meaning.cache.digests.remove(id);
+        // A run in the background saves its own copy of the cache: it leaves this one out too.
+        self.meaning.forgotten.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
         let Source::Real(roots) = &self.source else { return Ok(()) };
         let path = claude_switch_core::meaning::Cache::path(roots);
         let mut cache = claude_switch_core::meaning::Cache::load(&path);

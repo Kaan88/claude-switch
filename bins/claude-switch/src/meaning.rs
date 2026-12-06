@@ -33,6 +33,9 @@ pub struct Meaning {
     /// dialog stayed over the window): shown in the strip under the filter chips with its own
     /// Cancel, not in a dialog.
     pub indexing: Option<Indexing>,
+    /// Sessions deleted while a run may hold their summaries: every save of the run leaves them
+    /// out, so a deleted session's summary does not come back into meaning.json.
+    pub forgotten: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// A background run of [`AppState::start_meaning_index`], for its line in the strip.
@@ -280,13 +283,18 @@ impl AppState {
         self.meaning.inbox = Arc::clone(&inbox);
         let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&answered);
+        let forgotten = Arc::clone(&self.meaning.forgotten);
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let saved = |cache: &Cache| {
+                let mut cache = cache.clone();
+                for id in forgotten.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    cache.digests.remove(id);
+                }
                 if let Some(path) = &file {
                     let _ = cache.save(path);
                 }
                 counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache.clone());
+                *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
             };
             work(&route, cancel, &mut cache, &saved)
         });

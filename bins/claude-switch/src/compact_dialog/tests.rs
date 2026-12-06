@@ -343,7 +343,8 @@ fn delete_the_original_is_on_each_time_and_toggles_by_click_or_alt_d() {
     let mut again = Compact::new(&st, source, None);
     again.delete_original = false;
     again.reopened(&st, None);
-    assert!(again.delete_original, "an untick is not remembered between uses");
+    assert!(!again.delete_original, "a review shown again keeps the untick");
+    assert!(Compact::new(&st, again.session.clone(), None).delete_original, "a new review starts ticked");
 }
 
 /// The review at `w` x `h` and `scale`: the footer's buttons, by id, as drawn.

@@ -1568,7 +1568,7 @@ where the point lands for a 1M and a 200K model ("Opus 5.5 400K · Sonnet 4.6
 
 **Hand over at** (`compact.auto.by` with `compact.auto.tokens` or `compact.auto.percent`; owner,
 2026-12-07) is a token count by default, 250K, capped at 95 % of a smaller model's window; a
-percentage of the model's whole context (10 to 95 %) or Claude Code's own point can be chosen
+percentage of the model's whole context (25 to 95 %; lower would hand over a 200K model at a fresh session's size) or Claude Code's own point can be chosen
 instead. An older file's valid percentage is kept; one out of range (an older build dropped the
 owner's 25 % and fell back to Claude Code's point, 380K of a 400K compaction window) is the
 default. Nothing starts before the point: the soft point of 0.1.12 (**Earlier, when quiet,
