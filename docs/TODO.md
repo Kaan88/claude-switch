@@ -1096,6 +1096,18 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **"Not opened: Could not verify that the session is closed in every account" keeps coming back**
+  (owner, 2026-12-06), also when opening in the same account. Before an open, `running::scan_folders`
+  reads every live process's `sessions/<pid>.json` in every account; one unreadable record makes the
+  scan incomplete and `launch/history.rs` refuses. Seen: a record read half-written while Claude Code
+  rewrote it (`statusUpdatedAt`); the retry gives up after 3 x 40 ms, so with several busy sessions
+  this is likely the cause (not proven; `record_pid_state` returning None is the other road). Fix:
+  retry for about a second, scan once more before refusing, and name the record that failed.
+- **Slash commands such as `/mcp` do nothing in Chat** (owner, 2026-12-06): they are shown as text
+  instead of working as they do in the terminal.
+- **Manual compact and in-place compact leave the old session behind as a duplicate** (owner,
+  2026-12-06), even with "delete" ticked.
+
 - **Hard to grasp for a new user, workers most of all** (owner, 2026-12-06): too many ideas at once
   (accounts, tabs, rollover, goals, Chat, side panel, MCP settings), and workers confuse even the
   owner. Workers are no longer OpenCode: Switch uses the claude-workers MCP server
