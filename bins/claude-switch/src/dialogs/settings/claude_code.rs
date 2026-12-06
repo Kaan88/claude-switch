@@ -1,6 +1,7 @@
 //! Settings › Claude Code: Claude Code's own settings, saved in the master account and brought to
 //! every account that shares settings (`claude_switch_core::settings_sync`). The page reads them
-//! when it opens and after each change; nothing here is kept in the app's own config.
+//! when it opens and after each change. One row, "Keep background commands running", is Switch's
+//! own (kept in its config and applied when it starts a session).
 use super::{AppState, Dialog, Row};
 use claude_switch_core::settings_sync::Setting;
 use mdshared_ui::settings::Value;

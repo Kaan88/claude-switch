@@ -20,18 +20,18 @@ use std::path::{Path, PathBuf};
 /// The variable that gives the CLI another config folder.
 const CONFIG_VAR: &str = "CLAUDE_CONFIG_DIR";
 
-/// The variable that tells Claude Code which folder its memory is under, in place of its config
-/// folder: a project's memory is then `<that>/projects/<project>/memory`. It is internal to Claude
-/// Code (its own hosted sessions set it) and not documented, so the CLI compatibility run checks
-/// that it still works (`tools/screen-recorder/scripts/memory-write.txt`; docs/DESIGN.md,
-/// "Memory without asking"). Set only by [`session_launch`]. No other launch has it: the window's
-/// own value, if it has one, goes with every other `CLAUDE_*` variable ([`child_removals`]).
 /// Claude Code ends the background shells of idle sessions when the machine is low on memory; with
 /// this variable set to `1` it does not. Set in the environment of every session Switch starts
 /// while [`Config::keep_background_shells`] is on (it is read at start, so a running tab keeps what
 /// it was started with). Nothing is written to any account's `settings.json`.
 pub const KEEP_BG_SHELLS: (&str, &str) = ("CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1");
 
+/// The variable that tells Claude Code which folder its memory is under, in place of its config
+/// folder: a project's memory is then `<that>/projects/<project>/memory`. It is internal to Claude
+/// Code (its own hosted sessions set it) and not documented, so the CLI compatibility run checks
+/// that it still works (`tools/screen-recorder/scripts/memory-write.txt`; docs/DESIGN.md,
+/// "Memory without asking"). Set only by [`session_launch`]. No other launch has it: the window's
+/// own value, if it has one, goes with every other `CLAUDE_*` variable ([`child_removals`]).
 pub const MEMORY_VAR: &str = "CLAUDE_CODE_REMOTE_MEMORY_DIR";
 
 /// Variables that carry a Claude session's identity or login. A window started from inside such a

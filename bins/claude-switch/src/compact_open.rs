@@ -605,7 +605,7 @@ mod tests {
         assert!(same(Path::new(memory), &roots.primary_cli_dir()), "{memory}");
         assert!(same(Path::new(&launch.env["CLAUDE_CONFIG_DIR"]), &work.cli_dir));
 
-        // The first account's handover is told nothing.
+        // The first account's handover gets only what every new session gets.
         let first = config.accounts.iter().find(|a| a.primary).unwrap().slug.clone();
         assert_eq!(
             prepared(&first).launch.env,
