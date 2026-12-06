@@ -97,22 +97,32 @@ fn describe(server: &Value) -> (String, Option<String>) {
     (transport, target)
 }
 
-/// The host (and port) of an address: no scheme, user, path, query or fragment.
+/// The host (and port) of an address: no scheme, user, password, path, query or fragment. The
+/// user part ends at the last `@` before the path, query or fragment that can follow it, and a
+/// password may hold a `/`, so the last `@` of the address before any `?` or `#` is taken first.
 fn host(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let before_query = rest.split(['?', '#']).next()?;
+    let after_user = before_query.rsplit_once('@').map_or(before_query, |(_, h)| h);
+    let authority = after_user.split('/').next()?;
     let host: String =
-        host.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')).collect();
+        authority.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')).collect();
     (!host.is_empty()).then_some(host)
 }
 
 /// The file name of a command: `npx`, `node.exe`, `uvx`. A command written with its arguments
-/// in one string gives only its first word.
+/// in one string gives only its program: leading `NAME=value` settings are skipped (they can
+/// hold keys), and nothing after the program is read.
 fn command_name(command: &str) -> Option<String> {
-    let first = command.split_whitespace().next()?;
-    let name = first.rsplit(['/', '\\']).next()?.trim_matches('"');
-    (!name.is_empty()).then(|| name.to_owned())
+    let program = command.split_whitespace().find(|word| !setting(word))?;
+    let name = program.rsplit(['/', '\\']).next()?.trim_matches('"');
+    (!name.is_empty() && !name.contains('=')).then(|| name.to_owned())
+}
+
+/// `NAME=value`, as a shell sets a variable before a command.
+fn setting(word: &str) -> bool {
+    word.split_once('=')
+        .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
 #[cfg(test)]
@@ -148,7 +158,10 @@ mod tests {
                     "web": {"type": "http", "url": format!("https://user:{secret}@api.example.com:8443/mcp?key={secret}"),
                             "headers": {"Authorization": secret}}
                 },
-                "projects": {"C:/src/app": {"mcpServers": {"db": {"command": format!("uvx --key {secret}")}}}}
+                "projects": {"C:/src/app": {"mcpServers": {
+                    "db": {"command": format!("API_KEY={secret} TOKEN={secret} uvx --key {secret}")},
+                    "slash": {"type": "http", "url": format!("https://user:pa/{secret}@slash.example.com/p")}
+                }}}
             })
             .to_string(),
         )
@@ -181,6 +194,7 @@ mod tests {
                 ("User".to_owned(), "files", "stdio", Some("npx.cmd"), "MAIN,WORK".to_owned()),
                 ("User".to_owned(), "web", "http", Some("api.example.com:8443"), "MAIN".to_owned()),
                 ("Local, C:/src/app".to_owned(), "db", "stdio", Some("uvx"), "MAIN".to_owned()),
+                ("Local, C:/src/app".to_owned(), "slash", "http", Some("slash.example.com"), "MAIN".to_owned()),
                 (project, "shared", "sse", Some("localhost:9"), String::new()),
             ]
         );

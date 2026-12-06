@@ -574,13 +574,15 @@ fn a_requeued_picture_override_uses_the_override_gate_not_the_draft_gate() {
     assert!(!clean_prompt(&f.tab().term.screen));
     assert!(ready.send(Ok(clipboard::PreparedPicture::sample())).is_ok());
     assert!(AppState::advance_submission(f.tab(), now, true));
-    assert_eq!(f.chat().queue.as_ref().unwrap().intent, Intent::Override);
+    // No input line: the force is dropped, and it waits as a held draft (review 12, 2026-12-07).
+    assert_eq!(f.chat().queue.as_ref().unwrap().intent, Intent::Draft);
     assert!(f.writes().is_empty());
 
     f.show(PLAIN_IDLE);
     assert_eq!(blocked(f.tab(), now, Intent::Draft), Some(CHECK));
-    assert_eq!(blocked(f.tab(), now, Intent::Override), None);
-    assert!(AppState::advance_submission(f.tab(), now, true));
+    AppState::advance_submission(f.tab(), now, true);
+    assert!(f.writes().is_empty(), "not before the quiet wait");
+    f.pass(QUIET);
     assert_eq!(f.writes(), [b"\x1bv"]);
     assert!(f.chat().queue.is_none());
 }
@@ -2433,7 +2435,7 @@ fn send_anyway_with_no_input_line_waits_for_it_instead_of_stopping() {
     AppState::chat_send(f.tab(), now, true);
     assert!(f.writes().is_empty(), "nothing is typed without an input line");
     assert_eq!(f.chat().error, None);
-    assert!(f.chat().queue.is_some(), "the draft waits");
+    assert!(f.chat().queue.as_ref().is_some_and(|q| q.intent == Intent::Draft), "waits as a held draft");
 
     // Text on a found input line is still the other refusal.
     f.show(PLAIN_TYPED);
@@ -2473,6 +2475,27 @@ fn a_command_with_lines_goes_as_one_paste_and_a_control_character_is_named() {
     f.send("/skill-name do this\nand this");
     assert!(f.writes().is_empty());
     assert!(f.chat().queue.as_ref().is_some_and(|q| q.intent == Intent::Draft));
+    // Send now on it keeps it held: never pasted into the running turn.
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, true);
+    f.pass(SECOND);
+    assert!(f.writes().is_empty());
+    assert!(f.chat().queue.as_ref().is_some_and(|q| q.intent == Intent::Draft));
+
+    // `/compact` with instructions over several lines still asks first, then goes as one paste.
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    let line = "/compact keep:\nthe plan";
+    f.chat().editor.set(line.into());
+    let now = f.now;
+    let confirm = AppState::prepare_slash(f.tab(), now, line, true);
+    assert!(matches!(confirm, Some(crate::dialogs::Dialog::Confirm { .. })), "the confirmation stays");
+    assert!(f.writes().is_empty());
+    AppState::submit_user_slash(f.tab(), now, line, true);
+    let writes = f.writes();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].starts_with(b"\x1b[200~/compact keep:"));
 
     // A real control character is refused, by name.
     let mut f = Live::new();
@@ -2506,8 +2529,34 @@ fn a_panel_command_opens_the_drawer_and_is_typed_there() {
     let now = f.now;
     assert!(AppState::prepare_slash(f.tab(), now, "/mcp", true).is_none());
     let chat = f.chat();
-    assert!(chat.drawer != crate::view::chat::Drawer::Closed && chat.drawer_focus);
+    assert!(chat.drawer != crate::view::chat::Drawer::Closed && !chat.drawer_focus, "keyboard after the Enter");
     assert_eq!(f.writes(), [b"/mcp".to_vec()], "typed into the terminal through the command gate");
+    // The echo shows: Enter goes (the tick may write, as the drawer does not hold the keyboard
+    // yet), and then the drawer gets the keyboard for the panel.
+    input_holds(&mut f, "/mcp");
+    f.pass(SECOND / 10);
+    f.pass(SECOND / 10);
+    assert_eq!(f.writes(), [b"\r".to_vec()], "the command is entered, not left on the input");
+    f.pass(SECOND / 10);
+    assert!(f.chat().drawer_focus, "the panel gets the keyboard");
     assert!(super::super::commands::opens_panel("/settings") && super::super::commands::opens_panel("/MCP list"));
     assert!(!super::super::commands::opens_panel("/model") && !super::super::commands::opens_panel("/my-skill"));
+}
+
+/// A held draft never goes into another session: a `/resume` in the terminal while it waited.
+#[test]
+fn a_held_draft_is_dropped_when_the_tab_moves_to_another_session() {
+    let mut f = Live::new();
+    f.tab().session = Some("one".into());
+    f.tab().term = Term::empty((100, 40));
+    f.tab().term.feed(b"\x1b[?2004h");
+    f.chat().editor.set("for one".into());
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, true);
+    assert!(f.chat().queue.is_some());
+    f.tab().session = Some("two".into());
+    f.show(PLAIN_IDLE);
+    f.pass(QUIET);
+    assert!(f.writes().is_empty(), "not typed into the other session");
+    assert!(f.chat().queue.is_none() && f.chat().editor.text == "for one", "draft kept");
 }

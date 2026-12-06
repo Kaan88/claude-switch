@@ -393,9 +393,13 @@ impl AppState {
             })
         } else {
             // A command that opens a panel in the terminal is typed there with the drawer open
-            // and the keyboard in it, so its panel can be used (owner, 2026-12-06).
+            // and then the keyboard in it, so its panel can be used (owner, 2026-12-06).
+            // The keyboard follows once its Enter went (`Chat::focus_after_command`): while the
+            // drawer has it, the gate writes nothing and the Enter would be held back.
             if tab.stream.is_none() && commands::opens_panel(line) {
                 chat.open_drawer();
+                chat.drawer_focus = false;
+                chat.focus_after_command = true;
             }
             Self::submit_user_slash(tab, now, line, from_editor);
             None
