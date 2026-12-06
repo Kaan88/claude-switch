@@ -327,8 +327,7 @@ impl AppState {
             super::welcome::Welcome::read(chat, &pane.cwd, banner.as_ref(), &self.win_file.chat_pins).draw(
                 p,
                 pal,
-                l.greeting,
-                l.starts,
+                (l.greeting, l.starts),
                 hover,
                 &mut self.hits,
                 stream,

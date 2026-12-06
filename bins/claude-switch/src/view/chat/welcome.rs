@@ -99,13 +99,13 @@ impl Welcome {
         Self { name, facts, starts }
     }
 
-    /// The greeting in `area` (the room over the message box) and the starts in `row` under it.
+    /// The greeting in `area` (the room over the message box) and the starts in `row` under it,
+    /// given as `(area, row)`.
     pub(super) fn draw(
         &self,
         p: &mut Painter,
         pal: &Palette,
-        area: Rect,
-        row: Rect,
+        (area, row): (Rect, Rect),
         hover: Option<Target>,
         hits: &mut Vec<(Rect, Target)>,
         stream: bool,
