@@ -704,6 +704,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 }
                 (SET_EMBEDDED, Value::Bool(b)) => st.config.embedded_terminal = b,
                 (SET_CLASSIC_VIEW, Value::Bool(b)) => st.config.classic_terminal_view = b,
+                (claude_code::SET_KEEP_SHELLS, Value::Bool(b)) => st.config.keep_background_shells = b,
                 (SET_TRIM_IDLE, Value::Bool(b)) => st.config.idle_tabs.trim = b,
                 (SET_SLEEP_IDLE, Value::Choice(i)) => {
                     if let Some(&minutes) = sleep_choices(st).0.get(i) {
@@ -818,6 +819,19 @@ mod tests {
         st.info = None;
         st.tell_handover_scale();
         assert!(st.info.is_none(), "nothing to tell");
+    }
+
+    #[test]
+    fn the_background_shell_row_is_on_the_claude_code_page_and_saves_in_the_config() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        assert!(st.config.keep_background_shells);
+        let rows = claude_code::rows(&st);
+        assert!(rows.iter().any(|r| r.id() == Some(claude_code::SET_KEEP_SHELLS)));
+        assert!(!claude_code::owns(claude_code::SET_KEEP_SHELLS), "it is Switch's own, not a Claude Code setting");
+        settings_outcome(&mut st, Outcome::Changed { id: claude_code::SET_KEEP_SHELLS, value: Value::Bool(false) });
+        assert!(!st.config.keep_background_shells);
+        settings_outcome(&mut st, Outcome::Changed { id: claude_code::SET_KEEP_SHELLS, value: Value::Bool(true) });
+        assert!(st.config.keep_background_shells);
     }
 
     #[test]
@@ -1025,6 +1039,7 @@ mod tests {
                 claude_code::SET_CHROME,
                 claude_code::SET_COMPACT,
                 claude_code::SET_VERBOSE,
+                claude_code::SET_KEEP_SHELLS,
             ],
             &advanced,
             &status,

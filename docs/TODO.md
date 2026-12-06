@@ -144,6 +144,13 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05; done on
+  `feat/bg-shell-reap`): Settings > Claude Code > "Keep background commands running", on by default
+  (`keepBackgroundShells`). While on, every session Switch starts (new, resume, copy, branch, the
+  terminal and JSON tabs, handovers, external terminals) has `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1`
+  in its environment (`launch::session_launch`); a running tab keeps what it started with. Nothing is
+  written to an account's `settings.json`.
+
 - **Welcome screen on first start** (owner, 2026-12-06; done on `ux/accounts`): `welcome.rs`, shown
   by itself once (`welcomeSeen`; a config from before counts as seen), again from About and the "⋯"
   menu. Step 1: Claude Code's CLI found or the install line to copy, the accounts and whether each is
@@ -2053,12 +2060,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   the transcript the same way first), then treat the copy as the same session: keep its title,
   star and pin, hide or archive the original with a link to the copy, and never offer the original
   again under the old account. Check what changed that made the prompt start appearing.
-- **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05, urgent): Claude Code
-  kills idle sessions' background commands when the machine is low on memory (seen killing a
-  release watch); it is turned off only by `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` in the
-  CLI's environment. Switch does not expose it. Add a setting (on by default: do not reap) that
-  starts every tab with it set, and show it next to the other Claude Code settings. Until then it is
-  set by hand in each account's `settings.json` `env` (2026-12-05); check that this takes effect.
+
 
 
 - **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05): a "hand over and open" for them,

@@ -605,9 +605,13 @@ mod tests {
         assert!(same(Path::new(memory), &roots.primary_cli_dir()), "{memory}");
         assert!(same(Path::new(&launch.env["CLAUDE_CONFIG_DIR"]), &work.cli_dir));
 
-        // The first account's handover is told nothing.
+        // The first account's handover gets only what every new session gets.
         let first = config.accounts.iter().find(|a| a.primary).unwrap().slug.clone();
-        assert!(prepared(&first).launch.env.is_empty());
+        assert_eq!(
+            prepared(&first).launch.env,
+            launch::new_session(&roots, &config, &first, App::Cli, &folder).unwrap().env
+        );
+        assert!(!prepared(&first).launch.env.contains_key(MEMORY_VAR));
 
         // Without a native claude.exe nothing is prepared.
         let names = ("Source".to_owned(), "Source · continued");
