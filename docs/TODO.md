@@ -145,6 +145,7 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
   done 2026-12-07, `crates/core/src/helpers.rs`, `bins/claude-switch/src/helpers_offer.rs`): Claude
   (Haiku, on the account that owns the session) writes handovers and search summaries unless the
@@ -2162,14 +2163,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   `ENABLE_TOOL_SEARCH` does not defer them (the other 34 are already names only). Off loses
   artifact publishing in that tab; find the narrowest supported way (`--disallowedTools` for those
   tools, or the connector setting) and check it with one logged run.
-
-- **Fable review of `ae42cab3..main`, promised and not run** (owner, 2026-12-04: later): one review aimed at what no
-  Fable review saw: the fix commits made after the first reviews of fu-updates, fu-json, fu-chat,
-  s-handover and s-chat (the folder link's "explore" verb among them), the row menu's account and
-  highlight fix (6ddc9fb2), the queue hint's `dim_input` change on compat-336, live-checks
-  (`limit::TEXT`, `redact.py`, tests), the recorder lock file, the orphan test's wait, and the version
-  commit and changelog. A local build is at `D:\cs-target\exe-0.1.16\claude-switch.exe`. The rule for
-  every later release is in "State".
 
 - **Summarize for search by meaning should run in the background** (owner's screenshot,
   2026-12-04): the "Asking the model..." dialog stays over the window while the summaries are made
