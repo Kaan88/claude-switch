@@ -183,9 +183,28 @@ fn native_on_path(program: &Path, path: &OsString) -> io::Result<PathBuf> {
     } else {
         None
     };
-    found.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "A native .exe is required; batch shims are not supported")
-    })
+    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, not_native_text(program)))
+}
+
+/// Why a program cannot be started: for Claude Code with the way to install it, otherwise generic.
+fn not_native_text(program: &Path) -> &'static str {
+    if program.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("claude")) {
+        "Claude Code was not found. Switch needs the native claude.exe; npm and batch copies do not count.          Install it in PowerShell with: irm https://claude.ai/install.ps1 | iex"
+    } else {
+        "A native .exe is required; batch shims are not supported"
+    }
+}
+
+#[cfg(test)]
+mod not_native_tests {
+    use super::*;
+
+    #[test]
+    fn only_claude_gets_the_install_text() {
+        assert!(not_native_text(Path::new("claude")).contains("Claude Code was not found"));
+        assert!(not_native_text(Path::new(r"C:in\claude.cmd")).contains("irm https://claude.ai"));
+        assert_eq!(not_native_text(Path::new("pwsh.cmd")), "A native .exe is required; batch shims are not supported");
+    }
 }
 
 /// Configure a command whose executable has already been resolved by the caller.

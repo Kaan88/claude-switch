@@ -5,6 +5,9 @@
 //! It changes nothing of Claude Code: it reads, and writes only Switch's own remembered answer
 //! (and not even that once the window has given up on it, [`Ask::cancel`]).
 
+/// The lookup's answer when no `claude.exe` was found anywhere.
+pub const NOT_FOUND: &str = "no claude.exe was found";
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -128,7 +131,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         let installed = match (known_version, reading) {
             (Some(v), _) => Ok(v),
             (None, Some(handle)) => handle.join().unwrap_or_else(|_| Err("reading it failed".into())),
-            (None, None) => Err("no claude.exe was found".into()),
+            (None, None) => Err(NOT_FOUND.into()),
         };
         // Missing: none on the PATH, none in ~/.local/bin, but the native install's versions
         // folder is there. The offer must come from a list read now: a version may have been

@@ -1,7 +1,7 @@
 //! The right pane: what is known about the selected session, the buttons that open it (or the
 //! line that says where it runs), and the last few messages, read on a worker.
 
-use claude_switch_core::{App, Refusal};
+use claude_switch_core::App;
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::infobar::{InfoBar, Severity, draw_infobar};
 use mdshared_ui::overlay::draw_dialog_button;
@@ -111,8 +111,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         draw_infobar(p, &pal, Rect::new(x, y, w, h), &bar, None);
         y += h + 22.0;
     } else if let Some(r) = st.running_of(&s.id).cloned() {
-        let bar =
-            InfoBar::new(Severity::Warning, "Open elsewhere", Refusal::AlreadyRunning(r).to_string()).closable(false);
+        let bar = InfoBar::new(Severity::Warning, "Open elsewhere", st.already_open_text(&r)).closable(false);
         let h = bar.height(p, w);
         draw_infobar(p, &pal, Rect::new(x, y, w, h), &bar, None);
         y += h + 10.0;

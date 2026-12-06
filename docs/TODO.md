@@ -144,7 +144,17 @@ detects "owner GONE" but does not close the job by itself.
 - **"Not opened: Could not verify that the session is closed in every account"** (done 2026-12-06 on
   `ux/opening`): a refusal names the account and the record or process that failed; an open refused so is tried
   again once after the check settles for about a second off the window's thread and without the lock
-  (`running::settle`), then shows "Check again", which runs the same opening from the start. The safeguard is unchanged: an incomplete check still refuses.
+  (`running::settle`), then shows "Check again", which runs the same opening from the start. The
+  safeguard is unchanged: an incomplete check still refuses.
+- **Handover stopped: "Claude Code did not take /clear"** (owner, 2026-12-06; done on `ux/handover`):
+  the composer's "The command did not appear on the CLI input line" says the gate's 5-second wait
+  for `/clear` to show on the input ran out, so its Enter was never written; a busy screen (a running
+  subagent, a goal's line) is the likely reason, not proven, as no recording of that screen exists.
+  The handover now types `/clear` again, up to 3 times in all, once the gate is done with that line
+  and the input has stayed quiet and empty for 3 seconds (`WITHHELD_NOT_SHOWN`,
+  `in_place::clear_not_shown`); never after an Enter, never while the take-back runs, and a late echo
+  stops it. A stopped card offers Open handover, Show terminal and (when no `/clear` ran)
+  Try again.
 - **Live checks** (done 2026-12-04 on `live-checks`, Claude Code 2.1.335, haiku): `rename_session` sent
   during a turn is answered at once (5 ms; fixture `2.1.335/rename-turn`), so `REPLY_TIME` stands; a
   session at the share root `\\localhost\C$` writes the cwd `\\localhost\C$\` and the folder
@@ -2010,6 +2020,13 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
+  `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
+  (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a
+  command or enter a single slash command without control characters." Claude Code itself accepts a
+  skill or command with multi-line arguments. Send it as typed (newlines as the CLI takes them), and
+  only refuse or clean real control characters, saying which one.
+
 - **Slash commands such as `/mcp` do nothing in Chat** (owner, 2026-12-06): they are shown as text
   instead of working as they do in the terminal.
 - **Manual compact and in-place compact leave the old session behind as a duplicate** (owner,
@@ -2017,14 +2034,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   The same for handovers in general (owner, 2026-12-06): either stop handovers from leaving
   duplicate sessions, or make it easy to prune them (for example a "Clean up duplicates" action in
   the session list that shows what it would delete first).
-- **Handover stopped: "Claude Code did not take /clear"** (owner, 2026-12-06, screenshot): in a Chat
-  tab at 96% context, the handover summary was prepared and saved, then "Starting a fresh session"
-  stopped; the composer also showed "The command did not appear on the CLI input line". A goal was
-  active and a background subagent was still running, and a second "Compact and open" dialog was
-  open at the same time. Find out why `/clear` was not taken (busy turn, the running subagent, the
-  open dialog, or the screen check misreading the input line) and make the step wait or retry
-  instead of stopping.
-
 - **Hard to grasp for a new user, workers most of all** (owner, 2026-12-06): too many ideas at once
   (accounts, tabs, rollover, goals, Chat, side panel, MCP settings), and workers confuse even the
   owner. Workers are no longer OpenCode: Switch uses the claude-workers MCP server
@@ -2034,8 +2043,8 @@ as the second account, Windows Terminal, the desktop hand-over.
   workers and goals hidden until switched on); a Workers page with one row per worker showing its
   engine, the account or key it bills, model and effort, with a Test button and readable names;
   a default effort per worker, always shown; a short "How Switch works" page from Settings.
-  The Settings row "Account the bridge's workers use" becomes "Account for Claude workers" and says
-  that GPT, OpenCode and API-key workers ignore it. When claude-workers is not installed (or the
+  (The Settings row for the workers' account was renamed "Account for Claude workers" with that hint on
+  ux/dead-ends.) When claude-workers is not installed (or the
   OpenCode or Codex CLI a worker needs is missing), the Workers page says so and gives directions
   to install it, instead of empty rows or a failure later. The same for every outside piece Switch
   leans on: Claude Code CLI, Claude desktop app, OpenCode (tabs, handover in OpenCode, summarizer

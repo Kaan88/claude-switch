@@ -252,17 +252,17 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::AlreadyRunning(r) => write!(
                 f,
-                "This session is already open in {} (account {}, process {}). Close it there first.",
+                "This session is already open in {}. Close it there first.",
                 match r.app {
                     App::Cli => "a terminal",
                     App::Desktop => "the desktop app",
-                },
-                r.account,
-                r.pid
+                }
             ),
             Refusal::NoSuchAccount(s) => write!(f, "There is no account \"{s}\"."),
             Refusal::NoSuchSession(s) => write!(f, "There is no session {s}."),
-            Refusal::NotLoggedIn(s) => write!(f, "The account \"{s}\" is not signed in to the CLI yet."),
+            Refusal::NotLoggedIn(s) => {
+                write!(f, "\"{s}\" is not signed in to Claude Code yet. Sign in once, then open the session again.")
+            }
             Refusal::NoDesktopApp => write!(f, "The Claude desktop app was not found on this computer."),
             Refusal::UnverifiedDesktopApp => {
                 write!(f, "The Claude desktop app was found, but its installation could not be verified.")
@@ -282,7 +282,7 @@ impl std::error::Error for Refusal {}
 pub enum WorkersUse {
     /// The account of the session that started the job (the bridge's behaviour without a setting).
     Same,
-    /// The other account than that session's; with more than two accounts, the next one in order.
+    /// The next account after that session's, in order, wrapping round to the first.
     Other,
     /// Always this account (its slug).
     Account(String),

@@ -637,6 +637,38 @@ fn compact_and_clear_only_write_after_confirmation() {
 mod redesign;
 mod review;
 
+/// The installer ships only Switch: without the `switch-handover` plugin the Handover chip
+/// opens Switch's own dialog rather than typing a skill Claude Code does not have.
+#[test]
+fn the_handover_chip_needs_the_plugin_or_opens_switchs_dialog() {
+    let mut app = demo();
+    assert!(app.handover_plugin_ready(), "the demo has no CLI to ask");
+    let scratch = crate::testing::Scratch::created("cs-chip-plugin");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let plugins = roots.primary_cli_dir().join("plugins");
+    app.source = crate::source::Source::Real(roots);
+    app.tabs.shown_mut().unwrap().account = None; // The primary account's Claude Code.
+    assert!(!app.handover_plugin_ready());
+    assert!(app.handover_chip_dialog(), "missing: the chip is Switch's dialog");
+    assert!(app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.writes.is_empty(), "nothing typed");
+    assert!(app.dialog.is_some() || app.info.is_some(), "the dialog, or why it cannot open");
+    app.dialog = None;
+    let install = plugins.join("cache/claude-switch/switch-handover/1.0");
+    std::fs::create_dir_all(install.join("skills/switch-compact")).unwrap();
+    std::fs::write(
+        install.join("skills/switch-compact/SKILL.md"),
+        "---
+name: switch-compact
+---
+",
+    )
+    .unwrap();
+    let data = serde_json::json!({"plugins": {"switch-handover@claude-switch": [{"installPath": install}]}});
+    std::fs::write(plugins.join("installed_plugins.json"), data.to_string()).unwrap();
+    assert!(app.handover_plugin_ready(), "installed: the chip types its skill");
+    assert!(!app.handover_chip_dialog() && app.dialog.is_none());
+}
+
 /// Settings › Chat: the Compact chip runs Switch's handover by default, through the same command
 /// as "Compact and open…" (the handover dialog for the shown tab); with "Claude Code /compact" it
 /// is the CLI's `/compact` with its confirmation, as before.

@@ -121,7 +121,7 @@ fn a_session_running_anywhere_is_refused() {
         }
     }
     let text = Refusal::AlreadyRunning(running[0].clone()).to_string();
-    assert!(text.contains("the desktop app") && text.contains("42"));
+    assert!(text.contains("the desktop app") && !text.contains("42"));
 }
 
 #[test]

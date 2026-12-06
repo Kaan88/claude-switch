@@ -28,7 +28,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let base = cc.typed_base.clone().unwrap_or_else(|| st.config.updates.base.clone());
     let installed = cc.installed.as_ref().map_or_else(|| "not read".to_owned(), ToString::to_string);
     let newest = cc.newest().map_or_else(|| "not known".to_owned(), ToString::to_string);
-    let found = format!("Installed {installed} · newest checked {newest}");
+    let found = format!("Installed {installed} · newest tested {newest}");
     let mut found = Row::choice(FOUND, "At this start", &[found.as_str()], 0);
     if let Some(outcome) = &cc.outcome {
         found = found.help(outcome.clone());
@@ -50,8 +50,8 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     }
     rows.extend([
         Row::header("Claude Code at startup"),
-        Row::toggle(SET_AT_START, "Update to the newest checked version", st.config.updates.claude_code)
-            .help("Before the tabs open; never a downgrade."),
+        Row::toggle(SET_AT_START, "Update Claude Code to the newest tested version", st.config.updates.claude_code)
+            .help("Tested with this Switch version. Done before the tabs open; never a downgrade."),
         found,
         Row::header("Where updates are looked up"),
         Row::text(SET_BASE, "Address", base)

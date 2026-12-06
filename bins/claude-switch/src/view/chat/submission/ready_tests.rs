@@ -2332,3 +2332,86 @@ fn the_users_own_clear_is_never_held_by_a_handovers_guard() {
     assert_eq!(f.writes(), [b"\r".to_vec()], "entered: it is the user's");
     assert_eq!(f.chat().clear_withheld, None);
 }
+
+/// TODO "Handover stopped: Claude Code did not take /clear": through the real gate, a `/clear`
+/// that never shows on the input is withheld as "not shown" with no Enter written; the job waits
+/// for a quiet, empty input and then types it again; text on the input meanwhile stops it.
+#[test]
+fn a_clear_that_never_shows_is_typed_again_only_on_a_quiet_empty_input() {
+    use crate::handover_in_place::Stage;
+    let scratch = crate::testing::Scratch::created("cs-clear-not-shown");
+    let file = scratch.join("old.jsonl");
+    std::fs::write(&file, "{}\n").unwrap();
+    let start = |f: &mut Live| {
+        f.show(PLAIN_IDLE);
+        f.pass(SECOND);
+        let token = handover_job(f, Stage::Follow);
+        job_clear(f, token, &file);
+        assert_eq!(f.writes(), [b"/clear".to_vec()]);
+        // The input never shows it: the echo's wait runs out, and nothing is entered.
+        let mut writes = Vec::new();
+        for _ in 0..8 {
+            input_holds(f, "");
+            f.pass(SECOND);
+            writes.extend(f.writes());
+        }
+        assert!(!writes.iter().any(|w| w == b"\r"), "{writes:?}");
+        writes
+    };
+
+    let mut f = Live::new();
+    start(&mut f);
+    assert!(f.chat().job_clear.is_none());
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_SHOWN));
+    let now = f.now;
+    f.app.in_place_tick(now);
+    assert_eq!(f.tab().in_place.as_ref().map(|j| j.stage), Some(Stage::Follow), "waits a moment first");
+    assert!(f.writes().is_empty());
+    input_holds(&mut f, "");
+    f.chat().last_output = Some(f.now - QUIET);
+    f.now += crate::view::chat::in_place::CLEAR_SETTLE;
+    let now = f.now;
+    f.app.in_place_tick(now);
+    let job = f.tab().in_place.as_ref().unwrap();
+    assert_eq!((job.stage, job.seen.clear_tries), (Stage::Clear, 1), "typed again from the Clear step");
+
+    // A late echo of the first /clear while it waits: never typed over, the job stops.
+    let mut f = Live::new();
+    start(&mut f);
+    let now = f.now;
+    f.app.in_place_tick(now);
+    input_holds(&mut f, "/clear");
+    f.chat().last_output = Some(f.now - QUIET);
+    f.now += crate::view::chat::in_place::CLEAR_SETTLE;
+    let now = f.now;
+    f.app.in_place_tick(now);
+    assert!(f.tab().in_place.is_none());
+    assert!(f.writes().is_empty(), "nothing typed over it");
+}
+
+/// Only a `/clear` the gate is done with cleanly stays "not shown"; anything else on the input
+/// after it is "did not take" (the job stops).
+#[test]
+fn a_clear_not_shown_is_final_once_not_taken_back_cleanly() {
+    let mut f = Live::new();
+    f.chat().job_clear = Some(crate::view::chat::JobClear {
+        guard: crate::view::chat::ClearGuard { job: 1, basis: None },
+        typed: f.now,
+        enter_failed: false,
+        entered: false,
+    });
+    f.chat().clear_withheld = Some(WITHHELD_NOT_SHOWN);
+    f.chat().staging.result = Some(CommandResult::Left);
+    assert!(settle_job_clear(f.tab()));
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_TAKEN));
+    f.chat().job_clear = Some(crate::view::chat::JobClear {
+        guard: crate::view::chat::ClearGuard { job: 1, basis: None },
+        typed: f.now,
+        enter_failed: false,
+        entered: false,
+    });
+    f.chat().clear_withheld = Some(WITHHELD_NOT_SHOWN);
+    f.chat().staging.result = Some(CommandResult::Withdrawn);
+    assert!(settle_job_clear(f.tab()));
+    assert_eq!(f.chat().clear_withheld, Some(WITHHELD_NOT_SHOWN));
+}

@@ -77,15 +77,28 @@ fn reset(limit: &Limit, now: u64) -> String {
     reset_at(limit.reset, (now / 1000) as i64, crate::local_clock::at)
 }
 
+/// What went wrong with a usage reading, in plain words and what to do.
+fn plain(err: Error) -> &'static str {
+    match err {
+        Error::NoFile | Error::NotLoggedIn => "Not signed in",
+        Error::Expired => "Login expired. Open a session in this account to refresh it.",
+        Error::Network => "Could not reach Anthropic. Check the connection and try again.",
+        Error::Http(401 | 403) => {
+            "Anthropic did not accept the login. Open a session in this account to sign in again."
+        }
+        Error::Http(429) => "Too many requests. Try again in a few minutes.",
+        Error::Http(500..=599) => "Anthropic's server had a problem. Try again later.",
+        Error::Http(_) | Error::NotUnderstood => "Usage could not be read. Try again later.",
+        Error::SettingsBusy => "Usage settings are busy. Try again.",
+        Error::SettingsUnavailable => "Usage is off in Settings.",
+    }
+}
+
 fn state(reading: Option<&Reading>, attempt: Option<&Attempt>, signed_in: Option<bool>, now: u64) -> String {
     let info = if attempt.is_some_and(|a| a.busy) {
         "Reading usage…".into()
     } else if let Some(err) = attempt.and_then(Attempt::error) {
-        match err {
-            Error::NoFile | Error::NotLoggedIn => "Not signed in".into(),
-            Error::Expired => "Open a session to refresh".into(),
-            err => format!("Could not read usage ({err})"),
-        }
+        plain(err).into()
     } else if reading.is_some_and(|r| r.limits.is_empty()) {
         "No limits reported".into()
     } else if reading.is_none() && signed_in == Some(false) {
@@ -160,6 +173,16 @@ impl AccountUsage<'_> {
     }
 }
 
+/// The usage popup's heading: whose figures they are, and the plan.
+fn popup_title(account: Option<&str>, plan: &str) -> String {
+    account.map_or_else(|| plan.to_owned(), |name| format!("{name} · {plan}"))
+}
+
+/// The popup's action: it opens the handover dialog for the shown tab, to continue as `name`.
+fn switch_label(name: &str) -> String {
+    format!("Hand over to {name}…")
+}
+
 fn missing_session(reading: Option<&Reading>) -> bool {
     reading.is_some_and(|r| !r.limits.iter().any(|l| l.slot == Slot::Session))
 }
@@ -219,9 +242,13 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
     let limits = reading.map_or(&[][..], |r| r.limits.as_slice());
     let status = st.statuses.get(slug);
     let plan = status.and_then(|s| s.plan.as_deref()).unwrap_or("Plan unavailable");
+    // The figures are this account's (the header's), which may not be the shown tab's: name it.
+    let owner = st.config.accounts.iter().find(|a| &a.slug == slug).map(|a| a.name.as_str());
+    let plan = popup_title(owner, plan);
+    let plan = plan.as_str();
     let can_refresh = !st.source.is_demo() && st.usage.can_refresh(slug, now);
     let clock = now_ms();
-    let switch = st.usage_switch_account(clock).map(|a| format!("Open this session as {}", a.name));
+    let switch = st.usage_switch_account(clock).map(|a| switch_label(&a.name));
     let extra = if switch.is_some() { 36.0 } else { 0.0 };
     let rows = breakdown(reading);
     let missing = missing_session(reading);
@@ -246,7 +273,7 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
     }
     for (i, limit) in limits.iter().enumerate() {
         let y = view.y + (i + usize::from(missing)) as f32 * ROW + ROW / 2.0 - scroll;
-        let description = format!("{:.0}% left · {}", 100.0 - limit.used, reset(limit, clock));
+        let description = format!("{:.0}% used · {}", limit.used, reset(limit, clock));
         p.text(Face::Ui, 12.0, x, y, &limit.label, pal.text, 132.0);
         p.text(
             Face::Ui,
@@ -298,6 +325,13 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_popup_names_whose_figures_and_the_handover_it_opens() {
+        assert_eq!(popup_title(Some("Work"), "Max"), "Work · Max");
+        assert_eq!(popup_title(None, "Max"), "Max");
+        assert_eq!(switch_label("Home"), "Hand over to Home…");
+    }
 
     #[test]
     fn most_used_model_is_third_and_missing_limits_do_not_make_placeholders() {
@@ -356,7 +390,7 @@ mod tests {
         let reading = Reading { read_at: 0, limits: vec![], breakdown: vec![] };
         assert_eq!(
             state(Some(&reading), Some(&attempt), Some(true), 180_000),
-            "Read 3 min ago · Open a session to refresh"
+            "Read 3 min ago · Login expired. Open a session in this account to refresh it."
         );
     }
 }

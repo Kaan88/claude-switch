@@ -23,6 +23,10 @@ use std::time::Instant;
 pub const COMMAND: u32 = 913;
 pub const LABEL: &str = "Compact and open…";
 const MODEL: u32 = 10;
+/// Said in the handover window when OpenCode, which writes the summary, is not installed.
+/// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
+pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
+pub(crate) const NO_OPENCODE: &str = "The handover summary is written by OpenCode, which was not found. Install it from opencode.ai and press Refresh models, or set OPENCODE_EXE to its full path. Switch's other features work without it.";
 const ACCOUNT: u32 = 11;
 const REFRESH: u32 = 12;
 pub(crate) const EDITOR: u32 = 13;
@@ -459,6 +463,19 @@ impl Compact {
         self.message.as_ref().map(|(text, _)| text.as_str())
     }
 
+    /// Why "Make handover" cannot run now, said in the dialog beside the disabled button. `None`
+    /// while the window still reads OpenCode's models, and once a model can be chosen.
+    pub(crate) fn make_blocked(&self) -> Option<&'static str> {
+        if self.job.is_some() || !self.models.is_empty() {
+            return None;
+        }
+        Some(if self.program.is_none() {
+            NO_OPENCODE
+        } else {
+            "OpenCode lists no models. Sign in to a provider in OpenCode (run \"opencode auth login\" in a terminal), then press Refresh models."
+        })
+    }
+
     fn error(&mut self, text: String) {
         self.message = Some((text, true));
     }
@@ -469,10 +486,11 @@ impl Compact {
         }
         let program = match runner::opencode() {
             Ok(program) => program,
-            Err(e) => {
+            Err(_) => {
+                // Said in the window's body beside the disabled button (`make_blocked`).
                 self.program = None;
                 self.models.clear();
-                self.error(e);
+                self.message = None;
                 return;
             }
         };
@@ -714,14 +732,6 @@ impl Compact {
         Ok(())
     }
 
-    /// After a handover that started a new session: the original, if the box was ticked.
-    fn delete_original_now(&self, st: &mut AppState, now: Instant) {
-        if self.delete_original {
-            let result = st.delete_session(&self.session.id);
-            st.report_delete(now, &self.name, result, Some("The handover session started."));
-        }
-    }
-
     /// The handover as the first prompt of a new OpenCode tab in the session's folder, kept as
     /// for a Claude handover (the long-text rule names that file).
     fn open_in_opencode(&mut self, st: &mut AppState) -> Result<(), String> {
@@ -739,7 +749,11 @@ impl Compact {
             Source::Demo => PathBuf::from("demo-handover.md"),
         };
         st.continue_in_opencode(&self.session, &self.preview.text, &saved)?;
-        self.delete_original_now(st, Instant::now());
+        // Never deleted here: Switch cannot check that OpenCode took the handover (the Claude
+        // paths delete only after such a check), so the box does not apply to In OpenCode.
+        if self.delete_original {
+            st.toast(OPENCODE_KEEPS.into(), Instant::now());
+        }
         Ok(())
     }
 
@@ -897,7 +911,8 @@ impl Compact {
                 self.new_name.handle_key(k, mods, text, true);
             }
         } else if *k == KeyName::Enter && mods.ctrl && self.phase == Phase::Setup {
-            return Some(OK);
+            // As the button: nothing while it is disabled (`make_blocked`).
+            return (self.make_blocked().is_none() && self.job.is_none()).then_some(OK);
         } else if self.phase == Phase::Preview || (self.phase == Phase::Setup && self.job.is_none()) {
             self.editor().key(k, mods, text);
         }

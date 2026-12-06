@@ -483,6 +483,15 @@ impl AppState {
         claude_switch_core::account(&self.config, slug).map_or_else(|_| slug.to_string(), |a| a.name.clone())
     }
 
+    /// Why a session cannot be opened: it runs elsewhere, said with the account's name.
+    pub fn already_open_text(&self, r: &claude_switch_core::Running) -> String {
+        let app = match r.app {
+            claude_switch_core::App::Cli => "a terminal",
+            claude_switch_core::App::Desktop => "the desktop app",
+        };
+        format!("This session is already open in {app} as {}. Close it there first.", self.account_name(&r.account))
+    }
+
     pub fn account_color(&self, slug: &str) -> [u8; 3] {
         claude_switch_core::account(&self.config, slug).map_or(self.pal().muted, |a| a.color)
     }

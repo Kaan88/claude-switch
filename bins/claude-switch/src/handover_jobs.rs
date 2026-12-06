@@ -332,6 +332,22 @@ impl AppState {
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
+    /// What a handover wants done before a restart, in a sentence; None when nothing.
+    pub(crate) fn handover_restart_blocker(&self) -> Option<&'static str> {
+        let jobs = &self.compact.jobs.list;
+        if jobs.iter().any(|j| j.state == State::Writing) {
+            Some("A handover is still being written.")
+        } else if jobs.iter().any(|j| matches!(j.state, State::Finished | State::Ready))
+            || matches!(&self.dialog, Some(Dialog::Compact(c)) if c.parkable())
+        {
+            Some("A written handover has not been opened; open or dismiss it first.")
+        } else if !self.in_place_close_notes(None).is_empty() {
+            Some("A handover in a tab is not finished; finish or close it first.")
+        } else {
+            None
+        }
+    }
+
     /// Cancels every background worker for the window's exit. True while any still runs.
     pub(crate) fn cancel_background_handovers(&mut self) {
         for job in &mut self.compact.jobs.list {
