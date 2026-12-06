@@ -2004,6 +2004,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   - Automatic handovers follow the same order (the chosen writer, else Claude); if both fail they
     stop as today. Handover safety rules unchanged (summary saved before /clear, review step).
   - **Missing pieces:** when claude-workers is not installed (or the OpenCode or Codex CLI a worker needs is missing), the Workers page says so and gives directions to install it, instead of empty rows or a failure later.
+  - **Setup directions** (claude-workers session, 2026-12-06; once its release is pushed): point to claude-workers (README and `docs/configuration.md`); on Windows recommend the installer `claude-workers-setup-<ver>.exe` (app plus bridge), elsewhere `setup.sh` then `node workers.mjs add`; never name Workers Studio or model-gateway as the app's home. GPT workers with `"network": true` can push and post even in read-only jobs: say so where Switch hands them work.
 - **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view, with the
   same key as the terminal's find bar (Ctrl+Shift+F, `termfind`): next and previous, matches
   highlighted and scrolled into view. Today Ctrl+Shift+F finds only in the terminal view (and in
