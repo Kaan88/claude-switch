@@ -81,7 +81,7 @@ fn reset(limit: &Limit, now: u64) -> String {
 fn plain(err: Error) -> &'static str {
     match err {
         Error::NoFile | Error::NotLoggedIn => "Not signed in",
-        Error::Expired => "Login expired. Open a session in this account to sign in again.",
+        Error::Expired => "Login expired. Open a session in this account to refresh it.",
         Error::Network => "Could not reach Anthropic. Check the connection and try again.",
         Error::Http(401 | 403) => {
             "Anthropic did not accept the login. Open a session in this account to sign in again."
@@ -369,7 +369,7 @@ mod tests {
         let reading = Reading { read_at: 0, limits: vec![], breakdown: vec![] };
         assert_eq!(
             state(Some(&reading), Some(&attempt), Some(true), 180_000),
-            "Read 3 min ago · Login expired. Open a session in this account to sign in again."
+            "Read 3 min ago · Login expired. Open a session in this account to refresh it."
         );
     }
 }

@@ -373,8 +373,14 @@ impl AppState {
         }
         let why = if self.restore.restoring() {
             "Your tabs are still opening."
-        } else if self.cc_update.holds() || self.cc_update.repairing() {
+        } else if self.cc_update.changes_program() {
             "Claude Code is being updated."
+        } else if self.cc_update.holds() {
+            if self.cc_update.looking() {
+                "Claude Code is still being checked."
+            } else {
+                "Close this dialog first; a Claude Code update is waiting."
+            }
         } else if self.desktop_job.is_some() {
             "The desktop app is still starting."
         } else if self.naming_job.is_some() {
@@ -385,7 +391,9 @@ impl AppState {
             "OpenCode is still being checked."
         } else if self.workers.cancel_pending() {
             "A worker is still being stopped."
-        } else if self.handover_close_note().is_some() || !self.compact.retiring.is_empty() {
+        } else if let Some(why) = self.handover_restart_blocker() {
+            why
+        } else if !self.compact.retiring.is_empty() {
             "A handover is still finishing its background work."
         } else if self.compact_dialog_working() {
             // The restart skips `cancel_compact_work`: wait for a Compact dialog's job.
@@ -709,6 +717,12 @@ mod tests {
         .unwrap();
         state.compact.retiring.push(job);
         assert!(state.switch_restart_allowed().unwrap_err().contains("background work"));
+        state.compact.retiring.clear();
+        assert_eq!(state.restart_busy(), None);
+        state.branch_jobs = 1;
+        assert_eq!(state.restart_busy().as_deref(), Some("A branch is still being made."));
+        let why = state.switch_restart_allowed().unwrap_err();
+        assert_eq!(why, "A branch is still being made. Restart to update when it is done.");
     }
 
     #[test]

@@ -134,6 +134,7 @@ impl Pending {
                 | Pending::OpenJson { .. }
                 | Pending::Copy { delete: false, .. }
                 | Pending::RestoreTab
+                | Pending::SignIn { .. }
                 | Pending::SwitchTerminal { .. }
         )
     }

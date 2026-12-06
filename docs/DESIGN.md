@@ -262,7 +262,7 @@ files (only numeric `<pid>.json` is read); entrypoints seen are `cli`, `sdk-cli`
 **Show usage** (Settings → Usage, on by default) controls both the figures and the credential read.
 On demand, a worker reads only `claudeAiOauth.accessToken` and `expiresAt` from each account's
 CLI `.credentials.json`. Claude Switch never refreshes, writes or deletes credentials. Expired
-tokens are never sent; the window keeps any previous figures and says “Login expired. Open a session in this account to sign in again.”
+tokens are never sent; the window keeps any previous figures and says “Login expired. Open a session in this account to refresh it.”
 
 WinHTTP sends the token as a bearer header only to `https://api.anthropic.com/api/oauth/usage`,
 with normal Windows TLS certificate validation, no proxy, no redirects, and a 10-second request

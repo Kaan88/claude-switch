@@ -172,7 +172,7 @@ impl AppState {
                 self.workers.select_asked(&job);
                 if !self.tabs.activate(crate::tabs::WORKERS) {
                     let off =
-                        "The Workers tab appears once the bridge has started a job; there is nothing to show yet.";
+                        "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";
                     self.toast(off.into(), std::time::Instant::now());
                 }
             }
