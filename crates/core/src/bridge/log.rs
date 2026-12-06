@@ -3,7 +3,7 @@
 //! and backs up to whole records. Each read decodes at most [`STEP`] bytes, a line longer than
 //! [`MAX_LINE`] is skipped, and at most [`KEEP`] entries are kept.
 //!
-//! An OpenCode worker writes `opencode run --format json` events:
+//! A worker run by OpenCode writes `opencode run --format json` events:
 //! `{type: "text"|"reasoning"|"tool_use"|"step_start"|"step_finish"|"error", part: {...}}`, a tool
 //! call's `part` carrying `tool` and `state: {status, title, input}`. A Claude Code worker writes
 //! `claude -p --output-format stream-json` messages: `system` (`init`, `api_retry`), `assistant`

@@ -1,5 +1,5 @@
 //! The tab strip under the top bar: the fixed "Sessions" tab, the fixed "Workers" tab while the
-//! OpenCode bridge's state folder exists, then one tab a terminal. The model ([`Tabs`]: open,
+//! workers bridge's state folder exists, then one tab a terminal. The model ([`Tabs`]: open,
 //! close, switch, which tab holds a session, titles) and the strip's drawing, with the toolkit's
 //! `chrome::draw_tab` moved down under the title row. The strip is hidden while there is neither
 //! a terminal tab nor the Workers tab.

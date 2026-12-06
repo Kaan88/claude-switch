@@ -1,4 +1,4 @@
-//! The OpenCode bridge's jobs (`claude-workers`, installed at
+//! The workers bridge's jobs (`claude-workers`, installed at
 //! `~/.claude/mcp-servers/workers`), read from the state folder its server instances share:
 //! `%TEMP%\claude-workers`. Each job has `<id>.json`, its state, which the bridge replaces whole
 //! (a temporary file renamed over it), and `<id>.jsonl`, the worker's raw event stream, which only

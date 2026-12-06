@@ -140,9 +140,13 @@ impl Card {
 
     pub fn mcp(task: &McpTask, running: bool) -> Self {
         let mut fields = Vec::new();
+        // A call that names no effort runs at its worker's default, shown by name.
+        let effort = task
+            .worker_call
+            .as_ref()
+            .and_then(|c| crate::workers_page::job_effort(c.effort.as_deref(), c.worker.as_deref()));
         if let Some(call) = &task.worker_call {
-            fields
-                .extend([call.worker.as_deref(), call.effort.as_deref(), call.label.as_deref()].into_iter().flatten());
+            fields.extend([call.worker.as_deref(), effort.as_deref(), call.label.as_deref()].into_iter().flatten());
         }
         fields.extend(["MCP task", &task.id]);
         let mut detail = fields.join(" · ");
@@ -290,5 +294,18 @@ mod tests {
         assert_eq!(order.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [2, 0, 1].map(Entry::Agent));
         assert_eq!(order[1].1.status.word, "Waiting");
         assert!(order[1].1.has_timer(), "a waiting agent still counts its time");
+    }
+
+    #[test]
+    fn an_agent_card_shows_the_effort_its_records_gave() {
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        let mut info = Subagent { id: "a1".into(), ..Subagent::default() };
+        info.model = Some("opus-5-5".into());
+        info.effort = Some("xhigh".into());
+        model.agents = vec![info, Subagent { id: "a2".into(), ..Subagent::default() }];
+        let cards = entries(&model);
+        let detail = |id: usize| cards.iter().find(|(e, _)| *e == Entry::Agent(id)).unwrap().1.detail.clone();
+        assert!(detail(0).starts_with("opus-5-5 · xhigh · "), "{}", detail(0));
+        assert!(!detail(1).contains("xhigh"));
     }
 }

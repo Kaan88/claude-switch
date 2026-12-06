@@ -1,4 +1,4 @@
-//! The Workers tab: the OpenCode bridge's jobs, live from its state folder
+//! The Workers tab: the jobs of the workers bridge (claude-workers), live from its state folder
 //! (`claude_switch_core::bridge`), beside Sessions while that folder exists. On the left the jobs
 //! (pending first), on the right the selected job's facts, Cancel, and its output streamed from the
 //! tail of its event log. Reads happen off the window's thread, once a second while the tab shows.
@@ -595,6 +595,7 @@ impl AppState {
         if let Some(roots) = self.source.roots().cloned() {
             self.workers = WorkersTab::new(bridge::folder());
             self.workers.notes = claude_switch_core::helpers::workers_notes(&pieces(&roots));
+            crate::workers_page::remember(crate::workers_page::read(&roots));
         }
         self.check_workers_folder();
         self.poll_workers();

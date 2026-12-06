@@ -145,6 +145,19 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Workers page and plain names** (owner, 2026-12-06; done 2026-12-07 on `feat/workers-page`):
+  `opencode_workers.rs` is `opencode_status.rs` (`OpenCodeState`: OpenCode's own status, not workers),
+  no "OpenCode worker" left in UI or code; Settings › Workers lists each worker of `workers.json` with
+  engine, bill, model, effort (its own or the engine's default by name) and a Test (`node workers.mjs
+  test <name>`), the network warning for GPT workers, directions to claude-workers, and a short "How
+  Switch works" at its end (a page of its own did not fit the rail; rail rows now close up a little in
+  a short window). Core `workers.rs`, app `workers_page.rs`. The pieces list stays open as its own item.
+- **Effort levels: Claude workers show none; agent effort test** (owner, 2026-12-01/05; done 2026-12-07):
+  the cause was the whole of it: `cc-fable` and the other Claude workers name no effort and the call named
+  none, so `claude -p` ran at Claude Code's `effortLevel` (or its default) and nothing was recorded. A
+  worker job now shows the call's effort, else the worker's, else the engine's default by name (Agents
+  card and details). Tests: `workers::tests`, `workers_page::tests`, the agent card, and
+  `an_agents_effort_comes_from_its_records_and_the_head_is_read_once`. Not looked at in the running app.
 - **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
   done 2026-12-07, `crates/core/src/helpers.rs`, `bins/claude-switch/src/helpers_offer.rs`): Claude
@@ -2063,22 +2076,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   - Either stop handovers from leaving duplicates, or make pruning easy: a "Clean up duplicates"
     action in the session list that shows what it would delete first.
 
-- **Workers page and plain names: say "workers" in UI and code (`opencode_workers.rs` still says OpenCode worker); a Workers page (engine, billing, model, effort, Test); a "How Switch works" page; the pieces list with versions, usage endpoint, Codex and DeepSeek; hide or explain features whose piece is missing** (owner, 2026-12-06): too many ideas at once
-  (accounts, tabs, automatic handover, goals, Chat, side panel, MCP settings), and workers confuse even the owner.
-  Workers are no longer OpenCode: Switch uses the claude-workers MCP server
-  (https://github.com/Kaan88/claude-workers), where OpenCode is one engine among others (Claude CLI,
-  API key, GPT); the code and UI still say "OpenCode worker" (`opencode_workers.rs`, `view/chat/side.rs`).
-  - Rename them to plain "workers".
-  - A Workers page with one row per worker showing its engine, the account or key it bills, model and
-    effort, with a Test button and readable names; a default effort per worker, always shown. (The
-    Settings row for the workers' account was renamed "Account for Claude workers" with that hint on
-    ux/dead-ends.)
-  - A short "How Switch works" page from Settings.
-  - One place (Settings or About) lists every outside piece Switch leans on with found / not found, its
-    version, what in Switch needs it, and how to get it: Claude Code CLI, Claude desktop app, OpenCode
-    (tabs, handover in OpenCode, summarizer models), claude-workers and its engines (Codex, DeepSeek),
-    the Switch plugin for `/switch-compact`, and the undocumented usage endpoint. Left: versions, the
-    usage endpoint, Codex and DeepSeek, and features whose piece is missing staying hidden or saying why.
+- **Pieces list: versions, the usage endpoint, DeepSeek, and features whose piece is missing** (owner,
+  2026-12-06; left from "Workers page and plain names"): one place listing every outside piece Switch
+  leans on with found / not found and its version (Claude Code CLI, Claude desktop app, OpenCode,
+  claude-workers and its engines, the Switch plugin, the undocumented usage endpoint), and features
+  whose piece is missing staying hidden or saying why. Settings › Workers' "How Switch works" has the short list
+  without versions.
 
 - **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
   the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
@@ -2098,19 +2101,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   command-line argument, a file, or the clipboard plus opening the app) and keep the note's
   transcript link usable from there. Both open with the session's working folder set (Codex started
   in that folder; for ChatGPT desktop, the folder or project its Codex/work mode uses, where it has one).
-
-- **Effort levels: Claude workers show none, and agent effort needs a test and a look**
-  - **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the
-    `cc-fable` and `api-haiku` rows show no effort, while `gpt-6.2-astra` shows "high". First look:
-    the workers server passes `--effort` to the Claude CLI only when the job or the worker's entry in
-    `workers.json` names one (`server.mjs` `claudeArgs`), and `cc-fable`, `cc-opus`, `cc-sonnet` and
-    `cc-haiku` name none, so those jobs run at the CLI's default and the row has nothing to show.
-    Find out whether that is the whole cause; then show the effort the job really ran at (the
-    default by name when none was given), and consider a default effort per Claude worker.
-  - **Agent effort levels: a test and a look** (owner, 2026-12-01: later). Shipped in 0.1.11 without
-    either: a test that the card takes `effort` from an agent's assistant records (`decode.rs`
-    `agent_line`) and that a workflow row reads it from the head of each agent file once
-    (`workflow.rs` `first_effort`); and a look in the running app at a card and an expanded row.
 
 - **Automatic handover trigger** (owner, 2026-12-01 to 2026-12-05; must not happen), four faults:
   - **The setting is ignored** (handover-starts.log, 2026-12-04/05):

@@ -25,6 +25,8 @@ use std::time::Instant;
 
 const NAV_W: f32 = 146.0;
 const NAV_ROW: f32 = 32.0;
+/// The shortest a rail row gets when the pages do not fit a short window at [`NAV_ROW`].
+const NAV_ROW_MIN: f32 = 26.0;
 const NAV_TOP: f32 = 54.0;
 const GAP: f32 = 8.0;
 // Allow the native form's own dialog margins (16 on each side and 24 above/below).
@@ -52,6 +54,7 @@ fn rail_label(name: &str) -> (&str, f32) {
 #[derive(Default)]
 struct Layout {
     rail: Rect,
+    row: f32,
     viewport: Rect,
 }
 
@@ -61,13 +64,16 @@ impl Layout {
         let x = window.x + ((window.w - width) / 2.0).round();
         let height = window.h.min(MAX_PAGE_H + 2.0 * TOP);
         let y = window.y + ((window.h - height) / 2.0).round();
-        let rail = Rect::new(x, y + TOP, NAV_W, NAV_TOP + PAGES.len() as f32 * NAV_ROW + 12.0);
+        // Rows close up a little in a short window rather than run off its bottom.
+        let room = (window.bottom() - (y + TOP) - NAV_TOP - 12.0 - 2.0) / PAGES.len() as f32;
+        let row = room.floor().clamp(NAV_ROW_MIN, NAV_ROW);
+        let rail = Rect::new(x, y + TOP, NAV_W, NAV_TOP + PAGES.len() as f32 * row + 12.0);
         let viewport = Rect::new(rail.right() + GAP - SIDE, y, width - NAV_W - GAP + 2.0 * SIDE, height);
-        Self { rail, viewport }
+        Self { rail, row, viewport }
     }
 
     fn category(&self, index: usize) -> Rect {
-        Rect::new(self.rail.x + 8.0, self.rail.y + NAV_TOP + index as f32 * NAV_ROW, self.rail.w - 16.0, NAV_ROW)
+        Rect::new(self.rail.x + 8.0, self.rail.y + NAV_TOP + index as f32 * self.row, self.rail.w - 16.0, self.row)
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
@@ -402,7 +408,8 @@ impl Settings {
     }
 
     fn first_row(&self) -> Option<u32> {
-        self.form.rows().iter().find_map(|row| row.id())
+        // Notes and read-only values are not stops.
+        self.form.rows().iter().filter_map(|row| row.id()).find(|&id| !crate::workers_page::is_plain(id))
     }
 
     fn enter_form(&mut self, reverse: bool) {
@@ -633,8 +640,20 @@ mod tests {
                 let (shown, indent) = rail_label(label);
                 assert!(p.measure(Face::Ui, 13.0, shown) <= nav.w - 24.0 - indent, "{label}");
                 let body = settings.form.body_rect();
-                let controls: Vec<_> =
-                    settings.form.rows().iter().enumerate().filter_map(|(i, row)| row.id().map(|id| (i, id))).collect();
+                let controls: Vec<_> = settings
+                    .form
+                    .rows()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| row.id().map(|id| (i, id)))
+                    .filter(|&(_, id)| !crate::workers_page::is_plain(id))
+                    .collect();
+                // Plain notes have one line and no control: their words fit the row.
+                for row in settings.form.rows().iter().filter(|r| r.id().is_some_and(crate::workers_page::is_plain)) {
+                    if let Row::Toggle { label: note, .. } = row {
+                        assert!(p.measure(Face::Ui, 13.0, note) <= body.w - 36.0, "{label}: {note}");
+                    }
+                }
                 let mods = Mods::default();
                 for (row, id) in controls {
                     settings.key(&st.config, &KeyName::Tab, mods, None);
