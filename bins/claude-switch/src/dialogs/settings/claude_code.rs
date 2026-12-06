@@ -13,6 +13,8 @@ pub(super) const SET_THEME: u32 = 143;
 pub(super) const SET_CHROME: u32 = 144;
 pub(super) const SET_COMPACT: u32 = 145;
 pub(super) const SET_VERBOSE: u32 = 146;
+/// Switch's own switch (kept in its config, not in Claude Code's settings): see `launch::KEEP_BG_SHELLS`.
+pub(super) const SET_KEEP_SHELLS: u32 = 147;
 
 const CHOICES: [(u32, Setting); 4] = [
     (SET_MODEL, Setting::Model),
@@ -97,6 +99,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         let row = Row::toggle(id, label, on);
         rows.push(if id == SET_CHROME { row.help("These three apply to new sessions.") } else { row });
     }
+    rows.push(Row::header("Started by Switch"));
+    rows.push(
+        Row::toggle(SET_KEEP_SHELLS, "Keep background commands running", st.config.keep_background_shells)
+            .help("Off: Claude Code may end them when memory is low. Applies to new tabs."),
+    );
     rows
 }
 

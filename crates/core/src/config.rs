@@ -299,6 +299,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
     let flag = |k: &str, default: bool| file.get(k).and_then(Value::as_bool).unwrap_or(default);
     let embedded_terminal = flag("embeddedTerminal", true);
     let classic_terminal_view = flag("classicTerminalView", true);
+    let keep_background_shells = flag("keepBackgroundShells", true);
     let show_archived = flag("showArchived", false);
     let show_workers = flag("showWorkers", false);
     let terminal_scheme = str_field(&file, "terminalScheme").filter(|s| !s.is_empty()).unwrap_or("auto").to_string();
@@ -319,6 +320,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         workers,
         embedded_terminal,
         classic_terminal_view,
+        keep_background_shells,
         idle_tabs: IdleTabs::read(&file["idleTabs"]),
         show_archived,
         show_workers,
@@ -485,6 +487,7 @@ fn config_value(config: &Config) -> Value {
         "workers": workers,
         "embeddedTerminal": config.embedded_terminal,
         "classicTerminalView": config.classic_terminal_view,
+        "keepBackgroundShells": config.keep_background_shells,
         "idleTabs": config.idle_tabs.json(),
         "showArchived": config.show_archived,
         "showWorkers": config.show_workers,
@@ -605,6 +608,7 @@ mod tests {
         assert_eq!(c.current, "main");
         assert_eq!(c.workers, WorkersUse::Same);
         assert!(c.embedded_terminal && c.classic_terminal_view);
+        assert!(c.keep_background_shells, "reaping is off by default");
         assert!(!c.show_archived);
         assert!(!c.show_workers);
         assert!(!c.show_hidden);
@@ -641,6 +645,7 @@ mod tests {
         c.workers = WorkersUse::Account("work".into());
         c.embedded_terminal = false;
         c.classic_terminal_view = false;
+        c.keep_background_shells = false;
         c.idle_tabs = IdleTabs { trim: false, sleep_minutes: 60 };
         c.show_archived = true;
         c.show_workers = true;

@@ -127,7 +127,8 @@ fn a_session_running_anywhere_is_refused() {
 #[test]
 fn the_first_account_removes_the_config_variable_and_a_further_one_sets_it() {
     let t = TempDir::new("lau-env");
-    let (roots, config) = setup(&t);
+    let (roots, mut config) = setup(&t);
+    config.keep_background_shells = false; // these look at the account's own variables
     let folder = t.0.join("kweb-mail");
     std::fs::create_dir_all(&folder).unwrap();
     let s = session(&folder);
@@ -151,7 +152,8 @@ fn the_first_account_removes_the_config_variable_and_a_further_one_sets_it() {
 #[test]
 fn the_first_account_resumes_in_the_desktop_app_through_the_cli() {
     let t = TempDir::new("lau-desk-main");
-    let (roots, config) = setup(&t);
+    let (roots, mut config) = setup(&t);
+    config.keep_background_shells = false; // these look at the account's own variables
     let main = resume(&roots, &config, &session(&t.0), "main", App::Desktop, &[]).unwrap();
     assert_eq!(main.program, PathBuf::from("claude"));
     assert_eq!(main.args, ["--desktop", "--resume", ID]);
@@ -405,7 +407,8 @@ fn sessions_started(roots: &Roots, config: &Config, s: &Session, account: &str) 
 #[test]
 fn a_linked_further_account_is_told_where_its_memory_is_however_a_session_starts() {
     let t = TempDir::new("lau-memory");
-    let (roots, config) = setup(&t);
+    let (roots, mut config) = setup(&t);
+    config.keep_background_shells = false; // these look at the account's own variables
     let folder = t.0.join("project");
     std::fs::create_dir_all(&folder).unwrap();
     let s = session(&folder);
@@ -455,7 +458,8 @@ fn a_linked_further_account_is_told_where_its_memory_is_however_a_session_starts
 #[test]
 fn an_account_with_a_projects_folder_of_its_own_is_told_nothing_about_memory() {
     let t = TempDir::new("lau-memory-own");
-    let (roots, config) = setup(&t);
+    let (roots, mut config) = setup(&t);
+    config.keep_background_shells = false; // these look at the account's own variables
     let mut s = session(&t.0);
     // Its own transcripts, in its own folder: nothing is linked, so its memory is where Claude
     // Code keeps it anyway.
@@ -585,4 +589,42 @@ fn login_and_resume_of_an_account_kept_separate_make_no_links_and_copy_nothing()
     resume(&roots, &config, &s, &own.slug, App::Cli, &[]).unwrap();
     fork(&roots, &config, &s, &own.slug, "00000000-0000-4000-8000-0000000000ff").unwrap();
     assert!(!linked());
+}
+
+#[test]
+fn every_session_launch_keeps_background_shells_when_the_setting_is_on() {
+    let t = TempDir::new("lau-keep-shells");
+    let (roots, mut config) = setup(&t);
+    let folder = t.0.join("kweb-mail");
+    std::fs::create_dir_all(&folder).unwrap();
+    let s = session(&folder);
+    let (name, value) = KEEP_BG_SHELLS;
+    assert_eq!(name, "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP");
+    assert!(config.keep_background_shells, "on by default");
+    for account in ["main", "work"] {
+        let launches = [
+            new_session(&roots, &config, account, App::Cli, &folder).unwrap(),
+            resume(&roots, &config, &s, account, App::Cli, &[]).unwrap(),
+            fork(&roots, &config, &s, account, COPY).unwrap(),
+            branch(&roots, &config, &s, account, COPY).unwrap(),
+        ];
+        for l in &launches {
+            assert_eq!(l.env.get(name).map(String::as_str), Some(value), "{account} {:?}", l.args);
+        }
+        // A JSON-mode tab is the same launch turned into a stream.
+        let (json, _) = stream(launches[0].clone(), &[], ID).unwrap();
+        assert_eq!(json.env.get(name).map(String::as_str), Some(value));
+    }
+    let desktop = resume(&roots, &config, &s, "main", App::Desktop, &[]).unwrap();
+    assert_eq!(desktop.env.get(name).map(String::as_str), Some(value));
+    config.keep_background_shells = false;
+    for account in ["main", "work"] {
+        let off = [
+            new_session(&roots, &config, account, App::Cli, &folder).unwrap(),
+            fork(&roots, &config, &s, account, COPY).unwrap(),
+            branch(&roots, &config, &s, account, COPY).unwrap(),
+            resume(&roots, &config, &s, account, App::Cli, &[]).unwrap(),
+        ];
+        assert!(off.iter().all(|l| !l.env.contains_key(name)), "{account}: nothing is set when off");
+    }
 }

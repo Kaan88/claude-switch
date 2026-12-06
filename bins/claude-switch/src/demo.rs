@@ -106,6 +106,7 @@ pub fn config() -> Config {
         workers: WorkersUse::Same,
         embedded_terminal: true,
         classic_terminal_view: true,
+        keep_background_shells: true,
         idle_tabs: Default::default(),
         show_archived: false,
         show_workers: false,

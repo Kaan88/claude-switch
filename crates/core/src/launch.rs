@@ -26,6 +26,12 @@ const CONFIG_VAR: &str = "CLAUDE_CONFIG_DIR";
 /// that it still works (`tools/screen-recorder/scripts/memory-write.txt`; docs/DESIGN.md,
 /// "Memory without asking"). Set only by [`session_launch`]. No other launch has it: the window's
 /// own value, if it has one, goes with every other `CLAUDE_*` variable ([`child_removals`]).
+/// Claude Code ends the background shells of idle sessions when the machine is low on memory; with
+/// this variable set to `1` it does not. Set in the environment of every session Switch starts
+/// while [`Config::keep_background_shells`] is on (it is read at start, so a running tab keeps what
+/// it was started with). Nothing is written to any account's `settings.json`.
+pub const KEEP_BG_SHELLS: (&str, &str) = ("CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP", "1");
+
 pub const MEMORY_VAR: &str = "CLAUDE_CODE_REMOTE_MEMORY_DIR";
 
 /// Variables that carry a Claude session's identity or login. A window started from inside such a
@@ -111,6 +117,7 @@ pub(crate) fn cli_launch(account: &Account, args: &[&str], cwd: PathBuf, place: 
 /// branch, and through those the restored tabs and the handover's new session.
 fn session_launch(
     roots: &Roots,
+    config: &Config,
     account: &Account,
     args: &[&str],
     cwd: PathBuf,
@@ -118,6 +125,9 @@ fn session_launch(
     label: String,
 ) -> Launch {
     let mut launch = cli_launch(account, args, cwd, place, label);
+    if config.keep_background_shells {
+        launch.env.insert(KEEP_BG_SHELLS.0.to_string(), KEEP_BG_SHELLS.1.to_string());
+    }
     if let Some(root) = crate::share::memory_root(roots, account)
         && let Some(root) = root.to_str()
     {
@@ -196,6 +206,7 @@ fn resume_checked(
     Ok(match app {
         App::Cli => session_launch(
             roots,
+            config,
             account,
             &["--resume", &session.id],
             cwd,
@@ -204,6 +215,7 @@ fn resume_checked(
         ),
         App::Desktop if account.primary => session_launch(
             roots,
+            config,
             account,
             &["--desktop", "--resume", &session.id],
             cwd,
@@ -251,6 +263,7 @@ pub fn fork(roots: &Roots, config: &Config, session: &Session, account: &str, ne
     let label = format!("{} · {} · Copy", account.name, folder_name(&session.cwd));
     Ok(session_launch(
         roots,
+        config,
         account,
         &["--resume", &session.id, "--fork-session", "--session-id", new_id],
         cwd,
@@ -283,7 +296,7 @@ pub fn branch(
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Branch", account.name, folder_name(&session.cwd));
-    Ok(session_launch(roots, account, &["--resume", new_id], cwd, Place::Terminal, label))
+    Ok(session_launch(roots, config, account, &["--resume", new_id], cwd, Place::Terminal, label))
 }
 
 /// Settings shared between accounts are brought in line before Claude Code starts, as it reads
@@ -326,7 +339,7 @@ pub fn new_session(roots: &Roots, config: &Config, account: &str, app: App, cwd:
     crate::share::prepare_cli(roots, account, None, config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let label = format!("{} · {} · New", account.name, folder_name(cwd));
-    Ok(session_launch(roots, account, &[], cwd.to_path_buf(), Place::Terminal, label))
+    Ok(session_launch(roots, config, account, &[], cwd.to_path_buf(), Place::Terminal, label))
 }
 
 /// The same session as `launch` (made by [`new_session`], [`resume`], [`fork`] or [`branch`]) in

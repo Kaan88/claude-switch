@@ -302,6 +302,9 @@ pub struct Config {
     /// Start Claude tabs with `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1` (the CLI's classic
     /// renderer); the Chat view cannot send while the CLI draws its full-screen view.
     pub classic_terminal_view: bool,
+    /// Start Claude Code with `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1`, so it does not end
+    /// the background shells of idle sessions when memory runs low. On by default.
+    pub keep_background_shells: bool,
     /// What Switch does with the memory of Claude tabs that sit idle (`config::IdleTabs`).
     pub idle_tabs: config::IdleTabs,
     /// Show archived desktop sessions in the list.

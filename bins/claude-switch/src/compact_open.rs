@@ -607,7 +607,11 @@ mod tests {
 
         // The first account's handover is told nothing.
         let first = config.accounts.iter().find(|a| a.primary).unwrap().slug.clone();
-        assert!(prepared(&first).launch.env.is_empty());
+        assert_eq!(
+            prepared(&first).launch.env,
+            launch::new_session(&roots, &config, &first, App::Cli, &folder).unwrap().env
+        );
+        assert!(!prepared(&first).launch.env.contains_key(MEMORY_VAR));
 
         // Without a native claude.exe nothing is prepared.
         let names = ("Source".to_owned(), "Source · continued");
