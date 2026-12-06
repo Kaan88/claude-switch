@@ -173,6 +173,16 @@ impl AccountUsage<'_> {
     }
 }
 
+/// The usage popup's heading: whose figures they are, and the plan.
+fn popup_title(account: Option<&str>, plan: &str) -> String {
+    account.map_or_else(|| plan.to_owned(), |name| format!("{name} · {plan}"))
+}
+
+/// The popup's action: it opens the handover dialog for the shown tab, to continue as `name`.
+fn switch_label(name: &str) -> String {
+    format!("Hand over to {name}…")
+}
+
 fn missing_session(reading: Option<&Reading>) -> bool {
     reading.is_some_and(|r| !r.limits.iter().any(|l| l.slot == Slot::Session))
 }
@@ -232,9 +242,13 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
     let limits = reading.map_or(&[][..], |r| r.limits.as_slice());
     let status = st.statuses.get(slug);
     let plan = status.and_then(|s| s.plan.as_deref()).unwrap_or("Plan unavailable");
+    // The figures are this account's (the header's), which may not be the shown tab's: name it.
+    let owner = st.config.accounts.iter().find(|a| &a.slug == slug).map(|a| a.name.as_str());
+    let plan = popup_title(owner, plan);
+    let plan = plan.as_str();
     let can_refresh = !st.source.is_demo() && st.usage.can_refresh(slug, now);
     let clock = now_ms();
-    let switch = st.usage_switch_account(clock).map(|a| format!("Open this session as {}", a.name));
+    let switch = st.usage_switch_account(clock).map(|a| switch_label(&a.name));
     let extra = if switch.is_some() { 36.0 } else { 0.0 };
     let rows = breakdown(reading);
     let missing = missing_session(reading);
@@ -311,6 +325,13 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_popup_names_whose_figures_and_the_handover_it_opens() {
+        assert_eq!(popup_title(Some("Work"), "Max"), "Work · Max");
+        assert_eq!(popup_title(None, "Max"), "Max");
+        assert_eq!(switch_label("Home"), "Hand over to Home…");
+    }
 
     #[test]
     fn most_used_model_is_third_and_missing_limits_do_not_make_placeholders() {

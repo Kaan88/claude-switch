@@ -109,6 +109,11 @@ pub(crate) struct Seen {
     /// When the gate typed this job's `/clear` (not yet known to be entered): the clock of
     /// `ENTER_WAIT`, which, like the step's deadline, does not run while the step is held.
     pub typed: Option<Instant>,
+    /// How often this job's `/clear` was typed again after it did not show on the input in
+    /// time and was taken back exactly (`WITHHELD_NOT_SHOWN`); never after an Enter.
+    pub clear_tries: u8,
+    /// Since when the last of those `/clear`s waits to be typed again (`CLEAR_SETTLE`).
+    pub not_shown: Option<Instant>,
     /// That last refusal was the gate's own check of the session right before writing.
     pub unchecked: bool,
     /// The lasting notice is up that this job, whose `/clear` ran, waits to be let on, and the
@@ -628,8 +633,11 @@ impl AppState {
             // Counted against the session's retries: a tab that never comes to rest asks in the end.
             crate::view::chat::rest_blocker(given).filter(|_| automatic && self.auto_count_try(tab, &job.from_session))
         });
+        // The user's own Cancel: nothing to ask about or retry by itself (it would pop straight back).
+        let cancelled = given == crate::handover_progress::CANCELLED;
         match blocker {
             Some((why, chat_off)) => self.auto_wait_after_blocker(tab, &job.from_session, why, chat_off),
+            None if cancelled => {}
             None => self.auto_ask_again(tab, &job.from_session),
         }
         let mut reason = reason.to_owned();
@@ -670,6 +678,21 @@ impl AppState {
         // the tab shows that session, or once it does (`Offer`). That Send finishes it as the
         // handover (owner, 2026-12-01: no empty window after a handover).
         let may_have_cleared = job.seen.clear_entered || crate::view::chat::clear_may_have_run(given);
+        // The card's Open handover and Try again: the kept file, and a new start of it only while
+        // the session was never cleared (nothing typed after a /clear can be sent twice so).
+        card.saved = (!job.saved.as_os_str().is_empty()).then(|| job.saved.clone());
+        // Never for an automatic summary (its coverage check lives in the automatic path only) nor
+        // for one that no longer covers the session: /clear would lose the newer work.
+        card.retry = (card.saved.is_some()
+            && !may_have_cleared
+            && !automatic
+            && blocker.is_none()
+            && given != TAB_CLOSED
+            && !crate::view::chat::no_longer_covers(given))
+        .then(|| crate::handover_progress::Retry {
+            names: (job.from_name.clone(), job.name.clone()),
+            basis: job.basis,
+        });
         if !job.prompt.is_empty() && may_have_cleared && given != TAB_CLOSED {
             match self.offer_after_clear(tab, job) {
                 Offered::InBox => text.push_str(
@@ -692,6 +715,10 @@ impl AppState {
         card.stop(&text);
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = Some(card);
+        }
+        if cancelled {
+            self.toast("Handover cancelled. Nothing was cleared.".into(), Instant::now());
+            return;
         }
         let title = self.not_continued_title(tab, &job_name);
         self.warn(&title, text);

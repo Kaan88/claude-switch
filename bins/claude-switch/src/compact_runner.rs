@@ -23,7 +23,7 @@ pub fn native_program(name: &str) -> Option<PathBuf> {
 
 pub fn opencode() -> Result<PathBuf, String> {
     opencode_cli::find_program()
-        .ok_or_else(|| "OpenCode executable not found. Set OPENCODE_EXE to its full path.".into())
+        .ok_or_else(|| "OpenCode not found: the handover summary needs it. Install it from opencode.ai, or set OPENCODE_EXE to its full path.".into())
 }
 
 pub fn nonce() -> Result<[u8; 16], String> {

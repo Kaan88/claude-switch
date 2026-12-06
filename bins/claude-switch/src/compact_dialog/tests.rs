@@ -521,3 +521,37 @@ fn open_judges_in_place_again_before_using_the_json_box() {
     assert!(dialog.open(&mut st, Instant::now()).is_ok());
     assert!(!dialog.in_place, "judged again at Open");
 }
+
+#[test]
+fn in_opencode_never_deletes_the_original_even_with_the_box_ticked() {
+    let mut st = app();
+    let now = Instant::now();
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
+    assert!(dialog.click(&mut st, now, DELETE_ORIGINAL, 0.0));
+    assert!(dialog.delete_original);
+    dialog.click(&mut st, now, OPENCODE, 0.0);
+    assert!(st.by_id.contains_key(&source.id));
+    assert!(st.toasts.find(|t| t == OPENCODE_KEEPS).is_some(), "says the original was kept");
+}
+
+#[test]
+fn without_opencode_make_handover_says_why_and_stays_visible_but_disabled() {
+    let st = app();
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source, None);
+    dialog.job = None;
+    dialog.models.clear();
+    dialog.program = None;
+    assert_eq!(dialog.make_blocked(), Some(NO_OPENCODE));
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    assert_eq!(dialog.key(&KeyName::Enter, ctrl, None), None, "Ctrl+Enter does nothing while disabled");
+    let hits = draw_review(&mut dialog, 900.0, 640.0, 1.0, None);
+    assert!(!hits.iter().any(|(_, t)| *t == Target::Dialog(OK)), "no hit on the disabled button");
+    assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(REFRESH)), "Refresh models stays");
+    dialog.program = Some("opencode.exe".into());
+    assert!(dialog.make_blocked().unwrap().contains("opencode auth login"));
+    dialog.models = vec!["demo/summary".into()];
+    assert_eq!(dialog.make_blocked(), None);
+}

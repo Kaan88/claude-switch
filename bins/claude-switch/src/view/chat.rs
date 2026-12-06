@@ -38,7 +38,7 @@ mod welcome;
 
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;
-pub(crate) use in_place::{clear_may_have_run, rest_blocker, visible_blocker};
+pub(crate) use in_place::{clear_may_have_run, no_longer_covers, rest_blocker, visible_blocker};
 pub use input::Control;
 pub use input::layout_shortcut;
 pub use layout::Layout;
@@ -305,6 +305,8 @@ pub(crate) struct JobClear {
     pub typed: Instant,
     /// Its Enter could not be written: the line is being taken back off the input.
     pub enter_failed: bool,
+    /// Its Enter was written (Claude Code may still read it and run /clear).
+    pub entered: bool,
 }
 
 #[derive(Default)]

@@ -1151,8 +1151,19 @@ for the user's Enter have a stationary indicator.
   destination after `/clear`. The first-message step ends on the terminal gate's own successful
   Enter or the JSON transport's successful send. Permission to read a long note establishes
   neither a successful read nor an answer, so neither is a milestone. Short notes travel inline.
-* A stopped handover keeps the failing step and the same reason as its notice. Dismissing the
-  card leaves the existing draft recovery and retry behaviour available.
+* A stopped handover keeps the failing step and the same reason as its notice. Its card offers
+  **Open handover** (the kept file), **Show terminal**, and **Try again** (the same kept handover in
+  the same tab, with every check of a new start) only when no `/clear` ran or may have. Dismissing
+  the card leaves the existing draft recovery and retry behaviour available. A running in-place card
+  has **Cancel** until its `/clear` is typed.
+* A `/clear` that does not show on the CLI input within the gate's wait (a busy screen) has no
+  Enter written. Once the gate is done with that line (taken back exactly, or never seen), the
+  handover waits 3 seconds and types it again from its first step, with every check, only if the
+  input is then quiet and empty; 3 tries in all. Text appearing on the input meanwhile (a late echo
+  of the first `/clear`) stops the handover without typing anything more. Terminal input while it
+  is taken back stops it as before (the user's own Enter could have run it). Try again is not
+  offered for an automatic handover nor for one whose summary no longer covers the session, and
+  Cancel asks nothing again.
 * The divider belongs to the destination's first page of messages. Its completion mark in
   `marks.json` records the source ID and, for an automatic handover, its sampled percentage.
   The early continuation link alone is insufficient after a crash. Older links without

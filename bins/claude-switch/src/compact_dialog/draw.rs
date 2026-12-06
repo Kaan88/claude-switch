@@ -106,8 +106,11 @@ impl Compact {
             p.text(Face::Ui, FONT, body.x + half + 16.0, y + 16.0, account, d.pal.muted, half);
         }
         p.text(Face::Semibold, 13.0, body.x, body.y + 115.0, &self.focus_label(), d.pal.text, body.w);
+        let blocked = self.make_blocked();
         if ready {
             self.draw_editor(d, p, Rect::new(body.x, body.y + 131.0, body.w, (body.h - 183.0).max(36.0)), false);
+        } else if let Some(why) = blocked {
+            p.paragraph_wrapped(Face::Ui, 13.0, body.x, body.y + 140.0, body.w, why, d.pal.text, Wrap::Words);
         }
         let note = if busy {
             if self.data.is_some() && !self.models.is_empty() {
@@ -119,15 +122,12 @@ impl Compact {
             "Focus changes emphasis only. You’ll review the handover before opening it."
         };
         p.text(Face::Ui, 12.0, body.x, footer.y - 33.0, note, d.pal.muted, body.w);
-        let mut buttons = Vec::new();
-        if ready {
-            buttons.push(("Make handover", true, OK));
-        }
-        buttons.push(("Cancel", false, CANCEL));
-        if !busy && self.program.is_some() {
+        // Shown even when it cannot run, so the user sees what is missing rather than no button.
+        let mut buttons = vec![("Make handover", true, OK), ("Cancel", false, CANCEL)];
+        if !busy {
             buttons.push(("Refresh models", false, REFRESH));
         }
-        d.footer(p, footer, &buttons);
+        d.footer_disabled(p, footer, &buttons, if ready { &[] } else { &[OK] });
     }
 
     fn draw_consent(&self, d: &mut Draw<'_>, p: &mut Painter, body: Rect, footer: Rect) {
@@ -259,7 +259,7 @@ impl Compact {
 
     /// "Delete the original session afterwards" (Alt+D), off each time the dialog opens.
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let label = format!("{} (to the Recycle Bin)  ·  Alt+D", crate::delete::CHECKBOX);
+        let label = format!("{} (to the Recycle Bin, not with In OpenCode)  ·  Alt+D", crate::delete::CHECKBOX);
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(
