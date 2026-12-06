@@ -290,6 +290,8 @@ pub struct AppState {
     pub chat_press_subject: Option<(u64, Option<(u64, usize)>)>,
     pub mouse: (f32, f32),
     pub blink: Option<Duration>,
+    /// The caret of the find bar over the conversation is lit in this frame.
+    pub chat_find_caret: bool,
     pub win_file: WindowFile,
     pub proxy: Option<Arc<Mutex<Proxy<Msg>>>>,
     pub list_area: Rect,
@@ -440,6 +442,7 @@ impl AppState {
             chat_press_subject: None,
             mouse: (-1.0, -1.0),
             blink: mdshared_ui::platform::caret_blink_time(),
+            chat_find_caret: false,
             session_view: crate::view::Window::new(&win_file),
             win_file,
             proxy: None,

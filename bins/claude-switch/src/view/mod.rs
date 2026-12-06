@@ -114,7 +114,7 @@ pub struct Pane {
     /// the launch time (Unix seconds): a session it `/resume`d before that read is not its own
     /// from the start, only from its first record at or after the launch (round 3, R3-N1).
     launched_new: Option<i64>,
-    ui: ui::Ui,
+    pub(crate) ui: ui::Ui,
     working: working::Working,
     cwd: PathBuf,
     next: Option<Instant>,
@@ -745,6 +745,7 @@ impl AppState {
         let diff = look::Diff::from_ansi(&self.term_colours.0.ansi);
         let scheme = self.term_colours.0;
         if let Some(pane) = self.shown_pane(area.w) {
+            pane.ui.set_find_hidden(true);
             pane.ui.set_diff_colours(diff);
             pane.ui.set_terminal_colours(scheme);
             pane.chat.details.refresh_all(&pane.model, &pane.cwd);

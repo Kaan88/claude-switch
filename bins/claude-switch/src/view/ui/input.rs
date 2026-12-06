@@ -49,7 +49,7 @@ impl Ui {
             .find(|&surface| self.scrollbar(surface).is_some_and(|bar| bar.track.contains(x, y)))
     }
 
-    fn scroll_to(&mut self, surface: Surface, offset: f32) -> bool {
+    pub(super) fn scroll_to(&mut self, surface: Surface, offset: f32) -> bool {
         match surface {
             Surface::Conversation => {
                 let offset = offset.clamp(0.0, self.max);

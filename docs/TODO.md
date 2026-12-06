@@ -168,6 +168,21 @@ detects "owner GONE" but does not close the job by itself.
   in "still waiting after 6 reminders". The nudge names only running tasks, and the tasks without a
   start in the transcript (above) close by the end rule, so they cannot hold it for ever.
 
+- **Search in Chat** (owner, 2026-12-06; done on `feat/chat-find-copy`): Ctrl+Shift+F finds in the
+  conversation's rows (`view/ui/find.rs`) with the terminal's own bar (`termfind.rs`: field, toggles,
+  count, previous and next round), the matches marked and the current one scrolled into view. The
+  key goes to the conversation's bar when the conversation has the keyboard and to the drawer
+  terminal's bar when the drawer has it. Row text is copied once for each layout; a search runs at
+  once in a conversation up to 200,000 characters, otherwise 150 ms after the last key, and at most
+  every 400 ms while it grows. Command output and open tool details are searched too; collapsed
+  tool lines are not (they have no text on screen).
+- **Copy buttons gone, and copying rich text gives plain text** (owner's screenshot, 2026-12-04; done
+  on `feat/chat-find-copy`): only the last answer of a turn had buttons, so an answer that went on
+  into tool calls had no Copy (and, before the pointer was over it, a Copy that shows on hover
+  only for the older ones); every answer has Copy now. A selection across several blocks (a list, a
+  heading and its paragraph) copies the Markdown lines of its source (`Preview::markdown_of`); inside
+  one block it copies the words. Not done: HTML beside the plain text on the clipboard (the clipboard
+  call is the toolkit's and takes text only).
 - **Welcome screen on first start** (owner, 2026-12-06; done on `ux/accounts`): `welcome.rs`, shown
   by itself once (`welcomeSeen`; a config from before counts as seen), again from About and the "⋯"
   menu. Step 1: Claude Code's CLI found or the install line to copy, the accounts and whether each is
@@ -2029,11 +2044,6 @@ as the second account, Windows Terminal, the desktop hand-over.
     stop as today. Handover safety rules unchanged (summary saved before /clear, review step).
   - **Missing pieces:** when claude-workers or Node.js is not installed (or the OpenCode or Codex CLI a worker needs is missing; a missing Codex CLI hides the GPT workers, a missing OpenCode fails only OpenCode jobs; Claude Code alone works, with other Claude accounts as workers), the Workers page says so and gives directions to install it, instead of empty rows or a failure later.
   - **Setup directions** (claude-workers session, 2026-12-06; once its release is pushed): point to claude-workers (README and `docs/configuration.md`); on Windows recommend the installer `claude-workers-setup-<ver>.exe` (app plus bridge), elsewhere `setup.sh` then `node workers.mjs add`; never name Workers Studio or model-gateway as the app's home. GPT workers with `"network": true` can push and post even in read-only jobs: say so where Switch hands them work.
-- **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view, with the
-  same key as the terminal's find bar (Ctrl+Shift+F, `termfind`): next and previous, matches
-  highlighted and scrolled into view. Today Ctrl+Shift+F finds only in the terminal view (and in
-  the session list it searches all conversations).
-
 - **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
   `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
   (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a
@@ -2161,12 +2171,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   commit and changelog. A local build is at `D:\cs-target\exe-0.1.16\claude-switch.exe`. The rule for
   every later release is in "State".
 
-- **Copy buttons gone, and copying rich text gives plain text** (owner's screenshot, 2026-12-04, a
-  Chat answer with a bulleted list and bold labels): no copy button shows on the message, and
-  selecting the text and copying it puts plain text on the clipboard (no Markdown, no rich
-  format). Find whether the message's copy button stopped drawing (hover, the answer's layout,
-  JSON vs terminal tab) and give a selection copy the Markdown, or HTML beside plain text, so
-  lists and bold survive a paste.
 - **Summarize for search by meaning should run in the background** (owner's screenshot,
   2026-12-04): the "Asking the model..." dialog stays over the window while the summaries are made
   (OpenCode deepseek-flash here). Run it as a background job with progress in a status line or the

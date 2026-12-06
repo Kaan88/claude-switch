@@ -172,6 +172,8 @@ impl AppState {
                     return;
                 }
                 match self.hit(x, y) {
+                    // The find bar is over the conversation: it takes the right press (the field has its own menu).
+                    Some(Target::Find(_)) if button == Button::Right => {}
                     _ if button == Button::Right && self.conversation_menu(x, y) => {}
                     Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Middle && !fixed(id) => {
                         self.ask_close_tab(id)

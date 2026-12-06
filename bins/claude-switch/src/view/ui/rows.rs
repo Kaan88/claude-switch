@@ -319,8 +319,7 @@ pub(super) struct Actions {
 pub(super) struct MessageActions {
     /// Off in the Session view and in a subagent's transcript (its items are not the session's).
     pub on: bool,
-    /// The answers with buttons under them (each turn's last), and the newest of them.
-    pub answers: BTreeSet<ItemId>,
+    /// The newest answer: its buttons always show; the other answers' while the pointer is over them.
     pub newest: Option<ItemId>,
     /// The messages a branch can be made at.
     pub branch: BTreeSet<ItemId>,
@@ -331,9 +330,9 @@ impl MessageActions {
         if !chat || m.agent.is_some() {
             return Self::default();
         }
-        let (answers, newest) = answer_actions(&m.items);
+        let (_, newest) = answer_actions(&m.items);
         let branch = super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect();
-        Self { on: true, answers, newest, branch }
+        Self { on: true, newest, branch }
     }
 }
 
@@ -583,6 +582,15 @@ impl Body {
     /// terminal's background. `None` for any other body.
     pub fn grid_background(&self, look: &Look, pal: &Palette) -> Option<mdshared_ui::gfx::Rgb> {
         matches!(self.layout, Layout::Grid(_)).then(|| look.scheme(pal).background)
+    }
+
+    /// The rectangles `range` of [`text`](Self::text) covers, from the text's top left corner.
+    pub fn text_rects(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
+        match &self.layout {
+            Layout::Plain(t) => t.rects(range),
+            Layout::Markdown(t) => t.text_rects(range),
+            Layout::Grid(g) => g.rects(range),
+        }
     }
 
     pub fn draw(
@@ -970,14 +978,12 @@ impl Rows<'_> {
                 }));
                 row
             }
-            ItemKind::Assistant { markdown, .. } => {
+            ItemKind::Assistant { markdown, thought } => {
                 let mut row = self.row(Id::Message(id), Style::Answer);
                 let (newest, branch) = (self.actions.newest == Some(id), self.actions.branch.contains(&id));
-                row.actions = (self.actions.on && self.actions.answers.contains(&id)).then_some(Actions {
-                    rewind: false,
-                    newest,
-                    branch,
-                });
+                // Every answer has Copy, not only the last of a turn: one that goes on into tool calls is read
+                // and copied as well (owner, 2026-12-04: a bulleted answer had no Copy).
+                row.actions = (self.actions.on && !thought).then_some(Actions { rewind: false, newest, branch });
                 row.body = Some(self.shape(&row.id, markdown, row.geo.tw, BodyKind::Markdown, files));
                 row
             }

@@ -252,6 +252,25 @@ impl Grid {
         self.rows[row].bounds[col]
     }
 
+    /// The cells `range` of the text covers, a rectangle for each run on a row, from the grid's
+    /// top left corner.
+    pub fn rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let area = Rect::new(0.0, 0.0, self.cols() as f32 * self.metrics.cell_w(), self.height());
+        let mut out = Vec::new();
+        // Only the rows the range reaches: text offsets grow row by row.
+        let first = self.rows.partition_point(|row| row.bounds.last().is_some_and(|end| *end <= range.start));
+        for (r, row) in self.rows.iter().enumerate().skip(first) {
+            if row.bounds.first().is_some_and(|start| *start >= range.end) {
+                break;
+            }
+            for cols in selected_runs(row, range.clone()) {
+                let cell = self.metrics.cell_rect(area, r, cols.start);
+                out.push(Rect::new(cell.x, cell.y, (cols.end - cols.start) as f32 * self.metrics.cell_w(), cell.h));
+            }
+        }
+        out
+    }
+
     /// Draws the grid with its top left corner at `(x, y)`, and `selection` (a range of the
     /// text) over it: only its rows that `clip` shows.
     pub fn draw(
