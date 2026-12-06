@@ -55,6 +55,9 @@ pub(crate) const JSON_BOX: u32 = 24;
 /// "In Codex CLI" and "In ChatGPT app", offered only when installed (`codex_open`).
 pub(crate) const CODEX: u32 = 25;
 pub(crate) const CHATGPT: u32 = 26;
+/// "Open in… ▾": a menu of the two above.
+pub(crate) const OPEN_IN: u32 = 27;
+const OPEN_IN_LABEL: &str = "Open in…  ▾";
 const OPTION: u32 = 100;
 const PAGE: usize = 7;
 
@@ -170,6 +173,8 @@ pub struct Compact {
     pub(crate) delete_original: bool,
     /// Where the review's “More ▾” was drawn, when Copy and Save as… were folded into it.
     more_at: Option<Rect>,
+    /// Where "Open in… ▾" was drawn, when it was not folded into More.
+    open_in_at: Option<Rect>,
     /// `job` writes the handover: the dialog closes and it goes on in the background.
     generating: bool,
     /// The handover was opened (in the CLI or OpenCode): closing does not keep it.
@@ -458,6 +463,7 @@ impl Compact {
             message: None,
             delete_original: false,
             more_at: None,
+            open_in_at: None,
             generating: false,
             acted: false,
             settle_until: None,
@@ -890,8 +896,8 @@ impl Compact {
     fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<(), String> {
         let saved = self.keep_for_elsewhere(st)?;
         if chatgpt {
-            st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
-            st.toast(crate::codex_open::CHATGPT_OPENED.into(), Instant::now());
+            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
+            st.toast(crate::codex_open::chatgpt_toast(whole).into(), Instant::now());
         } else {
             st.continue_in_codex(&self.session, &self.preview.text, &saved)?;
         }
@@ -981,7 +987,19 @@ impl Compact {
             MORE if self.phase == Phase::Preview => {
                 if let Some(at) = self.more_at {
                     use mdshared_ui::menu::{Item, Menu};
-                    let items = self.left_actions().into_iter().map(|(label, _, id)| Item::new(id, label)).collect();
+                    let items = [("Copy", COPY), ("Save as…", SAVE)]
+                        .into_iter()
+                        .chain(self.elsewhere_actions())
+                        .map(|(label, id)| Item::new(id, label))
+                        .collect();
+                    let menu = Menu::new(items, at.x, at.bottom(), false).around(at);
+                    st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
+                }
+            }
+            OPEN_IN if self.phase == Phase::Preview => {
+                if let Some(at) = self.open_in_at {
+                    use mdshared_ui::menu::{Item, Menu};
+                    let items = self.elsewhere_actions().into_iter().map(|(label, id)| Item::new(id, label)).collect();
                     let menu = Menu::new(items, at.x, at.bottom(), false).around(at);
                     st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
                 }

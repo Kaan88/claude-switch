@@ -34,9 +34,36 @@ impl Offers {
     }
 }
 
-/// The Codex CLI on PATH (`codex.exe`; the npm `.cmd` shim is not run in a tab).
+/// The Codex CLI: `codex.exe` on PATH, or else the native binary of an npm install whose
+/// `codex.cmd` shim is on PATH (the shim itself is not run in a tab). None hides the option.
 pub fn codex_program() -> Option<PathBuf> {
-    crate::compact_runner::native_program("codex")
+    crate::compact_runner::native_program("codex").or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH")?).filter(|p| p.is_absolute()).find_map(|dir| npm_codex(&dir))
+    })
+}
+
+/// The native `codex.exe` of an npm install with its `codex.cmd` in `dir` (the npm prefix), where
+/// the package's `bin/codex.js` finds it: the platform package's `vendor/<triple>/…` (nested or
+/// hoisted), else the package's own `vendor`.
+pub fn npm_codex(dir: &Path) -> Option<PathBuf> {
+    if !dir.join("codex.cmd").is_file() {
+        return None;
+    }
+    let (triple, platform) = if cfg!(target_arch = "aarch64") {
+        ("aarch64-pc-windows-msvc", "codex-win32-arm64")
+    } else {
+        ("x86_64-pc-windows-msvc", "codex-win32-x64")
+    };
+    let package = dir.join("node_modules").join("@openai").join("codex");
+    let vendors = [
+        package.join("node_modules").join("@openai").join(platform).join("vendor"),
+        dir.join("node_modules").join("@openai").join(platform).join("vendor"),
+        package.join("vendor"),
+    ];
+    vendors
+        .iter()
+        .flat_map(|v| ["bin", "codex"].map(|sub| v.join(triple).join(sub).join("codex.exe")))
+        .find(|p| p.is_file())
 }
 
 /// The ChatGPT desktop app registers the `codex:` scheme; without it the link opens nothing.
@@ -95,15 +122,20 @@ fn encode(text: &str) -> String {
 /// The deep link for a new ChatGPT app chat in `folder` with `prompt` in the message box.
 pub fn chatgpt_url(folder: &Path, prompt: &str) -> String {
     let folder = folder.to_string_lossy();
-    let folder = folder.strip_prefix(r"\\?\").unwrap_or(&folder);
-    format!("codex://new?prompt={}&path={}", encode(prompt), encode(folder))
+    // A verbatim path names the same folder: `\\?\C:\x` is `C:\x`, `\\?\UNC\server\x` is `\\server\x`.
+    let folder = match folder.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => folder.strip_prefix(r"\\?\").unwrap_or(&folder).to_owned(),
+    };
+    format!("codex://new?prompt={}&path={}", encode(prompt), encode(&folder))
 }
 
-/// The note itself, or when the link would be too long, a request to read the saved file.
-pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<String, String> {
+/// The link, and whether it carries the note itself (true) or, when the note would make it too
+/// long, a request to read the saved file (false).
+pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<(String, bool), String> {
     let url = chatgpt_url(folder, &crate::compact_open::first_prompt(text, saved)?);
-    if url.len() <= URL_MAX {
-        return Ok(url);
+    if url.len() <= URL_MAX && !crate::compact_open::uses_file(text) {
+        return Ok((url, true));
     }
     let path = std::path::absolute(saved).map_err(|_| "Could not resolve the absolute handover path.")?;
     let path = path
@@ -117,7 +149,7 @@ pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<String, S
     if url.len() > URL_MAX {
         return Err("The handover path is too long to pass to the ChatGPT app.".into());
     }
-    Ok(url)
+    Ok((url, false))
 }
 
 #[cfg(windows)]
@@ -143,9 +175,16 @@ fn open_link(_: &str) -> Result<(), String> {
     Err("The ChatGPT app link opens on Windows only.".into())
 }
 
-/// Said after the ChatGPT app was asked to open the chat.
+/// Said after the ChatGPT app was asked to open the chat with the note itself.
 pub const CHATGPT_OPENED: &str =
     "Opened a new chat in the ChatGPT app with the handover in its message box: press Enter there to send it.";
+/// Said when the note was too long for the link and the message asks the chat to read its file.
+pub const CHATGPT_OPENED_FILE: &str = "Opened a new chat in the ChatGPT app. The handover is too long for the link, so its message box asks it to read the saved handover file: press Enter there to send it.";
+
+/// The toast for `continue_in_chatgpt`'s answer.
+pub fn chatgpt_toast(whole: bool) -> &'static str {
+    if whole { CHATGPT_OPENED } else { CHATGPT_OPENED_FILE }
+}
 
 impl AppState {
     /// A new Codex CLI tab in the session's folder with the handover as its first prompt, beside
@@ -175,15 +214,21 @@ impl AppState {
 
     /// A new ChatGPT app chat in the session's folder with the handover in its message box.
     /// The demo builds the link and opens nothing.
-    pub fn continue_in_chatgpt(&mut self, session: &Session, text: &str, saved: &Path) -> Result<String, String> {
+    /// Answers the link and whether it carries the note itself (`chatgpt_link`).
+    pub fn continue_in_chatgpt(
+        &mut self,
+        session: &Session,
+        text: &str,
+        saved: &Path,
+    ) -> Result<(String, bool), String> {
         if !self.source.is_demo() && !session.cwd.is_dir() {
             return Err("The original session folder is not available.".into());
         }
-        let url = chatgpt_link(&session.cwd, text, saved)?;
+        let (url, whole) = chatgpt_link(&session.cwd, text, saved)?;
         if !self.source.is_demo() {
             open_link(&url)?;
         }
-        Ok(url)
+        Ok((url, whole))
     }
 }
 

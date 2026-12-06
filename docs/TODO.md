@@ -146,12 +146,13 @@ detects "owner GONE" but does not close the job by itself.
 ## Completed follow-ups
 
 - **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05; done 2026-12-07): the handover
-  preview offers "In Codex CLI" and "In ChatGPT app" in its left group (folded into More when
-  narrow), each only when installed (`codex.exe` on PATH; the `codex:` URL scheme registered).
+  preview offers "In Codex CLI" and "In ChatGPT app" under an "Open in… ▾" button beside Copy and
+  Save as… (the card widens to 880 px; all fold into More when narrow), each only when installed
+  (`codex.exe` on PATH, or the native binary of an npm install; the `codex:` URL scheme registered).
   Codex opens in a tab beside the source as `codex --cd <folder> -- <note>` (`codex --help`); the
   ChatGPT app gets the documented deep link `codex://new?prompt=…&path=<folder>`
   (learn.chatgpt.com, "Commands"), which fills the message box without sending it, so no
-  clipboard is needed. A long note becomes a request to read the saved file, as for Claude Code.
+  clipboard is needed. A long note becomes a request to read the saved file, and the toast says so.
   The original is never deleted on these paths, as with In OpenCode (`codex_open.rs`).
 - **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;

@@ -28,16 +28,23 @@ fn the_chatgpt_link_carries_the_note_and_the_folder_encoded() {
     let url = chatgpt_url(Path::new(r"\\?\C:\work\my repo"), "## Goal\nFix & go? 100%");
     assert_eq!(url, "codex://new?prompt=%23%23%20Goal%0AFix%20%26%20go%3F%20100%25&path=C%3A%5Cwork%5Cmy%20repo");
     let note = "## Goal\nSee transcript C:/Users/me/.claude/projects/x/abc.jsonl\n";
-    let url = chatgpt_link(Path::new("C:/w"), note, Path::new("C:/h/note.md")).unwrap();
+    let (url, whole) = chatgpt_link(Path::new("C:/w"), note, Path::new("C:/h/note.md")).unwrap();
     assert!(url.contains("abc.jsonl"), "the transcript link is passed as written");
+    assert!(whole);
+    assert_eq!(chatgpt_toast(whole), CHATGPT_OPENED);
+    // A verbatim network path is the plain `\\server\share` form.
+    let url = chatgpt_url(Path::new(r"\\?\UNC\server\share\repo"), "x");
+    assert!(url.ends_with("&path=%5C%5Cserver%5Cshare%5Crepo"), "{url}");
 }
 
 #[test]
 fn a_long_note_asks_the_chat_to_read_the_saved_file() {
     let note = format!("## Goal\n{}", "word ".repeat(1_000));
-    let url = chatgpt_link(Path::new("C:/w"), &note, Path::new("C:/h/note.md")).unwrap();
+    let (url, whole) = chatgpt_link(Path::new("C:/w"), &note, Path::new("C:/h/note.md")).unwrap();
     assert!(url.len() <= URL_MAX);
     assert!(url.contains("note.md") && url.contains("Read%20the%20handover%20file"), "{url}");
+    assert!(!whole);
+    assert_eq!(chatgpt_toast(whole), CHATGPT_OPENED_FILE, "the toast says the file is asked for");
     assert!(chatgpt_link(Path::new("C:/w"), "/compact", Path::new("x.md")).is_err(), "a command is refused");
 }
 
@@ -66,6 +73,29 @@ fn the_demo_opens_a_codex_tab_beside_the_source_and_records_nothing() {
     assert!(st.tabs.get(tab).unwrap().label.starts_with("Codex · "));
     assert_eq!(format!("{:?}", st.marks), marks);
     assert!(st.by_id.contains_key(&session.id), "the original stays");
-    let url = st.continue_in_chatgpt(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();
+    let (url, whole) = st.continue_in_chatgpt(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();
+    assert!(whole);
     assert!(url.starts_with("codex://new?prompt=%23%23%20Goal"));
+}
+
+#[test]
+fn an_npm_install_runs_its_native_codex_or_stays_hidden() {
+    let dir = std::env::temp_dir().join(format!("cs-npm-codex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(npm_codex(&dir), None, "no shim");
+    std::fs::write(dir.join("codex.cmd"), "").unwrap();
+    assert_eq!(npm_codex(&dir), None, "a shim without the native binary stays hidden");
+    let triple = if cfg!(target_arch = "aarch64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
+    let platform = if cfg!(target_arch = "aarch64") { "codex-win32-arm64" } else { "codex-win32-x64" };
+    let exe = dir
+        .join("node_modules/@openai/codex/node_modules/@openai")
+        .join(platform)
+        .join("vendor")
+        .join(triple)
+        .join("bin/codex.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "").unwrap();
+    assert_eq!(npm_codex(&dir), Some(exe));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
