@@ -106,6 +106,11 @@ pub(super) const NO_QUIET_PROMPT: &str =
     "Claude Code's prompt is not ready, so nothing was sent. Wait a moment and try again.";
 pub(super) const NOT_EMPTY: &str =
     "The input line in the terminal is not empty, so the message was not sent. Wait, or clear it in the terminal.";
+/// Send now or Send anyway while no input line of Claude Code's can be found on the screen (a
+/// panel such as `/skills` holds the keys, or the screen is being redrawn). Not the same as an
+/// input that holds text: nothing is typed, and the draft waits for the empty input.
+pub(super) const NO_INPUT_LINE: &str =
+    "Chat can't find Claude Code's input line on the screen, so nothing was typed. The message waits for it.";
 pub(super) const INPUT_HAS_TEXT: &str =
     "The CLI input line already contains text or an attachment. Check the terminal.";
 /// Stop while a row offering Esc to apply the blocked calls' marks is on screen.
@@ -115,6 +120,42 @@ pub(super) const MENU_OPEN: &str = "Close the CLI menu in the terminal before se
 pub(super) const ANSWER_LIKE: &str =
     "A message this short could answer a prompt of the running call: it waits for the call to end.";
 pub(super) const BAD_TEXT: &str = "The draft has unsupported control characters.";
+
+/// The refusal for a draft holding a control character the terminal cannot take as text, naming
+/// the first one found ("U+000C"); `None` when there is none. Line breaks and tabs are text; a
+/// CR is not (the editor's text has none, and one inside a paste could end it early). One text per character, kept for the life of the process (the box holds `&'static str`).
+pub(super) fn control_refusal(text: &str) -> Option<&'static str> {
+    use std::sync::Mutex;
+    static TEXTS: Mutex<Vec<(char, &'static str)>> = Mutex::new(Vec::new());
+    let c = text.chars().find(|c| c.is_control() && !matches!(c, '\n' | '\t'))?;
+    let mut texts = TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, text)) = texts.iter().find(|(k, _)| *k == c) {
+        return Some(text);
+    }
+    let text: &'static str = Box::leak(
+        format!(
+            "The draft holds a control character the terminal can’t take (U+{:04X}). Remove it, then send.",
+            c as u32
+        )
+        .into_boxed_str(),
+    );
+    texts.push((c, text));
+    Some(text)
+}
+
+/// Whether `error` is a refusal from [`control_refusal`] or [`BAD_TEXT`].
+pub(super) fn control_error(error: &str) -> bool {
+    error == BAD_TEXT || error.starts_with("The draft holds a control character")
+}
+
+/// A slash command followed by more lines (a skill and pasted notes): Claude Code takes it as
+/// typed, the command with its argument over several lines. Chat sends it as a message, one
+/// paste, so that the line breaks stay (owner, 2026-12-06).
+pub(super) fn slash_with_lines(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with('/') && text.contains('\n')
+}
+
 const IMAGE_TIMEOUT_NOTICE: &str = "Claude Code did not show the picture in time, so the message was not sent. It may still hold the picture: check the terminal before sending again.";
 const IMAGE_INTERRUPTED: &str = "Sending the picture was interrupted and the message was not sent. Your draft is kept; check the terminal, then send again.";
 /// After Enter, how long a command Chat typed on its own may stay on the input before Chat takes
@@ -611,6 +652,7 @@ pub(super) fn blocked(tab: &Tab, now: Instant, intent: Intent) -> Option<&'stati
         Intent::Now if pending && !chat.call_running(&tab.term, now) => Some(Reason::Tool.label()),
         Intent::Override if pending && !call_running => Some(Reason::Tool.label()),
         Intent::Override if gate == Gate::Running => Some("A turn is running. Use Queue to send after it ends."),
+        Intent::Override | Intent::Now if !chat.demo && prompt(&tab.term.screen).is_none() => Some(NO_INPUT_LINE),
         Intent::Override | Intent::Now if !chat.demo && !clean_prompt(&tab.term.screen) => Some(NOT_EMPTY),
         Intent::Slash if pending => Some(Reason::Tool.label()),
         // The transcript's running turn counts only while the screen shows one: a command's own
@@ -690,8 +732,9 @@ impl AppState {
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
         let running = || chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running;
-        let intent = if chat.shell_mode {
-            // A shell command goes into an idle input only, never into a running turn.
+        let intent = if chat.shell_mode || !force && slash_with_lines(&chat.editor.text) {
+            // A shell command, or a command over several lines, goes into an idle input only,
+            // never into a running turn (Claude Code would queue it as a message).
             Intent::Draft
         } else if !force {
             // While a turn runs, a message goes into Claude Code's visibly empty input at once, as
@@ -816,6 +859,16 @@ impl AppState {
             && !chat.echo_first
             && !text.trim().is_empty()
             && !text.trim_start().starts_with('/');
+        if let Some(why) = control_refusal(text) {
+            chat.refused(why, None);
+            return;
+        }
+        // A command over several lines takes no attachments: their paths or markers would go in
+        // front of the command, and it would no longer be one.
+        if !chat.shell_mode && slash_with_lines(text) && !chat.chips.is_empty() {
+            chat.refused(REMOVE_ATTACHMENTS, None);
+            return;
+        }
         let Some(bytes) = message_bytes(&chat.chips, text, notice) else {
             chat.refused(BAD_TEXT, None);
             return;
@@ -838,6 +891,18 @@ impl AppState {
             queue.intent = Intent::Now;
             chat.error = None;
             chat.retry = None;
+            return;
+        }
+        // No input line found at all (a panel holds the keys, a redraw): nothing is typed, and
+        // the draft waits for the empty input rather than stopping (screen report 2026-12-04).
+        if error == Some(NO_INPUT_LINE) {
+            if let Some(queue) = chat.queue.as_mut() {
+                queue.intent = intent;
+                chat.error = None;
+                chat.retry = None;
+            } else {
+                queue_send(tab, now, intent, released.and_then(|queue| queue.prepared));
+            }
             return;
         }
         if let Some(error) = error {
@@ -2209,7 +2274,7 @@ pub(super) fn send_bytes(chips: &[Chip], text: &str) -> Option<Vec<u8>> {
 /// A message's bytes as the user wrote it: Ultracode is Claude Code's own session switch
 /// (`/effort ultracode`), so nothing is added to the text for it.
 fn message_bytes(chips: &[Chip], text: &str, notice: bool) -> Option<Vec<u8>> {
-    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+    if control_refusal(text).is_some() {
         return None;
     }
     // Line breaks stay: the bracketed paste keeps them in one message.
@@ -2283,7 +2348,11 @@ fn advance_image(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             let picture_waits = (error.is_none() || intent == Intent::Override && error == Some(NOT_EMPTY))
                 && !tab.pane.as_ref().unwrap().chat.demo
                 && !clean_prompt(&tab.term.screen);
-            if draft_waits(intent, error) || picture_waits || intent == Intent::Now && error == Some(NOT_EMPTY) {
+            if draft_waits(intent, error)
+                || picture_waits
+                || intent == Intent::Now && error == Some(NOT_EMPTY)
+                || error == Some(NO_INPUT_LINE)
+            {
                 // Nothing was written. Release the clipboard permit and keep the first prepared
                 // picture if there is room. Like any queued send, it needs fresh clipboard consent.
                 drop(wait);

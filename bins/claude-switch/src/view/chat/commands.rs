@@ -105,6 +105,57 @@ const CLI_COMMANDS: &[&str] = &[
     "ultrareview",
 ];
 
+/// Claude Code's own commands that open a panel in the terminal and wait for its keys (a list to
+/// move in, a form, a sign-in): Chat cannot show them, so in a terminal tab the drawer opens
+/// with the keyboard and the command is typed there (owner, 2026-12-06). Aliases are resolved.
+const PANELS: &[&str] = &[
+    "mcp",
+    "config",
+    "agents",
+    "hooks",
+    "memory",
+    "permissions",
+    "plugin",
+    "skills",
+    "login",
+    "logout",
+    "doctor",
+    "status",
+    "ide",
+    "export",
+    "output-style",
+    "terminal-setup",
+    "install-github-app",
+    "install-slack-app",
+    "privacy-settings",
+    "resume",
+    "rewind",
+    "theme",
+    "tasks",
+    "sandbox",
+    "statusline",
+    "rate-limit-options",
+];
+
+/// The command a typed name stands for: its alias resolved, in lower case.
+fn canonical(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    ALIASES.iter().find(|(alias, _)| *alias == name).map_or(name, |(_, c)| (*c).to_owned())
+}
+
+/// Whether `line` is one of Claude Code's commands that opens a panel in the terminal.
+pub(super) fn opens_panel(line: &str) -> bool {
+    let Some(name) = line.trim().strip_prefix('/').and_then(|s| s.split_whitespace().next()) else { return false };
+    PANELS.contains(&canonical(name).as_str())
+}
+
+/// The command `line` names (`/settings` gives `config`), when it is the name alone.
+pub(super) fn bare(line: &str) -> Option<String> {
+    let mut words = line.trim().strip_prefix('/')?.split_whitespace();
+    let name = words.next()?;
+    words.next().is_none().then(|| canonical(name))
+}
+
 pub(super) fn is_cli_command(name: &str) -> bool {
     CLI_COMMANDS.iter().any(|c| name.eq_ignore_ascii_case(c))
 }

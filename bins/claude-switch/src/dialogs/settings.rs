@@ -15,6 +15,7 @@ mod cc_status;
 pub(crate) mod cc_updates;
 mod chat_page;
 mod claude_code;
+mod mcp;
 mod meaning;
 mod pages;
 pub(crate) mod peek;
@@ -23,6 +24,9 @@ mod tiles;
 pub(crate) use cc_advanced::Page as CcPage;
 pub(crate) use cc_status::Read as CcRead;
 pub(crate) use chat_page::CHAT;
+pub(crate) use claude_code::CLAUDE_CODE;
+pub(crate) use mcp::MCP_SERVERS;
+pub(crate) use mcp::Read as McpRead;
 pub(crate) use pages::Settings;
 
 pub(crate) const TERMINAL: &str = "Terminal";
@@ -250,7 +254,7 @@ pub(crate) fn refresh_helper_rows(st: &mut AppState) {
 
 /// Shows what the Claude Code pages read or saved in the background. True when there was something.
 pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
-    cc_advanced::take_job(st) | cc_status::take_job(st)
+    cc_advanced::take_job(st) | cc_status::take_job(st) | mcp::take_job(st)
 }
 
 /// Settings, after the one-time question about OpenCode or claude-workers when either was
@@ -286,6 +290,7 @@ fn prepare_page(st: &mut AppState, index: usize) {
     }
     if PAGES[index].0 == cc_status::STATUS {
         cc_status::load(st);
+        mcp::load(st);
     }
     if PAGES[index].0 == HANDOVERS {
         if let crate::source::Source::Real(roots) = &st.source {
@@ -653,6 +658,8 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             }
         }
         Outcome::Changed { id, value } if cc_status::owns(id) => cc_status::apply(st, id, Some(value)),
+        // Read only: its one-choice rows change nothing.
+        Outcome::Changed { id, .. } if mcp::owns(id) => {}
         Outcome::Changed { id, value } if cc_updates::owns(id) => cc_updates::apply(st, id, Some(value)),
         Outcome::Action(id) if cc_updates::owns(id) => cc_updates::apply(st, id, None),
         Outcome::Action(id) if chat_page::owns(id) => {
@@ -1046,7 +1053,9 @@ mod tests {
         // The demo's status: version, sign-in, email, organization, plan, settings, managed,
         // memory, two MCP servers, four counts and two models.
         let status: Vec<u32> = std::iter::once(cc_status::ACCOUNT)
-            .chain(cc_status::INFO..cc_status::INFO + 16)
+            .chain(cc_status::INFO..cc_status::INFO + 8)
+            .chain(mcp::INFO..mcp::INFO + 4)
+            .chain(cc_status::INFO + 8..cc_status::INFO + 14)
             .chain([cc_status::OPEN_USAGE])
             .collect();
         let expected: &[&[u32]] = &[

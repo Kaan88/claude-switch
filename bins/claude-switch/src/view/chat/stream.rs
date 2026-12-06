@@ -43,6 +43,14 @@ const REWIND_FROM_MESSAGE: &str =
 /// `/resume` typed: Switch opens the Sessions list instead (`AppState::json_instead`).
 pub(super) const RESUME_FROM_LIST: &str =
     "In JSON mode, open another session from the Sessions list; /resume is not available here.";
+/// `/mcp` typed in a JSON tab: Switch's own MCP servers page opens instead (owner, 2026-12-06).
+pub(super) const MCP_IN_SETTINGS: &str = "In JSON mode, Claude Code's MCP servers are in Settings, opened for you.";
+/// `/config` (or `/settings`) typed in a JSON tab: the Claude Code settings pages open instead.
+pub(super) const CONFIG_IN_SETTINGS: &str =
+    "In JSON mode, Claude Code's settings are in Switch's Settings, opened for you.";
+/// `/model` or `/effort` alone in a JSON tab: its chip's menu opens instead.
+pub(super) const MODEL_FROM_CHIP: &str = "Choose the model from the model chip under the box.";
+pub(super) const EFFORT_FROM_CHIP: &str = "Choose the effort from the effort chip under the box.";
 /// `/theme` typed: Switch opens its own theme setting instead (`AppState::json_instead`).
 pub(super) const THEME_IN_SETTINGS: &str =
     "Chat follows Switch's own theme: Settings › Appearance › Theme. /theme is not available in JSON mode.";
@@ -663,12 +671,46 @@ fn refused_text(command: &str) -> &'static str {
 pub(crate) enum Instead {
     Sessions,
     Appearance,
+    /// Settings, Claude Code's MCP servers.
+    Mcp,
+    /// Settings, the Claude Code pages.
+    Config,
+    /// The model chip's menu.
+    Model,
+    /// The effort chip's menu.
+    Effort,
+}
+
+impl Instead {
+    /// What the box says, the line kept in it.
+    pub(super) fn notice(self) -> &'static str {
+        match self {
+            Instead::Sessions => RESUME_FROM_LIST,
+            Instead::Appearance => THEME_IN_SETTINGS,
+            Instead::Mcp => MCP_IN_SETTINGS,
+            Instead::Config => CONFIG_IN_SETTINGS,
+            Instead::Model => MODEL_FROM_CHIP,
+            Instead::Effort => EFFORT_FROM_CHIP,
+        }
+    }
 }
 
 /// Whether `line` in this tab is a command Switch answers with one of its own views.
 pub(super) fn instead(tab: &Tab, line: &str) -> Option<Instead> {
     let st = tab.stream.as_ref()?;
     let name = line.trim().strip_prefix('/')?.split_whitespace().next()?;
+    // Terminal-only panels with a screen of Switch's own (owner, 2026-12-06). With an argument
+    // `/model` and `/effort` go as before; the others open their page whatever follows.
+    match super::commands::bare(line).as_deref() {
+        Some("model") => return Some(Instead::Model),
+        Some("effort") => return Some(Instead::Effort),
+        _ => {}
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "mcp" => return Some(Instead::Mcp),
+        "config" | "settings" => return Some(Instead::Config),
+        _ => {}
+    }
     let offered = (!st.session.slash_commands.is_empty()).then_some(st.session.slash_commands.as_slice());
     match super::commands::json_command(name, offered)? {
         JsonCommand::Refused("resume") => Some(Instead::Sessions),

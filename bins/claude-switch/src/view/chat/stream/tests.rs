@@ -2873,3 +2873,51 @@ fn a_rollover_stopped_for_a_busy_json_tab_waits_until_it_is_at_rest() {
     tab(&mut app).auto.blocked = None;
     assert_eq!(app.in_place_blocker(id, SID), None);
 }
+
+/// Owner, 2026-12-06: in a JSON tab a terminal-only command opens Switch's own screen where one
+/// exists (`/mcp`, `/config`, `/model` and `/effort` alone); with an argument `/model` goes as
+/// before, and one with no screen of Switch's keeps the refusal. Nothing is sent, and the tab
+/// stays a JSON tab.
+#[test]
+fn terminal_only_commands_open_switchs_own_screens_in_a_json_tab() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    for (line, page) in [
+        ("/mcp", crate::dialogs::MCP_SERVERS),
+        ("/mcp list", crate::dialogs::MCP_SERVERS),
+        ("/config", crate::dialogs::CLAUDE_CODE),
+        ("/settings", crate::dialogs::CLAUDE_CODE),
+    ] {
+        app.dialog = None;
+        assert!(app.json_instead(line, true), "{line}");
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Settings(_))), "{line}: Settings opens");
+        assert_eq!(app.settings_category, Some(page), "{line}");
+        assert!(tab(&mut app).stream.is_some(), "the tab never switches to the CLI by itself");
+    }
+    app.dialog = None;
+    assert_eq!(super::instead(tab(&mut app), "/model"), Some(super::Instead::Model));
+    assert_eq!(super::instead(tab(&mut app), "/effort"), Some(super::Instead::Effort));
+    assert_eq!(super::instead(tab(&mut app), "/model sonnet"), None);
+    assert!(app.json_instead("/model", true));
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!((chat.editor.text.as_str(), chat.error), ("/model", Some(MODEL_FROM_CHIP)));
+    assert!(says(&fake).is_empty());
+    offer_commands(&mut app, &fake);
+    fake.take_sent();
+    type_slash(&mut app, "/doctor");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.error, Some(TERMINAL_ONLY));
+    assert!(says(&fake).is_empty());
+}
+
+/// Owner, 2026-12-06: a skill with notes over several lines goes as typed, line breaks kept.
+#[test]
+fn a_command_with_lines_goes_as_typed_in_a_json_tab() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let line = "/probe-skill Sfera, check project notes first:\n\nnotes\nhttps://example.com/x";
+    type_slash(&mut app, line);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, None);
+    let sent: Vec<String> = says(&fake).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(sent, [line]);
+}

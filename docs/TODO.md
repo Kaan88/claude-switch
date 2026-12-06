@@ -180,6 +180,28 @@ detects "owner GONE" but does not close the job by itself.
   (learn.chatgpt.com, "Commands"), which fills the message box without sending it, so no
   clipboard is needed. A long note becomes a request to read the saved file, and the toast says so.
   The original is never deleted on these paths, as with In OpenCode (`codex_open.rs`).
+- **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06; done
+  2026-12-07): in a terminal tab a command followed by more lines goes as one paste, line breaks
+  kept, only into an idle input and without attachments; a real control
+  character is refused by name ("U+000C"). JSON tabs already sent it as typed; tests for both.
+- **Run terminal-only slash commands from Chat** (owner, 2026-12-06; done 2026-12-07): in a terminal
+  tab a command that opens a panel (`/mcp`, `/config`, `/agents`, `/hooks`, `/permissions`, ...)
+  opens the CLI drawer with the keyboard and is typed there through the command gate. In a JSON tab
+  `/mcp` opens that list (Settings › Claude Code › Status), `/config` and `/settings` the Claude Code page,
+  `/model` and `/effort` alone their chip's menu; `/resume`, `/theme`, `/rewind` as before; the rest
+  keeps the refusal with the CLI button, and the tab never switches by itself.
+- **MCP servers in Settings** (owner, 2026-12-04; done 2026-12-07, read-only first as agreed):
+  Settings › Claude Code › Status lists every account's MCP servers (no page of its own: the rail
+  has no room for one more at the smallest window) (user and local scope from each
+  `.claude.json`, project scope from the shown tab's `.mcp.json`) with scope, accounts, transport and
+  the command's file name or the address's host; no argument, env value, header, token or address
+  path is read (`crates/core/src/mcp_servers.rs`). Not built: connection state, remove/add/turn off,
+  `alwaysLoad`, the per-tab "Artifacts tools" switch.
+- **Chat stopped on a misread screen** (screen report 2026-12-04 16:15; done 2026-12-07): the screen
+  showed the `/skills` panel, so no input line could be read, and Send anyway said the input was not
+  empty. No input line found is now its own case (`NO_INPUT_LINE`): nothing is typed, the draft waits
+  and goes once the empty input is back; text on a found input line still refuses as before.
+
 - **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
   done 2026-12-07, `crates/core/src/helpers.rs`, `bins/claude-switch/src/helpers_offer.rs`): Claude
@@ -2080,16 +2102,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
-  `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
-  (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a
-  command or enter a single slash command without control characters." Claude Code itself accepts a
-  skill or command with multi-line arguments. Send it as typed (newlines as the CLI takes them), and
-  only refuse or clean real control characters, saying which one.
-
-- **Run terminal-only slash commands from Chat (open the CLI drawer and type it), not only point to the CLI button** (owner, 2026-12-06): they are shown as text
-  instead of working as they do in the terminal. Today `/mcp` and similar are shown as text instead of working as they do in the terminal; they should run from Chat by opening the CLI drawer and typing the command there, not only point to the CLI button.
-  - JSON tabs (owner, 2026-12-06): a terminal-only command opens Switch's own screen where one exists (`/mcp` the MCP servers page of item 15, `/config` the Claude Code settings pages, `/model` and `/effort` their chips; `/resume`, `/theme`, `/rewind` as today). Anything without a Switch screen keeps the refusal with the CLI button. The tab never switches to the CLI by itself.
 - **Handovers leave duplicate sessions (in place and manual): stop it, or add a "Clean up duplicates" action that shows what it would delete** (owner, 2026-12-05 and 2026-12-06):
   - Manual compact and in-place compact leave the old session behind as a duplicate, even with "delete" ticked.
   - After a handover that continues in the same tab, the old session stays in the session list (and on
@@ -2148,26 +2160,6 @@ as the second account, Windows Terminal, the desktop hand-over.
       :631) does not give up: after 120 s it pauses with a toast and keeps waiting (corrected
       2026-12-01). A file written during a tool call cannot come from `due()`, which needs an
       ended turn with no tool pending: another path made it.
-
-- **Chat stopped on a misread screen** (screen report 2026-12-04 16:15): "The CLI input line is not
-  visibly empty", while the same report says the screen showed no prompt at all and the session
-  was neither idle nor working. Tell "no input line found" from "input line not empty", and wait or
-  retry instead of stopping.
-
-- **MCP servers in Settings** (owner, 2026-12-04): a Settings page to see and edit Claude Code's
-  MCP servers for every account at once. Each account keeps its own list (`mcpServers` in each
-  `.claude-accounts\<name>\cli\.claude.json`, beside the default `~/.claude.json` and project
-  scopes), so removing a server by hand meant running `claude mcp remove` once per folder with
-  `CLAUDE_CONFIG_DIR` set. Show each server with its scope, account(s) and state (connected, failed,
-  needs sign-in); remove, add and turn off per account or for all; offer `alwaysLoad: false` per
-  server (its tools then load only when needed: tool search); list claude.ai connectors read-only
-  with where to turn them off. Write through `claude mcp` where it can, not by editing the files.
-  Also a switch per account and per tab, "Artifacts tools in this tab": off starts the tab without
-  the claude-artifacts connector. Measured 2026-12-04 (2.1.336, Haiku, logged requests): 7 of its
-  tools always load in full, about 4,600 tokens a request, forced by the server itself, so
-  `ENABLE_TOOL_SEARCH` does not defer them (the other 34 are already names only). Off loses
-  artifact publishing in that tab; find the narrowest supported way (`--disallowedTools` for those
-  tools, or the connector setting) and check it with one logged run.
 
 - **Summarize for search by meaning should run in the background** (owner's screenshot,
   2026-12-04): the "Asking the model..." dialog stays over the window while the summaries are made

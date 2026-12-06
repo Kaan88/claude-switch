@@ -11,8 +11,6 @@ pub(super) const OPEN_USAGE: u32 = 601;
 /// The read-only rows, numbered from here in the order shown.
 pub(super) const INFO: u32 = 602;
 const LAST: u32 = 640;
-/// MCP servers listed by name; the rest are counted.
-const MCP_ROWS: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct Read {
@@ -132,16 +130,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     rows.push(info("Managed settings", managed, "Set for the whole computer; they win."));
     let memory = status.memory.map_or_else(|| "None".to_owned(), |n| format!("CLAUDE.md, {n} lines"));
     rows.push(info("User memory", &memory, "Each folder can add its own CLAUDE.md."));
-    rows.push(Row::header("MCP servers (user scope)"));
-    if status.mcp.is_empty() {
-        rows.push(info("Servers", "None", "Plugins and folders can add more."));
-    }
-    for (name, kind) in status.mcp.iter().take(MCP_ROWS) {
-        rows.push(info(name, kind, ""));
-    }
-    if status.mcp.len() > MCP_ROWS {
-        rows.push(info("More", &format!("{}", status.mcp.len() - MCP_ROWS), ""));
-    }
+    rows.extend(super::mcp::rows(st));
     if let Some(stats) = &st.cc_status.stats {
         rows.push(Row::header(if stats.partial { "Stats (newest 8 MiB of prompts)" } else { "Stats" }));
         rows.push(info("Prompts", &stats.prompts.to_string(), "Typed in this account."));
