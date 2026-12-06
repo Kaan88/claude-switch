@@ -171,6 +171,15 @@ detects "owner GONE" but does not close the job by itself.
   worker job now shows the call's effort, else the worker's, else the engine's default by name (Agents
   card and details). Tests: `workers::tests`, `workers_page::tests`, the agent card, and
   `an_agents_effort_comes_from_its_records_and_the_head_is_read_once`. Not looked at in the running app.
+- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05; done 2026-12-07): the handover
+  preview offers "In Codex CLI" and "In ChatGPT app" under an "Open in… ▾" button beside Copy and
+  Save as… (the card widens to 880 px; all fold into More when narrow), each only when installed
+  (`codex.exe` on PATH, or the native binary of an npm install; the `codex:` URL scheme registered).
+  Codex opens in a tab beside the source as `codex --cd <folder> -- <note>` (`codex --help`); the
+  ChatGPT app gets the documented deep link `codex://new?prompt=…&path=<folder>`
+  (learn.chatgpt.com, "Commands"), which fills the message box without sending it, so no
+  clipboard is needed. A long note becomes a request to read the saved file, and the toast says so.
+  The original is never deleted on these paths, as with In OpenCode (`codex_open.rs`).
 - **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
   done 2026-12-07, `crates/core/src/helpers.rs`, `bins/claude-switch/src/helpers_offer.rs`): Claude
@@ -2107,13 +2116,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 
 
-- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05): a "hand over and open" for them,
-  beside the existing OpenCode one, rather than a full session conversion: make the handover note
-  from a Claude session (as today) and open it as the first message of a new Codex CLI session or
-  a new chat in the ChatGPT desktop app. Find the supported way to start each with a prompt (a
-  command-line argument, a file, or the clipboard plus opening the app) and keep the note's
-  transcript link usable from there. Both open with the session's working folder set (Codex started
-  in that folder; for ChatGPT desktop, the folder or project its Codex/work mode uses, where it has one).
 
 - **Automatic handover trigger** (owner, 2026-12-01 to 2026-12-05; must not happen), four faults:
   - **The setting is ignored** (handover-starts.log, 2026-12-04/05):

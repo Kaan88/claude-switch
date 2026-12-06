@@ -39,9 +39,33 @@ pub fn draw_history_row(st: &mut AppState, p: &mut Painter, id: &str, x: f32, y:
 }
 
 impl Compact {
+    /// The review footer's left group: Copy and Save as…, and "Open in… ▾" for Codex CLI and the
+    /// ChatGPT app where either is installed (its menu is `elsewhere_actions`).
+    pub(super) fn left_actions(&self) -> Vec<(&'static str, bool, u32)> {
+        let mut items = vec![("Copy", false, COPY), ("Save as…", false, SAVE)];
+        if self.offers.codex || self.offers.chatgpt {
+            items.push((OPEN_IN_LABEL, false, OPEN_IN));
+        }
+        items
+    }
+
+    /// What "Open in… ▾" offers: only the installed ones.
+    pub(super) fn elsewhere_actions(&self) -> Vec<(&'static str, u32)> {
+        let mut items = Vec::new();
+        if self.offers.codex {
+            items.push(("In Codex CLI", CODEX));
+        }
+        if self.offers.chatgpt {
+            items.push(("In ChatGPT app", CHATGPT));
+        }
+        items
+    }
+
     pub fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
-        // The review is wider when the window has room, so its six footer actions fit in a row.
-        let (width, height) = if self.phase == Phase::Preview { (760.0_f32, 480.0_f32) } else { (660.0, 410.0) };
+        // The review is wider when the window has room, so its footer actions fit in a row.
+        // "Open in… ▾" (Codex CLI or the ChatGPT app installed) needs a wider card to stay unfolded.
+        let review_w = if self.offers.codex || self.offers.chatgpt { 880.0_f32 } else { 760.0 };
+        let (width, height) = if self.phase == Phase::Preview { (review_w, 480.0_f32) } else { (660.0, 410.0) };
         let card = dialog_card(width.min(w - 28.0), height.min(h - 24.0), w, h);
         let footer = d.card(p, card);
         let body = Rect::new(card.x + DIALOG_PAD, card.y + 51.0, card.w - DIALOG_PAD * 2.0, footer.y - card.y - 51.0);
@@ -223,8 +247,8 @@ impl Compact {
         let row = Rect::new(body.x, footer.y - 50.0, body.w, 20.0);
         let json_w = if self.json_offered { self.draw_json_box(d, p, row) } else { 0.0 };
         self.draw_delete_box(d, p, Rect::new(row.x, row.y, (row.w - json_w).max(0.0), row.h));
-        // Copy and Save as… keep the text without acting on it: their own group on the left,
-        // folded into “More ▾” when the card is too narrow for both groups.
+        // Copy and Save as… keep the text without acting on it, and Open in… hands it to another
+        // tool: their own group on the left, folded into “More ▾” when the card is too narrow.
         self.more_at = d.footer_split(
             p,
             footer,
@@ -234,9 +258,10 @@ impl Compact {
                 ("Cancel", false, CANCEL),
                 ("Back", false, BACK),
             ],
-            &[("Copy", false, COPY), ("Save as…", false, SAVE)],
+            &self.left_actions(),
             MORE,
         );
+        self.open_in_at = d.hits.iter().rev().find(|(_, t)| *t == Target::Dialog(OPEN_IN)).map(|(r, _)| *r);
     }
 
     /// "Open in JSON mode" (Alt+J) at the right of the delete box's row, as on New session; quiet
@@ -262,7 +287,8 @@ impl Compact {
 
     /// "Delete the original session afterwards" (Alt+D), off each time the dialog opens.
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let label = format!("{} (to the Recycle Bin, not with In OpenCode)  ·  Alt+D", crate::delete::CHECKBOX);
+        let label =
+            format!("{} (to the Recycle Bin, not when opened in another tool)  ·  Alt+D", crate::delete::CHECKBOX);
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(

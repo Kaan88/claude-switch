@@ -369,38 +369,50 @@ fn review_footer_fits_from_the_smallest_window_to_a_wide_one_at_every_scale() {
     let text = "## Goal\n\n> Localize Sfera subtitle projects into Turkish, working from the English EMT plus German \
                 audio evidence, then verify and write by code. Two jobs completed back to back.\n";
     dialog.apply(&mut st, Ok(Update::Preview(text.repeat(4))));
-    let footer_ids = [OK, OPENCODE, CANCEL, BACK, COPY, SAVE, MORE];
-    // 620 px is narrower than the window can be made: it stands for a card with less room.
-    for (w, h) in [(620.0, 480.0), (760.0, 480.0), (900.0, 600.0), (1400.0, 900.0)] {
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            let shot = (scale == 1.0).then(|| format!("cs-review-{w}x{h}"));
-            let hits = draw_review(&mut dialog, w, h, scale, shot.as_deref());
-            let card = dialog_card(760.0_f32.min(w - 28.0), 480.0_f32.min(h - 24.0), w, h);
-            let buttons: Vec<_> = hits
-                .iter()
-                .filter_map(|(r, t)| match t {
-                    Target::Dialog(id) if footer_ids.contains(id) => Some((*id, *r)),
-                    _ => None,
-                })
-                .collect();
-            for (id, r) in &buttons {
-                assert!(
-                    r.x >= card.x + DIALOG_PAD - 0.5 && r.right() <= card.right() - DIALOG_PAD + 0.5,
-                    "{w}x{h}@{scale}: {id} {r:?}"
-                );
-                assert!(r.y >= card.bottom() - DIALOG_FOOTER && r.bottom() <= card.bottom(), "{w}x{h}@{scale}: {id}");
-            }
-            for (i, (a, ra)) in buttons.iter().enumerate() {
-                for (b, rb) in &buttons[i + 1..] {
-                    assert!(ra.right() <= rb.x || rb.right() <= ra.x, "{w}x{h}@{scale}: {a} overlaps {b}");
+    let footer_ids = [OK, OPENCODE, CANCEL, BACK, COPY, SAVE, OPEN_IN, MORE];
+    // Without, then with Codex and the ChatGPT app installed ("Open in… ▾" joins the left group
+    // and the card widens to 880 px; every action shows from a 900 px window).
+    for (offered, card_w, unfolded_from) in [(false, 760.0_f32, 760.0), (true, 880.0, 900.0)] {
+        dialog.offers = crate::codex_open::Offers { codex: offered, chatgpt: offered };
+        // 620 px is narrower than the window can be made: it stands for a card with less room.
+        for (w, h) in [(620.0, 480.0), (760.0, 480.0), (900.0, 600.0), (1400.0, 900.0)] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let shot = (scale == 1.0).then(|| format!("cs-review-{w}x{h}"));
+                let hits = draw_review(&mut dialog, w, h, scale, shot.as_deref());
+                let card = dialog_card(card_w.min(w - 28.0), 480.0_f32.min(h - 24.0), w, h);
+                let buttons: Vec<_> = hits
+                    .iter()
+                    .filter_map(|(r, t)| match t {
+                        Target::Dialog(id) if footer_ids.contains(id) => Some((*id, *r)),
+                        _ => None,
+                    })
+                    .collect();
+                for (id, r) in &buttons {
+                    assert!(
+                        r.x >= card.x + DIALOG_PAD - 0.5 && r.right() <= card.right() - DIALOG_PAD + 0.5,
+                        "{w}x{h}@{scale}: {id} {r:?}"
+                    );
+                    assert!(
+                        r.y >= card.bottom() - DIALOG_FOOTER && r.bottom() <= card.bottom(),
+                        "{w}x{h}@{scale}: {id}"
+                    );
                 }
-            }
-            let has = |id| buttons.iter().any(|(b, _)| *b == id);
-            assert!(has(OK) && has(OPENCODE) && has(CANCEL) && has(BACK), "{w}x{h}");
-            // Copy and Save as… are either both shown or both behind More.
-            assert!((has(COPY) && has(SAVE) && !has(MORE)) || (!has(COPY) && !has(SAVE) && has(MORE)), "{w}x{h}");
-            if w >= 760.0 {
-                assert!(has(COPY), "the smallest window shows every action: {w}x{h}");
+                for (i, (a, ra)) in buttons.iter().enumerate() {
+                    for (b, rb) in &buttons[i + 1..] {
+                        assert!(ra.right() <= rb.x || rb.right() <= ra.x, "{w}x{h}@{scale}: {a} overlaps {b}");
+                    }
+                }
+                let has = |id| buttons.iter().any(|(b, _)| *b == id);
+                assert!(has(OK) && has(OPENCODE) && has(CANCEL) && has(BACK), "{w}x{h}");
+                // Copy and Save as… are either both shown or both behind More.
+                assert!(
+                    (has(COPY) && has(SAVE) && has(OPEN_IN) == offered && !has(MORE))
+                        || (!has(COPY) && !has(SAVE) && !has(OPEN_IN) && has(MORE)),
+                    "{w}x{h}"
+                );
+                if w >= unfolded_from {
+                    assert!(has(COPY), "every action shows: {w}x{h}, offered {offered}");
+                }
             }
         }
     }
@@ -575,4 +587,61 @@ fn a_full_focus_row_is_drawn_without_its_hanging_space_so_no_word_is_cut() {
         hung |= p.measure(Face::Mono, 13.0, text) > width + 0.5;
     }
     assert!(hung, "a row's trailing space is what used to push it past the edge");
+}
+
+#[test]
+fn codex_and_chatgpt_are_offered_only_when_installed() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(
+        &mut st,
+        Ok(Update::Preview(
+            "## Goal
+
+Continue."
+                .into(),
+        )),
+    );
+    let shown = |hits: &[(Rect, Target)], id| hits.iter().any(|(_, t)| *t == Target::Dialog(id));
+    let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
+    assert!(!shown(&hits, OPEN_IN), "not installed: not offered");
+    assert!(dialog.click(&mut st, now, CODEX, 0.0), "a stray id does nothing");
+    for (codex, chatgpt, labels) in [
+        (true, true, &["In Codex CLI", "In ChatGPT app"][..]),
+        (true, false, &["In Codex CLI"][..]),
+        (false, true, &["In ChatGPT app"][..]),
+    ] {
+        dialog.offers = crate::codex_open::Offers { codex, chatgpt };
+        // Full width: Copy and Save as… stay buttons beside Open in….
+        let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
+        assert!(shown(&hits, COPY) && shown(&hits, SAVE) && shown(&hits, OPEN_IN) && !shown(&hits, MORE));
+        st.menu = None;
+        assert!(dialog.click(&mut st, now, OPEN_IN, 0.0));
+        let Some((_, menu)) = &st.menu else { panic!("Open in… opens its menu") };
+        let got: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(got, labels);
+    }
+    // A narrow card folds them all into More.
+    draw_review(&mut dialog, 620.0, 480.0, 1.0, None);
+    assert!(dialog.click(&mut st, now, MORE, 0.0));
+    let Some((_, menu)) = &st.menu else { panic!("More opens its menu") };
+    let labels: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Copy", "Save as…", "In ChatGPT app"]);
+}
+
+#[test]
+fn in_codex_and_in_chatgpt_never_delete_the_original() {
+    for id in [CODEX, CHATGPT] {
+        let mut st = app();
+        let now = Instant::now();
+        let source = st.selected_session().unwrap().clone();
+        let mut dialog = Compact::new(&st, source.clone(), None);
+        dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+        dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
+        assert!(dialog.click(&mut st, now, DELETE_ORIGINAL, 0.0));
+        assert!(!dialog.click(&mut st, now, id, 0.0), "opened and closed");
+        assert!(st.by_id.contains_key(&source.id));
+        assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_some(), "says the original was kept");
+    }
 }
