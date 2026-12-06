@@ -234,7 +234,25 @@ pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
     cc_advanced::take_job(st) | cc_status::take_job(st)
 }
 
+/// Settings, after the one-time question about OpenCode or claude-workers when either was
+/// found and never asked about (`helpers_offer`); the page opens once it is answered.
 pub(crate) fn settings(st: &mut AppState, category: Option<&str>) -> Dialog {
+    // Not in tests: what this machine has installed must not change them (`helpers_offer` has its own).
+    if !cfg!(test)
+        && let Some(roots) = st.source.roots().cloned()
+    {
+        let opencode = crate::compact_runner::opencode().is_ok();
+        let workers = roots.primary_cli_dir().join("mcp-servers").join("workers").is_dir();
+        let page =
+            PAGES.iter().map(|(n, _)| *n).find(|n| Some(*n) == category.or(st.settings_category)).unwrap_or(PAGES[0].0);
+        if let Some(question) = st.helper_question(opencode, workers, Some(page)) {
+            return question;
+        }
+    }
+    settings_page(st, category)
+}
+
+pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog {
     let category = category.or(st.settings_category);
     let index = PAGES.iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
     prepare_page(st, index);

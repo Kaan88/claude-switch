@@ -138,8 +138,14 @@ impl AppState {
         self.meaning.cache.digests.get(id).filter(|d| !d.is_marker()).map(|d| d.summary.as_str())
     }
 
+    /// The engine in use: the chosen OpenCode model only after a yes to OpenCode for it and a
+    /// test call that did not fail (`helpers`); Claude otherwise.
+    pub fn meaning_engine(&self) -> Engine {
+        self.config.helpers.meaning_engine(&self.config.meaning.engine)
+    }
+
     pub fn meaning_engine_label(&self) -> String {
-        self.config.meaning.engine.label(&naming::worker_account(&self.config).name)
+        self.meaning_engine().label(&naming::worker_account(&self.config).name)
     }
 
     fn meaning_ready(&mut self) -> bool {
@@ -175,7 +181,7 @@ impl AppState {
     }
 
     fn meaning_stale(&self) -> Vec<usize> {
-        let engine = self.config.meaning.engine.key();
+        let engine = self.meaning_engine().key();
         self.meaning_sessions()
             .into_iter()
             .filter(|&i| self.meaning.cache.stale(&self.sessions[i].id, self.sessions[i].last_active_ms, &engine))
@@ -221,7 +227,7 @@ impl AppState {
         if self.source.is_demo() {
             return Ok(Route::Demo);
         }
-        match &self.config.meaning.engine {
+        match &self.meaning_engine() {
             Engine::Claude => Ok(Route::Claude {
                 program: crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?,
                 account: naming::worker_account(&self.config).clone(),
@@ -282,7 +288,7 @@ impl AppState {
         // Subjects go along only from sessions that may be sent now (not hidden since).
         let visible: std::collections::HashSet<String> =
             self.meaning_sessions().into_iter().map(|i| self.sessions[i].id.clone()).collect();
-        let engine = self.config.meaning.engine.clone();
+        let engine = self.meaning_engine().clone();
         self.start_meaning_job(move |route, cancel, cache, saved| {
             let mut items = Vec::new();
             for (id, active_ms, file, demo) in sessions {
@@ -344,7 +350,7 @@ impl AppState {
         }
         let refs: Vec<_> = set.iter().map(|(id, d)| (id.as_str(), d)).collect();
         let basis = meaning::ask_basis(&refs);
-        if let Some(answer) = self.meaning.cache.answer(&question, &self.config.meaning.engine.key(), basis).cloned() {
+        if let Some(answer) = self.meaning.cache.answer(&question, &self.meaning_engine().key(), basis).cloned() {
             self.show_meaning_answer(&answer, true);
             return;
         }
@@ -371,7 +377,7 @@ impl AppState {
 
     pub fn start_meaning_question(&mut self, question: String) {
         let set = self.meaning_set();
-        let engine = self.config.meaning.engine.clone();
+        let engine = self.meaning_engine().clone();
         self.start_meaning_job(move |route, cancel, cache, saved| {
             let cancelled = || cancel.cancelled();
             let answer = meaning::ask(cache, &question, &set, &engine, |request| route.submit(request, &cancelled))?;

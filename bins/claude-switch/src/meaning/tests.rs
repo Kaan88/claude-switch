@@ -43,6 +43,11 @@ fn the_confirmation_names_what_is_sent_and_to_which_model() {
     st.source = Source::Real(claude_switch_core::Roots { home: t.clone(), appdata: t.clone() });
     st.config.meaning.enabled = true;
     st.config.meaning.engine = Engine::OpenCode("prov/model-x".into());
+    // OpenCode chosen but never said yes to: Claude summarizes.
+    st.ask_meaning_index();
+    let Some(Dialog::Confirm { text, .. }) = &st.dialog else { panic!("no confirmation") };
+    assert!(text.contains("Claude Haiku"), "{text}");
+    st.config.helpers.names = true;
     st.ask_meaning_index();
     let Some(Dialog::Confirm { text, then: Pending::MeaningIndex, .. }) = &st.dialog else { panic!("no confirmation") };
     assert!(text.contains("OpenCode prov/model-x"), "{text}");

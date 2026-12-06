@@ -82,7 +82,7 @@ impl Compact {
                 FONT,
                 body.x,
                 body.y + 34.0,
-                if self.choice == Some(Choice::Model) { "Choose an OpenCode model" } else { "Choose an account" },
+                if self.choice == Some(Choice::Model) { "Choose who writes the handover" } else { "Choose an account" },
                 d.pal.text,
                 body.w,
             );
@@ -93,16 +93,16 @@ impl Compact {
         let busy = self.job.is_some();
         let ready = !busy && !self.models.is_empty();
         let account = self.accounts.get(self.account).map_or("No account", |a| a.1.as_str());
-        let model = self.models.get(self.model).map_or("No model selected", String::as_str);
+        let model = self.models.get(self.model).map_or("No model selected".into(), |m| writer_label(m));
         let half = (body.w - 16.0) / 2.0;
         let y = body.y + 54.0;
-        p.text(Face::Ui, FONT, body.x, y - 13.0, "OpenCode model", d.pal.muted, half);
+        p.text(Face::Ui, FONT, body.x, y - 13.0, "Written by", d.pal.muted, half);
         p.text(Face::Ui, FONT, body.x + half + 16.0, y - 13.0, "Open as", d.pal.muted, half);
         if ready {
             d.button(p, Rect::new(body.x, y, half, 32.0), &format!("{model}   ▾"), false, MODEL);
             d.button(p, Rect::new(body.x + half + 16.0, y, half, 32.0), &format!("{account}   ▾"), false, ACCOUNT);
         } else {
-            p.text(Face::Ui, FONT, body.x, y + 16.0, model, d.pal.muted, half);
+            p.text(Face::Ui, FONT, body.x, y + 16.0, &model, d.pal.muted, half);
             p.text(Face::Ui, FONT, body.x + half + 16.0, y + 16.0, account, d.pal.muted, half);
         }
         p.text(Face::Semibold, 13.0, body.x, body.y + 115.0, &self.focus_label(), d.pal.text, body.w);
@@ -112,11 +112,14 @@ impl Compact {
         } else if let Some(why) = blocked {
             p.paragraph_wrapped(Face::Ui, 13.0, body.x, body.y + 140.0, body.w, why, d.pal.text, Wrap::Words);
         }
+        if ready && let Some(note) = &self.note {
+            p.text(Face::Ui, 12.0, body.x, body.y + 97.0, note, d.pal.muted, body.w);
+        }
         let note = if busy {
             if self.data.is_some() && !self.models.is_empty() {
                 "Working… You can cancel without opening a new session."
             } else {
-                "Reading the transcript and OpenCode model list…"
+                "Reading the transcript…"
             }
         } else {
             "Focus changes emphasis only. You’ll review the handover before opening it."
@@ -302,12 +305,12 @@ impl Compact {
                 continue;
             }
             let (label, selected) = match self.choice {
-                Some(Choice::Model) => (self.models[i].as_str(), self.model == i),
-                Some(Choice::Account) => (self.accounts[i].1.as_str(), self.account == i),
+                Some(Choice::Model) => (writer_label(&self.models[i]), self.model == i),
+                Some(Choice::Account) => (self.accounts[i].1.as_str().into(), self.account == i),
                 Some(Choice::Agent) => unreachable!(),
-                None => (self.history[i].file_name().and_then(|n| n.to_str()).unwrap_or("Handover"), false),
+                None => (self.history[i].file_name().and_then(|n| n.to_str()).unwrap_or("Handover").into(), false),
             };
-            d.button(p, row, label, selected, OPTION + i as u32);
+            d.button(p, row, &label, selected, OPTION + i as u32);
             y += 29.0;
         }
         if self.scroll > 0 {

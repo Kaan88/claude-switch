@@ -60,16 +60,20 @@ pub fn extras(found: Option<&Found>) -> Vec<Extra> {
         Extra {
             name: "OpenCode",
             found: known(|f| f.opencode),
-            adds: "OpenCode tabs, and the models that write handover summaries.",
+            adds: "Optional: OpenCode tabs, and a model of your choice for handover summaries (Claude writes them otherwise). Asked once.",
             button: "Install",
             action: Action::Open("https://opencode.ai"),
         },
         Extra {
             name: "claude-workers",
             found: known(|f| f.workers),
-            adds: "An MCP server that lets Claude hand tasks to workers (Claude CLI, OpenCode, Codex).",
+            adds: "Optional: lets Claude hand tasks to workers (other Claude accounts, OpenCode, Codex). Windows: the installer from its Releases page; elsewhere setup.sh, then node workers.mjs add.",
             button: "How to",
-            action: Action::Open("https://github.com/Kaan88/claude-workers"),
+            action: Action::Open(if cfg!(windows) {
+                "https://github.com/Kaan88/claude-workers/releases/latest"
+            } else {
+                claude_switch_core::helpers::WORKERS_REPO
+            }),
         },
         Extra {
             name: "Handover plugin",
@@ -245,7 +249,16 @@ impl Welcome {
                 self.step = 2;
                 true
             }
-            OK | CANCEL => false,
+            OK | CANCEL => {
+                // Found extras are asked about once as the screen closes; until a yes nothing changes.
+                if !st.source.is_demo()
+                    && let Some(found) = self.found.clone()
+                    && let Some(question) = st.helper_question(found.opencode, found.workers, None)
+                {
+                    st.dialog = Some(question);
+                }
+                false
+            }
             BACK => {
                 self.step = 1;
                 true

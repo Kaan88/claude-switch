@@ -145,6 +145,18 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
+  done 2026-12-07, `crates/core/src/helpers.rs`, `bins/claude-switch/src/helpers_offer.rs`): Claude
+  (Haiku, on the account that owns the session) writes handovers and search summaries unless the
+  user said yes to OpenCode, asked once from the welcome screen or Settings (an existing approved
+  OpenCode model or search engine counts as yes); a test call before relying on OpenCode or
+  claude-workers, a failure keeps Claude and says why; a failed OpenCode handover offers "Do it with
+  Claude instead" on its card; automatic handovers try the chosen writer, then Claude. The Workers
+  page shows only after a yes and says what is missing (Node.js, Codex hides GPT workers, OpenCode
+  fails only OpenCode jobs, Claude accounts alone suffice) with directions to claude-workers
+  (Windows: the installer from its latest release, since v0.3.2; elsewhere setup.sh then
+  `node workers.mjs add`; docs/configuration.md), and that GPT workers with network can push and
+  post in read-only jobs.
 - **Raise Switch's toolkit pin** (2026-12-06, `feat/toolkit-adopt`): pinned to `010ac7e`;
   `$reviewedGit` and THIRD-PARTY-NOTICES updated; `updater::Guarded` adopted and the `.lck` added
   to the uninstall list. The rows taken are in `docs/toolkit-suggestions-2026-12.md`.
@@ -2032,23 +2044,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner,
-  2026-12-06; replaces "Claude writes the handover when OpenCode is missing"):
-  - By default every feature runs on Claude Code alone: the handover summary, Suggest names, search
-    by meaning and anything else that today needs an OpenCode model use Claude (a small model such
-    as Haiku, through `naming::ask_claude`, `crates/core/src/meaning.rs`), on the user's plan, and
-    the UI says so where it matters. Workers are the only feature that needs claude-workers.
-  - OpenCode and claude-workers are opt-in: when found (welcome screen, Settings), Switch asks once
-    whether to use them, and for what (the handover writer, names, workers); until the user says
-    yes, nothing changes.
-  - Found is not working: before Switch relies on OpenCode or a worker engine, it checks that it
-    actually runs (a short test call with the chosen model; claude-workers answering) and shows the
-    result; a failed check keeps Claude in use and says why. A failure mid-run (model error,
-    timeout) offers "Do it with Claude instead" on the card; it never switches silently.
-  - Automatic handovers follow the same order (the chosen writer, else Claude); if both fail they
-    stop as today. Handover safety rules unchanged (summary saved before /clear, review step).
-  - **Missing pieces:** when claude-workers or Node.js is not installed (or the OpenCode or Codex CLI a worker needs is missing; a missing Codex CLI hides the GPT workers, a missing OpenCode fails only OpenCode jobs; Claude Code alone works, with other Claude accounts as workers), the Workers page says so and gives directions to install it, instead of empty rows or a failure later.
-  - **Setup directions** (claude-workers session, 2026-12-06; pushed as claude-workers 19c2741, bridge 4.1.0; the Windows installer has no GitHub release yet, so link it only once one exists): point to claude-workers (README and `docs/configuration.md`); on Windows recommend the installer `claude-workers-setup-<ver>.exe` (app plus bridge), elsewhere `setup.sh` then `node workers.mjs add`; never name Workers Studio or model-gateway as the app's home. GPT workers with `"network": true` can push and post even in read-only jobs: say so where Switch hands them work.
 - **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
   `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
   (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a

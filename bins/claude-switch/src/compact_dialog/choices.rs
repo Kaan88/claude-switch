@@ -151,6 +151,11 @@ impl Compact {
             Some(Choice::Model) if i < self.models.len() => {
                 self.model = i;
                 let model = self.models[i].clone();
+                self.refresh_note(st);
+                if model == super::CLAUDE_ENTRY {
+                    // Claude for this handover; the saved OpenCode model stays for the next.
+                    return;
+                }
                 if let Source::Real(roots) = &st.source {
                     match claude_switch_core::config::update_compact(roots, |prefs| {
                         prefs.model = model;

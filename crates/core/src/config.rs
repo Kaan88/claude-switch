@@ -314,6 +314,9 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
     });
     let window_theme =
         str_field(&file, "windowTheme").filter(|s| matches!(*s, "light" | "dark")).unwrap_or("system").to_string();
+    let compact = crate::compact::Preferences::read(&file["compact"]);
+    let meaning = crate::meaning::Prefs::read(&file["meaning"]);
+    let helpers = crate::helpers::Helpers::read(&file, &compact, &meaning);
     Config {
         accounts,
         current,
@@ -340,8 +343,9 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         window_theme,
         appearance: AppearancePrefs::read(&file["appearance"]),
         chat: ChatPrefs::read(&file["chat"]),
-        compact: crate::compact::Preferences::read(&file["compact"]),
-        meaning: crate::meaning::Prefs::read(&file["meaning"]),
+        compact,
+        meaning,
+        helpers,
         updates: UpdatePrefs::read(&file["updates"]),
         welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
     }
@@ -510,6 +514,7 @@ fn config_value(config: &Config) -> Value {
         "chat": config.chat.json(),
         "compact": config.compact.json(),
         "meaning": config.meaning.json(),
+        "helpers": config.helpers.json(),
         "updates": config.updates.json(),
         "welcomeSeen": config.welcome_seen,
     })

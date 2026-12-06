@@ -58,6 +58,8 @@ pub struct WorkersTab {
     /// The window's wake, kept from the last poll for reads started between polls.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     cancel: Option<(String, Job<Result<Ended, Refused>>)>,
+    /// What is missing for workers, with directions (`helpers::workers_notes`).
+    pub notes: Vec<String>,
     /// What the last cancel did, for the job it was for.
     notice: Option<(String, Severity, &'static str, String)>,
     /// A job the panel's "Output" asked for by id: when the scan does not list it (old, removed or
@@ -543,10 +545,33 @@ pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// What is installed for workers: claude-workers' folder, Node.js, the Codex and OpenCode CLIs,
+/// and the saved workers by what runs them.
+pub(crate) fn pieces(roots: &claude_switch_core::Roots) -> claude_switch_core::helpers::Pieces {
+    let file = std::fs::read(roots.workers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let (codex_workers, opencode_workers, claude_workers) =
+        claude_switch_core::helpers::count_workers(&file.unwrap_or_default());
+    claude_switch_core::helpers::Pieces {
+        workers: roots.primary_cli_dir().join("mcp-servers").join("workers").is_dir(),
+        node: crate::compact_runner::native_program("node").is_some(),
+        codex: std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| ["codex.exe", "codex.cmd", "codex"].iter().any(|n| dir.join(n).is_file()))
+        }),
+        opencode: crate::compact_runner::opencode().is_ok(),
+        codex_workers,
+        opencode_workers,
+        claude_workers,
+        windows: cfg!(windows),
+        installer_released: claude_switch_core::helpers::INSTALLER_RELEASED,
+    }
+}
+
 impl AppState {
     /// Puts the Workers tab in the strip while the bridge's folder exists.
     pub fn check_workers_folder(&mut self) -> bool {
-        let there = self.workers.available();
+        // Only after the user said yes to claude-workers and it answered (`helpers`).
+        let there = self.workers.available() && (self.source.is_demo() || self.config.helpers.workers_on());
         let shown = self.tabs.workers_shown();
         if there == self.tabs.workers_tab {
             return false;
@@ -567,8 +592,9 @@ impl AppState {
 
     /// The real bridge's folder, at start (the demo keeps its own or none).
     pub fn start_workers(&mut self) {
-        if !self.source.is_demo() {
+        if let Some(roots) = self.source.roots().cloned() {
             self.workers = WorkersTab::new(bridge::folder());
+            self.workers.notes = claude_switch_core::helpers::workers_notes(&pieces(&roots));
         }
         self.check_workers_folder();
         self.poll_workers();
@@ -701,8 +727,25 @@ fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     if let Some(error) = &st.workers.error {
         p.paragraph_wrapped(Face::Ui, 12.0, rows.x + 18.0, rows.y + 14.0, rows.w - 36.0, error, pal.warn, Wrap::Words);
     } else if st.workers.scanned && st.workers.jobs.is_empty() {
-        let empty = "No jobs yet. Workers are background tasks a session hands to other agents; they appear here when one starts.";
-        p.paragraph_wrapped(Face::Ui, 13.0, rows.x + 18.0, rows.y + 14.0, rows.w - 36.0, empty, pal.muted, Wrap::Words);
+        let mut empty = "No jobs yet. Workers are background tasks a session hands to other agents; they appear here when one starts.".to_owned();
+        for note in &st.workers.notes {
+            empty.push_str(
+                "
+
+",
+            );
+            empty.push_str(note);
+        }
+        p.paragraph_wrapped(
+            Face::Ui,
+            13.0,
+            rows.x + 18.0,
+            rows.y + 14.0,
+            rows.w - 36.0,
+            &empty,
+            pal.muted,
+            Wrap::Words,
+        );
     }
     let now = now_ms();
     let first = (offset / ROW_H) as usize;

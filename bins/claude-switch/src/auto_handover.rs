@@ -215,6 +215,30 @@ struct Making {
     note: Option<String>,
 }
 
+/// The automatic handover's writers in order: the chosen OpenCode model, then Claude. A failure
+/// of the first is said in the result's error if Claude fails too, and never hidden: Claude's
+/// summary opens through the same review and safety steps as any other.
+pub(crate) fn write_in_order(
+    opencode: Option<Result<String, String>>,
+    claude: Option<impl FnOnce() -> Result<String, String>>,
+    cancelled: bool,
+) -> Result<String, String> {
+    let first = match opencode {
+        Some(Ok(text)) => return Ok(text),
+        Some(Err(e)) if cancelled => return Err(e),
+        Some(Err(e)) => Some(e),
+        None => None,
+    };
+    match (claude, first) {
+        (Some(write), None) => write(),
+        (Some(write), Some(why)) => {
+            write().map_err(|e| format!("OpenCode failed ({why}), and Claude failed too ({e})."))
+        }
+        (None, Some(why)) => Err(format!("OpenCode failed ({why}), and Claude Code's CLI was not found.")),
+        (None, None) => Err("No handover writer is available.".into()),
+    }
+}
+
 /// How long a finished summary waits for its tab's identity to settle.
 const IDENTITY_HOLD: Duration = Duration::from_secs(90);
 
@@ -2181,10 +2205,10 @@ impl AppState {
         }
     }
 
+    /// Claude writes when no OpenCode writer was chosen (on the user's own plan, no consent to
+    /// give), so an automatic handover can always run once it is wanted.
     fn auto_can_run(&self, tab: u64) -> bool {
         self.wants_auto(tab)
-            && compact::provider(&self.config.compact.model)
-                .is_some_and(|provider| self.config.compact.consents.contains(provider))
     }
 
     pub(crate) fn auto_handover_due(&mut self, tab: u64, session: &str, percent: u8, in_place: bool) {
@@ -2312,14 +2336,23 @@ impl AppState {
         if let Some(wait) = decided.and_then(|d| d.background_wait) {
             card.done.push((HandoverPhase::Background, Some(wait)));
         }
-        let program = match crate::compact_runner::opencode() {
-            Ok(program) => program,
-            Err(e) => {
+        // The chosen writer first, then Claude (`helpers::handover_order`); both failing stops as before.
+        let order = self.config.helpers.handover_order(&self.config.compact);
+        let opencode = order.iter().find_map(|w| match w {
+            claude_switch_core::helpers::Writer::OpenCode(model) => Some(model.clone()),
+            claude_switch_core::helpers::Writer::Claude => None,
+        });
+        let opencode = opencode.and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
+        let claude = crate::compact_runner::claude();
+        let claude = match (claude, &opencode) {
+            (Ok(program), _) => Some(program),
+            (Err(_), Some(_)) => None,
+            (Err(e), None) => {
                 t.handover_card = Some(card);
                 return self.auto_failed(tab, &session.id, &e);
             }
         };
-        let model = self.config.compact.model.clone();
+        let owner = claude_switch_core::helpers::owner(&self.config, &session.file).clone();
         let from = self.title_of(&session).to_owned();
         let data_session = session.clone();
         let name = from.clone();
@@ -2339,8 +2372,17 @@ impl AppState {
             // Read here, off the window's thread: the new tab's agent is then known (review M4).
             let _ = claude_switch_core::sessions::agent_setting(&file);
             let focus = data.chosen_focus(&prefs).1;
-            crate::compact_runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled())
-                .map(|text| Some((text, data.basis())))
+            let first = opencode.as_ref().map(|(program, model)| {
+                crate::compact_runner::make(&roots, program, model, &data, &focus, || cancel.cancelled())
+            });
+            write_in_order(
+                first,
+                claude.as_ref().map(|program| {
+                    || crate::compact_runner::make_with_claude(program, &owner, &data, &focus, || cancel.cancelled())
+                }),
+                cancel.cancelled(),
+            )
+            .map(|text| Some((text, data.basis())))
         });
         match job {
             Ok(job) => {
@@ -4649,5 +4691,27 @@ ROLLOVER: READY",
         assert_eq!(get(&settings, "claude-sonnet-4-6"), Some(550_000));
         assert_eq!(settings_window(&settings, None, &|_| None), None);
         assert_eq!(tokens("99999"), Some(MIN_COMPACT_WINDOW), "only the environment clamps");
+    }
+}
+
+#[cfg(test)]
+mod writer_order_tests {
+    use super::write_in_order;
+
+    /// The automatic handover's order: the chosen writer, else Claude; both failing stops, saying both.
+    #[test]
+    fn the_chosen_writer_first_then_claude_and_both_failing_stops() {
+        let claude = || Ok::<_, String>("by Claude".to_owned());
+        assert_eq!(
+            write_in_order(Some(Ok("by OpenCode".into())), Some(|| unreachable!()), false).unwrap(),
+            "by OpenCode"
+        );
+        assert_eq!(write_in_order(Some(Err("timeout".into())), Some(claude), false).unwrap(), "by Claude");
+        assert_eq!(write_in_order(None, Some(claude), false).unwrap(), "by Claude", "nothing chosen: Claude");
+        let both = write_in_order(Some(Err("timeout".into())), Some(|| Err("no answer".into())), false).unwrap_err();
+        assert!(both.contains("timeout") && both.contains("no answer"), "{both}");
+        let cancelled = write_in_order(Some(Err("Cancelled".into())), Some(|| unreachable!()), true);
+        assert_eq!(cancelled.unwrap_err(), "Cancelled", "a cancel never falls through to Claude");
+        assert!(write_in_order(Some(Err("x".into())), None::<fn() -> Result<String, String>>, false).is_err());
     }
 }

@@ -40,6 +40,7 @@ mod handover_in_place;
 mod handover_jobs;
 mod handover_pipe;
 mod handover_progress;
+mod helpers_offer;
 mod keytrace;
 mod list;
 mod local_clock;

@@ -61,6 +61,11 @@ pub(super) fn outcome(st: &mut AppState, o: &Outcome) -> bool {
         }
         Outcome::Changed { id: SET_MEANING_MODEL, value: Value::Choice(i) } if !st.config_damaged => {
             let Some(engine) = engines(st).into_iter().nth(*i) else { return true };
+            // Choosing an OpenCode model here is the user's own yes to OpenCode for it.
+            if matches!(engine, Engine::OpenCode(_)) {
+                st.config.helpers.names = true;
+                st.config.helpers.opencode_asked = true;
+            }
             st.config.meaning.engine = engine;
             st.save_config();
             refresh(st);

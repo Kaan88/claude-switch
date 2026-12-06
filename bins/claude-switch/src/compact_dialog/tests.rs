@@ -297,7 +297,7 @@ fn demo_requires_provider_consent_and_preview_before_the_open_action() {
     }
     assert_eq!(compact(&st).focus_label(), "Focus: your own", "an edit makes it the user's own");
     click(&mut st, MODEL);
-    click(&mut st, OPTION + 1);
+    click(&mut st, OPTION + 2);
     assert_eq!(st.config.compact.model, "demo/summary-thorough");
     assert!(st.config.compact.consents.is_empty());
     click(&mut st, ACCOUNT);
@@ -537,23 +537,23 @@ fn in_opencode_never_deletes_the_original_even_with_the_box_ticked() {
 }
 
 #[test]
-fn without_opencode_make_handover_says_why_and_stays_visible_but_disabled() {
-    let st = app();
+fn without_opencode_claude_writes_and_the_dialog_says_so() {
+    let mut st = app();
+    st.config.helpers = Default::default();
     let source = st.selected_session().unwrap().clone();
     let mut dialog = Compact::new(&st, source, None);
     dialog.job = None;
-    dialog.models.clear();
     dialog.program = None;
-    assert_eq!(dialog.make_blocked(), Some(NO_OPENCODE));
-    let ctrl = Mods { ctrl: true, ..Mods::default() };
-    assert_eq!(dialog.key(&KeyName::Enter, ctrl, None), None, "Ctrl+Enter does nothing while disabled");
-    let hits = draw_review(&mut dialog, 900.0, 640.0, 1.0, None);
-    assert!(!hits.iter().any(|(_, t)| *t == Target::Dialog(OK)), "no hit on the disabled button");
-    assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(REFRESH)), "Refresh models stays");
-    dialog.program = Some("opencode.exe".into());
-    assert!(dialog.make_blocked().unwrap().contains("opencode auth login"));
-    dialog.models = vec!["demo/summary".into()];
+    assert_eq!(dialog.models, [CLAUDE_ENTRY], "Claude is always there");
     assert_eq!(dialog.make_blocked(), None);
+    assert!(dialog.note.as_deref().is_some_and(|n| n.contains("Claude writes") && n.contains("owns the session")));
+    let hits = draw_review(&mut dialog, 900.0, 640.0, 1.0, None);
+    assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(OK)), "Hand over is enabled");
+    // Claude needs no provider consent: the demo writes at once.
+    dialog.make(&mut st, false);
+    assert!(dialog.is_review());
+    assert!(!dialog.tried_opencode);
+    assert!(st.config.compact.consents.is_empty());
 }
 
 #[test]

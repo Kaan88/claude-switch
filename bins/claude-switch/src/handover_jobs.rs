@@ -50,6 +50,8 @@ pub enum Act {
     Cancel,
     Dismiss,
     Retry,
+    /// "Do it with Claude instead": offered only on a handover OpenCode failed to write.
+    WithClaude,
     /// Opens or closes the folded list (the id is unused).
     Fold,
 }
@@ -289,10 +291,12 @@ impl AppState {
                     self.toast(text, now);
                 }
             }
-            Act::Retry => {
+            Act::Retry | Act::WithClaude => {
                 let mut job = self.compact.jobs.list.remove(i);
                 self.clear_stopped_summary(job.session_id());
-                if job.dialog.retry(self) {
+                let started =
+                    if act == Act::WithClaude { job.dialog.retry_with_claude(self) } else { job.dialog.retry(self) };
+                if started {
                     job.state = State::Writing;
                     job.started = now;
                     self.compact.jobs.list.insert(i, job);
@@ -483,9 +487,17 @@ pub fn draw_strip(
         .jobs
         .list
         .iter()
-        .map(|j| (j.id, j.state.clone(), j.title().to_owned(), now.saturating_duration_since(j.started)))
+        .map(|j| {
+            (
+                j.id,
+                j.state.clone(),
+                j.title().to_owned(),
+                now.saturating_duration_since(j.started),
+                j.dialog.tried_opencode,
+            )
+        })
         .collect();
-    for (id, state, title, took) in rows {
+    for (id, state, title, took, opencode) in rows {
         // Buttons and the first line keep to the top ROW_H; a failure's reason goes below.
         let row = Rect::new(strip.x + 12.0, y, strip.w - 24.0, ROW_H);
         let (kind, head, rest, buttons): (Icon, &str, String, Vec<(&str, Target)>) = match &state {
@@ -506,7 +518,11 @@ pub fn draw_strip(
                 Icon::Failed,
                 "Handover failed",
                 format!(" · {title}"),
-                vec![("Retry", Target::HandoverJob(id, Act::Retry)), ("✕", Target::HandoverJob(id, Act::Dismiss))],
+                [("Retry", Target::HandoverJob(id, Act::Retry))]
+                    .into_iter()
+                    .chain(opencode.then_some(("Do it with Claude instead", Target::HandoverJob(id, Act::WithClaude))))
+                    .chain([("✕", Target::HandoverJob(id, Act::Dismiss))])
+                    .collect(),
             ),
         };
         let left = small_button(st, p, row, &buttons);
