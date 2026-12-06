@@ -1096,6 +1096,16 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Hard to grasp for a new user, workers most of all** (owner, 2026-12-06): too many ideas at once
+  (accounts, tabs, rollover, goals, Chat, side panel, MCP settings), and workers confuse even the
+  owner. Workers are no longer OpenCode: Switch uses the claude-workers MCP server
+  (https://github.com/Kaan88/claude-workers), where OpenCode is one engine among others (Claude CLI,
+  API key, GPT); the code and UI still say "OpenCode worker" (`opencode_workers.rs`, `view/chat/side.rs`).
+  Rename them to plain "workers" and add: a first-run path (sign in, one tab, rollover explained;
+  workers and goals hidden until switched on); a Workers page with one row per worker showing its
+  engine, the account or key it bills, model and effort, with a Test button and readable names;
+  a default effort per worker, always shown; a short "How Switch works" page from Settings.
+
 - **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
   the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
   asks "This session belongs to another account" and its "Copy to <account> and continue" makes a
