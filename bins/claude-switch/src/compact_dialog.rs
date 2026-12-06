@@ -26,7 +26,14 @@ const MODEL: u32 = 10;
 /// Said in the handover window when OpenCode, which writes the summary, is not installed.
 /// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
 pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
-pub(crate) const NO_OPENCODE: &str = "The handover summary is written by OpenCode, which was not found. Install it from opencode.ai and press Refresh models, or set OPENCODE_EXE to its full path. Switch's other features work without it.";
+/// The first entry of the writer list: Claude Code with Haiku on the session's own account, used
+/// unless the user opted into OpenCode (`claude_switch_core::helpers`).
+pub(crate) const CLAUDE_ENTRY: &str = "claude";
+
+/// How a writer entry reads in the dialog.
+pub(crate) fn writer_label(model: &str) -> std::borrow::Cow<'_, str> {
+    if model == CLAUDE_ENTRY { claude_switch_core::helpers::CLAUDE_LABEL.into() } else { model.into() }
+}
 const ACCOUNT: u32 = 11;
 const REFRESH: u32 = 12;
 pub(crate) const EDITOR: u32 = 13;
@@ -113,6 +120,12 @@ pub struct Compact {
     data: Option<std::sync::Arc<compact::Handover>>,
     models: Vec<String>,
     model: usize,
+    /// The last handover was written (or tried) by OpenCode: a failure offers Claude instead.
+    pub(crate) tried_opencode: bool,
+    /// Claude was picked in the writer list by the user.
+    pub(crate) claude_chosen: bool,
+    /// Said under the writer: who writes and why (`refresh_note`).
+    note: Option<String>,
     accounts: Vec<(String, String)>,
     account: usize,
     default_agent: Option<String>,
@@ -329,8 +342,9 @@ impl AppState {
             let text = self.config.compact.focus_text(kind).to_owned();
             dialog.focus.set(text.clone());
             dialog.picked = Some((Some(kind), text));
-            dialog.models = vec!["demo/summary-fast".into(), "demo/summary-thorough".into()];
-            self.compact.models = Some(dialog.models.clone());
+            let listed = vec!["demo/summary-fast".to_owned(), "demo/summary-thorough".to_owned()];
+            dialog.models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone()].concat();
+            self.compact.models = Some(listed);
         } else {
             dialog.load(self, false);
         }
@@ -415,8 +429,11 @@ impl Compact {
             agent_focus: 0,
             program: None,
             data: None,
-            models: Vec::new(),
+            models: vec![CLAUDE_ENTRY.into()],
             model: 0,
+            tried_opencode: false,
+            claude_chosen: false,
+            note: None,
             focus: Editor::default(),
             picked: None,
             preview: Editor::default(),
@@ -440,6 +457,7 @@ impl Compact {
         };
         this.reset_agents();
         this.check_in_place(st);
+        this.refresh_note(st);
         this
     }
 
@@ -466,14 +484,17 @@ impl Compact {
     /// Why "Hand over" cannot run now, said in the dialog beside the disabled button. `None`
     /// while the window still reads OpenCode's models, and once a model can be chosen.
     pub(crate) fn make_blocked(&self) -> Option<&'static str> {
-        if self.job.is_some() || !self.models.is_empty() {
-            return None;
-        }
-        Some(if self.program.is_none() {
-            NO_OPENCODE
-        } else {
-            "OpenCode lists no models. Sign in to a provider in OpenCode (run \"opencode auth login\" in a terminal), then press Refresh models."
-        })
+        // Claude is always in the list: only an empty list (never, today) blocks.
+        (self.job.is_none() && self.models.is_empty()).then_some("No handover writer is available.")
+    }
+
+    /// What the dialog says about the writer under its choice (Claude is named where it is used).
+    pub(crate) fn refresh_note(&mut self, st: &AppState) {
+        self.note = self.models.get(self.model).filter(|m| *m == CLAUDE_ENTRY).map(|_| {
+            st.config.helpers.why_claude(&st.config.compact).unwrap_or_else(|| {
+                "Claude writes the summary with Haiku on the account that owns the session (your plan pays).".into()
+            })
+        });
     }
 
     fn error(&mut self, text: String) {
@@ -484,17 +505,9 @@ impl Compact {
         if self.job.is_some() || st.source.is_demo() {
             return;
         }
-        let program = match runner::opencode() {
-            Ok(program) => program,
-            Err(_) => {
-                // Said in the window's body beside the disabled button (`make_blocked`).
-                self.program = None;
-                self.models.clear();
-                self.message = None;
-                return;
-            }
-        };
-        self.program = Some(program.clone());
+        // OpenCode's models are listed only after the user said yes to OpenCode (`helpers`).
+        self.program = if st.config.helpers.handover { runner::opencode().ok() } else { None };
+        let program = self.program.clone();
         let read = self.data.is_none();
         let (session, name) = (self.session.clone(), self.name.clone());
         // The goal Switch keeps for the session goes into the handover (`view::chat::goal`).
@@ -512,7 +525,10 @@ impl Compact {
             } else {
                 None
             };
-            let models = models.map_or_else(|| runner::list(&program, || cancel.cancelled()), Ok);
+            let models = match program {
+                Some(program) => models.map_or_else(|| runner::list(&program, || cancel.cancelled()), Ok),
+                None => Ok(Vec::new()),
+            };
             Ok(Update::Loaded(data, models))
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
@@ -529,16 +545,39 @@ impl Compact {
                     self.data = Some(data);
                 }
                 match models {
-                    Ok(models) => {
-                        let selected = self.models.get(self.model).unwrap_or(&st.config.compact.model);
+                    Ok(listed) => {
+                        let models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone()].concat();
+                        let writer = match st.config.helpers.handover_writer(&st.config.compact) {
+                            claude_switch_core::helpers::Writer::OpenCode(model) => model,
+                            claude_switch_core::helpers::Writer::Claude => CLAUDE_ENTRY.into(),
+                        };
+                        // An explicit choice (Claude included) survives Refresh models.
+                        let selected = self
+                            .models
+                            .get(self.model)
+                            .filter(|_| self.model > 0 || self.claude_chosen)
+                            .unwrap_or(&writer);
                         self.model = models.iter().position(|m| m == selected).unwrap_or(0);
-                        st.compact.models = Some(models.clone());
+                        if !listed.is_empty() {
+                            st.compact.models = Some(listed);
+                        }
                         self.models = models;
+                        self.refresh_note(st);
                     }
-                    Err(e) => self.error(e),
+                    // Claude stays available: the failed list is said, not a blocked dialog.
+                    Err(e) => {
+                        self.models.truncate(1);
+                        self.model = 0;
+                        self.error(format!("{e} Claude writes the handover meanwhile."));
+                    }
                 }
             }
             Ok(Update::Preview(text)) => {
+                // A real run of the OpenCode model counts as a test: a success clears a failure.
+                if self.tried_opencode && !st.source.is_demo() {
+                    let model = self.models.get(self.model).cloned().unwrap_or_default();
+                    st.record_helper_run(model, Ok(()));
+                }
                 self.preview.set(text);
                 self.phase = Phase::Preview;
                 self.saved = None;
@@ -548,7 +587,14 @@ impl Compact {
                 self.apply_agents(agents);
             }
             Ok(Update::Agents(..)) => {}
-            Err(e) => self.error(e),
+            Err(e) => {
+                // An OpenCode run that failed: automatic handovers go to Claude until it works again.
+                if self.tried_opencode && self.generating && !st.source.is_demo() {
+                    let model = self.models.get(self.model).cloned().unwrap_or_default();
+                    st.record_helper_run(model, Err(e.clone()));
+                }
+                self.error(e)
+            }
         }
     }
 
@@ -563,8 +609,12 @@ impl Compact {
             return;
         }
         let Some(model) = self.models.get(self.model).cloned() else { return };
+        if model == CLAUDE_ENTRY {
+            return self.make_with_claude(st);
+        }
         let Some(provider) = compact::provider(&model) else { return };
         self.message = None;
+        self.tried_opencode = true;
         if st.source.is_demo() {
             if !approve && !st.config.compact.consents.contains(provider) {
                 self.phase = Phase::Consent;
@@ -617,6 +667,60 @@ impl Compact {
         .ok();
         // The dialog closes and the model writes in the background (`handover_jobs`).
         self.generating = self.job.is_some();
+    }
+
+    /// Writes the handover with Claude (Haiku) on the account that owns the session: no provider
+    /// consent, the user's own plan. Also "Do it with Claude instead" after OpenCode failed.
+    pub(crate) fn make_with_claude(&mut self, st: &mut AppState) {
+        if let Some(tab) = self.source_tab
+            && st.recheck_tab_identity(tab).as_deref() != Some(self.session.id.as_str())
+        {
+            self.error("The terminal's session changed or could not be verified. Nothing was sent.".into());
+            return;
+        }
+        self.message = None;
+        self.tried_opencode = false;
+        self.model = 0;
+        if st.source.is_demo() {
+            self.apply(st, Ok(Update::Preview(demo_text(&self.name))));
+            return;
+        }
+        let Some(data) = self.data.clone() else { return };
+        let Source::Real(roots) = &st.source else { return };
+        let program = match runner::claude() {
+            Ok(program) => program,
+            Err(e) => return self.error(e),
+        };
+        // The account the session's tab runs as, then the one it opens as ("Hand over to X":
+        // the account at its limit may not answer).
+        let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
+        let opens_as = self.accounts.get(self.account).map_or(st.config.current.clone(), |a| a.0.clone());
+        let accounts: Vec<_> = claude_switch_core::helpers::writer_accounts(&st.config, runs_as.as_deref(), &opens_as)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.phase = Phase::Setup;
+        let cli_dir = self
+            .accounts
+            .get(self.account)
+            .and_then(|(slug, _)| claude_switch_core::account(&st.config, slug).ok())
+            .map(|a| a.cli_dir.clone());
+        let set = st.config.compact.auto_percent;
+        crate::auto_handover::log_handover(roots, "dialog, Claude", &self.session, cli_dir.as_deref(), set);
+        let focus = self.focus.text.clone();
+        self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            runner::make_with_claude(&program, &accounts, &data, &focus, || cancel.cancelled()).map(Update::Preview)
+        })
+        .map_err(|_| self.error("Could not start the handover worker.".into()))
+        .ok();
+        self.generating = self.job.is_some();
+    }
+
+    /// "Do it with Claude instead" on a failed OpenCode handover: never offered by itself.
+    pub(crate) fn retry_with_claude(&mut self, st: &mut AppState) -> bool {
+        self.phase = Phase::Setup;
+        self.make_with_claude(st);
+        self.generating
     }
 
     fn export(&mut self, st: &AppState) {
@@ -1111,6 +1215,10 @@ impl Compact {
 
     pub(crate) fn account_slug(&self) -> Option<&str> {
         self.accounts.get(self.account).map(|a| a.0.as_str())
+    }
+
+    pub(crate) fn select_model_for_test(&mut self, i: usize) {
+        self.model = i;
     }
 
     pub(crate) fn settle_now(&mut self) {

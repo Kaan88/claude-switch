@@ -149,7 +149,8 @@ fn focus_from_file(path: &Path) -> Result<String, String> {
 struct Ready {
     roots: Roots,
     config: claude_switch_core::Config,
-    model: String,
+    /// The OpenCode model, or `None` when Claude writes (`helpers`).
+    model: Option<String>,
     program: std::path::PathBuf,
     session: Session,
     account: String,
@@ -158,14 +159,24 @@ struct Ready {
 fn ready(options: &Options) -> Result<Ready, String> {
     let roots = Roots::from_env().ok_or("USERPROFILE or APPDATA is not set.")?;
     let config = config::load(&roots);
-    let model = options.model.clone().unwrap_or_else(|| config.compact.model.clone());
-    let provider = compact::provider(&model).ok_or("Choose a provider/model in the window or specify --model.")?;
-    if !config.compact.consents.contains(provider) {
-        return Err(format!(
-            "No consent for {provider}. Run Hand over once from the window and approve this provider."
-        ));
-    }
-    let program = compact_runner::opencode()?;
+    // `--model` asks for OpenCode by name; otherwise the chosen writer, which is Claude unless
+    // the user opted into OpenCode.
+    let model = options.model.clone().or_else(|| match config.helpers.handover_writer(&config.compact) {
+        claude_switch_core::helpers::Writer::OpenCode(model) => Some(model),
+        claude_switch_core::helpers::Writer::Claude => None,
+    });
+    let program = match &model {
+        Some(model) => {
+            let provider = compact::provider(model).ok_or("Specify --model as provider/model.")?;
+            if !config.compact.consents.contains(provider) {
+                return Err(format!(
+                    "No consent for {provider}. Run Hand over once from the window and approve this provider."
+                ));
+            }
+            compact_runner::opencode()?
+        }
+        None => compact_runner::claude()?,
+    };
     let cwd = match &options.cwd {
         Some(cwd) => Some(std::path::absolute(cwd).map_err(|_| "Invalid working folder.")?),
         None if options.session == "latest" => {
@@ -204,7 +215,16 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         Some(text) => text,
         None => data.chosen_focus(&config.compact).1,
     };
-    let text = compact_runner::make(&roots, &program, &model, &data, &focus, || false)?;
+    let text = match &model {
+        Some(model) => compact_runner::make(&roots, &program, model, &data, &focus, || false)?,
+        None => {
+            // The account it opens as (`--as`, else the current one): the transcript's folder
+            // cannot say which account runs it.
+            let accounts: Vec<_> =
+                claude_switch_core::helpers::writer_accounts(&config, None, account).into_iter().cloned().collect();
+            compact_runner::make_with_claude(&program, &accounts, &data, &focus, || false)?
+        }
+    };
     if !options.open {
         print(&roots, &session.id, &text, options.save, io::stdout().lock())?;
         return Ok(None);

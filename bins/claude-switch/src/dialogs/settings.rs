@@ -78,6 +78,10 @@ const SET_SUGGEST_TOPICS: u32 = 91;
 const SYNC_WORKERS: u32 = 94;
 const SET_HANDOVER_AGENT: u32 = 95;
 const SET_HANDOVER_MODEL: u32 = 96;
+/// Settings › OpenCode: claude-workers on or off, and the test calls again.
+const SET_USE_WORKERS: u32 = 180;
+const TEST_WORKERS: u32 = 181;
+const TEST_OPENCODE: u32 = 182;
 const SET_AUTO_HANDOVER: u32 = 97;
 const SET_AUTO_PERCENT: u32 = 98;
 const SET_CONTINUE_IN: u32 = 120;
@@ -229,12 +233,39 @@ fn save_handover_prefs(st: &mut AppState, change: impl FnOnce(&mut claude_switch
     }
 }
 
+/// Shows the helpers' rows again (a test ended, a switch changed) on the open OpenCode or
+/// Handovers page.
+pub(crate) fn refresh_helper_rows(st: &mut AppState) {
+    let rows = match &st.dialog {
+        Some(Dialog::Settings(s)) if s.category() == OPENCODE => opencode(st),
+        Some(Dialog::Settings(s)) if s.category() == "Handovers" => handovers(st),
+        _ => return,
+    };
+    if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+        settings.form.set_rows(rows);
+    }
+}
+
 /// Shows what the Claude Code pages read or saved in the background. True when there was something.
 pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
     cc_advanced::take_job(st) | cc_status::take_job(st)
 }
 
+/// Settings, after the one-time question about OpenCode or claude-workers when either was
+/// found and never asked about (`helpers_offer`); the page opens once it is answered.
 pub(crate) fn settings(st: &mut AppState, category: Option<&str>) -> Dialog {
+    {
+        let (opencode, workers) = st.helpers_found();
+        let page =
+            PAGES.iter().map(|(n, _)| *n).find(|n| Some(*n) == category.or(st.settings_category)).unwrap_or(PAGES[0].0);
+        if let Some(question) = st.helper_question(opencode, workers, Some(page)) {
+            return question;
+        }
+    }
+    settings_page(st, category)
+}
+
+pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog {
     let category = category.or(st.settings_category);
     let index = PAGES.iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
     prepare_page(st, index);
@@ -500,11 +531,20 @@ fn handovers(st: &AppState) -> Vec<Row> {
         };
         [Row::text(text, label, prefs.focus_text(kind)).help(help), Row::action(reset, label, "Reset")]
     });
+    // Claude first; the OpenCode models after it (choosing one is a yes to OpenCode).
+    let mut writer_labels = vec![claude_switch_core::helpers::CLAUDE_LABEL];
+    writer_labels.extend(if model_ids.is_empty() { Vec::new() } else { models.clone() });
+    let writer_value = if st.config.helpers.handover { model_value + 1 } else { 0 };
+    let writer_value = writer_value.min(writer_labels.len() - 1);
+    let writer_help = match (st.config.helpers.handover, st.config.helpers.why_claude(&st.config.compact)) {
+        (_, Some(_)) => "OpenCode is not ready: Claude writes.",
+        (true, None) => "Tested when chosen; Claude if it fails.",
+        (false, None) => "Claude Haiku, on the session's account.",
+    };
     let mut rows = vec![
         Row::choice(SET_CONTINUE_IN, "Where it continues", &["This tab", "A new tab"], usize::from(prefs.new_tab))
             .help("This tab: /clear, then the handover as the first message."),
-        Row::choice(SET_HANDOVER_MODEL, "Summary written by", &models, model_value)
-            .help("The OpenCode model that writes the handover."),
+        Row::choice(SET_HANDOVER_MODEL, "Summary written by", &writer_labels, writer_value).help(writer_help),
     ];
     rows.extend(focus_rows);
     rows.extend([
@@ -555,8 +595,24 @@ fn opencode(st: &AppState) -> Vec<Row> {
         WorkersUse::Account(slug) => st.config.accounts.iter().position(|a| &a.slug == slug).map_or(0, |k| k + 2),
     };
     let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-    [Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
-        .help("GPT, OpenCode and API-key workers ignore this.")]
+    let h = &st.config.helpers;
+    // Short: the reason of a failure is in the notice the test showed.
+    let check = |name: &str, c: Option<&claude_switch_core::helpers::Check>, testing: bool| match c {
+        _ if testing => format!("{name}: testing…"),
+        Some(c) if c.ok => format!("{name}: answered"),
+        Some(_) => format!("{name}: test failed"),
+        None => format!("{name}: not tested"),
+    };
+    let opencode_check = check("OpenCode", h.check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::OpenCode));
+    let workers_check =
+        check("claude-workers", h.workers_check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::Workers));
+    [
+        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
+        Row::action(TEST_WORKERS, workers_check, "Test again"),
+        Row::action(TEST_OPENCODE, opencode_check, "Test again"),
+        Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
+            .help("GPT, OpenCode and API-key workers ignore this."),
+    ]
     .into_iter()
     .chain(opencode_rows::rows(st))
     .chain([Row::action(SYNC_WORKERS, "Sync bridge account settings", "Sync")])
@@ -663,8 +719,13 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 update_handover_prefs(st, |prefs| prefs.quiet_minutes = Some(minutes));
             }
         }
+        Outcome::Changed { id: SET_HANDOVER_MODEL, value: Value::Choice(0) } if !st.config_damaged => {
+            st.set_handover_writer(None);
+            refresh_handover_page(st);
+        }
         Outcome::Changed { id: SET_HANDOVER_MODEL, value: Value::Choice(i) } if !st.config_damaged => {
-            let Some(model) = model_options(st).into_iter().nth(i) else { return };
+            let Some(model) = model_options(st).into_iter().nth(i - 1) else { return };
+            let chosen = model.clone();
             let result = match &st.source {
                 crate::source::Source::Real(roots) => claude_switch_core::config::update_compact(roots, |prefs| {
                     prefs.model = model;
@@ -676,12 +737,25 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                     Ok(())
                 }
             };
-            if let Err(e) = result {
-                st.error("Handover model was not saved", e.to_string());
+            match result {
+                Err(e) => st.error("Handover model was not saved", e.to_string()),
+                Ok(()) => st.set_handover_writer(Some(chosen)),
             }
             refresh_handover_page(st);
         }
         Outcome::Action(SYNC_WORKERS) => st.sync_worker_accounts(),
+        Outcome::Changed { id: SET_USE_WORKERS, value: Value::Bool(on) } if !st.config_damaged => {
+            st.set_use_workers(on);
+            refresh_helper_rows(st);
+        }
+        Outcome::Action(TEST_WORKERS) => {
+            st.test_helper(crate::helpers_offer::Piece::Workers);
+            refresh_helper_rows(st);
+        }
+        Outcome::Action(TEST_OPENCODE) => {
+            st.test_helper(crate::helpers_offer::Piece::OpenCode);
+            refresh_helper_rows(st);
+        }
         Outcome::Action(opencode_rows::REFRESH) => st.refresh_opencode(),
         Outcome::Action(opencode_rows::RESTART) => st.ask_restart_opencode(),
         Outcome::Action(opencode_rows::STUDIO) => st.open_config_studio(),
@@ -1073,7 +1147,16 @@ mod tests {
                 SET_ROLLOVER_TRIGGER,
                 FORGET_HANDOVER_CONSENTS,
             ],
-            &[SET_WORKERS, opencode_rows::REFRESH, opencode_rows::RESTART, opencode_rows::STUDIO, SYNC_WORKERS],
+            &[
+                SET_USE_WORKERS,
+                TEST_WORKERS,
+                TEST_OPENCODE,
+                SET_WORKERS,
+                opencode_rows::REFRESH,
+                opencode_rows::RESTART,
+                opencode_rows::STUDIO,
+                SYNC_WORKERS,
+            ],
             &[SET_TRAY, SET_CLOSE_TO_TRAY],
         ];
         assert_eq!(PAGES.len(), expected.len());
@@ -1254,7 +1337,7 @@ mod tests {
         let row = current(&st).form.rows().iter().find(|r| r.id() == Some(SET_HANDOVER_MODEL)).cloned();
         let Some(Row::Choice { label, options, .. }) = row else { panic!("model row must be a choice") };
         assert_eq!(label, "Summary written by");
-        assert_eq!(options, ["deepseek/deepseek-flash"]);
+        assert_eq!(options, [claude_switch_core::helpers::CLAUDE_LABEL, "deepseek/deepseek-flash"]);
         settings_outcome(&mut st, Outcome::Changed { id: SET_HANDOVER_MODEL, value: Value::Choice(3) });
         assert_eq!(st.config.compact.model, "deepseek/deepseek-flash", "an index outside the list changes nothing");
     }

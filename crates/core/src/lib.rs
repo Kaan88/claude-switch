@@ -27,6 +27,7 @@ pub mod folder_defaults;
 pub mod fulltext;
 pub mod goal;
 pub mod grouping;
+pub mod helpers;
 pub mod launch;
 pub mod limit;
 pub mod marks;
@@ -338,6 +339,8 @@ pub struct Config {
     pub compact: compact::Preferences,
     /// Opt-in search, questions and grouping by meaning (off by default).
     pub meaning: meaning::Prefs,
+    /// OpenCode and claude-workers, opt-in (`helpers`); Claude Code alone by default.
+    pub helpers: helpers::Helpers,
     /// Claude Code updates at the start, and where they are looked up (`config::UpdatePrefs`).
     pub updates: config::UpdatePrefs,
     /// The welcome screen was shown (or skipped). A config written before it existed counts as

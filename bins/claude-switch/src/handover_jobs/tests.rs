@@ -229,8 +229,9 @@ fn cancel_stops_the_worker_and_a_failure_shows_its_reason_and_retries() {
     assert_eq!(states(&st), [State::Failed("OpenCode stopped: the model is not available.".into())]);
     assert!(st.compact.jobs.flash.as_deref().is_some_and(|t| t.starts_with("Handover failed")));
     assert!(!st.open_finished_handover(Instant::now()), "a failure does not pop up");
-    // Retry rechecks consent like the first try: without it the dialog asks again. (The demo
-    // then writes at once, so allowing ends in the review.)
+    // Retry rechecks consent like the first try: with an OpenCode model and no consent the
+    // dialog asks again. (The demo then writes at once, so allowing ends in the review.)
+    st.compact.jobs.list[0].dialog.select_model_for_test(1);
     let id = st.compact.jobs.list[0].id;
     st.handover_act(id, Act::Retry, Instant::now());
     assert!(!review(&st).is_review() && st.compact.jobs.list.is_empty(), "asks for consent");
@@ -389,4 +390,48 @@ fn sessions_column_draws_the_strip_between_the_chips_and_the_list() {
     drop(tx0);
     st.cancel_background_handovers();
     let _ = dialog::COMMAND;
+}
+
+/// Owner, 2026-12-06: a handover OpenCode failed to write offers "Do it with Claude instead" on
+/// its card; it never switches by itself, and a Claude failure offers only Retry.
+#[test]
+fn an_opencode_failure_offers_claude_on_the_card_and_never_switches_by_itself() {
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+    let draw = |st: &mut AppState| -> Vec<(Rect, Target)> {
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(900, 1040);
+        st.hits.clear();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 2.0);
+        let mut anim = mdshared_ui::anim::Animator::new();
+        crate::list::draw_with(st, &mut anim, &mut p, Rect::new(0.0, 0.0, 450.0, 520.0), Instant::now());
+        st.hits.clone()
+    };
+    let offers =
+        |hits: &[(Rect, Target)]| hits.iter().any(|(_, t)| matches!(t, Target::HandoverJob(_, Act::WithClaude)));
+    let mut st = app();
+    ask(&mut st, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    make(&mut st, rx);
+    st.compact.jobs.list[0].dialog.tried_opencode = true;
+    tx.send(Err("OpenCode did not complete the summary.".into())).unwrap();
+    settle(&mut st);
+    assert!(matches!(states(&st)[..], [State::Failed(_)]), "failed, not rewritten by Claude");
+    assert!(offers(&draw(&mut st)));
+    let id = st.compact.jobs.list[0].id;
+    st.handover_act(id, Act::WithClaude, Instant::now());
+    // The demo's Claude writes at once: the review opens with Claude's text.
+    settle(&mut st);
+    st.open_finished_handover(Instant::now() + Duration::from_secs(5));
+    assert!(review(&st).is_review());
+    assert!(!review(&st).tried_opencode);
+
+    // A Claude failure offers only Retry.
+    let mut st = app();
+    ask(&mut st, 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    make(&mut st, rx);
+    tx.send(Err("Claude did not write the summary.".into())).unwrap();
+    settle(&mut st);
+    assert!(!offers(&draw(&mut st)));
 }

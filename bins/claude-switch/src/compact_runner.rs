@@ -172,6 +172,86 @@ pub fn search_request(
     answer(&events)
 }
 
+/// The handover written by Claude Code (Haiku) on `account`, the account that owns the session:
+/// the same requests as OpenCode gets, through `naming::ask_claude`'s isolation (an empty private
+/// folder, no tools, MCP, settings or session persistence). No provider consent: it is the
+/// user's own plan, and the session's data already lives with it.
+pub fn make_with_claude(
+    program: &Path,
+    accounts: &[claude_switch_core::Account],
+    data: &compact::Handover,
+    focus: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    with_each_account(accounts, &cancelled, |account| {
+        data.make(focus, compact::PART_CHARS, |request| {
+            let prompt = format!("{}{request}", claude_switch_core::helpers::CLAUDE_SUMMARIZER);
+            claude_switch_core::naming::ask_claude(program, account, &prompt, &cancelled)
+                .map_err(|e| format!("Claude did not write the summary on {}: {e}", account.name))
+        })
+    })
+}
+
+/// Tries `write` with each account in order until one works; a cancel stops at once.
+pub(crate) fn with_each_account<A>(
+    accounts: &[A],
+    cancelled: impl Fn() -> bool,
+    mut write: impl FnMut(&A) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut why = Vec::new();
+    for account in accounts {
+        match write(account) {
+            Ok(text) => return Ok(text),
+            Err(e) if cancelled() => return Err(e),
+            Err(e) => why.push(e),
+        }
+    }
+    Err(if why.is_empty() { "No account can write the handover.".into() } else { why.join(" ") })
+}
+
+/// Claude Code's program, for the Claude writer.
+pub fn claude() -> Result<PathBuf, String> {
+    crate::run::native_program(Path::new("claude"))
+        .map_err(|_| "Claude Code's CLI was not found, so Claude cannot write the handover.".to_owned())
+}
+
+/// A short real call to `model` before Switch relies on it: `Ok` when it answered.
+pub fn probe(program: &Path, model: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let answer = search_request(program, model, "Reply with the single word: ready", cancelled)?;
+    if answer.trim().is_empty() { Err("it gave no answer".into()) } else { Ok(()) }
+}
+
+/// claude-workers answers: `node workers.mjs list` in its folder ends well within 30 seconds.
+pub fn probe_workers(folder: &Path) -> Result<(), String> {
+    let node = native_program("node").ok_or("Node.js is not installed")?;
+    let script = folder.join("workers.mjs");
+    if !script.is_file() {
+        return Err("claude-workers is not installed (workers.mjs not found)".into());
+    }
+    // The same scrubbed child environment as every other child Switch starts.
+    let mut spec = launch::shell(folder);
+    spec.program = node.clone();
+    spec.place = Place::Detached;
+    spec.args.clear();
+    let mut cmd = crate::run::command_for(&spec, &node);
+    cmd.arg(script).arg("list").current_dir(folder);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| "Node.js could not be started")?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("claude-workers ended with an error".into()),
+            Ok(None) if started.elapsed() < Duration::from_secs(30) => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("claude-workers did not answer in time".into());
+            }
+        }
+    }
+}
+
 fn make_consented(
     roots: &claude_switch_core::Roots,
     provider: &str,
