@@ -6,6 +6,7 @@ use claude_switch_core::usage::{Attempt, Breakdown, Error, Limit, Reading, Slot,
 use mdshared_app::fmt::Civil;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::overlay::{draw_dialog_button, draw_dialog_button_disabled};
+use mdshared_ui::slider::{ProgressLook, draw_progress_with};
 use mdshared_ui::theme::Palette;
 
 use crate::state::{AppState, Target};
@@ -29,15 +30,25 @@ pub fn hairline_rect(field: Rect) -> Rect {
     Rect::new(field.right() - 53.0, field.y, 30.0, field.h)
 }
 
-fn meter(p: &mut Painter, pal: &Palette, r: Rect, limit: &Limit) {
-    let round = r.h / 2.0;
+/// How one hairline is drawn (toolkit `slider::draw_progress_with`, 2026-12-06): the fraction
+/// and the look. A warning shows at least a round dot, even at 0 %; otherwise a small use is as
+/// thin as it is. On a high-contrast palette the toolkit draws the bar in the text ink with an
+/// outline, which the hand-drawn one had no form for.
+fn meter_look(pal: &Palette, limit: &Limit) -> (f32, ProgressLook) {
     let warning = limit.warning();
-    p.rbox(r, round, if warning { pal.warn_bg } else { pal.line });
-    if limit.used > 0.0 || warning {
-        let amount = r.w * (limit.used / 100.0) as f32;
-        let fill = Rect::new(r.x, r.y, if warning { amount.max(r.h.min(r.w)) } else { amount }, r.h);
-        p.rbox(fill, round, if warning { pal.warn } else { pal.muted });
-    }
+    let used = (limit.used / 100.0) as f32;
+    let mut look = ProgressLook::default();
+    look.min_fill = if warning { None } else { Some(0.0) };
+    look.track = Some(if warning { pal.warn_bg } else { pal.line });
+    look.fill = Some(if warning { pal.warn } else { pal.muted });
+    look.thin_outline = true;
+    // A warning at 0 % still shows its dot: any fraction above nothing draws the least fill.
+    (if warning { used.max(f32::MIN_POSITIVE) } else { used }, look)
+}
+
+fn meter(p: &mut Painter, pal: &Palette, r: Rect, limit: &Limit) {
+    let (fraction, look) = meter_look(pal, limit);
+    draw_progress_with(p, pal, r, fraction, look);
 }
 
 pub fn draw_hairlines(p: &mut Painter, pal: &Palette, slot: Rect, limits: &[&Limit]) {
@@ -325,6 +336,56 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hand-drawn hairline before the toolkit's progress bar took it.
+    fn old_meter(p: &mut Painter, pal: &Palette, r: Rect, limit: &Limit) {
+        let round = r.h / 2.0;
+        let warning = limit.warning();
+        p.rbox(r, round, if warning { pal.warn_bg } else { pal.line });
+        if limit.used > 0.0 || warning {
+            let amount = r.w * (limit.used / 100.0) as f32;
+            let fill = Rect::new(r.x, r.y, if warning { amount.max(r.h.min(r.w)) } else { amount }, r.h);
+            p.rbox(fill, round, if warning { pal.warn } else { pal.muted });
+        }
+    }
+
+    #[test]
+    fn the_hairlines_draw_as_the_hand_drawn_ones_did() {
+        let limit = |used: f64, severity: &str| Limit {
+            label: "Session".into(),
+            slot: Slot::Session,
+            used,
+            reset: None,
+            severity: severity.into(),
+        };
+        for pal in [mdshared_ui::theme::LIGHT, mdshared_ui::theme::DARK] {
+            for scale in [1.0, 1.5] {
+                for l in [
+                    limit(0.0, ""),
+                    limit(0.4, ""),
+                    limit(37.0, ""),
+                    limit(85.0, ""),
+                    limit(100.0, ""),
+                    limit(0.0, "high"),
+                ] {
+                    let draw = |f: &dyn Fn(&mut Painter)| {
+                        let mut bitmap = mdshared_text::Bitmap::new((40.0 * scale) as u32, (10.0 * scale) as u32);
+                        let mut gfx = mdshared_ui::gfx::Gfx::new();
+                        {
+                            let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
+                            p.fill(Rect::new(0.0, 0.0, 40.0, 10.0), pal.page);
+                            f(&mut p);
+                        }
+                        bitmap.pixels
+                    };
+                    let r = Rect::new(5.0, 3.0, HAIR_W, 3.0);
+                    let old = draw(&|p| old_meter(p, &pal, r, &l));
+                    let new = draw(&|p| meter(p, &pal, r, &l));
+                    assert!(old == new, "{} % {:?} at {scale}", l.used, l.severity);
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_popup_names_whose_figures_and_the_handover_it_opens() {

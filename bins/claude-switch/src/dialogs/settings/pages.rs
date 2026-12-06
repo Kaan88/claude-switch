@@ -18,6 +18,9 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::Item;
 use mdshared_ui::settings::{Outcome, Style, Value};
 use mdshared_ui::textarea::MenuAction;
+
+/// A text row's edit menu.
+type EditMenu = Vec<Item<MenuAction>>;
 use std::time::Instant;
 
 const NAV_W: f32 = 146.0;
@@ -580,7 +583,7 @@ impl Settings {
 
     /// The Menu key or Shift+F10 in a text row: its edit menu and where it stands (under the
     /// row's box, at its left edge).
-    pub(crate) fn focused_text_menu(&mut self) -> Option<(Vec<Item<MenuAction>>, (f32, f32))> {
+    pub(crate) fn focused_text_menu(&mut self) -> Option<(EditMenu, (f32, f32))> {
         let id = self.focused_text_id()?;
         let i = self.form.rows().iter().position(|row| row.id() == Some(id))?;
         let rect = self.form.control_rect(i);

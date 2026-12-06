@@ -48,14 +48,8 @@ pub enum FieldId {
 
 /// The edit menu's items in the order the toolkit lists them; a menu id is an index here.
 /// Undo and Redo are there because every field has undo on (toolkit `TextField::set_undo`).
-const ACTIONS: [MenuAction; 6] = [
-    MenuAction::Undo,
-    MenuAction::Redo,
-    MenuAction::Cut,
-    MenuAction::Copy,
-    MenuAction::Paste,
-    MenuAction::SelectAll,
-];
+const ACTIONS: [MenuAction; 6] =
+    [MenuAction::Undo, MenuAction::Redo, MenuAction::Cut, MenuAction::Copy, MenuAction::Paste, MenuAction::SelectAll];
 
 /// A single-line field with undo and redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, and the edit menu).
 pub fn undoable() -> TextField {
