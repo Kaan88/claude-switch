@@ -17,6 +17,9 @@ Written 2026-11-26, when work was stopped for the night. Read `DESIGN.md` first.
   screen; CHANGELOG.md). Toolkit work is finished for now (owner, 2026-11-27): item 32 (fonts) and
   item 62's single-opacity option wait for it. OpenCode tabs (59) were tried by the owner and run
   well; nearly everything else in 0.1.2 and 0.1.3 has not been seen in the running app.
+- **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
+  previous tag. The owner calls it a must.
+
 - Build: `cargo build -p claude-switch`.
 - Hidden flags for trying things: `--demo`, `--theme light|dark`, `--shell <program>`, `--type <text>`,
   `--sessions-tab`.
@@ -1760,6 +1763,10 @@ Additions to item 42 from the audit: fail closed for two pending tools at once, 
     is tested through the page with a wait. Not re-recorded.
 - (found fixed on 2026-12-06 cleanup; `scrub_old_backups`, crates/core/src/cc_config.rs:679) Review F38 (2026-12-01): `.claude.json` backups written before the scrub are scrubbed at start and
   before the next backup (`cc_config::scrub_old_backups`); tested with fake secrets. Done.
+- (closed 2026-12-06) Reported after 0.1.0, item 70: popups no longer turn the terminal's transparency off. Done; not checked on the owner's live desktop.
+- (closed 2026-12-06) A further account asked at every memory write (owner, 2026-11-29): done on `fix/account-dirs-019`; a further account's session starts with `CLAUDE_CODE_REMOTE_MEMORY_DIR` naming the first account's CLI folder (DESIGN, "Memory without asking"); an entry the earlier step added to `permissions.additionalDirectories` is the owner's to take out.
+- (closed 2026-12-06) Review F42 (2026-12-01): while the keyboard is in a shell shown in Chat's drawer, Chat's own writes to Claude's terminal wait until the user clicks outside the drawer. The owner decided to leave it as it is.
+- (closed 2026-12-06) Mirror the update files to the owner's Forgejo (owner, 2026-12-02): set up (`kaan/claude-switch-updates` on git.kweb.ovh, workflow `tools/forgejo-mirror/mirror.yml`; Switch's address `https://git.kweb.ovh/kaan/claude-switch-updates/raw/branch/main/`, first run passed and mirrored `hub.txt`). Only `claude-code-ok.txt` is missing there; it appears once the check has passed a version (no API credit yet).
 
 ## Tried by hand on 2026-11-26 (second pass)
 
@@ -1786,10 +1793,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   or in the whole suite (`resume_id` still `None` once the record came), on code `round3` did not
   touch (seen 2026-12-02). Not looked into.
 
-- **Auto Handover (switch compact) in daily use (owner, 2026-12-01), three faults:**
-  - It starts well before the 40% threshold and breaks ongoing work. Find what it measures
-    against (the window size it assumes, the `[1m]` and configured-window cases below, the
-    threshold reading) and why it does not wait for the turn and its background work to finish.
+- **Automatic handover in daily use (owner, 2026-12-01), two faults** (the early start moved to "Automatic handover trigger"):
   - It often fails to hand over and leaves an empty new window. The old session is not
     deleted, which is right; find where the new session stops (never created, prompt never
     sent, transcript never appeared) and make a failure say so and return to the old tab.
@@ -1800,20 +1804,6 @@ as the second account, Windows Terminal, the desktop hand-over.
     transcripts).** Setup: `compact.auto = {mode: automatic, percent: 40}`, `continueIn: thisTab`;
     every source ran `claude-opus-5-5` without `[1m]`, which `long_by_default`
     (auto_handover.rs:671-687) counts as 1M, so `threshold()` (:702) is 400k.
-    - Early: about 50 of 56 files were written below 40% of 1M (127k to 533k; only 6 at 400k or
-      more), yet the automatic path cannot fire below 400k and `due()` (:827-834) needs an ended
-      turn. So either these were manual handovers (dialog, plugin skill, `compact_cli`), which the
-      file does not record, or something else starts them. The owner also hands over by hand and
-      those work fine, so the early starts the owner sees are automatic ones: find which path
-      fires below the threshold (another window's reading, a stale usage, `compact_cli`, the
-      plugin's hook), and record in the file or `marks.json` which path made each handover, with
-      the context and window it used. Running work: 5
-      sources went on writing after the file (8142fc20, f7c49508, 38c0b871, ae870ddb twice;
-      ae870ddb's second file was written during a tool call). `due()` takes an `EndTurn` as idle
-      with background shells or agents live, and `BACKGROUND_WAIT` (:33, `wait_for_background`
-      :631) does not give up: after 120 s it pauses with a toast and keeps waiting (corrected
-      2026-12-01). A file written during a tool call cannot come from `due()`, which needs an
-      ended turn with no tool pending: another path made it.
     - Empty window: 4 confirmed sessions with only a `/clear` and no first message (a9ad9065,
       372aa96a, 88f17392, 44927957), matching the handovers of 452d4f85, 83b8289c, 3595ff5e and
       ae870ddb; two were delivered by a retry minutes later. About 16 more files have no receiver
@@ -1915,43 +1905,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   the clipboard permit is busy; a failed worker reports errors for dropped jobs. Live verification
   still to run: paste and remove large screenshots, close a tab during handoff, check restoration
   after copying from Office, and record the two-picture `queued` script against Claude Code.
-- **While a question waits, Chat shows neither the text before it nor the question** (owner,
-  2026-11-29, screenshot; transcript `mdplay-fresh/d5025c07…`, lines 1337-1341). Claude Code 2.1.332
-  wrote the turn's text (a review's findings) and its `AskUserQuestion` call, stamped 22:57:43 and
-  22:57:50, to the transcript only when the question was answered at 22:58:55 (after queue lines of
-  22:58:39). So while it waited, Chat had no text and no call: the findings stayed in the terminal
-  only, and the screen's four-tab form (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum ☐ Frame rate ✔ Submit`)
-  was shown as "Answer the permission question in the terminal" (wrong word, no card). It popped up
-  as a card only when asked again.
-  **Done offline on `fix/question-018`:** the screen form shows its tabs and review and can be
-  answered page by page from Chat; an unreadable question form is called a question, not a
-  permission question. A bounded, literal excerpt of Claude's text sits above the waiting
-  card with "Not yet in transcript", and goes when the transcript shows the text. Covered by
-  recorded form pages, a synthetic four-tab screen, screen-context unit tests and the
-  `form-screen` / `form-screen-submit` picture test states. Live check still needed: on
-  2.1.332 or later, have Claude write a short finding and then open a four-question form
-  in one turn. While the transcript lags, check the finding and all tabs in Chat, answer
-  through the review, and check the finding appears only once when the transcript catches up.
-  Review follow-up checked status bullets, transcript matches across partial redraws, footers
-  at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
-  The second review also checked Esc on a wrapped single-question footer at 42 columns and
+- Live recordings left for the further account's memory write (`fix/account-dirs-019`): `recorder compat` scripts `memory-write` and `symlink-write` (each needs a signed-in profile or an API key; the symlink prompt is rebuilt from the owner's description, still unrecorded), and in the app a memory save in a new, a resumed and a restored tab of a further account, with no prompt.
+
   that a remembered reply doesn't hide new text with the same opening words.
-- **A further account asked at every memory write; Chat showed no card for it** (owner,
-  2026-11-29) — done on `fix/account-dirs-019`: a session of a further account whose `projects`
-  is a link to the first account's is started with `CLAUDE_CODE_REMOTE_MEMORY_DIR` naming the
-  first account's CLI folder (DESIGN, "Memory without asking"; the owner tried the variable by
-  hand, no prompt). The earlier step that added the folder to `permissions.additionalDirectories`
-  did not stop the prompt and is removed; an entry it or the owner added is still in the settings
-  files and is the owner's to take out. A prompt taller than a closed drawer's terminal gets rows
-  once to be drawn whole, its "via a symlink" warning marked; that prompt is rebuilt from the
-  owner's description (`perm_write_symlink.txt`), still unrecorded. Still to run, each needs a
-  signed-in profile or an API key: `recorder compat` scripts `memory-write` (never recorded: does
-  the model write the file with the Write tool at once, does the turn end at the input, is the
-  file under the named folder) and `symlink-write` (does Claude Code draw the prompt whole again
-  after the terminal grows, and does the terminal view's scrollback then hold the conversation
-  twice?). And in the app: open a new tab, resume one and restore tabs as a further account and
-  save a memory in each, no prompt; a subagent with user-scope memory in a further account now
-  uses the first account's `agent-memory` folder.
 - Try a long handover continued in the same tab in manual and auto mode. Check manual No before
   repaint, transcript availability while the Read is pending, and an Ink-wrapped path in a narrow
   terminal. Tests use the recorded permission layout with added continuation rows and stale wrap
@@ -1967,11 +1923,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   screen holds every key and Stop (`BlockedSeen::Cut`, branch `fix/review-drawer`); check that
   Claude Code keeps the input box under the list at that size, and what a bracketed paste does in
   the dialog.
-- Owner's choice (review F42, 2026-12-01): while the keyboard is in a shell shown in Chat's drawer,
-  Chat's own writes to Claude's terminal (a held draft, a goal's reminder, a rename, an in-place
-  handover's `/clear`) wait until the user clicks outside the drawer, though they cannot collide
-  with keys going to the shell. Letting them go (`!drawer_focus || tab.drawer_shell().is_some()`
-  at `input.rs` and the three sites in `goal.rs`) would make Chat write more; left as it is.
 - Record the narrow layouts of /permissions › Recently blocked in the next compatibility run
   (below about 60 columns, unrecorded so far), at least at about 40 and 26 columns, marked and
   not: the tab row cut or wrapped, the note wrapped, and the footer word-wrapped by Ink (mid-hint,
@@ -2028,6 +1979,12 @@ as the second account, Windows Terminal, the desktop hand-over.
   core busy: no slower than a quiet JSON tab (release, `--demo --demo-stream`). What is left is in
   docs/JSON-MODE.md, "Left after this build".
   Never tried in the running app with real Claude Code (only the demo over fake-claude, for typing).
+  - **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
+    this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
+    (`-p` stream-json) with none of them, not even deferred, so a JSON tab cannot publish an
+    artifact. Find why (claude.ai connectors or that server not started for `-p`; the binary has
+    `ENABLE_CLAUDEAI_MCP_SERVERS`) and make JSON tabs get the same MCP servers as a terminal tab, or
+    say so in Chat. The logged requests are in the session's scratchpad (`reqdiff`), private.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
@@ -2046,6 +2003,7 @@ as the second account, Windows Terminal, the desktop hand-over.
     timeout) offers "Do it with Claude instead" on the card; it never switches silently.
   - Automatic handovers follow the same order (the chosen writer, else Claude); if both fail they
     stop as today. Handover safety rules unchanged (summary saved before /clear, review step).
+  - **Missing pieces:** when claude-workers is not installed (or the OpenCode or Codex CLI a worker needs is missing), the Workers page says so and gives directions to install it, instead of empty rows or a failure later.
 - **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view, with the
   same key as the terminal's find bar (Ctrl+Shift+F, `termfind`): next and previous, matches
   highlighted and scrolled into view. Today Ctrl+Shift+F finds only in the terminal view (and in
@@ -2058,32 +2016,32 @@ as the second account, Windows Terminal, the desktop hand-over.
   skill or command with multi-line arguments. Send it as typed (newlines as the CLI takes them), and
   only refuse or clean real control characters, saying which one.
 
-- **Slash commands such as `/mcp` do nothing in Chat** (owner, 2026-12-06): they are shown as text
-  instead of working as they do in the terminal.
-- **Manual compact and in-place compact leave the old session behind as a duplicate** (owner,
-  2026-12-06), even with "delete" ticked.
-  The same for handovers in general (owner, 2026-12-06): either stop handovers from leaving
-  duplicate sessions, or make it easy to prune them (for example a "Clean up duplicates" action in
-  the session list that shows what it would delete first).
-- **Hard to grasp for a new user, workers most of all** (owner, 2026-12-06): too many ideas at once
-  (accounts, tabs, rollover, goals, Chat, side panel, MCP settings), and workers confuse even the
-  owner. Workers are no longer OpenCode: Switch uses the claude-workers MCP server
+- **Run terminal-only slash commands from Chat (open the CLI drawer and type it), not only point to the CLI button** (owner, 2026-12-06): they are shown as text
+  instead of working as they do in the terminal. Today `/mcp` and similar are shown as text instead of working as they do in the terminal; they should run from Chat by opening the CLI drawer and typing the command there, not only point to the CLI button.
+- **Handovers leave duplicate sessions (in place and manual): stop it, or add a "Clean up duplicates" action that shows what it would delete** (owner, 2026-12-05 and 2026-12-06):
+  - Manual compact and in-place compact leave the old session behind as a duplicate, even with "delete" ticked.
+  - After a handover that continues in the same tab, the old session stays in the session list (and on
+    disk) instead of being deleted or hidden as handed over. Remove it, or mark it as replaced by the new
+    one, the same way a handover to a new tab does; keep the transcript the handover links to readable.
+  - Either stop handovers from leaving duplicates, or make pruning easy: a "Clean up duplicates"
+    action in the session list that shows what it would delete first.
+
+- **Workers page and plain names: say "workers" in UI and code (`opencode_workers.rs` still says OpenCode worker); a Workers page (engine, billing, model, effort, Test); a "How Switch works" page; the pieces list with versions, usage endpoint, Codex and DeepSeek; hide or explain features whose piece is missing** (owner, 2026-12-06): too many ideas at once
+  (accounts, tabs, automatic handover, goals, Chat, side panel, MCP settings), and workers confuse even the owner.
+  Workers are no longer OpenCode: Switch uses the claude-workers MCP server
   (https://github.com/Kaan88/claude-workers), where OpenCode is one engine among others (Claude CLI,
   API key, GPT); the code and UI still say "OpenCode worker" (`opencode_workers.rs`, `view/chat/side.rs`).
-  Rename them to plain "workers" and add: a first-run path (sign in, one tab, rollover explained;
-  workers and goals hidden until switched on); a Workers page with one row per worker showing its
-  engine, the account or key it bills, model and effort, with a Test button and readable names;
-  a default effort per worker, always shown; a short "How Switch works" page from Settings.
-  (The Settings row for the workers' account was renamed "Account for Claude workers" with that hint on
-  ux/dead-ends.) When claude-workers is not installed (or the
-  OpenCode or Codex CLI a worker needs is missing), the Workers page says so and gives directions
-  to install it, instead of empty rows or a failure later. The same for every outside piece Switch
-  leans on: Claude Code CLI, Claude desktop app, OpenCode (tabs, handover in OpenCode, summarizer
-  models), claude-workers and its engines (Codex, DeepSeek), the Switch plugin for `/switch-compact`,
-  and the undocumented usage endpoint: one place (Settings or About) lists each with found / not
-  found, its version, what in Switch needs it, and how to get it. (The welcome screen is done:
-  see "Completed follow-ups"; left: versions, the usage endpoint, Codex and DeepSeek, and features
-  whose piece is missing staying hidden or saying why.)
+  - Rename them to plain "workers".
+  - A Workers page with one row per worker showing its engine, the account or key it bills, model and
+    effort, with a Test button and readable names; a default effort per worker, always shown. (The
+    Settings row for the workers' account was renamed "Account for Claude workers" with that hint on
+    ux/dead-ends.)
+  - A short "How Switch works" page from Settings.
+  - One place (Settings or About) lists every outside piece Switch leans on with found / not found, its
+    version, what in Switch needs it, and how to get it: Claude Code CLI, Claude desktop app, OpenCode
+    (tabs, handover in OpenCode, summarizer models), claude-workers and its engines (Codex, DeepSeek),
+    the Switch plugin for `/switch-compact`, and the undocumented usage endpoint. Left: versions, the
+    usage endpoint, Codex and DeepSeek, and features whose piece is missing staying hidden or saying why.
 
 - **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
   the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
@@ -2101,7 +2059,7 @@ as the second account, Windows Terminal, the desktop hand-over.
   set by hand in each account's `settings.json` `env` (2026-12-05); check that this takes effect.
 
 
-- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05): a "compact and open" for them,
+- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05): a "hand over and open" for them,
   beside the existing OpenCode one, rather than a full session conversion: make the handover note
   from a Claude session (as today) and open it as the first message of a new Codex CLI session or
   a new chat in the ChatGPT desktop app. Find the supported way to start each with a prompt (a
@@ -2109,33 +2067,55 @@ as the second account, Windows Terminal, the desktop hand-over.
   transcript link usable from there. Both open with the session's working folder set (Codex started
   in that folder; for ChatGPT desktop, the folder or project its Codex/work mode uses, where it has one).
 
-- **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the
-  `cc-fable` and `api-haiku` rows show no effort, while `gpt-6.2-astra` shows "high". First look:
-  the workers server passes `--effort` to the Claude CLI only when the job or the worker's entry in
-  `workers.json` names one (`server.mjs` `claudeArgs`), and `cc-fable`, `cc-opus`, `cc-sonnet` and
-  `cc-haiku` name none, so those jobs run at the CLI's default and the row has nothing to show.
-  Find out whether that is the whole cause; then show the effort the job really ran at (the
-  default by name when none was given), and consider a default effort per Claude worker.
+- **Effort levels: Claude workers show none, and agent effort needs a test and a look**
+  - **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the
+    `cc-fable` and `api-haiku` rows show no effort, while `gpt-6.2-astra` shows "high". First look:
+    the workers server passes `--effort` to the Claude CLI only when the job or the worker's entry in
+    `workers.json` names one (`server.mjs` `claudeArgs`), and `cc-fable`, `cc-opus`, `cc-sonnet` and
+    `cc-haiku` name none, so those jobs run at the CLI's default and the row has nothing to show.
+    Find out whether that is the whole cause; then show the effort the job really ran at (the
+    default by name when none was given), and consider a default effort per Claude worker.
+  - **Agent effort levels: a test and a look** (owner, 2026-12-01: later). Shipped in 0.1.11 without
+    either: a test that the card takes `effort` from an agent's assistant records (`decode.rs`
+    `agent_line`) and that a workflow row reads it from the head of each agent file once
+    (`workflow.rs` `first_effort`); and a look in the running app at a card and an expanded row.
 
-- **The rollover setting is ignored** (handover-starts.log, 2026-12-04/05; owner: must not happen):
-  `compact.auto.percent` is 25 in config.json, yet no rollover used it. Before 18:07 entries logged
-  50% (500K), at 18:07 40%, and from 18:12 on (around the update to 0.1.16) "Claude Code's point"
-  with a window of 438K or 400K for Opus 5.5 and Fable, whose window is 1M. Find why the setting is
-  not read (or is overridden), why the window is taken as 400K, and log which source decided.
-- **The same session rolls over again and again** (handover-starts.log): `2e3e97cf` rolled over
-  automatically three times in about 8 minutes (17:56, 17:59, 18:03 on 2026-12-04), each with the
-  agent's note; `f008e681` showed the handover dialog four times in 4 minutes at the same context
-  (248K). Once a handover has started for a session, do not start or offer another for it; find
-  why the first one was not recorded as done.
+- **Automatic handover trigger** (owner, 2026-12-01 to 2026-12-05; must not happen), four faults:
+  - **The setting is ignored** (handover-starts.log, 2026-12-04/05):
+    `compact.auto.percent` is 25 in config.json, yet no automatic handover used it. Before 18:07 entries logged
+    50% (500K), at 18:07 40%, and from 18:12 on (around the update to 0.1.16) "Claude Code's point"
+    with a window of 438K or 400K for Opus 5.5 and Fable, whose window is 1M. Find why the setting is
+    not read (or is overridden), why the window is taken as 400K, and log which source decided.
+  - **The same session hands over again and again** (handover-starts.log): `2e3e97cf` handed over
+    automatically three times in about 8 minutes (17:56, 17:59, 18:03 on 2026-12-04), each with the
+    agent's note; `f008e681` showed the handover dialog four times in 4 minutes at the same context
+    (248K). Once a handover has started for a session, do not start or offer another for it; find
+    why the first one was not recorded as done.
+  - **Lower default point** (owner, 2026-12-04): 40% of a 1M window (about 400k tokens) is
+    too late; the owner set 25% (about 250k) by hand. Make the default lower, or let it be set in
+    tokens rather than a percentage, since agents in their own sessions keep the main context small.
+  - **It starts early** (owner, 2026-12-01): it starts well before the 40% threshold and breaks ongoing work. Find what it measures
+    against (the window size it assumes, the `[1m]` and configured-window cases below, the
+    threshold reading) and why it does not wait for the turn and its background work to finish.
+    - Early (setup: `compact.auto = {mode: automatic, percent: 40}`, `continueIn: thisTab`; every source ran `claude-opus-5-5` without `[1m]`, counted as 1M, so the threshold is 400k): about 50 of 56 files were written below 40% of 1M (127k to 533k; only 6 at 400k or
+      more), yet the automatic path cannot fire below 400k and `due()` (:827-834) needs an ended
+      turn. So either these were manual handovers (dialog, plugin skill, `compact_cli`), which the
+      file does not record, or something else starts them. The owner also hands over by hand and
+      those work fine, so the early starts the owner sees are automatic ones: find which path
+      fires below the threshold (another window's reading, a stale usage, `compact_cli`, the
+      plugin's hook), and record in the file or `marks.json` which path made each handover, with
+      the context and window it used. Running work: 5
+      sources went on writing after the file (8142fc20, f7c49508, 38c0b871, ae870ddb twice;
+      ae870ddb's second file was written during a tool call). `due()` takes an `EndTurn` as idle
+      with background shells or agents live, and `BACKGROUND_WAIT` (:33, `wait_for_background`
+      :631) does not give up: after 120 s it pauses with a toast and keeps waiting (corrected
+      2026-12-01). A file written during a tool call cannot come from `due()`, which needs an
+      ended turn with no tool pending: another path made it.
+
 - **Chat stopped on a misread screen** (screen report 2026-12-04 16:15): "The CLI input line is not
   visibly empty", while the same report says the screen showed no prompt at all and the session
   was neither idle nor working. Tell "no input line found" from "input line not empty", and wait or
   retry instead of stopping.
-
-- **In-place handovers leave the old session behind** (owner, 2026-12-05): after a handover that
-  continues in the same tab, the old session stays in the session list (and on disk) instead of
-  being deleted or hidden as handed over. Remove it, or mark it as replaced by the new one, the
-  same way a handover to a new tab does; keep the transcript the handover links to readable.
 
 - **Side panel misses background tasks** (owner's screenshot, 2026-12-04, 0.1.16): the terminal
   says "8 background tasks still running" (six workers `run` jobs, a background Bash watcher and
@@ -2144,18 +2124,14 @@ as the second account, Windows Terminal, the desktop hand-over.
   restart. Pick up MCP workers jobs and every other background task the CLI counts, and show them
   in Tasks or Agents.
 
-- **Lower default rollover point** (owner, 2026-12-04): 40% of a 1M window (about 400k tokens) is
-  too late; the owner set 25% (about 250k) by hand. Make the default lower, or let it be set in
-  tokens rather than a percentage, since agents in their own sessions keep the main context small.
-
 - **Goal ignores agents' answers and pauses** (owner, 2026-12-04, happens constantly): while
-  background agents run, the goal sends its 20-minute "has waited for background work" nudge; the
+  background agents run, the goal sends its 20-minute "has waited for background work" reminder; the
   session answers with `GOAL STATUS: WAITING - ...` again and again. When an agent then reports
   (or answers a message), the goal does not see it as progress, never resumes the work, and later
   pauses itself (seen: "Goal 0 of 5", "waiting for background tasks to report", then Pause, though
   the agent had answered). Find why a task notification or agent reply does not clear the waiting
   state or count as activity, why repeated WAITING ends in a pause rather than a wait for the
-  report, and make the nudge name only tasks that are really still running.
+  report, and make the reminder name only tasks that are really still running.
 
 - **MCP servers in Settings** (owner, 2026-12-04): a Settings page to see and edit Claude Code's
   MCP servers for every account at once. Each account keeps its own list (`mcpServers` in each
@@ -2172,21 +2148,13 @@ as the second account, Windows Terminal, the desktop hand-over.
   artifact publishing in that tab; find the narrowest supported way (`--disallowedTools` for those
   tools, or the connector setting) and check it with one logged run.
 
-- **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
-  this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
-  (`-p` stream-json) with none of them, not even deferred, so a JSON tab cannot publish an
-  artifact. Find why (claude.ai connectors or that server not started for `-p`; the binary has
-  `ENABLE_CLAUDEAI_MCP_SERVERS`) and make JSON tabs get the same MCP servers as a terminal tab, or
-  say so in Chat. The logged requests are in the session's scratchpad (`reqdiff`), private.
-
-- **Fable review before tagging 0.1.16** (owner, 2026-12-04: later): one review of
-  `ae42cab3..main` aimed at what no Fable review saw: the fix commits made after the first reviews
-  of fu-updates, fu-json, fu-chat, s-handover and s-chat (the folder link's "explore" verb among
-  them), the row menu's account and highlight fix (6ddc9fb2), the queue hint's `dim_input` change
-  on compat-336, live-checks (`limit::TEXT`, `redact.py`, tests), the recorder lock file, the
-  orphan test's wait, and the version commit and changelog. Then check CI on the version commit
-  (the watch was lost with the session) and tag `v0.1.16`. A local build is at
-  `D:\cs-target\exe-0.1.16\claude-switch.exe`.
+- **Fable review of `ae42cab3..main`, promised and not run** (owner, 2026-12-04: later): one review aimed at what no
+  Fable review saw: the fix commits made after the first reviews of fu-updates, fu-json, fu-chat,
+  s-handover and s-chat (the folder link's "explore" verb among them), the row menu's account and
+  highlight fix (6ddc9fb2), the queue hint's `dim_input` change on compat-336, live-checks
+  (`limit::TEXT`, `redact.py`, tests), the recorder lock file, the orphan test's wait, and the version
+  commit and changelog. A local build is at `D:\cs-target\exe-0.1.16\claude-switch.exe`. The rule for
+  every later release is in "State".
 
 - **Copy buttons gone, and copying rich text gives plain text** (owner's screenshot, 2026-12-04, a
   Chat answer with a bulleted list and bold labels): no copy button shows on the message, and
@@ -2200,21 +2168,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   panel and its own Cancel, so the dialog can go. Its text is also cut off: it says "Waiting for
   <model>. The window stays usable; Cancel stops it." (`session_panel.rs:226`) but ends in "Cancel
   st..." at that width; wrap it or shorten it.
-
-## Reported after 0.1.11 (owner, 2026-12-01; what is left: the items done on `fixes-0112` are under "Completed follow-ups")
-
-- **Mirror the update files to the owner's Forgejo** (owner, 2026-12-02). Built on
-  `startup-update`: `tools/forgejo-mirror/mirror.yml` (a Forgejo Actions workflow: every 15 minutes
-  and by hand, both files from GitHub's newest release, each checked as Switch reads it (16 KiB;
-  `claude-code-ok.txt` with at least one version that counts, every `ok:`/`withdrawn:` a version;
-  `hub.txt` with `app: claude-switch` and a `version:`), committed only when changed, with the
-  workflow's own token, which needs write access to the code, or a `MIRROR_TOKEN` with
-  `write:repository`) and its README. Set up by the owner on 2026-12-02: `kaan/claude-switch-updates`
-  on git.kweb.ovh, runner label `ubuntu-latest` (the workflow's `runs-on:` now says so), first run
-  passed and mirrored `hub.txt`. Switch's address: `https://git.kweb.ovh/kaan/claude-switch-updates/raw/branch/main/`
-  (tested: accepted with its trailing slash, the file read beside it). The step's script runs in
-  the recorder's tests against a local source and a local bare remote. Left: `claude-code-ok.txt`
-  appears there once the check has passed a version (no API credit yet).
 
 ## Later (the owner's list)
 
@@ -2278,10 +2231,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   shared folders miss change events and locks, and the sign-in would be shared; `share.rs`
   already refuses a network share).
 
-- **Agent effort levels: a test and a look** (owner, 2026-12-01: later). Shipped in 0.1.11 without
-  either: a test that the card takes `effort` from an agent's assistant records (`decode.rs`
-  `agent_line`) and that a workflow row reads it from the head of each agent file once
-  (`workflow.rs` `first_effort`); and a look in the running app at a card and an expanded row.
 - **A workflow run with no end counts as running for ever** (Opus review of the rows, left for the
   owner). A run whose session crashed before the end notice keeps `workflow_running` true, so goal
   reminders and handovers wait on it, as the MCP rule in DESIGN.md does today. Possible fix: a run
@@ -2296,26 +2245,23 @@ as the second account, Windows Terminal, the desktop hand-over.
   every Settings page inline (new rail, Tab and Escape, sizes, fit tests), then use
   `settings::Form::inline` with `show_as_theme_cards`; the terminal cards stay custom.
 
-- **Rollover: the agent chooses the moment** (owner, 2026-12-01; designed and reviewed by Fable;
+- **Automatic handover: the agent chooses the moment** (owner, 2026-12-01; designed and reviewed by Fable;
   steps 2 to 4 built on `feature/rollover`, see "Built" below). Replaces the fixed Auto Handover trigger: the agent ends its turn with a marker at a
-  natural break and Switch rolls over then, with the agent's own note on top. The aim is that no
+  natural break and Switch hands over then, with the agent's own note on top. The aim is that no
   work is lost in the first place.
-  - **Name: Rollover** (owner): "handover" suggests passing the work to someone else, but the same
-    agent carries on in a fresh session. User-facing texts become "Rollover", "Auto rollover",
-    "rollover note"; internal names (`handover_in_place.rs` etc.) are renamed later, apart from the
-    redesign. Not "Checkpoint" (Claude Code uses it for rewind), not "Compact" (`/compact`).
+  - **Name: handover / automatic handover (renamed 2026-12-06).** (Earlier the owner chose "Rollover" for the same thing; "handover" suggests passing the work to someone else, but the same agent carries on in a fresh session. Not "Checkpoint" (Claude Code uses it for rewind), not "Compact" (`/compact`).) Internal names (`handover_in_place.rs` etc.) are renamed later, apart from the redesign.
   - **What the code does today** (Fable's review, checked): `due()` fires only on an ended turn with
     no tool pending (`auto_handover.rs` `due`, `read`), and background work never ages out
     (`wait_for_background`: after 120 s it pauses with a toast and keeps waiting). The real
-    unprotected case is a turn that never ends: nothing rolls over during it. The
+    unprotected case is a turn that never ends: nothing hands over during it. The
     `switch-compact` skill has `disable-model-invocation: true`, so the model cannot start it, but
     Chat's Compact chip sends it by default; only the automatic path is logged. Switch has no hooks
     and no `--append-system-prompt` today (DESIGN.md promises "no plugin hook"; `goal.rs` "never a
     hook"); the only launch seam is `termapp.rs` (`auto_handover_env`).
   - **Window, around the user's threshold** (owner): opens at 90% of it (360k for 400k); a marker
-    before that is ignored. At or above 100% an ended turn rolls over without a marker, as today
+    before that is ignored. At or above 100% an ended turn hands over without a marker, as today
     (otherwise a goal run stalls: the goal stops nudging at the threshold). The marker only brings
-    the rollover forward inside 90 to 100%. Forced point for a turn that does not end: the lower of
+    the automatic handover forward inside 90 to 100%. Forced point for a turn that does not end: the lower of
     110% of the threshold and the window minus about 40k (the 200k default threshold is 95% of the
     window, so 110% would be past it); the band collapses when it has no room. The force stops the
     turn through the hook (not Esc, which kills a tool in flight) and never answers a permission
@@ -2331,20 +2277,20 @@ as the second account, Windows Terminal, the desktop hand-over.
     the goal reads no status and the carried goal continues; never together with MET or BLOCKED.
     Accepted only from the latest ended turn of the main transcript, past the attach floor, inside
     the window, once per session; stripped from the note. "Marker seen" holds the goal at once (the
-    goal polls at 1 s, the watcher at 5 s; otherwise the goal's nudge goes first). No marker in a
+    goal polls at 1 s, the watcher at 5 s; otherwise the goal's reminder goes first). No marker in a
     message that asks the user something.
   - **The agent's note, on top of the generated part** (owner): the agent's last message above the
     marker (not a file: a write outside the project brings back the permission lock), labelled
     "the previous session's own note, unverified", capped at about 8k characters so the whole
-    rollover stays an inline paste (`IN_PLACE_INLINE`). At or above 100% without a marker, a Stop
+    automatic handover stays an inline paste (`IN_PLACE_INLINE`). At or above 100% without a marker, a Stop
     hook asks once for the note. Without a note, no automatic continue.
-  - **Resume** (owner: yes, and the agent says what remains): the rollover text is already the new
+  - **Resume** (owner: yes, and the agent says what remains): the automatic handover text is already the new
     session's first message; one closing line tells it to check the state (git status, re-read)
     and then continue with the note's next step.
-  - **Guards:** never roll over with background agents, shells or MCP jobs running; at the force,
+  - **Guards:** never hand over with background agents, shells or MCP jobs running; at the force,
     stop the turn, pause and tell the user, as today (reuse `goal_background`,
     `wait_for_background`). Loop guard: ignore the marker until the new session has grown by a set
-    amount; after two rollovers in a chain within about 30 minutes, fall back to Ask first. Several
+    amount; after two automatic handovers in a chain within about 30 minutes, fall back to Ask first. Several
     tabs: the in-place queue is ordered by headroom. Typing and open prompts are covered by the
     existing checks (basis, `BOX_BUSY`, `held()`, `auto_blocked`).
   - **Optimizations:** cache the per-part summaries from the moment the window opens, so only the
@@ -2354,8 +2300,8 @@ as the second account, Windows Terminal, the desktop hand-over.
     `crates/core` (like `goal::decide`), `due()` calling it with no change in behaviour; tests first
     (band table with the 200k clamp, parser cases, ended turn at 100% without marker, marker below
     90% ignored, loop guard). (3) Without hooks: at the trigger, ask the agent once for its note
-    through the goal's send path, wait for that turn, then roll over with the capped note. (4) Hook
-    and system prompt at the launch seam: window, nudge, Stop-hook ask, forced stop; update
+    through the goal's send path, wait for that turn, then hand over with the capped note. (4) Hook
+    and system prompt at the launch seam: window, reminder, Stop-hook ask, forced stop; update
     DESIGN.md. Behind a setting `fixed | agent` under `compact.auto`, removed after a week of clean
     logs. All of `handover_in_place`, the background gate, Ask first and the skill stay; only
     `due()`'s fixed rule goes.
@@ -2373,10 +2319,10 @@ as the second account, Windows Terminal, the desktop hand-over.
     the window/threshold line, the Stop-hook ask, the force; the reader takes a hook's stop as the
     turn's end). Left, and why: not tried in the running app or in an interactive Claude tab (whether
     an interactive session asks to trust `--settings` hooks, how Chat shows the hook line and the
-    stop, a real rollover end to end; to be recorded); hooks inside a subagent not recorded; a goal
+    stop, a real automatic handover end to end; to be recorded); hooks inside a subagent not recorded; a goal
     whose turn the force stopped may pause on "no turn end on record" (the goal reads only
     `end_turn`); the per-part summary cache (Optimizations), the headroom order of several tabs'
-    rollovers were not built; the user-facing rename of the other
+    automatic handovers were not built; the user-facing rename of the other
     "handover" texts is left for later, as decided; the setting is to be removed after a week of
     clean logs.
   - **Fable review of 2026-12-01, fixed** (`fix/review-rollover`): the ask is followed to its Enter
@@ -2385,7 +2331,7 @@ as the second account, Windows Terminal, the desktop hand-over.
     loop guard (F4); an ask that cannot go gives way after 2 minutes and hidden tabs are looked at
     (F5); the Stop hook's answer is the one after its feedback (F18); a stale note is dropped (F62);
     the goal holds only on a marker the watcher takes, and the window's line waits for growth
-    (F63); the ask and the force only where the rollover runs by itself (F65); stale hints are
+    (F63); the ask and the force only where the automatic handover runs by itself (F65); stale hints are
     removed and leftovers pruned (F67); the start log gives the deciding sample and logs the dialog
     at Make (F25). **Open:** whether a collapsed band (the 200K default, force at the threshold)
     should force at all is the owner's call (F3); from which Claude Code version hooks in exec
@@ -2397,7 +2343,7 @@ as the second account, Windows Terminal, the desktop hand-over.
     tab, and the setting says the agent mode needs a 1M-context model.
   - **Fable's verification of these fixes, fixed** (`fix/verify-flow`, V1 N1-N5): no runs of spaces
     in the force and small-window notices; a Stop hook's feedback as the transcript's last word
-    holds the rollover for 10 minutes at most; a force taken back, and the hook's ask once its note
+    holds the automatic handover for 10 minutes at most; a force taken back, and the hook's ask once its note
     was taken, are free again for a session that goes on; a dropped note takes back an ask still
     waiting for its echo; the small-window notice stays told across a sleeping tab's wake. Left: the
     residual double ask when the hook's answer is not recognised belongs with the F64/F66 recording.
@@ -2410,7 +2356,7 @@ as the second account, Windows Terminal, the desktop hand-over.
     verified read counts it from its last record stamped before the launch, not from 0 (R3-N1); the
     drawer is sized against a fixed notice allowance, so a notice never resizes the terminal (R3-N2).
   - **Fable review of 2026-12-01, goal fixes** (`fix/review-goal`): a cleared goal's notice sent
-    alone is staged as Switch's own paste, like the rollover's ask (a failed echo is taken back, a
+    alone is staged as Switch's own paste, like the automatic handover's ask (a failed echo is taken back, a
     new goal cancels it; F10), re-checked after the pump and never left as a held queue (F30), held
     by a handover being written or due (F32), and watched only while it may still go alone (F31);
     shells an earlier process launched no longer hold reminders or the tab's memory (F17); records
@@ -2465,34 +2411,56 @@ as the second account, Windows Terminal, the desktop hand-over.
     their node and MCP children); claude-switch.exe itself about 375 MB private. What moves the
     total: fewer live processes (sleeping, and JSON-MODE.md's restored tabs that start only when
     shown) and idea 4 (an MCP server per tab is 60-70 MB). Long-session growth was not measured.
-- **Question previews and tabbed forms in Chat's card** (owner, 2026-11-28; after the queue job and the
-  command-output renderer). Claude Code's question tool can give each option a `preview` (monospace
-  text: mock-ups, code, layouts); the terminal shows the options on the left and the highlighted
-  option's preview in a box on the right. Chat's card squeezes each preview into the option's row, so
-  boxes break and lines run together. Read the previews from the question call's input in the
-  transcript (not the screen), draw the preview of the option under the pointer or keyboard with the
-  terminal grid renderer (font, cell grid, theme colours), beside the list, or under it in a narrow
-  window. A form with several questions (tabs such as "History box · What to tell · PR #7 · Submit")
-  currently falls back to "Choose in Claude Code's menu above"; show its tabs in the card so it can
-  be answered in Chat, with the Submit step. Check with a compat script that asks a question with
-  previews and one with several questions.
-  - Previews built 2026-11-28 on `feature/question-previews` (DESIGN.md, "Previews"). Seen only in
-    the picture test (`chat_shots` states `preview`, `preview-hover`, `preview-screen`: wide and
-    narrow, 100 % and 150 %, both themes) and unit tests over screens recorded from 2.1.332 on
-    2026-11-28 (`fixtures/preview_*`; the first recording found the reader did not see such a
-    question at all, fixed the same day, 18 of 18 states read as expected offline). Whether the
-    transcript holds the call while the question waits is racy (once yes, once no): to record
-    again with `preview` and `preview-form`, several times, and to try in the running app both
-    ways (the card with its previews, and the screen's card). Not built: notes (`n`). "Chat about this" one Down below
-    the last option recorded 2026-11-28 (`preview` state `chat_about`, fixture `preview_chat`).
-  - Form tabs and the Submit step built 2026-11-28 on the same branch (DESIGN.md, "Forms"), for
-    the card built from the transcript's call. Seen in `chat_shots` states `form-tabs` and
-    `form-submit` (same sizes and themes) and unit tests; the keys to Claude Code's form are the
-    ones already tested over recorded screens. **Screen tabs and Submit also done** on
-    `fix/question-018`: while the call is missing, tabs reflect what the terminal shows and the
-    screen card follows the active page to the review. Other tabs are indicators, not shortcuts
-    to unseen pages. Tested over the existing `preview_form_*` / `form_*` recordings (no recorder
-    run needed for the offline coverage); see the live check above.
+- **Live check of questions in Chat: previews, tabbed forms and a question that waits** (owner, 2026-11-28 and 2026-11-29): built offline, never tried in the running app with a real Claude Code.
+  - **Question previews and tabbed forms in Chat's card** (owner, 2026-11-28; after the queue job and the
+    command-output renderer). Claude Code's question tool can give each option a `preview` (monospace
+    text: mock-ups, code, layouts); the terminal shows the options on the left and the highlighted
+    option's preview in a box on the right. Chat's card squeezes each preview into the option's row, so
+    boxes break and lines run together. Read the previews from the question call's input in the
+    transcript (not the screen), draw the preview of the option under the pointer or keyboard with the
+    terminal grid renderer (font, cell grid, theme colours), beside the list, or under it in a narrow
+    window. A form with several questions (tabs such as "History box · What to tell · PR #7 · Submit")
+    currently falls back to "Choose in Claude Code's menu above"; show its tabs in the card so it can
+    be answered in Chat, with the Submit step. Check with a compat script that asks a question with
+    previews and one with several questions.
+    - Previews built 2026-11-28 on `feature/question-previews` (DESIGN.md, "Previews"). Seen only in
+      the picture test (`chat_shots` states `preview`, `preview-hover`, `preview-screen`: wide and
+      narrow, 100 % and 150 %, both themes) and unit tests over screens recorded from 2.1.332 on
+      2026-11-28 (`fixtures/preview_*`; the first recording found the reader did not see such a
+      question at all, fixed the same day, 18 of 18 states read as expected offline). Whether the
+      transcript holds the call while the question waits is racy (once yes, once no): to record
+      again with `preview` and `preview-form`, several times, and to try in the running app both
+      ways (the card with its previews, and the screen's card). Not built: notes (`n`). "Chat about this" one Down below
+      the last option recorded 2026-11-28 (`preview` state `chat_about`, fixture `preview_chat`).
+    - Form tabs and the Submit step built 2026-11-28 on the same branch (DESIGN.md, "Forms"), for
+      the card built from the transcript's call. Seen in `chat_shots` states `form-tabs` and
+      `form-submit` (same sizes and themes) and unit tests; the keys to Claude Code's form are the
+      ones already tested over recorded screens. **Screen tabs and Submit also done** on
+      `fix/question-018`: while the call is missing, tabs reflect what the terminal shows and the
+      screen card follows the active page to the review. Other tabs are indicators, not shortcuts
+      to unseen pages. Tested over the existing `preview_form_*` / `form_*` recordings (no recorder
+      run needed for the offline coverage); see the live check above.
+  - **While a question waits, Chat shows neither the text before it nor the question** (owner,
+    2026-11-29, screenshot; transcript `mdplay-fresh/d5025c07…`, lines 1337-1341). Claude Code 2.1.332
+    wrote the turn's text (a review's findings) and its `AskUserQuestion` call, stamped 22:57:43 and
+    22:57:50, to the transcript only when the question was answered at 22:58:55 (after queue lines of
+    22:58:39). So while it waited, Chat had no text and no call: the findings stayed in the terminal
+    only, and the screen's four-tab form (`☐ Pre-DSP tap ☐ ReplayGain ☐ Spectrum ☐ Frame rate ✔ Submit`)
+    was shown as "Answer the permission question in the terminal" (wrong word, no card). It popped up
+    as a card only when asked again.
+    **Done offline on `fix/question-018`:** the screen form shows its tabs and review and can be
+    answered page by page from Chat; an unreadable question form is called a question, not a
+    permission question. A bounded, literal excerpt of Claude's text sits above the waiting
+    card with "Not yet in transcript", and goes when the transcript shows the text. Covered by
+    recorded form pages, a synthetic four-tab screen, screen-context unit tests and the
+    `form-screen` / `form-screen-submit` picture test states. Live check still needed: on
+    2.1.332 or later, have Claude write a short finding and then open a four-question form
+    in one turn. While the transcript lags, check the finding and all tabs in Chat, answer
+    through the review, and check the finding appears only once when the transcript catches up.
+    Review follow-up checked status bullets, transcript matches across partial redraws, footers
+    at 80 and 56 columns, and the terminal card and excerpt for an unreadable form.
+    The second review also checked Esc on a wrapped single-question footer at 42 columns and
+
 - **Workers tab**: built 2026-11-28 on branch `feature/workers-tab` (DESIGN.md, "The Workers tab").
   Seen only in the picture test `workers_tab_shots` (made-up jobs, both themes, wide and 760×480)
   and unit tests; never in the running app against the real folder. To try: the first scan of a
@@ -2502,7 +2470,7 @@ as the second account, Windows Terminal, the desktop hand-over.
 - A real hand-over out of Desktop (make it let go of a session). No supported way is known.
 - The account selector's drop-down shows each account's colour dot before its name, as the selector
   itself does (owner, 2026-11-28). Blocked on the toolkit: drop-down items cannot carry a colour
-  swatch ("For the toolkit", item 1).
+  swatch ("For the toolkit", item 1). Possibly unblocked: the toolkit has menu swatches now; needs the pin raise.
 - Font-family settings, tab reordering, restoring tabs. Done 2026-11-28, not yet tried in the
   running app (only tests and pictures): search in the scrollback (DESIGN.md, "Find in a terminal";
   with mouse selection and the menu in its box, whole words and regular expressions) and splits
@@ -2667,14 +2635,6 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
     here when available. No toolkit or pin change.
     **Later (owner, 2026-11-27: "put 62 on for later"):** the toolkit option above is parked; ask the
     toolkit session for it when this comes back, then move the pin and use it here.
-70. **Any popup turns the terminal's transparency off** (owner, 2026-11-27; screenshot: the ⋯ menu
-    over a transparent terminal). **Done.** The grid and margins keep their set opacity under
-    menus, dialogs, tooltips, toasts, pictures and the undo bar. The overlay has its own solid
-    card; only modal dialogs dim the rest of the window with a translucent scrim. A bitmap test
-    opens the ⋯ menu over normal and dim glyphs, checks the entrance and settled card, and checks
-    tooltip bounds and modal dimming over black and white. The separate per-cell contrast issue
-    in item 62 still needs its toolkit change. Not checked on the owner's live desktop.
-
 ## Left from the start-up update review
 
 - If an older release becomes latest, or any publisher fails or is cancelled, run **Claude Code withdrawals**
