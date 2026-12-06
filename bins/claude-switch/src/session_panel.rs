@@ -223,7 +223,7 @@ impl Panel {
                 d.footer(p, footer, &[("Ask", true, OK), ("Cancel", false, CANCEL)]);
             }
             Mode::MeaningWorking { model } => {
-                text(69.0, &format!("Waiting for {model}. The window stays usable; Cancel stops it."), p);
+                text(69.0, &format!("Waiting for {model}. Cancel stops it."), p);
                 d.footer(p, footer, &[("Cancel", true, CANCEL)]);
             }
             Mode::Answer { question, text: answer, picker } => {

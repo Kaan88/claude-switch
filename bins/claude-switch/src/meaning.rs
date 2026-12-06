@@ -29,6 +29,28 @@ pub struct Meaning {
     /// The cache as the job last saved it.
     inbox: Arc<Mutex<Option<Cache>>>,
     models: Option<Job<Models>>,
+    /// Summaries for search by meaning being made in the background (owner, 2026-12-04: the
+    /// dialog stayed over the window): shown in the strip under the filter chips with its own
+    /// Cancel, not in a dialog.
+    pub indexing: Option<Indexing>,
+}
+
+/// A background run of [`AppState::start_meaning_index`], for its line in the strip.
+pub struct Indexing {
+    pub model: String,
+    pub sessions: usize,
+    pub requests: usize,
+    /// Requests answered so far (each saves the cache once).
+    pub answered: Arc<std::sync::atomic::AtomicUsize>,
+    pub started: std::time::Instant,
+}
+
+impl Indexing {
+    /// "Summarizing 12 sessions · 1 of 2 · deepseek-flash": the strip's line.
+    pub fn line(&self) -> String {
+        let done = self.answered.load(std::sync::atomic::Ordering::Relaxed).min(self.requests);
+        format!("Summarizing {} sessions · {done} of {} · {}", self.sessions, self.requests, self.model)
+    }
 }
 
 impl Meaning {
@@ -238,8 +260,11 @@ impl AppState {
         }
     }
 
+    /// Starts a model run; `background` (the summaries, with how many sessions) shows it in the
+    /// strip instead of a dialog.
     fn start_meaning_job(
         &mut self,
+        background: Option<usize>,
         work: impl FnOnce(&Route, &mdshared_app::job::Cancel, &mut Cache, &dyn Fn(&Cache)) -> Outcome + Send + 'static,
     ) {
         if !self.meaning_ready() {
@@ -253,11 +278,14 @@ impl AppState {
         let file = self.meaning_file();
         let inbox = Arc::new(Mutex::new(None));
         self.meaning.inbox = Arc::clone(&inbox);
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&answered);
         let job = Job::start(self.wake_fn(), move |cancel, _| {
             let saved = |cache: &Cache| {
                 if let Some(path) = &file {
                     let _ = cache.save(path);
                 }
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache.clone());
             };
             work(&route, cancel, &mut cache, &saved)
@@ -266,7 +294,18 @@ impl AppState {
             Ok(job) => {
                 self.meaning.job = Some(job);
                 let model = self.meaning_engine_label();
-                self.dialog = Some(crate::session_panel::Panel::meaning_working(model));
+                match background {
+                    Some(sessions) => {
+                        self.meaning.indexing = Some(Indexing {
+                            model,
+                            sessions,
+                            requests: sessions.min(meaning::RUN_LIMIT).div_ceil(meaning::BATCH).max(1),
+                            answered,
+                            started: std::time::Instant::now(),
+                        });
+                    }
+                    None => self.dialog = Some(crate::session_panel::Panel::meaning_working(model)),
+                }
             }
             Err(e) => self.error("Could not start the request", e.to_string()),
         }
@@ -289,7 +328,8 @@ impl AppState {
         let visible: std::collections::HashSet<String> =
             self.meaning_sessions().into_iter().map(|i| self.sessions[i].id.clone()).collect();
         let engine = self.meaning_engine().clone();
-        self.start_meaning_job(move |route, cancel, cache, saved| {
+        let count = sessions.len();
+        self.start_meaning_job(Some(count), move |route, cancel, cache, saved| {
             let mut items = Vec::new();
             for (id, active_ms, file, demo) in sessions {
                 if cancel.cancelled() {
@@ -378,7 +418,7 @@ impl AppState {
     pub fn start_meaning_question(&mut self, question: String) {
         let set = self.meaning_set();
         let engine = self.meaning_engine().clone();
-        self.start_meaning_job(move |route, cancel, cache, saved| {
+        self.start_meaning_job(None, move |route, cancel, cache, saved| {
             let cancelled = || cancel.cancelled();
             let answer = meaning::ask(cache, &question, &set, &engine, |request| route.submit(request, &cancelled))?;
             saved(cache);
@@ -412,12 +452,20 @@ impl AppState {
             self.rebuild_view();
         }
         let Some(job) = self.meaning.job.take_if(|job| !job.running()) else { return changed };
-        let working = matches!(&self.dialog, Some(Dialog::Session(p)) if p.meaning_working_now());
-        if working {
-            self.dialog = None;
-        }
-        if job.cancelled() || !working {
-            return true;
+        if self.meaning.indexing.take().is_some() {
+            // In the background: its outcome is said whatever is on screen.
+            if job.cancelled() {
+                self.toast("Summaries stopped. Those made so far are kept.".into(), std::time::Instant::now());
+                return true;
+            }
+        } else {
+            let working = matches!(&self.dialog, Some(Dialog::Session(p)) if p.meaning_working_now());
+            if working {
+                self.dialog = None;
+            }
+            if job.cancelled() || !working {
+                return true;
+            }
         }
         match job.take() {
             Some(Ok(Done::Indexed(report))) => {

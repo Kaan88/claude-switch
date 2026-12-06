@@ -67,9 +67,14 @@ fn summaries_make_search_and_topics_work_by_meaning_without_another_request() {
     st.config.meaning.enabled = true;
     st.ask_meaning_index();
     confirm(&mut st);
-    assert!(matches!(&st.dialog, Some(Dialog::Session(p)) if p.meaning_working_now()));
+    // In the background (owner, 2026-12-04): no dialog over the window, a line in the strip.
+    assert!(st.dialog.is_none(), "no dialog while it runs");
+    let line = st.meaning.indexing.as_ref().expect("shown in the strip").line();
+    assert!(line.starts_with("Summarizing ") && line.contains(" of "), "{line}");
+    assert!(crate::handover_jobs::strip_height(&st) > 0.0);
     finish(&mut st);
     assert!(st.dialog.is_none());
+    assert!(st.meaning.indexing.is_none() && crate::handover_jobs::strip_height(&st) == 0.0);
     let kept = st.meaning.cache.digests.len();
     assert!(kept >= meaning::BATCH, "{kept}");
     assert!(st.info.as_ref().is_some_and(|i| i.title().contains("summarized")));
@@ -147,11 +152,14 @@ fn cancel_stops_the_job_and_shows_no_result() {
     st.config.meaning.enabled = true;
     st.ask_meaning_index();
     confirm(&mut st);
-    crate::dialogs::click(&mut st, Instant::now(), crate::dialogs::CANCEL, 0.0);
+    // The strip's own Cancel (the run has no dialog).
+    st.handover_act(0, crate::handover_jobs::Act::CancelMeaning, Instant::now());
     assert!(st.dialog.is_none());
     assert!(st.meaning.job.as_ref().is_some_and(|job| job.cancelled()));
     finish(&mut st);
-    assert!(st.dialog.is_none());
+    assert!(st.dialog.is_none() && st.meaning.indexing.is_none());
+    assert!(st.info.is_none(), "no result is shown");
+    assert!(st.toasts.find(|t| t.contains("Those made so far are kept")).is_some());
 }
 
 #[test]

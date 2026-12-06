@@ -93,7 +93,7 @@ pub fn draw_with(
     controls(st, p, area);
     // Background handovers, between the filter chips and the list; no room when there are none.
     let controls = controls_h(st);
-    let strip = Rect::new(area.x, area.y + controls, area.w, st.compact.jobs.height());
+    let strip = Rect::new(area.x, area.y + controls, area.w, crate::handover_jobs::strip_height(st));
     moving.extend(crate::handover_jobs::draw_strip(st, p, strip, now, Some(&mut *anim)));
     let top = controls + strip.h;
     let area = Rect::new(area.x, area.y + top, area.w, (area.h - top).max(0.0));

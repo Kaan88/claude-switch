@@ -260,7 +260,7 @@ impl Compact {
         w + 24.0
     }
 
-    /// "Delete the original session afterwards" (Alt+D), off each time the dialog opens.
+    /// "Delete the original session afterwards" (Alt+D), on each time the dialog opens.
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
         let label = format!("{} (to the Recycle Bin, not with In OpenCode)  ·  Alt+D", crate::delete::CHECKBOX);
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);

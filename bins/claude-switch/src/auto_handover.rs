@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use claude_switch_core::compact::{self, AutoHandover};
+use claude_switch_core::compact::{self, AutoHandover, HardPoint};
 use claude_switch_core::rollover;
 use claude_switch_core::transcript::{
     BackgroundCarry, BackgroundProgress, BackgroundWatch, BackgroundWork, ChatPhase as Phase, Reader,
@@ -1024,34 +1024,25 @@ pub fn model_window(model: Option<&str>, context: u64, limits: &Limits) -> u64 {
     if long || configured_long || context > WINDOW { cap } else { WINDOW }
 }
 
-/// The scale the owner's percentages count from and the hard point on it: a set percentage of
-/// the model's whole context ([`model_window`]); with none set, Claude Code's own point on its
-/// compaction window ([`window`], [`threshold`]).
-pub fn point(model: Option<&str>, context: u64, limits: &Limits, set: Option<u8>) -> (u64, u64) {
+/// The scale the hard point is shown against and the point on it: a token count ([`HardPoint`],
+/// the default) or a percentage of the model's whole context ([`model_window`]), or Claude Code's
+/// own point on its compaction window ([`window`], [`threshold`]). A token count is capped at
+/// Claude Code's share of the model's window, which a smaller model would never reach.
+pub fn point(model: Option<&str>, context: u64, limits: &Limits, set: HardPoint) -> (u64, u64) {
     match set {
-        Some(p) => {
+        HardPoint::Tokens(tokens) => {
+            let window = model_window(model, context, limits);
+            (window, tokens.min(window * u64::from(CLAUDE_PERCENT) / 100))
+        }
+        HardPoint::Percent(p) => {
             let window = model_window(model, context, limits);
             (window, window * u64::from(p) / 100)
         }
-        None => {
+        HardPoint::Claude => {
             let window = window(model, context, limits);
             (window, threshold(window, None, limits.percent))
         }
     }
-}
-
-/// The soft point in tokens: that percentage of the model's whole context, when it counts
-/// (`Preferences::soft_point`).
-pub fn soft_point(model: Option<&str>, context: u64, limits: &Limits, prefs: &compact::Preferences) -> Option<u64> {
-    let soft = prefs.soft_point()?;
-    Some(model_window(model, context, limits) * u64::from(soft) / 100)
-}
-
-/// Quiet for the soft point: no key typed in the window and nothing written to the transcript
-/// (`stamp`, its write time) for the spell.
-pub(crate) fn quiet(stamp: &Stamp, typed: Option<Instant>, spell: Duration, now: Instant) -> bool {
-    let written = std::time::SystemTime::now().duration_since(stamp.0).is_ok_and(|age| age >= spell);
-    written && typed.is_none_or(|at| now.saturating_duration_since(at) >= spell)
 }
 
 /// A token count as the settings and notices say it: 400K, 1M, 1.5M.
@@ -1086,18 +1077,28 @@ pub fn model_label(model: &str) -> String {
 }
 
 /// What a percentage in a notice counts from.
-pub fn scale_words(set: Option<u8>) -> &'static str {
-    if set.is_some() { "of the model's context" } else { "of Claude Code's compaction window" }
+pub fn scale_words(set: HardPoint) -> &'static str {
+    match set {
+        HardPoint::Claude => "of Claude Code's compaction window",
+        _ => "of the model's context",
+    }
 }
 
-/// "40% of Opus 5.5's 1M = 400K": the hard point as the log and the notices name it.
-pub fn point_label(model: Option<&str>, window: u64, at: u64, set: Option<u8>) -> String {
+/// "set 40% of Opus 5.5's 1M = 400K": the hard point as the log and the notices name it, with
+/// the setting that decided it.
+pub fn point_label(model: Option<&str>, window: u64, at: u64, set: HardPoint) -> String {
+    let of_model = || model.map_or_else(|| "the model's".to_owned(), |m| format!("{}'s", model_label(m)));
     match set {
-        Some(p) => {
-            let model = model.map_or_else(|| "the model's".to_owned(), |m| format!("{}'s", model_label(m)));
-            format!("{p}% of {model} {} = {}", tokens_label(window), tokens_label(at))
-        }
-        None => format!("Claude Code's point, {} of {}", tokens_label(at), tokens_label(window)),
+        HardPoint::Tokens(tokens) if tokens > at => format!(
+            "set {}, capped at {} of {} {}",
+            tokens_label(tokens),
+            tokens_label(at),
+            of_model(),
+            tokens_label(window)
+        ),
+        HardPoint::Tokens(_) => format!("set {} of {} {}", tokens_label(at), of_model(), tokens_label(window)),
+        HardPoint::Percent(p) => format!("set {p}% of {} {} = {}", of_model(), tokens_label(window), tokens_label(at)),
+        HardPoint::Claude => format!("Claude Code's point, {} of {}", tokens_label(at), tokens_label(window)),
     }
 }
 
@@ -1239,7 +1240,7 @@ pub(crate) fn log_handover(
     how: &str,
     session: &Session,
     cli_dir: Option<&std::path::Path>,
-    set: Option<u8>,
+    set: HardPoint,
 ) {
     write_start_log(roots, &handover_line(how, &session.id, read(&session.file), cli_dir, set));
 }
@@ -1258,11 +1259,11 @@ pub(crate) struct Decided {
 }
 
 /// An automatic start's line, with the numbers it was decided on.
-fn log_decided(roots: &Roots, how: &str, decided: &Decided, set: Option<u8>) {
+fn log_decided(roots: &Roots, how: &str, decided: &Decided, set: HardPoint) {
     write_start_log(roots, &decided_line(how, decided, set));
 }
 
-fn decided_line(how: &str, d: &Decided, set: Option<u8>) -> String {
+fn decided_line(how: &str, d: &Decided, set: HardPoint) -> String {
     let label = point_label(d.model.as_deref(), d.window, d.at, set);
     let percent = d.context * 100 / d.window.max(1);
     let turn = if d.ended { "ended" } else { "running" };
@@ -1293,10 +1294,14 @@ fn handover_line(
     session: &str,
     sample: Option<(u64, Option<String>, bool)>,
     cli_dir: Option<&std::path::Path>,
-    set: Option<u8>,
+    set: HardPoint,
 ) -> String {
     let Some((context, model, ended)) = sample else {
-        let label = set.map_or("default".to_owned(), |p| format!("{p}%"));
+        let label = match set {
+            HardPoint::Tokens(t) => tokens_label(t),
+            HardPoint::Percent(p) => format!("{p}%"),
+            HardPoint::Claude => "Claude Code's point".to_owned(),
+        };
         return format!("{how} session={session} context=unread threshold={label}");
     };
     let limits = cli_dir.map(|dir| account_limits(dir, model.as_deref())).unwrap_or_default();
@@ -1312,13 +1317,12 @@ fn handover_line(
 /// Only tabs started with compaction off are sampled, so this holds whatever the setting is now:
 /// such a tab has nothing else to keep its context in bounds (Off then asks, as Ask first).
 /// What is due for this sample (`rollover::decide`); in the fixed mode the threshold alone.
-/// `quiet`: the soft point's quiet spell has passed ([`quiet`]).
 fn decision(
     sample: &Sample,
     prefs: &compact::Preferences,
     limits: &Limits,
     chain: &rollover::Chain,
-    (now, quiet): (Instant, bool),
+    now: Instant,
 ) -> rollover::Decision {
     let band = sample_band(sample, prefs, limits);
     let facts = rollover::Facts {
@@ -1330,26 +1334,12 @@ fn decision(
         ended: sample.ended,
         text: sample.answer.as_deref(),
         note_received: sample.note_received,
-        soft: soft_point(sample.model.as_deref(), sample.context, limits, prefs),
-        quiet,
     };
     rollover::decide(&facts, chain, now)
 }
 
-/// Past the soft point, below the hard one, with the turn ended: due once the session is quiet,
-/// so it is read again at each poll until then even if nothing is written (the spell runs out by
-/// the clock).
-fn waits_for_quiet(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> bool {
-    let band = sample_band(sample, prefs, limits);
-    let soft = soft_point(sample.model.as_deref(), sample.context, limits, prefs);
-    rollover::effective(prefs.trigger, &band) == rollover::Mode::Fixed
-        && sample.ended
-        && sample.context < band.at
-        && soft.is_some_and(|soft| soft < band.at && sample.context >= soft)
-}
-
 fn sample_band(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> rollover::Band {
-    let (window, at) = point(sample.model.as_deref(), sample.context, limits, prefs.auto_percent);
+    let (window, at) = point(sample.model.as_deref(), sample.context, limits, prefs.auto_point);
     rollover::band(window, at)
 }
 
@@ -1471,7 +1461,7 @@ fn small_window_notice(tab: &mut crate::tabs::Tab, mode: rollover::Mode, band: &
 /// Whether this sample calls for a handover now, as a percentage of the window.
 #[cfg(test)]
 fn due(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> Option<u8> {
-    match decision(sample, prefs, limits, &rollover::Chain::default(), (Instant::now(), false)) {
+    match decision(sample, prefs, limits, &rollover::Chain::default(), Instant::now()) {
         rollover::Decision::Roll { percent, .. } => Some(percent),
         _ => None,
     }
@@ -1756,7 +1746,6 @@ impl AppState {
         }
         if self.compact.auto.job.is_none() && self.compact.auto.next.is_none_or(|at| at <= now) {
             let prefs = self.config.compact.clone();
-            let typed = self.compact.jobs.typed;
             let can_auto = prefs.auto == AutoHandover::Automatic
                 && compact::provider(&prefs.model).is_some_and(|provider| prefs.consents.contains(provider));
             let watch: Vec<_> = self
@@ -1842,9 +1831,8 @@ impl AppState {
                             .map(|dir| account_limits(dir, sample.model.as_deref()))
                             .unwrap_or_default();
                         let now = Instant::now();
-                        let calm = quiet(&sampled, typed, prefs.quiet(), now);
                         let due = !matches!(
-                            decision(&sample, &prefs, &limits, &chain, (now, calm)),
+                            decision(&sample, &prefs, &limits, &chain, now),
                             rollover::Decision::Wait | rollover::Decision::Force { .. }
                         );
                         if let Some((cursor, floor)) = background
@@ -1887,14 +1875,15 @@ impl AppState {
     /// left as it is.
     pub fn tell_handover_scale(&mut self) {
         let prefs = &self.config.compact;
-        let Some(set) = prefs.auto_percent.filter(|_| prefs.auto != AutoHandover::Off && !prefs.scale_told) else {
+        let Some(set) = prefs.auto_point.percent().filter(|_| prefs.auto != AutoHandover::Off && !prefs.scale_told)
+        else {
             return;
         };
         let Source::Real(roots) = &self.source else { return };
         let roots = roots.clone();
         let model = "claude-opus-5-5";
         let limits = account_limits(&self.current().cli_dir, Some(model));
-        let (window, at) = point(Some(model), 0, &limits, Some(set));
+        let (window, at) = point(Some(model), 0, &limits, HardPoint::Percent(set));
         let before = limits
             .window
             .map(|w| {
@@ -1906,7 +1895,7 @@ impl AppState {
             })
             .unwrap_or_default();
         let text = format!(
-            "Your {set}% now counts from the model's whole context: for {} that is {} of {}.{before} Settings › Handovers also has an earlier point for quiet moments.",
+            "Your {set}% now counts from the model's whole context: for {} that is {} of {}.{before}",
             model_label(model),
             tokens_label(at),
             tokens_label(window)
@@ -1969,7 +1958,7 @@ impl AppState {
             return false;
         }
         let limits = self.cached_limits(tab, model);
-        let points = point(model, context, &limits, self.config.compact.auto_percent);
+        let points = point(model, context, &limits, self.config.compact.auto_point);
         // A cancelled one is not looked at until the context grew: not about to hand over.
         context >= points.1 && !tab.resume_id.as_deref().is_some_and(|s| tab.auto.held_by_regrow(s, context, points))
     }
@@ -2000,7 +1989,7 @@ impl AppState {
             return false;
         }
         let limits = self.cached_limits(tab, model);
-        let (window, at) = point(model, context, &limits, self.config.compact.auto_percent);
+        let (window, at) = point(model, context, &limits, self.config.compact.auto_point);
         if tab.auto.held_by_regrow(session, context, (window, at)) {
             return false; // The watcher skips this sample after a cancel (review of M1).
         }
@@ -2061,7 +2050,7 @@ impl AppState {
             if agent {
                 tab.auto.chain.observe(&sample.session, sample.context);
             }
-            let points = point(sample.model.as_deref(), sample.context, &limits, self.config.compact.auto_percent);
+            let points = point(sample.model.as_deref(), sample.context, &limits, self.config.compact.auto_point);
             if !tab.auto.regrown(&sample.session, sample.context, points) {
                 continue;
             }
@@ -2073,12 +2062,7 @@ impl AppState {
                 changed |= tab.drop_rollover_note(now);
             }
             sample.note_received = automatic && tab.auto.has_note(&sample.session);
-            let calm = quiet(&sample.stamp, self.compact.jobs.typed, self.config.compact.quiet(), now);
-            let decided = decision(&sample, &self.config.compact, &limits, &tab.auto.chain, (now, calm));
-            if !calm && waits_for_quiet(&sample, &self.config.compact, &limits) {
-                // Read again at the next poll: the spell ends by the clock (owner, 2026-12-01).
-                tab.auto.stamp = None;
-            }
+            let decided = decision(&sample, &self.config.compact, &limits, &tab.auto.chain, now);
             changed |= drop_stale_note(tab, &sample, &decided, &band, (automatic, now));
             if let Some(dir) = hint_dir.as_deref().filter(|_| !agent && tab.auto.hooks) {
                 // Launched with the hooks, now on a window too small: they stay silent.
@@ -2283,7 +2267,7 @@ impl AppState {
             t.auto.note = None;
             let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(session));
             if let Source::Real(roots) = &self.source {
-                let set = self.config.compact.auto_percent;
+                let set = self.config.compact.auto_point;
                 const HOW: &str = "automatic, asks first";
                 match &decided {
                     Some(decided) => log_decided(roots, HOW, decided, set),
@@ -2296,7 +2280,7 @@ impl AppState {
             }
             self.ask_tab_compact(tab, Some(&account));
             let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
-            let scale = scale_words(self.config.compact.auto_percent);
+            let scale = scale_words(self.config.compact.auto_point);
             self.compact_notice(format!(
                 "The context is at {percent}% {scale}. Make a handover to continue in a new chat.{why}"
             ));
@@ -2327,7 +2311,7 @@ impl AppState {
         }
         let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id));
         let how = if note.is_some() { "automatic, with the agent's handover note" } else { "automatic" };
-        let set = self.config.compact.auto_percent;
+        let set = self.config.compact.auto_point;
         match &decided {
             Some(decided) => log_decided(&roots, how, decided, set),
             None => {
@@ -2512,7 +2496,9 @@ impl AppState {
         }
     }
 
-    /// Watch `session` in `tab` again, asking first.
+    /// Watch `session` in `tab` again, asking first, once its context has grown: a handover
+    /// that started for it is never started or offered again at the same context (the log of
+    /// 2026-12-04 showed the dialog four times in four minutes at 248K).
     pub(crate) fn auto_ask_again(&mut self, tab: u64, session: &str) {
         if let Some(t) = self.tabs.get_mut(tab)
             && t.auto.done.as_deref() == Some(session)
@@ -2523,6 +2509,19 @@ impl AppState {
             }
         }
         self.auto_retry(tab, session);
+        self.auto_hold_until_grown(tab, session);
+    }
+
+    /// The next start for `session` waits until its context has grown ([`TabAuto::regrown`]):
+    /// a summary dropped or a handover stopped is not followed at once by another (the log of
+    /// 2026-12-04 showed three automatic starts of one session in eight minutes).
+    fn auto_hold_until_grown(&mut self, tab: u64, session: &str) {
+        if let Some(t) = self.tabs.get_mut(tab)
+            && t.auto.done.is_none()
+            && !t.auto.regrow.as_ref().is_some_and(|(of, _)| of.eq_ignore_ascii_case(session))
+        {
+            t.auto.regrow = Some((session.to_owned(), None));
+        }
     }
 
     /// Rebuild a stale summary. Delay the next in-place attempt if jobs could still report.
@@ -2542,6 +2541,7 @@ impl AppState {
             };
             t.auto.job_retry = JobRetry::WaitUntil(now + job_retry_delay(rebuilds));
             self.auto_retry(tab, session);
+            self.auto_hold_until_grown(tab, session);
             return true;
         }
         let tries = match &mut t.auto.retries {
@@ -2563,6 +2563,7 @@ impl AppState {
             return false;
         }
         self.auto_retry(tab, session);
+        self.auto_hold_until_grown(tab, session);
         true
     }
 
@@ -2891,7 +2892,13 @@ impl AppState {
             &saved,
         )?
         .with_agent(agent.as_deref())?;
+        let id = request.id.clone();
         self.open_handover_tab_at(request, percent)?;
+        // As the dialog's default: the original goes to the Recycle Bin once the new session's
+        // transcript is there and linked, if it holds nothing past what the summary covered.
+        if let Some(job) = self.compact.launched.get_mut(&id) {
+            job.delete = Some((from.to_owned(), sampled));
+        }
         Ok(false)
     }
 }
@@ -2977,7 +2984,7 @@ mod tests {
     fn a_tab_held_after_a_cancel_is_not_about_to_hand_over_in_either_mode() {
         use crate::{tabs::NewTab, term::Term};
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
-        st.config.compact.auto_percent = Some(60);
+        st.config.compact.auto_point = HardPoint::Percent(60);
         let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: Some("main".into()) };
         let tab = st.tabs.open(new, Term::empty((8, 4)));
         {
@@ -3102,7 +3109,7 @@ mod tests {
         let prefs = compact::Preferences {
             auto: AutoHandover::Automatic,
             trigger: rollover::Mode::Agent,
-            auto_percent: Some(50),
+            auto_point: HardPoint::Percent(50),
             ..Default::default()
         };
         let now = Instant::now();
@@ -3116,7 +3123,7 @@ mod tests {
                 assert!(tab.drop_rollover_note(now));
                 let mut later = later;
                 later.note_received = tab.auto.has_note("s");
-                let decided = decision(&later, &prefs, &Limits::default(), &tab.auto.chain, (now, false));
+                let decided = decision(&later, &prefs, &Limits::default(), &tab.auto.chain, now);
                 assert!(matches!(decided, rollover::Decision::AskNote { .. }), "{decided:?}");
                 assert_eq!(tab.auto.note_turn, None);
             }
@@ -3150,7 +3157,7 @@ mod tests {
         let prefs = &mut st.config.compact;
         prefs.auto = AutoHandover::Automatic;
         prefs.trigger = rollover::Mode::Agent;
-        prefs.auto_percent = Some(50);
+        prefs.auto_point = HardPoint::Percent(50);
         prefs.model = "test/summary".into();
         prefs.consents.insert("test".into());
         // The agent's note, from the turn at 100; then the user typed a message at 150.
@@ -3232,7 +3239,7 @@ mod tests {
             prefs.auto = AutoHandover::Automatic;
             prefs.new_tab = new_tab;
             prefs.trigger = mode;
-            prefs.auto_percent = Some(50);
+            prefs.auto_point = HardPoint::Percent(50);
             prefs.model = "test/summary".into();
             prefs.consents.insert("test".into());
             // The agent marks an early break inside the window. Fixed mode reaches the hard point.
@@ -3486,15 +3493,11 @@ ROLLOVER: READY"
         // 200K window, the default threshold: rolls over at 190K like the fixed mode, no ask.
         let small = Sample { answer: Some("Done.".into()), turn: Some(10), ..sample(190_000, true) };
         assert_eq!(
-            decision(&small, &prefs, &Limits::default(), &chain, (now, false)),
+            decision(&small, &prefs, &Limits::default(), &chain, now),
             rollover::Decision::Roll { percent: 95, note: None }
         );
         let running = sample(199_000, false);
-        assert_eq!(
-            decision(&running, &prefs, &Limits::default(), &chain, (now, false)),
-            rollover::Decision::Wait,
-            "no force"
-        );
+        assert_eq!(decision(&running, &prefs, &Limits::default(), &chain, now), rollover::Decision::Wait, "no force");
         let band = sample_band(&small, &prefs, &Limits::default());
         assert_eq!(small_window_notice(tab, prefs.trigger, &band).as_deref(), Some(rollover::SMALL_WINDOW));
         assert_eq!(small_window_notice(tab, prefs.trigger, &band), None, "once per tab");
@@ -3504,7 +3507,7 @@ ROLLOVER: READY"
         // The same tab on a 1M model: the agent mode runs.
         let large = Sample { model: Some("claude-opus-4-6[1m]".into()), context: 950_000, ..small };
         assert_eq!(
-            decision(&large, &prefs, &Limits::default(), &chain, (now, false)),
+            decision(&large, &prefs, &Limits::default(), &chain, now),
             rollover::Decision::AskNote { percent: 95 }
         );
         // The fixed mode never gets the notice.
@@ -3554,7 +3557,7 @@ ROLLOVER: READY"
         let prefs = compact::Preferences {
             auto: AutoHandover::Automatic,
             trigger: rollover::Mode::Agent,
-            auto_percent: Some(50),
+            auto_point: HardPoint::Percent(50),
             ..Default::default()
         };
         let now = Instant::now();
@@ -3562,7 +3565,7 @@ ROLLOVER: READY"
             |answer: &str, turn: u64| Sample { answer: Some(answer.into()), turn: Some(turn), ..sample(190_000, true) };
         let tab = st.tabs.get_mut(id).unwrap();
         let step = |tab: &mut crate::tabs::Tab, s: &Sample, automatic: bool, now: Instant| {
-            let decided = decision(s, &prefs, &Limits::default(), &tab.auto.chain, (now, false));
+            let decided = decision(s, &prefs, &Limits::default(), &tab.auto.chain, now);
             rollover_due(tab, s, decided, (automatic, false), now)
         };
         // Asking first: the dialog at once, no note asked for.
@@ -3677,17 +3680,24 @@ ROLLOVER: READY",
 
     #[test]
     fn the_start_log_says_how_with_the_context_against_window_and_threshold() {
-        let line = handover_line("command from Claude Code", "s1", Some((150_000, None, false)), None, Some(80));
+        let line =
+            handover_line("command from Claude Code", "s1", Some((150_000, None, false)), None, HardPoint::Percent(80));
         assert_eq!(
             line,
-            "command from Claude Code session=s1 context=150000 (75% of 200000) threshold=160000 (80% of the model's 200K = 160K) turn=running model=unknown"
+            "command from Claude Code session=s1 context=150000 (75% of 200000) threshold=160000 (set 80% of the model's 200K = 160K) turn=running model=unknown"
         );
-        let line = handover_line("automatic", "s2", Some((420_000, Some("claude-opus-5-5".into()), true)), None, None);
+        let line = handover_line(
+            "automatic",
+            "s2",
+            Some((420_000, Some("claude-opus-5-5".into()), true)),
+            None,
+            HardPoint::Claude,
+        );
         assert!(line.starts_with("automatic session=s2 context=420000 ("), "{line}");
         assert!(line.contains("turn=ended model=claude-opus-5-5"), "{line}");
         assert_eq!(
-            handover_line("dialog", "s3", None, None, None),
-            "dialog session=s3 context=unread threshold=default"
+            handover_line("dialog", "s3", None, None, HardPoint::Tokens(250_000)),
+            "dialog session=s3 context=unread threshold=250K"
         );
         assert!(line.contains("(Claude Code's point, 950K of 1M)"), "{line}");
         // An automatic start logs the sample it was decided on, not a later read (review F25).
@@ -3701,8 +3711,8 @@ ROLLOVER: READY",
             model: Some("claude-opus-5-5".into()),
         };
         assert_eq!(
-            decided_line("automatic", &decided, Some(40)),
-            "automatic session=s4 context=380000 (38% of 1000000) threshold=400000 (40% of Opus 5.5's 1M = 400K) turn=ended model=claude-opus-5-5"
+            decided_line("automatic", &decided, HardPoint::Percent(40)),
+            "automatic session=s4 context=380000 (38% of 1000000) threshold=400000 (set 40% of Opus 5.5's 1M = 400K) turn=ended model=claude-opus-5-5"
         );
     }
 
@@ -3713,29 +3723,39 @@ ROLLOVER: READY",
     fn the_percentage_counts_from_the_models_whole_context() {
         let configured = Limits { window: Some(400_000), percent: None, no_long: false };
         let opus = Some("claude-opus-5-5");
-        assert_eq!(point(opus, 10_000, &configured, Some(40)), (1_000_000, 400_000));
+        assert_eq!(point(opus, 10_000, &configured, HardPoint::Percent(40)), (1_000_000, 400_000));
         // A 400K compaction window proves a long context where the transcript omits `[1m]`.
-        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &configured, Some(40)), (1_000_000, 400_000));
-        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &Limits::default(), Some(40)), (200_000, 80_000));
+        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &configured, HardPoint::Percent(40)), (1_000_000, 400_000));
+        assert_eq!(
+            point(Some("claude-sonnet-4-6"), 10_000, &Limits::default(), HardPoint::Percent(40)),
+            (200_000, 80_000)
+        );
         let small = Limits { window: Some(150_000), ..Limits::default() };
         assert_eq!(
-            point(Some("claude-sonnet-4-6"), 10_000, &small, Some(40)).0,
+            point(Some("claude-sonnet-4-6"), 10_000, &small, HardPoint::Percent(40)).0,
             200_000,
             "a smaller window proves nothing"
         );
         let off = Limits { window: Some(400_000), no_long: true, ..Limits::default() };
-        assert_eq!(point(Some("claude-sonnet-4-6"), 10_000, &off, Some(40)).0, 200_000, "1M context turned off");
-        assert_eq!(point(opus, 10_000, &configured, None), (400_000, 380_000), "Claude Code's own point");
+        assert_eq!(
+            point(Some("claude-sonnet-4-6"), 10_000, &off, HardPoint::Percent(40)).0,
+            200_000,
+            "1M context turned off"
+        );
+        assert_eq!(point(opus, 10_000, &configured, HardPoint::Claude), (400_000, 380_000), "Claude Code's own point");
         let short = Limits { no_long: true, ..Limits::default() };
-        assert_eq!(point(opus, 10_000, &short, Some(40)).1, 80_000, "1M context turned off");
-        assert_eq!(point(opus, 300_000, &short, Some(40)).1, 400_000, "but already past 200K");
+        assert_eq!(point(opus, 10_000, &short, HardPoint::Percent(40)).1, 80_000, "1M context turned off");
+        assert_eq!(point(opus, 300_000, &short, HardPoint::Percent(40)).1, 400_000, "but already past 200K");
         // The owner's settings as they are: due at 400K, no longer at 160K.
-        let prefs =
-            compact::Preferences { auto: AutoHandover::Automatic, auto_percent: Some(40), ..Default::default() };
+        let prefs = compact::Preferences {
+            auto: AutoHandover::Automatic,
+            auto_point: HardPoint::Percent(40),
+            ..Default::default()
+        };
         let opus_sample = |context| Sample { model: Some("claude-opus-5-5".into()), ..sample(context, true) };
         assert_eq!(due(&opus_sample(160_000), &prefs, &configured), None);
         assert_eq!(due(&opus_sample(400_000), &prefs, &configured), Some(40));
-        assert_eq!(point_label(opus, 1_000_000, 400_000, Some(40)), "40% of Opus 5.5's 1M = 400K");
+        assert_eq!(point_label(opus, 1_000_000, 400_000, HardPoint::Percent(40)), "set 40% of Opus 5.5's 1M = 400K");
         assert_eq!(model_label("claude-sonnet-4-6[1m]"), "Sonnet 4.6");
         assert_eq!(model_label("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(model_label("gpt-5"), "gpt-5");
@@ -3755,7 +3775,7 @@ ROLLOVER: READY",
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
         st.source = Source::Real(roots.clone());
         st.config.compact = claude_switch_core::config::load(&roots).compact;
-        assert_eq!((st.config.compact.auto_percent, st.config.compact.scale_told), (Some(40), false));
+        assert_eq!((st.config.compact.auto_point, st.config.compact.scale_told), (HardPoint::Percent(40), false));
         st.tell_handover_scale();
         let told = format!("{:?}", st.info.take().expect("told"));
         assert!(told.contains("400K of 1M"), "{told}");
@@ -3768,37 +3788,44 @@ ROLLOVER: READY",
         assert!(st.info.is_none(), "once");
     }
 
+    /// The faults of 2026-12-04/05 (handover-starts.log): the owner's 25 % was dropped as out of
+    /// range and Claude Code's point (380K of a 400K compaction window) took over, an earlier
+    /// "soft point" (20 %, when quiet) started handovers from 200K while agents still ran, and
+    /// the default was too late. Now: 250K tokens by default, the set point read as set, and
+    /// nothing before it.
     #[test]
-    fn the_soft_point_waits_for_a_quiet_spell_and_is_read_again_until_then() {
-        let prefs = compact::Preferences {
-            auto: AutoHandover::Automatic,
-            auto_percent: Some(60),
-            auto_soft: Some(40),
-            quiet_minutes: Some(3),
-            ..Default::default()
-        };
-        let none = Limits::default();
-        let opus = |context, ended| Sample { model: Some("claude-opus-5-5".into()), ..sample(context, ended) };
-        let at = |s: &Sample, quiet| decision(s, &prefs, &none, &rollover::Chain::default(), (Instant::now(), quiet));
-        assert_eq!(at(&opus(450_000, true), false), rollover::Decision::Wait, "typed or written lately");
-        assert_eq!(at(&opus(450_000, true), true), rollover::Decision::Roll { percent: 45, note: None });
+    fn the_default_is_250k_tokens_and_nothing_starts_before_the_set_point() {
+        let configured = Limits { window: Some(400_000), percent: None, no_long: false };
+        let opus = Some("claude-opus-5-5");
+        let tokens = compact::Preferences::default().auto_point;
+        assert_eq!(tokens, HardPoint::Tokens(250_000));
+        assert_eq!(point(opus, 10_000, &configured, tokens), (1_000_000, 250_000));
+        assert_eq!(point(Some("claude-sonnet-4-5"), 10_000, &Limits::default(), tokens), (200_000, 190_000), "capped");
+        assert_eq!(point_label(opus, 1_000_000, 250_000, tokens), "set 250K of Opus 5.5's 1M");
         assert_eq!(
-            at(&opus(600_000, true), false),
-            rollover::Decision::Roll { percent: 60, note: None },
-            "the hard point"
+            point_label(Some("claude-sonnet-4-5"), 200_000, 190_000, tokens),
+            "set 250K, capped at 190K of Sonnet 4.5's 200K"
         );
-        assert!(waits_for_quiet(&opus(450_000, true), &prefs, &none));
-        assert!(!waits_for_quiet(&opus(450_000, false), &prefs, &none), "a running turn ends first");
-        assert!(!waits_for_quiet(&opus(390_000, true), &prefs, &none), "below the soft point");
-        // Quiet: nothing typed and nothing written for the spell.
-        let now = Instant::now();
-        let spell = Duration::from_secs(180);
-        let old = Stamp(std::time::SystemTime::now() - Duration::from_secs(600), 1);
-        let fresh = Stamp(std::time::SystemTime::now(), 1);
-        assert!(quiet(&old, None, spell, now));
-        assert!(!quiet(&fresh, None, spell, now), "written just now");
-        assert!(!quiet(&old, Some(now), spell, now), "typed just now");
-        assert!(quiet(&old, now.checked_sub(Duration::from_secs(200)), spell, now));
+        // What the owner's file holds now (percent null, soft 20, quiet 10, agent trigger).
+        let owner: serde_json::Value = serde_json::json!({"auto": {"mode": "automatic", "percent": null,
+            "trigger": "agent", "soft": 20, "quietMinutes": 10, "scaleTold": true}});
+        let prefs = compact::Preferences::read(&owner);
+        assert_eq!(prefs.auto_point, tokens);
+        let at = |context, ended| {
+            let s = Sample { model: Some("claude-opus-5-5".into()), ..sample(context, ended) };
+            decision(&s, &prefs, &configured, &rollover::Chain::default(), Instant::now())
+        };
+        for context in [200_000, 206_863, 249_999] {
+            assert!(!matches!(at(context, true), rollover::Decision::Roll { .. }), "{context}: never before the point");
+        }
+        assert!(!matches!(at(260_000, false), rollover::Decision::Roll { .. }), "a running turn ends first");
+        // The owner's 25 % set by hand counts.
+        let mut quarter = prefs.clone();
+        quarter.auto_point = HardPoint::Percent(25);
+        quarter.trigger = rollover::Mode::Fixed;
+        let s = |context| Sample { model: Some("claude-opus-5-5".into()), ..sample(context, true) };
+        assert_eq!(due(&s(249_999), &quarter, &configured), None);
+        assert_eq!(due(&s(250_000), &quarter, &configured), Some(25));
     }
 
     #[test]
@@ -3837,7 +3864,8 @@ ROLLOVER: READY",
     #[test]
     fn due_only_after_the_turn_ended_past_the_threshold_and_while_on() {
         let none = Limits::default();
-        let mut prefs = compact::Preferences { auto: AutoHandover::Ask, auto_percent: Some(50), ..Default::default() };
+        let mut prefs =
+            compact::Preferences { auto: AutoHandover::Ask, auto_point: HardPoint::Percent(50), ..Default::default() };
         assert_eq!(due(&sample(99_999, true), &prefs, &none), None);
         assert_eq!(due(&sample(100_000, false), &prefs, &none), None, "never during a turn");
         assert_eq!(due(&sample(100_000, true), &prefs, &none), Some(50));
@@ -4397,8 +4425,13 @@ ROLLOVER: READY",
         for retry in 1..=AUTO_RETRIES {
             st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
             assert!(st.auto_retry_changed(tab, "s", Instant::now()), "retry {retry}");
-            let auto = &st.tabs.get(tab).unwrap().auto;
+            let auto = &mut st.tabs.get_mut(tab).unwrap().auto;
             assert!(auto.done.is_none() && !auto.ask);
+            // Never again at the same context (2026-12-04: three starts in eight minutes).
+            let points = (1_000_000, 250_000);
+            assert!(!auto.regrown("s", 300_000, points), "held at the context it stopped at");
+            assert!(!auto.regrown("s", 319_999, points));
+            assert!(auto.regrown("s", 320_000, points), "watched again once grown");
         }
         st.tabs.get_mut(tab).unwrap().auto.done = Some("s".into());
         assert!(!st.auto_retry_changed(tab, "s", Instant::now()));
@@ -4625,7 +4658,10 @@ ROLLOVER: READY",
         let get = |model| account_limits(&scratch, Some(model));
         let limits = get(opus.model.as_deref().unwrap());
         assert_eq!(limits.window, Some(400_000));
-        assert_eq!(due(&opus, &compact::Preferences::default(), &limits), Some(100));
+        assert_eq!(
+            due(&opus, &compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() }, &limits),
+            Some(100)
+        );
         for model in ["us.anthropic.claude-opus-5-5-20261120-v1:0", "claude-opus-5.5@20261120"] {
             assert_eq!(get(model).window, Some(400_000));
         }
@@ -4647,7 +4683,7 @@ ROLLOVER: READY",
         let settings = serde_json::json!({"autoCompactWindow": 500000});
         let limits =
             Limits { window: settings_window(&settings, opus.model.as_deref(), &|_| None), ..Default::default() };
-        let prefs = compact::Preferences::default();
+        let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
         assert_eq!(due(&opus, &prefs, &limits), None);
         opus.context = 475_000;
         assert_eq!(due(&opus, &prefs, &limits), Some(95));
@@ -4670,7 +4706,7 @@ ROLLOVER: READY",
         let mut opus = sample(189_999, true);
         opus.model = Some("claude-opus-4-6[1m]".into());
         let limits = account_limits(&dir, opus.model.as_deref());
-        let prefs = compact::Preferences::default();
+        let prefs = compact::Preferences { auto_point: HardPoint::Claude, ..Default::default() };
         assert_eq!(window(opus.model.as_deref(), opus.context, &limits), WINDOW);
         assert_eq!(due(&opus, &prefs, &limits), None);
         opus.context += 1;
