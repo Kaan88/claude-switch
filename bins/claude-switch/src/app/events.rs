@@ -543,8 +543,12 @@ impl AppState {
                 self.new_session_folder_picked(&folder);
                 cx.request_redraw_all();
             }
-            Msg::SessionFolderPicked(id, folder) => {
-                self.continue_in_folder(cx.now(), &id, &folder);
+            Msg::SessionFolderPicked(id, folder, then) => {
+                self.session_folder_picked(cx.now(), id, folder, then);
+                cx.request_redraw_all();
+            }
+            Msg::OpenSettled(intent) => {
+                self.reopen(cx.now(), intent, true);
                 cx.request_redraw_all();
             }
             Msg::BranchWritten(job, written) => {

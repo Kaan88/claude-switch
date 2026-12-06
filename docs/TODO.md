@@ -141,6 +141,11 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **"Not opened: Could not verify that the session is closed in every account"** (done 2026-12-06 on
+  `ux/opening`): a refusal names the account and the record or process that failed; an open refused so is tried
+  again once after the check settles for about a second off the window's thread and without the lock
+  (`running::settle`), then shows "Check again", which runs the same opening from the start. The
+  safeguard is unchanged: an incomplete check still refuses.
 - **Handover stopped: "Claude Code did not take /clear"** (owner, 2026-12-06; done on `ux/handover`):
   the composer's "The command did not appear on the CLI input line" says the gate's 5-second wait
   for `/clear` to show on the input ran out, so its Enter was never written; a busy screen (a running
@@ -2022,13 +2027,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   skill or command with multi-line arguments. Send it as typed (newlines as the CLI takes them), and
   only refuse or clean real control characters, saying which one.
 
-- **"Not opened: Could not verify that the session is closed in every account" keeps coming back**
-  (owner, 2026-12-06), also when opening in the same account. Before an open, `running::scan_folders`
-  reads every live process's `sessions/<pid>.json` in every account; one unreadable record makes the
-  scan incomplete and `launch/history.rs` refuses. Seen: a record read half-written while Claude Code
-  rewrote it (`statusUpdatedAt`); the retry gives up after 3 x 40 ms, so with several busy sessions
-  this is likely the cause (not proven; `record_pid_state` returning None is the other road). Fix:
-  retry for about a second, scan once more before refusing, and name the record that failed.
 - **Slash commands such as `/mcp` do nothing in Chat** (owner, 2026-12-06): they are shown as text
   instead of working as they do in the terminal.
 - **Manual compact and in-place compact leave the old session behind as a duplicate** (owner,

@@ -207,10 +207,12 @@ impl AppState {
             Target::SearchField(field) => self.pick_field(field),
             Target::InfoClose => {
                 self.info = None;
+                self.check_again = None;
                 // The next notice of Claude Code's update, if one waits (`cc_update`).
                 self.cc_info_closed(now);
             }
             Target::Info(crate::cc_update::PUT_BACK) => self.cc_put_back(),
+            Target::Info(crate::actions::CHECK_AGAIN) => self.check_again(now),
             Target::Info(crate::cc_update::COPY_INSTALL) => self.cc_copy_install(),
             Target::Info(crate::switch_update::RESTART) => self.switch_update_action(now),
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),

@@ -35,6 +35,8 @@ pub(crate) use settings::{
 pub const OK: u32 = 1;
 pub const CANCEL: u32 = 2;
 pub(crate) const STOP_AND_SWITCH: u32 = 3;
+/// "Open in home folder" when a session's folder is gone ([`Pending::FolderGone`]).
+pub(crate) const HOME_FOLDER: u32 = 7;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -120,6 +122,15 @@ pub enum Pending {
         generation: u64,
         tool: claude_switch_core::transcript::ItemId,
     },
+    /// The session's folder is gone: "Choose folder…" (OK) or "Open in home folder", then the
+    /// opening it holds (`Open`, `OpenJson`, `Copy` or `Branch`).
+    FolderGone(Box<Pending>),
+    /// Branch tab `tab`'s conversation at `item` (`AppState::branch_at`).
+    Branch {
+        id: String,
+        tab: u64,
+        item: claude_switch_core::transcript::ItemId,
+    },
 }
 
 impl Pending {
@@ -136,6 +147,7 @@ impl Pending {
                 | Pending::RestoreTab
                 | Pending::SignIn { .. }
                 | Pending::SwitchTerminal { .. }
+                | Pending::FolderGone(_)
         )
     }
 }
@@ -444,6 +456,9 @@ pub fn draw_with(
             if stop {
                 buttons.push(("Stop the turn and switch", false, STOP_AND_SWITCH));
             }
+            if matches!(then, Pending::FolderGone(_)) {
+                buttons.push(("Open in home folder", false, HOME_FOLDER));
+            }
             buttons.push(("Cancel", !primary, CANCEL));
             d.footer(p, footer, &buttons);
         }
@@ -699,6 +714,8 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.chat_confirm_slash(now, tab, session, &line, from_editor);
             }
             (OK, Pending::ManageShell { tab, generation, tool }) => st.confirm_shell_manager(tab, generation, tool),
+            (OK, Pending::FolderGone(then)) => st.choose_folder_for(now, *then),
+            (HOME_FOLDER, Pending::FolderGone(then)) => st.open_in_home_folder(now, *then),
             (OK, Pending::Quit) => st.quit = true,
             (OK, Pending::Suggest { ids, batch }) => st.start_naming(ids, batch),
             (OK, Pending::MeaningIndex) => st.start_meaning_index(),

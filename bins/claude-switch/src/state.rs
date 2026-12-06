@@ -44,7 +44,9 @@ pub enum Msg {
     /// The folder chosen in the New session dialog's folder picker.
     FolderPicked(std::path::PathBuf),
     /// The folder chosen to continue a session in: its id and the folder.
-    SessionFolderPicked(String, std::path::PathBuf),
+    SessionFolderPicked(String, std::path::PathBuf, Option<crate::dialogs::Pending>),
+    /// The running check settled off the window's thread: try this opening again.
+    OpenSettled(crate::actions::OpenIntent),
     ArchiveReportSaved(crate::archive_report::ReportResult),
     ThemeFile(Result<Option<Box<claude_switch_core::config::theme::NamedTheme>>, String>),
     Tray(crate::tray::Event),
@@ -176,6 +178,16 @@ pub struct AppState {
     pub config_damaged: bool,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
+    /// A launch refused because the running check could not read everything, for "Check again".
+    pub(crate) check_again: Option<crate::actions::OpenIntent>,
+    /// The opening being started, and whether the running check already settled for it.
+    pub(crate) opening: Option<(crate::actions::OpenIntent, bool)>,
+    /// The session whose opening is being tried again after the running check settled.
+    pub(crate) settled_for: Option<String>,
+    /// The folder the user chose for the next opening of this session whose folder is gone:
+    /// `None` for the home folder (`actions::folder_gone`).
+    pub(crate) gone_folder_choice: Option<(String, Option<std::path::PathBuf>)>,
+
     pub tokens: Tokens,
     pub high_contrast: bool,
     pub appearance: Appearance,
@@ -317,6 +329,10 @@ impl AppState {
         let (config, config_damaged) = source.load_config();
         // Changes made in one account since the app last ran (a /model there) reach the others.
         let _ = source.settings_sync(&config);
+        if !source.is_demo() {
+            // Once per run, off the window's thread: Desktop is greyed out when it is not installed.
+            std::thread::spawn(claude_switch_core::launch::detect_desktop);
+        }
         let usage = crate::usage::Usage::new(&source);
         let usage_warnings = crate::usage_warnings::Warnings::new(&source);
         let marks = match &source {
@@ -337,6 +353,10 @@ impl AppState {
             config_damaged,
             desktop_job: None,
             desktop_folder_open: None,
+            check_again: None,
+            gone_folder_choice: None,
+            opening: None,
+            settled_for: None,
             tokens,
             high_contrast,
             appearance,
@@ -736,19 +756,27 @@ impl AppState {
         claude_switch_core::running::find(&self.running, id)
     }
 
+    /// The Claude desktop app was looked for and is not installed: Desktop is offered greyed out.
+    pub(crate) fn desktop_missing(&self) -> bool {
+        !self.source.is_demo() && claude_switch_core::launch::desktop_installed() == Some(false)
+    }
+
     pub fn toast(&mut self, text: String, now: Instant) {
         self.toasts.push(text, Some(now + Duration::from_secs(4)));
     }
 
     pub fn error(&mut self, title: &str, text: String) {
+        self.check_again = None;
         self.info = Some(InfoBar::new(Severity::Error, title, text).closable(true));
     }
 
     pub fn note(&mut self, title: &str, text: String) {
+        self.check_again = None;
         self.info = Some(InfoBar::new(Severity::Info, title, text).closable(true));
     }
 
     pub fn warn(&mut self, title: &str, text: String) {
+        self.check_again = None;
         self.info = Some(InfoBar::new(Severity::Warning, title, text).closable(true));
     }
 

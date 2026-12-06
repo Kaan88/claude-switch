@@ -140,7 +140,8 @@ fn choosing_a_folder_loads_its_default_and_successful_start_remembers_an_overrid
     st.remember_folder_open(&cwd, "work", App::Desktop);
     dialogs::click(&mut st, now, ROW + 1, 0.0);
     assert_eq!(picker(&st).accounts[picker(&st).account].0, "work");
-    assert_eq!(picker(&st).app, App::Desktop);
+    assert_eq!(picker(&st).app, App::Cli, "a Desktop default does not choose the app of a new session");
+    assert!(picker(&st).remembered);
     dialogs::click(&mut st, now, CLI, 0.0);
     dialogs::click(&mut st, now, OK, 0.0);
     assert_eq!(st.folder_open(&cwd, App::Desktop), ("work", App::Cli));
@@ -655,4 +656,20 @@ fn the_json_box_fits_at_the_minimum_window_size() {
             bitmap.write_png(&folder.join(format!("new-session-json-{}x{}-{scale}.png", size.0, size.1))).unwrap();
         }
     }
+}
+
+#[test]
+fn a_desktop_new_session_neither_checks_nor_remembers_the_folder() {
+    let mut st = state_with(&numbered(2));
+    let now = Instant::now();
+    let missing = std::env::temp_dir().join(format!("cs-desktop-new-{}", std::process::id())).join("never");
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.field.set_text(&missing.to_string_lossy());
+    }
+    dialogs::click(&mut st, now, DESKTOP, 0.0);
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none(), "Start does not stop at a folder Desktop does not use");
+    assert!(!missing.exists());
+    assert_eq!(st.marks.folder_default(&folder_key(&missing)), None);
+    assert_eq!(st.marks.folder_default(&folder_key(&st.source.home())), None);
 }

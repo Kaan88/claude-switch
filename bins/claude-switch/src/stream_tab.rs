@@ -1215,8 +1215,10 @@ impl AppState {
                 && tab.resume_id.as_deref() == Some(&named)
                 && st.derived.is_none()
             {
-                st.owner_recorded = Some(named.clone());
-                let _ = claude_switch_core::launch::record_verified_owner(&roots, &named, &account);
+                // Noted only once written: a lock held by another window is tried again next time.
+                if claude_switch_core::launch::record_verified_owner(&roots, &named, &account).is_ok() {
+                    st.owner_recorded = Some(named.clone());
+                }
             }
             let Some(derived) = st.derived.as_mut() else { continue };
             let Ok(acct) = claude_switch_core::account(&self.config, &account) else { continue };

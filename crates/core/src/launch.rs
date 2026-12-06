@@ -439,6 +439,25 @@ pub fn open_desktop(config: &Config, account: &str) -> Result<Launch, Refusal> {
     }
 }
 
+static DESKTOP_FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether the Claude desktop app is installed, once [`detect_desktop`] has looked; `None` before.
+/// An installation found but not verified counts as installed: opening it says why it refused.
+pub fn desktop_installed() -> Option<bool> {
+    DESKTOP_FOUND.get().copied()
+}
+
+/// Looks for the desktop app once per run (it verifies the signature, so not on the window's
+/// thread) and gives the answer.
+pub fn detect_desktop() -> bool {
+    *DESKTOP_FOUND.get_or_init(|| {
+        #[cfg(windows)]
+        return !matches!(desktop::guard_desktop_exe(), Err(Refusal::NoDesktopApp));
+        #[cfg(not(windows))]
+        false
+    })
+}
+
 /// The first of `names` found in a folder of `path` (a `PATH`-style list).
 fn first_on_path(path: Option<&std::ffi::OsStr>, names: &[&'static str]) -> Option<&'static str> {
     let dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();

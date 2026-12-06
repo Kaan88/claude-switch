@@ -91,8 +91,39 @@ pub fn scan(roots: &Roots, config: &Config) -> Vec<Running> {
 }
 
 pub fn scan_checked(roots: &Roots, config: &Config) -> (Vec<Running>, bool) {
-    let (found, complete) = scan_folders(roots, config);
-    (found.into_iter().map(|(running, _)| running).collect(), complete)
+    let (found, gap) = scan_folders(roots, config);
+    (found.into_iter().map(|(running, _)| running).collect(), gap.is_none())
+}
+
+/// How long [`settle`] keeps scanning again while a record cannot be read.
+const SETTLE: Duration = Duration::from_millis(1200);
+
+/// One scan, like [`scan_checked`], with what could not be read named in a plain sentence
+/// (`None` when the scan is complete).
+pub fn scan_explained(roots: &Roots, config: &Config) -> (Vec<Running>, Option<String>) {
+    let (found, gap) = scan_folders(roots, config);
+    (found.into_iter().map(|(running, _)| running).collect(), gap)
+}
+
+/// Scans again for about a second while a record cannot be read (Claude Code rewrites its
+/// records while it runs). True once a scan was complete. It waits, so never call it on the
+/// window's thread or under a lock; the deciding scan is the caller's own, under its lock.
+pub fn settle(roots: &Roots, config: &Config) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if scan_folders(roots, config).1.is_none() {
+            return true;
+        }
+        if start.elapsed() >= SETTLE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// The account's name for a slug, else the slug.
+fn account_name(config: &Config, slug: &str) -> String {
+    config.accounts.iter().find(|a| a.slug == slug).map_or_else(|| slug.to_owned(), |a| a.name.clone())
 }
 
 /// The `sessions` folders (canonical paths) that hold the record of a live process, whatever
@@ -101,24 +132,35 @@ pub fn scan_checked(roots: &Roots, config: &Config) -> (Vec<Running>, bool) {
 /// record could not be read, or a live process's record names no session yet: the list may then
 /// miss one.
 pub fn live_folders(roots: &Roots, config: &Config) -> (Vec<PathBuf>, bool) {
-    let (found, complete) = scan_folders(roots, config);
+    let (found, gap) = scan_folders(roots, config);
+    let complete = gap.is_none();
     let mut folders: Vec<PathBuf> = found.into_iter().map(|(_, folder)| folder).collect();
     folders.sort();
     folders.dedup();
     (folders, complete)
 }
 
-fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, bool) {
+/// The first thing that could not be read is returned as a sentence; `None` when the scan is complete.
+fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, Option<String>) {
     let mut out: Vec<(Running, PathBuf)> = Vec::new();
-    let mut complete = true;
+    let mut gap: Option<String> = None;
+    let mut note = |text: String| {
+        gap.get_or_insert(text);
+    };
+    let mut dirs_complete = true;
+    let dirs = cli_dirs(roots, config, &mut dirs_complete);
+    if !dirs_complete {
+        note("The accounts folder could not be read.".into());
+    }
     let mut seen = HashSet::new();
-    for (cli_dir, slug) in cli_dirs(roots, config, &mut complete) {
+    for (cli_dir, slug) in dirs {
+        let who = account_name(config, &slug);
         let dir = cli_dir.join("sessions");
         let canonical = match std::fs::canonicalize(&dir) {
             Ok(path) => path,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound || std::fs::symlink_metadata(&dir).is_ok() {
-                    complete = false;
+                    note(format!("The sessions folder of account {who} could not be read ({e})."));
                 }
                 continue;
             }
@@ -128,14 +170,14 @@ fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, boo
         }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) => {
-                complete = false;
+            Err(e) => {
+                note(format!("The sessions folder of account {who} could not be read ({e})."));
                 continue;
             }
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                complete = false;
+                note(format!("The sessions folder of account {who} could not be read."));
                 continue;
             };
             let path = entry.path();
@@ -145,7 +187,11 @@ fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, boo
             let stem_pid = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok());
             let Some(stem_pid) = stem_pid else { continue };
             let Some(v) = read_entry(&path, stem_pid, || std::thread::sleep(RETRY_PAUSE)) else {
-                complete &= pid_state(stem_pid) == Some(false);
+                if pid_state(stem_pid) != Some(false) {
+                    note(format!(
+                        "The record of running process {stem_pid} in account {who} could not be read (sessions/{stem_pid}.json)."
+                    ));
+                }
                 continue;
             };
             let pid = stem_pid;
@@ -153,7 +199,7 @@ fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, boo
                 Some(true) => {}
                 Some(false) => continue,
                 None => {
-                    complete = false;
+                    note(format!("Could not tell whether process {pid} in account {who} is still running."));
                     continue;
                 }
             }
@@ -177,7 +223,7 @@ fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, boo
         }
     }
     out.sort_by(|(a, _), (b, _)| a.account.cmp(&b.account).then(a.pid.cmp(&b.pid)));
-    (out, complete)
+    (out, gap)
 }
 
 /// Whether a process with this id exists now.
@@ -389,6 +435,31 @@ mod tests {
         assert!(read_entry(&file, me, || waits += 1).is_none());
         assert_eq!(waits, 3, "then it is left out: there is no id to report");
         assert!(read_entry(&file, DEAD, || panic!("a dead process's file is not waited for")).is_none());
+    }
+
+    #[test]
+    fn a_record_unreadable_for_a_while_settles_and_one_that_stays_bad_is_named() {
+        let t = TempDir::new("run-settle");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let me = std::process::id();
+        let file = roots.primary_cli_dir().join("sessions").join(format!("{me}.json"));
+        put(&file, "{\"pid\":");
+        let whole = json!({"pid":me,"sessionId":"00000000-0000-4000-a000-000000000003"}).to_string();
+        let writer = {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                put(&file, &whole);
+            })
+        };
+        assert!(settle(&roots, &config), "a later look reads it");
+        writer.join().unwrap();
+        assert_eq!(scan_explained(&roots, &config).0.len(), 1);
+        put(&file, "{");
+        assert!(!settle(&roots, &config));
+        let gap = scan_explained(&roots, &config).1.unwrap();
+        assert!(gap.contains(&format!("process {me}")) && gap.contains("could not be read"), "{gap}");
     }
 
     #[test]
