@@ -252,6 +252,14 @@ const IDENTITY_HOLD: Duration = Duration::from_secs(90);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Stamp(std::time::SystemTime, u64);
 
+impl Stamp {
+    /// The transcript as a summary read it: its first `len` bytes. [`covers`] then accepts the
+    /// same length, or only bookkeeping appended past it.
+    pub(crate) fn covered_to(len: u64) -> Self {
+        Stamp(std::time::UNIX_EPOCH, len)
+    }
+}
+
 pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
     let meta = std::fs::metadata(file).ok()?;
     Some(Stamp(meta.modified().ok()?, meta.len()))
@@ -360,7 +368,9 @@ impl Covers {
         if !still {
             return Cover::Changed;
         }
-        if now == last {
+        // A length-only stamp (`Stamp::covered_to`) has no time to compare: as long as it, the
+        // file holds what the summary read (transcripts are only appended to).
+        if now == last || last.0 == std::time::UNIX_EPOCH && now.1 == last.1 {
             return Cover::Yes;
         }
         // Not grown since the last read (shorter, or as long but written again), or grown past what

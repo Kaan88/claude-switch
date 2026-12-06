@@ -206,7 +206,7 @@ detects "owner GONE" but does not close the job by itself.
   the 400K `autoCompactWindow`) decided; the early starts were the soft point (20 % of 1M, "quiet" =
   nothing typed or written, while subagents ran), seen in handover-starts.log from 200K; the repeats
   were the dropped-summary retries and the ask re-armed at once. Now "Hand over at" is tokens (default
-  250K) or a percentage (10 to 95) or Claude Code's point (`compact::HardPoint`), the soft point is
+  250K) or a percentage (25 to 95) or Claude Code's point (`compact::HardPoint`), the soft point is
   gone, a re-armed session waits for its context to grow (`auto_hold_until_grown`), and the log names
   the deciding setting. Agent mode still rolls from 90 % of the point when the agent writes its marker.
 - **Handovers leave duplicate sessions** (owner, 2026-12-05/06; done 2026-12-07): the delete check compared

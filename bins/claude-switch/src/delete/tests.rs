@@ -439,7 +439,7 @@ fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool
         saved: PathBuf::from("h.md"),
         file_prompt: false,
         cwd: PathBuf::from("."),
-        basis: 0,
+        basis: std::fs::metadata(&r.transcript).map_or(0, |m| m.len()),
         pending_auto: None,
         auto_basis: None,
         reused: false,
@@ -797,4 +797,68 @@ fn the_destructive_pair_is_in_the_error_ink_and_no_other_row_is() {
     assert_eq!(danger, [false, true, true, false]);
     assert_eq!(menu.items[1].id, DELETE_ROW);
     assert_eq!(menu.items[2].id, COPY_DELETE);
+}
+
+/// A tab went on in Claude Code's copy for another account: the copy takes the name, and the
+/// original goes to the Recycle Bin only if unchanged since the check read it (review of
+/// `fix/handover-dups`, 6).
+#[test]
+fn an_adopted_account_copy_deletes_the_original_only_as_it_was_checked() {
+    let mut r = real("account-copy");
+    let original = r.st.sessions[0].clone();
+    let title = r.st.title_of(&original).to_owned();
+    let copy_file = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+    put(
+        &copy_file,
+        "{\"type\":\"user\"}
+",
+    );
+    let copy = session(&r.st, NEW, &copy_file);
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    // A turn written after the check: kept.
+    put(
+        &r.transcript,
+        "{\"type\":\"user\"}
+{\"type\":\"user\",\"message\":{\"content\":\"more\"}}
+",
+    );
+    r.st.adopt_copy(&original, &copy, stamp);
+    r.kept();
+    assert_eq!(r.st.marks.name(NEW), Some(title.as_str()), "named as the original");
+    assert_eq!(r.st.marks.handed_over_to(ID), Some(NEW));
+
+    let mut r = real("account-copy-same");
+    let original = r.st.sessions[0].clone();
+    let copy_file = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+    put(
+        &copy_file,
+        "{\"type\":\"user\"}
+",
+    );
+    let copy = session(&r.st, NEW, &copy_file);
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    r.st.adopt_copy(&original, &copy, stamp);
+    r.deleted();
+}
+
+/// Review of `fix/handover-dups`, 3: the original of a new-tab handover waits while a tab still
+/// runs it, silently, and goes once none does.
+#[test]
+fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
+    let mut r = real("left-delete");
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    r.st.compact.left_deletes.push((ID.into(), "Old".into(), stamp));
+    r.st.running_ids.insert(ID.into());
+    assert!(!r.st.delete_left_originals());
+    r.kept();
+    assert!(r.st.info.is_none(), "nothing said while it waits");
+    r.st.running_ids.remove(ID);
+    assert!(r.st.delete_left_originals());
+    r.deleted();
+    assert!(r.st.compact.left_deletes.is_empty());
+    // One with a turn past what the summary covered is kept.
+    let mut r = real("left-delete-changed");
+    r.st.compact.left_deletes.push((ID.into(), "Old".into(), crate::auto_handover::Stamp::covered_to(1)));
+    assert!(r.st.delete_left_originals());
+    r.kept();
 }

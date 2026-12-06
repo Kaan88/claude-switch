@@ -56,8 +56,9 @@ impl AutoHandover {
 }
 
 /// The range a set percentage may take: above it Claude Code may run out of room for the summary
-/// turn. 25 % of a 1M window is what the owner set by hand (2026-12-04), so the floor is low.
-pub const AUTO_PERCENT: std::ops::RangeInclusive<u8> = 10..=95;
+/// turn. The floor is the owner's 25 % set by hand (2026-12-04): lower, a 200K model would hand
+/// over at about the context a fresh session starts with, at its first turn end.
+pub const AUTO_PERCENT: std::ops::RangeInclusive<u8> = 25..=95;
 /// The range a set token count may take.
 pub const AUTO_TOKENS: std::ops::RangeInclusive<u64> = 50_000..=950_000;
 /// The default point: about 250k tokens (owner, 2026-12-07), whatever the window.

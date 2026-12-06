@@ -67,6 +67,8 @@ pub(crate) struct Card {
 pub(crate) struct Retry {
     pub names: (String, String),
     pub basis: u64,
+    /// The user's "Delete the original" choice, kept for Try again.
+    pub delete: bool,
     /// The session's transcript as it stood when the handover stopped: Try again is refused once
     /// conversation was added since (review L2), not only a newer prompt.
     pub transcript: Option<(std::path::PathBuf, crate::auto_handover::Stamp)>,
@@ -189,8 +191,13 @@ impl AppState {
                 return;
             }
         };
-        if let Err(why) = self.continue_in_place(tab, &session, retry.names, &text, (saved, retry.basis)) {
-            self.warn("Could not try again", why);
+        match self.continue_in_place(tab, &session, retry.names, &text, (saved, retry.basis)) {
+            Ok(()) => {
+                if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+                    job.delete_original = retry.delete;
+                }
+            }
+            Err(why) => self.warn("Could not try again", why),
         }
     }
 

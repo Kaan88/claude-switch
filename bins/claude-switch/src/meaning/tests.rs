@@ -194,3 +194,18 @@ fn a_session_hidden_after_it_was_summarized_lends_no_subject_to_the_next_request
     let subjects = st.meaning.cache.subjects(|id| visible.contains(id));
     assert_eq!(subjects, ["Open area"]);
 }
+
+/// Review of `fix/handover-dups`, 7: a session deleted while summaries are made in the background
+/// does not get its summary back from the run's saves.
+#[test]
+fn a_session_deleted_during_a_background_run_stays_out_of_the_summaries() {
+    let mut st = demo();
+    st.config.meaning.enabled = true;
+    let gone = st.sessions[0].id.clone();
+    st.meaning.forgotten.lock().unwrap().insert(gone.clone());
+    st.ask_meaning_index();
+    confirm(&mut st);
+    finish(&mut st);
+    assert!(!st.meaning.cache.digests.is_empty(), "the others were summarized");
+    assert!(!st.meaning.cache.digests.contains_key(&gone));
+}

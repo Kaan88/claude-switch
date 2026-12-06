@@ -67,6 +67,12 @@ pub type PipeReply = std::sync::mpsc::Sender<Result<crate::handover_pipe::Outcom
 #[derive(Default)]
 pub struct Cache {
     pub(crate) launched: std::collections::HashMap<String, crate::compact_open::LaunchFollow>,
+    /// Originals of handovers into a new tab, to go to the Recycle Bin once no tab runs them any
+    /// more (the source tab usually still does when the new session starts): (id, name, what the
+    /// summary covered).
+    pub(crate) left_deletes: Vec<(String, String, crate::auto_handover::Stamp)>,
+    /// Checks of a tab's new session for being a copy to another account (`account_copy`).
+    pub(crate) copy_checks: Vec<crate::account_copy::CopyCheck>,
     /// Paid summaries that could not be written. Retry the file save on exit, never the send.
     pub(crate) unsaved: Vec<(String, String)>,
     models: Option<Vec<String>>,
@@ -821,7 +827,9 @@ impl Compact {
         .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         self.saved = Some(saved);
         let id = request.id.clone();
-        let original = self.delete_original.then(|| crate::auto_handover::stamp(&self.session.file)).flatten();
+        // What the summary covered, not the transcript at this click: turns added while it was
+        // written in the background must keep the original.
+        let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
         let opened = if self.json_wanted() {
             // As New session's box: a one-off JSON tab, not remembered, and the terminal with
             // its reason when it cannot be one.
@@ -1241,11 +1249,9 @@ impl Compact {
         })
     }
 
-    /// Shown again: rechecks where it continues, starts with the delete box on as every time
-    /// the review opens, and when it opened by itself (`settle_from`) lets keys settle first.
+    /// Shown again: rechecks where it continues, keeps the delete box as the user left it, and when it opened by itself (`settle_from`) lets keys settle first.
     pub(crate) fn reopened(&mut self, st: &AppState, settle_from: Option<Instant>) {
         self.check_in_place(st);
-        self.delete_original = true;
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
         self.unfocused = settle_from.is_some();

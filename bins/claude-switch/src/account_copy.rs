@@ -45,25 +45,47 @@ fn facts(file: &Path) -> Option<Facts> {
     Some(facts)
 }
 
+/// The first `session-owner` account in the head of `file`: a cheap first look on the window's
+/// thread, so a same-account change of session (a `/resume`, a `/clear`) reads nothing more.
+fn head_owner(file: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(file).ok()?.take(HEAD).read_to_end(&mut head).ok()?;
+    head.split(|&b| b == b'\n').find_map(|line| {
+        let record = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+        (record["type"] == "session-owner").then(|| record["accountUuid"].as_str().map(str::to_owned)).flatten()
+    })
+}
+
+/// The head [`head_owner`] reads.
+const HEAD: u64 = 64 * 1024;
+
 /// Whether `copy` is the original at `original` copied to another account: owned by another
 /// account than the original's last owner, not begun by `/clear`, `/compact`, `/fork` or a
-/// branch, and holding the original's last conversation record.
-pub(crate) fn is_account_copy(original: &Path, copy: &Path) -> bool {
+/// branch, and holding the original's last conversation record. Returns the original as it was
+/// read, when it did not change while being read: what a delete later checks against.
+pub(crate) fn account_copy(original: &Path, copy: &Path) -> Option<crate::auto_handover::Stamp> {
     // The new session first: a `/clear` (the usual change of session in a tab) is told from it
     // alone, without reading the original.
-    let Some(new) = facts(copy) else { return false };
+    let new = facts(copy)?;
     if new.owner.is_none() || new.via.iter().any(|via| matches!(via.as_str(), "clear" | "compact" | "fork" | "branch"))
     {
-        return false;
+        return None;
     }
-    let Some(old) = facts(original) else { return false };
-    old.owner.is_some() && old.owner != new.owner && old.turns.last().is_some_and(|last| new.turns.contains(last))
+    let before = crate::auto_handover::stamp(original)?;
+    let old = facts(original)?;
+    let copied =
+        old.owner.is_some() && old.owner != new.owner && old.turns.last().is_some_and(|last| new.turns.contains(last));
+    (copied && crate::auto_handover::stamp(original) == Some(before)).then_some(before)
 }
+
+/// A copy check running off the window's thread: (tab, original, copy, the check).
+pub(crate) type CopyCheck = (u64, String, String, mdshared_app::job::Job<Option<crate::auto_handover::Stamp>>);
 
 impl AppState {
     /// Each tab that followed a copy of its session to another account: the copy is adopted as
-    /// the same session ([`is_account_copy`]), once per (original, copy). True when the list
-    /// changed.
+    /// the same session ([`account_copy`]), once per (original, copy). The owners are compared
+    /// from the files' heads here; the full read runs as a job. True when the list changed.
     pub(crate) fn adopt_account_copies(&mut self) -> bool {
         if self.source.is_demo() {
             return false;
@@ -79,7 +101,6 @@ impl AppState {
                     .then_some((t.id, old, new))
             })
             .collect();
-        let mut changed = false;
         for (tab, old, new) in found {
             // Looked at once both are listed (the copy appears at the next scan).
             let (Some(&o), Some(&n)) = (self.by_id.get(&old), self.by_id.get(&new)) else { continue };
@@ -91,11 +112,28 @@ impl AppState {
             if self.marks.handed_over_to(&old).is_some() || self.marks.parent(&new).is_some() {
                 continue;
             }
-            let (original, copy) = (self.sessions[o].clone(), self.sessions[n].clone());
-            if !is_account_copy(&original.file, &copy.file) {
+            let (original, copy) = (self.sessions[o].file.clone(), self.sessions[n].file.clone());
+            let new_owner = head_owner(&copy);
+            if new_owner.is_none() || head_owner(&original).is_none_or(|owner| Some(owner) == new_owner) {
                 continue;
             }
-            self.adopt_copy(&original, &copy);
+            if let Ok(job) = mdshared_app::job::Job::start(self.wake_fn(), move |_, _| account_copy(&original, &copy)) {
+                self.compact.copy_checks.push((tab, old, new, job));
+            }
+        }
+        let mut changed = false;
+        for (tab, old, new, job) in std::mem::take(&mut self.compact.copy_checks) {
+            if job.running() {
+                self.compact.copy_checks.push((tab, old, new, job));
+                continue;
+            }
+            let Some(Some(stamp)) = job.take() else { continue };
+            let (Some(&o), Some(&n)) = (self.by_id.get(&old), self.by_id.get(&new)) else { continue };
+            if self.marks.handed_over_to(&old).is_some() || self.marks.parent(&new).is_some() {
+                continue;
+            }
+            let (original, copy) = (self.sessions[o].clone(), self.sessions[n].clone());
+            self.adopt_copy(&original, &copy, stamp);
             changed = true;
         }
         changed
@@ -112,19 +150,25 @@ impl AppState {
         self.save_marks();
     }
 
-    fn adopt_copy(&mut self, original: &claude_switch_core::Session, copy: &claude_switch_core::Session) {
+    /// Adopts `copy` as `original`; `stamp`: the original as the copy check read it. The original
+    /// goes to the Recycle Bin only if it holds nothing past that (bookkeeping aside), never while
+    /// open or running elsewhere (`delete_session` refuses those).
+    pub(crate) fn adopt_copy(
+        &mut self,
+        original: &claude_switch_core::Session,
+        copy: &claude_switch_core::Session,
+        stamp: crate::auto_handover::Stamp,
+    ) {
         if let Err(e) = self.refresh_marks() {
             self.error("Could not read session marks", e);
             return;
         }
-        let stamp = crate::auto_handover::stamp(&original.file);
         let title = self.title_of(original).to_owned();
         self.carry_to_copy(&original.id, &title, &copy.id, &copy.file);
-        // Verified above; deleted only as it was read, never while open or running elsewhere
-        // (`delete_session` refuses those), and only to the Recycle Bin.
-        let result = match stamp {
-            Some(stamp) if self.original_unchanged(&original.id, stamp) => self.delete_session(&original.id),
-            _ => crate::delete::Deleted::Kept("its transcript could not be checked.".into()),
+        let result = if self.original_unchanged(&original.id, stamp) {
+            self.delete_session(&original.id)
+        } else {
+            crate::delete::Deleted::Kept("it has turns the copy was not checked against.".into())
         };
         self.report_delete(std::time::Instant::now(), &title, result, Some("It continues under the new account."));
         self.rebuild_view();
@@ -155,17 +199,21 @@ mod tests {
         write(&original, &[owner("a"), turn("user", "u1"), turn("assistant", "a1"), owner("a")]);
         let copy = dir.join("copy.jsonl");
         write(&copy, &[owner("b"), turn("user", "u1"), turn("assistant", "a1"), turn("user", "u2")]);
-        assert!(is_account_copy(&original, &copy));
+        assert!(account_copy(&original, &copy).is_some());
         let same = dir.join("same.jsonl");
         write(&same, &[owner("a"), turn("user", "u1"), turn("assistant", "a1")]);
-        assert!(!is_account_copy(&original, &same), "the same account: a fork or a resume, not a move");
+        assert!(account_copy(&original, &same).is_none(), "the same account: a fork or a resume, not a move");
         let cleared = dir.join("cleared.jsonl");
         let clear = serde_json::json!({"type": "derived-from", "sessions": [{"id": "old", "via": "clear"}]});
         write(&cleared, &[owner("b"), clear, turn("user", "u1"), turn("assistant", "a1")]);
-        assert!(!is_account_copy(&original, &cleared), "a /clear is never adopted");
+        assert!(account_copy(&original, &cleared).is_none(), "a /clear is never adopted");
         let fresh = dir.join("fresh.jsonl");
         write(&fresh, &[owner("b"), turn("user", "n1")]);
-        assert!(!is_account_copy(&original, &fresh), "does not hold the original's last turn");
-        assert!(!is_account_copy(&dir.join("missing.jsonl"), &copy));
+        assert!(account_copy(&original, &fresh).is_none(), "does not hold the original's last turn");
+        assert!(account_copy(&dir.join("missing.jsonl"), &copy).is_none());
+        // The first look reads only the head's owner.
+        assert_eq!(head_owner(&original).as_deref(), Some("a"));
+        assert_eq!(head_owner(&copy).as_deref(), Some("b"));
+        assert_eq!(head_owner(&dir.join("missing.jsonl")), None);
     }
 }

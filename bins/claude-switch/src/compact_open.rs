@@ -367,15 +367,37 @@ impl AppState {
                 self.carry_goal(&job.parent, &id, job.tab, Some(&job.goal));
             }
             if let Some((name, stamp)) = job.delete {
-                let unchanged = self.original_unchanged(&job.parent, stamp);
-                let result = if unchanged {
-                    self.delete_session(&job.parent)
-                } else {
-                    crate::delete::Deleted::Kept("the original changed while the new session was starting.".into())
-                };
-                self.report_delete(std::time::Instant::now(), &name, result, Some("The handover session started."));
+                self.compact.left_deletes.push((job.parent.clone(), name, stamp));
             }
         }
+        self.delete_left_originals();
+    }
+
+    /// The originals of new-tab handovers whose tabs have moved off them (closed or switched):
+    /// to the Recycle Bin if they hold nothing past what the summary covered, else kept, said
+    /// once. While a tab still runs one it waits, silently. True when something was said.
+    pub(crate) fn delete_left_originals(&mut self) -> bool {
+        if self.compact.left_deletes.is_empty() {
+            return false;
+        }
+        let mut said = false;
+        for (id, name, stamp) in std::mem::take(&mut self.compact.left_deletes) {
+            if !self.by_id.contains_key(&id) {
+                continue;
+            }
+            if matches!(self.delete_block(&id), Some("Running" | "Open in a tab")) {
+                self.compact.left_deletes.push((id, name, stamp));
+                continue;
+            }
+            let result = if self.original_unchanged(&id, stamp) {
+                self.delete_session(&id)
+            } else {
+                crate::delete::Deleted::Kept("the original has turns the handover does not cover.".into())
+            };
+            self.report_delete(std::time::Instant::now(), &name, result, Some("The handover session started."));
+            said = true;
+        }
+        said
     }
 }
 
@@ -525,6 +547,7 @@ impl AppState {
         self.auto_give_way(&source_id);
         let account = request.explicit_account.then_some(request.account.as_str());
         let target = request.basis.and_then(|basis| Some((self.in_place_target(&request.session.id, account)?, basis)));
+        let (basis_of, from_name) = (request.basis, request.from.clone());
         let result = if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
             self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis))
@@ -532,7 +555,20 @@ impl AppState {
         } else {
             let Source::Real(roots) = &self.source else { return Err("Demo".into()) };
             let roots = roots.clone();
-            request.new_tab(&roots, &self.config).and_then(|r| self.open_handover_tab(r)).map(|()| Outcome::NewTab)
+            request
+                .new_tab(&roots, &self.config)
+                .and_then(|request| {
+                    let id = request.id.clone();
+                    self.open_handover_tab(request).map(move |()| id)
+                })
+                .map(|id| {
+                    // As in place (no box is shown here): the original goes once the new session is
+                    // verified and no tab runs it, if it holds nothing past the summary.
+                    if let (Some(basis), Some(job)) = (basis_of, self.compact.launched.get_mut(&id)) {
+                        job.delete = Some((from_name.clone(), crate::auto_handover::Stamp::covered_to(basis)));
+                    }
+                    Outcome::NewTab
+                })
         };
         if let Err(e) = &result {
             self.stopped_attempt(&source_id, crate::handover_progress::Phase::Fresh, std::time::Instant::now(), e);

@@ -483,6 +483,7 @@ impl AppState {
         changed |= self.handover_offers_tick(now);
         changed |= self.delete_after_tick(now);
         changed |= self.adopt_account_copies();
+        changed |= self.delete_left_originals();
         self.in_place_clear_held_notice(&held) | changed
     }
 
@@ -1766,6 +1767,16 @@ mod tests {
         }
         assert!(!retry_after("the tab's program ended", true), "automatic: never");
         assert!(!retry_after(FOLLOW_NOT_SHOWN, false), "may have cleared: never");
+
+        // Try again keeps the user's "Delete the original" choice (review of fix/handover-dups, 1).
+        for delete in [false, true] {
+            let mut r = Real::new("card-retry-delete");
+            cleared(&mut r, Stage::Clear, now);
+            r.tab().in_place.as_mut().unwrap().delete_original = delete;
+            let id = r.id;
+            r.st.in_place_failed(id, "the tab's program ended");
+            assert_eq!(r.tab().handover_card.as_ref().unwrap().retry.as_ref().unwrap().delete, delete);
+        }
 
         // Try again with the session gone from the list: said, nothing started.
         let mut r = Real::new("card-retry-missing");
