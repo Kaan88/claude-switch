@@ -546,6 +546,17 @@ impl AppState {
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);
             let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes);
+            // A panel command was entered (or given up): the drawer it opened gets the keyboard.
+            let advanced = advanced
+                | tab.pane.as_mut().is_some_and(|pane| {
+                    let chat = &mut pane.chat;
+                    let done = chat.focus_after_command && !chat.command_in_flight() && !chat.enter_only();
+                    if done {
+                        chat.focus_after_command = false;
+                        chat.drawer_focus = chat.drawer != super::Drawer::Closed;
+                    }
+                    done
+                });
             tab.stop_hidden_shell_pointers();
             if tool {
                 // Chat says Claude Code may be waiting and cannot show why: keep what it read.
@@ -1132,13 +1143,9 @@ impl AppState {
         if !chat.enabled {
             return;
         }
-        // One command line goes through the command gate; a command followed by more lines (a
-        // skill and pasted notes) goes as a message, which keeps its line breaks.
-        if control == Control::Send
-            && !chat.editor_locked()
-            && chat.editor.text.trim_start().starts_with('/')
-            && (tab.stream.is_some() || !super::submission::slash_with_lines(&chat.editor.text))
-        {
+        // A command goes through the command's checks and confirmations; one followed by more
+        // lines (a skill and pasted notes) is then sent as a message (`submit_slash_kind`).
+        if control == Control::Send && !chat.editor_locked() && chat.editor.text.trim_start().starts_with('/') {
             let line = chat.editor.text.clone();
             self.chat_run_slash(cx, line, true);
             return;

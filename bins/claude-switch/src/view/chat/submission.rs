@@ -226,6 +226,9 @@ pub(super) struct Queue {
     /// Queued while a new chat's transcript was still to come: the reader starting on it is not
     /// another session.
     awaiting: bool,
+    /// The tab's session when queued, if it had one: a draft never goes into another session
+    /// (a `/resume` in the terminal meanwhile).
+    session: Option<String>,
     /// Keep the requested gate when waiting for a clean input or for the clipboard permit.
     intent: Intent,
     prepared: Option<clipboard::QueuedPicture>,
@@ -319,6 +322,7 @@ impl Chat {
             latest: None,
             stop: None,
             awaiting: false,
+            session: None,
             intent: Intent::Draft,
             prepared: None,
         });
@@ -702,7 +706,9 @@ fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clip
         && !chat.shell_mode
         && clean_prompt(&tab.term.screen);
     let previous = chat.queue.take().and_then(|queue| queue.prepared);
+    let session = tab.session.clone();
     chat.queue = Some(Queue {
+        session,
         generation: pane.model.chat.generation,
         latest: pane.model.chat.latest.map(|x| x.0),
         stop: None,
@@ -732,7 +738,7 @@ impl AppState {
         let pane = tab.pane.as_ref().unwrap();
         let chat = &pane.chat;
         let running = || chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Running;
-        let intent = if chat.shell_mode || !force && slash_with_lines(&chat.editor.text) {
+        let intent = if chat.shell_mode || slash_with_lines(&chat.editor.text) {
             // A shell command, or a command over several lines, goes into an idle input only,
             // never into a running turn (Claude Code would queue it as a message).
             Intent::Draft
@@ -895,13 +901,15 @@ impl AppState {
         }
         // No input line found at all (a panel holds the keys, a redraw): nothing is typed, and
         // the draft waits for the empty input rather than stopping (screen report 2026-12-04).
+        // It waits as a held draft does, for the quiet idle input and in this session only (the
+        // queue is dropped when the session changes): Send now or Send anyway is not kept.
         if error == Some(NO_INPUT_LINE) {
             if let Some(queue) = chat.queue.as_mut() {
-                queue.intent = intent;
+                queue.intent = Intent::Draft;
                 chat.error = None;
                 chat.retry = None;
             } else {
-                queue_send(tab, now, intent, released.and_then(|queue| queue.prepared));
+                queue_send(tab, now, Intent::Draft, released.and_then(|queue| queue.prepared));
             }
             return;
         }
@@ -1394,6 +1402,7 @@ impl AppState {
             if chat.identity_unverified
                 || pane.model.error.is_some()
                 || pane.model.chat.generation != queue.generation
+                || queue.session.is_some() && tab.session != queue.session
                 || chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now).0 == Gate::Ended
             {
                 let chat = &mut tab.pane.as_mut().unwrap().chat;
@@ -1456,6 +1465,11 @@ impl AppState {
         let rename = kind == SlashKind::Rename;
         if tab.stream.is_some() {
             return super::stream::slash(tab, now, line, from_editor);
+        }
+        // A command followed by more lines, from the box and past its confirmation (`/compact`
+        // with instructions): one paste that keeps the line breaks, into an idle input only.
+        if kind == SlashKind::User && from_editor && slash_with_lines(line) {
+            return Self::chat_send(tab, now, false);
         }
         if !rename {
             clear_recovery(tab, now);
@@ -2356,6 +2370,7 @@ fn advance_image(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
                 // Nothing was written. Release the clipboard permit and keep the first prepared
                 // picture if there is room. Like any queued send, it needs fresh clipboard consent.
                 drop(wait);
+                let intent = if error == Some(NO_INPUT_LINE) { Intent::Draft } else { intent };
                 queue_send(tab, now, intent, clipboard::QueuedPicture::keep(picture));
             } else if let Some(error) = error {
                 tab.pane.as_mut().unwrap().chat.refused(error, Some(intent));

@@ -353,6 +353,9 @@ pub struct Chat {
     drawer_height: Option<f32>,
     resizing: Option<(f32, f32)>,
     drawer_focus: bool,
+    /// A panel command typed with the drawer open (`shortcuts::prepare_slash`): the keyboard goes
+    /// to the drawer only once the command was entered, as the gate writes only while Chat has it.
+    focus_after_command: bool,
     /// The pane the user picked for the drawer of a split tab (`drawer_panes`): 0, Claude's own,
     /// unless they picked a shell. Read through `Chat::drawer_pane`, which says when it counts.
     drawer_pick: crate::panes::PaneId,
