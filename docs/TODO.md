@@ -2548,60 +2548,18 @@ as the second account, Windows Terminal, the desktop hand-over.
   workflow's agents; its Waiting rule is reused, not changed.
 - Verify actual Claude Code image attachment via Alt+V and pasted paths in a real CLI session.
 
-## For the toolkit (what the app's authors had to work around)
+## For the toolkit
 
-1. Drop-down and menu items cannot carry a colour swatch.
-2. No plain push button or icon button outside dialogs.
-3. No search box (a field with a leading icon and a clear button).
-4. No badge; no label/value grid.
-5. `fmt` has no relative time ("3 h ago") and no local time-zone offset.
-6. No model for a simple confirm or text-prompt dialog.
-7. `InfoBar::hit` and `parts` need a `Painter`.
-8. `chrome::draw_tab`: its y is fixed to the title row; the icon cannot be changed; no tab without a
-   close button; its fill is `pal.bar`, so the app supplies a per-tab palette for the active terminal.
-9. `mdshared_pty::Command` has no getters besides `program()`.
-10. `keys::KeyName` has no `Insert` and nothing beyond F12, though `mdshared_term::input::Key` has.
-11. `host::App::raw` takes a winit type that is not re-exported.
-12. `mdshared_term::Screen` has no way to add a local line (the end-of-program notice).
-13. `Event::Wheel` gives pixels, not lines; Shift+wheel arrives as `dx`.
-14. `termview::draw::look` replaces a selected cell's background after `Scheme::cell_colors` resolves
-    defaults and swaps inverse colours. Inverse/default blanks therefore cannot produce a white app
-    selection by themselves. However, with `selection_text: None`, explicit backgrounds and inverse
-    glyphs can lose contrast against the replacement fill; a full-block glyph can even cover that fill.
-    The app supplies a contrasting selection foreground as well as a background in every scheme.
-    The focused block cursor still paints above the selection in its own cell.
-17. `settings::pages::Form` has no colour rows or configurable card style. Use the grouped, scrolling
-    `settings::Form` with its category rail, native colour rows and animated controls instead.
-18. The grouped form's style controls its card, not its internal dropdown menus or colour-picker
-    flyouts. The app styles its own menus through `menu::Look`; those internal popups keep the
-    toolkit's look.
-19. `richtext` draws externally shaped text but does not parse Markdown or manage selection.
-    The session pane supplies a small Markdown parser and uses Parley's selection geometry for
-    mixed-font text.
-20. No safe clipboard-image getter in the toolkit or std. Paste picture as file is not offered;
-    Claude Code can read the clipboard via its own Alt+V key.
-21. `host::Event` has no file-drop event with positions or file batches. The raw winit hook supplies
-    file paths to the active terminal tab, with a short coalescing delay for multiple files.
+The gaps Switch works around are tracked in the toolkit's `docs/ROADMAP.md`, rows CS1 to CS20
+(the updater's lock and crash recovery are CS19 and CS20, added 2026-12-06 in markdown-shared-rs
+PR #307). Done there since: the colour swatch on menu items, buttons outside dialogs, badge and
+label/value grid, translucent terminal background, cursor shape, file drop with a point; partly:
+search box, rich text with selection, list rows.
 
-22. No list widget with virtual rows, hover and selection for app data: the Workers tab draws its
-    own rows, as the Sessions list does.
-23. `mdshared_term::Screen::resize` does not reflow: a line longer than the new width is cut, and
-    the cells stay gone when the screen widens again. A new split pane therefore starts near the
-    size it will get, and Chat's drawer shows a split shell at its own size, as a window that
-    scrolls sideways, rather than resizing it ("Panes in Chat" in DESIGN.md).
-
-24. The updater writes `claude-switch.exe.new` without a lock: two Windows users updating at once
-    (an elevated other admin) can race. Take an exclusive lock around stage and swap, and create
-    `.new` with `create_new` and no write sharing (owner, 2026-12-04: for the toolkit).
-25. `selfupdate::swap_one`: a crash between its two renames leaves no exe. Recover at the next start
-    (rename `.old` back when the exe is missing) or have the installer repair it (owner, 2026-12-04).
-
-### Done in the toolkit
-
-- 15: `termview::BackgroundOpacity` composites the default terminal background and padding
-  independently of the chrome veil, with contrast protection and opaque selection/explicit backgrounds.
-- 16: `View::cursor_preference` and `Screen::cursor_style_is_explicit` support a host default
-  without overriding DECSCUSR, cursor visibility, or wide-character coverage.
+- **Raise Switch's toolkit pin** (owner, 2026-12-06; do it alongside the other TODO work): the pin
+  `f70174ed` is about 520 commits behind the toolkit's main. The newer toolkit brings the menu
+  swatch and file drop with points, which Switch could then use in place of its own workarounds.
+  Needs a full build, the third-party notices audit (`$reviewedGit`) and a look at the running app.
 
 ## The bridge (`claude-workers`)
 
