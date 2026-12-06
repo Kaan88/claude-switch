@@ -2031,6 +2031,11 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Claude writes the handover when OpenCode is missing** (usability review, 2026-12-06; left from
+  batch 4): today the handover summary needs an OpenCode model, so a user with only Claude Code
+  cannot hand over. Offer Claude itself as the writer beside the OpenCode models, reusing
+  `naming::ask_claude` (`crates/core/src/meaning.rs`), keeping every handover safety rule.
+
 - **Search in Chat** (owner, 2026-12-06): find text in the open conversation in Chat view, with the
   same key as the terminal's find bar (Ctrl+Shift+F, `termfind`): next and previous, matches
   highlighted and scrolled into view. Today Ctrl+Shift+F finds only in the terminal view (and in
