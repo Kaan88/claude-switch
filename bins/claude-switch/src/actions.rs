@@ -71,6 +71,7 @@ pub const OPEN_JSON_AS: u32 = 35;
 pub const OPEN_JSON_CLI: u32 = 36;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
+const SET_GOAL: u32 = 249;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
@@ -250,6 +251,11 @@ impl AppState {
             COPY_ID | COPY_PATH | REVEAL | OPEN_FOLDER => self.session_file_action(now, id),
             SESSION_VIEW => self.toggle_session_view(),
             CHAT_LAYOUT => self.set_chat_layout(!self.chat_active()),
+            SET_GOAL => {
+                if let Some(id) = self.tabs.shown().map(|t| t.id) {
+                    self.goal_dialog(id);
+                }
+            }
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
             NEW_OPENCODE => self.ask_new_opencode_tab(),
@@ -1016,7 +1022,12 @@ impl AppState {
             }
         }
         if self.tabs.shown().is_some_and(|tab| tab.pane.is_some()) {
-            entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal · F6 in palette").group(0));
+            entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal (F6 works while this list is open)").group(0));
+            if self.chat_active() {
+                let label =
+                    if self.tabs.shown().is_some_and(|t| t.goal.is_some()) { "Edit goal…" } else { "Set goal…" };
+                entries.push(Entry::new(SET_GOAL, label).group(0));
+            }
             if !self.chat_active() {
                 entries.push(Entry::new(SESSION_VIEW, "Toggle session view · Ctrl+Shift+E").group(0));
             }

@@ -418,7 +418,7 @@ impl AppState {
         }
         if self.auto_making_of(session) {
             return Some(
-                "An automatic rollover of this session is being made and continues by itself. Wait until it has finished or stopped."
+                "An automatic handover of this session is being made and continues by itself. Wait until it has finished or stopped."
                     .into(),
             );
         }

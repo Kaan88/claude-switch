@@ -3960,7 +3960,7 @@ Stale.",
         let id = r.id;
         r.st.making_auto_summary(id, session.clone(), sampled);
         let why = r.st.handover_continuing(OLD).expect("refused while the automatic one covers it");
-        assert!(why.contains("automatic rollover"), "{why}");
+        assert!(why.contains("automatic handover"), "{why}");
         r.st.auto_give_way(OLD);
         assert!(r.st.auto_summary_pending(), "a request refused takes nothing away");
         // The skill's call is in the transcript now.

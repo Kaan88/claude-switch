@@ -24,8 +24,8 @@ impl Phase {
         match self {
             Self::Scan => "Checking for background work",
             Self::Background => "Waiting for background work",
-            Self::Note => "Waiting for the agent’s rollover note",
-            Self::Summary => "Preparing the compact model summary",
+            Self::Note => "Waiting for the agent’s handover note",
+            Self::Summary => "Preparing the handover summary",
             Self::Save => "Waiting to save the handover",
             Self::Fresh => "Starting a fresh session",
             Self::Send => "Sending the first message",
@@ -35,7 +35,7 @@ impl Phase {
     pub fn finished(self) -> &'static str {
         match self {
             Self::Scan | Self::Background => "Confirmed no outstanding background work",
-            Self::Note => "Received the agent’s rollover note",
+            Self::Note => "Received the agent’s handover note",
             Self::Summary => "Prepared the summary",
             Self::Save => "Saved the handover",
             Self::Fresh => "Started the fresh session",

@@ -952,7 +952,7 @@ fn with_nudges_off_a_long_shell_holds_the_goal_silently_and_never_pauses_it() {
     shell_runs(&mut f);
     tick(&mut f, SECOND);
     let held = line(&goal(&mut f), 5, 0, Watch::now(0)).detail;
-    assert_eq!(held, format!("waiting for background work to report · nudges off · {GOAL}"));
+    assert_eq!(held, format!("waiting for background work to report · reminders off · {GOAL}"));
     tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
     tick(&mut f, goal::BACKGROUND_NUDGE_MAX * 3);
     assert!(f.writes().is_empty());
@@ -999,7 +999,7 @@ fn a_waiting_answer_while_a_shell_runs_keeps_the_nudges_going_on_their_schedule(
     // The line says when the next nudge goes; it goes 40 minutes after that turn, not 20.
     tick(&mut f, SECOND);
     let detail = line(&goal(&mut f), 5, 30, Watch::now(0)).detail;
-    assert!(detail.starts_with("Claude is waiting · nudge at "), "{detail}");
+    assert!(detail.starts_with("Claude is waiting · reminder at "), "{detail}");
     tick(&mut f, goal::BACKGROUND_NUDGE_FIRST * 2 - SECOND * 3);
     assert!(f.writes().is_empty(), "not before the schedule");
     tick(&mut f, SECOND * 3);
@@ -1028,7 +1028,7 @@ fn a_shell_that_outlasts_the_wait_gets_a_nudge_and_the_next_one_waits_twice_as_l
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
     let held = line(&goal(&mut f), 5, 30, Watch::now(0)).detail;
-    assert!(held.starts_with("waiting for background work to report · nudge at "), "{held}");
+    assert!(held.starts_with("waiting for background work to report · reminder at "), "{held}");
     assert!(!held.contains("resume"), "{held}");
     tick(&mut f, goal::BACKGROUND_NUDGE_FIRST - SECOND * 2);
     assert!(f.writes().is_empty());
@@ -1232,12 +1232,12 @@ fn waiting_nudge_uses_the_goal_line_and_the_composers_echo_before_enter() {
     let wait = goal(&mut f);
     let at = wait.waiting_deadline(30).unwrap();
     let today = Watch { wall: at, monitors: 0, awaiting: false };
-    assert_eq!(line(&wait, 5, 30, today).detail, format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at)));
-    assert_eq!(line(&wait, 5, 0, today).detail, format!("Claude is waiting · nudges off · {GOAL}"));
+    assert_eq!(line(&wait, 5, 30, today).detail, format!("Claude is waiting · reminder at {} · {GOAL}", local_hm(at)));
+    assert_eq!(line(&wait, 5, 0, today).detail, format!("Claude is waiting · reminders off · {GOAL}"));
     let carried = Watch { awaiting: true, ..today };
     assert_eq!(
         line(&wait, 5, 30, carried).detail,
-        format!("Claude is waiting · nudge at {} · {GOAL}", local_hm(at - 45 * 60 + 2 * 3600)),
+        format!("Claude is waiting · reminder at {} · {GOAL}", local_hm(at - 45 * 60 + 2 * 3600)),
         "carried monitors still being read: the two-hour ceiling `due` uses"
     );
     tick(&mut f, SECOND * (45 * 60 - 1));
@@ -4339,7 +4339,7 @@ fn a_due_waiting_nudge_held_by_a_draft_says_so_instead_of_a_past_time() {
     assert!(f.writes().is_empty(), "the draft holds it");
     let wait = goal(&mut f);
     let detail = line(&wait, 5, 30, Watch::now(0)).detail;
-    assert!(detail.starts_with("Claude is waiting · nudge due, held: "), "{detail}");
+    assert!(detail.starts_with("Claude is waiting · reminder due, held: "), "{detail}");
     f.chat().editor.set(String::new());
     tick(&mut f, SECOND);
     assert!(!f.writes().is_empty(), "it goes once the draft is gone");

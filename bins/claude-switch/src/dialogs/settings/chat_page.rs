@@ -83,8 +83,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     );
     let wait = if prefs.goal_wait_minutes == 0 { "Off".into() } else { prefs.goal_wait_minutes.to_string() };
     rows.push(
-        Row::text(SET_GOAL_WAIT, "Nudge a waiting goal after", wait)
-            .help("1 to 240 minutes, or Off: no nudges at all."),
+        Row::text(SET_GOAL_WAIT, "Remind a waiting goal after", wait).help("1 to 240 minutes, or Off: never reminded."),
     );
     rows.push(Row::header("Usage limit"));
     rows.push(
@@ -99,7 +98,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             &ENGINE_CHOICES,
             usize::from(prefs.engine() == ChatEngine::Json),
         )
-        .help("Early: trusted folders only."),
+        .help("Direct: MCP questions are declined."),
     );
     rows.push(
         Row::toggle(SET_SUGGESTIONS, "Suggest the next prompt", prefs.prompt_suggestions)

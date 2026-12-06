@@ -257,7 +257,12 @@ impl AppState {
         }
         self.set_tab_chat(id, enabled);
         if self.tabs.active == Some(id) {
+            let changed = self.win_file.chat_default != enabled;
             self.win_file.chat_default = enabled;
+            if changed {
+                let view = if enabled { "Chat" } else { "Terminal" };
+                self.toast(format!("New tabs now open in {view}"), now);
+            }
         }
         self.save_window();
         if enabled {

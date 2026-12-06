@@ -101,6 +101,9 @@ impl AppState {
 
     /// The tooltip of a control of the open dialog: a listed folder's full path.
     pub(crate) fn dialog_tip(&self, target: Target) -> Option<String> {
+        if matches!((&self.dialog, target), (Some(Dialog::NewSession(_)), Target::Dialog(JSON_BOX))) {
+            return Some("Chat talks to Claude Code directly instead of typing into a terminal. Gains: no terminal screen to read. Loses: MCP servers' questions are declined, and some commands only work in the terminal.".into());
+        }
         let (Some(Dialog::NewSession(picker)), Target::Dialog(id)) = (&self.dialog, target) else { return None };
         let folder = picker.list.folder(id.checked_sub(ROW)? as usize)?;
         Some(folder.path.to_string_lossy().into_owned())

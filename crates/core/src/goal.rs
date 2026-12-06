@@ -811,7 +811,7 @@ impl Goal {
                 Some("the last reminder's turn could not be verified in recent history".into())
             }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
-            Status::Paused(Paused::StillWaiting) => Some(format!("still waiting after {} nudges", waiting::LIMIT)),
+            Status::Paused(Paused::StillWaiting) => Some(format!("still waiting after {} reminders", waiting::LIMIT)),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
             Status::Paused(Paused::Unsettled(why)) => {
                 Some(format!("the turn's status could not be read, the screen did not settle: {why}"))
@@ -2380,7 +2380,7 @@ mod tests {
             assert_eq!((g.nudges, g.total), (0, index as u16 + 2));
         }
         assert_eq!(g.status, Status::Paused(Paused::StillWaiting));
-        assert_eq!(g.state_note().as_deref(), Some("still waiting after 6 nudges"));
+        assert_eq!(g.state_note().as_deref(), Some("still waiting after 6 reminders"));
         g.resume(400, None);
         assert_eq!(g.status, Status::Active);
         assert_eq!((g.nudges, g.total), (0, 0));

@@ -308,13 +308,17 @@ impl Chat {
                     } else if self.drawer_focus {
                         "Queue paused while the terminal has focus."
                     } else {
-                        "Queued. Waiting for a verified, empty CLI prompt."
+                        "Not sent yet: waiting for Claude Code's prompt to be ready. It goes by itself."
                     }
                 })
             })
             // Last, and only at rest with nothing on its way: a send's status and buttons (Cancel,
             // Send now, Stop) never wait behind it (review 2026-12-02).
-            .or_else(|| (!self.outbox.is_empty()).then_some("Waiting for an empty message box and a free prompt."))
+            .or_else(|| {
+                (!self.outbox.is_empty()).then_some(
+                    "Not sent yet: waiting for the message box and Claude Code's prompt to be free. It goes by itself.",
+                )
+            })
             .or_else(|| self.unwatched_shown().then_some(UNWATCHED))
     }
 
@@ -766,11 +770,11 @@ impl Draw<'_> {
             p,
             Rect::new(x, y, 82.0, 24.0),
             if stream {
-                "Terminal"
+                "CLI"
             } else if chat.drawer == Drawer::Closed {
-                "Terminal ▴"
+                "CLI ▴"
             } else {
-                "Terminal ▾"
+                "CLI ▾"
             },
             if stream { Target::ChatMode(false) } else { Target::Chat(Control::Drawer) },
             !stream && chat.drawer != Drawer::Closed,

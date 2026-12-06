@@ -331,6 +331,7 @@ impl AppState {
                 l.starts,
                 hover,
                 &mut self.hits,
+                stream,
             );
         }
         if let Some(r) = pane.ui.progress_rect() {

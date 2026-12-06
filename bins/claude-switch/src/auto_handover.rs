@@ -1354,7 +1354,7 @@ fn leave_hints(
         withdraw(dir, session, Hint::Ask);
         auto.hook_ask = None;
         return Some(format!(
-            "Rollover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then asks for the agent's note."
+            "Automatic handover: the context is at {percent}% and the turn runs on. Switch stops it after its next tool call, then asks for the agent's note."
         ));
     }
     None
@@ -2043,10 +2043,8 @@ impl AppState {
                         self.auto_handover_due(sample.tab, &sample.session, percent, in_place);
                         changed = true;
                     }
-                    BackgroundGate::Paused(why) => self.toast(
-                        format!("Automatic handover paused: {why}. Use Compact and open… to continue manually."),
-                        now,
-                    ),
+                    BackgroundGate::Paused(why) => self
+                        .toast(format!("Automatic handover paused: {why}. Use Hand over… to continue manually."), now),
                     BackgroundGate::Wait => {}
                 }
             } else {
@@ -2237,7 +2235,7 @@ impl AppState {
             t.auto.note = None;
         }
         let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id));
-        let how = if note.is_some() { "automatic, with the agent's rollover note" } else { "automatic" };
+        let how = if note.is_some() { "automatic, with the agent's handover note" } else { "automatic" };
         let set = self.config.compact.auto_percent;
         match &decided {
             Some(decided) => log_decided(&roots, how, decided, set),
@@ -2285,7 +2283,7 @@ impl AppState {
         match job {
             Ok(job) => {
                 let toast = if note.is_some() {
-                    format!("Context at {percent}%: rollover with the agent's note, making the handover…")
+                    format!("Context at {percent}%: automatic handover with the agent's note, making it…")
                 } else {
                     format!("Context at {percent}%: making a handover for a new chat…")
                 };
@@ -2330,11 +2328,13 @@ impl AppState {
         if behind {
             let name = name.unwrap_or_else(|| "a tab".into());
             self.warn(
-                "Rollover waiting",
-                format!("The rollover of \"{name}\" waits in its tab: {why}. Nothing is paid for until then."),
+                "Automatic handover waiting",
+                format!(
+                    "The automatic handover of \"{name}\" waits in its tab: {why}. Nothing is paid for until then."
+                ),
             );
         } else {
-            self.toast(format!("Rollover waiting: {why}."), Instant::now());
+            self.toast(format!("Automatic handover waiting: {why}."), Instant::now());
         }
     }
 
@@ -2362,7 +2362,7 @@ impl AppState {
                     job.reused = true;
                 }
                 self.toast(
-                    "Rollover: continuing with the handover made before, nothing paid again.".into(),
+                    "Automatic handover: continuing with the handover made before, nothing paid again.".into(),
                     Instant::now(),
                 );
             }
@@ -3131,7 +3131,7 @@ mod tests {
         set(&mut st, Background::Open(BackgroundWork::Shell), false);
         let card = st.rollover_card(st.tabs.get(id).unwrap(), &session).unwrap();
         assert_eq!(card.done, [(HandoverPhase::Note, elapsed)]);
-        assert_eq!(card.done[0].0.finished(), "Received the agent’s rollover note");
+        assert_eq!(card.done[0].0.finished(), "Received the agent’s handover note");
         st.tabs.get_mut(id).unwrap().auto.note = None;
         assert_eq!(set(&mut st, Background::Open(BackgroundWork::Shell), false), ("Waiting for background work", None));
         assert_eq!(
@@ -3167,7 +3167,10 @@ mod tests {
         assert!(waiting(&dir, S, Hint::Line), "again at the threshold");
         assert!(waiting(&dir, S, Hint::Ask), "the Stop hook asks while the turn runs");
         let toast = hint(tab, &at(440_000, false), Decision::Force { percent: 44 });
-        assert!(toast.is_some_and(|t| t.starts_with("Rollover:") && !t.contains("  ")), "one space between words");
+        assert!(
+            toast.is_some_and(|t| t.starts_with("Automatic handover:") && !t.contains("  ")),
+            "one space between words"
+        );
         assert!(waiting(&dir, S, Hint::Force));
         assert!(!waiting(&dir, S, Hint::Ask), "after a force the note is asked the usual way");
         assert_eq!(hint(tab, &at(450_000, false), Decision::Force { percent: 45 }), None, "forced once");

@@ -1817,7 +1817,7 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
     a line saying to open the session from there.
   - **`/theme`**: Settings › Appearance opens (Chat follows Switch's theme; Claude Code's own has
     nothing to colour in a JSON tab).
-  - **`/vim`**: Chat's box has no Vim mode. **Others**: "This command needs the terminal".
+  - **`/vim`**: Chat's box has no Vim mode. **Others**: "This command only works in the terminal, so it was not sent".
   The picker in a JSON tab lists `/plan` (with the version's list or before it) and leaves out
   the refused ones (before the list: the fixed ones). Terminal tabs are unchanged. Goals, nudges
   and handovers write their text directly (`say_text`, a launch's first message), never through
