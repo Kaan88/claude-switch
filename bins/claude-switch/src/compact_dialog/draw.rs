@@ -39,6 +39,19 @@ pub fn draw_history_row(st: &mut AppState, p: &mut Painter, id: &str, x: f32, y:
 }
 
 impl Compact {
+    /// The review footer's left group, folded into More when there is no room: Copy and Save as…,
+    /// then Codex CLI and the ChatGPT app where installed.
+    pub(super) fn left_actions(&self) -> Vec<(&'static str, bool, u32)> {
+        let mut items = vec![("Copy", false, COPY), ("Save as…", false, SAVE)];
+        if self.offers.codex {
+            items.push(("In Codex CLI", false, CODEX));
+        }
+        if self.offers.chatgpt {
+            items.push(("In ChatGPT app", false, CHATGPT));
+        }
+        items
+    }
+
     pub fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
         // The review is wider when the window has room, so its six footer actions fit in a row.
         let (width, height) = if self.phase == Phase::Preview { (760.0_f32, 480.0_f32) } else { (660.0, 410.0) };
@@ -234,7 +247,7 @@ impl Compact {
                 ("Cancel", false, CANCEL),
                 ("Back", false, BACK),
             ],
-            &[("Copy", false, COPY), ("Save as…", false, SAVE)],
+            &self.left_actions(),
             MORE,
         );
     }
@@ -262,7 +275,8 @@ impl Compact {
 
     /// "Delete the original session afterwards" (Alt+D), off each time the dialog opens.
     fn draw_delete_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let label = format!("{} (to the Recycle Bin, not with In OpenCode)  ·  Alt+D", crate::delete::CHECKBOX);
+        let label =
+            format!("{} (to the Recycle Bin, not when opened in another tool)  ·  Alt+D", crate::delete::CHECKBOX);
         let box_ = Rect::new(row.x, row.cy() - 8.0, 16.0, 16.0);
         let hot = d.hover == Some(Target::Dialog(DELETE_ORIGINAL));
         p.frame(

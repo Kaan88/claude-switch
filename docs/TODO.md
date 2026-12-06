@@ -145,6 +145,14 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05; done 2026-12-07): the handover
+  preview offers "In Codex CLI" and "In ChatGPT app" in its left group (folded into More when
+  narrow), each only when installed (`codex.exe` on PATH; the `codex:` URL scheme registered).
+  Codex opens in a tab beside the source as `codex --cd <folder> -- <note>` (`codex --help`); the
+  ChatGPT app gets the documented deep link `codex://new?prompt=…&path=<folder>`
+  (learn.chatgpt.com, "Commands"), which fills the message box without sending it, so no
+  clipboard is needed. A long note becomes a request to read the saved file, as for Claude Code.
+  The original is never deleted on these paths, as with In OpenCode (`codex_open.rs`).
 - **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
   done 2026-12-07, `crates/core/src/helpers.rs`, `bins/claude-switch/src/helpers_offer.rs`): Claude
@@ -2090,14 +2098,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   again under the old account. Check what changed that made the prompt start appearing.
 
 
-
-- **Simple Codex and ChatGPT desktop support** (owner, 2026-12-05): a "hand over and open" for them,
-  beside the existing OpenCode one, rather than a full session conversion: make the handover note
-  from a Claude session (as today) and open it as the first message of a new Codex CLI session or
-  a new chat in the ChatGPT desktop app. Find the supported way to start each with a prompt (a
-  command-line argument, a file, or the clipboard plus opening the app) and keep the note's
-  transcript link usable from there. Both open with the session's working folder set (Codex started
-  in that folder; for ChatGPT desktop, the folder or project its Codex/work mode uses, where it has one).
 
 - **Effort levels: Claude workers show none, and agent effort needs a test and a look**
   - **Claude workers show no effort level** (owner's screenshot, 2026-12-05): in the Agents panel the

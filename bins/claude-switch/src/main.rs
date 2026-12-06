@@ -21,6 +21,7 @@ mod attention;
 mod auto_handover;
 mod cc_update;
 mod cli_args;
+mod codex_open;
 mod compact_cli;
 mod compact_dialog;
 mod compact_open;

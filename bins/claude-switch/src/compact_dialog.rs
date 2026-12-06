@@ -26,6 +26,8 @@ const MODEL: u32 = 10;
 /// Said in the handover window when OpenCode, which writes the summary, is not installed.
 /// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
 pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
+/// The same for "In Codex CLI" and "In ChatGPT app".
+pub(crate) const ELSEWHERE_KEEPS: &str = "The original session was kept: Switch cannot check that Codex or ChatGPT took the handover, so it never deletes it then.";
 /// The first entry of the writer list: Claude Code with Haiku on the session's own account, used
 /// unless the user opted into OpenCode (`claude_switch_core::helpers`).
 pub(crate) const CLAUDE_ENTRY: &str = "claude";
@@ -50,6 +52,9 @@ pub(crate) const DELETE_ORIGINAL: u32 = 22;
 const MORE: u32 = 23;
 /// "Open in JSON mode" (Alt+J), as on New session: a new tab's handover opens as a one-off JSON tab.
 pub(crate) const JSON_BOX: u32 = 24;
+/// "In Codex CLI" and "In ChatGPT app", offered only when installed (`codex_open`).
+pub(crate) const CODEX: u32 = 25;
+pub(crate) const CHATGPT: u32 = 26;
 const OPTION: u32 = 100;
 const PAGE: usize = 7;
 
@@ -122,6 +127,8 @@ pub struct Compact {
     model: usize,
     /// The last handover was written (or tried) by OpenCode: a failure offers Claude instead.
     pub(crate) tried_opencode: bool,
+    /// Codex CLI and the ChatGPT app, as installed when the dialog opened.
+    pub(crate) offers: crate::codex_open::Offers,
     /// Claude was picked in the writer list by the user.
     pub(crate) claude_chosen: bool,
     /// Said under the writer: who writes and why (`refresh_note`).
@@ -432,6 +439,7 @@ impl Compact {
             models: vec![CLAUDE_ENTRY.into()],
             model: 0,
             tried_opencode: false,
+            offers: if st.source.is_demo() { Default::default() } else { crate::codex_open::Offers::detect() },
             claude_chosen: false,
             note: None,
             focus: Editor::default(),
@@ -861,6 +869,38 @@ impl Compact {
         Ok(())
     }
 
+    /// The handover's file, kept as for "In OpenCode", before it goes to Codex or ChatGPT.
+    fn keep_for_elsewhere(&mut self, st: &mut AppState) -> Result<PathBuf, String> {
+        if let Some(why) = st.handover_continuing(&self.session.id) {
+            return Err(why);
+        }
+        st.auto_give_way(&self.session.id);
+        compact_open::validate_prompt(&self.preview.text)?;
+        Ok(match &st.source {
+            Source::Real(roots) => {
+                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+                self.saved = Some(saved.clone());
+                saved
+            }
+            Source::Demo => PathBuf::from("demo-handover.md"),
+        })
+    }
+
+    /// "In Codex CLI" / "In ChatGPT app": like In OpenCode, the original is never deleted here.
+    fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<(), String> {
+        let saved = self.keep_for_elsewhere(st)?;
+        if chatgpt {
+            st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
+            st.toast(crate::codex_open::CHATGPT_OPENED.into(), Instant::now());
+        } else {
+            st.continue_in_codex(&self.session, &self.preview.text, &saved)?;
+        }
+        if self.delete_original {
+            st.toast(ELSEWHERE_KEEPS.into(), Instant::now());
+        }
+        Ok(())
+    }
+
     /// The new session name takes the mouse only where a click would focus it.
     pub(crate) fn name_editable(&self) -> bool {
         self.phase == Phase::Preview && self.choice.is_none()
@@ -885,7 +925,7 @@ impl Compact {
     /// False closes the dialog; the caller hands it to `AppState::compact_closed`, which keeps
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
-        if self.settling(now) && matches!(id, OK | OPENCODE | DELETE_ORIGINAL | JSON_BOX) {
+        if self.settling(now) && matches!(id, OK | OPENCODE | CODEX | CHATGPT | DELETE_ORIGINAL | JSON_BOX) {
             return true;
         }
         match id {
@@ -912,6 +952,20 @@ impl Compact {
                 }
                 Err(e) => self.error(e),
             },
+            CODEX | CHATGPT
+                if self.phase == Phase::Preview
+                    && self.choice.is_none()
+                    && (if id == CODEX { self.offers.codex } else { self.offers.chatgpt }) =>
+            {
+                match self.open_elsewhere(st, id == CHATGPT) {
+                    Ok(()) => {
+                        self.acted = true;
+                        self.opened(st);
+                        return false;
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
             BACK if self.choice.take().is_some() => {}
             BACK if matches!(self.phase, Phase::Consent | Phase::Preview) => {
                 self.phase = Phase::Setup;
@@ -927,7 +981,7 @@ impl Compact {
             MORE if self.phase == Phase::Preview => {
                 if let Some(at) = self.more_at {
                     use mdshared_ui::menu::{Item, Menu};
-                    let items = vec![Item::new(COPY, "Copy"), Item::new(SAVE, "Save as…")];
+                    let items = self.left_actions().into_iter().map(|(label, _, id)| Item::new(id, label)).collect();
                     let menu = Menu::new(items, at.x, at.bottom(), false).around(at);
                     st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
                 }

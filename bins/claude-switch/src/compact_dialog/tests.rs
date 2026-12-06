@@ -576,3 +576,39 @@ fn a_full_focus_row_is_drawn_without_its_hanging_space_so_no_word_is_cut() {
     }
     assert!(hung, "a row's trailing space is what used to push it past the edge");
 }
+
+#[test]
+fn codex_and_chatgpt_are_offered_only_when_installed() {
+    let mut st = app();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
+    let shown = |hits: &[(Rect, Target)], id| hits.iter().any(|(_, t)| *t == Target::Dialog(id));
+    let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
+    assert!(!shown(&hits, CODEX) && !shown(&hits, CHATGPT), "not installed: not offered");
+    assert!(dialog.click(&mut st, Instant::now(), CODEX, 0.0), "a stray id does nothing");
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+    let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
+    assert!((shown(&hits, CODEX) && shown(&hits, CHATGPT)) || dialog.more_at.is_some(), "shown, or behind More");
+    // A narrow card folds them into More with Copy and Save as….
+    draw_review(&mut dialog, 620.0, 480.0, 1.0, None);
+    assert!(dialog.click(&mut st, Instant::now(), MORE, 0.0));
+    let Some((_, menu)) = &st.menu else { panic!("More opens its menu") };
+    let labels: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Copy", "Save as…", "In Codex CLI", "In ChatGPT app"]);
+}
+
+#[test]
+fn in_codex_and_in_chatgpt_never_delete_the_original() {
+    for id in [CODEX, CHATGPT] {
+        let mut st = app();
+        let now = Instant::now();
+        let source = st.selected_session().unwrap().clone();
+        let mut dialog = Compact::new(&st, source.clone(), None);
+        dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+        dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
+        assert!(dialog.click(&mut st, now, DELETE_ORIGINAL, 0.0));
+        assert!(!dialog.click(&mut st, now, id, 0.0), "opened and closed");
+        assert!(st.by_id.contains_key(&source.id));
+        assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_some(), "says the original was kept");
+    }
+}
