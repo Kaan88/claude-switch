@@ -2048,6 +2048,16 @@ as the second account, Windows Terminal, the desktop hand-over.
   instead of working as they do in the terminal.
 - **Manual compact and in-place compact leave the old session behind as a duplicate** (owner,
   2026-12-06), even with "delete" ticked.
+  The same for handovers in general (owner, 2026-12-06): either stop handovers from leaving
+  duplicate sessions, or make it easy to prune them (for example a "Clean up duplicates" action in
+  the session list that shows what it would delete first).
+- **Handover stopped: "Claude Code did not take /clear"** (owner, 2026-12-06, screenshot): in a Chat
+  tab at 96% context, the handover summary was prepared and saved, then "Starting a fresh session"
+  stopped; the composer also showed "The command did not appear on the CLI input line". A goal was
+  active and a background subagent was still running, and a second "Compact and open" dialog was
+  open at the same time. Find out why `/clear` was not taken (busy turn, the running subagent, the
+  open dialog, or the screen check misreading the input line) and make the step wait or retry
+  instead of stopping.
 
 - **Hard to grasp for a new user, workers most of all** (owner, 2026-12-06): too many ideas at once
   (accounts, tabs, rollover, goals, Chat, side panel, MCP settings), and workers confuse even the
