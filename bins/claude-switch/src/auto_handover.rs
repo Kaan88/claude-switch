@@ -98,6 +98,10 @@ pub struct TabAuto {
     /// The last automatic in-place handover of this session stopped only because the tab showed
     /// its terminal: the next one waits until the tab shows the Chat view again.
     pub(crate) chat_off: Option<String>,
+    /// The user cancelled an automatic handover of this session: it is watched again, asking
+    /// first, once its context grew [`rollover::REGROW`] past the first sample after (the base,
+    /// `None` until seen).
+    pub(crate) regrow: Option<(String, Option<u64>)>,
     /// The summary of an automatic in-place handover that stopped before `/clear` only for what
     /// its tab behind showed, saved: the next try continues with it while the session's transcript
     /// is still as it saw it, instead of paying for another.
@@ -698,6 +702,23 @@ enum BackgroundGate {
 }
 
 impl TabAuto {
+    /// Whether a sample of `session` at `context` may be decided on: always, unless an automatic
+    /// handover of it was cancelled and the context has not yet grown [`rollover::REGROW`] past
+    /// the first sample after the cancel (review M1). The gate goes once passed.
+    pub(crate) fn regrown(&mut self, session: &str, context: u64) -> bool {
+        let Some((of, base)) = &mut self.regrow else { return true };
+        if !of.eq_ignore_ascii_case(session) {
+            self.regrow = None;
+            return true;
+        }
+        let base = *base.get_or_insert(context);
+        if context >= base.saturating_add(rollover::REGROW) {
+            self.regrow = None;
+            return true;
+        }
+        false
+    }
+
     fn receive_note(&mut self, sample: &Sample, note: Option<String>, now: Instant) {
         self.note = Some(Note::received(self.note.as_ref(), sample, note, now));
         self.note_turn = sample.turn;
@@ -1723,6 +1744,9 @@ impl AppState {
                         if Some(sampled) == old {
                             return None;
                         }
+                        // Here, off the window's thread, so the handover dialog's look at the
+                        // session's agent reads only what was added since (review M4).
+                        let _ = claude_switch_core::sessions::agent_setting(&file);
                         let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
                             if prefs.trigger == rollover::Mode::Agent {
                                 read_answer(&file, floor)?
@@ -1973,6 +1997,9 @@ impl AppState {
             toasts.extend(small_window_notice(tab, self.config.compact.trigger, &band));
             if agent {
                 tab.auto.chain.observe(&sample.session, sample.context);
+            }
+            if !tab.auto.regrown(&sample.session, sample.context) {
+                continue;
             }
             if tab.auto.note.as_ref().is_some_and(|n| !n.session().eq_ignore_ascii_case(&sample.session)) {
                 tab.drop_rollover_note(now);
@@ -2276,6 +2303,8 @@ impl AppState {
             if data.basis() != sampled.1 || stamp(&file) != Some(sampled) {
                 return Ok(None);
             }
+            // Read here, off the window's thread: the new tab's agent is then known (review M4).
+            let _ = claude_switch_core::sessions::agent_setting(&file);
             let focus = data.chosen_focus(&prefs).1;
             crate::compact_runner::make(&roots, &program, &model, &data, &focus, || cancel.cancelled())
                 .map(|text| Some((text, data.basis())))
@@ -2381,6 +2410,15 @@ impl AppState {
         let text = format!("{why} Compaction stays off in this tab, so Switch asks with the handover dialog instead.");
         self.stop_handover_card(tab, &text);
         self.warn("Automatic handover failed", text);
+    }
+
+    /// The user cancelled an automatic handover of `session`: watch it again, asking first, but
+    /// only once its context has grown (`TabAuto::regrown`), so the dialog does not pop at once.
+    pub(crate) fn auto_rearm_after_cancel(&mut self, tab: u64, session: &str) {
+        self.auto_ask_again(tab, session);
+        if let Some(t) = self.tabs.get_mut(tab) {
+            t.auto.regrow = Some((session.to_owned(), None));
+        }
     }
 
     /// Watch `session` in `tab` again, asking first.
@@ -2807,6 +2845,17 @@ mod tests {
         assert!(notice(&st, old));
         // A JSON tab runs through its program link, as these tabs do: it is told the same way.
         assert!(st.tabs.get(old).unwrap().term.program.is_some());
+    }
+
+    #[test]
+    fn a_cancelled_automatic_handover_waits_for_the_context_to_grow() {
+        let mut auto = TabAuto { regrow: Some(("s".into(), None)), ..Default::default() };
+        assert!(!auto.regrown("s", 150_000), "the first sample sets the base");
+        assert!(!auto.regrown("S", 150_000 + rollover::REGROW - 1));
+        assert!(auto.regrown("s", 150_000 + rollover::REGROW), "grown: decided on again");
+        assert!(auto.regrow.is_none() && auto.regrown("s", 1));
+        let mut auto = TabAuto { regrow: Some(("s".into(), Some(10))), ..Default::default() };
+        assert!(auto.regrown("other", 10), "another session is not held");
     }
 
     #[test]

@@ -75,8 +75,7 @@ pub(crate) const CLEAR_TRIES: u8 = 3;
 /// How long after a `/clear` that did not show the input must stay quiet and empty before it is
 /// typed again: a late echo of the first shows within it.
 pub(crate) const CLEAR_SETTLE: Duration = Duration::from_secs(3);
-const CLEAR_NOT_SHOWN: &str =
-    "Claude Code did not take /clear: it did not show on its input line after 3 tries, and nothing was cleared";
+const CLEAR_NOT_SHOWN: &str = "Claude Code did not take /clear: it did not show on its input line after 3 tries, and nothing was cleared: check the terminal's input line and clear anything left on it";
 const CLEAR_LATE: &str = "/clear did not show on Claude Code's input in time, and text appeared there afterwards, so Switch typed nothing more and nothing was cleared: check the terminal and clear its input";
 /// While the tab waits to follow the CLI, the running records are read this often.
 const FOLLOW_POLL: Duration = Duration::from_secs(1);
@@ -1799,6 +1798,45 @@ Continue.",
         assert!(!r.tab().auto.ask, "a user's cancel does not ask again");
         let card = r.tab().handover_card.as_ref().unwrap();
         assert!(card.failure.as_deref().is_some_and(|f| f.contains("cancelled")));
+
+        // An automatic one cancelled: watched again, asking first, once the context has grown.
+        let mut r = Real::new("card-cancel-auto");
+        cleared(&mut r, Stage::Clear, now);
+        let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+        let stamp = crate::auto_handover::stamp(&file).unwrap();
+        r.tab().in_place.as_mut().unwrap().auto_basis = Some((file, stamp));
+        r.tab().auto.done = Some(OLD.into());
+        r.st.cancel_handover();
+        let auto = &r.tab().auto;
+        assert!(auto.done.is_none() && auto.ask, "re-armed, asking first");
+        assert_eq!(auto.regrow, Some((OLD.into(), None)), "not before the context grew");
+        assert!(r.st.toasts.find(|t| t.contains("ask again later")).is_some());
+    }
+
+    /// Try again is refused once the session went on after the handover stopped (review L2).
+    #[test]
+    fn try_again_is_refused_when_the_transcript_changed_since_the_stop() {
+        let now = Instant::now();
+        let mut r = Real::new("card-retry-changed");
+        cleared(&mut r, Stage::Clear, now);
+        let saved = r.root.join("kept.md");
+        std::fs::write(&saved, "## Goal\n\nContinue.").unwrap();
+        r.tab().in_place.as_mut().unwrap().saved = saved;
+        let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+        let id = r.id;
+        r.st.in_place_failed(id, "the tab's program ended");
+        let card = r.tab().handover_card.as_ref().unwrap();
+        assert!(card.retry.as_ref().is_some_and(|retry| retry.transcript.is_some()));
+        let since = card.since;
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!(
+            "{}\n",
+            serde_json::json!({"type":"user","sessionId":OLD,"uuid":"later","message":{"role":"user","content":"more work"}})
+        ));
+        std::fs::write(&file, text).unwrap();
+        r.st.retry_stopped_handover(since);
+        assert!(r.tab().in_place.is_none());
+        assert!(r.notice().contains("went on"), "{}", r.notice());
     }
 
     #[test]

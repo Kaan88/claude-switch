@@ -251,7 +251,8 @@ mod tests {
         assert_eq!(actions(&ui)[1..], [Control::HandoverTerminal], "nothing kept: only the terminal");
         let card = ui.cut.card.as_mut().unwrap();
         card.saved = Some("old-1.md".into());
-        card.retry = Some(crate::handover_progress::Retry { names: ("a".into(), "b".into()), basis: 0 });
+        card.retry =
+            Some(crate::handover_progress::Retry { names: ("a".into(), "b".into()), basis: 0, transcript: None });
         draw(&mut ui, &mut model);
         assert_eq!(
             actions(&ui)[1..],

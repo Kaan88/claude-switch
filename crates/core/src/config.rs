@@ -395,6 +395,10 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
             first.join(" › ")
         )));
     }
+    // Always written: a file without it counts as seen, so a setting saved before the welcome
+    // opened would skip it (review L1). Once seen, in either, it stays seen.
+    let seen = |v: &Value| v["welcomeSeen"].as_bool().unwrap_or(false);
+    merged.insert("welcomeSeen".into(), Value::Bool(seen(&disk) || seen(&after)));
     let merged = Value::Object(merged);
     write_json(&path, &merged)?;
     Ok(parse(roots, merged, false))
@@ -590,6 +594,25 @@ mod tests {
         let roots = t.roots();
         put(&roots.config_file().with_file_name("settings-sync.json"), "{}");
         assert!(load(&roots).welcome_seen);
+    }
+
+    #[test]
+    fn a_setting_saved_before_the_welcome_keeps_it_unseen() {
+        let t = TempDir::new("cfg-welcome-changes");
+        let roots = t.roots();
+        let before = load(&roots);
+        let mut edited = before.clone();
+        edited.show_archived = !edited.show_archived;
+        let saved = save_changes(&roots, &before, &edited).unwrap();
+        assert!(!saved.welcome_seen && !load(&roots).welcome_seen, "the welcome still shows");
+        let mut seen = saved.clone();
+        seen.welcome_seen = true;
+        save_changes(&roots, &saved, &seen).unwrap();
+        assert!(load(&roots).welcome_seen);
+        let mut other = load(&roots);
+        other.show_archived = !other.show_archived;
+        save_changes(&roots, &saved, &other).unwrap();
+        assert!(load(&roots).welcome_seen, "never unseen again");
     }
 
     #[test]

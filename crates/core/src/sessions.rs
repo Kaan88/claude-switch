@@ -400,11 +400,42 @@ pub struct Group {
 pub fn agent_setting(file: &Path) -> Option<String> {
     let mut f = File::open(file).ok()?;
     let len = f.metadata().ok()?.len();
+    let mut known = AGENT_KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Read before, and only grown since: only the new end is read (a record there is newer), the
+    // last line read before again in case it was still being written (review M4: a 64 MiB read
+    // each time the handover dialog opened, on the window's thread).
+    let floor = match known.get(file) {
+        Some(&(at, ref found)) if at == len => return found.clone(),
+        Some(&(at, _)) if at < len => at.saturating_sub(CHUNK),
+        _ => 0,
+    };
+    let found = match scan_agent(&mut f, len, floor) {
+        Some(found) => found,
+        None if floor > 0 => known.get(file).and_then(|(_, found)| found.clone()),
+        None => None,
+    };
+    if known.len() >= AGENT_KNOWN_MAX {
+        known.clear();
+    }
+    known.insert(file.to_owned(), (len, found.clone()));
+    found
+}
+
+/// What [`agent_setting`] found per transcript, at the length it read: a transcript only grows,
+/// so the next call reads only what was added.
+type AgentKnown = HashMap<PathBuf, (u64, Option<String>)>;
+static AGENT_KNOWN: std::sync::LazyLock<std::sync::Mutex<AgentKnown>> = std::sync::LazyLock::new(Default::default);
+const AGENT_KNOWN_MAX: usize = 256;
+
+/// The newest `agent-setting` record between `floor` and `len`, within [`AGENT_SCAN`] of the end:
+/// `Some` with its usable name (or `None` for a name Switch would not pass), `None` when there is
+/// no record there.
+fn scan_agent(f: &mut File, len: u64, floor: u64) -> Option<Option<String>> {
     let mut end = len;
     // Bytes of a line cut at the start of the chunk read last, carried into the next one back.
     let mut carry: Vec<u8> = Vec::new();
-    while end > 0 && len - end < AGENT_SCAN {
-        let start = end.saturating_sub(CHUNK);
+    while end > floor && len - end < AGENT_SCAN {
+        let start = end.saturating_sub(CHUNK).max(floor);
         let mut buf = vec![0; (end - start) as usize];
         f.seek(SeekFrom::Start(start)).ok()?;
         f.read_exact(&mut buf).ok()?;
@@ -420,9 +451,11 @@ pub fn agent_setting(file: &Path) -> Option<String> {
             .filter_map(parse)
             .find(|v| str_field(v, "type") == Some("agent-setting"));
         if let Some(v) = found {
-            return str_field(&v, "agentSetting")
-                .map(str::to_owned)
-                .filter(|name| crate::launch::session_agent_args(name).is_ok());
+            return Some(
+                str_field(&v, "agentSetting")
+                    .map(str::to_owned)
+                    .filter(|name| crate::launch::session_agent_args(name).is_ok()),
+            );
         }
         carry = first;
         end = start;

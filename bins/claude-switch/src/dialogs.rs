@@ -1029,8 +1029,9 @@ pub(crate) fn share_question(first: &str) -> String {
          - On the first copy, {first}'s win.\n\
          - A replaced settings.json is backed up in %APPDATA%\\claude-switch\\settings-backups.\n\n\
          Keep separate:\n\
-         - Nothing is linked or copied; the account starts empty.\n\n\
-         You can change this later in Accounts.",
+         - Nothing is linked or copied; the account starts empty. Only Switch's Claude Code\n   \
+         update setting still applies to it.\n\n\
+         You can change this later in Accounts. Keys: S shares, K keeps separate.",
         claude_switch_core::settings_sync::PREFS.len()
     )
 }
@@ -1128,6 +1129,20 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
             Some(Dialog::Confirm { then, .. }) if !then.ok_is_primary() => click(st, now, CANCEL, 0.0),
             _ => click(st, now, OK, 0.0),
         },
+        // The share questions from the keyboard: S shares, K keeps separate (review L4). Enter
+        // still answers nothing.
+        KeyName::Char(c) if !mods.ctrl && !mods.alt => {
+            let answer = match (&st.dialog, c.to_ascii_lowercase()) {
+                (Some(Dialog::Confirm { then: Pending::AddAccount { .. } | Pending::ShareAgain { .. }, .. }), 's') => {
+                    Some(OK)
+                }
+                (Some(Dialog::Confirm { then: Pending::AddAccount { .. }, .. }), 'k') => Some(KEEP_SEPARATE),
+                _ => None,
+            };
+            if let Some(id) = answer {
+                click(st, now, id, 0.0);
+            }
+        }
         _ => {}
     }
     true

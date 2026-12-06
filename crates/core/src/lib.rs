@@ -233,7 +233,8 @@ pub enum Refusal {
     /// No session has this id.
     NoSuchSession(String),
     /// The account's CLI is not logged in, so a CLI launch would only ask to log in.
-    NotLoggedIn(String),
+    /// The account's name as shown, and its slug (names need not be unique).
+    NotLoggedIn(String, String),
     /// The desktop app's executable was not found.
     NoDesktopApp,
     /// Installed candidate exists, but it could not be verified for launch.
@@ -260,7 +261,7 @@ impl std::fmt::Display for Refusal {
             ),
             Refusal::NoSuchAccount(s) => write!(f, "There is no account \"{s}\"."),
             Refusal::NoSuchSession(s) => write!(f, "There is no session {s}."),
-            Refusal::NotLoggedIn(s) => {
+            Refusal::NotLoggedIn(s, _) => {
                 write!(f, "\"{s}\" is not signed in to Claude Code yet. Sign in once, then open the session again.")
             }
             Refusal::NoDesktopApp => write!(f, "The Claude desktop app was not found on this computer."),

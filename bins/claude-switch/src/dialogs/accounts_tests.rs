@@ -142,6 +142,8 @@ fn cancelling_the_share_question_adds_nothing_and_enter_does_not_answer_it() {
     key(&mut st, now, &KeyName::Enter, Mods::default(), None);
     assert!(matches!(st.dialog, Some(Dialog::Confirm { then: Pending::AddAccount { .. }, .. })), "Enter is no answer");
     assert_eq!(st.config.accounts.len(), before);
+    key(&mut st, now, &KeyName::Char('x'), Mods::default(), Some("x"));
+    assert!(matches!(st.dialog, Some(Dialog::Confirm { then: Pending::AddAccount { .. }, .. })), "no answer");
     click(&mut st, now, CANCEL, 0.0);
     assert_eq!(st.config.accounts.len(), before, "nothing added");
     assert!(matches!(st.dialog, Some(Dialog::Accounts { .. })));
@@ -218,5 +220,20 @@ fn a_session_id_too_long_for_its_column_keeps_one_line() {
         let shown = crate::details::elide_middle(&mut p, id, room);
         assert!(p.measure(Face::Ui, mdshared_ui::propgrid::TEXT, &shown) <= room, "{shown}");
         assert!(shown.contains('\u{2026}') && shown.starts_with("5cb") && shown.ends_with("3323"), "{shown}");
+    }
+}
+
+#[test]
+fn the_share_question_answers_s_and_k_from_the_keyboard() {
+    let now = Instant::now();
+    for (c, separate) in [('s', false), ('K', true)] {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        let before = st.config.accounts.len();
+        st.dialog = Some(name_dialog("Add an account", "Own", NameFor::Add));
+        click(&mut st, now, OK, 0.0);
+        key(&mut st, now, &KeyName::Char(c), Mods::default(), Some(&c.to_string()));
+        assert_eq!(st.config.accounts.len(), before + 1, "{c}");
+        let slug = st.config.accounts.last().unwrap().slug.clone();
+        assert_eq!(st.config.settings_share.is_separate(&slug), separate, "{c}");
     }
 }

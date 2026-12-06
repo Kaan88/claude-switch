@@ -369,7 +369,8 @@ fn a_folder_picked_for_another_session_is_dropped() {
 fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
     let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
-    let intent = OpenIntent { id: app.sessions[0].id.clone(), account: "work".into(), app: App::Cli, json: false };
+    let intent =
+        OpenIntent { id: app.sessions[0].id.clone(), account: "work".into(), app: App::Cli, json: false, folder: None };
     app.opening = Some((intent.clone(), true));
     app.refused_unverified(Refusal::Unverified("The record of running process 7 could not be read.".into()));
     assert_eq!(app.check_again.as_ref(), Some(&intent));
@@ -379,4 +380,42 @@ fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening(
     // No opening noted: a plain refusal, nothing to run again.
     app.refused_unverified(Refusal::Unverified("x".into()));
     assert!(app.check_again.is_none());
+}
+
+#[test]
+fn sign_in_after_a_refusal_names_the_account_by_slug_not_by_name() {
+    let mut app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let mut twin = app.config.accounts[0].clone();
+    twin.slug = "twin".into();
+    twin.primary = false;
+    let name = twin.name.clone();
+    app.config.accounts.push(twin);
+    app.refused("Not opened", Refusal::NotLoggedIn(name, "twin".into()));
+    let Some(crate::dialogs::Dialog::Confirm { then: Pending::SignIn { slug }, .. }) = &app.dialog else {
+        panic!("sign-in question")
+    };
+    assert_eq!(slug, "twin", "the refused account, not the first of that name");
+}
+
+#[test]
+fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folder() {
+    let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    app.apply_scan(crate::demo::scan(&app.config));
+    let id = app.sessions[0].id.clone();
+    let folder = Some(PathBuf::from(r"C:\chosen"));
+    let intent =
+        OpenIntent { id: id.clone(), account: "main".into(), app: App::Cli, json: false, folder: Some(folder) };
+    app.dialog = Some(Dialog::About);
+    app.open_settled(Instant::now(), intent.clone());
+    assert_eq!(app.held_open.as_ref(), Some(&intent), "held, nothing opened under the dialog");
+    assert!(!app.release_held_open(Instant::now()), "still under the dialog");
+    app.dialog = None;
+    // Reopened with the folder already chosen: the choice is handed to the opening, not asked.
+    app.gone_folder_choice = None;
+    app.reopen(Instant::now(), intent, false);
+    assert!(app.gone_folder_choice.is_none(), "the opening took the choice made before");
+    assert!(!matches!(app.dialog, Some(Dialog::Confirm { .. })), "the folder question is not asked again");
+    app.held_open = Some(OpenIntent { id, account: "main".into(), app: App::Cli, json: false, folder: None });
+    assert!(app.release_held_open(Instant::now()));
+    assert!(app.held_open.is_none());
 }

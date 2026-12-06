@@ -187,7 +187,7 @@ fn resume_checked(
     // sign-in in that window counts, which Switch cannot see.
     let uses_cli = app == App::Cli || account.primary;
     if uses_cli && !crate::accounts::status(roots, account).cli_logged_in {
-        return Err(Refusal::NotLoggedIn(account.name.clone()));
+        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
     }
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
@@ -243,7 +243,7 @@ pub fn fork(roots: &Roots, config: &Config, session: &Session, account: &str, ne
     }
     let account = find_account(config, account)?;
     if !crate::accounts::status(roots, account).cli_logged_in {
-        return Err(Refusal::NotLoggedIn(account.name.clone()));
+        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
     }
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
@@ -277,7 +277,7 @@ pub fn branch(
     }
     let account = find_account(config, account)?;
     if !crate::accounts::status(roots, account).cli_logged_in {
-        return Err(Refusal::NotLoggedIn(account.name.clone()));
+        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
     }
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);

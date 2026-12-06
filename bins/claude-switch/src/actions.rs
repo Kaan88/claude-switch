@@ -27,6 +27,9 @@ pub(crate) struct OpenIntent {
     pub(crate) account: String,
     pub(crate) app: App,
     pub(crate) json: bool,
+    /// The folder chosen for a session whose folder is gone (`None` inside: the home folder),
+    /// so trying it again does not ask a second time.
+    pub(crate) folder: Option<Option<PathBuf>>,
 }
 
 pub const NEW_SESSION: u32 = 1;
@@ -463,6 +466,7 @@ impl AppState {
             return;
         }
         let mut session = session;
+        let chosen = self.folder_choice_of(id);
         let then = Pending::OpenJson { id: id.to_string(), account: account.to_string() };
         let Some(picked) = self.folder_gone(&mut session, then) else { return };
         let refused = self.json_once_refused();
@@ -479,7 +483,7 @@ impl AppState {
             None => format!("Opened \u{201c}{title}\u{201d} in JSON mode as {name}"),
             Some(why) => format!("{} (not in JSON mode: {why})", resume_status(App::Cli, &title, &name)),
         };
-        let intent = OpenIntent { id: id.into(), account: account.into(), app: App::Cli, json: true };
+        let intent = OpenIntent { id: id.into(), account: account.into(), app: App::Cli, json: true, folder: chosen };
         self.begin_opening(intent);
         // Not remembered as the folder's default either: a plain double-click goes on as before.
         let started = self.start_json_once(now, refused, |st| {
@@ -691,6 +695,7 @@ impl AppState {
         if self.focus_tab_of(now, id) {
             return;
         }
+        let chosen = self.folder_choice_of(id);
         // The desktop app keeps its own folder for a session.
         let picked = if app == App::Cli {
             let then = Pending::Open { id: id.into(), account: account.into(), app };
@@ -707,7 +712,8 @@ impl AppState {
             Err(r) => self.refused("Not opened", r),
             Ok(l) => {
                 let done = resume_status(app, self.title_of(&session), &self.account_name(account));
-                self.begin_opening(OpenIntent { id: id.into(), account: account.into(), app, json: false });
+                let intent = OpenIntent { id: id.into(), account: account.into(), app, json: false, folder: chosen };
+                self.begin_opening(intent);
                 let started = self.start_with_result(
                     now,
                     &l,
@@ -740,12 +746,40 @@ impl AppState {
     /// running check settled (`settled`) or on "Check again".
     pub(crate) fn reopen(&mut self, now: Instant, intent: OpenIntent, settled: bool) {
         self.settled_for = settled.then(|| intent.id.clone());
+        if let Some(choice) = intent.folder.clone() {
+            self.gone_folder_choice = Some((intent.id.clone(), choice));
+        }
         if intent.json {
             self.open_json_now(now, &intent.id, &intent.account);
         } else {
             self.open_now(now, &intent.id, &intent.account, intent.app);
         }
         self.settled_for = None;
+    }
+
+    /// The folder already chosen for `id`'s gone folder, which the opening about to start takes.
+    fn folder_choice_of(&self, id: &str) -> Option<Option<PathBuf>> {
+        self.gone_folder_choice.as_ref().filter(|(of, _)| of == id).map(|(_, choice)| choice.clone())
+    }
+
+    /// The running check settled for an opening it refused: tried again now, or held while
+    /// something is over the window, so it never opens under a dialog shown meanwhile.
+    pub(crate) fn open_settled(&mut self, now: Instant, intent: OpenIntent) {
+        if self.nothing_over() {
+            self.reopen(now, intent, true);
+        } else {
+            self.held_open = Some(intent);
+        }
+    }
+
+    /// The held opening (`open_settled`), once nothing is over the window. True when it ran.
+    pub(crate) fn release_held_open(&mut self, now: Instant) -> bool {
+        if !self.nothing_over() {
+            return false;
+        }
+        let Some(intent) = self.held_open.take() else { return false };
+        self.reopen(now, intent, true);
+        true
     }
 
     /// An opening refused because the running check could not read everything. The first time,
@@ -848,8 +882,8 @@ impl AppState {
 
     /// A refusal as the window says it; an account that is not signed in gets a Sign in button.
     pub fn refused(&mut self, title: &str, r: Refusal) {
-        if let Refusal::NotLoggedIn(name) = &r
-            && let Some(a) = self.config.accounts.iter().find(|a| &a.name == name)
+        if let Refusal::NotLoggedIn(_, slug) = &r
+            && let Some(a) = self.config.accounts.iter().find(|a| &a.slug == slug)
         {
             self.dialog = Some(Dialog::Confirm {
                 title: "Sign in first".into(),
