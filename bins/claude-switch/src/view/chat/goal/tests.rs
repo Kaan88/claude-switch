@@ -1233,12 +1233,17 @@ fn waiting_nudge_uses_the_goal_line_and_the_composers_echo_before_enter() {
     let wait = goal(&mut f);
     let at = wait.waiting_deadline(30).unwrap();
     let today = Watch { wall: at, monitors: 0, awaiting: false };
-    assert_eq!(line(&wait, 5, 30, today).detail, format!("Claude is waiting · reminder at {} · {GOAL}", local_hm(at)));
+    assert_eq!(
+        line(&wait, 5, 30, today).detail,
+        format!("Claude is waiting · reminder at {} · {GOAL}", nudge_time(at, today.wall))
+    );
     assert_eq!(line(&wait, 5, 0, today).detail, format!("Claude is waiting · reminders off · {GOAL}"));
     let carried = Watch { awaiting: true, ..today };
     assert_eq!(
         line(&wait, 5, 30, carried).detail,
-        format!("Claude is waiting · reminder at {} · {GOAL}", local_hm(at - 45 * 60 + 2 * 3600)),
+        // The ceiling is over an hour after `wall`: past midnight it names the day, so the
+        // label is made as the line makes it, not as a bare time.
+        format!("Claude is waiting · reminder at {} · {GOAL}", nudge_time(at - 45 * 60 + 2 * 3600, today.wall)),
         "carried monitors still being read: the two-hour ceiling `due` uses"
     );
     tick(&mut f, SECOND * (45 * 60 - 1));
@@ -4378,7 +4383,9 @@ fn a_nudge_time_names_the_day_when_it_is_not_today() {
     assert_eq!(when(day(12, 5), day(4, 4), 8), "Dec 12 04:19");
     assert_eq!(when(day(3, 3), day(4, 4), -1), "Dec 3 04:19", "a past day is no weekday ahead");
     // From the clock: yesterday's deadline is a date, earlier today stays a time.
-    let wall = 1_796_000_000;
+    // A fixed moment moved to local noon, so a minute earlier is today in every time zone.
+    let base = 1_796_000_000;
+    let wall = base + (12 - i64::from(crate::local_clock::at(base).hour)) * 3600;
     let yesterday = nudge_time(wall - 86_400, wall);
     assert!(!WEEKDAYS.iter().any(|d| yesterday.starts_with(d)), "{yesterday}");
     assert!(nudge_time(wall - 86_400, wall).contains(' '), "a date");
