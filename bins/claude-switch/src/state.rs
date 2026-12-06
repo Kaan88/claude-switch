@@ -255,7 +255,9 @@ pub struct AppState {
     /// The OpenCode bridge's jobs (the Workers tab).
     pub workers: crate::workers_tab::WorkersTab,
     /// A test call to OpenCode or claude-workers before Switch relies on it (`helpers_offer`).
-    pub helper_probe: Option<crate::helpers_offer::Probe>,
+    pub helper_probes: Vec<crate::helpers_offer::Probe>,
+    /// Tests set what is installed (`helpers_found`).
+    pub helper_found: Option<(bool, bool)>,
     pub last_account: Option<(String, String)>,
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
@@ -417,7 +419,8 @@ impl AppState {
             details_reader: None,
             feed_poll: None,
             workers: Default::default(),
-            helper_probe: None,
+            helper_probes: Vec::new(),
+            helper_found: None,
             last_account: None,
             scan_job: None,
             running_job: None,

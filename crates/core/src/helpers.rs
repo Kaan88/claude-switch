@@ -8,7 +8,6 @@
 use crate::compact::{self, Preferences};
 use crate::{Account, Config};
 use serde_json::{Value, json};
-use std::path::Path;
 
 /// What writes a handover summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +61,9 @@ pub struct Helpers {
     pub opencode_asked: bool,
     /// The claude-workers question was asked (once).
     pub workers_asked: bool,
+    /// The OpenCode question was dismissed once: it comes again once, then counts as asked.
+    pub opencode_dismissed: bool,
+    pub workers_dismissed: bool,
     /// OpenCode writes handovers (with `compact.model`).
     pub handover: bool,
     /// OpenCode writes the search-by-meaning summaries (with `meaning.engine`).
@@ -87,6 +89,8 @@ impl Helpers {
             return Self {
                 opencode_asked: handover || names,
                 workers_asked: workers,
+                opencode_dismissed: false,
+                workers_dismissed: false,
                 handover,
                 names,
                 workers,
@@ -98,6 +102,8 @@ impl Helpers {
         Self {
             opencode_asked: flag("openCodeAsked"),
             workers_asked: flag("workersAsked"),
+            opencode_dismissed: flag("openCodeDismissed"),
+            workers_dismissed: flag("workersDismissed"),
             handover: flag("handover"),
             names: flag("names"),
             workers: flag("workers"),
@@ -110,6 +116,8 @@ impl Helpers {
         json!({
             "openCodeAsked": self.opencode_asked,
             "workersAsked": self.workers_asked,
+            "openCodeDismissed": self.opencode_dismissed,
+            "workersDismissed": self.workers_dismissed,
             "handover": self.handover,
             "names": self.names,
             "workers": self.workers,
@@ -199,16 +207,18 @@ impl Helpers {
 /// The [`Check::what`] of a claude-workers test.
 pub const WORKERS: &str = "workers";
 
-/// The account that owns a session: the one whose CLI folder holds its transcript, else the
-/// current one. It pays for the Claude writer.
-pub fn owner<'a>(config: &'a Config, transcript: &Path) -> &'a Account {
-    config
-        .accounts
-        .iter()
-        .filter(|a| transcript.starts_with(&a.cli_dir))
-        .max_by_key(|a| a.cli_dir.components().count())
-        .or_else(|| config.accounts.iter().find(|a| a.slug == config.current))
-        .unwrap_or(&config.accounts[0])
+/// The accounts the Claude writer tries, in order: the account the session runs as (its tab's,
+/// else the one it opens as), then the one it opens as when that differs (the "Hand over to X"
+/// flow: the account at its limit may not answer). A transcript's folder cannot say this: a
+/// further account's `projects` is a link to the first account's.
+pub fn writer_accounts<'a>(config: &'a Config, runs_as: Option<&str>, opens_as: &str) -> Vec<&'a Account> {
+    let mut slugs = vec![runs_as.unwrap_or(opens_as), opens_as];
+    slugs.dedup();
+    let mut accounts: Vec<&Account> = slugs.into_iter().filter_map(|s| crate::account(config, s).ok()).collect();
+    if accounts.is_empty() {
+        accounts.push(config.accounts.iter().find(|a| a.slug == config.current).unwrap_or(&config.accounts[0]));
+    }
+    accounts
 }
 
 /// The text a handover request goes with when Claude writes it (as OpenCode's agent gets).

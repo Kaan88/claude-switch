@@ -101,7 +101,8 @@ fn detect(roots: &claude_switch_core::Roots, account: Option<PathBuf>) -> Found 
     Found {
         claude,
         opencode: crate::compact_runner::opencode().is_ok(),
-        workers: primary.join("mcp-servers").join("workers").is_dir() || roots.workers_file().is_file(),
+        // The bridge itself: a workers list left behind is not an installed claude-workers.
+        workers: primary.join("mcp-servers").join("workers").join("workers.mjs").is_file(),
         plugin: crate::view::chat::handover_plugin_installed(
             Some(account.as_deref().unwrap_or(&primary)),
             Some(&primary),

@@ -29,8 +29,8 @@ pub(crate) use opencode_rows::update_opencode_rows;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
-    CcPage, CcRead, OPENCODE, TERMINAL, refresh_sessions_page, settings, settings_event, settings_page,
-    take_claude_code_jobs,
+    CcPage, CcRead, OPENCODE, TERMINAL, refresh_helper_rows, refresh_sessions_page, settings, settings_event,
+    settings_page, take_claude_code_jobs,
 };
 
 pub const OK: u32 = 1;

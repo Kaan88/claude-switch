@@ -65,13 +65,24 @@ impl AppState {
                 self.rebuild_accounts();
                 self.refresh(now);
                 self.toast("Settings reset; the old file was backed up. Usage is off.".into(), now);
-                self.sync_worker_accounts();
+                // A reset puts the bridge's account keys it wrote before back to the defaults,
+                // though the reset settings hold no yes; it creates no workers file.
+                if self.source.roots().is_some_and(|r| r.workers_file().is_file()) {
+                    self.sync_worker_accounts_now();
+                }
             }
             Err(error) => self.toast(error.to_string(), now),
         }
     }
 
     pub fn sync_worker_accounts(&mut self) {
+        // After a no to claude-workers Switch writes nothing of theirs.
+        if self.config.helpers.workers {
+            self.sync_worker_accounts_now();
+        }
+    }
+
+    fn sync_worker_accounts_now(&mut self) {
         if let Source::Real(roots) = &self.source
             && let Err(error) = claude_switch_core::config::sync_workers(roots)
         {
@@ -89,7 +100,9 @@ fn ui_settings_publish_bridge_only_after_commit_and_after_reset() {
     let scratch = crate::testing::Scratch::new("cs-w3-ui-bridge");
     let folder = scratch.to_path_buf();
     let roots = Roots { home: folder.clone(), appdata: folder };
-    let initial = config::load(&roots);
+    let mut initial = config::load(&roots);
+    // Only a yes to claude-workers lets Switch write their settings.
+    initial.helpers.workers = true;
     config::save(&roots, &initial).unwrap();
     config::sync_workers(&roots).unwrap();
     let bridge = || std::fs::read_to_string(roots.workers_file()).unwrap();

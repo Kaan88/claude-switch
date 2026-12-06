@@ -218,8 +218,11 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
     let text = match &model {
         Some(model) => compact_runner::make(&roots, &program, model, &data, &focus, || false)?,
         None => {
-            let owner = claude_switch_core::helpers::owner(&config, &session.file);
-            compact_runner::make_with_claude(&program, owner, &data, &focus, || false)?
+            // The account it opens as (`--as`, else the current one): the transcript's folder
+            // cannot say which account runs it.
+            let accounts: Vec<_> =
+                claude_switch_core::helpers::writer_accounts(&config, None, account).into_iter().cloned().collect();
+            compact_runner::make_with_claude(&program, &accounts, &data, &focus, || false)?
         }
     };
     if !options.open {

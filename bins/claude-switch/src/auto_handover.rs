@@ -213,7 +213,12 @@ struct Making {
     partial: Option<Instant>,
     /// The agent's own rollover note, put on top of the summary.
     note: Option<String>,
+    /// The OpenCode model and why it failed, when Claude wrote this one instead: said and
+    /// recorded once the job ends, never hidden.
+    fell_back: Fallback,
 }
+
+type Fallback = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
 
 /// The automatic handover's writers in order: the chosen OpenCode model, then Claude. A failure
 /// of the first is said in the result's error if Claude fails too, and never hidden: Claude's
@@ -222,6 +227,7 @@ pub(crate) fn write_in_order(
     opencode: Option<Result<String, String>>,
     claude: Option<impl FnOnce() -> Result<String, String>>,
     cancelled: bool,
+    fell_back: impl FnOnce(String),
 ) -> Result<String, String> {
     let first = match opencode {
         Some(Ok(text)) => return Ok(text),
@@ -232,6 +238,7 @@ pub(crate) fn write_in_order(
     match (claude, first) {
         (Some(write), None) => write(),
         (Some(write), Some(why)) => {
+            fell_back(why.clone());
             write().map_err(|e| format!("OpenCode failed ({why}), and Claude failed too ({e})."))
         }
         (None, Some(why)) => Err(format!("OpenCode failed ({why}), and Claude Code's CLI was not found.")),
@@ -2352,7 +2359,13 @@ impl AppState {
                 return self.auto_failed(tab, &session.id, &e);
             }
         };
-        let owner = claude_switch_core::helpers::owner(&self.config, &session.file).clone();
+        // The account the tab runs as writes (a transcript's folder cannot say: linked `projects`).
+        let owners: Vec<_> = claude_switch_core::helpers::writer_accounts(&self.config, Some(&account), &account)
+            .into_iter()
+            .cloned()
+            .collect();
+        let fell_back = Fallback::default();
+        let noted = fell_back.clone();
         let from = self.title_of(&session).to_owned();
         let data_session = session.clone();
         let name = from.clone();
@@ -2375,12 +2388,14 @@ impl AppState {
             let first = opencode.as_ref().map(|(program, model)| {
                 crate::compact_runner::make(&roots, program, model, &data, &focus, || cancel.cancelled())
             });
+            let model = opencode.as_ref().map(|(_, model)| model.clone()).unwrap_or_default();
             write_in_order(
                 first,
                 claude.as_ref().map(|program| {
-                    || crate::compact_runner::make_with_claude(program, &owner, &data, &focus, || cancel.cancelled())
+                    || crate::compact_runner::make_with_claude(program, &owners, &data, &focus, || cancel.cancelled())
                 }),
                 cancel.cancelled(),
+                |why| *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why)),
             )
             .map(|text| Some((text, data.basis())))
         });
@@ -2403,6 +2418,7 @@ impl AppState {
                     held: None,
                     partial: None,
                     note,
+                    fell_back,
                 });
                 self.toast(toast, Instant::now());
             }
@@ -2609,8 +2625,18 @@ impl AppState {
                 return Some((now + look).min(since + hold));
             }
         }
-        let Making { tab, in_place, session, from, account, stamp: sampled, job, note, card, .. } =
+        let Making { tab, in_place, session, from, account, stamp: sampled, job, note, card, fell_back, .. } =
             self.compact.auto.making.take()?;
+        // OpenCode failed and Claude was asked: said, and recorded so the next one goes to
+        // Claude at once instead of waiting on that model again.
+        let fell_back = fell_back.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((model, why)) = fell_back {
+            self.warn(
+                "OpenCode did not write the handover",
+                format!("{model} failed ({why}). Claude wrote it instead; Settings › OpenCode can test it again."),
+            );
+            self.record_helper_run(model, Err(why));
+        }
         if let Some(t) = self.tabs.get_mut(tab) {
             t.handover_card = Some(card);
         }
@@ -2689,6 +2715,7 @@ impl AppState {
             held: None,
             partial: None,
             note: None,
+            fell_back: Default::default(),
         });
     }
 
@@ -2720,6 +2747,7 @@ impl AppState {
             held: None,
             partial: None,
             note: None,
+            fell_back: Default::default(),
         });
     }
 
@@ -4702,16 +4730,22 @@ mod writer_order_tests {
     #[test]
     fn the_chosen_writer_first_then_claude_and_both_failing_stops() {
         let claude = || Ok::<_, String>("by Claude".to_owned());
+        let none = |_: String| {};
+        let mut said = None;
+        let text = write_in_order(Some(Err("timeout".into())), Some(claude), false, |why| said = Some(why));
+        assert_eq!(text.unwrap(), "by Claude");
+        assert_eq!(said.as_deref(), Some("timeout"), "the OpenCode failure is told, never hidden");
         assert_eq!(
-            write_in_order(Some(Ok("by OpenCode".into())), Some(|| unreachable!()), false).unwrap(),
+            write_in_order(Some(Ok("by OpenCode".into())), Some(|| unreachable!()), false, none).unwrap(),
             "by OpenCode"
         );
-        assert_eq!(write_in_order(Some(Err("timeout".into())), Some(claude), false).unwrap(), "by Claude");
-        assert_eq!(write_in_order(None, Some(claude), false).unwrap(), "by Claude", "nothing chosen: Claude");
-        let both = write_in_order(Some(Err("timeout".into())), Some(|| Err("no answer".into())), false).unwrap_err();
+        assert_eq!(write_in_order(Some(Err("timeout".into())), Some(claude), false, none).unwrap(), "by Claude");
+        assert_eq!(write_in_order(None, Some(claude), false, none).unwrap(), "by Claude", "nothing chosen: Claude");
+        let both =
+            write_in_order(Some(Err("timeout".into())), Some(|| Err("no answer".into())), false, none).unwrap_err();
         assert!(both.contains("timeout") && both.contains("no answer"), "{both}");
-        let cancelled = write_in_order(Some(Err("Cancelled".into())), Some(|| unreachable!()), true);
+        let cancelled = write_in_order(Some(Err("Cancelled".into())), Some(|| unreachable!()), true, none);
         assert_eq!(cancelled.unwrap_err(), "Cancelled", "a cancel never falls through to Claude");
-        assert!(write_in_order(Some(Err("x".into())), None::<fn() -> Result<String, String>>, false).is_err());
+        assert!(write_in_order(Some(Err("x".into())), None::<fn() -> Result<String, String>>, false, none).is_err());
     }
 }

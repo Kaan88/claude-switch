@@ -369,7 +369,8 @@ pub fn save(roots: &Roots, config: &Config) -> Result<(), Refusal> {
 pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result<Config, Refusal> {
     let path = roots.config_file();
     let _lock = lock_beside(&path)?;
-    let disk = read_settings(&path)?;
+    let mut disk = read_settings(&path)?;
+    pin_helpers(&mut disk);
     let current = config_value(&parse(roots, disk.clone(), false));
     let before = config_value(baseline);
     let after = config_value(edited);
@@ -410,6 +411,23 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
     Ok(parse(roots, merged, false))
 }
 
+/// Writes the `helpers` record migrated from an older file into it the first time the file is
+/// written, so the migration runs once: later changes (a consent forgotten, a model from another
+/// provider, the file existing at all) never change the user's answers.
+fn pin_helpers(file: &mut Value) {
+    if file["helpers"].is_object() {
+        return;
+    }
+    let compact = crate::compact::Preferences::read(&file["compact"]);
+    let meaning = crate::meaning::Prefs::read(&file["meaning"]);
+    let helpers = crate::helpers::Helpers::read(file, &compact, &meaning).json();
+    if let Some(object) = file.as_object_mut() {
+        object.insert("helpers".into(), helpers);
+    } else {
+        *file = json!({"helpers": helpers});
+    }
+}
+
 fn apply_visual_delta(raw: &mut Value, old: &Value, new: &Value) {
     if old == new {
         return;
@@ -436,6 +454,7 @@ pub fn set_usage(roots: &Roots, enabled: bool) -> Result<(), Refusal> {
     let path = roots.config_file();
     let _lock = lock_beside(&path)?;
     let mut current = read_settings(&path)?;
+    pin_helpers(&mut current);
     current["showUsage"] = json!(enabled);
     write_json(&path, &current)
 }
@@ -449,6 +468,7 @@ pub fn update_compact(
     let _lock = lock_beside(&path)?;
     crate::util::regular_target(&path)?;
     let mut current = read_settings(&path)?;
+    pin_helpers(&mut current);
     let mut compact = crate::compact::Preferences::read(&current["compact"]);
     update(&mut compact)?;
     current["compact"] = compact.json();

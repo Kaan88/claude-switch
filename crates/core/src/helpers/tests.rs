@@ -74,14 +74,66 @@ fn an_existing_opencode_choice_is_kept() {
 }
 
 #[test]
-fn the_owner_account_pays() {
-    let dir = crate::util::testing::TempDir::new("helpers-owner");
+fn the_tab_account_writes_then_the_open_as_account() {
+    let dir = crate::util::testing::TempDir::new("helpers-writer-accounts");
     let roots = dir.roots();
     let config = crate::util::testing::config_with(&roots, &[("work", "Work")]);
-    let work = &config.accounts[1];
-    let file = work.cli_dir.join("projects").join("x").join("s.jsonl");
-    assert_eq!(owner(&config, &file).slug, "work");
-    assert_eq!(owner(&config, Path::new("elsewhere.jsonl")).slug, config.current);
+    // A further account's `projects` links to the first's: its transcripts live under "main",
+    // yet a tab running as "work" writes with "work".
+    let slugs = |v: Vec<&Account>| v.into_iter().map(|a| a.slug.clone()).collect::<Vec<_>>();
+    assert_eq!(slugs(writer_accounts(&config, Some("work"), "work")), ["work"]);
+    // "Hand over to Main": the account at its limit first, then the one it opens as.
+    assert_eq!(slugs(writer_accounts(&config, Some("work"), "main")), ["work", "main"]);
+    assert_eq!(slugs(writer_accounts(&config, None, "work")), ["work"]);
+    assert_eq!(slugs(writer_accounts(&config, Some("gone"), "gone")), std::slice::from_ref(&config.current));
+}
+
+#[test]
+fn the_migration_is_saved_once_and_later_changes_keep_the_answers() {
+    use crate::config;
+    // A fresh install: the welcome's first save must not turn it into an "existing file".
+    let dir = crate::util::testing::TempDir::new("helpers-fresh-save");
+    let roots = dir.roots();
+    let first = config::load(&roots);
+    let mut edited = first.clone();
+    edited.welcome_seen = true;
+    config::save_changes(&roots, &first, &edited).unwrap();
+    let again = config::load(&roots);
+    assert!(!again.helpers.workers && again.helpers.ask_workers(true), "{:?}", again.helpers);
+
+    // An OpenCode user from before: the yes is written once and survives forgetting consents.
+    let dir = crate::util::testing::TempDir::new("helpers-legacy-save");
+    let roots = dir.roots();
+    let file = roots.config_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, r#"{"compact": {"model": "deepseek/flash", "consents": ["deepseek"]}}"#).unwrap();
+    let before = config::load(&roots);
+    assert!(before.helpers.handover);
+    let mut edited = before.clone();
+    edited.show_archived = true;
+    config::save_changes(&roots, &before, &edited).unwrap();
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(on_disk["helpers"]["handover"], true, "written once migrated");
+    config::update_compact(&roots, |p| {
+        p.consents.clear();
+        p.model = "other/model".into();
+        Ok(())
+    })
+    .unwrap();
+    assert!(config::load(&roots).helpers.handover, "the answer stays");
+
+    // Forgetting consents before any other save keeps the answer too.
+    let dir = crate::util::testing::TempDir::new("helpers-legacy-forget");
+    let roots = dir.roots();
+    let file = roots.config_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, r#"{"compact": {"model": "deepseek/flash", "consents": ["deepseek"]}}"#).unwrap();
+    config::update_compact(&roots, |p| {
+        p.consents.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert!(config::load(&roots).helpers.handover);
 }
 
 #[test]

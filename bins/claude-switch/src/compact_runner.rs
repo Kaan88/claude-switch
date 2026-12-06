@@ -178,16 +178,35 @@ pub fn search_request(
 /// user's own plan, and the session's data already lives with it.
 pub fn make_with_claude(
     program: &Path,
-    account: &claude_switch_core::Account,
+    accounts: &[claude_switch_core::Account],
     data: &compact::Handover,
     focus: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
-    data.make(focus, compact::PART_CHARS, |request| {
-        let prompt = format!("{}{request}", claude_switch_core::helpers::CLAUDE_SUMMARIZER);
-        claude_switch_core::naming::ask_claude(program, account, &prompt, &cancelled)
-            .map_err(|e| format!("Claude did not write the summary: {e}"))
+    with_each_account(accounts, &cancelled, |account| {
+        data.make(focus, compact::PART_CHARS, |request| {
+            let prompt = format!("{}{request}", claude_switch_core::helpers::CLAUDE_SUMMARIZER);
+            claude_switch_core::naming::ask_claude(program, account, &prompt, &cancelled)
+                .map_err(|e| format!("Claude did not write the summary on {}: {e}", account.name))
+        })
     })
+}
+
+/// Tries `write` with each account in order until one works; a cancel stops at once.
+pub(crate) fn with_each_account<A>(
+    accounts: &[A],
+    cancelled: impl Fn() -> bool,
+    mut write: impl FnMut(&A) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut why = Vec::new();
+    for account in accounts {
+        match write(account) {
+            Ok(text) => return Ok(text),
+            Err(e) if cancelled() => return Err(e),
+            Err(e) => why.push(e),
+        }
+    }
+    Err(if why.is_empty() { "No account can write the handover.".into() } else { why.join(" ") })
 }
 
 /// Claude Code's program, for the Claude writer.
@@ -209,14 +228,14 @@ pub fn probe_workers(folder: &Path) -> Result<(), String> {
     if !script.is_file() {
         return Err("claude-workers is not installed (workers.mjs not found)".into());
     }
-    let mut cmd = Command::new(node);
+    // The same scrubbed child environment as every other child Switch starts.
+    let mut spec = launch::shell(folder);
+    spec.program = node.clone();
+    spec.place = Place::Detached;
+    spec.args.clear();
+    let mut cmd = crate::run::command_for(&spec, &node);
     cmd.arg(script).arg("list").current_dir(folder);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     let mut child = cmd.spawn().map_err(|_| "Node.js could not be started")?;
     let started = std::time::Instant::now();
     loop {
