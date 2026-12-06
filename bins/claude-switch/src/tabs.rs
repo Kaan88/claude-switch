@@ -80,6 +80,9 @@ pub struct Tab {
     /// The last id `resume_id` held: after `/clear` or `/fork` the new session is not verified
     /// until its transcript exists, and the saved tabs keep this one until then (`rows`).
     pub last_verified: Option<String>,
+    /// The session this tab moved to that was checked for being a copy to another account
+    /// (`account_copy`): checked once.
+    pub copy_checked: Option<String>,
     pub term: Term,
     pub pane: Option<crate::view::Pane>,
     pub attention: crate::attention::TabAttention,
@@ -321,6 +324,7 @@ impl Tabs {
             color,
             resume_id: session.clone(),
             last_verified: None,
+            copy_checked: None,
             session,
             account,
             signing_in: false,

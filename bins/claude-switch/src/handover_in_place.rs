@@ -524,7 +524,9 @@ impl AppState {
             reused: false,
             stage: Stage::Clear,
             since: Instant::now(),
-            delete_original: false,
+            // The original goes to the Recycle Bin once the tab follows the new session (owner,
+            // 2026-12-07: a handover must not leave a duplicate); the dialog's box can keep it.
+            delete_original: true,
             goal: claude_switch_core::goal::handover_goal(text),
             token: token(),
             seen: Seen { progress: Some(card), ..Seen::default() },
@@ -889,6 +891,13 @@ impl AppState {
         self.by_id.get(id).and_then(|&i| crate::auto_handover::stamp(&self.sessions[i].file))
     }
 
+    /// The listed session `id` holds no more conversation than at `stamp`: unchanged, or only
+    /// bookkeeping appended (Claude Code writes a `cost-state` record to the old transcript at
+    /// `/clear`, which made every in-place original "changed" and kept it as a duplicate).
+    pub(crate) fn original_unchanged(&self, id: &str, stamp: crate::auto_handover::Stamp) -> bool {
+        self.by_id.get(id).is_some_and(|&i| crate::auto_handover::covers(&self.sessions[i].file, stamp))
+    }
+
     /// A waiting "Delete the original afterwards" (`DeleteAfter`): done once the tab shows that it
     /// follows the new session and the original is unchanged since the handover finished; kept,
     /// with a notice, when the tab ends or goes on elsewhere first, or after `DELETE_WAIT`.
@@ -928,9 +937,8 @@ impl AppState {
 
     fn finish_delete_after(&mut self, request: DeleteAfter, outcome: Result<(), String>) {
         let DeleteAfter { old, title, stamp, .. } = request;
-        let current = self.original_stamp(&old);
         let result = match outcome {
-            Ok(()) if stamp.is_some() && current != stamp => {
+            Ok(()) if stamp.is_some_and(|stamp| !self.original_unchanged(&old, stamp)) => {
                 crate::delete::Deleted::Kept("the original changed after the handover.".into())
             }
             Ok(()) => self.delete_session(&old),

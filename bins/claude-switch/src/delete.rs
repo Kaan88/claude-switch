@@ -296,6 +296,8 @@ impl AppState {
         let mut shown = false;
         for job in std::mem::take(&mut self.copy_deletes) {
             if copy_written(&job.copy_file, &job.copy) {
+                // The copy is the same session under the other account: its name and pin first.
+                self.carry_to_copy(&job.original, &job.title, &job.copy, &job.copy_file);
                 let result = self.delete_session(&job.original);
                 self.report_delete(now, &job.title, result, Some("The copy is open."));
                 shown = true;

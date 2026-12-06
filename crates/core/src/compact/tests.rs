@@ -2,11 +2,24 @@ use super::*;
 
 #[test]
 fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
-    let prefs = Preferences { auto: AutoHandover::Ask, auto_percent: Some(70), ..Default::default() };
+    let prefs = Preferences { auto: AutoHandover::Ask, auto_point: HardPoint::Percent(70), ..Default::default() };
     assert_eq!(Preferences::read(&prefs.json()), prefs);
     let read = |v: serde_json::Value| Preferences::read(&serde_json::json!({ "auto": v }));
-    assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 96})).auto_percent, None);
-    assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 39})).auto_percent, None);
+    let tokens = HardPoint::Tokens(DEFAULT_TOKENS);
+    assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 96})).auto_point, tokens);
+    assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 9})).auto_point, tokens);
+    // The owner's 25 % set by hand is read, not dropped (2026-12-04, handover-starts.log).
+    assert_eq!(read(serde_json::json!({"mode": "automatic", "percent": 25})).auto_point, HardPoint::Percent(25));
+    assert_eq!(read(serde_json::json!({"percent": null})).auto_point, tokens, "tokens by default");
+    assert_eq!(read(serde_json::json!({"by": "tokens", "tokens": 300_000})).auto_point, HardPoint::Tokens(300_000));
+    assert_eq!(read(serde_json::json!({"by": "tokens", "tokens": 10})).auto_point, tokens);
+    assert_eq!(read(serde_json::json!({"by": "tokens", "percent": 30})).auto_point, tokens);
+    assert_eq!(read(serde_json::json!({"by": "claude", "percent": 30})).auto_point, HardPoint::Claude);
+    for point in [HardPoint::Tokens(400_000), HardPoint::Percent(25), HardPoint::Claude] {
+        let prefs = Preferences { auto_point: point, ..Default::default() };
+        assert_eq!(Preferences::read(&prefs.json()), prefs, "{point:?} kept across saves");
+    }
+    assert_eq!(Preferences::default().auto_point, tokens);
     assert_eq!(read(serde_json::json!({"mode": "automatic"})).auto, AutoHandover::Automatic);
     assert_eq!(read(serde_json::json!({"mode": "always"})).auto, AutoHandover::Off);
     assert_eq!(Preferences::read(&serde_json::json!({})).auto, AutoHandover::Off, "off unless chosen");
@@ -19,30 +32,15 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
     assert_eq!(Preferences::read(&agent.json()), agent);
     let new_tab = Preferences { new_tab: true, ..Default::default() };
     assert_eq!(Preferences::read(&new_tab.json()), new_tab);
-    // The soft point, the quiet spell and the scale notice (owner, 2026-12-01/02).
-    let soft = Preferences {
-        auto_percent: Some(40),
-        auto_soft: Some(30),
-        quiet_minutes: Some(5),
-        scale_told: true,
-        ..Default::default()
-    };
-    assert_eq!(Preferences::read(&soft.json()), soft);
-    assert_eq!((soft.soft_point(), soft.quiet()), (Some(30), std::time::Duration::from_secs(300)));
-    let owner = read(serde_json::json!({"mode": "automatic", "percent": 40, "trigger": "fixed"}));
+    let told = Preferences { auto_point: HardPoint::Percent(40), scale_told: true, ..Default::default() };
+    assert_eq!(Preferences::read(&told.json()), told);
+    let owner = read(serde_json::json!({"mode": "automatic", "percent": 40, "soft": 20, "quietMinutes": 10}));
     assert_eq!(
-        (owner.auto_percent, owner.auto_soft, owner.quiet(), owner.scale_told),
-        (Some(40), None, std::time::Duration::from_secs(180), false),
-        "an old file: no soft point, three minutes, not told"
+        (owner.auto_point, owner.scale_told),
+        (HardPoint::Percent(40), false),
+        "an old file's soft point is gone"
     );
-    assert_eq!(
-        read(serde_json::json!({"percent": 40, "soft": 60})).soft_point(),
-        None,
-        "above the hard point it does not count"
-    );
-    assert_eq!(read(serde_json::json!({"soft": 60})).soft_point(), Some(60), "below Claude Code's own point");
-    assert_eq!(read(serde_json::json!({"soft": 5, "quietMinutes": 0})).auto_soft, None);
-    assert_eq!(read(serde_json::json!({"quietMinutes": 0})).quiet_minutes, None);
+    assert!(owner.json()["auto"].get("soft").is_none());
     let mut prefs = Preferences::default();
     assert!(prefs.focus_text(FocusKind::Default).starts_with("The reader continues this work unattended"));
     prefs.set_focus(FocusKind::NonCode, "  Keep the glossary.\u{7}  ");

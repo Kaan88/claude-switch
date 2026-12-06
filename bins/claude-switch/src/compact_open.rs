@@ -367,10 +367,7 @@ impl AppState {
                 self.carry_goal(&job.parent, &id, job.tab, Some(&job.goal));
             }
             if let Some((name, stamp)) = job.delete {
-                let unchanged = self
-                    .by_id
-                    .get(&job.parent)
-                    .is_some_and(|&i| crate::auto_handover::stamp(&self.sessions[i].file) == Some(stamp));
+                let unchanged = self.original_unchanged(&job.parent, stamp);
                 let result = if unchanged {
                     self.delete_session(&job.parent)
                 } else {

@@ -201,6 +201,29 @@ detects "owner GONE" but does not close the job by itself.
   showed the `/skills` panel, so no input line could be read, and Send anyway said the input was not
   empty. No input line found is now its own case (`NO_INPUT_LINE`): nothing is typed, the draft waits
   and goes once the empty input is back; text on a found input line still refuses as before.
+- **Automatic handover trigger** (owner, 2026-12-01 to 2026-12-05; done 2026-12-07, `fix/handover-dups`):
+  the owner's 25 % was outside the accepted 40 to 95 % and was dropped, so Claude Code's point (380K of
+  the 400K `autoCompactWindow`) decided; the early starts were the soft point (20 % of 1M, "quiet" =
+  nothing typed or written, while subagents ran), seen in handover-starts.log from 200K; the repeats
+  were the dropped-summary retries and the ask re-armed at once. Now "Hand over at" is tokens (default
+  250K) or a percentage (10 to 95) or Claude Code's point (`compact::HardPoint`), the soft point is
+  gone, a re-armed session waits for its context to grow (`auto_hold_until_grown`), and the log names
+  the deciding setting. Agent mode still rolls from 90 % of the point when the agent writes its marker.
+- **Handovers leave duplicate sessions** (owner, 2026-12-05/06; done 2026-12-07): the delete check compared
+  the old transcript's size and time, and Claude Code appends `cost-state` to it at `/clear`, so in-place
+  originals were always kept. The check now ignores bookkeeping (`original_unchanged`), the original goes
+  to the Recycle Bin by default once the tab follows the new session (in place) or its transcript is
+  linked (new tab, also automatic), and the dialog's box is on by default. No "Clean up duplicates"
+  action: the duplicates are stopped; older ones still need deleting by hand.
+- **Switching a session to another account leaves a duplicate** (owner, 2026-12-06; done 2026-12-07,
+  `account_copy.rs`): a tab that goes on in another session owned by another account (`session-owner`),
+  not begun by `/clear`, `/compact`, `/fork` or a branch, and holding the original's last turn, is that
+  session's copy: it takes the name and pin, is linked, and the unchanged original goes to the Recycle
+  Bin. "Open a copy" with delete carries name and pin too. The prompt comes from Claude Code's
+  `session-owner` records (account uuid per transcript); Switch does not answer it for the user.
+- **Summarize for search by meaning in the background** (owner, 2026-12-04; done 2026-12-07): a line in
+  the strip above the session list with progress, elapsed time and Cancel; the outcome is said when it
+  ends; the question dialog's text is shortened so it is not cut.
 
 - **Fable review of `ae42cab3..main`** (owner, 2026-12-04; done 2026-12-06): no serious finding; its 10 findings and the follow-up review's were fixed on `fix/review-1206` and merged (0ba389ee).
 - **Switch works with only the Claude Code CLI; OpenCode and workers are opt-in** (owner, 2026-12-06;
@@ -2102,14 +2125,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **Handovers leave duplicate sessions (in place and manual): stop it, or add a "Clean up duplicates" action that shows what it would delete** (owner, 2026-12-05 and 2026-12-06):
-  - Manual compact and in-place compact leave the old session behind as a duplicate, even with "delete" ticked.
-  - After a handover that continues in the same tab, the old session stays in the session list (and on
-    disk) instead of being deleted or hidden as handed over. Remove it, or mark it as replaced by the new
-    one, the same way a handover to a new tab does; keep the transcript the handover links to readable.
-  - Either stop handovers from leaving duplicates, or make pruning easy: a "Clean up duplicates"
-    action in the session list that shows what it would delete first.
-
 - **Pieces list: versions, the usage endpoint, DeepSeek, and features whose piece is missing** (owner,
   2026-12-06; left from "Workers page and plain names"): one place listing every outside piece Switch
   leans on with found / not found and its version (Claude Code CLI, Claude desktop app, OpenCode,
@@ -2117,56 +2132,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   whose piece is missing staying hidden or saying why. Settings › Workers' "How Switch works" has the short list
   without versions.
 
-- **Switching a session to another account leaves a duplicate** (owner's screenshots, 2026-12-06):
-  the owner moves sessions between accounts on purpose (e.g. when one runs out). Claude Code then
-  asks "This session belongs to another account" and its "Copy to <account> and continue" makes a
-  second session (seen: the Bones conform session and a "## Goal > ..." copy beside it), so the list
-  fills with duplicates. Make the switch one step in Switch: answer that prompt with Copy (or copy
-  the transcript the same way first), then treat the copy as the same session: keep its title,
-  star and pin, hide or archive the original with a link to the copy, and never offer the original
-  again under the old account. Check what changed that made the prompt start appearing.
-
-
-
-
-- **Automatic handover trigger** (owner, 2026-12-01 to 2026-12-05; must not happen), four faults:
-  - **The setting is ignored** (handover-starts.log, 2026-12-04/05):
-    `compact.auto.percent` is 25 in config.json, yet no automatic handover used it. Before 18:07 entries logged
-    50% (500K), at 18:07 40%, and from 18:12 on (around the update to 0.1.16) "Claude Code's point"
-    with a window of 438K or 400K for Opus 5.5 and Fable, whose window is 1M. Find why the setting is
-    not read (or is overridden), why the window is taken as 400K, and log which source decided.
-  - **The same session hands over again and again** (handover-starts.log): `2e3e97cf` handed over
-    automatically three times in about 8 minutes (17:56, 17:59, 18:03 on 2026-12-04), each with the
-    agent's note; `f008e681` showed the handover dialog four times in 4 minutes at the same context
-    (248K). Once a handover has started for a session, do not start or offer another for it; find
-    why the first one was not recorded as done.
-  - **Lower default point** (owner, 2026-12-04): 40% of a 1M window (about 400k tokens) is
-    too late; the owner set 25% (about 250k) by hand. Make the default lower, or let it be set in
-    tokens rather than a percentage, since agents in their own sessions keep the main context small.
-  - **It starts early** (owner, 2026-12-01): it starts well before the 40% threshold and breaks ongoing work. Find what it measures
-    against (the window size it assumes, the `[1m]` and configured-window cases below, the
-    threshold reading) and why it does not wait for the turn and its background work to finish.
-    - Early (setup: `compact.auto = {mode: automatic, percent: 40}`, `continueIn: thisTab`; every source ran `claude-opus-5-5` without `[1m]`, counted as 1M, so the threshold is 400k): about 50 of 56 files were written below 40% of 1M (127k to 533k; only 6 at 400k or
-      more), yet the automatic path cannot fire below 400k and `due()` (:827-834) needs an ended
-      turn. So either these were manual handovers (dialog, plugin skill, `compact_cli`), which the
-      file does not record, or something else starts them. The owner also hands over by hand and
-      those work fine, so the early starts the owner sees are automatic ones: find which path
-      fires below the threshold (another window's reading, a stale usage, `compact_cli`, the
-      plugin's hook), and record in the file or `marks.json` which path made each handover, with
-      the context and window it used. Running work: 5
-      sources went on writing after the file (8142fc20, f7c49508, 38c0b871, ae870ddb twice;
-      ae870ddb's second file was written during a tool call). `due()` takes an `EndTurn` as idle
-      with background shells or agents live, and `BACKGROUND_WAIT` (:33, `wait_for_background`
-      :631) does not give up: after 120 s it pauses with a toast and keeps waiting (corrected
-      2026-12-01). A file written during a tool call cannot come from `due()`, which needs an
-      ended turn with no tool pending: another path made it.
-
-- **Summarize for search by meaning should run in the background** (owner's screenshot,
-  2026-12-04): the "Asking the model..." dialog stays over the window while the summaries are made
-  (OpenCode deepseek-flash here). Run it as a background job with progress in a status line or the
-  panel and its own Cancel, so the dialog can go. Its text is also cut off: it says "Waiting for
-  <model>. The window stays usable; Cancel stops it." (`session_panel.rs:226`) but ends in "Cancel
-  st..." at that width; wrap it or shorten it.
 
 ## Later (the owner's list)
 

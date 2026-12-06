@@ -54,6 +54,8 @@ pub enum Act {
     WithClaude,
     /// Opens or closes the folded list (the id is unused).
     Fold,
+    /// Stops the summaries for search by meaning made in the background (the id is unused).
+    CancelMeaning,
 }
 
 #[derive(Default)]
@@ -267,6 +269,10 @@ impl AppState {
             self.compact.jobs.open = !self.compact.jobs.open;
             return;
         }
+        if act == Act::CancelMeaning {
+            self.meaning.cancel();
+            return;
+        }
         let Some(i) = self.compact.jobs.list.iter().position(|j| j.id == id) else { return };
         match act {
             Act::Review if self.dialog.is_none() => {
@@ -423,8 +429,21 @@ impl AppState {
     }
 }
 
+/// The strip's height: the handovers' rows ([`Jobs::height`]) and the line of summaries for
+/// search by meaning made in the background, if any.
+pub fn strip_height(st: &AppState) -> f32 {
+    let jobs = st.compact.jobs.height();
+    if st.meaning.indexing.is_none() {
+        jobs
+    } else if jobs == 0.0 {
+        ROW_H + 8.0
+    } else {
+        jobs + ROW_H
+    }
+}
+
 /// The strip under the Sessions column's filter chips, `r.w` wide from `r`'s top; nothing (and
-/// no room: [`Jobs::height`] is 0) when there is nothing to show. `anim` turns the spinners.
+/// no room: [`strip_height`] is 0) when there is nothing to show. `anim` turns the spinners.
 /// Returns the rows to keep redrawn while a handover is being written.
 pub fn draw_strip(
     st: &mut AppState,
@@ -433,7 +452,7 @@ pub fn draw_strip(
     now: Instant,
     mut anim: Option<&mut mdshared_ui::anim::Animator>,
 ) -> Option<Rect> {
-    let height = st.compact.jobs.height();
+    let height = strip_height(st);
     if height == 0.0 {
         return None;
     }
@@ -443,6 +462,15 @@ pub fn draw_strip(
     p.fill(Rect::new(strip.x, strip.bottom() - p.px(), strip.w, p.px()), pal.line);
     let mut y = strip.y + 4.0;
     let mut moving: Option<Rect> = None;
+    if let Some(line) = st.meaning.indexing.as_ref().map(|i| (i.line(), now.saturating_duration_since(i.started))) {
+        let row = Rect::new(strip.x + 12.0, y, strip.w - 24.0, ROW_H);
+        let left = small_button(st, p, row, &[("Cancel", Target::HandoverJob(0, Act::CancelMeaning))]);
+        icon(p, &pal, row, Icon::Spin, anim.as_deref_mut(), u64::MAX);
+        let text = format!("{} · {}", line.0, elapsed(line.1));
+        p.text(Face::Ui, 12.0, row.x + 22.0, row.cy(), &text, pal.text, (left - row.x - 30.0).max(0.0));
+        moving = Some(row);
+        y += ROW_H;
+    }
     let jobs = &st.compact.jobs;
     let count = jobs.list.len();
     if count > FOLD_ABOVE {

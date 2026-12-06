@@ -1284,8 +1284,7 @@ failed spawn rolls both back); suggestions do not read it, as two sessions may s
 **Settings → Handovers** holds, in order: **Where it continues** (This tab, the default, or A new
 tab; `compact.continueIn`), **Summary written by**, **Default focus text**, **New chat starts as**
 (new tabs only: a session continued in place keeps its process and agent), then **Hand over
-automatically**, **Roll over at (of context)**, **Earlier, when quiet, from**, **Quiet means** and, read
-only, **Claude Code would compact**. **Default focus text**, **Focus for
+automatically**, **Hand over at** and, read only, **Claude Code would compact**. **Default focus text**, **Focus for
 coordination** and **Focus for non-code work** are the three picked focus texts (see above); each
 is built in until edited, saved as typed (`compact.focus`, at most 4,000 characters, control
 characters dropped), and its **Reset**, an emptied box, or the built-in text itself go back to the
@@ -1567,15 +1566,16 @@ chosen in Settings since is on the new scale and marks itself told. The page sho
 where the point lands for a 1M and a 200K model ("Opus 5.5 400K · Sonnet 4.6
 80K"), and the start log and the notices name it the same way ("40% of Opus 5.5's 1M = 400K").
 
-The soft point, **Earlier, when quiet, from** (`compact.auto.soft`, off by default, 10–90 % of the
-same window, counting only below the hard point), starts the handover earlier, in a quiet spell
-only (owner, 2026-12-01: a live conversation's turn end lasts seconds, and three summaries were
-made and dropped in one evening): the turn has ended, no key was typed in the window and nothing
-was written to the transcript for **Quiet means** (`compact.auto.quietMinutes`, 3 minutes by
-default, 1 to 60). While a sample waits for it, the transcript is read again at each poll even
-if unchanged, since the spell ends by the clock. From the hard point the handover starts at the
-next turn end, quiet or not, as before. The soft point applies to the fixed moment only; the agent
-mode chooses its own. Running jobs hold an automatic handover into a different process (below).
+**Hand over at** (`compact.auto.by` with `compact.auto.tokens` or `compact.auto.percent`; owner,
+2026-12-07) is a token count by default, 250K, capped at 95 % of a smaller model's window; a
+percentage of the model's whole context (10 to 95 %) or Claude Code's own point can be chosen
+instead. An older file's valid percentage is kept; one out of range (an older build dropped the
+owner's 25 % and fell back to Claude Code's point, 380K of a 400K compaction window) is the
+default. Nothing starts before the point: the soft point of 0.1.12 (**Earlier, when quiet,
+from**) is gone, as it started handovers from 200K while subagents still ran. A handover that
+started for a session and was dropped or stopped is not started or offered again until the
+context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
+eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
 
 **Claude Code would compact** shows, for the current account, where Claude Code's own compaction
 would come for the same two models and what in its settings decides it (its compaction window,
@@ -1668,7 +1668,7 @@ An in-place handover can proceed with that uncertainty. A new process starts wit
 **Owner's decision, 2026-12-03.** Once the main agent ends a turn with an eligible
 `ROLLOVER: READY`, Switch starts the in-place handover at that turn end, including when a
 subagent, shell, MCP task, workflow or other asynchronous task is still running. An answer to
-a requested note, the quiet soft point and the fixed hard point follow the same rule. Terminal
+a requested note and the fixed hard point follow the same rule. Terminal
 and JSON tabs send `/clear` to the existing process. The background journal carries the known
 open jobs to the new attachment. Switch still requires a verified source transcript and waits
 while the scan is in progress. It keeps the chosen destination while making the summary.

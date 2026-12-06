@@ -67,7 +67,7 @@ fn generation_runs_behind_and_its_review_opens_by_itself_with_every_choice_kept(
     assert!(d.is_review());
     assert_eq!(d.preview_text(), "## Goal\n\nWritten behind.");
     assert_eq!(d.account_slug(), Some("work"), "the account chosen before is kept");
-    assert!(!d.delete_original, "the delete box is off each time the review opens, as before");
+    assert!(d.delete_original, "the delete box is on each time the review opens");
 }
 
 #[test]
@@ -390,6 +390,25 @@ fn sessions_column_draws_the_strip_between_the_chips_and_the_list() {
     drop(tx0);
     st.cancel_background_handovers();
     let _ = dialog::COMMAND;
+
+    // Summaries for search by meaning run in the background: one line on top, its own Cancel.
+    let mut st = app();
+    let bare = {
+        draw(&mut st, "meaning-none");
+        list_top(&st)
+    };
+    st.meaning.indexing = Some(crate::meaning::Indexing {
+        model: "OpenCode deepseek/deepseek-flash".into(),
+        sessions: 40,
+        requests: 2,
+        answered: Default::default(),
+        started: Instant::now() - Duration::from_secs(75),
+    });
+    let hits = draw(&mut st, "meaning");
+    assert_eq!(list_top(&st), bare + ROW_H + 8.0);
+    let cancel = hits.iter().find(|(_, t)| matches!(t, Target::HandoverJob(_, Act::CancelMeaning))).unwrap().0;
+    assert!(cancel.y >= bare && cancel.bottom() <= list_top(&st) && cancel.right() <= w);
+    st.meaning.indexing = None;
 }
 
 /// Owner, 2026-12-06: a handover OpenCode failed to write offers "Do it with Claude instead" on

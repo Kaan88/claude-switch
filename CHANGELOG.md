@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Automatic handover at 250K tokens by default, never earlier, never twice in a row.** "Hand over at" takes a token count (the default) or a percentage (now from 10 %), so a hand-set 25 % is no longer dropped for Claude Code's point. The "Earlier, when quiet" point is gone: it started handovers while agents still ran. A session whose handover was dropped is not handed over or asked about again until its context has grown.
+- **Handovers leave no duplicate.** The original session goes to the Recycle Bin once the new one is verified, in place and in a new tab, automatic or from the dialog (its box is now on by default). The bookkeeping Claude Code writes to the old transcript at `/clear` no longer counts as a change that keeps it.
+- **Moving a session to another account leaves no duplicate.** When a tab goes on in Claude Code's copy for the other account, the copy takes the original's name and pin, and the original goes to the Recycle Bin. "Open a copy" with delete carries the name and pin too.
+- **Summarize for search by meaning runs in the background**, with its progress and Cancel in the strip above the session list instead of a dialog.
 - Wording: one vocabulary for the handover feature ("Hand over…", "automatic handover"), reminders instead of nudges, and plainer Chat refusals that say whether the message was sent. The goal dialog explains the follow-ups and starts with "Start goal"; "Set goal" and "Edit goal" are in the palette. A new toast says which view new tabs open in. The list modes and grouping button have tooltips and the narrow search toggle reads "Text".
 
 ## 0.1.16 (2026-12-04)

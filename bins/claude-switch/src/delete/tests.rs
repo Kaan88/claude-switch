@@ -284,10 +284,49 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     assert!(!r.st.check_copy_deletes(Instant::now()), "an empty file is not a written copy");
     r.kept();
     put(&copy, &format!("{{\"type\":\"user\",\"sessionId\":\"{NEW}\"}}\n"));
+    let title = r.st.title_of(&original).to_owned();
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.deleted();
     assert!(r.st.copy_deletes.is_empty());
     assert!(copy.is_file(), "the copy is left alone");
+    // The copy is the same session: it keeps the original's name and is its continuation.
+    assert_eq!(r.st.marks.name(NEW), Some(title.as_str()));
+    assert_eq!(r.st.marks.parent(NEW), Some(ID));
+}
+
+/// Review of the 0.1.15 report (owner, 2026-12-05): Claude Code writes a `cost-state` record to
+/// the old transcript at `/clear`, so every in-place original counted as changed and was kept as
+/// a duplicate. Bookkeeping alone is no change; conversation still is.
+#[test]
+fn an_in_place_original_with_only_bookkeeping_appended_at_clear_is_deleted() {
+    let mut r = real("in-place-bookkeeping");
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
+    let mut text = std::fs::read_to_string(&r.transcript).unwrap();
+    text.push_str(
+        "{\"type\":\"cost-state\",\"sessionId\":\"x\"}
+",
+    );
+    put(&r.transcript, &text);
+    r.st.delete_after_in_place(tab, (ID, Some(stamp)), "Old", NEW);
+    r.deleted();
+
+    let mut r = real("in-place-talked");
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: Some("main".into()) };
+    let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
+    r.st.tabs.get_mut(tab).unwrap().resume_id = Some(NEW.into());
+    let mut text = std::fs::read_to_string(&r.transcript).unwrap();
+    text.push_str(
+        "{\"type\":\"user\",\"sessionId\":\"x\",\"message\":{\"role\":\"user\",\"content\":\"more\"}}
+",
+    );
+    put(&r.transcript, &text);
+    r.st.delete_after_in_place(tab, (ID, Some(stamp)), "Old", NEW);
+    r.kept();
+    assert!(r.info().1.contains("changed after the handover"), "{:?}", r.info());
 }
 
 #[test]

@@ -12,6 +12,7 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod account_copy;
 mod actions;
 mod app;
 mod app_draw;

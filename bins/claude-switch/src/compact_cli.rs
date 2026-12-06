@@ -272,7 +272,7 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
 fn log_start(roots: &Roots, config: &claude_switch_core::Config, session: &Session, account: &str, how: &str) {
     let how = if std::env::var_os("CLAUDECODE").is_some() { format!("{how} from Claude Code") } else { how.to_owned() };
     let cli_dir = claude_switch_core::account(config, account).ok().map(|a| a.cli_dir.clone());
-    crate::auto_handover::log_handover(roots, &how, session, cli_dir.as_deref(), config.compact.auto_percent);
+    crate::auto_handover::log_handover(roots, &how, session, cli_dir.as_deref(), config.compact.auto_point);
 }
 
 fn note(dropped: Option<&str>) -> String {

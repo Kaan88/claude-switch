@@ -461,7 +461,8 @@ impl Compact {
             job: None,
             saving: None,
             message: None,
-            delete_original: false,
+            // On by default (owner, 2026-12-07): a handover must not leave a duplicate.
+            delete_original: true,
             more_at: None,
             open_in_at: None,
             generating: false,
@@ -670,7 +671,7 @@ impl Compact {
             .get(self.account)
             .and_then(|(slug, _)| claude_switch_core::account(&st.config, slug).ok())
             .map(|a| a.cli_dir.clone());
-        let set = st.config.compact.auto_percent;
+        let set = st.config.compact.auto_point;
         crate::auto_handover::log_handover(roots, "dialog", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         let roots = roots.clone();
@@ -719,7 +720,7 @@ impl Compact {
             .get(self.account)
             .and_then(|(slug, _)| claude_switch_core::account(&st.config, slug).ok())
             .map(|a| a.cli_dir.clone());
-        let set = st.config.compact.auto_percent;
+        let set = st.config.compact.auto_point;
         crate::auto_handover::log_handover(roots, "dialog, Claude", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
@@ -1240,11 +1241,11 @@ impl Compact {
         })
     }
 
-    /// Shown again: rechecks where it continues, starts with the delete box off as every time
+    /// Shown again: rechecks where it continues, starts with the delete box on as every time
     /// the review opens, and when it opened by itself (`settle_from`) lets keys settle first.
     pub(crate) fn reopened(&mut self, st: &AppState, settle_from: Option<Instant>) {
         self.check_in_place(st);
-        self.delete_original = false;
+        self.delete_original = true;
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
         self.unfocused = settle_from.is_some();

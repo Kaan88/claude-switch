@@ -482,6 +482,7 @@ impl AppState {
         }
         changed |= self.handover_offers_tick(now);
         changed |= self.delete_after_tick(now);
+        changed |= self.adopt_account_copies();
         self.in_place_clear_held_notice(&held) | changed
     }
 
