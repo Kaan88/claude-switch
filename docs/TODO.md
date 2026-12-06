@@ -144,6 +144,24 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Side panel misses background tasks** (owner, 2026-12-04; done on `fix/background-work`): the
+  jobs of a session opened by an in-place handover were started in the session left, and the new
+  transcript held only `result` calls and notifications, so `mcp_tasks` (built from starts alone)
+  was empty. The handover watcher now carries each open MCP task's job, name and start
+  (`MonitorCarry`), and `Reader::mcp_tasks_with` shows them until a notification names their task or
+  job; a worker job only a `mcp__workers__result` call names is shown too, running while its answer
+  says "still running". The end rule: a task without its own start closes as reported 4 hours
+  (`UNSEEN_TASK_MS`) after its last sign of life. Not done: a cross-check against the CLI's own
+  "N background tasks" line (it is on the screen only, not in the transcript).
+- **Goal ignores agents' answers and pauses** (owner, 2026-12-04; done on `fix/background-work`): a
+  report already woke a WAITING goal (a delivery that starts a turn); what paused it was the count in
+  all: every background nudge answered WAITING gave back the count in a row but not the count in
+  all, so long worker runs reached "15 in all" (seen: 10 such nudges in one night's session). Such a
+  nudge, while the work it named still runs, now gives back both, up to `HELD_NUDGES` (24), after
+  which the count in all goes on and the goal still pauses. WAITING while work runs no longer ends
+  in "still waiting after 6 reminders". The nudge names only running tasks, and the tasks without a
+  start in the transcript (above) close by the end rule, so they cannot hold it for ever.
+
 - **Welcome screen on first start** (owner, 2026-12-06; done on `ux/accounts`): `welcome.rs`, shown
   by itself once (`welcomeSeen`; a config from before counts as seen), again from About and the "⋯"
   menu. Step 1: Claude Code's CLI found or the install line to copy, the accounts and whether each is
@@ -2116,22 +2134,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   visibly empty", while the same report says the screen showed no prompt at all and the session
   was neither idle nor working. Tell "no input line found" from "input line not empty", and wait or
   retry instead of stopping.
-
-- **Side panel misses background tasks** (owner's screenshot, 2026-12-04, 0.1.16): the terminal
-  says "8 background tasks still running" (six workers `run` jobs, a background Bash watcher and
-  more), yet the panel shows Tasks 0 and Agents 0 ("Nothing to show yet"), and only Shells 1/1.
-  Seen in a session opened from a handover, where the jobs were started or re-armed after the
-  restart. Pick up MCP workers jobs and every other background task the CLI counts, and show them
-  in Tasks or Agents.
-
-- **Goal ignores agents' answers and pauses** (owner, 2026-12-04, happens constantly): while
-  background agents run, the goal sends its 20-minute "has waited for background work" reminder; the
-  session answers with `GOAL STATUS: WAITING - ...` again and again. When an agent then reports
-  (or answers a message), the goal does not see it as progress, never resumes the work, and later
-  pauses itself (seen: "Goal 0 of 5", "waiting for background tasks to report", then Pause, though
-  the agent had answered). Find why a task notification or agent reply does not clear the waiting
-  state or count as activity, why repeated WAITING ends in a pause rather than a wait for the
-  report, and make the reminder name only tasks that are really still running.
 
 - **MCP servers in Settings** (owner, 2026-12-04): a Settings page to see and edit Claude Code's
   MCP servers for every account at once. Each account keeps its own list (`mcpServers` in each

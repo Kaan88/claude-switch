@@ -1125,7 +1125,16 @@ impl Worker {
                 self.shells.clone_from(&shells);
                 u.shells = Some(shells);
             }
-            let tasks = reader.mcp_tasks();
+            // As for monitors: the open tasks of the session the process left (a handover in
+            // place, `/clear`) are the main conversation's only.
+            let tasks = if self.child.is_none() {
+                reader.mcp_tasks_with(&self.inherited_monitors, now_ms)
+            } else {
+                reader.mcp_tasks()
+            };
+            // A task without its own start ends by time: look again then.
+            let task_expiry = tasks.iter().filter_map(|t| t.expires_ms).min();
+            self.monitor_expiry = self.monitor_expiry.into_iter().chain(task_expiry).min();
             if rebuild || self.mcp_tasks != tasks {
                 self.mcp_tasks.clone_from(&tasks);
                 u.mcp_tasks = Some(tasks);
@@ -1305,6 +1314,7 @@ mod tests {
             end_ms: None,
             summary: None,
             result: None,
+            expires_ms: None,
         };
         let run = WorkflowRun {
             at: ItemId { offset: 2, block: 0 },

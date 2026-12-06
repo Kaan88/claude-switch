@@ -28,6 +28,12 @@ pub const RECORD_WAIT: Duration = Duration::from_secs(60);
 /// handover starts the count in a row again, so without this a goal that is never met would be
 /// handed on for ever.
 pub const TOTAL_FACTOR: u16 = 3;
+/// Background nudges answered WAITING while the work they named still ran, given back to the
+/// count in all as well as to the count in a row (owner, 2026-12-04: a goal of long worker runs
+/// paused at "15 in all" though every nudge was answered). Past this many the count in all goes
+/// on again, so a goal whose work never ends still pauses: with nudges at least 20 minutes apart
+/// this is hours of waiting.
+pub const HELD_NUDGES: u16 = 24;
 
 const NUDGE_HEAD: &str = "Continue toward the goal: ";
 /// The status protocol, as the reminder and the handover's goal section state it. One line: the
@@ -343,6 +349,8 @@ pub struct Goal {
     /// The last reminder was absorbed by Claude Code as a queued message into another turn and
     /// sent again once instead of pausing as lost; cleared when a reminder's own turn is seen.
     requeued: bool,
+    /// Background nudges given back to `total` (see [`HELD_NUDGES`]).
+    held: u16,
     /// The transcript generation `floor`, `sent` and the other offsets were measured in; `None`
     /// until the first look. A rewritten transcript (a new generation) makes them meaningless.
     generation: Option<u64>,
@@ -484,6 +492,7 @@ impl Goal {
             lost: None,
             unsettled: None,
             requeued: false,
+            held: 0,
             generation: None,
         })
     }
@@ -528,6 +537,7 @@ impl Goal {
             lost: None,
             unsettled: None,
             requeued: false,
+            held: 0,
             generation: None,
         })
     }
@@ -597,6 +607,7 @@ impl Goal {
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
+        self.held = 0;
         self.hold = None;
         self.floor = Some(end);
         self.sent = None;
@@ -1189,6 +1200,9 @@ impl Goal {
             }
             Signal::Waiting(reason) => {
                 let previous = self.waiting.take();
+                let mcp: BTreeSet<(&str, u64)> =
+                    f.mcp.iter().copied().filter(|(id, at)| self.holds_mcp(id, *at)).collect();
+                let live = !Self::work(f, &mcp).is_empty();
                 // An ordinary reminder or a background nudge answered WAITING leaves the streak
                 // alone; a timed check never counted in it.
                 if self.sent.take().is_some()
@@ -1196,13 +1210,25 @@ impl Goal {
                     && (self.check_prompt.is_none() || self.check_background)
                 {
                     self.nudges = self.nudges.saturating_sub(1);
+                    // A nudge about work that still runs, answered by waiting for it, is no
+                    // reminder nobody heeded: it leaves the count in all alone too, up to a limit.
+                    if self.check_background && live && self.held < HELD_NUDGES {
+                        self.held += 1;
+                        self.total = self.total.saturating_sub(1);
+                    }
                 }
                 // The reminder has its answer. Only records after it can wake this wait.
                 self.floor = Some(end.saturating_add(1).max(self.floor.unwrap_or(0)));
                 if f.wake.max(f.user_prompt).is_some_and(|at| at > end) {
                     Status::Active
                 } else {
-                    let waiting = Waiting::new(reason, f.wall, f.signal_time, previous);
+                    let mut waiting = Waiting::new(reason, f.wall, f.signal_time, previous);
+                    if live {
+                        // Waiting for work that still runs is no stall: the goal waits for its
+                        // report (the nudges about it go on by their back-off and stay within
+                        // the count in all) instead of pausing after the timed checks.
+                        waiting.count = waiting.count.min(waiting::LIMIT - 1);
+                    }
                     if waiting.count >= waiting::LIMIT {
                         Status::Paused(Paused::StillWaiting)
                     } else {
@@ -2073,7 +2099,7 @@ mod tests {
         );
         assert!(g.matches_reminder(&text));
         g.sent(290, 0);
-        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 1, 2));
+        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 1, 1), "the answered nudge was given back");
         // Its turn ends WAITING again: the next gap is 80 minutes.
         f.nudge_prompt = Some(291);
         f.ended = Some(300);
@@ -2417,6 +2443,108 @@ mod tests {
         assert_eq!(carried.status, Status::Active);
         assert!(Goal::new("edited", S, 221, 0).unwrap().replacing(&g).waiting.is_none());
         assert!(g.pause() && g.waiting.is_none());
+    }
+
+    /// Owner, 2026-12-04: while workers ran for hours the goal nudged, Claude answered WAITING
+    /// each time, and the goal paused ("15 in all") though nothing was left unheeded. Nudges about
+    /// work that still runs, answered WAITING, no longer use up the count in all, up to
+    /// [`HELD_NUDGES`]; after that the count goes on and the goal still pauses.
+    #[test]
+    fn nudges_about_live_work_answered_waiting_wait_for_it_and_a_firm_limit_still_pauses() {
+        let mut now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.idle = true;
+        f.mcp = &[("kjob", 120)];
+        g.step(&f, now);
+        let mut paused_at = None;
+        for round in 1..=60u64 {
+            now += BACKGROUND_NUDGE_MAX;
+            f.signal = None;
+            let end = 200 + round * 100;
+            if g.step(&f, now) != Step::Send {
+                paused_at = Some(round);
+                break;
+            }
+            let text = g.prepare_reminder(30, f.wall, |_| String::new());
+            assert!(g.background_due() && g.matches_reminder(&text));
+            g.sent(end - 9, 0);
+            f.nudge_prompt = Some(end - 9);
+            f.reminder_answer = true;
+            f.ended = Some(end);
+            f.signal = Some(Signal::Waiting("the worker".into()));
+            g.step(&f, now);
+            assert_eq!((g.status.clone(), g.nudges), (Status::Waiting(end), 0), "round {round}");
+            // The next look after its turn starts the next gap (at most two hours).
+            f.signal = None;
+            g.step(&f, now);
+        }
+        let limit = u64::from(f.limit) * u64::from(TOTAL_FACTOR);
+        // The rounds given back, then the count in all to its limit; the next round pauses.
+        assert_eq!(paused_at, Some(u64::from(HELD_NUDGES) + limit + 1), "{:?}", g.status);
+        assert_eq!(g.status, Status::Paused(Paused::Total));
+        // Resume starts both counts again.
+        g.resume(10_000, None);
+        assert_eq!((g.total, g.held), (0, 0));
+    }
+
+    #[test]
+    fn a_nudge_answered_waiting_after_the_work_reported_counts_in_all() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.mcp = &[("kjob", 120)];
+        g.step(&f, now);
+        nudge_round(&mut g, &mut f, 200, now + BACKGROUND_NUDGE_FIRST);
+        // The job reported while the nudge's turn ran: nothing runs when WAITING is said.
+        f.mcp = &[];
+        f.signal = Some(Signal::Waiting("someone".into()));
+        g.step(&f, now + BACKGROUND_NUDGE_FIRST);
+        assert_eq!((g.status.clone(), g.nudges, g.total, g.held), (Status::Waiting(200), 0, 1, 0));
+    }
+
+    #[test]
+    fn waiting_while_work_runs_never_pauses_as_still_waiting() {
+        let mut now = Instant::now();
+        let start = now;
+        let (mut g, mut f) = waiting_goal(now, "CI");
+        for index in 0..8u16 {
+            now += Duration::from_secs(120 * 60);
+            assert_eq!(g.step(at(&mut f, start, now), now), Step::Send, "check {index}");
+            g.prepare_reminder(30, f.wall, |s| s.to_string());
+            let prompt = f.ended.unwrap() + 1;
+            g.sent(prompt, 0);
+            f.nudge_prompt = Some(prompt);
+            f.ended = Some(prompt + 1);
+            f.signal = Some(Signal::Waiting("CI".into()));
+            // Each answer names work that was started since and still runs.
+            f.mcp = &[("kci", 150)];
+            assert_eq!(g.step(at(&mut f, start, now), now), Step::Changed);
+            assert_eq!(g.status, Status::Waiting(prompt + 1), "check {index}");
+            assert!(g.waiting.as_ref().is_some_and(|w| w.count < waiting::LIMIT));
+            // It reported: the timed checks go on.
+            f.mcp = &[];
+            f.signal = None;
+        }
+    }
+
+    /// Owner, 2026-12-04: an agent's report must count as activity and end the WAITING sleep.
+    #[test]
+    fn waiting_then_a_report_wakes_the_goal_and_its_turn_end_lets_the_reminder_go() {
+        let now = Instant::now();
+        let (mut g, mut f) = waiting_goal(now, "the reviewer agent");
+        f.signal = None;
+        assert_eq!(g.step(&f, now), Step::Wait);
+        // The task notification starts a turn of its own (a delivery at 260).
+        f.wake = Some(260);
+        f.ended = None;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.status, Status::Active);
+        f.ended = Some(300);
+        f.nudge_prompt = None;
+        f.reminder_answer = false;
+        assert_eq!(g.step(&f, now), Step::Send, "the work goes on at the report's turn end");
+        assert!(g.prepare_reminder(30, f.wall, |_| String::new()).starts_with(NUDGE_HEAD));
     }
 
     #[test]

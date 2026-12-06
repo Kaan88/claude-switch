@@ -46,7 +46,7 @@ struct Work {
     known_agents: HashSet<String>,
     shells: HashSet<String>,
     monitors: MonitorCarry,
-    mcp: HashSet<String>,
+    mcp: BTreeMap<String, CarriedMcp>,
     /// Workflows and other asynchronous tasks: kind and launching call by task id.
     tasks: HashMap<String, (BackgroundWork, String)>,
 }
@@ -58,6 +58,17 @@ pub struct MonitorCarry {
     open: BTreeMap<String, Monitor>,
     // A return to the launching transcript must not revive a monitor ended in another one.
     ended: BTreeMap<String, (super::ShellStatus, Option<i64>)>,
+    /// Open MCP tasks of the session left, by task id, for the panel and the goal of the session
+    /// that follows: their reports name the task id there, their starts are not in it.
+    mcp: BTreeMap<String, CarriedMcp>,
+}
+
+/// An MCP task started in a session the process left: its job, `server/tool` and start time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedMcp {
+    pub job: String,
+    pub name: String,
+    pub start_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -68,6 +79,10 @@ struct Monitor {
 }
 
 impl MonitorCarry {
+    pub(in crate::transcript) fn mcp(&self) -> &BTreeMap<String, CarriedMcp> {
+        &self.mcp
+    }
+
     /// Rows before the destination transcript has received its first write.
     pub fn unreported_rows(&self, now_ms: i64) -> Vec<super::BackgroundShell> {
         self.rows(now_ms, &super::Background::default()).collect()
@@ -199,6 +214,7 @@ impl BackgroundWatch {
     pub fn carry_at(&self, now_ms: i64) -> BackgroundCarry {
         let mut work = Work { calls: HashMap::new(), ..self.work.clone() };
         work.monitors.open.retain(|_, m| m.expires_ms.is_none_or(|end| end > now_ms));
+        work.monitors.mcp.clone_from(&work.mcp);
         BackgroundCarry(work)
     }
 
@@ -404,8 +420,8 @@ impl Work {
                 }
             }
             Call::Mcp => {
-                if let Some((_, _, id)) = chat::result_text(content).find_map(mcp_start) {
-                    self.mcp.insert(id.into());
+                if let Some((name, job, id)) = chat::result_text(content).find_map(mcp_start) {
+                    self.mcp.insert(id.into(), CarriedMcp { job: job.into(), name: name.into(), start_ms: at });
                 }
             }
             Call::Observe { task, stop, monitor_only } => {

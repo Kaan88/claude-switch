@@ -995,7 +995,8 @@ fn a_waiting_answer_while_a_shell_runs_keeps_the_nudges_going_on_their_schedule(
     idle(&mut f);
     assert!(tick(&mut f, SECOND));
     assert!(matches!(goal(&mut f).status, Status::Waiting(_)));
-    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 1));
+    // The shell still runs: the nudge answered WAITING is given back in all too.
+    assert_eq!((goal(&mut f).nudges, goal(&mut f).total), (0, 0));
     // The line says when the next nudge goes; it goes 40 minutes after that turn, not 20.
     tick(&mut f, SECOND);
     let detail = line(&goal(&mut f), 5, 30, Watch::now(0)).detail;
@@ -1006,7 +1007,7 @@ fn a_waiting_answer_while_a_shell_runs_keeps_the_nudges_going_on_their_schedule(
     let text = nudge_pasted(&mut f);
     assert!(text.contains("a background shell is still running."), "{text}");
     nudge_entered(&mut f, &text);
-    assert_eq!((goal(&mut f).status, goal(&mut f).nudges, goal(&mut f).total), (Status::Active, 1, 2));
+    assert_eq!((goal(&mut f).status, goal(&mut f).nudges, goal(&mut f).total), (Status::Active, 1, 1));
 }
 
 #[test]
@@ -1446,6 +1447,7 @@ fn mcp_task(offset: u64, id: &str) -> claude_switch_core::transcript::McpTask {
         end_ms: None,
         summary: None,
         result: None,
+        expires_ms: None,
     }
 }
 
@@ -1479,6 +1481,28 @@ fn a_long_mcp_job_gets_a_nudge_naming_it_and_a_pause_and_resume_still_wait_for_i
     tick(&mut f, SECOND);
     assert!(f.writes().is_empty());
     assert_eq!(goal(&mut f).hold, Some("waiting for background tasks to report"));
+}
+
+/// Owner, 2026-12-04: the nudge must name only work that still runs. A task that reported, or
+/// one carried over a handover that the end rule closed, is not named.
+#[test]
+fn the_nudge_names_only_tasks_still_running() {
+    let mut f = live();
+    set(&mut f);
+    first_went(&mut f);
+    let mut closed = mcp_task(6, "k-closed-by-rule");
+    closed.status = McpStatus::Reported;
+    let mut done = mcp_task(7, "k-done");
+    done.status = McpStatus::Completed;
+    let mut carried = mcp_task(u64::MAX, "k-carried");
+    carried.expires_ms = Some(i64::MAX);
+    f.tab().pane.as_mut().unwrap().model.mcp_tasks = vec![mcp_task(5, "k-live"), closed, done, carried];
+    tick(&mut f, SECOND);
+    assert!(f.writes().is_empty());
+    tick(&mut f, goal::BACKGROUND_NUDGE_FIRST);
+    let text = nudge_pasted(&mut f);
+    assert!(text.contains("background tasks k-carried and k-live have not reported. Check on it,"), "{text}");
+    assert!(!text.contains("k-closed") && !text.contains("k-done"), "{text}");
 }
 
 #[test]

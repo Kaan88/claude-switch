@@ -25,7 +25,7 @@ mod background;
 mod chat;
 pub use background::{
     BackgroundCarry, BackgroundProgress, BackgroundShell, BackgroundWatch, BackgroundWork, LaunchKind, Launched,
-    McpStatus, McpTask, MonitorCarry, ResultDetails, ShellKind, ShellStatus, is_mcp_start_result,
+    McpStatus, McpTask, MonitorCarry, ResultDetails, ShellKind, ShellStatus, UNSEEN_TASK_MS, is_mcp_start_result,
 };
 mod decode;
 mod denial;
@@ -458,7 +458,14 @@ impl Reader {
     /// The session's background MCP tasks, as far as the transcript records them; as for shells,
     /// one from a replaced turn only while it runs.
     pub fn mcp_tasks(&self) -> Vec<McpTask> {
-        let mut tasks = self.view.background.mcp_tasks();
+        self.mcp_tasks_with(&MonitorCarry::default(), crate::usage::now_ms() as i64)
+    }
+
+    /// As [`Reader::mcp_tasks`], with the open MCP tasks `carry` brings from the session the
+    /// process left, and the worker jobs only a `result` call names; those end at the latest
+    /// [`background::UNSEEN_TASK_MS`] after their last sign of life (`now_ms` decides).
+    pub fn mcp_tasks_with(&self, carry: &MonitorCarry, now_ms: i64) -> Vec<McpTask> {
+        let mut tasks = self.view.background.mcp_tasks_with(carry.mcp(), now_ms);
         tasks.retain(|t| t.status == McpStatus::Running || !self.view.active.hides(t.tool.offset));
         tasks
     }
@@ -931,6 +938,11 @@ impl View {
             && result.state == ToolState::Ok
         {
             self.background.mcp_started(tool, *at, &result.details);
+        }
+        if matches!(name, "mcp__workers__result" | "mcp__workers__cancel")
+            && let Some((_, result)) = self.results.get(tool)
+        {
+            self.background.waited(tool, &result.details, result.state == ToolState::Ok);
         }
     }
 

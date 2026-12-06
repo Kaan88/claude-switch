@@ -327,6 +327,7 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
         end_ms: None,
         summary: None,
         result: None,
+        expires_ms: None,
     }];
     let id = tab(&mut app).id;
     app.set_goal(Instant::now(), id, "Make the benchmarks pass");
