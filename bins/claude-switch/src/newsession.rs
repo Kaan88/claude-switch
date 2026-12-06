@@ -195,7 +195,11 @@ impl NewSession {
         if self.folder_key.as_ref() != Some(&key) {
             let (slug, app) = st.folder_open(cwd, App::Cli);
             self.account = self.accounts.iter().position(|(a, _)| a == slug).unwrap_or(0);
-            self.app = if self.desktop_missing { App::Cli } else { app };
+            // A Desktop default is not applied here: a new session in the desktop app has no
+            // folder, so the folder cannot choose it.
+            if app == App::Cli {
+                self.app = App::Cli;
+            }
             self.remembered = st.marks.folder_default(&key).is_some_and(|(a, _)| a == slug);
             self.folder_key = Some(key);
         }
@@ -213,26 +217,18 @@ impl NewSession {
         let width = card.w - 2.0 * DIALOG_PAD;
 
         let fr = Rect::new(x, card.y + 64.0, width - BROWSE_W - 8.0, 32.0);
-        // The desktop app asks for its own folder: the field is greyed out and not used.
+        // The desktop app asks for its own folder: the field stays usable and Start ignores it.
         let unused = self.folder_unused();
         let label = if unused { "Folder · not used: the desktop app asks for its own" } else { "Folder" };
         p.text(Face::Ui, 12.0, x, fr.y - 9.0, label, pal.muted, width);
-        let browse = Rect::new(fr.right() + 8.0, fr.y, BROWSE_W, 32.0);
-        if unused {
-            mdshared_ui::overlay::draw_dialog_button_disabled(p, &pal, browse, "Browse…", false);
-        } else {
-            d.button(p, browse, "Browse…", false, BROWSE);
-        }
-        let typing = self.focus == FOLDER && !unused;
+        d.button(p, Rect::new(fr.right() + 8.0, fr.y, BROWSE_W, 32.0), "Browse…", false, BROWSE);
+        let typing = self.focus == FOLDER;
         p.frame(fr, 5.0, pal.field, if typing { pal.accent } else { pal.line });
-        let text = if unused { pal.muted } else { pal.text };
-        let colors = FieldColors { text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
+        let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
         let placeholder = "Folder path, or type to filter the list";
         self.field.draw(p, fr.inset(8.0), Face::Ui, 13.0, &colors, placeholder, typing, true);
         self.hit = crate::fieldmouse::hit(p, fr.inset(8.0), 13.0);
-        if !unused {
-            d.hits.push((fr, Target::Dialog(FIELD)));
-        }
+        d.hits.push((fr, Target::Dialog(FIELD)));
         if let Some(error) = self.error.filter(|_| !unused) {
             p.text(Face::Ui, 12.0, x, fr.bottom() + 10.0, error, pal.danger, width);
         }

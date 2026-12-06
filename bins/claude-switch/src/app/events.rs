@@ -543,18 +543,12 @@ impl AppState {
                 self.new_session_folder_picked(&folder);
                 cx.request_redraw_all();
             }
-            Msg::SessionFolderPicked(id, folder) => {
-                match self.gone_folder_then.take() {
-                    // Resuming continues the session there; a copy or a branch starts there.
-                    Some(then @ (crate::dialogs::Pending::Open { .. } | crate::dialogs::Pending::OpenJson { .. })) => {
-                        self.continue_in_folder_then(cx.now(), &id, &folder, then)
-                    }
-                    Some(then) => {
-                        self.gone_folder_choice = Some((id, Some(folder)));
-                        self.run_folder_pending(cx.now(), then);
-                    }
-                    None => self.continue_in_folder(cx.now(), &id, &folder),
-                }
+            Msg::SessionFolderPicked(id, folder, then) => {
+                self.session_folder_picked(cx.now(), id, folder, then);
+                cx.request_redraw_all();
+            }
+            Msg::OpenSettled(intent) => {
+                self.reopen(cx.now(), intent, true);
                 cx.request_redraw_all();
             }
             Msg::BranchWritten(job, written) => {

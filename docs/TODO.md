@@ -142,10 +142,9 @@ detects "owner GONE" but does not close the job by itself.
 ## Completed follow-ups
 
 - **"Not opened: Could not verify that the session is closed in every account"** (done 2026-12-06 on
-  `ux/opening`): before an open, delete or archive the running check (`running::scan_explained`) scans
-  again for about a second while a record cannot be read (Claude Code rewrites its records), and a
-  refusal names the account and the record or process that failed; "Check again" on the refusal runs
-  the same launch once more. The safeguard is unchanged: an incomplete check still refuses.
+  `ux/opening`): a refusal names the account and the record or process that failed; an open refused so is tried
+  again once after the check settles for about a second off the window's thread and without the lock
+  (`running::settle`), then shows "Check again", which runs the same opening from the start. The safeguard is unchanged: an incomplete check still refuses.
 - **Live checks** (done 2026-12-04 on `live-checks`, Claude Code 2.1.335, haiku): `rename_session` sent
   during a turn is answered at once (5 ms; fixture `2.1.335/rename-turn`), so `REPLY_TIME` stands; a
   session at the share root `\\localhost\C$` writes the cwd `\\localhost\C$\` and the folder

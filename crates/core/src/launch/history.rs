@@ -47,25 +47,15 @@ impl Reservation {
 
 pub fn reserve(roots: &Roots, config: &Config, id: &str, account: &str) -> Result<Reservation, Refusal> {
     reserve_with(roots, id, account, || {
-        let (running, gap) = explained(roots, config);
+        let (running, gap) = crate::running::scan_explained(roots, config);
         if let Some(r) = crate::running::find(&running, id) {
             Err(Refusal::AlreadyRunning(r.clone()))
         } else if let Some(gap) = gap {
-            Err(Refusal::Invalid(format!("{UNVERIFIED} {gap} Try again in a moment.")))
+            Err(Refusal::Unverified(gap))
         } else {
             Ok(())
         }
     })
-}
-
-/// The start of the refusal when the running check could not read everything.
-pub const UNVERIFIED: &str = "Could not verify that the session is closed in every account.";
-
-fn explained(roots: &Roots, config: &Config) -> (Vec<crate::Running>, Option<String>) {
-    match crate::running::scan_explained(roots, config) {
-        Ok(running) => (running, None),
-        Err((running, gap)) => (running, Some(gap)),
-    }
 }
 
 fn valid_previous(entry: &Value) -> bool {
@@ -125,7 +115,7 @@ pub fn with_archive_check<T>(
 ) -> Result<T, Refusal> {
     let path = history_file(roots);
     let _lock = lock_beside(&path)?;
-    let (running, gap) = explained(roots, config);
+    let (running, gap) = crate::running::scan_explained(roots, config);
     if let Some(gap) = gap {
         return Err(Refusal::Invalid(format!("The running-session check was incomplete. {gap} Nothing was archived.")));
     }
@@ -152,12 +142,12 @@ pub fn with_delete_check<T>(
 ) -> Result<T, Refusal> {
     let path = history_file(roots);
     let _lock = lock_beside(&path)?;
-    let (running, gap) = explained(roots, config);
+    let (running, gap) = crate::running::scan_explained(roots, config);
     if let Some(r) = crate::running::find(&running, id) {
         return Err(Refusal::AlreadyRunning(r.clone()));
     }
     if let Some(gap) = gap {
-        return Err(Refusal::Invalid(format!("{UNVERIFIED} {gap} Nothing was deleted.")));
+        return Err(Refusal::Invalid(format!("{} Nothing was deleted.", Refusal::Unverified(gap))));
     }
     if read_entries(&path)?.iter().any(|(key, value)| key.eq_ignore_ascii_case(id) && recent(value) == Some(true)) {
         return Err(Refusal::Invalid("This session was opened a moment ago. Nothing was deleted.".into()));
@@ -231,6 +221,20 @@ mod tests {
         put(&dir.join(format!("{}.json", std::process::id())), "{}");
         assert!(!crate::running::scan_checked(&roots, &config).1);
         assert!(reserve(&roots, &config, "id", "main").is_err());
+    }
+
+    #[test]
+    fn a_lasting_gap_refuses_at_once_as_unverified_and_frees_the_lock() {
+        let t = TempDir::new("launch-gap");
+        let roots = t.roots();
+        let config = crate::config::load(&roots);
+        let me = std::process::id();
+        put(&roots.primary_cli_dir().join("sessions").join(format!("{me}.json")), "{");
+        let start = std::time::Instant::now();
+        let refused = reserve(&roots, &config, "00000000-0000-4000-a000-000000000009", "main").err().unwrap();
+        assert!(matches!(&refused, Refusal::Unverified(gap) if gap.contains(&format!("process {me}"))), "{refused}");
+        assert!(start.elapsed() < std::time::Duration::from_millis(900), "one pass, no settling under the lock");
+        drop(lock_beside(&history_file(&roots)).expect("the lock is free again"));
     }
 
     #[test]

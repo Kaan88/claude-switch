@@ -95,22 +95,29 @@ pub fn scan_checked(roots: &Roots, config: &Config) -> (Vec<Running>, bool) {
     (found.into_iter().map(|(running, _)| running).collect(), gap.is_none())
 }
 
-/// How long [`scan_explained`] keeps scanning again while a record cannot be read.
+/// How long [`settle`] keeps scanning again while a record cannot be read.
 const SETTLE: Duration = Duration::from_millis(1200);
 
-/// Like [`scan_checked`], but a scan that could not read everything is repeated for about a second
-/// (Claude Code rewrites its records while it runs), and what still could not be read is named:
-/// `Err` holds the list found and a plain sentence for the user.
-pub fn scan_explained(roots: &Roots, config: &Config) -> Result<Vec<Running>, (Vec<Running>, String)> {
+/// One scan, like [`scan_checked`], with what could not be read named in a plain sentence
+/// (`None` when the scan is complete).
+pub fn scan_explained(roots: &Roots, config: &Config) -> (Vec<Running>, Option<String>) {
+    let (found, gap) = scan_folders(roots, config);
+    (found.into_iter().map(|(running, _)| running).collect(), gap)
+}
+
+/// Scans again for about a second while a record cannot be read (Claude Code rewrites its
+/// records while it runs). True once a scan was complete. It waits, so never call it on the
+/// window's thread or under a lock; the deciding scan is the caller's own, under its lock.
+pub fn settle(roots: &Roots, config: &Config) -> bool {
     let start = std::time::Instant::now();
     loop {
-        let (found, gap) = scan_folders(roots, config);
-        let running: Vec<Running> = found.into_iter().map(|(running, _)| running).collect();
-        match gap {
-            None => return Ok(running),
-            Some(gap) if start.elapsed() >= SETTLE => return Err((running, gap)),
-            Some(_) => std::thread::sleep(Duration::from_millis(150)),
+        if scan_folders(roots, config).1.is_none() {
+            return true;
         }
+        if start.elapsed() >= SETTLE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 
@@ -431,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_unreadable_for_a_while_still_lets_the_explained_scan_finish() {
+    fn a_record_unreadable_for_a_while_settles_and_one_that_stays_bad_is_named() {
         let t = TempDir::new("run-settle");
         let roots = t.roots();
         let config = config_with(&roots, &[("work", "Work")]);
@@ -446,11 +453,12 @@ mod tests {
                 put(&file, &whole);
             })
         };
-        let running = scan_explained(&roots, &config).expect("the second look reads it");
+        assert!(settle(&roots, &config), "a later look reads it");
         writer.join().unwrap();
-        assert_eq!(running.len(), 1);
+        assert_eq!(scan_explained(&roots, &config).0.len(), 1);
         put(&file, "{");
-        let (_, gap) = scan_explained(&roots, &config).unwrap_err();
+        assert!(!settle(&roots, &config));
+        let gap = scan_explained(&roots, &config).1.unwrap();
         assert!(gap.contains(&format!("process {me}")) && gap.contains("could not be read"), "{gap}");
     }
 

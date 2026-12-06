@@ -314,3 +314,69 @@ fn shift_double_click_on_a_session_open_in_a_tab_shows_that_tab_unchanged() {
     assert!(s.toasts.find(|t| t.contains("Already open in a tab")).is_some());
     assert!(s.toasts.find(|t| t.contains("JSON mode")).is_none());
 }
+
+fn gone_folder_app() -> (AppState, crate::testing::Scratch, String) {
+    let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    app.apply_scan(crate::demo::scan(&app.config));
+    let scratch = crate::testing::Scratch::created("gone-folder");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(&roots.home).unwrap();
+    app.source = crate::source::Source::Real(roots);
+    let id = app.sessions[1].id.clone();
+    let i = app.by_id[&id];
+    app.sessions[i].cwd = scratch.join("gone");
+    (app, scratch, id)
+}
+
+#[test]
+fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
+    let (mut app, scratch, id) = gone_folder_app();
+    let original = app.sessions[app.by_id[&id]].clone();
+    let then = || crate::dialogs::Pending::Copy { id: id.clone(), account: "main".into(), delete: false };
+    let mut session = original.clone();
+    assert!(app.folder_gone(&mut session, then()).is_none(), "asks first");
+    assert!(matches!(
+        &app.dialog,
+        Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::FolderGone(_), .. })
+    ));
+    app.dialog = None;
+    let chosen = scratch.join("chosen");
+    std::fs::create_dir_all(&chosen).unwrap();
+    app.gone_folder_choice = Some((id.clone(), Some(chosen.clone())));
+    let mut session = original.clone();
+    assert_eq!(app.folder_gone(&mut session, then()), Some(Some(chosen.clone())));
+    assert_eq!(session.cwd, chosen, "the copy starts there");
+    assert_eq!(app.sessions[app.by_id[&id]].cwd, original.cwd, "the original keeps its folder");
+    assert_eq!(app.marks.folder(&id), None);
+    app.gone_folder_choice = Some((id.clone(), None));
+    let mut session = original.clone();
+    assert_eq!(app.folder_gone(&mut session, then()), Some(None));
+    assert_eq!(session.cwd, app.source.home(), "the home folder is used for the copy, its delete and its default");
+}
+
+#[test]
+fn a_folder_picked_for_another_session_is_dropped() {
+    let (mut app, scratch, id) = gone_folder_app();
+    let before = app.sessions[app.by_id[&id]].cwd.clone();
+    let then = crate::dialogs::Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli };
+    assert_eq!(pending_session(&then), Some(id.as_str()), "the opening keeps its session and account");
+    app.session_folder_picked(Instant::now(), "someone-else".into(), scratch.join("x"), Some(then));
+    assert!(app.gone_folder_choice.is_none() && app.dialog.is_none() && app.info.is_none());
+    assert_eq!(app.sessions[app.by_id[&id]].cwd, before);
+}
+
+#[test]
+fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
+    let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    app.apply_scan(crate::demo::scan(&app.config));
+    let intent = OpenIntent { id: app.sessions[0].id.clone(), account: "work".into(), app: App::Cli, json: false };
+    app.opening = Some((intent.clone(), true));
+    app.refused_unverified(Refusal::Unverified("The record of running process 7 could not be read.".into()));
+    assert_eq!(app.check_again.as_ref(), Some(&intent));
+    assert!(app.info.is_some());
+    app.error("Something else", "x".into());
+    assert!(app.check_again.is_none(), "a new notice ends Check again");
+    // No opening noted: a plain refusal, nothing to run again.
+    app.refused_unverified(Refusal::Unverified("x".into()));
+    assert!(app.check_again.is_none());
+}

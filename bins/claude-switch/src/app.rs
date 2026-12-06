@@ -207,6 +207,7 @@ impl AppState {
             Target::SearchField(field) => self.pick_field(field),
             Target::InfoClose => {
                 self.info = None;
+                self.check_again = None;
                 // The next notice of Claude Code's update, if one waits (`cc_update`).
                 self.cc_info_closed(now);
             }

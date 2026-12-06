@@ -44,7 +44,9 @@ pub enum Msg {
     /// The folder chosen in the New session dialog's folder picker.
     FolderPicked(std::path::PathBuf),
     /// The folder chosen to continue a session in: its id and the folder.
-    SessionFolderPicked(String, std::path::PathBuf),
+    SessionFolderPicked(String, std::path::PathBuf, Option<crate::dialogs::Pending>),
+    /// The running check settled off the window's thread: try this opening again.
+    OpenSettled(crate::actions::OpenIntent),
     ArchiveReportSaved(crate::archive_report::ReportResult),
     ThemeFile(Result<Option<Box<claude_switch_core::config::theme::NamedTheme>>, String>),
     Tray(crate::tray::Event),
@@ -177,12 +179,15 @@ pub struct AppState {
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
     /// A launch refused because the running check could not read everything, for "Check again".
-    pub(crate) check_again: Option<crate::actions::CheckAgain>,
+    pub(crate) check_again: Option<crate::actions::OpenIntent>,
+    /// The opening being started, and whether the running check already settled for it.
+    pub(crate) opening: Option<(crate::actions::OpenIntent, bool)>,
+    /// The session whose opening is being tried again after the running check settled.
+    pub(crate) settled_for: Option<String>,
     /// The folder the user chose for the next opening of this session whose folder is gone:
     /// `None` for the home folder (`actions::folder_gone`).
     pub(crate) gone_folder_choice: Option<(String, Option<std::path::PathBuf>)>,
-    /// The opening waiting for the folder picker after "Choose folder…" for a copy or a branch.
-    pub(crate) gone_folder_then: Option<crate::dialogs::Pending>,
+
     pub tokens: Tokens,
     pub high_contrast: bool,
     pub appearance: Appearance,
@@ -350,7 +355,8 @@ impl AppState {
             desktop_folder_open: None,
             check_again: None,
             gone_folder_choice: None,
-            gone_folder_then: None,
+            opening: None,
+            settled_for: None,
             tokens,
             high_contrast,
             appearance,
@@ -751,14 +757,17 @@ impl AppState {
     }
 
     pub fn error(&mut self, title: &str, text: String) {
+        self.check_again = None;
         self.info = Some(InfoBar::new(Severity::Error, title, text).closable(true));
     }
 
     pub fn note(&mut self, title: &str, text: String) {
+        self.check_again = None;
         self.info = Some(InfoBar::new(Severity::Info, title, text).closable(true));
     }
 
     pub fn warn(&mut self, title: &str, text: String) {
+        self.check_again = None;
         self.info = Some(InfoBar::new(Severity::Warning, title, text).closable(true));
     }
 
