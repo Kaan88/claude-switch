@@ -391,7 +391,7 @@ impl Compact {
         let account = accounts.iter().position(|(slug, _)| slug == account).unwrap_or(0);
         let name = st.title_of(&session).to_owned();
         let suggested_name = names::suggest(&name);
-        let mut new_name = TextField::new();
+        let mut new_name = crate::fieldmouse::undoable();
         new_name.set_text(&suggested_name);
         let session_agent = claude_switch_core::sessions::agent_setting(&session.file);
         let mut this = Self {
@@ -764,6 +764,11 @@ impl Compact {
 
     pub(crate) fn name_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {
         (&mut self.new_name, self.name_hit)
+    }
+
+    /// The new name's box has the keyboard (keys go to it, as in `key`).
+    pub(crate) fn name_has_keys(&self) -> bool {
+        self.name_editable() && self.name_focused && !self.unfocused
     }
 
     pub(crate) fn focus_name(&mut self) {

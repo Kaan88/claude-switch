@@ -168,7 +168,7 @@ impl Matcher {
 
 impl Find {
     pub fn new() -> Find {
-        Find { focused: true, ..Find::default() }
+        Find { focused: true, field: crate::fieldmouse::undoable(), ..Find::default() }
     }
 
     /// Why the regular expression does not compile, while it does not.

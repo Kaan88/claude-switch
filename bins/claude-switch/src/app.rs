@@ -6,7 +6,7 @@ use mdshared_ui::chrome::{TITLE_H, WinButton};
 use mdshared_ui::dropdown::Outcome as DdOutcome;
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::{Button, Cx, KeyPress};
-use mdshared_ui::keys::KeyName;
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::palette::Outcome as PalOutcome;
 use mdshared_ui::splitter::Axis;
 
@@ -338,6 +338,9 @@ impl AppState {
             self.dropdown_outcome(now, o);
             return;
         }
+        if shift_f10(&name, mods) && self.context_key() {
+            return;
+        }
         if let Some((_, menu)) = &mut self.menu {
             match name {
                 KeyName::Up => menu.step(false),
@@ -484,6 +487,26 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// The Menu key or Shift+F10 (toolkit `Event::MenuKey`, 2026-12-06): the context menu of
+    /// what has the keyboard, as a right press there opens it. A single-line field's edit menu
+    /// opens under its text; the focused session row's menu opens under the row. True when a
+    /// menu opened; otherwise the key goes on (a terminal program may use Shift+F10).
+    pub(crate) fn context_key(&mut self) -> bool {
+        if self.menu.is_some() || self.accounts_dd.is_open() || self.palette.is_some() {
+            return false;
+        }
+        if self.field_menu_from_keyboard() {
+            return true;
+        }
+        if self.focus != Focus::List || !self.nothing_over() || self.terminal_shown() || self.tabs.workers_shown() {
+            return false;
+        }
+        let Some(entry) = self.selected.as_deref().and_then(|id| self.entry_of(id)) else { return false };
+        let Some(row) = self.rect_of(Target::Entry(entry)) else { return false };
+        self.row_menu(entry, Rect::new(row.x + 12.0, row.bottom(), 0.0, 0.0));
+        true
     }
 
     fn press(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, clicks: u32) {
@@ -697,4 +720,9 @@ impl AppState {
             dialogs::settings_event(self, o);
         }
     }
+}
+
+/// Shift+F10 with no Ctrl and no Alt: the keyboard's way to a context menu, as the Menu key.
+pub(crate) fn shift_f10(name: &KeyName, mods: Mods) -> bool {
+    *name == KeyName::F(10) && mods.shift && !mods.ctrl && !mods.control && !mods.alt
 }

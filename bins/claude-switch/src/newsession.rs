@@ -163,7 +163,7 @@ fn creatable(path: &Path) -> bool {
 impl NewSession {
     fn new(st: &AppState) -> Self {
         let accounts: Vec<_> = st.config.accounts.iter().map(|a| (a.slug.clone(), a.name.clone())).collect();
-        let mut field = TextField::new();
+        let mut field = crate::fieldmouse::undoable();
         let selected = st.selected_session().map(|s| &s.cwd).filter(|p| !p.as_os_str().is_empty());
         field.set_text(&selected.cloned().unwrap_or_else(|| st.source.home()).to_string_lossy());
         field.select_all();
@@ -501,6 +501,11 @@ impl NewSession {
 
     pub(crate) fn focus_folder(&mut self) {
         self.focus = FOLDER;
+    }
+
+    /// The folder box has the keyboard.
+    pub(crate) fn folder_focused(&self) -> bool {
+        self.focus == FOLDER
     }
 
     /// The folder changed other than by typing (the right-click menu).

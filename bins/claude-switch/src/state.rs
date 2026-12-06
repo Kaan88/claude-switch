@@ -399,7 +399,7 @@ impl AppState {
             sections: Sections::new(400.0, ROW_H),
             collapsed: win_file.collapsed.iter().cloned().collect(),
             selected: None,
-            search: TextField::new(),
+            search: crate::fieldmouse::undoable(),
             conversation_search: Default::default(),
             session_size: Default::default(),
             search_hit: None,

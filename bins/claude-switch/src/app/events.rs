@@ -242,6 +242,16 @@ impl AppState {
                 }
             }
             Event::Key(k) => crate::keytrace::time("handle", || self.key(cx, k)),
+            // The Menu key does what Shift+F10 does (`key`); the palette takes it as that key.
+            Event::MenuKey { .. } => {
+                if let Some(p) = &mut self.palette {
+                    let shift = Mods { shift: true, ..Mods::default() };
+                    let o = crate::fieldmouse::with_gfx(|gfx| p.key_with_menu(&KeyName::F(10), shift, None, gfx));
+                    self.palette_outcome(cx, o);
+                } else if !self.context_key() {
+                    return;
+                }
+            }
             Event::Text(t) => crate::keytrace::time("handle", || {
                 if self.dialog.is_some() {
                     dialogs::text_input(self, &t);

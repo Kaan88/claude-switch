@@ -185,7 +185,7 @@ impl Editor {
             }
             rows.push(Row::text(FIRST + i as u32, *label, String::from(*colour(&mut t, i))));
         }
-        let mut form = Form::new("Edit theme", rows).single_page();
+        let mut form = Form::new("Edit theme", rows).single_page().undo(true);
         for i in 0..LABELS.len() {
             form.show_as_colour(FIRST + i as u32);
         }

@@ -17,7 +17,7 @@ use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::Item;
 use mdshared_ui::settings::{Outcome, Style, Value};
-use mdshared_ui::textfield::ContextAction;
+use mdshared_ui::textarea::MenuAction;
 use std::time::Instant;
 
 const NAV_W: f32 = 146.0;
@@ -563,18 +563,34 @@ impl Settings {
         self.form.cancel_text_pointer();
     }
 
-    /// The edit menu of the text row at `(x, y)`, from its real selection. Secret rows get
-    /// Cut and Copy disabled. `None` off a text row or while a popup is open.
-    pub(crate) fn text_menu(&mut self, x: f32, y: f32) -> Option<Vec<Item<ContextAction>>> {
+    /// The edit menu of the text row at `(x, y)`, from its real selection: Undo and Redo, then
+    /// Cut, Copy, Paste and Select all. Secret rows get Cut, Copy, Undo and Redo disabled.
+    /// `None` off a text row or while a popup is open.
+    pub(crate) fn text_menu(&mut self, x: f32, y: f32) -> Option<Vec<Item<MenuAction>>> {
         self.text_row_at(x, y)?;
-        let items = self.form.context_menu(Some((x, y)))?;
+        let items = self.form.edit_menu(Some((x, y)))?;
         self.rail_focus = false;
         Some(items)
     }
 
+    /// The text row with the keyboard, if one has it.
+    pub(crate) fn focused_text_id(&self) -> Option<u32> {
+        if self.rail_focus || self.peeking() { None } else { self.form.focused_text_id() }
+    }
+
+    /// The Menu key or Shift+F10 in a text row: its edit menu and where it stands (under the
+    /// row's box, at its left edge).
+    pub(crate) fn focused_text_menu(&mut self) -> Option<(Vec<Item<MenuAction>>, (f32, f32))> {
+        let id = self.focused_text_id()?;
+        let i = self.form.rows().iter().position(|row| row.id() == Some(id))?;
+        let rect = self.form.control_rect(i);
+        let items = self.form.edit_menu(None)?;
+        Some((items, (rect.x, rect.bottom())))
+    }
+
     /// A chosen edit menu action, on the row the menu was opened for.
-    pub(crate) fn text_action(&mut self, action: ContextAction) -> SettingsEvent {
-        SettingsEvent::Form(self.form.apply_context_action(action))
+    pub(crate) fn text_action(&mut self, action: MenuAction) -> SettingsEvent {
+        SettingsEvent::Form(self.form.apply_edit_action(action))
     }
 
     pub(in super::super) fn wheel(&mut self, x: f32, y: f32, dy: f32) {
@@ -848,9 +864,15 @@ mod tests {
         // A single click places the caret: nothing to cut or copy.
         settings.pointer_press(x, y, mods, 1, t0, &mut tk, 1.0);
         settings.text_release(x, y, t0, &mut tk);
-        let enabled = |items: Vec<Item<ContextAction>>, action| items.iter().any(|i| i.id == action && i.enabled);
+        let enabled = |items: Vec<Item<MenuAction>>, action| items.iter().any(|i| i.id == action && i.enabled);
         let menu = settings.text_menu(x, y).expect("a menu on a text row");
-        assert!(!enabled(menu, ContextAction::Copy));
+        let ids: Vec<MenuAction> = menu.iter().map(|i| i.id).collect();
+        assert_eq!(&ids[..2], &[MenuAction::Undo, MenuAction::Redo], "the form has undo on");
+        assert!(!enabled(menu.clone(), MenuAction::Undo), "nothing typed");
+        let (keyboard, at) = settings.focused_text_menu().expect("the clicked row has the keyboard");
+        assert_eq!(keyboard.len(), menu.len());
+        assert!(field.contains(at.0, field.cy()) && (at.1 - field.bottom()).abs() < 0.5, "{at:?}");
+        assert!(!enabled(menu, MenuAction::Copy));
 
         // A triple click takes the whole row, which the menu now offers to copy.
         for (k, clicks) in [(1, 2u8), (2, 3)] {
@@ -859,7 +881,7 @@ mod tests {
             settings.text_release(x, y, at, &mut tk);
         }
         let menu = settings.text_menu(x, y).unwrap();
-        assert!(enabled(menu.clone(), ContextAction::Copy) && enabled(menu, ContextAction::Cut));
+        assert!(enabled(menu.clone(), MenuAction::Copy) && enabled(menu, MenuAction::Cut));
 
         // An open dropdown covers the text rows: no I-beam, no edit menu.
         // Enter opens a dropdown choice (a segmented one picks its next option instead).

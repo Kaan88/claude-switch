@@ -767,6 +767,12 @@ impl AppState {
         (chat.enabled && chat.question.visible()).then(|| chat.question.field_parts()).filter(|(_, hit)| hit.is_some())
     }
 
+    /// The answer field of the shown card has the keyboard.
+    pub(crate) fn question_focused(&self) -> bool {
+        let Some(pane) = self.tabs.shown().and_then(|tab| tab.pane.as_ref()) else { return false };
+        self.terminal_shown() && pane.chat.enabled && pane.chat.question.visible() && pane.chat.question.focus
+    }
+
     /// Gives the answer field the keyboard, as a click on it does.
     pub(crate) fn focus_question_field(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
