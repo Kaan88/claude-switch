@@ -267,7 +267,6 @@ fn start_test(st: &mut AppState, name: &str) {
 
 /// `node workers.mjs test <name>`: a short read-only request to the worker (it can use quota).
 fn test_worker(folder: &Path, name: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
-    use std::io::Read;
     let node = crate::compact_runner::native_program("node").ok_or("Node.js is not installed")?;
     let script = folder.join("workers.mjs");
     if !script.is_file() {
@@ -279,35 +278,84 @@ fn test_worker(folder: &Path, name: &str, cancelled: impl Fn() -> bool) -> Resul
     spec.args.clear();
     let mut cmd = crate::run::command_for(&spec, &node);
     cmd.arg(script).arg("test").arg(name).current_dir(folder);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| "Node.js could not be started")?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => {
-                let mut err = String::new();
-                if let Some(mut e) = child.stderr.take() {
-                    let _ = e.by_ref().take(4096).read_to_string(&mut err);
-                }
-                return Err(first_line(&err));
-            }
-            Ok(None) if started.elapsed() < TEST_LIMIT && !cancelled() => {
-                std::thread::sleep(Duration::from_millis(100))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("the worker did not answer in time".into());
-            }
-        }
+    match run_drained(cmd, TEST_LIMIT, cancelled)? {
+        (true, _) => Ok(()),
+        (false, err) => Err(failure(&err)),
     }
 }
 
-/// The reason a test gives, short: its first line.
-fn first_line(err: &str) -> String {
-    let line = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("the test failed");
-    line.chars().take(160).collect()
+/// Runs `cmd` to its end, reading its output all the while (a full pipe would stall it), and
+/// gives whether it succeeded and the first [`KEPT`] bytes of its error output. Killed after
+/// `limit` or when `cancelled`.
+fn run_drained(
+    mut cmd: std::process::Command,
+    limit: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<(bool, String), String> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| "the test could not be started")?;
+    let out = child.stdout.take().map(|r| std::thread::spawn(move || drain(r)));
+    let err = child.stderr.take().map(|r| std::thread::spawn(move || drain(r)));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < limit && !cancelled() => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if let Some(out) = out {
+        let _ = out.join();
+    }
+    let err = err.and_then(|e| e.join().ok()).unwrap_or_default();
+    match status {
+        Some(status) => Ok((status.success(), String::from_utf8_lossy(&err).into_owned())),
+        None => Err("the worker did not answer in time".into()),
+    }
+}
+
+/// How much of the error output is kept to tell why a test failed.
+const KEPT: usize = 4096;
+
+/// Reads `r` to its end, keeping its first [`KEPT`] bytes.
+fn drain(mut r: impl std::io::Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = r.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let room = KEPT.saturating_sub(kept.len());
+        kept.extend_from_slice(&buf[..n.min(room)]);
+    }
+    kept
+}
+
+/// Why a test failed, in fixed words: the worker's own output can carry a key, a token, an
+/// address with a password or the answer of a service, so none of it is shown. Only a known
+/// kind of failure is named.
+fn failure(err: &str) -> String {
+    let err = err.to_ascii_lowercase();
+    let kinds: [(&[&str], &str); 6] = [
+        (&["did not return pong"], "it answered, but not as asked"),
+        (&["unknown worker"], "it is not in workers.json"),
+        (
+            &["401", "403", "unauthorized", "forbidden", "not logged in", "login", "sign in", "authenticat"],
+            "its sign-in was refused",
+        ),
+        (&["429", "rate limit", "quota", "usage limit"], "it hit a usage limit"),
+        (&["timed out", "timeout"], "it timed out"),
+        (&["not installed", "not found", "enoent"], "a program it needs was not found"),
+    ];
+    match kinds.iter().find(|(words, _)| words.iter().any(|w| err.contains(w))) {
+        Some((_, why)) => format!("the test failed: {why}"),
+        None => "the test failed".into(),
+    }
 }
 
 fn refresh(st: &mut AppState) {
@@ -389,10 +437,42 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_test_gives_its_first_line_short() {
-        assert_eq!(first_line("\n  Error: no PONG\nLog: x"), "Error: no PONG");
-        assert_eq!(first_line(""), "the test failed");
-        assert_eq!(first_line(&"x".repeat(500)).len(), 160);
+    fn a_failed_test_names_only_a_known_kind_and_never_echoes_the_output() {
+        assert_eq!(failure(""), "the test failed");
+        assert_eq!(
+            failure(
+                "Error: x answered, but did not return PONG: hi
+Log: C:/x"
+            ),
+            "the test failed: it answered, but not as asked"
+        );
+        assert_eq!(failure("HTTP 401 Unauthorized"), "the test failed: its sign-in was refused");
+        let secret =
+            "Error: request to https://user:hunter2@api.example.com failed, key sk-ABCDEF123456, OPENAI_API_KEY=sk-zzz";
+        let shown = failure(secret);
+        for leak in ["hunter2", "sk-", "example.com", "OPENAI", "https"] {
+            assert!(!shown.contains(leak), "{shown}");
+        }
+        assert_eq!(shown, "the test failed");
+    }
+
+    #[test]
+    fn drain_reads_everything_and_keeps_the_head() {
+        let big = vec![b'x'; 1 << 20];
+        let kept = drain(&big[..]);
+        assert_eq!(kept.len(), KEPT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_test_that_writes_much_to_stderr_ends_without_waiting_for_the_limit() {
+        // About 200 KB on stderr: more than a pipe holds unread.
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/D", "/C", "for /L %i in (1,1,4000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 1>&2"]);
+        let started = Instant::now();
+        let (ok, err) = run_drained(cmd, Duration::from_secs(60), || false).unwrap();
+        assert!(ok && err.len() == KEPT);
+        assert!(started.elapsed() < Duration::from_secs(50));
     }
 
     #[test]
