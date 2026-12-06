@@ -47,15 +47,25 @@ impl Reservation {
 
 pub fn reserve(roots: &Roots, config: &Config, id: &str, account: &str) -> Result<Reservation, Refusal> {
     reserve_with(roots, id, account, || {
-        let (running, complete) = crate::running::scan_checked(roots, config);
+        let (running, gap) = explained(roots, config);
         if let Some(r) = crate::running::find(&running, id) {
             Err(Refusal::AlreadyRunning(r.clone()))
-        } else if !complete {
-            Err(Refusal::Invalid("Could not verify that the session is closed in every account.".into()))
+        } else if let Some(gap) = gap {
+            Err(Refusal::Invalid(format!("{UNVERIFIED} {gap} Try again in a moment.")))
         } else {
             Ok(())
         }
     })
+}
+
+/// The start of the refusal when the running check could not read everything.
+pub const UNVERIFIED: &str = "Could not verify that the session is closed in every account.";
+
+fn explained(roots: &Roots, config: &Config) -> (Vec<crate::Running>, Option<String>) {
+    match crate::running::scan_explained(roots, config) {
+        Ok(running) => (running, None),
+        Err((running, gap)) => (running, Some(gap)),
+    }
 }
 
 fn valid_previous(entry: &Value) -> bool {
@@ -115,9 +125,9 @@ pub fn with_archive_check<T>(
 ) -> Result<T, Refusal> {
     let path = history_file(roots);
     let _lock = lock_beside(&path)?;
-    let (running, complete) = crate::running::scan_checked(roots, config);
-    if !complete {
-        return Err(Refusal::Invalid("The running-session check was incomplete. Nothing was archived.".into()));
+    let (running, gap) = explained(roots, config);
+    if let Some(gap) = gap {
+        return Err(Refusal::Invalid(format!("The running-session check was incomplete. {gap} Nothing was archived.")));
     }
     let mut busy: std::collections::HashSet<_> =
         running.into_iter().map(|r| r.session_id.to_ascii_lowercase()).collect();
@@ -142,14 +152,12 @@ pub fn with_delete_check<T>(
 ) -> Result<T, Refusal> {
     let path = history_file(roots);
     let _lock = lock_beside(&path)?;
-    let (running, complete) = crate::running::scan_checked(roots, config);
+    let (running, gap) = explained(roots, config);
     if let Some(r) = crate::running::find(&running, id) {
         return Err(Refusal::AlreadyRunning(r.clone()));
     }
-    if !complete {
-        return Err(Refusal::Invalid(
-            "Could not verify that the session is closed in every account. Nothing was deleted.".into(),
-        ));
+    if let Some(gap) = gap {
+        return Err(Refusal::Invalid(format!("{UNVERIFIED} {gap} Nothing was deleted.")));
     }
     if read_entries(&path)?.iter().any(|(key, value)| key.eq_ignore_ascii_case(id) && recent(value) == Some(true)) {
         return Err(Refusal::Invalid("This session was opened a moment ago. Nothing was deleted.".into()));

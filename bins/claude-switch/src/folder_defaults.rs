@@ -23,6 +23,7 @@ pub struct Editor {
     account: usize,
     app: App,
     saved: bool,
+    desktop_missing: bool,
 }
 
 impl AppState {
@@ -57,6 +58,7 @@ impl AppState {
             accounts,
             account,
             app,
+            desktop_missing: self.desktop_missing(),
         })));
     }
 }
@@ -81,10 +83,16 @@ pub fn draw_details(st: &mut AppState, p: &mut Painter, x: f32, y: f32, w: f32, 
     y + 47.0
 }
 
-pub fn draw_app(d: &mut Draw<'_>, p: &mut Painter, r: Rect, app: App) {
+/// CLI and Desktop; Desktop greyed out, and not pressable, when `desktop_missing`.
+pub fn draw_app(d: &mut Draw<'_>, p: &mut Painter, r: Rect, app: App, desktop_missing: bool) {
     let half = (r.w - 8.0) / 2.0;
     d.button(p, Rect::new(r.x, r.y, half, r.h), "CLI", app == App::Cli, CLI);
-    d.button(p, Rect::new(r.x + half + 8.0, r.y, half, r.h), "Desktop", app == App::Desktop, DESKTOP);
+    let desktop = Rect::new(r.x + half + 8.0, r.y, half, r.h);
+    if desktop_missing {
+        mdshared_ui::overlay::draw_dialog_button_disabled(p, &d.pal, desktop, "Desktop · not installed", false);
+    } else {
+        d.button(p, desktop, "Desktop", app == App::Desktop, DESKTOP);
+    }
 }
 
 impl Editor {
@@ -107,7 +115,7 @@ impl Editor {
             d.button(p, Rect::new(r.right() - 36.0, r.y + 2.0, 34.0, 28.0), "›", false, NEXT);
         }
         p.text(Face::Ui, 12.0, x, y + 135.0, "App", d.pal.muted, 74.0);
-        draw_app(d, p, Rect::new(x + 77.0, y + 119.0, w - 77.0, 32.0), self.app);
+        draw_app(d, p, Rect::new(x + 77.0, y + 119.0, w - 77.0, 32.0), self.app, self.desktop_missing);
         p.text(Face::Ui, 12.0, x, y + 175.0, "Opening or starting a session updates this default.", d.pal.muted, w);
         let mut buttons = vec![("Save", true, OK), ("Cancel", false, CANCEL)];
         if self.saved {
@@ -131,7 +139,7 @@ impl Editor {
             PREVIOUS if n > 1 => self.account = (self.account + n - 1) % n,
             NEXT if n > 1 => self.account = (self.account + 1) % n,
             CLI => self.app = App::Cli,
-            DESKTOP => self.app = App::Desktop,
+            DESKTOP if !self.desktop_missing => self.app = App::Desktop,
             _ => {}
         }
     }

@@ -8,7 +8,7 @@ use crate::util::write_json;
 #[cfg(windows)]
 mod desktop;
 mod history;
-pub use history::{Reservation, record_verified_owner, reserve, with_archive_check, with_delete_check};
+pub use history::{Reservation, UNVERIFIED, record_verified_owner, reserve, with_archive_check, with_delete_check};
 #[cfg(test)]
 mod tests;
 use crate::{Account, App, Config, Launch, Place, Refusal, Roots, Running, Session, account as find_account};
@@ -437,6 +437,25 @@ pub fn open_desktop(config: &Config, account: &str) -> Result<Launch, Refusal> {
         let _ = account;
         Err(Refusal::NoDesktopApp)
     }
+}
+
+static DESKTOP_FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether the Claude desktop app is installed, once [`detect_desktop`] has looked; `None` before.
+/// An installation found but not verified counts as installed: opening it says why it refused.
+pub fn desktop_installed() -> Option<bool> {
+    DESKTOP_FOUND.get().copied()
+}
+
+/// Looks for the desktop app once per run (it verifies the signature, so not on the window's
+/// thread) and gives the answer.
+pub fn detect_desktop() -> bool {
+    *DESKTOP_FOUND.get_or_init(|| {
+        #[cfg(windows)]
+        return !matches!(desktop::guard_desktop_exe(), Err(Refusal::NoDesktopApp));
+        #[cfg(not(windows))]
+        false
+    })
 }
 
 /// The first of `names` found in a folder of `path` (a `PATH`-style list).

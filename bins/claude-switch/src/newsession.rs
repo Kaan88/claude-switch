@@ -58,6 +58,10 @@ pub struct NewSession {
     /// (`AppState::open_json`'s path; owner, 2026-12-03). Off each time the dialog opens, never
     /// saved, and for the CLI only.
     json: bool,
+    /// The desktop app is not installed: Desktop is greyed out.
+    desktop_missing: bool,
+    /// The account was chosen by the folder's remembered default (not by the user here).
+    remembered: bool,
 }
 
 impl AppState {
@@ -174,6 +178,8 @@ impl NewSession {
             create: None,
             json_offered: st.config.chat.engine() == ChatEngine::Terminal,
             json: false,
+            desktop_missing: st.desktop_missing(),
+            remembered: false,
         };
         picker.sync_defaults(st);
         picker
@@ -189,7 +195,8 @@ impl NewSession {
         if self.folder_key.as_ref() != Some(&key) {
             let (slug, app) = st.folder_open(cwd, App::Cli);
             self.account = self.accounts.iter().position(|(a, _)| a == slug).unwrap_or(0);
-            self.app = app;
+            self.app = if self.desktop_missing { App::Cli } else { app };
+            self.remembered = st.marks.folder_default(&key).is_some_and(|(a, _)| a == slug);
             self.folder_key = Some(key);
         }
     }
@@ -206,16 +213,27 @@ impl NewSession {
         let width = card.w - 2.0 * DIALOG_PAD;
 
         let fr = Rect::new(x, card.y + 64.0, width - BROWSE_W - 8.0, 32.0);
-        p.text(Face::Ui, 12.0, x, fr.y - 9.0, "Folder", pal.muted, width);
-        d.button(p, Rect::new(fr.right() + 8.0, fr.y, BROWSE_W, 32.0), "Browse…", false, BROWSE);
-        let typing = self.focus == FOLDER;
+        // The desktop app asks for its own folder: the field is greyed out and not used.
+        let unused = self.folder_unused();
+        let label = if unused { "Folder · not used: the desktop app asks for its own" } else { "Folder" };
+        p.text(Face::Ui, 12.0, x, fr.y - 9.0, label, pal.muted, width);
+        let browse = Rect::new(fr.right() + 8.0, fr.y, BROWSE_W, 32.0);
+        if unused {
+            mdshared_ui::overlay::draw_dialog_button_disabled(p, &pal, browse, "Browse…", false);
+        } else {
+            d.button(p, browse, "Browse…", false, BROWSE);
+        }
+        let typing = self.focus == FOLDER && !unused;
         p.frame(fr, 5.0, pal.field, if typing { pal.accent } else { pal.line });
-        let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
+        let text = if unused { pal.muted } else { pal.text };
+        let colors = FieldColors { text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
         let placeholder = "Folder path, or type to filter the list";
         self.field.draw(p, fr.inset(8.0), Face::Ui, 13.0, &colors, placeholder, typing, true);
         self.hit = crate::fieldmouse::hit(p, fr.inset(8.0), 13.0);
-        d.hits.push((fr, Target::Dialog(FIELD)));
-        if let Some(error) = self.error {
+        if !unused {
+            d.hits.push((fr, Target::Dialog(FIELD)));
+        }
+        if let Some(error) = self.error.filter(|_| !unused) {
             p.text(Face::Ui, 12.0, x, fr.bottom() + 10.0, error, pal.danger, width);
         }
 
@@ -240,7 +258,13 @@ impl NewSession {
         p.frame(r, 5.0, pal.field, if self.focus == ACCOUNT { pal.accent } else { pal.line });
         if let Some((_, name)) = self.accounts.get(self.account) {
             let inset = if self.accounts.len() > 1 { 44.0 } else { 8.0 };
-            p.text(Face::Ui, 13.0, r.x + inset, r.cy(), name, pal.text, r.w - 2.0 * inset);
+            let room = r.w - 2.0 * inset;
+            p.text(Face::Ui, 13.0, r.x + inset, r.cy(), name, pal.text, room);
+            if self.remembered {
+                let nx = r.x + inset + p.measure(Face::Ui, 13.0, name).min(room);
+                let note = " · remembered for this folder";
+                p.text(Face::Ui, 12.0, nx, r.cy(), note, pal.muted, (r.x + inset + room - nx).max(0.0));
+            }
         }
         if self.accounts.len() > 1 {
             d.button(p, Rect::new(r.x + 2.0, y + 2.0, 34.0, 28.0), "‹", false, PREVIOUS);
@@ -248,7 +272,7 @@ impl NewSession {
         }
         p.text(Face::Ui, 12.0, x, y + 58.0, "App", pal.muted, 67.0);
         let r = Rect::new(x + 70.0, y + 42.0, width - 70.0, 32.0);
-        draw_app(d, p, r, self.app);
+        draw_app(d, p, r, self.app, self.desktop_missing);
         if self.focus == APP {
             mdshared_ui::focus::draw_ring(p, &pal, r, 5.0);
         }
@@ -262,6 +286,11 @@ impl NewSession {
             let row = Rect::new(x, footer.y + (DIALOG_FOOTER - 32.0) / 2.0, (start - 24.0 - x).max(0.0), 32.0);
             self.draw_json_box(d, p, row);
         }
+    }
+
+    /// Desktop is chosen: it asks for its own folder, so the field is not used.
+    fn folder_unused(&self) -> bool {
+        !self.opencode && self.app == App::Desktop
     }
 
     /// The tick can be changed: offered, and the app is the CLI (JSON mode is Claude Code's CLI).
@@ -299,6 +328,7 @@ impl NewSession {
         let n = self.accounts.len();
         if n > 1 {
             self.account = (self.account + if forward { 1 } else { n - 1 }) % n;
+            self.remembered = false;
         }
     }
 
@@ -306,6 +336,13 @@ impl NewSession {
         self.sync_defaults(st);
         match id {
             CANCEL => return false,
+            OK if self.folder_unused() => {
+                // Nothing is checked or created: the desktop app chooses the folder.
+                if let Some((slug, _)) = self.accounts.get(self.account) {
+                    st.new_session_now(now, App::Desktop, slug, &st.source.home(), false);
+                }
+                return false;
+            }
             OK => {
                 let text = PathBuf::from(self.field.text().trim());
                 if self.create.as_ref() == Some(&text) && !st.source.is_demo() {
@@ -356,7 +393,7 @@ impl NewSession {
             }
             CLI | DESKTOP => {
                 self.focus = APP;
-                self.app = if id == CLI { App::Cli } else { App::Desktop };
+                self.app = if id == CLI || self.desktop_missing { App::Cli } else { App::Desktop };
             }
             JSON_BOX if self.json_enabled() => {
                 self.focus = JSON;
@@ -418,7 +455,7 @@ impl NewSession {
             KeyName::Left | KeyName::Up if self.focus == ACCOUNT => self.step_account(false),
             KeyName::Right | KeyName::Down if self.focus == ACCOUNT => self.step_account(true),
             KeyName::Left | KeyName::Up if self.focus == APP => self.app = App::Cli,
-            KeyName::Right | KeyName::Down if self.focus == APP => self.app = App::Desktop,
+            KeyName::Right | KeyName::Down if self.focus == APP && !self.desktop_missing => self.app = App::Desktop,
             KeyName::Space if self.focus == JSON && self.json_enabled() => self.json = !self.json,
             KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown if listing => {
                 if self.list.step(key) {

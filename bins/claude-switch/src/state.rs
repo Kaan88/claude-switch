@@ -176,6 +176,13 @@ pub struct AppState {
     pub config_damaged: bool,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
+    /// A launch refused because the running check could not read everything, for "Check again".
+    pub(crate) check_again: Option<crate::actions::CheckAgain>,
+    /// The folder the user chose for the next opening of this session whose folder is gone:
+    /// `None` for the home folder (`actions::folder_gone`).
+    pub(crate) gone_folder_choice: Option<(String, Option<std::path::PathBuf>)>,
+    /// The opening waiting for the folder picker after "Choose folder…" for a copy or a branch.
+    pub(crate) gone_folder_then: Option<crate::dialogs::Pending>,
     pub tokens: Tokens,
     pub high_contrast: bool,
     pub appearance: Appearance,
@@ -317,6 +324,10 @@ impl AppState {
         let (config, config_damaged) = source.load_config();
         // Changes made in one account since the app last ran (a /model there) reach the others.
         let _ = source.settings_sync(&config);
+        if !source.is_demo() {
+            // Once per run, off the window's thread: Desktop is greyed out when it is not installed.
+            std::thread::spawn(claude_switch_core::launch::detect_desktop);
+        }
         let usage = crate::usage::Usage::new(&source);
         let usage_warnings = crate::usage_warnings::Warnings::new(&source);
         let marks = match &source {
@@ -337,6 +348,9 @@ impl AppState {
             config_damaged,
             desktop_job: None,
             desktop_folder_open: None,
+            check_again: None,
+            gone_folder_choice: None,
+            gone_folder_then: None,
             tokens,
             high_contrast,
             appearance,
@@ -725,6 +739,11 @@ impl AppState {
             return None;
         }
         claude_switch_core::running::find(&self.running, id)
+    }
+
+    /// The Claude desktop app was looked for and is not installed: Desktop is offered greyed out.
+    pub(crate) fn desktop_missing(&self) -> bool {
+        !self.source.is_demo() && claude_switch_core::launch::desktop_installed() == Some(false)
     }
 
     pub fn toast(&mut self, text: String, now: Instant) {

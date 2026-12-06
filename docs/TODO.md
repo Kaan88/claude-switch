@@ -141,6 +141,11 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **"Not opened: Could not verify that the session is closed in every account"** (done 2026-12-06 on
+  `ux/opening`): before an open, delete or archive the running check (`running::scan_explained`) scans
+  again for about a second while a record cannot be read (Claude Code rewrites its records), and a
+  refusal names the account and the record or process that failed; "Check again" on the refusal runs
+  the same launch once more. The safeguard is unchanged: an incomplete check still refuses.
 - **Live checks** (done 2026-12-04 on `live-checks`, Claude Code 2.1.335, haiku): `rename_session` sent
   during a turn is answered at once (5 ms; fixture `2.1.335/rename-turn`), so `REPLY_TIME` stands; a
   session at the share root `\\localhost\C$` writes the cwd `\\localhost\C$\` and the folder
@@ -2006,13 +2011,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
-- **"Not opened: Could not verify that the session is closed in every account" keeps coming back**
-  (owner, 2026-12-06), also when opening in the same account. Before an open, `running::scan_folders`
-  reads every live process's `sessions/<pid>.json` in every account; one unreadable record makes the
-  scan incomplete and `launch/history.rs` refuses. Seen: a record read half-written while Claude Code
-  rewrote it (`statusUpdatedAt`); the retry gives up after 3 x 40 ms, so with several busy sessions
-  this is likely the cause (not proven; `record_pid_state` returning None is the other road). Fix:
-  retry for about a second, scan once more before refusing, and name the record that failed.
 - **Slash commands such as `/mcp` do nothing in Chat** (owner, 2026-12-06): they are shown as text
   instead of working as they do in the terminal.
 - **Manual compact and in-place compact leave the old session behind as a duplicate** (owner,

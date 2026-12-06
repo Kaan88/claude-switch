@@ -16,6 +16,18 @@ use crate::archive::{
 use crate::dialogs::{self, Dialog, Pending};
 use crate::state::{AppState, Focus, MenuKind, Msg};
 
+/// [`crate::state::Target::Info`] id of "Check again" after an incomplete running check.
+pub const CHECK_AGAIN: u32 = 0x4700_0100;
+
+/// A refused launch, kept so "Check again" can run it once more.
+pub(crate) struct CheckAgain {
+    launch: Launch,
+    note: Option<(String, String)>,
+    account: Option<String>,
+    done: String,
+    folder: Option<(PathBuf, App)>,
+}
+
 pub const NEW_SESSION: u32 = 1;
 pub const NEW_DESKTOP: u32 = 2;
 pub const REFRESH: u32 = 3;
@@ -361,7 +373,7 @@ impl AppState {
             let id = OPEN_AS_BASE + k as u32 * 2;
             items.push(Item::new(0, a.name.clone()).heading());
             items.push(Item::new(id, "CLI").into());
-            items.push(Item::new(id + 1, "Desktop").into());
+            items.push(desktop_item(Item::new(id + 1, "Desktop"), self.desktop_missing()).into());
         }
         if items.is_empty() {
             items.push(Item::new(0, "There is no other account").enabled(false).into());
@@ -436,6 +448,11 @@ impl AppState {
         if self.focus_tab_of(now, id) {
             return;
         }
+        let mut session = session;
+        let then = Pending::OpenJson { id: id.to_string(), account: account.to_string() };
+        if self.folder_gone(&mut session, then) {
+            return;
+        }
         let refused = self.json_once_refused();
         let launch = match self.prepare_resume(&session, account, App::Cli) {
             Err(r @ Refusal::AlreadyRunning(_)) => return self.warn("Already open", r.to_string()),
@@ -496,6 +513,12 @@ impl AppState {
             self.warn("Already open", text);
             return;
         }
+        let mut session = session;
+        if app == App::Cli
+            && self.folder_gone(&mut session, Pending::Open { id: id.to_string(), account: account.clone(), app })
+        {
+            return;
+        }
         match self.resume_warning(&session, &account, app) {
             Some((title, text)) => {
                 let then = Pending::Open { id: id.to_string(), account, app };
@@ -531,7 +554,11 @@ impl AppState {
     /// Opens a copy; with `delete`, the original is deleted once the copy's transcript is written.
     pub fn copy_now_then(&mut self, now: Instant, id: &str, account: &str, delete: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
-        let session = self.sessions[i].clone();
+        let mut session = self.sessions[i].clone();
+        let then = Pending::Copy { id: id.to_string(), account: account.to_string(), delete };
+        if self.folder_gone(&mut session, then) {
+            return;
+        }
         let copy_id = match crate::compact_open::session_id() {
             Ok(id) => id,
             Err(e) => return self.error("Not opened", e),
@@ -572,7 +599,7 @@ impl AppState {
             Ok(plan) => plan,
             Err(why) => return self.error("Not branched", why.into()),
         };
-        let Some(session) = self.by_id.get(&id).map(|&i| self.sessions[i].clone()) else {
+        let Some(mut session) = self.by_id.get(&id).map(|&i| self.sessions[i].clone()) else {
             return self
                 .error("Not branched", "The session is not in the Sessions list yet. Try again in a moment.".into());
         };
@@ -583,6 +610,9 @@ impl AppState {
                 "Not branched",
                 "The Sessions list has another transcript file for this session than the one Chat reads.".into(),
             );
+        }
+        if self.folder_gone(&mut session, Pending::Branch { id: id.clone(), tab, item }) {
+            return;
         }
         let new_id = match crate::compact_open::session_id() {
             Ok(id) => id,
@@ -668,6 +698,15 @@ impl AppState {
         true
     }
 
+    /// "Check again" on a refusal from an incomplete running check: the same launch once more.
+    pub(crate) fn check_again(&mut self, now: Instant) {
+        self.info = None;
+        let Some(c) = self.check_again.take() else { return };
+        let note = c.note.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+        let folder = c.folder.as_ref().map(|(p, app)| (p.as_path(), *app));
+        self.start_with_result(now, &c.launch, note, c.account.as_deref(), c.done, folder);
+    }
+
     /// Runs a launch; on success notes it and says so. A launch that needs a terminal opens a
     /// tab of the window when the setting says so (the demo starts nothing either way).
     /// `account` gives the tab its colour.
@@ -701,7 +740,23 @@ impl AppState {
         let (started, history) = match self.start_launch(l, note, account, in_tab) {
             Ok(outcome) => outcome,
             Err(r) => {
-                self.error("Not opened", r.to_string());
+                let text = r.to_string();
+                if text.starts_with(claude_switch_core::launch::UNVERIFIED) {
+                    self.check_again = Some(CheckAgain {
+                        launch: l.clone(),
+                        note: note.map(|(a, b)| (a.to_owned(), b.to_owned())),
+                        account: account.map(str::to_owned),
+                        done,
+                        folder: folder.map(|(p, app)| (p.to_owned(), app)),
+                    });
+                    self.info = Some(
+                        mdshared_ui::infobar::InfoBar::new(mdshared_ui::infobar::Severity::Error, "Not opened", text)
+                            .closable(true)
+                            .action(CHECK_AGAIN, "Check again"),
+                    );
+                } else {
+                    self.error("Not opened", text);
+                }
                 return false;
             }
         };
@@ -812,7 +867,14 @@ impl AppState {
                 let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into());
                 let where_ = crate::folder_defaults::app_label(app);
                 let name = self.account_name(account);
-                let done = format!("Started a new session in {folder} as {name} in {where_}");
+                let desktop = app == App::Desktop;
+                let done = if desktop {
+                    format!("Opened Desktop as {name}")
+                } else {
+                    format!("Started a new session in {folder} as {name} in {where_}")
+                };
+                // The desktop app asks for its own folder: nothing is remembered for `cwd`.
+                let at = (!desktop).then_some((cwd, app));
                 let started = if json {
                     let refused = self.json_once_refused();
                     let done = match refused {
@@ -820,12 +882,12 @@ impl AppState {
                         Some(why) => format!("{done} (not in JSON mode: {why})"),
                     };
                     self.start_json_once(now, refused, |st| {
-                        st.start_with_result(now, &l, None, Some(account), done, Some((cwd, app)))
+                        st.start_with_result(now, &l, None, Some(account), done, at)
                     })
                 } else {
-                    self.start_with_result(now, &l, None, Some(account), done, Some((cwd, app)))
+                    self.start_with_result(now, &l, None, Some(account), done, at)
                 };
-                if started {
+                if started && !desktop {
                     self.remember_folder_open(cwd, account, app);
                 }
             }
@@ -918,7 +980,7 @@ impl AppState {
         let s = &self.sessions[i];
         let mut items = vec![
             Item::new(OPEN_CLI, "Open in CLI"),
-            Item::new(OPEN_DESKTOP, "Open in Desktop"),
+            desktop_item(Item::new(OPEN_DESKTOP, "Open in Desktop"), self.desktop_missing()),
             Item::new(OPEN_AS, "Open as…"),
             Item::new(OPEN_COPY, "Open a copy"),
             crate::delete::copy_item(self.delete_block(&s.id)),
@@ -989,6 +1051,7 @@ impl AppState {
 impl AppState {
     /// "Continue in another folder…": the system's folder picker, starting at the session's.
     fn pick_session_folder(&mut self, now: Instant, id: &str) {
+        self.gone_folder_then = None;
         if self.source.is_demo() {
             self.toast("Demo: the folder picker was not opened".into(), now);
             return;
@@ -1006,12 +1069,85 @@ impl AppState {
         });
     }
 
+    /// Asks before opening `session` when its folder is gone, rather than starting in the home
+    /// folder unasked: [`Pending::FolderGone`] holding `then`. False when it may go on: the folder
+    /// is there, the user already chose (a chosen folder is put in `session.cwd`), or the demo.
+    fn folder_gone(&mut self, session: &mut claude_switch_core::Session, then: Pending) -> bool {
+        if let Some((id, choice)) = self.gone_folder_choice.take()
+            && id == session.id
+        {
+            if let Some(folder) = choice {
+                session.cwd = folder;
+            }
+            return false;
+        }
+        if self.source.is_demo() || session.cwd.is_dir() {
+            return false;
+        }
+        let text = if session.cwd.as_os_str().is_empty() {
+            "The session does not name its folder. Choose a folder to open it in, or open it in your home folder."
+                .to_owned()
+        } else {
+            format!(
+                "{} no longer exists. Choose a folder to open it in, or open it in your home folder.",
+                session.cwd.display()
+            )
+        };
+        let then = Pending::FolderGone(Box::new(then));
+        self.dialog =
+            Some(Dialog::Confirm { title: "Folder not found".into(), text, ok: "Choose folder…".into(), then });
+        true
+    }
+
+    /// "Choose folder…" for a session whose folder is gone: resuming it continues it there
+    /// ([`Self::continue_in_folder`]); a copy or a branch starts there and the original keeps its
+    /// folder.
+    pub(crate) fn choose_folder_for(&mut self, now: Instant, then: Pending) {
+        let id = match &then {
+            Pending::Open { id, .. } | Pending::OpenJson { id, .. } | Pending::Copy { id, .. } => id.clone(),
+            Pending::Branch { id, .. } => id.clone(),
+            _ => return,
+        };
+        self.pick_session_folder(now, &id);
+        self.gone_folder_then = Some(then);
+    }
+
+    /// "Open in home folder" for a session whose folder is gone.
+    pub(crate) fn open_in_home_folder(&mut self, now: Instant, then: Pending) {
+        let id = match &then {
+            Pending::Open { id, .. }
+            | Pending::OpenJson { id, .. }
+            | Pending::Copy { id, .. }
+            | Pending::Branch { id, .. } => id.clone(),
+            _ => return,
+        };
+        self.gone_folder_choice = Some((id, None));
+        self.run_folder_pending(now, then);
+    }
+
+    pub(crate) fn run_folder_pending(&mut self, now: Instant, then: Pending) {
+        match then {
+            Pending::Open { id, account, app } => self.open(now, &id, account, app),
+            Pending::OpenJson { id, account } => self.open_json_now(now, &id, &account),
+            Pending::Copy { id, account, delete } => self.copy_now_then(now, &id, &account, delete),
+            Pending::Branch { tab, item, .. } => self.branch_at(now, tab, item),
+            _ => {}
+        }
+        self.gone_folder_choice = None;
+    }
+
     /// Continues session `id` in `folder` as the current account: Claude Code resumes it there and
     /// writes on into the same transcript, naming the new folder in what it writes from now on
     /// (Claude Code 2.1.332). The app remembers the folder for the session, so the list, its
     /// group and the next Open follow it. Only a session that is not open anywhere: it moves when
     /// it starts again.
     pub(crate) fn continue_in_folder(&mut self, now: Instant, id: &str, folder: &std::path::Path) {
+        let account = self.current().slug.clone();
+        self.continue_in_folder_then(now, id, folder, Pending::Open { id: id.to_owned(), account, app: App::Cli });
+    }
+
+    /// [`Self::continue_in_folder`], then `then` (an `Open` or `OpenJson` of session `id`).
+    pub(crate) fn continue_in_folder_then(&mut self, now: Instant, id: &str, folder: &std::path::Path, then: Pending) {
         let Some(&i) = self.by_id.get(id) else { return };
         if !folder.is_dir() {
             self.warn("Folder not found", folder.display().to_string());
@@ -1029,8 +1165,7 @@ impl AppState {
         if self.sessions[i].cwd != folder && !self.set_session_folder(id, folder) {
             return;
         }
-        let account = self.current().slug.clone();
-        self.open(now, id, account, App::Cli);
+        self.run_folder_pending(now, then);
     }
 
     /// Opens a session's or tab's working folder in Explorer, or says why not.
@@ -1043,6 +1178,11 @@ impl AppState {
             self.error("Could not open the folder", e.to_string());
         }
     }
+}
+
+/// A Desktop entry, greyed out with "not installed" when the desktop app is not.
+fn desktop_item(item: Item<u32>, missing: bool) -> Item<u32> {
+    if missing { item.enabled(false).hint("not installed") } else { item }
 }
 
 /// What a resume says once started. The desktop app gives no answer once it has its link (Claude

@@ -211,6 +211,7 @@ impl AppState {
                 self.cc_info_closed(now);
             }
             Target::Info(crate::cc_update::PUT_BACK) => self.cc_put_back(),
+            Target::Info(crate::actions::CHECK_AGAIN) => self.check_again(now),
             Target::Info(crate::switch_update::RESTART) => self.switch_update_action(now),
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
             Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
