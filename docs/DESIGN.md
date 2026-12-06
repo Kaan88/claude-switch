@@ -1311,8 +1311,8 @@ dialog (or the command's notice) says so; the dialog's line under the choices al
 OpenCode starts without it and that continuing in place keeps it with the process. An agent that discovery cannot see (a built-in or managed one, or one
 defined only by `--agents` JSON) is dropped the same way, with the notice. The record is looked
 for backwards from the transcript's end (at most 64 MiB), so a later change wins over an older one.
-An automatic rollover into a new tab picks the agent the same way. A stop because a JSON tab was
-not at rest counts against the rollover's retries, after which it asks. JSON tabs pass
+An automatic handover into a new tab picks the agent the same way. A stop because a JSON tab was
+not at rest counts against the automatic handover's retries, after which it asks. JSON tabs pass
 `--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
 box) is New session's: shown only while Settings › Chat talks to Claude Code through the terminal,
 off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
@@ -1431,8 +1431,7 @@ The plugin retains its fallback to the default per-user installation.
 
 **Hand over…** (session menu, palette, details pane, tab menu, the usage pop-up's offer and
 Automatic handover's **Ask first**, which all open the same dialog) keeps its setup step: model,
-account, focus and provider consent, all checked as before. **Hand over** (or **Allow and hand over
-handover**) starts the worker and closes the dialog at once; the dialog itself, with every choice
+account, focus and provider consent, all checked as before. **Hand over** (or **Allow and hand over**) starts the worker and closes the dialog at once; the dialog itself, with every choice
 made in it, waits while the model writes, so the app can be used meanwhile. Several handovers can
 be written at once, one a session: asking again for a session whose handover is being written says
 so, and one that is written or failed opens instead.
@@ -1531,7 +1530,7 @@ the folder's files only.
 
 **Settings → Handovers → Hand over automatically** is Off (the default), Ask first or Automatic.
 It applies only to the CLI tabs Claude Switch starts from then on; nothing outside the app
-changes (no plugin hook, no global or account setting; only the agent-chosen rollover gives its own
+changes (no plugin hook, no global or account setting; only the agent-chosen handover gives its own
 tabs two hooks through `--settings`, below). While it is on, those tabs start Claude
 Code with `DISABLE_AUTO_COMPACT=1` in that process's environment only, which per Claude Code's
 docs turns off automatic (and idle) compaction and keeps manual `/compact`. Tabs started while it
@@ -1785,7 +1784,7 @@ again up to three times, 5 seconds apart, and the next save carries them after t
 that fails to start removes only its own links; an earlier handover's mark on the old session
 stays.
 
-### Rollover: the agent chooses the moment
+### Automatic handover: the agent chooses the moment
 
 User-facing texts call a handover that continues the same work in a fresh session a
 **Automatic handover** (the feature was once called rollover; the UI says "handover"); the code
@@ -1804,7 +1803,7 @@ threshold and the context window minus 40K, never below the threshold (with the 
 Where the band has no room (in practice a 200K window: Opus up to 4.6, Sonnet 4.x, Haiku before
 5.5, or a tab with `CLAUDE_CODE_DISABLE_1M_CONTEXT` or a small configured window) the agent mode
 does not run (owner, 2026-12-01): that tab uses the fixed rule, with no ask, note, hints or forced
-stop, and says so once per tab, also across a sleeping tab's wake ("Rollover: this model's context
+stop, and says so once per tab, also across a sleeping tab's wake ("Automatic handover: this model's context
 is too small for the agent to choose the moment; this tab rolls over at the fixed point"). It is decided per sample from the same window
 computation the trigger uses, so a model change counts at the next sample; a tab launched with the
 hooks that is now on a small window keeps them, silent (its hints are taken back). The setting's
@@ -1815,9 +1814,9 @@ read as the goal's status line is (`goal::signal`): only the last non-empty line
 final text, literal ASCII, in a top-level paragraph (not code, a quote, a list or a comment). A
 marker under a goal status line that ends the work (met, blocked) is no marker. It counts only
 from the latest ended turn of the main transcript, written past the point this process attached,
-inside the window, once per session. The text above it is the agent's **rollover note**, cut to
-8,000 characters (at a line break where one is near) so the whole rollover stays one inline
-paste. A marker inside the window brings the rollover forward; below the window it says nothing.
+inside the window, once per session. The text above it is the agent's **handover note**, cut to
+8,000 characters (at a line break where one is near) so the whole handover stays one inline
+paste. A marker inside the window brings the handover forward; below the window it says nothing.
 
 At the threshold without a marker, and only where the handover runs by itself (Automatic, with
 the summary model's consent; Ask first opens the dialog at once as before), Switch asks the
@@ -1830,7 +1829,7 @@ goal: its Enter is no reminder of the goal's and its prompt is not the user's me
 running goal is not paused, and a paused one does not take it back). It counts as asked once its
 Enter went, as the staging says, never from what the box shows. A tab hidden meanwhile is looked
 at for it, as for a goal. An ask that could not go within 2 minutes (Chat off, a draft in the
-box, the window busy; a wait for background work does not count) lets the rollover go on without
+box, the window busy; a wait for background work does not count) lets the handover go on without
 a note. The handover waits for the turn that message starts (or 10 minutes); that
 turn's final text is the note, with the marker or without. With nothing to read in time it goes
 on without a note. A new-tab handover keeps a usable note while background work finishes, even
@@ -1841,21 +1840,21 @@ window again (`/compact`, a larger window, a higher threshold) or the handover n
 itself (Ask first, the dialog), so the goal does not hold on it; an ask still waiting on Claude
 Code's input for its echo is then taken back.
 
-The note goes on top of the generated handover, under "The previous session's own rollover note
+The note goes on top of the generated handover, under "The previous session's own handover note
 (unverified)", and one closing line asks the new session to check the state first (git status,
 re-reading the files the note names) and then continue with the note's next step. Without a note
 the handover goes as it is, with no automatic continue. The start log says "automatic, with the
-agent's rollover note" for such a rollover. An automatic start's line gives the numbers of the sample it was decided
+agent's handover note" for such a handover. An automatic start's line gives the numbers of the sample it was decided
 on, not a later read; the dialog's line is written when Make is pressed, not when it opens.
 
 A goal holds as soon as the turn's final text carries a marker the watcher will take (inside the
-window, past the attach point, grown since a rollover), and while the
-note is asked for or waited for ("waiting for the rollover"): the goal looks every second and the
+window, past the attach point, grown since an automatic handover), and while the
+note is asked for or waited for ("waiting for the handover"): the goal looks every second and the
 watcher every five, so otherwise the goal's reminder would go first.
 
-Loop guard: after a rollover the new session's marker counts only once its context has grown by
-20K since it was first seen (a large handover may start inside the window); after two rollovers
-in a tab within 30 minutes, that tab asks first (the dialog) from then on. A rollover whose
+Loop guard: after an automatic handover the new session's marker counts only once its context has grown by
+20K since it was first seen (a large handover may start inside the window); after two automatic handovers
+in a tab within 30 minutes, that tab asks first (the dialog) from then on. An automatic handover whose
 summary was dropped and made again counts once.
 
 **Hooks and the rule (agent mode only).** A model cannot see its token count, so Switch tells it.
@@ -1876,7 +1875,7 @@ each is said once:
 
 - a line after the next tool call (PostToolUse `additionalContext`), once when the window opens
   and once at the threshold: "Claude Switch: context at 37%, rollover window open, hard limit
-  44%." with the next step (numbers as shares of the context window); after a rollover the
+  44%." with the next step (numbers as shares of the context window); after an automatic handover the
   window's line waits until the new session has grown, as its marker does;
 - the ask for the note while a turn runs past the threshold (Stop hook, `decision: block` with
   the same request as the message above, never when `stop_hook_active`): the turn then goes on
@@ -1891,9 +1890,9 @@ each is said once:
   for through the send as above (Claude Code runs no Stop hook after a hook's stop). Never while
   the note is asked for or written (that turn is the note), and a force no tool call took is
   taken back once the turn ended, so it does not stop the next turn (and is free again for a
-  later turn past the limit, should the rollover fail and the session go on).
+  later turn past the limit, should the handover fail and the session go on).
 
-The ask and the force are left only where the rollover runs by itself (Automatic): with Ask first
+The ask and the force are left only where the handover runs by itself (Automatic): with Ask first
 the dialog opens, and an agent told to stop would have stopped for nothing; the line stays.
 
 The hooks stay silent inside subagents (`agent_id` in the input) and for an input that names no
@@ -2006,7 +2005,7 @@ handover that started while another was in progress in another tab waited for it
 queue existed only so that no handover took the front from another (each was brought to the
 front then). Since none takes the front, it only made one tab's job wait on another's: a job held
 without limit (the tab in the terminal view, the drawer, Press Enter) held every other tab's, and
-a queued automatic rollover froze its tab (its session marked done, its goal waiting for the
+a queued automatic handover froze its tab (its session marked done, its goal waiting for the
 handover, its context growing with compaction off). Nothing else is shared between two jobs:
 each writes only to its own tab through that tab's gate, keeps its own deadline, notice reason
 and automatic Read, and the automatic summaries are made one at a time by the watcher anyway. So

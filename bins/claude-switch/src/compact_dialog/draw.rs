@@ -146,7 +146,7 @@ impl Compact {
             d.pal.muted,
             Wrap::Words,
         );
-        d.footer(p, footer, &[("Allow and make handover", true, OK), ("Back", false, BACK), ("Cancel", false, CANCEL)]);
+        d.footer(p, footer, &[("Allow and hand over", true, OK), ("Back", false, BACK), ("Cancel", false, CANCEL)]);
     }
 
     fn draw_preview(&mut self, d: &mut Draw<'_>, p: &mut Painter, body: Rect, footer: Rect) {

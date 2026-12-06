@@ -103,7 +103,7 @@ pub(crate) const WITHHELD_CLEAR_LEFT: &str =
 pub(super) const CLEAR_LEFT: &str =
     "The handover's /clear could not be entered and is still on the CLI input: clear it in the terminal.";
 pub(super) const NO_QUIET_PROMPT: &str =
-    "Claude Code's prompt is not ready, so the message was not sent. Check the terminal and send again.";
+    "Claude Code's prompt is not ready, so nothing was sent. Wait a moment and try again.";
 pub(super) const NOT_EMPTY: &str =
     "The input line in the terminal is not empty, so the message was not sent. Wait, or clear it in the terminal.";
 pub(super) const INPUT_HAS_TEXT: &str =
@@ -115,7 +115,7 @@ pub(super) const MENU_OPEN: &str = "Close the CLI menu in the terminal before se
 pub(super) const ANSWER_LIKE: &str =
     "A message this short could answer a prompt of the running call: it waits for the call to end.";
 pub(super) const BAD_TEXT: &str = "The draft has unsupported control characters.";
-const IMAGE_TIMEOUT_NOTICE: &str = "The picture did not reach Claude Code in time, so the message was not sent. Your draft is kept; check the terminal, then send again.";
+const IMAGE_TIMEOUT_NOTICE: &str = "Claude Code did not show the picture in time, so the message was not sent. It may still hold the picture: check the terminal before sending again.";
 const IMAGE_INTERRUPTED: &str = "Sending the picture was interrupted and the message was not sent. Your draft is kept; check the terminal, then send again.";
 /// After Enter, how long a command Chat typed on its own may stay on the input before Chat takes
 /// Enter for lost; and how long Chat follows it in all (the input may be under a prompt).

@@ -71,7 +71,7 @@ pub const OPEN_JSON_AS: u32 = 35;
 pub const OPEN_JSON_CLI: u32 = 36;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
-const SET_GOAL: u32 = 248;
+const SET_GOAL: u32 = 249;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
@@ -1022,9 +1022,11 @@ impl AppState {
             }
         }
         if self.tabs.shown().is_some_and(|tab| tab.pane.is_some()) {
-            entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal").group(0));
+            entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal (F6 works while this list is open)").group(0));
             if self.chat_active() {
-                entries.push(Entry::new(SET_GOAL, "Set goal…").group(0));
+                let label =
+                    if self.tabs.shown().is_some_and(|t| t.goal.is_some()) { "Edit goal…" } else { "Set goal…" };
+                entries.push(Entry::new(SET_GOAL, label).group(0));
             }
             if !self.chat_active() {
                 entries.push(Entry::new(SESSION_VIEW, "Toggle session view · Ctrl+Shift+E").group(0));

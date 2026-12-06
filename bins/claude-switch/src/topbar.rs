@@ -270,7 +270,7 @@ pub fn tip_of(t: Target) -> Option<&'static str> {
         Target::SearchClear => "Clear the search",
         Target::Search => SEARCH_TIP,
         Target::SearchInConversations => "Look for these words in prompts and replies (Ctrl+Shift+F)",
-        Target::SearchConversation => "In chats: look inside prompts and replies (Ctrl+Shift+F)",
+        Target::SearchConversation => "Text (in chats): look inside prompts and replies (Ctrl+Shift+F)",
         Target::ListMode(mode) => match mode {
             Mode::Recent => "Every session, newest first",
             Mode::Projects => "Sessions grouped under their project folder",
@@ -344,6 +344,24 @@ mod tests {
             let mut bmp = Bitmap::new(760, TITLE_H as u32);
             draw(&mut demo, &mut Painter::new(&mut bmp, &mut gfx, 1.0), 760.0, false, false, true);
             assert!(!demo.hits.iter().any(|(_, target)| *target == Target::UsageLines));
+        }
+    }
+}
+
+#[cfg(test)]
+mod narrow_toggle_tests {
+    use super::*;
+    use mdshared_text::bitmap::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+
+    #[test]
+    fn the_narrow_search_toggle_has_room_for_its_label() {
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(200, 40);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        for w in [760.0, 880.0] {
+            let bar = Bar::layout(w);
+            assert!(p.measure(Face::Semibold, 11.5, "Text") <= bar.search_mode.w - 6.0, "width {w}");
         }
     }
 }

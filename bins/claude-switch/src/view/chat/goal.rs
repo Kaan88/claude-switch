@@ -35,7 +35,7 @@ const WAIT_TYPING: &str = "waiting until you stop typing in the terminal";
 const WAIT_ANSWER: &str = "waiting for your answer";
 const WAIT_PROMPT: &str = "waiting for an idle Claude Code prompt";
 const WAIT_CONTEXT: &str = "the context is full: make a handover to continue";
-const WAIT_ROLLOVER: &str = "waiting for the rollover";
+const WAIT_ROLLOVER: &str = "waiting for the handover";
 
 /// The goal menu's entries (the chip's, and the same ids in the tab menu).
 const EDIT: u32 = 0;

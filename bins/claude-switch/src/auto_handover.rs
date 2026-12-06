@@ -2235,7 +2235,7 @@ impl AppState {
             t.auto.note = None;
         }
         let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id));
-        let how = if note.is_some() { "automatic, with the agent's rollover note" } else { "automatic" };
+        let how = if note.is_some() { "automatic, with the agent's handover note" } else { "automatic" };
         let set = self.config.compact.auto_percent;
         match &decided {
             Some(decided) => log_decided(&roots, how, decided, set),
@@ -2283,7 +2283,7 @@ impl AppState {
         match job {
             Ok(job) => {
                 let toast = if note.is_some() {
-                    format!("Context at {percent}%: rollover with the agent's note, making the handover…")
+                    format!("Context at {percent}%: automatic handover with the agent's note, making it…")
                 } else {
                     format!("Context at {percent}%: making a handover for a new chat…")
                 };

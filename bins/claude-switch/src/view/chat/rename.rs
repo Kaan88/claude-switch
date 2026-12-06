@@ -44,6 +44,7 @@ const CHECKING: &str = "Waiting to verify the running session.";
 const OTHER_KEYS: &str = "Waiting for another send or answer to finish.";
 const WAIT_INPUT: &str = "Waiting for the terminal input to be empty.";
 const TYPING: &str = "Waiting until you stop typing in the terminal.";
+const PROMPT_WAIT: &str = "Waiting for Claude Code's prompt to be ready; the rename goes by itself.";
 const WITHDRAWING: &str = "Waiting to take back the rename that Claude Code did not enter.";
 const SENDING: &str = "Waiting for Claude Code to take the rename.";
 const WAIT_REPLY: &str = "Waiting for Claude Code's rename reply.";
@@ -490,7 +491,7 @@ fn wait_for(
         return Some(WAIT_INPUT);
     }
     submission::blocked(tab, now, Intent::Slash)
-        .or_else(|| (!chat.demo && !chat.screen_idle(&tab.term, now)).then_some(submission::NO_QUIET_PROMPT))
+        .or_else(|| (!chat.demo && !chat.screen_idle(&tab.term, now)).then_some(PROMPT_WAIT))
 }
 
 #[cfg(test)]

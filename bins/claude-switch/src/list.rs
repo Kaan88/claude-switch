@@ -150,6 +150,21 @@ pub fn draw_with(
     moving
 }
 
+impl AppState {
+    /// The tooltip of the grouping button, which means a different thing in each list mode.
+    pub(crate) fn grouping_tip(&self, target: Target) -> Option<String> {
+        if target != Target::ListGrouping {
+            return None;
+        }
+        let mode = self.list_mode();
+        Some(match mode {
+            Mode::Projects => "Group sessions by project or by folder".into(),
+            Mode::Topics => "Group sessions by meaning instead of by the topics you gave them".into(),
+            _ => "Group sessions into sittings: work in one project within 30 minutes".into(),
+        })
+    }
+}
+
 fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
     let pal = *st.pal();
     let height = controls_h(st);

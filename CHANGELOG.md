@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Wording: one vocabulary for the handover feature ("Hand over…", "automatic handover"), reminders instead of nudges, and plainer Chat refusals that say whether the message was sent. The goal dialog explains the follow-ups and starts with "Start goal"; "Set goal" and "Edit goal" are in the palette. A new toast says which view new tabs open in. The list modes and grouping button have tooltips and the narrow search toggle reads "Text".
+
 ## 0.1.16 (2026-12-04)
 
 - **Shift on a session's menu opens it in JSON mode.** While Shift is held, "Open in CLI" and

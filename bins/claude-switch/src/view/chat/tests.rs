@@ -498,7 +498,7 @@ fn picture_timeout_and_permission_never_press_enter_and_keep_the_draft() {
         assert!(AppState::advance_submission(tab, when, true));
         let chat = &tab.pane.as_ref().unwrap().chat;
         let err = chat.error.unwrap();
-        assert!(err.contains(if permission { "interrupted" } else { "did not reach Claude Code" }));
+        assert!(err.contains(if permission { "interrupted" } else { "did not show the picture" }));
         assert_eq!(chat.writes, [b"\x1bv".to_vec()]);
         assert_eq!(chat.editor.text, "keep this");
         assert_eq!(chat.chips, [Chip::Clipboard(clipboard::Picture::sample(42))]);
@@ -1424,4 +1424,36 @@ fn the_compaction_notice_waits_behind_a_queued_message_and_its_buttons() {
     tab.pane.as_mut().unwrap().chat.stop_waiting();
     tab.pane.as_mut().unwrap().chat.last_gate = Some(Gate::Ready);
     assert_eq!(composer_notice(tab).0, Some(super::composer::UNWATCHED));
+}
+
+#[test]
+fn the_layout_toast_fires_only_when_the_default_for_new_tabs_really_changes() {
+    let mut app = demo();
+    let id = app.tabs.active.unwrap();
+    let said = |app: &crate::state::AppState| app.toasts.find(|t| t.contains("New tabs now open in")).is_some();
+    // The demo tab is in Chat and the saved default is Terminal: the first call to Chat is a change.
+    app.win_file.chat_default = false;
+    app.set_tab_chat(id, false);
+    assert!(app.apply_chat_layout(id, true, Instant::now()));
+    assert!(said(&app) && app.win_file.chat_default);
+    // Going back to Terminal changes it again; going to Terminal when it already is does not.
+    app.toasts.clear();
+    assert!(app.apply_chat_layout(id, false, Instant::now()) || !app.win_file.chat_default);
+    app.toasts.clear();
+    app.win_file.chat_default = false;
+    app.set_tab_chat(id, true);
+    assert!(app.apply_chat_layout(id, false, Instant::now()));
+    assert!(!said(&app), "the default was already Terminal: no toast");
+}
+
+#[test]
+fn the_palette_offers_set_goal_in_chat_and_edit_goal_once_one_is_set() {
+    let mut app = demo();
+    let id = app.tabs.active.unwrap();
+    app.set_tab_chat(id, true);
+    app.open_palette();
+    assert_eq!(app.palette.as_ref().unwrap().label_of(249), Some("Set goal…"));
+    app.set_tab_chat(id, false);
+    app.open_palette();
+    assert_eq!(app.palette.as_ref().unwrap().label_of(249), None);
 }

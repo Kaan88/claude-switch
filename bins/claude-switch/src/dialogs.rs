@@ -224,7 +224,7 @@ pub(crate) fn new_opencode_dialog(st: &AppState) -> Dialog {
 /// What the goal dialog says before "Start goal": what Switch will do and how to stop it.
 fn goal_explainer(limit: u8) -> String {
     format!(
-        "After each turn Switch sends Claude a follow-up reminder until the goal is met, at most {limit} in a row \n         (Settings › Chat). Pause or clear the goal from the goal chip or the tab menu."
+        "After each turn Switch sends Claude a follow-up reminder until the goal is met, at most {limit} in a row (Settings › Chat). Pause or clear the goal from the goal chip or the tab menu."
     )
 }
 

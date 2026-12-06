@@ -91,7 +91,7 @@ pub fn effective(mode: Mode, band: &Band) -> Mode {
 }
 
 /// The notice a tab gets once when the agent mode is chosen but its window is too small.
-pub const SMALL_WINDOW: &str = "Automatic handover: this model's context is too small for the agent to choose the moment; this tab rolls over at the fixed point.";
+pub const SMALL_WINDOW: &str = "Automatic handover: this model's context is too small for the agent to choose the moment; this tab hands over at the fixed point.";
 
 pub fn band(window: u64, threshold: u64) -> Band {
     let at = threshold;
@@ -152,8 +152,8 @@ pub fn compose(note: Option<&str>, handover: &str) -> String {
     format!("{NOTE_HEADING}\n\n{note}\n\n---\n\n{}\n\n---\n\n{CLOSING}\n", handover.trim_end())
 }
 
-pub const NOTE_HEADING: &str = "## The previous session's own rollover note (unverified)";
-pub const CLOSING: &str = "This is a rollover: the same work goes on in a fresh session. Check the state first \
+pub const NOTE_HEADING: &str = "## The previous session's own handover note (unverified)";
+pub const CLOSING: &str = "This is an automatic handover: the same work goes on in a fresh session. Check the state first \
      (git status, re-read the files the note names), then continue with the note's next step.";
 
 const JOBS: &str = "List each running background job, its purpose and its task or job ID. For MCP workers jobs, \

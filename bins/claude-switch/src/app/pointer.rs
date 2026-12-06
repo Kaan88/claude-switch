@@ -157,6 +157,7 @@ impl AppState {
                         let bar = topbar::tip_of(key).filter(|_| list_search);
                         bar.map(Into::into)
                             .or_else(|| self.field_chip_tip(key))
+                            .or_else(|| self.grouping_tip(key))
                             .or_else(|| self.session_tip(key))
                             .or_else(|| {
                                 let Target::Tab(id) = key else { return None };
