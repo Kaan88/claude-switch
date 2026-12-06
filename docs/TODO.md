@@ -2006,6 +2006,13 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
+- **Chat refuses a slash command followed by a multi-line message** (owner, 2026-12-06, screenshot):
+  `/turkish-subtitle-translation Sfera, check project notes first:` followed by pasted project notes
+  (several lines, blank lines, a URL, and pasted separator characters shown as boxes) gives "Choose a
+  command or enter a single slash command without control characters." Claude Code itself accepts a
+  skill or command with multi-line arguments. Send it as typed (newlines as the CLI takes them), and
+  only refuse or clean real control characters, saying which one.
+
 - **"Not opened: Could not verify that the session is closed in every account" keeps coming back**
   (owner, 2026-12-06), also when opening in the same account. Before an open, `running::scan_folders`
   reads every live process's `sessions/<pid>.json` in every account; one unreadable record makes the
