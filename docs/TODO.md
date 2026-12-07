@@ -163,6 +163,10 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Account drop-down colour dots** (owner, 2026-11-28; done 2026-12-07 on
+  `chore/pieces-and-small`): each account in the selector's drop-down has its colour dot before its
+  name, with the toolkit's `Dropdown::with_dots` at pin `010ac7e` (`AppState::rebuild_accounts`).
+
 - **`command_body` cases** (owner, 2026-12-04; Switch's side done 2026-12-07 on
   `chore/pieces-and-small`): the Workers tab shows a wrapped command only when a shell's own command
   switch introduces it (`-Command`/`-c` and its prefixes for PowerShell, a short switch with `c` for
@@ -2444,9 +2448,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   Cancel on a real running job (the unit test ends a process tree it started itself). Not built: a
   way to cancel a queued job (only the bridge can), copying the output, the job's reply.
 - A real hand-over out of Desktop (make it let go of a session). No supported way is known.
-- The account selector's drop-down shows each account's colour dot before its name, as the selector
-  itself does (owner, 2026-11-28). Blocked on the toolkit: drop-down items cannot carry a colour
-  swatch ("For the toolkit", item 1). Possibly unblocked: the toolkit has menu swatches now; needs the pin raise.
 - Font-family settings, tab reordering, restoring tabs. Done 2026-11-28, not yet tried in the
   running app (only tests and pictures): search in the scrollback (DESIGN.md, "Find in a terminal";
   with mouse selection and the menu in its box, whole words and regular expressions) and splits
