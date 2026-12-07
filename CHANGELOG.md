@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.19
+## 0.1.19 (2026-12-07)
 
 - **Questions and plans in a JSON tab show at once.** When Claude asks a question or wants a plan approved, the card is drawn from Claude Code's request itself, with every option, several choices and your own text, or the plan with Approve and Keep planning. Before, the card could stay stuck on a placeholder that offered only No. JSON tabs no longer offer "Open terminal", Esc on a request declines only that request and never stops the turn or its subagents, and a subagent's permission request gets a normal Yes/No card.
 - **A session whose paths are too long for the Recycle Bin is deleted completely.** Windows no longer asks to delete it for good and then leaves the long-named files behind, and the automatic delete after a handover no longer keeps such a session as a duplicate.
