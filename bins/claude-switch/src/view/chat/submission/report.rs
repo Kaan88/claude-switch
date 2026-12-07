@@ -25,9 +25,12 @@ pub(in crate::view::chat) struct CliReport {
     /// until a model is reported or the transcript names one: from then on it may be stale.
     start_model: Option<String>,
     /// The model Claude Code's banner names (the header over a new chat: the launch's model or the
-    /// plan's default), with the transcript generation it was read in: it speaks for that reading
-    /// only, and a new one (`/clear`, another session) reads the banner again.
-    banner_model: Option<(u64, String)>,
+    /// plan's default), with the reading it was read in ([`banner_key`]): it speaks for that
+    /// reading only, and a new one (`/clear`, another session) reads the banner again.
+    banner_model: Option<(BannerKey, String)>,
+    /// The reading and output epoch the banner was last looked for at: parsed once per screen
+    /// change, not every frame while no model is known.
+    banner_tried: Option<(BannerKey, u64)>,
     /// A model was reported (`/model`) or named by a transcript in this tab: the launch's model
     /// no longer says what runs.
     model_seen: bool,
@@ -40,6 +43,14 @@ pub(in crate::view::chat) struct CliReport {
     ultracode_read: Option<u64>,
     /// The count of the JSON session's last `/model` reply applied (`Session::model_set`).
     stream_model: u64,
+}
+
+/// One reading of the transcript: its generation and its newest local `/clear`, which Claude Code
+/// can write into the same file it goes on in.
+type BannerKey = (u64, Option<u64>);
+
+fn banner_key(info: &ChatInfo) -> BannerKey {
+    (info.generation, info.local_clear)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,11 +202,7 @@ impl Chat {
             .model
             .as_deref()
             .or(info.model.as_deref())
-            .or(report
-                .banner_model
-                .as_ref()
-                .filter(|(generation, _)| *generation == info.generation)
-                .map(|(_, m)| m.as_str()))
+            .or(report.banner_model.as_ref().filter(|(key, _)| *key == banner_key(info)).map(|(_, m)| m.as_str()))
             .or(report.start_model.as_deref().filter(|_| !report.model_seen))
     }
 
@@ -254,13 +261,17 @@ impl Chat {
         // A new chat: the banner's model is the chip's until the transcript names one. Read only
         // while nothing else names a model, once per reading of the transcript (`/clear` starts
         // another), after the frame (not on a key).
+        let key = banner_key(info);
         if info.model.is_none()
             && report.model.is_none()
-            && report.banner_model.as_ref().is_none_or(|(generation, _)| *generation != info.generation)
-            && let Some(banner) = crate::view::chat::welcome::banner(screen)
+            && report.banner_model.as_ref().is_none_or(|(read, _)| *read != key)
+            && report.banner_tried != Some((key, self.output_epoch))
         {
-            report.banner_model = Some((info.generation, banner.model));
-            changed = true;
+            report.banner_tried = Some((key, self.output_epoch));
+            if let Some(banner) = crate::view::chat::welcome::banner(screen) {
+                report.banner_model = Some((key, banner.model));
+                changed = true;
+            }
         }
         // Claude Code's Ultracode, from the screen whenever it says (once per screen change).
         if report.ultracode_read != Some(self.output_epoch) {

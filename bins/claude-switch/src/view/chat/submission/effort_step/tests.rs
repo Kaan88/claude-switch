@@ -837,3 +837,60 @@ fn a_wheel_report_while_effort_is_still_being_typed_keeps_the_commands_interrupt
     chat.invalidate_pointer_input(&info, None);
     assert!(chat.effort_step.is_none(), "the ordinary interruption took it");
 }
+
+fn unsent_draft(text: &str) -> crate::view::chat::Draft {
+    crate::view::chat::Draft { text: text.into(), files: Vec::new(), shell: false, unsent: Vec::new() }
+}
+
+#[test]
+fn an_unsent_draft_behind_an_effort_waits_until_the_effort_ends() {
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    let now = f.now;
+    // [Effort, unsent draft, message]: the effort is running, the draft is next.
+    f.chat().outbox.restore_unsent(vec![unsent_draft("restored")]);
+    f.chat().effort_step = Some(step(2, now));
+    f.chat().editor.set("message".into());
+    f.chat().enqueue_draft();
+    let labels: Vec<_> = f.chat().outbox.bubbles().into_iter().map(|(_, text, _)| text).collect();
+    assert_eq!(labels, ["Unsent draft: restored", "Draft: message"]);
+    assert!(!crate::view::chat::submission::order::advance(f.tab(), now, true));
+    assert!(f.chat().editor.text.is_empty(), "not into the box while the effort runs");
+    f.chat().effort_step = None;
+    assert!(crate::view::chat::submission::order::advance(f.tab(), now, true));
+    assert_eq!(f.chat().editor.text, "restored");
+}
+
+#[test]
+fn an_unsent_draft_waits_for_a_page_history_is_loading() {
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    let now = f.now;
+    let pane = f.tab().pane.as_mut().unwrap();
+    pane.model.has_earlier = true;
+    // Up in an empty box with no prompt loaded asks for an earlier page.
+    assert!(pane.chat.recall_key(&pane.model, &mdshared_ui::keys::KeyName::Up));
+    assert!(pane.chat.recall.waiting());
+    f.chat().outbox.restore_unsent(vec![unsent_draft("restored")]);
+    assert!(!crate::view::chat::submission::order::advance(f.tab(), now, true));
+    assert!(f.chat().editor.text.is_empty());
+    f.chat().recall.cancel_load();
+    assert!(crate::view::chat::submission::order::advance(f.tab(), now, true));
+    assert_eq!(f.chat().editor.text, "restored");
+}
+
+#[test]
+fn a_typed_command_with_only_unsent_drafts_waiting_goes_at_once() {
+    use crate::view::chat::submission::ready_tests::Live;
+    let mut f = Live::new();
+    f.chat().editor.set("/mcp".into());
+    f.chat().outbox.restore_unsent(vec![unsent_draft("restored")]);
+    f.show(PLAIN_NO_PANEL);
+    f.pass(crate::view::chat::QUIET);
+    let now = f.now;
+    assert!(AppState::prepare_slash(f.tab(), now, "/mcp", true).is_none());
+    assert_eq!(f.chat().error, None);
+    assert_eq!(f.writes(), [b"/mcp".to_vec()], "typed at once, not queued behind a draft that never sends");
+    let labels: Vec<_> = f.chat().outbox.bubbles().into_iter().map(|(_, text, _)| text).collect();
+    assert_eq!(labels, ["Unsent draft: restored"]);
+}

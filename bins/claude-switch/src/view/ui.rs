@@ -4,6 +4,7 @@ mod handover;
 pub(super) use handover::{Cut, Divider};
 mod find;
 mod input;
+mod jump_lines;
 mod markdown;
 mod paint;
 mod rows;
@@ -68,6 +69,10 @@ enum Action {
     CopyMessage(ItemId),
     Rewind(ItemId),
     Branch(ItemId),
+    /// A jump line: scroll to the user's message.
+    JumpTo(ItemId),
+    /// The jump line for pages not loaded: load until one holds a message of the user's.
+    JumpEarlier,
 }
 
 #[derive(Default)]
@@ -174,6 +179,8 @@ pub struct Ui {
     /// A JSON tab's: where the last frame drew each message's Send now and Cancel.
     queued_each: Vec<(Option<Rect>, Option<Rect>)>,
     pub(super) pending_cancel: Vec<(u64, Rect)>,
+    /// The marks at Chat's right edge for the user's messages (`jump_lines`).
+    jump: jump_lines::JumpLines,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -558,6 +565,7 @@ impl Ui {
             self.body = if self.chat { self.chat_reading.place(body) } else { body };
             self.measure_cut(p, m);
             self.layout(m, pal, p.scale);
+            self.follow_jump_wanted(m);
             self.find_refresh(now, false);
             self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
             if let Some(line) = self.visible_empty_line(m) {
@@ -571,6 +579,9 @@ impl Ui {
             self.paint_cut(p, pal, now, motion);
             self.paint_queued(p, pal, m);
             self.paint_working(p, pal, m);
+            // In the window's margin right of the conversation (and its scrollbar).
+            let strip = Rect::new(full.right() + 1.0, self.body.y, (pad - 2.0).max(0.0), self.shown_body().h);
+            self.paint_jump_lines(p, pal, m, strip);
             self.scrollbar =
                 Scrollbar::new(Rect::new(self.body.right() + 1.0, top, GUTTER - 1.0, self.body.h), self.max);
             if let Some(bar) = self.scrollbar {

@@ -203,9 +203,9 @@ fn waiting_screen(cols: usize) -> String {
 fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
     let now = Instant::now() + Duration::from_secs(1);
     let (demo, mut st, later) = match state {
-        "conversation" | "steps" | "long-diff" | "scrolled" | "pointing" => {
+        "conversation" | "steps" | "long-diff" | "scrolled" | "pointing" | "jump-lines" | "jump-lines-hover" => {
             // Scrolled back needs a conversation longer than the window: a second, short turn.
-            let more = (state == "scrolled").then_some((
+            let more = matches!(state, "scrolled" | "jump-lines" | "jump-lines-hover").then_some((
                 "Does the counter survive a restart?",
                 "No. It starts at zero with the process, and that is fine: after a restart every tile is \
                  equally old, and the first reads set the order again. To keep the order, the counter and \
@@ -267,6 +267,20 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                 shots::frame_at(&mut st, &mut anim, later, size);
                 let area = pane(&mut st, id).chat.layout.conversation;
                 pane(&mut st, id).ui.wheel(area.cx(), area.cy(), 190.0);
+            }
+            if state.starts_with("jump-lines") {
+                // The marks at the right edge, one for each message sent; scrolled to the first.
+                let mut anim = mdshared_ui::anim::Animator::new();
+                shots::frame_at(&mut st, &mut anim, later, size);
+                let area = pane(&mut st, id).chat.layout.conversation;
+                pane(&mut st, id).ui.wheel(area.cx(), area.cy(), 5000.0);
+                shots::frame_at(&mut st, &mut anim, later, size);
+                if state == "jump-lines-hover" {
+                    let marks = pane(&mut st, id).ui.jump_mark_points();
+                    let (x, y) = *marks.last().expect("a mark for each message");
+                    st.mouse = (x, y);
+                    pane(&mut st, id).ui.moved(x, y);
+                }
             }
             (demo, st, later)
         }
@@ -731,6 +745,8 @@ fn chat_shots() {
         "permission",
         "running",
         "scrolled",
+        "jump-lines",
+        "jump-lines-hover",
         "empty",
         "pointing",
         "command",
