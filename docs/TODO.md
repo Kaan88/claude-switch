@@ -163,6 +163,15 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Update restart pending marker** (app self-update review; done 2026-12-07 on `fix/handover-safety`):
+  the restarting process writes `terminal-tabs.restart` beside the tabs file after its saves and before
+  it starts the new one (no restart if it cannot). While it stands (at most 2 minutes) no other window
+  takes the first window's place, neither at its start nor later (`claim_first_window`), so an old
+  second window neither claims the channel nor carries or, with reopen Never, empties the rows; the
+  restarted process that got the channel only after a slow exit still reopens them as after an update.
+  The marker goes once the rows are reopened or there were none. Nothing is deleted on these paths.
+  Tests: `update_restart_*` in `resume_tabs_autosave_tests.rs`. Live check owed: two windows and an
+  update restart in the running app.
 - **Two tabs on one session: the in-place target and the source's card** (review of the progress card,
   2026-12-04; done 2026-12-07 on `fix/handover-safety`): a handover continues in the tab it was asked
   from when that tab can take it (`in_place_target_from`: the dialog's `source_tab`, and for a request
@@ -2612,12 +2621,6 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
 
 ## Left from the app self-update review
 
-- The restart is safe only if the new process wins the handover channel (`main.rs:246`,
-  `resume_tabs_autosave.rs:456`): an old second window can claim it, or the old process can take over 15 s
-  to exit, and then nothing is restored; with reopen set to Never the inheriting window writes `[]` over the
-  restart's rows. Write an "update restart pending" marker beside the tabs file and leave the rows alone
-  while it exists. Left (`fu-updates`): it changes the handover and autosave paths of every window and
-  needs a two-window check in the running app.
 - "Restart to update" waits for every open Claude tab, idle ones too (`switch_update.rs:233`); check that
   ended tabs reopen and say "End the Claude Code sessions in your tabs (they reopen after the update)".
   Left (`fu-updates`): it needs the reopen seen in the running app before the text promises it.

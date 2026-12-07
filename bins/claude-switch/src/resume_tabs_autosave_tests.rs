@@ -1683,3 +1683,81 @@ fn perf_checkpoint_per_typed_key() {
     let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
     println!("checkpoint per typed key: median {:?}, p90 {:?}, max {:?}", at(0.5), at(0.9), at(1.0));
 }
+
+/// The app self-update review: while an update restart is pending, an old second window whose
+/// first window ended does not take its place (nor carry, nor with reopen Never empty, its rows),
+/// and the restart's rows stay as the old process left them. Nothing of a session is deleted.
+#[test]
+fn update_restart_an_old_second_window_does_not_claim_while_the_restart_is_pending() {
+    use super::super::restart;
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-restart-claim");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    open_tab(&mut app, B);
+    restart::write(&file, std::time::SystemTime::now()).unwrap();
+    let now = Instant::now();
+    CHANNEL_FREE.with(|free| free.set(true));
+    assert!(!app.claim_first_window(), "the restart's new process takes the place");
+    app.autosave.due = Some(now + SAFETY);
+    app.autosave_tick(now + SAFETY);
+    assert!(app.restore.second_window);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first, "neither carried nor emptied");
+    // The restart came through (its process removed the marker): the window may take over again.
+    restart::clear(&file);
+    assert!(app.claim_first_window());
+    CHANNEL_FREE.with(|free| free.set(false));
+    assert!(!app.restore.second_window);
+}
+
+/// A restarted process that got the channel only after the old one was slow to exit (it waited as a
+/// second window) reopens the restart's rows as after an update, also with reopen Never, and the
+/// marker goes only once they are reopened (or there were none).
+#[test]
+fn update_restart_after_a_slow_exit_the_new_process_still_reopens_the_rows() {
+    use super::super::restart;
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-restart-slow");
+    let first = super::super::encode([Entry { active: true, ..row(A) }]);
+    std::fs::write(&file, &first).unwrap();
+    app.restore.second_window = true;
+    app.restore.restarted = true;
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    restart::write(&file, std::time::SystemTime::now()).unwrap();
+    assert!(!app.restart_pending_elsewhere(), "its own marker does not hold it back");
+    CHANNEL_FREE.with(|free| free.set(true));
+    assert!(app.claim_first_window());
+    CHANNEL_FREE.with(|free| free.set(false));
+    assert!(!app.restore.second_window && app.restore.after_update);
+    assert_eq!(app.restore.pending.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [A], "offered, not carried");
+    assert!(app.autosave.carried().is_empty());
+    assert!(restart::pending(&file, std::time::SystemTime::now()), "kept until the rows are reopened");
+    // Reopen Never does not write `[]` over them meanwhile.
+    assert_ne!(app.tabs_to_save().as_deref(), Some("[]"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    // Reopened: the marker goes.
+    app.restart_restored();
+    assert!(!restart::pending(&file, std::time::SystemTime::now()));
+    assert!(!app.restore.restarted);
+}
+
+#[test]
+fn update_restart_with_no_rows_clears_the_marker_and_an_old_marker_holds_nothing_back() {
+    use super::super::restart;
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-restart-empty");
+    std::fs::write(&file, "[]").unwrap();
+    app.restore.second_window = true;
+    app.restore.restarted = true;
+    restart::write(&file, std::time::SystemTime::now()).unwrap();
+    CHANNEL_FREE.with(|free| free.set(true));
+    assert!(app.claim_first_window());
+    CHANNEL_FREE.with(|free| free.set(false));
+    assert!(!app.restore.after_update && !app.restore.restarted);
+    assert!(!file.with_file_name("terminal-tabs.restart").exists());
+    // A restart that never came frees the other windows after `PENDING`, and its marker goes.
+    let then = std::time::SystemTime::now();
+    restart::write(&file, then).unwrap();
+    assert!(restart::pending(&file, then + restart::PENDING / 2));
+    assert!(!restart::pending(&file, then + restart::PENDING));
+    assert!(!file.with_file_name("terminal-tabs.restart").exists());
+}

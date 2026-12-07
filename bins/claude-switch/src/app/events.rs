@@ -739,11 +739,17 @@ impl AppState {
         }
         if std::mem::take(&mut self.switch_update.restarting) {
             let forced_dark = self.forced_dark;
-            let result = self.switch_update.ready_target().map_or_else(
-                || Err(std::io::Error::other("The updated executable is missing.")),
-                |target| crate::switch_update::restart_command(target, forced_dark).spawn().map(drop),
-            );
+            // The marker first: no other window takes the saved rows before the new process.
+            let result = self.mark_restart_pending().and_then(|()| {
+                self.switch_update.ready_target().map_or_else(
+                    || Err(std::io::Error::other("The updated executable is missing.")),
+                    |target| crate::switch_update::restart_command(target, forced_dark).spawn().map(drop),
+                )
+            });
             if let Err(error) = result {
+                if let Some(file) = self.source.window_file() {
+                    crate::resume_tabs::restart::clear(&file.with_file_name("terminal-tabs.json"));
+                }
                 self.quit = false;
                 self.error("Could not restart Claude Switch", error.to_string());
                 cx.request_redraw_all();

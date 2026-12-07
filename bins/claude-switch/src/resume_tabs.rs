@@ -41,6 +41,8 @@ mod offer;
 mod ownership;
 #[path = "resume_tabs_process.rs"]
 pub(crate) mod process;
+#[path = "resume_tabs_restart.rs"]
+pub(crate) mod restart;
 #[path = "resume_tabs_side.rs"]
 mod side;
 pub use autosave::{Autosave, REREAD, TAKE_OVER};
@@ -150,6 +152,9 @@ pub struct Restore {
     pub second_window: bool,
     /// An explicit update restart reopens the saved tabs once, independent of the usual setting.
     pub(crate) after_update: bool,
+    /// This process was started by an update restart and has not reopened its rows yet: it alone
+    /// may take the first window's place while the restart marker stands (`restart`).
+    pub(crate) restarted: bool,
     pub save_failed: bool,
     pub(crate) private_save_failed: bool,
     pub window_save_failed: bool,
@@ -667,6 +672,7 @@ impl AppState {
         self.offer_loaded();
         if !self.autosave.unread && self.restore.pending.is_empty() {
             self.restore.after_update = false;
+            self.restart_restored();
         }
     }
 
@@ -817,7 +823,18 @@ impl AppState {
             // Read now, whatever the start made of it.
             self.autosave.unread = false;
             self.restore.save_failed = false;
-            self.carry_baseline();
+            if self.restore.restarted {
+                // The update restart's own process, which got the channel only after the old one
+                // was slow to exit: its rows reopen as after an update, whatever the setting.
+                self.restore.after_update = true;
+                self.offer_loaded();
+                if self.restore.pending.is_empty() {
+                    self.restore.after_update = false;
+                    self.restart_restored();
+                }
+            } else {
+                self.carry_baseline();
+            }
         } else {
             self.autosave.unread = true;
             self.restore.save_failed = true;
@@ -954,6 +971,7 @@ impl AppState {
         // Rows kept for their drafts are saved beside the tabs now open.
         self.autosave_soon(now);
         self.restore.after_update = false;
+        self.restart_restored();
         self.restore.started = false;
         self.restore.active = None;
         self.restore.initial = None;
