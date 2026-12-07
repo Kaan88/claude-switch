@@ -898,7 +898,14 @@ impl AppState {
     /// bookkeeping appended (Claude Code writes a `cost-state` record to the old transcript at
     /// `/clear`, which made every in-place original "changed" and kept it as a duplicate).
     pub(crate) fn original_unchanged(&self, id: &str, stamp: crate::auto_handover::Stamp) -> bool {
-        self.by_id.get(id).is_some_and(|&i| crate::auto_handover::covers(&self.sessions[i].file, stamp))
+        self.by_id.get(id).is_some_and(|&i| {
+            let file = &self.sessions[i].file;
+            if stamp.allows_skill_tail() {
+                crate::auto_handover::covers_skill_tail(file, stamp)
+            } else {
+                crate::auto_handover::covers(file, stamp)
+            }
+        })
     }
 
     /// A waiting "Delete the original afterwards" (`DeleteAfter`): done once the tab shows that it

@@ -13,6 +13,29 @@ use crate::{Config, Refusal, Roots};
 pub trait Bin: Send + Sync {
     /// Moves one file or folder (with everything in it) out of the way, recoverably.
     fn recycle(&self, path: &Path) -> io::Result<()>;
+
+    /// Before anything moves: whether these can go there without the shell asking to delete
+    /// them permanently instead (no Recycle Bin on the drive, too large for it). A deletion can
+    /// start from a timer (after a handover), where such a question would hold the window: the
+    /// session is then kept, with the reason (release review of 0.1.17, 4).
+    fn check(&self, _paths: &[&Path]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The most a deletion moves at once to the Recycle Bin. Windows gives the bin a share of the
+/// drive (5 to 10 %, often less on small drives); past it the shell would delete permanently,
+/// so a larger session is kept instead.
+pub const RECYCLE_MAX: u64 = 200 * 1024 * 1024;
+
+/// The size of a file, or of a folder with everything in it (links not followed).
+pub fn size_of(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| size_of(&e.path())).sum()
+    } else {
+        meta.len()
+    }
 }
 
 /// The Windows Recycle Bin, through the shell (`SHFileOperationW` with `FOF_ALLOWUNDO`). Where
@@ -58,6 +81,33 @@ impl Bin for RecycleBin {
     #[cfg(not(windows))]
     fn recycle(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "there is no Recycle Bin here"))
+    }
+
+    fn check(&self, paths: &[&Path]) -> io::Result<()> {
+        let size: u64 = paths.iter().map(|p| size_of(p)).sum();
+        if size > RECYCLE_MAX {
+            return Err(io::Error::other(format!(
+                "it is too large for the Recycle Bin ({} MB), so it would be deleted for good",
+                size / (1024 * 1024)
+            )));
+        }
+        #[cfg(windows)]
+        for path in paths {
+            use std::os::windows::ffi::OsStrExt as _;
+            use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+            let plain = shell_path(path);
+            let Some(root) = plain.ancestors().last() else { continue };
+            let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+            let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+            // SAFETY: `wide` is NUL-terminated and `info` is sized as the call expects.
+            if unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) } < 0 {
+                return Err(io::Error::other(format!(
+                    "the drive {} has no Recycle Bin, so it would be deleted for good",
+                    root.display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -144,6 +194,8 @@ pub fn delete(
     crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
         let plan = plan(file, id)?;
+        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
+        bin.check(&items).map_err(|e| Refusal::Io(format!("It was kept: {e}. Nothing was deleted.")))?;
         recycle(bin, &plan.transcript).map_err(|e| {
             Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
         })?;

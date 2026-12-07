@@ -201,3 +201,28 @@ fn a_linked_session_folder_is_left_in_place_and_not_followed() {
     assert_eq!(std::fs::read_to_string(elsewhere.join("precious.txt")).unwrap(), "keep");
     s.untouched();
 }
+
+/// Release review of 0.1.17, 4: what could not go to the Recycle Bin (none on the drive, too
+/// large) is kept with the reason, before anything moves, and no question is asked.
+#[test]
+fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
+    struct NoBin(FolderBin);
+    impl Bin for NoBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.0.recycle(path)
+        }
+        fn check(&self, _paths: &[&Path]) -> io::Result<()> {
+            Err(io::Error::other("the drive X: has no Recycle Bin, so it would be deleted for good"))
+        }
+    }
+    let s = setup("delete-no-bin");
+    let bin = NoBin(s.bin());
+    let Err(Refusal::Io(why)) = delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
+        panic!("refused")
+    };
+    assert!(why.contains("no Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
+    assert!(bin.0.moved().is_empty() && s.transcript.is_file() && s.folder.is_dir());
+    // The size counts the folder with everything in it.
+    assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
+    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_ok(), "a small session on a fixed drive");
+}

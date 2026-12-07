@@ -67,6 +67,21 @@ impl Meaning {
         }
     }
 
+    /// A test's own run, held until cancelled.
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self) {
+        let job = Job::start(
+            || {},
+            |cancel, _| {
+                while !cancel.cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err("Cancelled".to_owned())
+            },
+        );
+        self.job = job.ok();
+    }
+
     pub fn listing_models(&self) -> bool {
         self.models.as_ref().is_some_and(Job::running)
     }

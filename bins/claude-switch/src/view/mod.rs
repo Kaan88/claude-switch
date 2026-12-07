@@ -182,6 +182,15 @@ fn own_from_chunked(path: &Path, launch: i64, chunk: usize) -> u64 {
 }
 
 impl Pane {
+    /// The transcript says a turn runs: a tool call is pending, or a prompt has no ended turn
+    /// after it. An idle session at its prompt does not.
+    pub(crate) fn turn_runs(&self) -> bool {
+        use claude_switch_core::transcript::ChatPhase;
+        let chat = &self.model.chat;
+        chat.pending.is_some()
+            || chat.prompt.is_some() && chat.latest.map(|(_, phase)| phase) != Some(ChatPhase::EndTurn)
+    }
+
     /// The session's working folder.
     pub(crate) fn folder(&self) -> &std::path::Path {
         &self.cwd

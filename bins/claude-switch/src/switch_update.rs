@@ -362,6 +362,20 @@ impl SwitchUpdate {
     }
 }
 
+/// Whether a tab is still at work for the restart ([`AppState::restart_busy`]).
+fn tab_working(tab: &crate::tabs::Tab) -> bool {
+    if !tab.any_running() {
+        return false;
+    }
+    if let Some(stream) = &tab.stream {
+        return !stream.session.at_rest();
+    }
+    match &tab.pane {
+        Some(pane) if tab.panes.extra.is_empty() => pane.turn_runs(),
+        _ => true,
+    }
+}
+
 fn restart_blocker(second_window: bool, busy: Option<String>, save_blocked: bool) -> Result<(), String> {
     if second_window {
         Err("Use the main Claude Switch window.".into())
@@ -412,8 +426,12 @@ impl AppState {
     }
 
     /// What keeps the restart from happening now, said as the thing to wait for.
+    ///
+    /// A Claude tab holds it only while its turn runs (an idle one at its prompt is reopened
+    /// after the restart); a JSON tab while its session is not at rest; any other tab while its
+    /// program runs (release review of 0.1.17, 5).
     fn restart_busy(&self) -> Option<String> {
-        if let Some(tab) = self.tabs.list.iter().find(|t| t.any_running()) {
+        if let Some(tab) = self.tabs.list.iter().find(|t| tab_working(t)) {
             return Some(format!("Tab \"{}\" is still working.", tab.title()));
         }
         let why = if self.restore.restoring() {
@@ -430,6 +448,8 @@ impl AppState {
             "The desktop app is still starting."
         } else if self.naming_job.is_some() {
             "A name is still being suggested."
+        } else if self.meaning.running() {
+            "Sessions are still being summarized for search by meaning (Cancel it in the sessions list)."
         } else if self.branch_jobs != 0 {
             "A branch is still being made."
         } else if self.opencode.job_pending() {
@@ -742,6 +762,25 @@ mod tests {
         assert!(matches!(state.switch_update.phase, Phase::Idle));
         assert_eq!(state.switch_update.feedback.as_deref(), Some(HTTP_BASE));
         assert!(state.info.is_none());
+    }
+
+    /// Release review of 0.1.17, 5: a background summary run holds the restart; a tab whose
+    /// program has ended does not.
+    #[test]
+    fn a_background_summary_run_holds_the_restart() {
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        state.meaning.hold();
+        assert!(state.meaning.running());
+        assert!(state.restart_busy().is_some_and(|why| why.contains("summarized")), "{:?}", state.restart_busy());
+        state.meaning.cancel();
+        while state.meaning.running() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        state.take_meaning_job();
+        let new = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
+        let tab = state.tabs.open(new, crate::term::Term::empty((8, 4)));
+        assert!(!tab_working(state.tabs.get(tab).unwrap()), "nothing runs in it");
+        assert_eq!(state.restart_busy(), None);
     }
 
     #[test]
