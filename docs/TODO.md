@@ -86,7 +86,7 @@ window, two identical queued drafts, and Stop held while a turn ends. Still to d
   cached); the code header still hides the renderer's own language label with a patch (in the
   box's colour, only in the band the renderer keeps free of code, never over a selection) as the
   renderer has no setting to leave it out.
-- Not updated: the README's screenshots, this file's Chat items.
+- Not updated: this file's Chat items (the README's screenshots were drawn again 2026-12-07).
 
 ## Review later: CPU and memory (2026-11-29, for 0.1.10)
 
