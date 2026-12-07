@@ -23,11 +23,6 @@ pub trait Bin: Send + Sync {
     }
 }
 
-/// The most a deletion moves at once to the Recycle Bin. Windows gives the bin a share of the
-/// drive (5 to 10 %, often less on small drives); past it the shell would delete permanently,
-/// so a larger session is kept instead.
-pub const RECYCLE_MAX: u64 = 200 * 1024 * 1024;
-
 /// The size of a file, or of a folder with everything in it (links not followed).
 pub fn size_of(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
@@ -84,30 +79,82 @@ impl Bin for RecycleBin {
     }
 
     fn check(&self, paths: &[&Path]) -> io::Result<()> {
-        let size: u64 = paths.iter().map(|p| size_of(p)).sum();
-        if size > RECYCLE_MAX {
-            return Err(io::Error::other(format!(
-                "it is too large for the Recycle Bin ({} MB), so it would be deleted for good",
-                size / (1024 * 1024)
-            )));
-        }
         #[cfg(windows)]
         for path in paths {
-            use std::os::windows::ffi::OsStrExt as _;
-            use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
-            let plain = shell_path(path);
-            let Some(root) = plain.ancestors().last() else { continue };
-            let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-            let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-            // SAFETY: `wide` is NUL-terminated and `info` is sized as the call expects.
-            if unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) } < 0 {
-                return Err(io::Error::other(format!(
-                    "the drive {} has no Recycle Bin, so it would be deleted for good",
-                    root.display()
-                )));
+            if let Some(why) = windows_bin::refuses(&shell_path(path), size_of(path)) {
+                return Err(io::Error::other(why));
             }
         }
+        #[cfg(not(windows))]
+        let _ = paths;
         Ok(())
+    }
+}
+
+/// What the shell would do with a file on its drive instead of moving it to the Recycle Bin:
+/// the drive has none, is set to delete at once ("Don't move files to the Recycle Bin", per drive
+/// or for all), or its bin is smaller than the file.
+#[cfg(windows)]
+mod windows_bin {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+
+    const BIT_BUCKET: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket";
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    fn dword(key: &str, name: &str) -> Option<u32> {
+        let (key, name) = (wide(key), wide(name));
+        let mut value = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: both strings are NUL-terminated; `value` is a DWORD and `size` says so.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (status == 0).then_some(value)
+    }
+
+    pub(super) fn refuses(path: &Path, size: u64) -> Option<String> {
+        let root = path.ancestors().last()?;
+        let shown = root.display();
+        let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        // SAFETY: `root_wide` is NUL-terminated and `info` is sized as the call expects.
+        if unsafe { SHQueryRecycleBinW(root_wide.as_ptr(), &mut info) } < 0 {
+            return Some(format!("the drive {shown} has no Recycle Bin"));
+        }
+        let mut volume = [0u16; 64];
+        // SAFETY: `root_wide` ends in a backslash and a NUL; `volume` holds the 50 characters asked.
+        let named = unsafe { GetVolumeNameForVolumeMountPointW(root_wide.as_ptr(), volume.as_mut_ptr(), 64) } != 0;
+        let volume = String::from_utf16_lossy(&volume[..volume.iter().position(|&c| c == 0).unwrap_or(0)]);
+        let guid =
+            named.then(|| volume.find('{').zip(volume.find('}')).map(|(a, b)| volume[a..=b].to_owned())).flatten();
+        let key = guid.map(|guid| format!(r"{BIT_BUCKET}\Volume\{guid}"));
+        let nuke = key.as_deref().and_then(|k| dword(k, "NukeOnDelete")).or_else(|| dword(BIT_BUCKET, "NukeOnDelete"));
+        if nuke == Some(1) {
+            return Some(format!("the drive {shown} is set to delete files at once, not to the Recycle Bin"));
+        }
+        let capacity = key.as_deref().and_then(|k| dword(k, "MaxCapacity"));
+        if let Some(mb) = capacity.filter(|mb| size > u64::from(*mb) * 1024 * 1024) {
+            return Some(format!(
+                "it is larger ({} MB) than the Recycle Bin of the drive {shown} ({mb} MB)",
+                size / (1024 * 1024)
+            ));
+        }
+        None
     }
 }
 
@@ -191,11 +238,43 @@ pub fn delete(
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
 ) -> Result<Outcome, Refusal> {
+    delete_as(roots, config, id, file, bin, also, false)
+}
+
+/// As [`delete`], started by Switch itself (after a handover, from a timer) rather than by the
+/// user's Delete: what the shell could not put in the Recycle Bin ([`Bin::check`]) is kept, with
+/// the reason, before anything moves, so no question about deleting for good can come up.
+pub fn delete_unattended(
+    roots: &Roots,
+    config: &Config,
+    id: &str,
+    file: &Path,
+    bin: &dyn Bin,
+    also: impl FnOnce() -> Result<(), String>,
+) -> Result<Outcome, Refusal> {
+    delete_as(roots, config, id, file, bin, also, true)
+}
+
+fn delete_as(
+    roots: &Roots,
+    config: &Config,
+    id: &str,
+    file: &Path,
+    bin: &dyn Bin,
+    also: impl FnOnce() -> Result<(), String>,
+    unattended: bool,
+) -> Result<Outcome, Refusal> {
     crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
         let plan = plan(file, id)?;
-        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
-        bin.check(&items).map_err(|e| Refusal::Io(format!("It was kept: {e}. Nothing was deleted.")))?;
+        if unattended {
+            let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
+            bin.check(&items).map_err(|e| {
+                Refusal::Io(format!(
+                    "It was kept: {e}, so it would be deleted for good. Delete it from the list to be asked. Nothing was deleted."
+                ))
+            })?;
+        }
         recycle(bin, &plan.transcript).map_err(|e| {
             Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
         })?;

@@ -212,12 +212,13 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
             self.0.recycle(path)
         }
         fn check(&self, _paths: &[&Path]) -> io::Result<()> {
-            Err(io::Error::other("the drive X: has no Recycle Bin, so it would be deleted for good"))
+            Err(io::Error::other("the drive X: has no Recycle Bin"))
         }
     }
     let s = setup("delete-no-bin");
     let bin = NoBin(s.bin());
-    let Err(Refusal::Io(why)) = delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
+    // The user's own Delete is not checked this way (the shell asks then); Switch's is.
+    let Err(Refusal::Io(why)) = delete_unattended(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
         panic!("refused")
     };
     assert!(why.contains("no Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
@@ -225,4 +226,7 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     // The size counts the folder with everything in it.
     assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
     assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_ok(), "a small session on a fixed drive");
+    // The user's own Delete is not held by it, whatever the size (the shell asks then).
+    delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
+    assert!(!s.transcript.exists());
 }

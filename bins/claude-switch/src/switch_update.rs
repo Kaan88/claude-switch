@@ -362,25 +362,33 @@ impl SwitchUpdate {
     }
 }
 
-/// Whether a tab is still at work for the restart ([`AppState::restart_busy`]).
-fn tab_working(tab: &crate::tabs::Tab) -> bool {
+/// What in a tab the restart would end, said as the whole notice ([`AppState::restart_busy`]).
+/// A Claude tab holds it while anything in it runs or is on its way, its background work too (a
+/// dev server, a subagent, a worker job): the same test as a tab going to sleep
+/// (`goal::unrest_for_memory`, not strict: a draft is saved). Any other tab whose program runs
+/// (a shell, OpenCode, split panes) holds it as well: Switch cannot tell its prompt from work.
+fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String> {
     if !tab.any_running() {
-        return false;
+        return None;
     }
-    if let Some(stream) = &tab.stream {
-        return !stream.session.at_rest();
+    let claude = tab.pane.is_some() && tab.panes.extra.is_empty() && tab.opencode.is_none();
+    if claude {
+        let why = crate::view::chat::goal::unrest_for_memory(tab, now, false)?;
+        return Some(format!("Tab \"{}\": {why}. {WHEN_DONE}", tab.title()));
     }
-    match &tab.pane {
-        Some(pane) if tab.panes.extra.is_empty() => pane.turn_runs(),
-        _ => true,
-    }
+    Some(format!(
+        "Tab \"{}\" runs a program of its own, which the restart would end. Close the tab, then restart to update.",
+        tab.title()
+    ))
 }
+
+const WHEN_DONE: &str = "Restart to update when it is done.";
 
 fn restart_blocker(second_window: bool, busy: Option<String>, save_blocked: bool) -> Result<(), String> {
     if second_window {
         Err("Use the main Claude Switch window.".into())
     } else if let Some(why) = busy {
-        Err(format!("{why} Restart to update when it is done."))
+        Err(why)
     } else if save_blocked {
         Err("Claude Switch needs to be able to save your tabs and layout before restarting.".into())
     } else {
@@ -431,8 +439,9 @@ impl AppState {
     /// after the restart); a JSON tab while its session is not at rest; any other tab while its
     /// program runs (release review of 0.1.17, 5).
     fn restart_busy(&self) -> Option<String> {
-        if let Some(tab) = self.tabs.list.iter().find(|t| tab_working(t)) {
-            return Some(format!("Tab \"{}\" is still working.", tab.title()));
+        let now = std::time::Instant::now();
+        if let Some(why) = self.tabs.list.iter().find_map(|t| tab_working(t, now)) {
+            return Some(why);
         }
         let why = if self.restore.restoring() {
             "Your tabs are still opening."
@@ -466,7 +475,7 @@ impl AppState {
         } else {
             return None;
         };
-        Some(why.to_owned())
+        Some(format!("{why} {WHEN_DONE}"))
     }
 
     pub(crate) fn switch_restart_allowed(&self) -> Result<(), String> {
@@ -779,7 +788,7 @@ mod tests {
         state.take_meaning_job();
         let new = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: None, account: None };
         let tab = state.tabs.open(new, crate::term::Term::empty((8, 4)));
-        assert!(!tab_working(state.tabs.get(tab).unwrap()), "nothing runs in it");
+        assert!(tab_working(state.tabs.get(tab).unwrap(), std::time::Instant::now()).is_none(), "nothing runs in it");
         assert_eq!(state.restart_busy(), None);
     }
 
@@ -806,7 +815,10 @@ mod tests {
         state.compact.retiring.clear();
         assert_eq!(state.restart_busy(), None);
         state.branch_jobs = 1;
-        assert_eq!(state.restart_busy().as_deref(), Some("A branch is still being made."));
+        assert_eq!(
+            state.restart_busy().as_deref(),
+            Some("A branch is still being made. Restart to update when it is done.")
+        );
         let why = state.switch_restart_allowed().unwrap_err();
         assert_eq!(why, "A branch is still being made. Restart to update when it is done.");
     }

@@ -550,13 +550,15 @@ impl AppState {
             let elsewhere = self.tabs.get(id).and_then(|t| t.handover_offer.as_ref()).is_some_and(|o| {
                 o.entered && self.marks.handed_over_to(&o.job.from_session).map(str::to_owned) != o.handed_over
             });
-            // The original went on after the offer was made: the summary no longer covers it.
+            // The original went on after the offer was made: the summary no longer covers it. The
+            // same rule as the delete's (`original_unchanged`): bookkeeping, and for a handover the
+            // session asked for itself the skill's own tail, is no going on (release review 2, 3).
             let went_on = self
                 .tabs
                 .get(id)
                 .and_then(|t| t.handover_offer.as_ref())
                 .and_then(|o| o.job.seen.original.map(|stamp| (o.job.from_session.clone(), stamp)))
-                .is_some_and(|(from, stamp)| self.original_stamp(&from) != Some(stamp));
+                .is_some_and(|(from, stamp)| !self.original_unchanged(&from, stamp));
             let Some(tab) = self.tabs.get_mut(id) else { continue };
             let simulated = demo || tab.pane.as_ref().is_some_and(|pane| pane.chat.demo);
             let current = tab.resume_id.clone();
@@ -1594,6 +1596,32 @@ mod tests {
         shows_new(&mut r, now);
         assert!(!r.notice().contains("was not deleted"), "{}", r.notice());
         assert!(r.st.toasts.find(|t| t.contains("not deleted") && t.starts_with("Demo")).is_some());
+    }
+
+    /// Release review 2, 3: a /switch-compact handover that stopped after /clear and is finished
+    /// from the box: the skill's own records after its summary are no going on, so it finishes as
+    /// the handover it was (link, pin and goal); a user's own turn still makes it ordinary.
+    #[test]
+    fn an_offered_skill_handover_is_finished_as_a_handover_despite_the_skills_own_tail() {
+        for (user_turn, handed_over) in [(false, true), (true, false)] {
+            let mut r = Real::new("offer-skill-tail");
+            let file = list_old(&mut r);
+            let now = Instant::now();
+            offered_with_delete(&mut r, now);
+            let basis = std::fs::metadata(&file).unwrap().len();
+            r.tab().handover_offer.as_mut().unwrap().job.seen.original =
+                Some(crate::auto_handover::Stamp::skill_tail(basis));
+            let mut log = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            let tail: &[u8] = b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Handed over.\"}]}}\n";
+            std::io::Write::write_all(&mut log, tail).unwrap();
+            if user_turn {
+                std::io::Write::write_all(&mut log, b"{\"type\":\"user\",\"message\":{\"content\":\"more\"}}\n")
+                    .unwrap();
+            }
+            user_sends(&mut r, now);
+            r.st.in_place_tick(now);
+            assert_eq!(r.st.marks.handed_over_to(OLD).is_some(), handed_over, "user turn {user_turn}");
+        }
     }
 
     /// Verification V2-N3: another handover started in the tab while the offer waited is not lost
