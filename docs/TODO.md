@@ -29,8 +29,8 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 - **Not built, from the MCP item:** turning a server off per folder (Claude Code has no `claude mcp`
   command for it; `/mcp disable` writes `disabledMcpServers` in the project entry of `.claude.json`)
   and the per-tab "Artifacts tools" switch (the narrowest way needs one logged run with a live Claude
-  Code). About 70 duplicate pairs left from before the fix still need deleting by hand. About 70 duplicate pairs left from before the fix still need deleting by
-  hand.
+  Code). The duplicate pairs left from before the fix were
+  cleared on 2026-12-07 (55 originals to the Recycle Bin; 6 kept because they had turns after the handover).
 - **Owed before the next release:** a Fable review of everything since 0.1.16 (release rule); the
   open-PR check below; the owner's live checks in "Owner's live checks before 0.1.17" (the new
   screens, helper test calls, a Haiku handover, the new delete rules and the rest are listed there).
