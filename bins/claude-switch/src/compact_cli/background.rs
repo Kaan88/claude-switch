@@ -16,6 +16,9 @@ const MAX_JOB: u64 = 256 * 1024;
 const MAX_ARGS: usize = 16;
 pub(super) const FAILED_VERSION: &str = "claude-switch-handover-failed-1";
 pub(super) const NOTE_VERSION: &str = "claude-switch-handover-note-1";
+/// The job file's version: 2 adds who asked (`skill`, `runsAs`); a file without it is read as
+/// typed by hand, with no account to prefer.
+const JOB_VERSION: u64 = 2;
 /// The notice's text, in bytes (the request stays under `handover_pipe::MAX_REQUEST`).
 const MAX_NOTICE: usize = 1500;
 
@@ -27,7 +30,10 @@ pub(super) fn start(options: Options) -> Result<String, String> {
     // Read now: the plugin removes its focus file as soon as this returns.
     let focus = options.focus_file.as_deref().map(Path::new).map(super::focus_from_file).transpose()?;
     let label = super::name_of(&ready.roots, &ready.session);
-    let job = job_bytes(&job_args(&options, &ready.session.id), focus.as_deref(), &label)?;
+    // Read here, where the caller's environment still is: the detached process starts without
+    // Claude Code's variables, so it could not tell the skill or its tab's account.
+    let caller = super::caller_from_env(&ready.roots, &ready.config, &ready.session);
+    let job = job_bytes(&job_args(&options, &ready.session.id), focus.as_deref(), &label, &caller)?;
     let key = new_key()?;
     let path = job_path(&key).ok_or("Invalid background job name.")?;
     write_new(&path, &job).map_err(|_| "Could not write the background handover job.")?;
@@ -66,8 +72,11 @@ fn launched_line(launched: std::io::Result<()>, label: &str) -> Result<String, S
 
 /// The job as written, refused here (not in the detached process, after the caller was told
 /// it started) when it would exceed what the process reads.
-fn job_bytes(args: &[String], focus: Option<&str>, label: &str) -> Result<Vec<u8>, String> {
-    let job = serde_json::json!({ "args": args, "focus": focus, "label": label }).to_string().into_bytes();
+fn job_bytes(args: &[String], focus: Option<&str>, label: &str, caller: &super::Caller) -> Result<Vec<u8>, String> {
+    let job = serde_json::json!({ "v": JOB_VERSION, "args": args, "focus": focus, "label": label,
+        "skill": caller.skill, "runsAs": caller.runs_as })
+    .to_string()
+    .into_bytes();
     if job.len() as u64 > MAX_JOB {
         return Err(format!(
             "The focus text is too large for a background handover ({} KiB once written; at most {} KiB). Shorten it \
@@ -177,6 +186,18 @@ fn parse_job(bytes: &[u8]) -> Result<(Options, String), String> {
         _ => return Err(invalid.into()),
     };
     let label = job["label"].as_str().map(|l| one_line(l, 200)).unwrap_or_default();
+    options.caller = Some(match job["v"].as_u64() {
+        None | Some(1) => super::Caller::default(),
+        Some(JOB_VERSION) => super::Caller {
+            skill: job["skill"].as_bool().ok_or(invalid)?,
+            runs_as: match &job["runsAs"] {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(slug) if slug.len() <= 100 => Some(slug.clone()),
+                _ => return Err(invalid.into()),
+            },
+        },
+        Some(_) => return Err(invalid.into()),
+    });
     Ok((options, label))
 }
 
@@ -454,13 +475,47 @@ mod tests {
         let args = ["--session".to_owned(), ID.to_owned(), "--open".to_owned()];
         // Under the 64,000-byte focus limit, but six bytes a character once escaped.
         let control = "\u{1}".repeat(63_000);
-        let e = job_bytes(&args, Some(&control), "Work").unwrap_err();
+        let e = job_bytes(&args, Some(&control), "Work", &Default::default()).unwrap_err();
         assert!(e.contains("too large") && e.contains("256 KiB"), "{e}");
         // The largest plain focus fits and is read back as written.
         let plain = "x".repeat(64_000);
-        let job = job_bytes(&args, Some(&plain), "Work").unwrap();
+        let job = job_bytes(&args, Some(&plain), "Work", &Default::default()).unwrap();
         let (options, label) = parse_job(&job).unwrap();
         assert_eq!((options.focus.as_deref(), label.as_str()), (Some(plain.as_str()), "Work"));
-        assert!(parse_job(&job_bytes(&args, None, "Work").unwrap()).unwrap().0.focus.is_none());
+        assert!(parse_job(&job_bytes(&args, None, "Work", &Default::default()).unwrap()).unwrap().0.focus.is_none());
+    }
+
+    /// Release review 3: the detached job runs without Claude Code's variables, so who asked is
+    /// read where the skill's command still has them and travels in the job file. From a
+    /// first-account tab (no `CLAUDE_CONFIG_DIR`) and from a further account's tab, the job then
+    /// knows the skill asked and writes on that tab's account; an older job file is typed by hand.
+    #[test]
+    fn who_asked_travels_through_the_background_job() {
+        let roots = claude_switch_core::Roots { home: "C:/home".into(), appdata: "C:/appdata".into() };
+        let mut config = crate::demo::config();
+        let primary = roots.primary_cli_dir();
+        config.accounts[0].cli_dir = primary.clone();
+        let (first, further) = (config.accounts[0].clone(), config.accounts[1].clone());
+        let mut session = crate::demo::scan(&config).sessions[0].clone();
+        session.file = primary.join("projects").join("p").join(format!("{ID}.jsonl"));
+        let args = ["--session".to_owned(), ID.to_owned(), "--open".to_owned()];
+        for (dir, account) in [(None, &first), (Some(further.cli_dir.as_path()), &further)] {
+            let caller = super::super::caller_with(&roots, &config, &session, true, dir);
+            assert_eq!(caller, super::super::Caller { skill: true, runs_as: Some(account.slug.clone()) });
+            let (options, _) = parse_job(&job_bytes(&args, None, "Work", &caller).unwrap()).unwrap();
+            let read = options.caller.clone().unwrap();
+            assert_eq!(read, caller, "read back in the job");
+            let writers =
+                claude_switch_core::helpers::writer_accounts(&config, read.runs_as.as_deref(), &config.current);
+            assert_eq!(writers[0].slug, account.slug, "the tab's account writes");
+        }
+        // Typed by hand (no Claude Code): neither.
+        let typed = super::super::caller_with(&roots, &config, &session, false, None);
+        assert_eq!(typed, super::super::Caller::default());
+        // A job file written before the version: typed by hand.
+        let old = serde_json::json!({ "args": args, "focus": null, "label": "Work" }).to_string();
+        assert_eq!(parse_job(old.as_bytes()).unwrap().0.caller, Some(super::super::Caller::default()));
+        let bad = serde_json::json!({ "v": 2, "args": args, "label": "Work", "skill": "yes" }).to_string();
+        assert!(parse_job(bad.as_bytes()).is_err());
     }
 }

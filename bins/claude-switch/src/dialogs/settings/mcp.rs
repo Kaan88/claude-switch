@@ -72,9 +72,30 @@ impl Read {
 /// A change, asked about before it runs (`Pending::Mcp`). Accounts by slug.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Plan {
-    Remove { name: String, scope: Scope, accounts: Vec<String> },
-    AddToAll { name: String, from: String, to: Vec<String> },
-    AlwaysLoad { name: String, scope: Scope, accounts: Vec<String>, to: Option<bool> },
+    Remove {
+        name: String,
+        scope: Scope,
+        accounts: Vec<String>,
+    },
+    AddToAll {
+        name: String,
+        from: String,
+        to: Vec<String>,
+    },
+    AlwaysLoad {
+        name: String,
+        scope: Scope,
+        accounts: Vec<String>,
+        to: Option<bool>,
+    },
+    /// Puts the copy at `backup` back over the server now under its name, in the safe order.
+    RestoreOver {
+        backup: PathBuf,
+    },
+    /// Deletes the copy at `backup`, putting nothing back.
+    Discard {
+        backup: PathBuf,
+    },
 }
 
 /// What a button does.
@@ -95,6 +116,8 @@ enum Op {
     AlwaysLoad(usize),
     /// Puts a server back from a copy a change left, by its place.
     Restore(usize),
+    /// Asks, then deletes that copy.
+    Discard(usize),
 }
 
 pub(super) fn owns(id: u32) -> bool {
@@ -250,6 +273,8 @@ fn build(st: &AppState) -> (Vec<Row>, Vec<Op>) {
         let account = st.config.accounts.iter().find(|a| a.slug == b.account).map_or(b.account.as_str(), |a| &a.name);
         let id = action(&mut ops, Op::Restore(i));
         rows.push(Row::action(id, format!("{} in {account}: a change did not finish", b.name), "Restore"));
+        let id = action(&mut ops, Op::Discard(i));
+        rows.push(Row::action(id, format!("{} in {account}: its saved copy", b.name), "Discard"));
     }
     let Some(servers) = &r.servers else {
         rows.push(Row::choice(next, "Servers", &["Reading…"], 0));
@@ -339,8 +364,37 @@ pub(super) fn apply(st: &mut AppState, id: u32) {
     let Some(servers) = st.mcp_servers.servers.clone() else { return };
     match op {
         Op::Check => check(st),
+        Op::Discard(i) => {
+            let Some(backup) = st.mcp_servers.backups.get(i).cloned() else { return };
+            let text = format!(
+                "Deletes the copy of {} that a change which did not finish left in Switch's data folder. The server stays as it is now in Claude Code.",
+                backup.name
+            );
+            confirm(
+                st,
+                format!("Discard the copy of {}?", backup.name),
+                text,
+                "Discard",
+                Plan::Discard { backup: backup.path },
+            );
+        }
         Op::Restore(i) => {
             let Some(backup) = st.mcp_servers.backups.get(i).cloned() else { return };
+            let account = st.config.accounts.iter().find(|a| a.slug == backup.account).map(|a| a.name.clone());
+            let exists = account.is_some_and(|account| {
+                servers
+                    .iter()
+                    .any(|s| s.name == backup.name && s.scope == backup.scope && s.accounts.contains(&account))
+            });
+            if exists {
+                let text = format!(
+                    "{} exists again under its name. Its entry is replaced by the saved copy, the copy first under a temporary name, so the server is never gone.",
+                    backup.name
+                );
+                let plan = Plan::RestoreOver { backup: backup.path };
+                confirm(st, format!("Replace {} with its saved copy?", backup.name), text, "Replace", plan);
+                return;
+            }
             change(st, move |_, accounts, run| {
                 let account =
                     accounts.iter().find(|a| a.slug == backup.account).ok_or("That account is no longer in Switch.")?;
@@ -440,6 +494,24 @@ pub(crate) fn run_plan(st: &mut AppState, plan: Plan) {
             each(accounts, &to, |a| run(&mcp_edit::add_json(a, &name, &json, &Scope::User)).map(|_| ()))?;
             Ok(format!("{name} added."))
         }),
+        Plan::Discard { backup } => change(st, move |roots, _, _| {
+            let found = mcp_edit::backups(&mcp_edit::backup_dir(roots)).into_iter().find(|b| b.path == backup);
+            let Some(found) = found else { return Ok("The copy was already gone.".into()) };
+            mcp_edit::discard(&found)?;
+            Ok(format!("The copy of {} was deleted.", found.name))
+        }),
+        Plan::RestoreOver { backup } => change(st, move |roots, accounts, run| {
+            let dir = mcp_edit::backup_dir(roots);
+            let found = mcp_edit::backups(&dir).into_iter().find(|b| b.path == backup).ok_or("The copy is gone.")?;
+            let account =
+                accounts.iter().find(|a| a.slug == found.account).ok_or("That account is no longer in Switch.")?;
+            let taken = |n: &str| mcp_edit::server_json(roots, account, n, &found.scope).is_some();
+            match mcp_edit::server_json(roots, account, &found.name, &found.scope) {
+                Some(current) => mcp_edit::restore_over(run, &dir, account, &found, &current, &taken)?,
+                None => mcp_edit::restore(run, account, &found)?,
+            }
+            Ok(format!("{} put back in {}.", found.name, account.name))
+        }),
         Plan::AlwaysLoad { name, scope, accounts: on, to } => change(st, move |roots, accounts, run| {
             let dir = mcp_edit::backup_dir(roots);
             each(accounts, &on, |a| {
@@ -449,7 +521,8 @@ pub(crate) fn run_plan(st: &mut AppState, plan: Plan) {
                     return Ok(());
                 }
                 let new = mcp_edit::with_always_load(&old, to);
-                mcp_edit::replace_server(run, &dir, a, &name, &scope, &old, &new)
+                let taken = |n: &str| mcp_edit::server_json(roots, a, n, &scope).is_some();
+                mcp_edit::replace_server(run, &dir, a, &name, &scope, &old, &new, &taken)
             })?;
             Ok(format!("{name}: how its tools load was changed."))
         }),
@@ -604,6 +677,34 @@ mod tests {
         run_plan(&mut st, plan);
         assert_eq!(st.mcp_servers.notice.as_deref(), Some("The demo changes nothing."));
         assert!(!st.mcp_servers.changing());
+    }
+
+    /// Release review 3: a copy a crash left can be discarded (asked first), and Restore over a
+    /// server that exists again under its name asks to replace it rather than failing.
+    #[test]
+    fn a_left_copy_can_be_discarded_and_restored_over_an_existing_server() {
+        let mut st = demo_state();
+        let files = st.mcp_servers.servers.as_ref().unwrap()[0].clone();
+        let account = st.config.accounts.iter().find(|a| files.accounts.contains(&a.name)).unwrap().slug.clone();
+        let path = PathBuf::from("C:/data/mcp-backups/main-files.json");
+        st.mcp_servers.backups = vec![Backup {
+            path: path.clone(),
+            account,
+            name: files.name.clone(),
+            scope: files.scope.clone(),
+            server: serde_json::json!({"command": "npx"}),
+        }];
+        let ops = build(&st).1;
+        let discard = ops.iter().position(|o| *o == Op::Discard(0)).expect("a Discard button");
+        apply(&mut st, ACTION + discard as u32);
+        let (text, plan) = plan_of(&mut st);
+        assert!(text.contains("stays as it is"), "{text}");
+        assert_eq!(plan, Plan::Discard { backup: path.clone() });
+        let restore = ops.iter().position(|o| *o == Op::Restore(0)).unwrap();
+        apply(&mut st, ACTION + restore as u32);
+        let (text, plan) = plan_of(&mut st);
+        assert!(text.contains("exists again") && text.contains("temporary name"), "{text}");
+        assert_eq!(plan, Plan::RestoreOver { backup: path });
     }
 
     #[test]

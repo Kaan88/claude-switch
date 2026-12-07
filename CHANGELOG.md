@@ -13,16 +13,15 @@
 - **Summarize for search by meaning runs in the background**, with its progress and Cancel in the strip above the session list instead of a dialog.
 - **Jump lines in Chat:** a mark at the right edge for each message you sent; the one in view is highlighted, pointing shows its first line, a click scrolls to it, and the top mark loads earlier messages.
 - A returned draft no longer comes into the box while an effort change runs or history loads a page, and after `/clear` the model chip reads the new chat's header again.
-- Goal reminders, sends, sleep and automatic handovers wait for a subagent that waits on its own background work, as for a running one; a workflow run with no end and no write for two minutes no longer holds them for ever (its row says Unknown and why).
+- Goal reminders, sends, sleep and automatic handovers wait for a subagent that waits on its own background work, as for a running one; a workflow run with no end and no write for two minutes (30 minutes while an agent has a command open) no longer holds them for ever (its row says Unknown and why).
 - A tab whose terminal ended while Claude Code ran is no longer let go when Windows' process list cannot be read for a moment.
 - With two tabs on one session, a handover continues in the tab it was asked from, and its progress card moves with it.
 - An update restart can no longer lose its reopened tabs to another Claude Switch window, a slow exit or "Reopen tabs: Never".
 - A release copy that cannot be opened for updating says why on the update row.
 - JSON tabs wait for your claude.ai connectors (such as artifacts) for up to 5 seconds at start before the first request, and Chat says so when they are not connected.
 - **Settings › Workers lists every outside piece Switch uses**, found or not, with its version, and what is off without it.
-- **MCP servers of every account** are listed under Settings › Claude Code › Status and can be changed there: check each server's connection, remove it from one account or all, copy a user server to every account, and choose whether its tools always load, all through `claude mcp`.
+- **MCP servers of every account** are listed under Settings › Claude Code › Status and can be changed there: check each server's connection, remove it from one account or all, copy a user server to every account, and choose whether its tools always load, all through `claude mcp`. Every change asks first; one that stops halfway is offered under Restore.
 - The account drop-down shows each account's colour dot; the Workers tab has Copy output and shows wrapped shell commands as the shell reads them.
-- Workflows with an agent in a long command are no longer taken as over after two quiet minutes.
 - **Find in Chat** (Ctrl+Shift+F) and **Copy** on every answer; a selection across blocks copies Markdown.
 - **Slash commands from Chat.** A command followed by several lines goes as one paste. Panel commands such as `/mcp` and `/config` open in the terminal drawer; in JSON tabs they open Switch's own pages. A message waits when Chat finds no input line instead of stopping.
 - **Keep background commands running** (on by default). Background tasks carried over a handover show in the side panel, and a goal no longer pauses while its background work runs.

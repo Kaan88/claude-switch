@@ -99,7 +99,9 @@ mod windows_bin {
     use std::os::windows::ffi::OsStrExt as _;
     use std::path::Path;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
     use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
 
     const BIT_BUCKET: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket";
@@ -108,14 +110,21 @@ mod windows_bin {
         text.encode_utf16().chain([0]).collect()
     }
 
+    /// The group policy "Do not move deleted files to the Recycle Bin", for the user or the machine.
+    const POLICY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+
     fn dword(key: &str, name: &str) -> Option<u32> {
+        dword_in(HKEY_CURRENT_USER, key, name)
+    }
+
+    fn dword_in(root: HKEY, key: &str, name: &str) -> Option<u32> {
         let (key, name) = (wide(key), wide(name));
         let mut value = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
         // SAFETY: both strings are NUL-terminated; `value` is a DWORD and `size` says so.
         let status = unsafe {
             RegGetValueW(
-                HKEY_CURRENT_USER,
+                root,
                 key.as_ptr(),
                 name.as_ptr(),
                 RRF_RT_REG_DWORD,
@@ -135,6 +144,12 @@ mod windows_bin {
         // SAFETY: `root_wide` is NUL-terminated and `info` is sized as the call expects.
         if unsafe { SHQueryRecycleBinW(root_wide.as_ptr(), &mut info) } < 0 {
             return Some(format!("the drive {shown} has no Recycle Bin"));
+        }
+        let policy = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .any(|root| dword_in(root, POLICY, "NoRecycleFiles") == Some(1));
+        if policy {
+            return Some("a policy on this computer deletes files at once instead of using the Recycle Bin".into());
         }
         let mut volume = [0u16; 64];
         // SAFETY: `root_wide` ends in a backslash and a NUL; `volume` holds the 50 characters asked.
