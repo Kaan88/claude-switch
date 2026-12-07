@@ -632,8 +632,22 @@ impl AppState {
                 }
             }
             Target::WorkerCancel => self.ask_cancel_worker(),
+            Target::WorkerCopy => {
+                if let Some(text) = self.worker_output_text() {
+                    mdshared_ui::platform::set_clipboard_text(&text);
+                    let id = self.workers.selected.clone().unwrap_or_default();
+                    self.workers.notice = Some((id, Severity::Info, "Output copied", String::new()));
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The selected job's output as the pane shows it, when there is any.
+    pub(crate) fn worker_output_text(&self) -> Option<String> {
+        let id = self.workers.selected_job()?.id.as_str();
+        let o = self.workers.output.as_ref().filter(|o| o.id == id && !o.entries.is_empty())?;
+        Some(output_text(&o.entries, o.cut))
     }
 
     fn ask_cancel_worker(&mut self) {
@@ -865,6 +879,14 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
     p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);
+    if st.workers.output.as_ref().is_some_and(|o| o.id == job.id && !o.entries.is_empty()) {
+        let label = "Copy output";
+        let bw = (p.measure(Face::Ui, 12.0, label) + 20.0).round();
+        let r = Rect::new(x + w - bw, y - 2.0, bw, 24.0);
+        let t = Target::WorkerCopy;
+        draw_dialog_button(p, pal, r, label, false, st.hover == Some(t), st.pressed == Some(t));
+        st.hits.push((r, t));
+    }
     y += 26.0;
     // The rest of the pane, but never so short that the output has no room: in a short window
     // the details scroll to show it whole.
@@ -991,3 +1013,20 @@ fn draw_output(p: &mut Painter, pal: &Palette, area: Rect, view: Rect, o: &mut O
 
 #[cfg(test)]
 mod tests;
+
+/// The output as plain text, as the pane shows it: one paragraph per entry, a note first when
+/// earlier output was cut.
+pub(crate) fn output_text(entries: &VecDeque<log::Entry>, cut: bool) -> String {
+    use log::Kind;
+    let mut parts: Vec<String> = Vec::with_capacity(entries.len() + 1);
+    if cut && !entries.is_empty() {
+        parts.push("(Earlier output is not shown.)".into());
+    }
+    for e in entries {
+        parts.push(match e.kind {
+            Kind::Text | Kind::Thought => e.text.clone(),
+            _ => entry_line(e),
+        });
+    }
+    parts.join("\n\n")
+}

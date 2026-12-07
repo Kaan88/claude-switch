@@ -25,10 +25,11 @@ Updated 2026-12-07. Read `DESIGN.md` first.
   serious); all its findings are fixed and merged. From now on batches merge on a green full test
   run and Fable reviews them as a whole (owner, 2026-12-07).
 - **TODO cleaned up (2026-12-07):** nothing is open in this file except the owner's live checks
-  below, what the owner parked, what belongs to another repository, and batch 4
-  (`chore/pieces-and-small`, running). Every owner decision of the plan was accepted on 2026-12-07.
-- **Not built, from the MCP item:** connection state, add/remove/turn off, `alwaysLoad`, the per-tab
-  "Artifacts tools" switch. About 70 duplicate pairs left from before the fix still need deleting by
+  below, what the owner parked, what belongs to another repository, and nothing else (batch 4 merged). Every owner decision of the plan was accepted on 2026-12-07.
+- **Not built, from the MCP item:** turning a server off per folder (Claude Code has no `claude mcp`
+  command for it; `/mcp disable` writes `disabledMcpServers` in the project entry of `.claude.json`)
+  and the per-tab "Artifacts tools" switch (the narrowest way needs one logged run with a live Claude
+  Code). About 70 duplicate pairs left from before the fix still need deleting by hand. About 70 duplicate pairs left from before the fix still need deleting by
   hand.
 - **Owed before the next release:** a Fable review of everything since 0.1.16 (release rule); the
   open-PR check below; the owner's live checks in "Owner's live checks before 0.1.17" (the new
@@ -115,6 +116,9 @@ Memory, CPU, sessions, first checks:
 - Items 7, 10, 11 (empty prompt and slash echo, picture send), 2 (desktop launch through the package alias), 17 (Stop via the shell manager), 21 (`--name`), 19 (installer PATH task), and the 0.1.0 guesses (comment field after Tab, permission phrases, Edit paths, /model picker, menu footers, Ctrl+B hint, paste echo within 2 s, two windows and the pipe).
 - JSON tabs in real use (docs/JSON-MODE.md, "Left after this build", holds the rest).
 
+- Pieces list (batch 4): `claude mcp list`'s output format against real Claude Code (Settings › Claude Code › Status › Check); one real Remove, Add to every account and `alwaysLoad` change on a test server, then Claude Code still lists it; the pieces rows on this PC (desktop version from its folder, node and codex `--version`); Copy output on the Workers tab and the account colour dots; the installer repair step on the next release runner; the publish script's `gh api -i rate_limit` in CI.
+- MCP parts not built without a live run: turning a server off per folder, and the per-tab "Artifacts tools" switch (one logged run to pick `--disallowedTools` or the connector setting).
+
 ## Parked by the owner (2026-12-07)
 
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
@@ -133,44 +137,58 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - claude-workers: same-account jobs as in-session subagents instead of worker processes (about 0.5 GB per job).
 - claude-workers: one shared MCP bridge for all tabs over a named pipe (about 325 MB); `BUN_OPTIONS=--smol` A/B on one job.
 - claude-workers: a way to cancel a queued job (only the bridge can).
-- claude-workers: `codexCommand`'s reading of `pwsh -Command 'a' ; 'b'`, doubled `''`, `bash -x script.sh` (Switch's copy is batch 4).
+- claude-workers: `codexCommand`'s reading of `pwsh -Command 'a' ; 'b'`, doubled `''`, `bash -x script.sh` (Switch's own copy is fixed, 2026-12-07).
 - Toolkit, sent: CS3 (Insert, Shift+Insert, F13 and above) is an existing row; IME composition and AltGr input are CS27 (PR #316).
 - Toolkit: fonts for item 32 are existing rows CS16 (font families with a monospace flag) and CS17 (the interface-font setter).
 - Toolkit, sent: a uniform default background under `BackgroundOpacity`, for item 62, is CS26 (PR #316).
 - Release runbook: already in DESIGN.md ("run Actions › Claude Code withdrawals", around line 3092); nothing to move.
 
-## Batch 4, running on `chore/pieces-and-small`
-
-Left as they were; batch 4 closes them.
-
-- README screenshots: the Chat redesign's items are not in the README's screenshots yet.
-
-- **Pieces list: versions, the usage endpoint, DeepSeek, and features whose piece is missing** (owner,
-  2026-12-06; left from "Workers page and plain names"): one place listing every outside piece Switch
-  leans on with found / not found and its version (Claude Code CLI, Claude desktop app, OpenCode,
-  claude-workers and its engines, the Switch plugin, the undocumented usage endpoint), and features
-  whose piece is missing staying hidden or saying why. Settings › Workers' "How Switch works" has the short list
-  without versions.
-
-- **Left from the publishing review (2026-12-02, nits):** delete our own pending asset whatever its
-  state after a failed upload (`publish-claude-code-ok.ps1:148`); compare reservation ages with the
-  API response's `Date` header instead of the local clock; the withdrawals workflow's main-only guard
-  only stops an accidental dispatch.
-
-- Workers tab: copy a job's output (the rest of the Workers tab item is in the live checks and, for cancelling a queued job, in "Belongs elsewhere").
-- The account selector's drop-down shows each account's colour dot before its name, as the selector
-  itself does (owner, 2026-11-28). Blocked on the toolkit: drop-down items cannot carry a colour
-  swatch ("For the toolkit", item 1). Possibly unblocked: the toolkit has menu swatches now; needs the pin raise.
-- **Installer repair for a missing exe** (CS20; narrowed 2026-12-06 when the pin moved to
-  `010ac7e` on `feat/toolkit-adopt` with `updater::Guarded`, the notices audit and the `.lck` in the
-  uninstall list): re-running Setup should restore a missing `claude-switch.exe` (the toolkit keeps
-  `.old` as the backup of a missing target). The pin move itself is in "Completed follow-ups".
-- To do with Switch's `command_body` (owner, 2026-12-04): fix `codexCommand`'s reading of
-  `pwsh -Command 'a' ; 'b'`, doubled `''` and `bash -x script.sh`, and change Switch's copy in the
-  same step so the Workers tab shows what the bridge runs.
-
 ## Completed follow-ups
 
+- **MCP servers: changes and connection state** (from "MCP servers in Settings"; done 2026-12-07 on
+  `chore/pieces-and-small`): Settings › Claude Code › Status has, per user or local server, "Load
+  its tools" (Claude Code's default, when needed, always: `alwaysLoad`, set by `claude mcp remove`
+  then `add-json`, the old server put back if the add fails), "Add to every account" for a user
+  server some accounts lack, and "Remove from <account>" or "from every account" after a confirm;
+  "Check" runs `claude mcp list` per account and shows each server's state. Every change runs
+  `claude mcp` with the account's `CLAUDE_CONFIG_DIR` (removed for the first account) on a worker
+  thread; a server's JSON goes only on standard input and nothing of it or of the output beyond
+  names and states is kept or shown (`crates/core/src/mcp_edit.rs`, `dialogs/settings/mcp.rs`).
+  Project (`.mcp.json`) servers stay read-only.
+- **Pieces list** (owner, 2026-12-06; done 2026-12-07 on `chore/pieces-and-small`): Settings ›
+  Workers' "What Switch needs" lists every outside piece with found or not found and its version:
+  Claude Code CLI (the version the start-up check read), the desktop app (from its folder name),
+  OpenCode, claude-workers (its `package.json`), Node.js and the Codex CLI (`--version`, off the
+  window's thread when the page opens), the Switch plugin (`installed_plugins.json`, and switched off
+  in `enabledPlugins`) and the usage endpoint (the shown account's last reading). A missing piece's
+  row says what is hidden or off without it; the features already hid themselves (Desktop greyed
+  out, no Workers tab, no Codex button, the Handover chip's own dialog). DeepSeek and other models
+  run through OpenCode, so OpenCode's row covers them (`crates/core/src/pieces.rs`,
+  `bins/claude-switch/src/pieces.rs`).
+- **Installer repair for a missing exe** (CS20; checked 2026-12-07 on `chore/pieces-and-small`):
+  Setup's `[Files]` line for `claude-switch.exe` has only `ignoreversion`, so running Setup again
+  always copies it, a missing one included; a `.old` left beside it is removed by the next clean-up
+  once the target exists. The release runner's smoke test (`tools/test-release-installer.ps1`) now
+  moves the installed exe to `.old`, runs Setup again and checks the exe is back and matches.
+- **Publishing review nits** (2026-12-02; done 2026-12-07 on `chore/pieces-and-small`):
+  `publish-claude-code-ok.ps1` deletes its own reservation in whatever state a failed upload left
+  it, and measures another local publisher's reservation age on GitHub's clock (the `Date` header of
+  `gh api -i rate_limit`; without it the reservation is kept); the withdrawals workflow says its
+  main-only guard stops only an accidental dispatch and why that is enough (withdrawals are read from
+  main, and the checkout can only add some). Tests in `tools/screen-recorder/src/compat.rs`.
+- **Workers tab: copy a job's output** (from the Workers tab item; done 2026-12-07 on
+  `chore/pieces-and-small`): "Copy output" beside the Output heading puts the shown entries on the
+  clipboard as plain text, one paragraph each, with a note first when earlier output was cut
+  (`workers_tab::output_text`).
+- **Account drop-down colour dots** (owner, 2026-11-28; done 2026-12-07 on
+  `chore/pieces-and-small`): each account in the selector's drop-down has its colour dot before its
+  name, with the toolkit's `Dropdown::with_dots` at pin `010ac7e` (`AppState::rebuild_accounts`).
+- **`command_body` cases** (owner, 2026-12-04; Switch's side done 2026-12-07 on
+  `chore/pieces-and-small`): the Workers tab shows a wrapped command only when a shell's own command
+  switch introduces it (`-Command`/`-c` and its prefixes for PowerShell, a short switch with `c` for
+  sh/bash/zsh, `/c` or `/k` for cmd) and the rest is one quoted word; `pwsh -Command 'a' ; 'b'`,
+  `bash -x script.sh` and `pwsh -File` show whole, doubled `''`/`""` in PowerShell and `\"` in bash
+  double quotes are undone (`crates/core/src/bridge/log/codex.rs`, tests in `bridge/tests.rs`).
 - **Jump lines for the user's own messages in Chat** (owner, 2026-12-02; done 2026-12-07 on
   `fix/chat-polish`): `view/ui/jump_lines.rs`, a mark per message sent in the right margin, the one in
   view in the accent, first line on hover, click scrolls; a dotted top mark loads earlier pages until

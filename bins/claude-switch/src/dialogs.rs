@@ -105,6 +105,12 @@ pub enum Pending {
     ClosePane(u64, crate::panes::PaneId),
     /// End a bridge job's worker process tree (the Workers tab).
     CancelWorker(String),
+    /// Remove an MCP server from these accounts (by slug), through `claude mcp remove`.
+    McpRemove {
+        name: String,
+        scope: claude_switch_core::mcp_servers::Scope,
+        accounts: Vec<String>,
+    },
     CloseOtherTabs(u64),
     RestoreTab,
     ChatSlash {
@@ -789,6 +795,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),
             (OK, Pending::CancelWorker(id)) => st.cancel_worker(&id),
+            (OK, Pending::McpRemove { name, scope, accounts }) => settings::mcp_remove(st, name, scope, accounts),
             (OK, Pending::CloseOtherTabs(tab)) => st.close_other_tabs(tab),
             (OK | CANCEL, Pending::RestoreTab) => st.confirm_restore_tab(now, id == OK),
             (OK | CANCEL, Pending::TrustFolder(tab)) => st.confirm_stream_trust(tab, id == OK),

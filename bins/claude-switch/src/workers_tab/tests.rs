@@ -491,3 +491,22 @@ fn a_failed_read_leaves_no_behind_flag_and_another_jobs_wake_does_not_count_the_
     assert!(w.output.as_ref().unwrap().reading.is_none(), "wakes do not read, nor count the wait down");
     assert_eq!(w.output.as_ref().unwrap().wait, 1);
 }
+
+#[test]
+fn copied_output_holds_each_entry_as_the_pane_shows_it() {
+    use log::{Entry, Kind};
+    let e = |kind, title: &str, text: &str| Entry { kind, title: title.into(), text: text.into() };
+    let entries: VecDeque<_> = [
+        e(Kind::Text, "", "Reading the tests."),
+        e(Kind::Tool, "Bash", "cargo test"),
+        e(Kind::Note, "Declined", ""),
+        e(Kind::Result, "Exit 0", "All tests pass."),
+    ]
+    .into();
+    assert_eq!(
+        output_text(&entries, false),
+        "Reading the tests.\n\nBash: cargo test\n\nDeclined\n\nExit 0: All tests pass."
+    );
+    assert!(output_text(&entries, true).starts_with("(Earlier output is not shown.)\n\nReading"));
+    assert_eq!(output_text(&VecDeque::new(), true), "");
+}

@@ -18,6 +18,9 @@
 - With two tabs on one session, a handover continues in the tab it was asked from, and its progress card moves with it.
 - An update restart can no longer lose its reopened tabs to another Claude Switch window, a slow exit or "Reopen tabs: Never".
 - JSON tabs wait for your claude.ai connectors (such as artifacts) before the first request, and Chat says so when they are not connected.
+- **Settings › Workers lists every outside piece Switch uses**, found or not, with its version, and what is off without it.
+- **MCP servers can be changed** under Settings › Claude Code › Status: check each server's connection, remove it from one account or all, copy a user server to every account, and choose whether its tools always load, all through `claude mcp`.
+- The account drop-down shows each account's colour dot; the Workers tab has Copy output and shows wrapped shell commands as the shell reads them.
 - **Find in Chat** (Ctrl+Shift+F) and **Copy** on every answer; a selection across blocks copies Markdown.
 - **Slash commands from Chat.** A command followed by several lines goes as one paste. Panel commands such as `/mcp` and `/config` open in the terminal drawer; in JSON tabs they open Switch's own pages. A message waits when Chat finds no input line instead of stopping.
 - **MCP servers** of every account, read only, under Settings › Claude Code › Status.

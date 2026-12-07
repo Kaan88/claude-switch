@@ -50,6 +50,24 @@ function Remove-Asset($asset) {
     if ($LASTEXITCODE -ne 0) { throw "Could not remove temporary asset $($asset.id)." }
 }
 
+# GitHub's own clock, from the Date header of a cheap API call, so a reservation's age does not
+# depend on this machine's clock. $null when it cannot be read: the reservation is then kept.
+function Get-ServerNow {
+    $head = @(gh api -i rate_limit 2>$null)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    foreach ($line in $head) {
+        if ($line -match '^\s*$') { break }
+        if ($line -match '^Date:\s*(.+?)\s*$') {
+            $parsed = [DateTimeOffset]::MinValue
+            $style = [Globalization.DateTimeStyles]::AssumeUniversal
+            if ([DateTimeOffset]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, $style, [ref]$parsed)) {
+                return $parsed
+            }
+        }
+    }
+    return $null
+}
+
 function Test-CanReclaim($asset) {
     if ($asset.label -match '^actions/([0-9]+)/([0-9]+)/[0-9a-f]+$') {
         $status = gh api "$api/actions/runs/$($Matches[1])/attempts/$($Matches[2])" --jq .status
@@ -60,7 +78,9 @@ function Test-CanReclaim($asset) {
     # to check, keep the reservation unless its creation time shows it is abandoned.
     if ($asset.name -ceq $pending) {
         $created = $asset.created_at -as [DateTimeOffset]
-        return $asset.state -eq 'starter' -and $null -ne $created -and $created -lt [DateTimeOffset]::UtcNow.AddMinutes(-10)
+        if ($asset.state -ne 'starter' -or $null -eq $created) { return $false }
+        $now = Get-ServerNow
+        return $null -ne $now -and $created -lt $now.AddMinutes(-10)
     }
     return $asset.state -ne 'uploaded'
 }
@@ -165,7 +185,8 @@ try {
         $current = @(Get-Assets $target)
         $ours = $current | Where-Object { $_.name -ceq $pending -and $_.label -ceq $owner }
         if (!$reserved) {
-            if ($ours.state -eq 'starter') { Remove-Asset $ours }
+            # Our own reservation, in whatever state the failed upload left it.
+            foreach ($mine in @($ours)) { Remove-Asset $mine }
             continue
         }
         if ($ours.state -ne 'uploaded') { throw "The reservation on $target could not be verified." }

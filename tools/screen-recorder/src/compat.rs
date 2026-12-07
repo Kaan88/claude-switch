@@ -2195,6 +2195,12 @@ $recovery = Join-Path $env:FAKE_DIR 'recovery'
 $label = "$slot.label"
 $starter = Join-Path $env:FAKE_DIR 'starter'
 if ($args[0] -eq 'api') {
+  # GitHub's clock: FAKE_SERVER_AHEAD_MINUTES ahead of this one; FAKE_NO_DATE: no answer.
+  if ($args -contains 'rate_limit') {
+    if ($env:FAKE_NO_DATE) { exit 1 }
+    $now = [DateTimeOffset]::UtcNow.AddMinutes([int]"0$env:FAKE_SERVER_AHEAD_MINUTES")
+    'HTTP/2.0 200 OK'; "Date: $($now.ToString('r'))"; ''; '{}'; exit 0
+  }
   $url = $args | Where-Object { $_ -like 'repos/*' }
   if ($url -ceq 'repos/{owner}/{repo}/contents/tools/claude-code-withdrawn.txt?ref=main') {
     if ($env:FAKE_MAIN_MISSING) { exit 1 }
@@ -2267,9 +2273,9 @@ switch ($args[1]) {
     if ($args[3] -match '^(.*claude-code-ok\.pending\.txt)#(.+)$') {
       if ((Test-Path $slot) -or $args -contains '--clobber') { exit 1 }
       if ($env:FAKE_FAILED_SLOT -and !(Test-Path "$slot.failed")) {
-        $failedOwner = if ($env:FAKE_FAILED_SLOT -eq 'ours') { $Matches[2] } else { 'local-other' }
+        $failedOwner = if ($env:FAKE_FAILED_SLOT -like 'ours*') { $Matches[2] } else { 'local-other' }
         Set-Content $label $failedOwner
-        $null = New-Item $slot -ItemType File
+        if ($env:FAKE_FAILED_SLOT -eq 'ours-uploaded') { Copy-Item -LiteralPath $Matches[1] $slot } else { $null = New-Item $slot -ItemType File }
         $null = New-Item "$slot.failed" -ItemType File
         exit 1
       }
@@ -2792,13 +2798,19 @@ withdrawn: 2.1.334
 
     #[test]
     fn another_local_publishers_starter_is_held_for_ten_minutes() {
-        for (age, abandoned) in [("9", false), ("11", true)] {
+        // The age is measured on GitHub's clock (the Date header), not this machine's; without
+        // that clock the reservation is kept.
+        for (age, ahead, no_date, abandoned) in
+            [("9", "", "", false), ("11", "", "", true), ("0", "11", "", true), ("11", "", "1", false)]
+        {
             let (ok, up, log) = on_releases(
                 "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
                 &[
                     ("FAKE_STARTER", "claude-code-ok.pending.txt"),
                     ("FAKE_STARTER_LABEL", "local-abc"),
                     ("FAKE_STARTER_AGE_MINUTES", age),
+                    ("FAKE_SERVER_AHEAD_MINUTES", ahead),
+                    ("FAKE_NO_DATE", no_date),
                 ],
                 "v2",
                 &[],
@@ -2816,7 +2828,7 @@ withdrawn: 2.1.334
 
     #[test]
     fn a_failed_reservation_upload_cleans_only_its_own_starter_before_retrying() {
-        for owner in ["ours", "theirs"] {
+        for owner in ["ours", "ours-uploaded", "theirs"] {
             let (ok, up, log) = on_releases(
                 "pwsh -NoProfile -File tools/publish-claude-code-ok.ps1 -Version 2.1.335",
                 &[("FAKE_FAILED_SLOT", owner)],
@@ -2824,7 +2836,7 @@ withdrawn: 2.1.334
                 &[],
                 "",
             );
-            if owner == "ours" {
+            if owner.starts_with("ours") {
                 assert!(ok && up.unwrap().contains("ok: 2.1.335"), "{log}");
                 assert_eq!(log.matches("claude-code-ok.pending.txt#").count(), 2, "{log}");
             } else {

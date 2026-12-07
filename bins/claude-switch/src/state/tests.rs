@@ -158,3 +158,13 @@ fn a_collapsed_folder_stays_collapsed_after_a_rebuild() {
     s.rebuild_view();
     assert!(s.sections.is_collapsed(0));
 }
+
+#[test]
+fn the_account_drop_down_shows_each_account_colour() {
+    let mut s = state();
+    s.rebuild_accounts();
+    assert!(!s.config.accounts.is_empty());
+    for (i, a) in s.config.accounts.iter().enumerate() {
+        assert_eq!(s.accounts_dd.dot(i), Some(a.color));
+    }
+}

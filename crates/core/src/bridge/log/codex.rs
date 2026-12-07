@@ -1,6 +1,7 @@
 //! Entries from `codex exec --json`. A completion carries the whole item, so it can also
 //! be shown when its start fell outside the tail.
 use super::{Entry, Kind, Value, squeeze, str_field};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 /// Codex items seen in the tail that have yet to deliver a completion. Keep calls in start
@@ -56,7 +57,7 @@ impl Pending {
 }
 
 fn command_line(item: &Value) -> String {
-    line(command_body(str_field(item, "command").unwrap_or("")), 400)
+    line(&command_body(str_field(item, "command").unwrap_or("")), 400)
 }
 
 fn mcp_name(item: &Value) -> String {
@@ -156,40 +157,92 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
     out
 }
 
-/// The bridge's `codexCommand`: a shell executable (possibly a quoted path), one or more
-/// switches and the command. Only remove a matching pair of quotes around the whole body.
-fn command_body(command: &str) -> &str {
+#[derive(Clone, Copy, PartialEq)]
+enum Shell {
+    Power,
+    Posix,
+    Cmd,
+}
+
+/// The command a shell wrapper runs, read the way the bridge reads it: `pwsh -Command '...'`,
+/// `bash -lc "..."`, `cmd /c ...`. Anything else (a script file, two quoted pieces joined by `;`)
+/// is shown whole, so a row never names a command other than the one that runs.
+fn command_body(command: &str) -> Cow<'_, str> {
+    let whole = Cow::Borrowed(command);
     let trimmed = command.trim();
     let end = match trimmed.strip_prefix('"') {
         Some(quoted) => quoted.find('"').map(|i| i + 2),
         None => trimmed.find(char::is_whitespace),
     };
-    let Some(end) = end else { return command };
+    let Some(end) = end else { return whole };
     let (executable, args) = trimmed.split_at(end);
     let name = executable.trim_matches('"').rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-    if !args.starts_with(char::is_whitespace)
-        || !matches!(name.strip_suffix(".exe").unwrap_or(&name), "pwsh" | "powershell" | "bash" | "zsh" | "sh" | "cmd")
-    {
-        return command;
+    let shell = match name.strip_suffix(".exe").unwrap_or(&name) {
+        "pwsh" | "powershell" => Shell::Power,
+        "bash" | "zsh" | "sh" => Shell::Posix,
+        "cmd" => Shell::Cmd,
+        _ => return whole,
+    };
+    if !args.starts_with(char::is_whitespace) {
+        return whole;
     }
-    let args = args.trim_start();
-    let mut body = args;
-    while let Some((flag, rest)) = body.split_once(char::is_whitespace) {
-        let Some(word) = flag.strip_prefix(['-', '/']) else { break };
+    let mut rest = args.trim_start();
+    let body = loop {
+        let Some((flag, after)) = rest.split_once(char::is_whitespace) else { return whole };
+        let Some(word) = flag.strip_prefix(if shell == Shell::Cmd { '/' } else { '-' }) else { return whole };
+        let word = word.to_ascii_lowercase();
         if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            break;
+            return whole;
         }
-        body = rest.trim_start();
-    }
-    if body == args {
-        return command;
-    }
-    for quote in ['\'', '"'] {
-        if let Some(inner) = body.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
-            return inner;
+        let runs = match shell {
+            Shell::Power => "command".starts_with(&word),
+            Shell::Posix => word.contains('c'),
+            Shell::Cmd => matches!(word.as_str(), "c" | "k"),
+        };
+        if shell == Shell::Power
+            && !runs
+            && ["file", "encodedcommand", "commandwithargs"].iter().any(|f| f.starts_with(&word))
+        {
+            return whole;
         }
+        rest = after.trim_start();
+        if runs {
+            break rest;
+        }
+    };
+    if body.is_empty() {
+        return whole;
     }
-    body
+    unquote(body, shell).map_or(Cow::Borrowed(body), Cow::Owned)
+}
+
+/// The text of `body` when it is one quoted word and nothing more, with the shell's escapes undone.
+fn unquote(body: &str, shell: Shell) -> Option<String> {
+    let body = body.trim_end();
+    let quote = body.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let mut out = String::new();
+    let mut chars = body[1..].chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            if shell == Shell::Power && chars.peek() == Some(&quote) {
+                chars.next();
+                out.push(quote);
+                continue;
+            }
+            return chars.next().is_none().then_some(out);
+        }
+        if c == '\\'
+            && shell == Shell::Posix
+            && quote == '"'
+            && let Some(&next) = chars.peek().filter(|n| matches!(n, '"' | '\\' | '$' | '`'))
+        {
+            chars.next();
+            out.push(next);
+            continue;
+        }
+        out.push(c);
+    }
+    None
 }
 
 fn display_chars(mut value: &str, multiline: bool) -> impl Iterator<Item = char> {

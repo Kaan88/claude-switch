@@ -369,6 +369,14 @@ fn codex_declines_show_the_inner_command_and_leave_unwrapped_commands_intact() {
         ("echo 'ordinary quotes'", "echo 'ordinary quotes'"),
         ("bash script.sh", "bash script.sh"),
         ("git -c color.ui=true status", "git -c color.ui=true status"),
+        ("pwsh -Command 'a' ; 'b'", "'a' ; 'b'"),
+        ("pwsh -NoProfile -Command 'it''s here'", "it's here"),
+        (r#"powershell -c "say ""hi""""#, r#"say "hi""#),
+        ("bash -x script.sh", "bash -x script.sh"),
+        ("pwsh -File run.ps1", "pwsh -File run.ps1"),
+        (r#"bash -c "echo \"q\" \$HOME""#, r#"echo "q" $HOME"#),
+        ("bash -c 'a' 'b'", "'a' 'b'"),
+        ("cmd /s /k dir", "dir"),
     ] {
         let event =
             json!({"type":"item.completed","item":{"type":"command_execution","command":command,"status":"declined"}});

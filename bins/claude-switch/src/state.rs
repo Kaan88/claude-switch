@@ -124,9 +124,10 @@ pub enum Target {
     Dialog(u32),
     /// A tab of the strip, by its id ([`crate::tabs::SESSIONS`] for the list), and its close button.
     Tab(u64),
-    /// A job in the Workers tab's list, by its place, and the selected job's Cancel.
+    /// A job in the Workers tab's list, by its place, and the selected job's Cancel and Copy output.
     Worker(usize),
     WorkerCancel,
+    WorkerCopy,
     TabClose(u64),
     /// The terminal of the tab shown.
     Terminal,
@@ -536,7 +537,8 @@ impl AppState {
             })
             .collect();
         let at = self.config.accounts.iter().position(|a| a.slug == self.config.current).unwrap_or(0);
-        self.accounts_dd = Dropdown::new(options, at);
+        let dots = self.config.accounts.iter().map(|a| Some(a.color));
+        self.accounts_dd = Dropdown::new(options, at).with_dots(dots);
     }
 
     pub fn wake_fn(&self) -> impl Fn() + Send + Sync + 'static {

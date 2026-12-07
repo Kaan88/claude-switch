@@ -63,6 +63,17 @@ try {
         throw "Installed executable did not answer the headless demo probe (exit $($probe.ExitCode))."
     }
     Write-Host 'Installed executable refused the usage diagnostic in demo mode, as expected (exit 1).'
+
+    # Repair: an update that lost the executable leaves only the retired copy beside it. Running
+    # Setup again puts the executable back ([Files] has no only-if-exists flag).
+    Move-Item -LiteralPath $exe -Destination "$exe.old"
+    $repaired = Start-Process -FilePath $setup -ArgumentList $installArgs -Wait -PassThru
+    if ($repaired.ExitCode -ne 0) { throw "Setup run again to repair failed ($($repaired.ExitCode))." }
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath (Join-Path $dist 'claude-switch.exe')).Hash) {
+        throw 'Setup run again did not put back a missing claude-switch.exe.'
+    }
+    Write-Host 'Setup run again restored a missing executable.'
 } finally {
     $uninstall = Join-Path $installDir 'unins000.exe'
     $removed = Start-Process -FilePath $uninstall -ArgumentList $silent -Wait -PassThru
