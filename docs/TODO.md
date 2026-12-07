@@ -127,17 +127,17 @@ Memory, CPU, sessions, first checks:
 
 ## Belongs elsewhere
 
-Not sent yet unless marked "sent".
+The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merge). The claude-workers lines wait for the owner: an issue on that repo could not be filed from here, and no claude-workers session was running to take them.
 - claude-workers: close jobs whose owner session is GONE (nine stuck "running" on 2026-11-29).
 - claude-workers: lower `OPENCODE_MAX_CONCURRENT` (10, `server.mjs:194`) to 4 or 5, or admit by free memory.
 - claude-workers: same-account jobs as in-session subagents instead of worker processes (about 0.5 GB per job).
 - claude-workers: one shared MCP bridge for all tabs over a named pipe (about 325 MB); `BUN_OPTIONS=--smol` A/B on one job.
 - claude-workers: a way to cancel a queued job (only the bridge can).
 - claude-workers: `codexCommand`'s reading of `pwsh -Command 'a' ; 'b'`, doubled `''`, `bash -x script.sh` (Switch's copy is batch 4).
-- Toolkit ROADMAP row CS3: Insert and Shift+Insert (`KeyName` has no Insert at pin 010ac7e), IME composition, F13 and above, Ctrl+Alt+letter on AltGr layouts.
-- Toolkit ROADMAP (new row): `fonts::families()` with a monospace flag and a setter for the interface font, for item 32.
-- Toolkit ROADMAP (new row): a uniform-default-background option on `BackgroundOpacity` (`normal` on every default cell, 255 only for selection, block cursor, inverse and explicit backgrounds), for item 62.
-- Release runbook (dev docs): if an older release becomes latest, or a publisher fails or is cancelled, run **Claude Code withdrawals** by hand on `main` to republish the latest release's list.
+- Toolkit, sent: CS3 (Insert, Shift+Insert, F13 and above) is an existing row; IME composition and AltGr input are CS27 (PR #316).
+- Toolkit: fonts for item 32 are existing rows CS16 (font families with a monospace flag) and CS17 (the interface-font setter).
+- Toolkit, sent: a uniform default background under `BackgroundOpacity`, for item 62, is CS26 (PR #316).
+- Release runbook: already in DESIGN.md ("run Actions › Claude Code withdrawals", around line 3092); nothing to move.
 
 ## Batch 4, running on `chore/pieces-and-small`
 
