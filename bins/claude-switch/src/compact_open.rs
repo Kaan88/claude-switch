@@ -551,6 +551,16 @@ impl AppState {
             .basis
             .and_then(|basis| Some((self.in_place_target(&request.session.id, account, source_tab)?, basis)));
         let (basis_of, from_name) = (request.basis, request.from.clone());
+        // Only a request from the skill itself lets its own tail through; one typed by hand
+        // keeps the ordinary rule (release review 2).
+        let skill = request.skill;
+        let stamp_of = move |basis: u64| {
+            if skill {
+                crate::auto_handover::Stamp::skill_tail(basis)
+            } else {
+                crate::auto_handover::Stamp::covered_to(basis)
+            }
+        };
         let result = if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
             self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis)).map(
@@ -558,7 +568,7 @@ impl AppState {
                     // The session asked for it itself: the skill's own tail after the summary
                     // does not keep the original (release review, 2).
                     if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
-                        job.seen.original = Some(crate::auto_handover::Stamp::skill_tail(basis));
+                        job.seen.original = Some(stamp_of(basis));
                     }
                     Outcome::InPlace
                 },
@@ -576,7 +586,7 @@ impl AppState {
                     // As in place (no box is shown here): the original goes once the new session is
                     // verified and no tab runs it, if it holds nothing past the summary.
                     if let (Some(basis), Some(job)) = (basis_of, self.compact.launched.get_mut(&id)) {
-                        job.delete = Some((from_name.clone(), crate::auto_handover::Stamp::skill_tail(basis)));
+                        job.delete = Some((from_name.clone(), stamp_of(basis)));
                     }
                     Outcome::NewTab
                 })

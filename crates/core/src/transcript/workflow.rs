@@ -408,6 +408,10 @@ pub struct WorkflowRun {
 
 /// How long a run's folder may go unwritten before a run with no end counts as over.
 pub const STALL_MS: u128 = 120_000;
+/// The same while the agent that wrote last has a tool call open: a single agent in a long
+/// command (a build, a test run) writes nothing until it returns, so two quiet minutes say
+/// nothing then (release review 2). A session that hung with a call open still ends the hold.
+pub const STALL_OPEN_MS: u128 = 30 * 60_000;
 
 impl WorkflowRun {
     pub fn agents(&self) -> impl Iterator<Item = &WorkflowAgent> {
@@ -476,6 +480,8 @@ pub(super) struct Follow {
     pub(super) settled: bool,
     /// The newest write in the run's folder, as of the last poll.
     pub(super) last_write: Option<std::time::SystemTime>,
+    /// The agent transcript written last ends in a tool call with no result yet.
+    pub(super) open_call: bool,
 }
 
 impl Follow {
@@ -490,6 +496,7 @@ impl Follow {
             script_tried: false,
             settled: false,
             last_write: None,
+            open_call: false,
         }
     }
 
@@ -525,13 +532,15 @@ impl Follow {
         let (recs, by_key) = (&mut self.recs, &mut self.by_key);
         journal.append(|_, line| changed |= apply(recs, by_key, line))?;
         self.last_write = newest_write(&self.dir);
+        self.open_call = newest_agent(&self.dir).is_some_and(|file| ends_in_open_call(&file));
         Ok(changed)
     }
 
     /// Whether a run with no end has gone quiet: its folder was found and nothing in it was
     /// written for [`STALL_MS`] before `now`.
     pub(super) fn stalled(&self, now: std::time::SystemTime) -> bool {
-        self.last_write.is_some_and(|at| now.duration_since(at).is_ok_and(|quiet| quiet.as_millis() >= STALL_MS))
+        let limit = if self.open_call { STALL_OPEN_MS } else { STALL_MS };
+        self.last_write.is_some_and(|at| now.duration_since(at).is_ok_and(|quiet| quiet.as_millis() >= limit))
     }
 
     /// The run's meta: the call's own, else the script file's, read once.
@@ -655,6 +664,42 @@ fn newest_write(dir: &Path) -> Option<std::time::SystemTime> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .filter_map(|e| e.metadata().ok()?.modified().ok())
         .max()
+}
+
+/// The agent transcript in a run's folder written last (the journal aside).
+fn newest_agent(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl") && e.file_name() != "journal.jsonl")
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, path)| path)
+}
+
+/// Whether the last conversation record in the tail of `file` is an assistant's tool call (no
+/// result after it yet).
+fn ends_in_open_call(file: &Path) -> bool {
+    use std::io::{Read as _, Seek as _};
+    const TAIL: u64 = 64 * 1024;
+    let Ok(mut handle) = fs::File::open(file) else { return false };
+    let size = handle.metadata().map_or(0, |m| m.len());
+    let mut bytes = Vec::new();
+    if handle.seek(std::io::SeekFrom::Start(size.saturating_sub(TAIL))).is_err()
+        || handle.read_to_end(&mut bytes).is_err()
+    {
+        return false;
+    }
+    let last = bytes.split(|&b| b == b'\n').rev().find_map(|line| {
+        let record = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+        matches!(record["type"].as_str(), Some("user" | "assistant")).then_some(record)
+    });
+    last.is_some_and(|record| {
+        record["type"] == "assistant"
+            && record["message"]["content"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "tool_use"))
+    })
 }
 
 /// One journal line. True when it changed a row.

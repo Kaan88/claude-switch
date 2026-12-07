@@ -568,6 +568,15 @@ fn a_run_with_no_end_whose_folder_stays_unwritten_for_two_minutes_has_stalled() 
     fs::OpenOptions::new().write(true).open(&agent).unwrap().set_modified(written + Duration::from_secs(100)).unwrap();
     reader.poll().unwrap();
     let at = |secs: u64| reader.workflows_at(written + Duration::from_secs(secs)).remove(0).stalled;
+    assert!(!at(220), "the agent's tool call is open: a long command writes nothing");
+    assert!(at(100 + 1800), "a call open half an hour: taken as over");
+    // Once its result is written, two quiet minutes again.
+    let mut text = fs::read_to_string(&agent).unwrap();
+    text.push_str("{\"isSidechain\":true,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_two\",\"content\":\"\"}]}}\n");
+    fs::write(&agent, text).unwrap();
+    fs::OpenOptions::new().write(true).open(&agent).unwrap().set_modified(written + Duration::from_secs(100)).unwrap();
+    reader.poll().unwrap();
+    let at = |secs: u64| reader.workflows_at(written + Duration::from_secs(secs)).remove(0).stalled;
     assert!(!at(200) && at(220), "the newest write in the folder counts");
     // A run with its end is over, not stalled.
     append(&folder.session(), &rows(vec![notice("w1", "completed", "2026-12-01T10:05:00Z")]));

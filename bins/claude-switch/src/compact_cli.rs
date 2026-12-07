@@ -194,14 +194,30 @@ fn ready(options: &Options) -> Result<Ready, String> {
 }
 
 /// The account whose CLI folder is `config_dir` (the `CLAUDE_CONFIG_DIR` a tab of a further
-/// account runs with), if any.
-fn runs_as(config: &claude_switch_core::Config, config_dir: Option<&Path>) -> Option<String> {
-    let dir = config_dir?;
-    let same = |a: &Path| {
-        let plain = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
-        plain(a).eq_ignore_ascii_case(&plain(dir))
+/// account runs with), if any. Run from inside Claude Code without that variable (`first`: the
+/// first account's folder, as Switch removes the variable there), it is the first account, when
+/// the session's transcript (`file`) lies in that folder.
+fn runs_as(
+    config: &claude_switch_core::Config,
+    config_dir: Option<&Path>,
+    first: Option<&Path>,
+    file: &Path,
+) -> Option<String> {
+    let plain = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let dir = match config_dir {
+        Some(dir) => dir,
+        None => first.filter(|first| {
+            let (file, first) = (plain(file), plain(first));
+            file.strip_prefix(&first).is_some_and(|rest| rest.starts_with(['\\', '/']))
+        })?,
     };
-    config.accounts.iter().find(|a| same(&a.cli_dir)).map(|a| a.slug.clone())
+    config.accounts.iter().find(|a| plain(&a.cli_dir) == plain(dir)).map(|a| a.slug.clone())
+}
+
+/// This command runs inside a Claude Code session (its tools set `CLAUDECODE`): the skill or the
+/// Chat chip asked for the handover, not a person at a terminal.
+fn in_claude_code() -> bool {
+    std::env::var_os("CLAUDECODE").is_some_and(|v| v == "1")
 }
 
 /// The note that the Settings default agent was dropped, for a new tab, is returned for the
@@ -212,6 +228,7 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         log_start(&roots, &config, &session, &account, "command");
     }
     let account = account.as_str();
+    let in_claude_code = in_claude_code();
     // The goal Switch keeps for the session, as the window last saved it, goes into the handover.
     let goal = Marks::load(&roots).ok().and_then(|marks| marks.goal(&session.id).map(str::to_owned));
     let data = compact::Handover::read(session.clone(), name_of(&roots, &session))
@@ -233,7 +250,8 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
             // process inherits as `CLAUDE_CONFIG_DIR` (a further account's); else the one it
             // opens as (`--as`, else the current one). The transcript's folder cannot say.
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
-            let runs_as = runs_as(&config, config_dir.as_deref().map(Path::new));
+            let first = in_claude_code.then(|| roots.primary_cli_dir());
+            let runs_as = runs_as(&config, config_dir.as_deref().map(Path::new), first.as_deref(), &session.file);
             let accounts: Vec<_> = claude_switch_core::helpers::writer_accounts(&config, runs_as.as_deref(), account)
                 .into_iter()
                 .cloned()
@@ -258,6 +276,7 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         name: options.name.clone(),
         explicit_account: options.account.is_some(),
         basis: Some(data.basis()),
+        skill: in_claude_code,
     };
     match handover_pipe::send(&encode_request(&request)?) {
         handover_pipe::Sent::Shown(message) => return Err(Failed { message, shown: true }),
@@ -365,13 +384,16 @@ pub struct Handoff {
     /// The transcript's length when the handover was made (`compact::Handover::basis`); without
     /// it the window never continues in place.
     basis: Option<u64>,
+    /// Asked for from inside a Claude Code session (`/switch-compact`, Chat's Handover chip),
+    /// not typed by hand: the skill's own records after its summary do not keep the original.
+    skill: bool,
 }
 
 /// The request's first line. After an update the command line (Claude Code runs the installed
 /// `claude-switch.exe`) can be a newer version than a window still open: a request is acted on
 /// only when its version is this one, so raise it whenever the request, or anything the window
 /// reads of what the command wrote, changes meaning (`version_refused` says why another is not).
-const REQUEST_VERSION: &str = "claude-switch-handover-3";
+const REQUEST_VERSION: &str = "claude-switch-handover-4";
 /// What every version of the request and of the notices starts with (`background.rs`).
 const PROTOCOL: &str = "claude-switch-handover-";
 /// A request of a newer version: the window is the older one.
@@ -415,6 +437,7 @@ pub fn encode_request(request: &Handoff) -> Result<Vec<u8>, String> {
         name.as_deref().unwrap_or("-"),
         if request.explicit_account { "as" } else { "-" },
         &request.basis.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+        if request.skill { "skill" } else { "-" },
     ];
     let bytes = lines.join("\n").into_bytes();
     if bytes.len() > handover_pipe::MAX_REQUEST {
@@ -431,8 +454,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<Handoff, String> {
     if lines[0] != REQUEST_VERSION && lines[0].starts_with(PROTOCOL) && lines[0].len() <= 64 {
         return Err(version_refused(lines[0]).into());
     }
-    let [version, id, account, file, agent, name, explicit, basis] = lines[..] else { return Err(invalid.into()) };
-    if version != REQUEST_VERSION || !matches!(explicit, "as" | "-") {
+    let [version, id, account, file, agent, name, explicit, basis, skill] = lines[..] else {
+        return Err(invalid.into());
+    };
+    if version != REQUEST_VERSION || !matches!(explicit, "as" | "-") || !matches!(skill, "skill" | "-") {
         return Err(invalid.into());
     }
     let basis = match basis {
@@ -453,6 +478,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<Handoff, String> {
         name,
         explicit_account: explicit == "as",
         basis,
+        skill: skill == "skill",
     })
 }
 
@@ -468,6 +494,8 @@ pub struct Loaded {
     pub account: String,
     pub explicit_account: bool,
     pub basis: Option<u64>,
+    /// See [`Handoff::skill`].
+    pub skill: bool,
     agent: Option<String>,
     marks: Option<Marks>,
 }
@@ -493,7 +521,7 @@ pub fn handoff(roots: &Roots, args: Handoff) -> Result<compact_open::NewHandover
 }
 
 pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {
-    let Handoff { id, account, file, agent, name, explicit_account, basis } = args;
+    let Handoff { id, account, file, agent, name, explicit_account, basis, skill } = args;
     let config = config::load(roots);
     let file = compact::list(roots, &id)
         .map_err(|_| "Could not list saved handovers.")?
@@ -516,6 +544,7 @@ pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {
         account,
         explicit_account,
         basis,
+        skill,
         agent,
         marks: automatic.then_some(marks),
     })
@@ -536,7 +565,7 @@ pub fn window_args(mut args: impl Iterator<Item = String>) -> Result<(Handoff, S
     }
     window::words(&id, &account, &file, agent.as_deref())?;
     let name = name.map(|word| names::decode(word.strip_prefix("name=").ok_or(invalid)?)).transpose()?;
-    Ok((Handoff { id, account, file, agent, name, explicit_account: false, basis: None }, ack))
+    Ok((Handoff { id, account, file, agent, name, explicit_account: false, basis: None, skill: false }, ack))
 }
 
 /// The window started for a handover gives it to a Switch that started meanwhile, rather than
@@ -576,12 +605,19 @@ mod tests {
         let config = crate::demo::config();
         let other = config.accounts.iter().find(|a| a.slug != config.current).expect("two accounts");
         let dir = other.cli_dir.to_string_lossy().to_uppercase() + "\\";
-        assert_eq!(runs_as(&config, Some(Path::new(&dir))).as_deref(), Some(other.slug.as_str()));
-        assert_eq!(runs_as(&config, None), None, "no variable: the account it opens as");
-        assert_eq!(runs_as(&config, Some(Path::new("C:/elsewhere"))), None);
+        let file = Path::new("C:/x/projects/p/s.jsonl");
+        assert_eq!(runs_as(&config, Some(Path::new(&dir)), None, file).as_deref(), Some(other.slug.as_str()));
+        assert_eq!(runs_as(&config, None, None, file), None, "typed by hand, no variable: the account it opens as");
+        assert_eq!(runs_as(&config, Some(Path::new("C:/elsewhere")), None, file), None);
+        // Release review 2, 4: from inside Claude Code in a first-account tab (no variable), the
+        // first account, when the transcript lies in its folder.
+        let first = config.accounts.iter().find(|a| a.slug != other.slug).unwrap();
+        let inside = first.cli_dir.join("projects").join("p").join("s.jsonl");
+        assert_eq!(runs_as(&config, None, Some(&first.cli_dir), &inside).as_deref(), Some(first.slug.as_str()));
+        assert_eq!(runs_as(&config, None, Some(&first.cli_dir), file), None, "a transcript elsewhere");
         let accounts = claude_switch_core::helpers::writer_accounts(
             &config,
-            runs_as(&config, Some(&other.cli_dir)).as_deref(),
+            runs_as(&config, Some(&other.cli_dir), None, file).as_deref(),
             &config.current,
         );
         assert_eq!(accounts[0].slug, other.slug, "the tab's account first");
@@ -616,6 +652,7 @@ mod tests {
             name: name.map(str::to_owned),
             explicit_account: agent.is_some(),
             basis: agent.map(|_| 1234),
+            skill: agent.is_some(),
         };
         for (agent, name) in [(None, None), (Some("plugin:review"), Some("Dev's \"notes\" & $env:PATH 😺"))] {
             let bytes = encode_request(&make(agent, name)).unwrap();
@@ -625,12 +662,13 @@ mod tests {
             assert_eq!(back.name.as_deref(), name);
             assert_eq!(back.explicit_account, agent.is_some());
             assert_eq!(back.basis, agent.map(|_| 1234));
+            assert_eq!(back.skill, agent.is_some(), "the skill's own request is told from a typed one");
         }
         assert!(encode_request(&make(Some("bad agent"), None)).is_err());
         assert!(encode_request(&make(None, Some("two\nlines"))).is_err());
         let good = String::from_utf8(encode_request(&make(None, None)).unwrap()).unwrap();
         for bad in [
-            good.replace("claude-switch-handover-3", "claude-switch-handover-2"),
+            good.replace("claude-switch-handover-4", "claude-switch-handover-3"),
             format!(
                 "{}
 12a",
@@ -672,9 +710,9 @@ mod tests {
         // line updated while this window stayed open) or older (started before the update); a
         // kind this window does not know is newer. Anything else that is not one is only invalid.
         for (other, why) in [
-            (good.replacen(REQUEST_VERSION, "claude-switch-handover-4", 1), NEWER_VERSION),
-            (good.replacen(REQUEST_VERSION, "claude-switch-handover-2", 1), OLDER_VERSION),
-            (format!("{good}\nextra").replacen(REQUEST_VERSION, "claude-switch-handover-4", 1), NEWER_VERSION),
+            (good.replacen(REQUEST_VERSION, "claude-switch-handover-5", 1), NEWER_VERSION),
+            (good.replacen(REQUEST_VERSION, "claude-switch-handover-3", 1), OLDER_VERSION),
+            (format!("{good}\nextra").replacen(REQUEST_VERSION, "claude-switch-handover-5", 1), NEWER_VERSION),
             ("claude-switch-handover-failed-2\nIt did not work.".to_owned(), NEWER_VERSION),
             ("claude-switch-handover-note-0\nOpened.".to_owned(), OLDER_VERSION),
             ("claude-switch-handover-later-1\nx".to_owned(), NEWER_VERSION),

@@ -164,7 +164,7 @@ impl AppState {
     /// The list's Delete button: checks again, deletes, says how it went.
     pub fn delete_confirmed(&mut self, now: Instant, id: &str) {
         let title = self.by_id.get(id).map(|&i| self.title_of(&self.sessions[i]).to_owned()).unwrap_or_default();
-        let result = self.delete_session(id);
+        let result = self.delete_session_as(id, false);
         self.report_delete(now, &title, result, None);
     }
 
@@ -187,7 +187,16 @@ impl AppState {
 
     /// Deletes session `id`, checking again first: not running in any account, not open in a
     /// tab, not pinned (in this window or as saved). Then its own marks and kept summary go.
+    ///
+    /// Started by Switch itself (after a handover, from a timer): what could only be deleted for
+    /// good is kept (`delete_unattended`). The list's Delete uses [`Self::delete_session_as`].
     pub fn delete_session(&mut self, id: &str) -> Deleted {
+        self.delete_session_as(id, true)
+    }
+
+    /// As [`Self::delete_session`]; `unattended` false for the user's own Delete, where the shell
+    /// may ask before deleting for good.
+    pub fn delete_session_as(&mut self, id: &str, unattended: bool) -> Deleted {
         let Some(s) = self.by_id.get(id).map(|&i| self.sessions[i].clone()) else {
             return Deleted::Kept("It is no longer in the list. Refresh and try again.".into());
         };
@@ -210,14 +219,9 @@ impl AppState {
                 _ => Err(block_text("Pinned")),
             }
         };
-        let outcome = match claude_switch_core::delete::delete(
-            &roots,
-            &self.config,
-            id,
-            &s.file,
-            self.recycle.as_ref(),
-            saved_pin,
-        ) {
+        let delete =
+            if unattended { claude_switch_core::delete::delete_unattended } else { claude_switch_core::delete::delete };
+        let outcome = match delete(&roots, &self.config, id, &s.file, self.recycle.as_ref(), saved_pin) {
             Ok(outcome) => outcome,
             Err(e) => return Deleted::Kept(e.to_string()),
         };

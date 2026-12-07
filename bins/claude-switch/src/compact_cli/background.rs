@@ -391,6 +391,7 @@ mod tests {
             name: None,
             explicit_account: false,
             basis: None,
+            skill: false,
         })
         .unwrap();
         assert!(decode_notice(&request).is_none(), "a handover request is not a notice");
