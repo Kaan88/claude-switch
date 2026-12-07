@@ -494,7 +494,7 @@ impl Compact {
 
     pub(super) fn check_in_place(&mut self, st: &AppState) {
         let account = self.accounts.get(self.account).map(|a| a.0.as_str());
-        self.in_place = account.is_some() && st.in_place_target(&self.session.id, account).is_some();
+        self.in_place = account.is_some() && st.in_place_target(&self.session.id, account, self.source_tab).is_some();
     }
 
     #[cfg(test)]
@@ -802,7 +802,8 @@ impl Compact {
             }
         };
         let basis = self.data.as_ref().map(|data| data.basis());
-        if let (Some(tab), Some(basis)) = (st.in_place_target(&self.session.id, Some(account)), basis) {
+        if let (Some(tab), Some(basis)) = (st.in_place_target(&self.session.id, Some(account), self.source_tab), basis)
+        {
             self.saved = Some(saved.clone());
             let names = (self.name.clone(), name);
             let text = self.preview.text.clone();

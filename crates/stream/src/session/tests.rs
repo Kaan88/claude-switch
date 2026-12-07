@@ -965,3 +965,20 @@ fn a_handover_rename_is_confirmed_only_for_the_session_it_was_for() {
     assert_eq!(s.session(), Some("c"));
     assert!(!renamed(&s.feed(ok(&id), t0())));
 }
+
+#[test]
+fn claude_ai_connectors_that_are_not_connected_are_said_and_unsaid_once_each() {
+    let mut s = ready("s1");
+    let init = |servers: &str| {
+        parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{servers}]}}"#))
+    };
+    let has = |events: &[Event], missing: bool| events.contains(&Event::Connectors { missing });
+    let pending = r#"{"name":"claude.ai Artifacts","status":"pending"},{"name":"local","status":"failed"}"#;
+    assert!(has(&s.feed(init(pending), t0()), true));
+    assert!(s.connectors_missing);
+    assert!(!has(&s.feed(init(pending), t0()), true), "said once while it stays so");
+    assert!(has(&s.feed(init(r#"{"name":"claude.ai Artifacts","status":"connected"}"#), t0()), false));
+    // Another server failing, or none listed, says nothing of connectors.
+    assert!(!connectors_missing(&[("local".into(), "failed".into())]));
+    assert!(!connectors_missing(&[]));
+}

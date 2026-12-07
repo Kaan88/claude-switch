@@ -166,6 +166,11 @@ pub enum Event {
     },
     /// This process launched an MCP task, as opposed to replaying an old transcript.
     McpStarted,
+    /// Whether claude.ai connectors the newest `system/init` listed are missing (not connected),
+    /// when that changed.
+    Connectors {
+        missing: bool,
+    },
     /// Background tasks changed: read the side files now.
     Tasks,
     Compacting(bool),
@@ -252,6 +257,9 @@ pub struct Session {
     pub slash_commands: Vec<String>,
     pub terminal_slash_commands: Vec<String>,
     pub mcp_pending: bool,
+    /// The newest `system/init` listed claude.ai connectors (`claude.ai …` servers) that were not
+    /// connected: their tools (artifacts among them) are missing from that turn.
+    pub connectors_missing: bool,
     pub title: Option<String>,
     /// Claude Code's own Ultracode as the newest `get_settings` reply said: in effect, and
     /// whether it can be turned on (dynamic workflows on, a model that has it). `None` until a
@@ -315,6 +323,7 @@ impl Session {
             slash_commands: Vec::new(),
             terminal_slash_commands: Vec::new(),
             mcp_pending: false,
+            connectors_missing: false,
             title: None,
             ultracode: None,
             ultracode_available: None,
@@ -940,6 +949,11 @@ impl Session {
                 self.slash_commands = init.slash_commands;
                 self.terminal_slash_commands = init.terminal_slash_commands;
                 self.mcp_pending = init.mcp_servers.iter().any(|(_, s)| s == "pending");
+                let missing = connectors_missing(&init.mcp_servers);
+                if missing != self.connectors_missing {
+                    self.connectors_missing = missing;
+                    events.push(Event::Connectors { missing });
+                }
                 self.open_turn(&init.user_message_uuids, now, &mut events);
             }
             Incoming::Status(status) => {
@@ -1324,6 +1338,13 @@ fn sent(uuid: String, content: &Content, own: bool, written: Option<Instant>) ->
 
 fn is_rewind(what: &str) -> bool {
     matches!(what, REWIND_PREVIEW | REWIND_FILES | REWIND_CONVERSATION)
+}
+
+/// claude.ai connectors among `servers` (`(name, status)` of a `system/init`) that are not
+/// connected. A JSON tab does not wait for them unless told to (`MCP_CONNECTION_NONBLOCKING=0` at its
+/// launch), and a turn that starts before they connect has none of their tools.
+pub fn connectors_missing(servers: &[(String, String)]) -> bool {
+    servers.iter().any(|(name, status)| name.starts_with("claude.ai ") && status != "connected" && status != "disabled")
 }
 
 #[cfg(test)]

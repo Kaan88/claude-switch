@@ -126,6 +126,25 @@ pub struct Streams {
     pub spawned: Option<Spawn>,
 }
 
+/// Claude Code without a terminal does not wait for claude.ai connectors (artifacts among them)
+/// before its first request, and a JSON tab's turns then had none of their tools (owner,
+/// 2026-12-04; seen 2.1.336: `MCP_CONNECTION_NONBLOCKING` unset means "do not wait"). Told to wait
+/// (at most `MCP_CONNECT_TIMEOUT_MS`, 5 s by default) unless the launch or the user's environment
+/// already says otherwise.
+pub(crate) const CONNECTORS_WAIT: (&str, &str) = ("MCP_CONNECTION_NONBLOCKING", "0");
+
+pub(crate) fn json_env(
+    env: impl IntoIterator<Item = (String, String)>,
+    inherited: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut env: Vec<_> = env.into_iter().collect();
+    let (name, value) = CONNECTORS_WAIT;
+    if !inherited(name) && !env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        env.push((name.into(), value.into()));
+    }
+    env
+}
+
 /// What a waiting tab's process starts with: its launch, and next-prompt suggestions as
 /// Settings › Chat says at the start (owner, Q7), not as it said when the tab was made (a
 /// restored tab can wait for hours before it is shown).
@@ -709,7 +728,9 @@ impl AppState {
             program,
             args: stream.args.clone(),
             cwd: stream.cwd.clone(),
-            env: stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            env: json_env(stream.env.iter().map(|(k, v)| (k.clone(), v.clone())), |name| {
+                std::env::var_os(name).is_some()
+            }),
             env_remove: claude_switch_core::launch::child_removals(&stream).collect(),
         };
         // The mark that keeps a JSON-born session in the list (its transcript says `sdk-cli`).
@@ -1476,5 +1497,16 @@ mod launch_tests {
         let fork = launch(&["--resume", "a", "--fork-session", "--session-id", "b"]);
         assert_eq!(flag_value(&fork, "--session-id").as_deref(), Some("b"), "a fork runs its copy");
         assert_eq!(flag_value(&launch(&["--resume"]), "--resume"), None);
+    }
+
+    #[test]
+    fn a_json_tab_waits_for_claude_ai_connectors_unless_told_otherwise() {
+        let wait = (CONNECTORS_WAIT.0.to_owned(), CONNECTORS_WAIT.1.to_owned());
+        let own = ("CLAUDE_CONFIG_DIR".to_owned(), "C:/x".to_owned());
+        assert_eq!(json_env([own.clone()], |_| false), [own.clone(), wait]);
+        // The launch's own value, or the user's environment, stays as it is.
+        let set = ("mcp_connection_nonblocking".to_owned(), "1".to_owned());
+        assert_eq!(json_env([set.clone()], |_| false), [set]);
+        assert_eq!(json_env([own.clone()], |name| name == CONNECTORS_WAIT.0), [own]);
     }
 }

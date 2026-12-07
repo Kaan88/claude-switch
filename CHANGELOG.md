@@ -15,6 +15,9 @@
 - A returned draft no longer comes into the box while an effort change runs or history loads a page, and after `/clear` the model chip reads the new chat's header again.
 - Goal reminders, sends, sleep and automatic handovers wait for a subagent that waits on its own background work, as for a running one; a workflow run with no end and no write for two minutes no longer holds them for ever (its row says Unknown and why).
 - A tab whose terminal ended while Claude Code ran is no longer let go when Windows' process list cannot be read for a moment.
+- With two tabs on one session, a handover continues in the tab it was asked from, and its progress card moves with it.
+- An update restart can no longer lose its reopened tabs to another Claude Switch window, a slow exit or "Reopen tabs: Never".
+- JSON tabs wait for your claude.ai connectors (such as artifacts) before the first request, and Chat says so when they are not connected.
 - **Find in Chat** (Ctrl+Shift+F) and **Copy** on every answer; a selection across blocks copies Markdown.
 - **Slash commands from Chat.** A command followed by several lines goes as one paste. Panel commands such as `/mcp` and `/config` open in the terminal drawer; in JSON tabs they open Switch's own pages. A message waits when Chat finds no input line instead of stopping.
 - **MCP servers** of every account, read only, under Settings › Claude Code › Status.

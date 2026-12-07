@@ -465,6 +465,11 @@ impl AppState {
     /// place (`inherit_tab_restore`). The exit does the same for a second window that is closed
     /// after the first one has gone. True when the channel was claimed.
     pub(crate) fn claim_first_window(&mut self) -> bool {
+        // An update restart is pending: its new process takes the place, and its rows stay as the
+        // old one left them (neither carried here nor, with reopen Never, emptied).
+        if self.restart_pending_elsewhere() {
+            return false;
+        }
         let Some(listener) = claim_channel() else { return false };
         if let Some(listener) = listener {
             self.compact.listener = Some(listener);

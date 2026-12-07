@@ -108,6 +108,8 @@ pub struct Tab {
     pub stream: Option<crate::stream_tab::StreamTab>,
     /// The tab outlives its stream process across sleep, wake and layout switches.
     pub(crate) mcp_warned: bool,
+    /// The JSON tab told once that its claude.ai connectors were not connected.
+    pub(crate) connectors_warned: bool,
 }
 
 impl Tab {
@@ -341,6 +343,7 @@ impl Tabs {
             identity_logged: false,
             stream: None,
             mcp_warned: false,
+            connectors_warned: false,
         });
         self.active = Some(id);
         self.workers = false;

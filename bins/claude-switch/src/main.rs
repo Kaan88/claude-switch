@@ -199,6 +199,7 @@ fn main() {
     if demo_terminal_settings {
         demo_terminal::show_settings(&mut state);
     }
+    state.restore.restarted = restarted && !demo;
     startup_claim(&mut state, claim, demo);
     state.restore.after_update = restarted && !demo && !state.restore.second_window;
     state.compact.startup = startup;
@@ -243,6 +244,9 @@ fn main() {
 }
 fn startup_claim(state: &mut AppState, claim: handover_pipe::Claim, demo: bool) {
     match claim {
+        // Another process's update restart is pending: the channel is left for its new process
+        // (dropping the listener frees it), and this window waits as a second one.
+        handover_pipe::Claim::Mine(_) if state.restart_pending_elsewhere() => state.restore.second_window = true,
         handover_pipe::Claim::Mine(listener) => state.compact.listener = Some(listener),
         handover_pipe::Claim::Taken => state.restore.second_window = true,
         handover_pipe::Claim::Failed(reason) if !demo => {

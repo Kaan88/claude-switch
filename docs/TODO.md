@@ -222,6 +222,35 @@ detects "owner GONE" but does not close the job by itself.
     agent lies between the stop and the notice. Claude Code 2.1.332 also writes the sidecar's
     `finished: true` when an agent starts waiting, so the own-file fallback only helps agents with no
     sidecar end.
+- **No artifacts in JSON tabs** (owner, 2026-12-04; done 2026-12-07 on `fix/handover-safety`): the
+  cause found in Claude Code 2.1.336's bundle: `-p` loads claude.ai connectors (only
+  `--strict-mcp-config`, `--bare`, managed policy, `disableClaudeAiConnectors` or
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` turn them off, and Switch sets none), but without
+  `MCP_CONNECTION_NONBLOCKING=0` it does not wait for them, so a turn that starts first has none of
+  their tools. A JSON tab now launches with `MCP_CONNECTION_NONBLOCKING=0` (Claude Code then waits at
+  most `MCP_CONNECT_TIMEOUT_MS`, 5 s, before the first request) unless the launch or the user's
+  environment sets it, and when a turn's `system/init` still lists a `claude.ai …` server that is not
+  connected Chat says so once per tab, with Switch to the terminal, and takes the notice away once
+  they connect. Tests: `a_json_tab_waits_for_claude_ai_connectors_unless_told_otherwise`,
+  `claude_ai_connectors_that_are_not_connected_are_said_and_unsaid_once_each`,
+  `a_json_tab_says_once_when_its_claude_ai_connectors_are_missing`. Live check owed: a JSON tab
+  publishing an artifact.
+- **Update restart pending marker** (app self-update review; done 2026-12-07 on `fix/handover-safety`):
+  the restarting process writes `terminal-tabs.restart` beside the tabs file after its saves and before
+  it starts the new one (no restart if it cannot). While it stands (at most 2 minutes) no other window
+  takes the first window's place, neither at its start nor later (`claim_first_window`), so an old
+  second window neither claims the channel nor carries or, with reopen Never, empties the rows; the
+  restarted process that got the channel only after a slow exit still reopens them as after an update.
+  The marker goes once the rows are reopened or there were none. Nothing is deleted on these paths.
+  Tests: `update_restart_*` in `resume_tabs_autosave_tests.rs`. Live check owed: two windows and an
+  update restart in the running app.
+- **Two tabs on one session: the in-place target and the source's card** (review of the progress card,
+  2026-12-04; done 2026-12-07 on `fix/handover-safety`): a handover continues in the tab it was asked
+  from when that tab can take it (`in_place_target` with a source tab: the dialog's `source_tab`, and for a request
+  through the pipe the tab holding the session's card, else the shown tab), and wherever it continues
+  the card with its checks and percent moves there, with no hidden copy left in the other tab
+  (`begin_in_place`). Deletes unchanged: the original still goes only after the tab follows the new
+  session. Test: `two_tabs_on_one_session_continue_from_the_source_and_move_its_card`.
 - **Workers page and plain names** (owner, 2026-12-06; done 2026-12-07 on `feat/workers-page`):
   `opencode_workers.rs` is `opencode_status.rs` (`OpenCodeState`: OpenCode's own status, not workers),
   no "OpenCode worker" left in UI or code; Settings › Workers lists each worker of `workers.json` with
@@ -2169,12 +2198,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   core busy: no slower than a quiet JSON tab (release, `--demo --demo-stream`). What is left is in
   docs/JSON-MODE.md, "Left after this build".
   Never tried in the running app with real Claude Code (only the demo over fake-claude, for typing).
-  - **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
-    this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
-    (`-p` stream-json) with none of them, not even deferred, so a JSON tab cannot publish an
-    artifact. Find why (claude.ai connectors or that server not started for `-p`; the binary has
-    `ENABLE_CLAUDEAI_MCP_SERVERS`) and make JSON tabs get the same MCP servers as a terminal tab, or
-    say so in Chat. The logged requests are in the session's scratchpad (`reqdiff`), private.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 
@@ -2616,22 +2639,8 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
 - If an older release becomes latest, or any publisher fails or is cancelled, run **Claude Code withdrawals**
   by hand on `main` to republish the latest release's list.
 
-## Left from the handover progress card review
-
-- With two tabs on one session, the in-place target can differ from the tab that prepared the handover
-  (`auto_handover.rs:2213`, `handover_in_place.rs:405`): the target starts a fresh card without the earlier checks
-  or the percent, and a hidden card stays in the source tab. Pass the source tab along and move its card.
-  (Not done 2026-12-04: the manual path picks its target with `in_place_target` in `compact_open.rs`
-  `run_loaded`, and which card is the source's there needs a closer look than this round had.)
-
 ## Left from the app self-update review
 
-- The restart is safe only if the new process wins the handover channel (`main.rs:246`,
-  `resume_tabs_autosave.rs:456`): an old second window can claim it, or the old process can take over 15 s
-  to exit, and then nothing is restored; with reopen set to Never the inheriting window writes `[]` over the
-  restart's rows. Write an "update restart pending" marker beside the tabs file and leave the rows alone
-  while it exists. Left (`fu-updates`): it changes the handover and autosave paths of every window and
-  needs a two-window check in the running app.
 - "Restart to update" waits for every open Claude tab, idle ones too (`switch_update.rs:233`); check that
   ended tabs reopen and say "End the Claude Code sessions in your tabs (they reopen after the update)".
   Left (`fu-updates`): it needs the reopen seen in the running app before the text promises it.
