@@ -22,6 +22,8 @@
 - **Settings › Workers lists every outside piece Switch uses**, found or not, with its version, and what is off without it.
 - **MCP servers of every account** are listed under Settings › Claude Code › Status and can be changed there: check each server's connection, remove it from one account or all, copy a user server to every account, and choose whether its tools always load, all through `claude mcp`.
 - The account drop-down shows each account's colour dot; the Workers tab has Copy output and shows wrapped shell commands as the shell reads them.
+- Workflows with an agent in a long command are no longer taken as over after two quiet minutes.
+- A session Switch deletes by itself after a handover is kept, with the reason, if its drive has no Recycle Bin, deletes files at once, or has a Recycle Bin too small for it; your own Delete is unchanged.
 - **Find in Chat** (Ctrl+Shift+F) and **Copy** on every answer; a selection across blocks copies Markdown.
 - **Slash commands from Chat.** A command followed by several lines goes as one paste. Panel commands such as `/mcp` and `/config` open in the terminal drawer; in JSON tabs they open Switch's own pages. A message waits when Chat finds no input line instead of stopping.
 - **Keep background commands running** (on by default). Background tasks carried over a handover show in the side panel, and a goal no longer pauses while its background work runs.

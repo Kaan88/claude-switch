@@ -119,6 +119,10 @@ Memory, CPU, sessions, first checks:
 - Pieces list (batch 4): `claude mcp list`'s output format against real Claude Code (Settings › Claude Code › Status › Check); one real Remove, Add to every account and `alwaysLoad` change on a test server, then Claude Code still lists it; the pieces rows on this PC (desktop version from its folder, node and codex `--version`); Copy output on the Workers tab and the account colour dots; the installer repair step on the next release runner; the publish script's `gh api -i rate_limit` in CI.
 - MCP parts not built without a live run: turning a server off per folder, and the per-tab "Artifacts tools" switch (one logged run to pick `--disallowedTools` or the connector setting).
 
+- MCP "Load its tools" change on a test server (Claude Code takes the temporary `<name>-switch-change` entry and the re-add), and Restore after a deliberately interrupted change. This one holds the tag.
+- The four connector states' wording in a JSON tab with a real connector that needs sign-in.
+- Restart to update with an idle Claude tab running a background shell (it waits and names the reason).
+
 ## Parked by the owner (2026-12-07)
 
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
