@@ -57,6 +57,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 
 ## Open
 
+- **A message was sent twice** (owner, 2026-12-07, 0.1.19): the owner's message about the Sfera handover reached this session a second time, a few minutes later, without being sent again. Likely Chat's queue or a returned draft re-sending it; check the tab's send path and the queue.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19): "turkish english sfera" (`4636d0f5`, started in `Documents\Sfera`) failed three times (19:48, 19:51, 19:54). Each time `/clear` ran and Claude Code started an empty session, but in `Documents\SferaC1774` (Claude's working folder had moved into a subfolder), so its transcript went to another project folder (`a22bed69`, `2e251efa`, `64f982e0`: only the `/clear` records) and the handover note was never sent. Likely cause: Switch looks for the new session beside the original only. Also: a failed in-place handover must not leave the tab on an empty session (resume the original, or send the note anyway), and repeated attempts must stop after the first failure.
 - **Ctrl+Shift+F does nothing in Chat** (owner, 2026-12-07, in 0.1.19): Chat search (0.1.17) does not open. Likely the message box or another handler takes the key first; the session list's search shows the same key as its hint.
 - **Windows paths in Chat are not clickable** (owner, 2026-12-07): a plain path such as `C:\Users\kaank\Desktop\koassistant\koassistant.koplugin-main-7cab865f.zip` should open like a link (the file, or its folder).
