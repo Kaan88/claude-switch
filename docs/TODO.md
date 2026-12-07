@@ -4,7 +4,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.16 (tag `v0.1.16`). `main` holds about 100 commits since, unreleased.
+- **Last release:** 0.1.17 (tag `v0.1.17`, 2026-12-07), after four Fable release-review rounds over `v0.1.16..main`; the last found nothing blocking and its two minors were fixed.
 - **Merged since 0.1.16 (2026-12-06/07), none seen in the running app yet:** the UX batches 1-5 and
   polish; the review fixes of `ae42cab3..main`; keep background shells (setting, on by default; the
   hand-set variable in the first account's `settings.json` was removed 2026-12-07, backup
@@ -55,7 +55,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 - A new Claude Code version is checked with `tools/cli-compat.ps1` (by hand) or the `cli-compat`
   workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the fallback).
 
-## Owner's live checks before 0.1.17
+## Owner's live checks (released in 0.1.17, not yet seen)
 
 Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
 app against a real Claude Code. One line each: what to look at. `recorder compat` marks a recording.
@@ -119,7 +119,7 @@ Memory, CPU, sessions, first checks:
 - Pieces list (batch 4): `claude mcp list`'s output format against real Claude Code (Settings › Claude Code › Status › Check); one real Remove, Add to every account and `alwaysLoad` change on a test server, then Claude Code still lists it; the pieces rows on this PC (desktop version from its folder, node and codex `--version`); Copy output on the Workers tab and the account colour dots; the installer repair step on the next release runner; the publish script's `gh api -i rate_limit` in CI.
 - MCP parts not built without a live run: turning a server off per folder, and the per-tab "Artifacts tools" switch (one logged run to pick `--disallowedTools` or the connector setting).
 
-- MCP "Load its tools" change on a test server (Claude Code takes the temporary `<name>-switch-change` entry and the re-add), and Restore after a deliberately interrupted change. This one holds the tag.
+- MCP "Load its tools" change on a test server (Claude Code takes the temporary `<name>-switch-change` entry and the re-add), and Restore after a deliberately interrupted change.
 - The four connector states' wording in a JSON tab with a real connector that needs sign-in.
 - Restart to update with an idle Claude tab running a background shell (it waits and names the reason).
 

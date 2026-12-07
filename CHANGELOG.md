@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.17
+## 0.1.17 (2026-12-07)
 
 - **Switch works with Claude Code alone.** Claude (Haiku) writes handover summaries on the session's own account, and search summaries on the account set for Claude workers. OpenCode and claude-workers are asked about once, tested before use, and can be changed in Settings; an OpenCode model you approved before stays in use. If OpenCode fails, an automatic handover is written by Claude and says so, and the dialog offers "Do it with Claude instead".
 - **Settings › Workers** shows each worker: what runs it, whose plan pays, its model and effort, with a Test button.
