@@ -21,9 +21,10 @@ Updated 2026-12-07. Read `DESIGN.md` first.
   background, hand over and open in Codex CLI and the ChatGPT app. Fable reviewed these as a whole
   (2026-12-07, nothing serious); all its findings are fixed and merged. From now on batches merge on
   a green full test run and Fable reviews them as a whole (owner, 2026-12-07).
-- **Not built, from the MCP item:** connection state, add/remove/turn off, `alwaysLoad`, the per-tab
-  "Artifacts tools" switch. About 70 duplicate pairs left from before the fix still need deleting by
-  hand.
+- **Not built, from the MCP item:** turning a server off per folder (Claude Code has no `claude mcp`
+  command for it; `/mcp disable` writes `disabledMcpServers` in the project entry of `.claude.json`)
+  and the per-tab "Artifacts tools" switch (the narrowest way needs one logged run with a live Claude
+  Code). About 70 duplicate pairs left from before the fix still need deleting by hand.
 - **Owed before the next release:** a Fable review of everything since 0.1.16 (release rule); a look at the new
   screens in the running app (Workers page, helper questions and Settings rows, Chat search, the
   Codex and ChatGPT buttons, the MCP list, the search-summary strip), a live handover and account
@@ -163,6 +164,17 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **MCP servers: changes and connection state** (from "MCP servers in Settings"; done 2026-12-07 on
+  `chore/pieces-and-small`): Settings › Claude Code › Status has, per user or local server, "Load
+  its tools" (Claude Code's default, when needed, always: `alwaysLoad`, set by `claude mcp remove`
+  then `add-json`, the old server put back if the add fails), "Add to every account" for a user
+  server some accounts lack, and "Remove from <account>" or "from every account" after a confirm;
+  "Check" runs `claude mcp list` per account and shows each server's state. Every change runs
+  `claude mcp` with the account's `CLAUDE_CONFIG_DIR` (removed for the first account) on a worker
+  thread; a server's JSON goes only on standard input and nothing of it or of the output beyond
+  names and states is kept or shown (`crates/core/src/mcp_edit.rs`, `dialogs/settings/mcp.rs`).
+  Project (`.mcp.json`) servers stay read-only.
+
 - **Pieces list** (owner, 2026-12-06; done 2026-12-07 on `chore/pieces-and-small`): Settings ›
   Workers' "What Switch needs" lists every outside piece with found or not found and its version:
   Claude Code CLI (the version the start-up check read), the desktop app (from its folder name),
@@ -240,8 +252,8 @@ detects "owner GONE" but does not close the job by itself.
   has no room for one more at the smallest window) (user and local scope from each
   `.claude.json`, project scope from the shown tab's `.mcp.json`) with scope, accounts, transport and
   the command's file name or the address's host; no argument, env value, header, token or address
-  path is read (`crates/core/src/mcp_servers.rs`). Not built: connection state, remove/add/turn off,
-  `alwaysLoad`, the per-tab "Artifacts tools" switch.
+  path is read (`crates/core/src/mcp_servers.rs`). Built since (2026-12-07): connection state, remove,
+  add to every account and `alwaysLoad` (below); not built: turn off, the "Artifacts tools" switch.
 - **Chat stopped on a misread screen** (screen report 2026-12-04 16:15; done 2026-12-07): the screen
   showed the `/skills` panel, so no input line could be read, and Send anyway said the input was not
   empty. No input line found is now its own case (`NO_INPUT_LINE`): nothing is typed, the draft waits

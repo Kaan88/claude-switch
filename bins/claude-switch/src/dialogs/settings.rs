@@ -27,6 +27,7 @@ pub(crate) use chat_page::CHAT;
 pub(crate) use claude_code::CLAUDE_CODE;
 pub(crate) use mcp::MCP_SERVERS;
 pub(crate) use mcp::Read as McpRead;
+pub(crate) use mcp::remove as mcp_remove;
 pub(crate) use pages::Settings;
 
 pub(crate) const TERMINAL: &str = "Terminal";
@@ -621,6 +622,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
     match o {
         Outcome::Closed => st.dialog = None,
         Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
+        Outcome::Action(id) if mcp::is_action(id) => mcp::apply(st, id),
         Outcome::Changed { id, value } if chat_page::owns(id) => {
             chat_page::apply(st, id, Some(value));
         }
@@ -1026,7 +1028,10 @@ mod tests {
         // memory, two MCP servers, four counts and two models.
         let status: Vec<u32> = std::iter::once(cc_status::ACCOUNT)
             .chain(cc_status::INFO..cc_status::INFO + 8)
-            .chain(mcp::INFO..mcp::INFO + 4)
+            // The list, a Check, and per server its loading and Remove buttons (`mcp::tests`).
+            .chain([mcp::INFO, mcp::ACTION, mcp::INFO + 1])
+            .chain(mcp::ACTION + 1..mcp::ACTION + 5)
+            .chain([mcp::INFO + 2, mcp::ACTION + 5, mcp::ACTION + 6, mcp::INFO + 3])
             .chain(cc_status::INFO + 8..cc_status::INFO + 14)
             .chain([cc_status::OPEN_USAGE])
             .collect();
