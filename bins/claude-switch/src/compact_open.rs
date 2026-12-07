@@ -550,8 +550,16 @@ impl AppState {
         let (basis_of, from_name) = (request.basis, request.from.clone());
         let result = if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
-            self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis))
-                .map(|()| Outcome::InPlace)
+            self.continue_in_place(tab, &request.session, names, &request.text, (request.file.clone(), basis)).map(
+                |()| {
+                    // The session asked for it itself: the skill's own tail after the summary
+                    // does not keep the original (release review, 2).
+                    if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
+                        job.seen.original = Some(crate::auto_handover::Stamp::skill_tail(basis));
+                    }
+                    Outcome::InPlace
+                },
+            )
         } else {
             let Source::Real(roots) = &self.source else { return Err("Demo".into()) };
             let roots = roots.clone();
@@ -565,7 +573,7 @@ impl AppState {
                     // As in place (no box is shown here): the original goes once the new session is
                     // verified and no tab runs it, if it holds nothing past the summary.
                     if let (Some(basis), Some(job)) = (basis_of, self.compact.launched.get_mut(&id)) {
-                        job.delete = Some((from_name.clone(), crate::auto_handover::Stamp::covered_to(basis)));
+                        job.delete = Some((from_name.clone(), crate::auto_handover::Stamp::skill_tail(basis)));
                     }
                     Outcome::NewTab
                 })

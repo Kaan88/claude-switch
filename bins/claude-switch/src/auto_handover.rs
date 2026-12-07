@@ -258,6 +258,77 @@ impl Stamp {
     pub(crate) fn covered_to(len: u64) -> Self {
         Stamp(std::time::UNIX_EPOCH, len)
     }
+
+    /// As [`Self::covered_to`], for a handover the session asked for itself (`/switch-compact`,
+    /// Chat's Handover chip): the skill goes on writing after its summary was read (its tool
+    /// call and result, removing its temp file, its closing line), so those trailing records count
+    /// as covered too ([`covers_skill_tail`]); a user's own turn never does.
+    pub(crate) fn skill_tail(len: u64) -> Self {
+        Stamp(std::time::UNIX_EPOCH + SKILL_MARK, len)
+    }
+
+    pub(crate) fn allows_skill_tail(self) -> bool {
+        self.0 == std::time::UNIX_EPOCH + SKILL_MARK
+    }
+}
+
+/// Tells [`Stamp::skill_tail`] from [`Stamp::covered_to`]; no real file has this time (a whole
+/// second: Windows keeps time in 100 ns steps, so a nanosecond would be lost).
+const SKILL_MARK: Duration = Duration::from_secs(1);
+/// The most conversation records a skill's tail may hold: its tool calls, their results, its
+/// closing line. More is the session going on with work.
+const SKILL_TAIL: usize = 12;
+
+/// Whether `file` holds nothing past `len` but bookkeeping and a skill's own tail: assistant
+/// records and user records made only of tool results, at most [`SKILL_TAIL`] of them. A user
+/// record with text of its own (a real turn), a queued prompt, or a record not complete is not.
+pub(crate) fn covers_skill_tail(file: &std::path::Path, stamp: Stamp) -> bool {
+    use std::io::{Read as _, Seek as _};
+    let len = stamp.1;
+    let Ok(mut handle) = std::fs::File::open(file) else { return false };
+    let Ok(size) = handle.metadata().map(|m| m.len()) else { return false };
+    if size < len || size - len > COVER_READ {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if handle.seek(std::io::SeekFrom::Start(len)).is_err() || handle.take(size - len).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+        return false;
+    }
+    let mut turns = 0;
+    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
+        if bookkeeping_record(&record) {
+            continue;
+        }
+        let tool_results_only = || {
+            record["message"]["content"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "tool_result"))
+        };
+        match record["type"].as_str() {
+            Some("assistant") => turns += 1,
+            Some("user") if tool_results_only() => turns += 1,
+            _ => return false,
+        }
+        if turns > SKILL_TAIL {
+            return false;
+        }
+    }
+    true
+}
+
+/// A record Claude Code appends that does not change the conversation.
+fn bookkeeping_record(record: &serde_json::Value) -> bool {
+    let kind = record["type"].as_str().unwrap_or_default();
+    match kind {
+        "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
+        "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
+        "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
+        _ => BOOKKEEPING.contains(&kind),
+    }
 }
 
 pub(crate) fn stamp(file: &std::path::Path) -> Option<Stamp> {
@@ -468,17 +539,11 @@ fn appended_bookkeeping(file: &std::path::Path, from: u64, to: u64) -> Option<bo
     if bytes.len() as u64 != to - from || bytes.last() != Some(&b'\n') {
         return None;
     }
-    Some(bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
-        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| {
-            let kind = record["type"].as_str().unwrap_or_default();
-            match kind {
-                "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
-                "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
-                "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
-                _ => BOOKKEEPING.contains(&kind),
-            }
-        })
-    }))
+    Some(
+        bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).all(|line| {
+            serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|record| bookkeeping_record(&record))
+        }),
+    )
 }
 
 /// The hold while the first reading of a transcript is not finished (review F34).
@@ -1680,6 +1745,14 @@ fn untell_unwatched_in(tabs: &mut [crate::tabs::Tab]) -> bool {
 
 /// A tab whose current session is watched: started with compaction off, running, verified, and
 /// not yet asked or handed over for this session.
+/// Whether the watcher scans a due sample for background work: whenever handovers run by
+/// themselves. As `auto_can_run`, Claude writes when no OpenCode model was approved, so no
+/// provider consent is needed; without the scan every sample stayed `Unchecked` and the handover
+/// waited for good (release review of 0.1.17, 1).
+fn scans_background(prefs: &compact::Preferences) -> bool {
+    prefs.auto == AutoHandover::Automatic
+}
+
 fn watching(tab: &crate::tabs::Tab) -> bool {
     tab.auto.managed
         && tab.term.running()
@@ -1756,8 +1829,7 @@ impl AppState {
         }
         if self.compact.auto.job.is_none() && self.compact.auto.next.is_none_or(|at| at <= now) {
             let prefs = self.config.compact.clone();
-            let can_auto = prefs.auto == AutoHandover::Automatic
-                && compact::provider(&prefs.model).is_some_and(|provider| prefs.consents.contains(provider));
+            let can_auto = scans_background(&prefs);
             let watch: Vec<_> = self
                 .tabs
                 .list
@@ -3215,12 +3287,17 @@ mod tests {
         use crate::{tabs::NewTab, term::Term};
         use rollover::Mode;
         let scratch = crate::testing::Scratch::created("rollover-open-agent");
-        for (new_tab, mode, lost_left) in [
-            (false, Mode::Agent, false),
-            (false, Mode::Agent, true),
-            (false, Mode::Fixed, false),
-            (true, Mode::Agent, false),
-            (true, Mode::Fixed, false),
+        for (new_tab, mode, lost_left, consented) in [
+            (false, Mode::Agent, false, true),
+            (false, Mode::Agent, true, true),
+            (false, Mode::Fixed, false, true),
+            (true, Mode::Agent, false, true),
+            (true, Mode::Fixed, false, true),
+            // No OpenCode model approved: Claude writes, and the handover still starts.
+            (false, Mode::Agent, false, false),
+            (false, Mode::Fixed, false, false),
+            (true, Mode::Agent, false, false),
+            (true, Mode::Fixed, false, false),
         ] {
             let mut st = AppState::new(Source::Demo, Some(false), Default::default());
             st.apply_scan(crate::demo::scan(&st.config));
@@ -3250,11 +3327,15 @@ mod tests {
             prefs.new_tab = new_tab;
             prefs.trigger = mode;
             prefs.auto_point = HardPoint::Percent(50);
-            prefs.model = "test/summary".into();
-            prefs.consents.insert("test".into());
+            if consented {
+                prefs.model = "test/summary".into();
+                prefs.consents.insert("test".into());
+            }
+            assert!(scans_background(prefs), "the watcher scans for background work");
             // The agent marks an early break inside the window. Fixed mode reaches the hard point.
             let context = if mode == Mode::Agent { 95_000 } else { 100_000 };
             let poll = |st: &mut AppState, ended, answer: &str| {
+                assert!(scans_background(&st.config.compact));
                 let auto = &st.tabs.get(id).unwrap().auto;
                 let sample = Sample {
                     session: session.clone(),
@@ -3301,7 +3382,7 @@ mod tests {
             assert_eq!(
                 st.tabs.get(id).unwrap().auto.done.as_ref(),
                 Some(&session),
-                "{mode:?}, new tab {new_tab}, lost left {lost_left}"
+                "{mode:?}, new tab {new_tab}, lost left {lost_left}, consented {consented}"
             );
         }
     }
@@ -3803,6 +3884,50 @@ ROLLOVER: READY",
     /// "soft point" (20 %, when quiet) started handovers from 200K while agents still ran, and
     /// the default was too late. Now: 250K tokens by default, the set point read as set, and
     /// nothing before it.
+    /// Release review of 0.1.17, 2: /switch-compact goes on writing after its summary was read
+    /// (its tool call and result, removing its temp file, its closing line); that tail does not
+    /// keep the original, a user's own turn does.
+    #[test]
+    fn a_skills_own_tail_is_covered_and_a_user_turn_is_not() {
+        let dir = crate::testing::Scratch::created("skill-tail");
+        let file = dir.join("t.jsonl");
+        let line = |v: serde_json::Value| format!("{v}\n");
+        std::fs::write(&file, line(serde_json::json!({"type": "user", "message": {"content": "work"}}))).unwrap();
+        let basis = std::fs::metadata(&file).unwrap().len();
+        let tail = [
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
+                "input": {"command": "claude-switch compact --open"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
+                "input": {"command": "rm handover.tmp"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": ""}]}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Handed over."}]}}),
+            serde_json::json!({"type": "system", "subtype": "turn_duration"}),
+            serde_json::json!({"type": "cost-state"}),
+        ];
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        for record in tail {
+            text.push_str(&line(record));
+        }
+        std::fs::write(&file, &text).unwrap();
+        assert!(covers_skill_tail(&file, Stamp::skill_tail(basis)));
+        assert!(Stamp::skill_tail(basis).allows_skill_tail() && !Stamp::covered_to(basis).allows_skill_tail());
+        assert!(!covers(&file, Stamp::covered_to(basis)), "the ordinary check keeps it");
+        text.push_str(&line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})));
+        std::fs::write(&file, &text).unwrap();
+        assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "a user's own turn");
+        let mut long = std::fs::read_to_string(&file).unwrap();
+        long.truncate(
+            text.len() - line(serde_json::json!({"type": "user", "message": {"content": "one more thing"}})).len(),
+        );
+        for _ in 0..SKILL_TAIL {
+            long.push_str(&line(serde_json::json!({"type": "assistant", "message": {"content": "more work"}})));
+        }
+        std::fs::write(&file, &long).unwrap();
+        assert!(!covers_skill_tail(&file, Stamp::skill_tail(basis)), "more than a skill's tail");
+        assert!(!scans_background(&compact::Preferences::default()), "off: no scan");
+    }
+
     #[test]
     fn the_default_is_250k_tokens_and_nothing_starts_before_the_set_point() {
         let configured = Limits { window: Some(400_000), percent: None, no_long: false };

@@ -193,6 +193,17 @@ fn ready(options: &Options) -> Result<Ready, String> {
     Ok(Ready { roots, config, model, program, session, account })
 }
 
+/// The account whose CLI folder is `config_dir` (the `CLAUDE_CONFIG_DIR` a tab of a further
+/// account runs with), if any.
+fn runs_as(config: &claude_switch_core::Config, config_dir: Option<&Path>) -> Option<String> {
+    let dir = config_dir?;
+    let same = |a: &Path| {
+        let plain = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+        plain(a).eq_ignore_ascii_case(&plain(dir))
+    };
+    config.accounts.iter().find(|a| same(&a.cli_dir)).map(|a| a.slug.clone())
+}
+
 /// The note that the Settings default agent was dropped, for a new tab, is returned for the
 /// background process to show; the foreground has printed it.
 fn run(options: Options) -> Result<Option<String>, Failed> {
@@ -218,10 +229,15 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
     let text = match &model {
         Some(model) => compact_runner::make(&roots, &program, model, &data, &focus, || false)?,
         None => {
-            // The account it opens as (`--as`, else the current one): the transcript's folder
-            // cannot say which account runs it.
-            let accounts: Vec<_> =
-                claude_switch_core::helpers::writer_accounts(&config, None, account).into_iter().cloned().collect();
+            // The account the session runs as, as the dialog uses: its tab's, which the skill's
+            // process inherits as `CLAUDE_CONFIG_DIR` (a further account's); else the one it
+            // opens as (`--as`, else the current one). The transcript's folder cannot say.
+            let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+            let runs_as = runs_as(&config, config_dir.as_deref().map(Path::new));
+            let accounts: Vec<_> = claude_switch_core::helpers::writer_accounts(&config, runs_as.as_deref(), account)
+                .into_iter()
+                .cloned()
+                .collect();
             compact_runner::make_with_claude(&program, &accounts, &data, &focus, || false)?
         }
     };
@@ -552,6 +568,24 @@ pub(crate) fn acknowledge(key: &str, opened: bool) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Release review of 0.1.17, 3: a Claude-written summary from the skill runs on the account
+    /// of the session's tab (its `CLAUDE_CONFIG_DIR`), not on Switch's current account.
+    #[test]
+    fn the_skill_writes_with_the_account_its_tab_runs_as() {
+        let config = crate::demo::config();
+        let other = config.accounts.iter().find(|a| a.slug != config.current).expect("two accounts");
+        let dir = other.cli_dir.to_string_lossy().to_uppercase() + "\\";
+        assert_eq!(runs_as(&config, Some(Path::new(&dir))).as_deref(), Some(other.slug.as_str()));
+        assert_eq!(runs_as(&config, None), None, "no variable: the account it opens as");
+        assert_eq!(runs_as(&config, Some(Path::new("C:/elsewhere"))), None);
+        let accounts = claude_switch_core::helpers::writer_accounts(
+            &config,
+            runs_as(&config, Some(&other.cli_dir)).as_deref(),
+            &config.current,
+        );
+        assert_eq!(accounts[0].slug, other.slug, "the tab's account first");
+    }
 
     #[test]
     fn cli_name_is_optional_only_for_open_and_validated_before_runtime() {
