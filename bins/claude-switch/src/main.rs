@@ -50,6 +50,7 @@ mod meaning;
 mod opencode_status;
 mod opencode_tab;
 mod panes;
+mod pieces;
 mod recent_folders;
 mod resume_tabs;
 mod rollover_hook;

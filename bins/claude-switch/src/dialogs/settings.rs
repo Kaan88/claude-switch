@@ -249,7 +249,7 @@ pub(crate) fn refresh_helper_rows(st: &mut AppState) {
 
 /// Shows what the Claude Code pages read or saved in the background. True when there was something.
 pub(crate) fn take_claude_code_jobs(st: &mut AppState) -> bool {
-    cc_advanced::take_job(st) | cc_status::take_job(st) | mcp::take_job(st)
+    cc_advanced::take_job(st) | cc_status::take_job(st) | mcp::take_job(st) | crate::pieces::take_job(st)
 }
 
 /// Settings, after the one-time question about OpenCode or claude-workers when either was

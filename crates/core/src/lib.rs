@@ -35,6 +35,7 @@ pub mod mcp_servers;
 pub mod meaning;
 mod merge;
 pub mod naming;
+pub mod pieces;
 mod prompt_clean;
 pub mod rollover;
 pub mod running;

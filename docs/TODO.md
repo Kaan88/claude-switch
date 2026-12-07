@@ -163,6 +163,17 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Pieces list** (owner, 2026-12-06; done 2026-12-07 on `chore/pieces-and-small`): Settings ›
+  Workers' "What Switch needs" lists every outside piece with found or not found and its version:
+  Claude Code CLI (the version the start-up check read), the desktop app (from its folder name),
+  OpenCode, claude-workers (its `package.json`), Node.js and the Codex CLI (`--version`, off the
+  window's thread when the page opens), the Switch plugin (`installed_plugins.json`, and switched off
+  in `enabledPlugins`) and the usage endpoint (the shown account's last reading). A missing piece's
+  row says what is hidden or off without it; the features already hid themselves (Desktop greyed
+  out, no Workers tab, no Codex button, the Handover chip's own dialog). DeepSeek and other models
+  run through OpenCode, so OpenCode's row covers them (`crates/core/src/pieces.rs`,
+  `bins/claude-switch/src/pieces.rs`).
+
 - **Installer repair for a missing exe** (CS20; checked 2026-12-07 on `chore/pieces-and-small`):
   Setup's `[Files]` line for `claude-switch.exe` has only `ignoreversion`, so running Setup again
   always copies it, a missing one included; a `.old` left beside it is removed by the next clean-up
@@ -2156,16 +2167,6 @@ as the second account, Windows Terminal, the desktop hand-over.
     artifact. Find why (claude.ai connectors or that server not started for `-p`; the binary has
     `ENABLE_CLAUDEAI_MCP_SERVERS`) and make JSON tabs get the same MCP servers as a terminal tab, or
     say so in Chat. The logged requests are in the session's scratchpad (`reqdiff`), private.
-
-## Reported after 0.1.15 (owner, 2026-12-04)
-
-- **Pieces list: versions, the usage endpoint, DeepSeek, and features whose piece is missing** (owner,
-  2026-12-06; left from "Workers page and plain names"): one place listing every outside piece Switch
-  leans on with found / not found and its version (Claude Code CLI, Claude desktop app, OpenCode,
-  claude-workers and its engines, the Switch plugin, the undocumented usage endpoint), and features
-  whose piece is missing staying hidden or saying why. Settings › Workers' "How Switch works" has the short list
-  without versions.
-
 
 ## Later (the owner's list)
 

@@ -30,6 +30,8 @@ const NOTE: u32 = 9000;
 const NOTES: u32 = 9100;
 const VALUE: u32 = 9100;
 const VALUES: u32 = 9300;
+/// The pieces list (`pieces`), after the workers' values (at most [`MAX`]).
+const PIECE: u32 = 9200;
 const TEST: u32 = 9300;
 const TESTS: u32 = 9500;
 const COPY_GUIDE: u32 = 9500;
@@ -167,6 +169,7 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
     ]);
     rows.push(Row::action(COPY_GUIDE, "claude-workers' address", "Copy"));
     rows.extend(how_rows(n));
+    rows.extend(crate::pieces::rows(st, PIECE));
     rows
 }
 
@@ -190,12 +193,6 @@ fn how_rows(mut n: u32) -> Vec<Row> {
         note(&mut n, "A worker is another Claude account, the Codex CLI or an OpenCode agent."),
         note(&mut n, "Their jobs show in the Workers tab; Settings › Workers lists them."),
     ]);
-    rows.push(Row::header("What Switch needs"));
-    rows.extend([
-        note(&mut n, "Claude Code alone: everything else is optional."),
-        note(&mut n, "OpenCode: its tabs, and handover notes by a model of your choice."),
-        note(&mut n, "claude-workers (with Node.js): workers and the Workers tab."),
-    ]);
     rows
 }
 
@@ -213,8 +210,10 @@ pub(crate) fn mark(form: &mut Form) {
 pub(crate) fn load(st: &mut AppState) {
     if let Some(roots) = st.source.roots() {
         remember(read(roots));
+        crate::pieces::load(st);
     } else if st.source.is_demo() {
         remember(demo());
+        crate::pieces::load(st);
     }
 }
 
