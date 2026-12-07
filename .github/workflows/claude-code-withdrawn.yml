@@ -18,6 +18,9 @@ permissions:
 
 jobs:
   republish:
+    # Stops an accidental dispatch from another branch only: a branch can change this file. What
+    # is published is safe anyway: the script reads the withdrawals from main through the API, and
+    # the checkout can only add withdrawals (a version taken back), never an "ok".
     if: github.ref == 'refs/heads/main'
     name: Publish the list again with the withdrawals
     runs-on: ubuntu-latest

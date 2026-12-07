@@ -163,6 +163,13 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Publishing review nits** (2026-12-02; done 2026-12-07 on `chore/pieces-and-small`):
+  `publish-claude-code-ok.ps1` deletes its own reservation in whatever state a failed upload left
+  it, and measures another local publisher's reservation age on GitHub's clock (the `Date` header of
+  `gh api -i rate_limit`; without it the reservation is kept); the withdrawals workflow says its
+  main-only guard stops only an accidental dispatch and why that is enough (withdrawals are read from
+  main, and the checkout can only add some). Tests in `tools/screen-recorder/src/compat.rs`.
+
 - **Workers tab: copy a job's output** (from the Workers tab item; done 2026-12-07 on
   `chore/pieces-and-small`): "Copy output" beside the Output heading puts the shown entries on the
   clipboard as plain text, one paragraph each, with a note first when earlier output was cut
@@ -2164,11 +2171,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   2026-12-02): that support is why the app was started, so Chat over the terminal stays until JSON
   tabs can do the same. JSON Chat warns once for tools with recorded MCP tasks and offers a
   terminal switch. A live MCP launch in JSON mode retires that warning for the observed version.
-
-- **Left from the publishing review (2026-12-02, nits):** delete our own pending asset whatever its
-  state after a failed upload (`publish-claude-code-ok.ps1:148`); compare reservation ages with the
-  API response's `Date` header instead of the local clock; the withdrawals workflow's main-only guard
-  only stops an accidental dispatch.
 
 - **Left from the effort-queue review (2026-12-02, nits):** with [Effort, restored draft, message]
   the restored draft pops into the box while the effort runs and the message then waits until the box
