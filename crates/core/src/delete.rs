@@ -50,6 +50,12 @@ impl Bin for RecycleBin {
         if !plain.is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
         }
+        // The Recycle Bin takes no name near MAX_PATH: the shell asks to delete the item for good
+        // and then leaves the long names behind. Such an item is removed here instead, whole and
+        // without a question (owner, 2026-12-07).
+        if longest_path(path) >= TOO_LONG {
+            return remove_for_good(path);
+        }
         // A list of paths, each ended by a NUL, the whole list by another.
         let mut from: Vec<u16> = plain.as_os_str().encode_wide().collect();
         if from.contains(&0) {
@@ -81,6 +87,9 @@ impl Bin for RecycleBin {
     fn check(&self, paths: &[&Path]) -> io::Result<()> {
         #[cfg(windows)]
         for path in paths {
+            if longest_path(path) >= TOO_LONG {
+                continue; // removed without a question (`recycle`)
+            }
             if let Some(why) = windows_bin::refuses(&shell_path(path), size_of(path)) {
                 return Err(io::Error::other(why));
             }
@@ -88,6 +97,30 @@ impl Bin for RecycleBin {
         #[cfg(not(windows))]
         let _ = paths;
         Ok(())
+    }
+}
+
+/// Past this full-path length (UTF-16 units) the Recycle Bin refuses a name: MAX_PATH less room
+/// for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
+pub const TOO_LONG: usize = 200;
+
+/// The longest full path in `path` and below it (links not followed).
+pub fn longest_path(path: &Path) -> usize {
+    let own = path.as_os_str().to_string_lossy().encode_utf16().count();
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return own };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return own;
+    }
+    std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| longest_path(&e.path())).fold(own, usize::max)
+}
+
+/// Removes a file, or a folder with everything in it, without the Recycle Bin.
+pub fn remove_for_good(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
     }
 }
 

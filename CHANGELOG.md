@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.19
+
+- **A session whose paths are too long for the Recycle Bin is deleted completely.** Windows no longer asks to delete it for good and then leaves the long-named files behind, and the automatic delete after a handover no longer keeps such a session as a duplicate.
+
 ## 0.1.18 (2026-12-07)
 
 - **The session list's scrollbar works with the mouse.** Drag the thumb to scroll, or press the track to page (it repeats while held). Before, only the wheel moved the list.

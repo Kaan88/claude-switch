@@ -230,3 +230,19 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
     assert!(!s.transcript.exists());
 }
+
+#[test]
+fn a_folder_with_names_too_long_for_the_recycle_bin_is_removed_whole() {
+    let root = std::env::temp_dir().join(format!("cs-long-{}", std::process::id()));
+    let deep = root.join("a".repeat(120)).join("b".repeat(120));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("tool-result.txt"), "x").unwrap();
+    assert!(super::longest_path(&root) >= super::TOO_LONG);
+    assert!(super::longest_path(&root.join("a".repeat(120))) >= super::TOO_LONG);
+    let short = std::env::temp_dir().join(format!("cs-short-{}", std::process::id()));
+    std::fs::create_dir_all(&short).unwrap();
+    assert!(super::longest_path(&short) < super::TOO_LONG);
+    std::fs::remove_dir(&short).unwrap();
+    super::remove_for_good(&root).unwrap();
+    assert!(!root.exists());
+}
