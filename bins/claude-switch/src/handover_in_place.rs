@@ -379,14 +379,36 @@ impl AppState {
     /// The tab a handover of `session` continues in: one that runs it (verified), with the
     /// Chat view's pane, as `account` when one is named; none when Settings say "A new tab".
     pub fn in_place_target(&self, session: &str, account: Option<&str>) -> Option<u64> {
+        self.in_place_target_from(session, account, None)
+    }
+
+    /// As [`Self::in_place_target`], but `source` (the tab the handover was asked from) first
+    /// when it can take it: with two tabs on one session the handover then continues where its
+    /// card and checks are, not in whichever tab comes first.
+    pub fn in_place_target_from(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
         if self.config.compact.new_tab {
             return None;
         }
+        let fits = |tab: &crate::tabs::Tab| {
+            tab.can_continue_in_place(session) && account.is_none_or(|a| tab.account.as_deref() == Some(a))
+        };
+        source
+            .and_then(|id| self.tabs.get(id))
+            .filter(|tab| fits(tab))
+            .or_else(|| self.tabs.list.iter().find(|tab| fits(tab)))
+            .map(|tab| tab.id)
+    }
+
+    /// The tab a handover of `session` was asked from when the request does not say (a session's
+    /// own skill through the pipe): the one holding a card for it, else the shown tab if it runs it.
+    pub(crate) fn handover_source_tab(&self, session: &str) -> Option<u64> {
+        let of = |id: &str| id.eq_ignore_ascii_case(session);
         self.tabs
             .list
             .iter()
-            .find(|tab| tab.can_continue_in_place(session) && account.is_none_or(|a| tab.account.as_deref() == Some(a)))
-            .map(|tab| tab.id)
+            .find(|t| t.handover_card.as_ref().is_some_and(|c| of(&c.source)))
+            .or_else(|| self.tabs.shown().filter(|t| t.resume_id.as_deref().is_some_and(of)))
+            .map(|t| t.id)
     }
 
     /// Why a second handover of `session` must not start now, if it must not: one is already
@@ -500,13 +522,26 @@ impl AppState {
                 .map_err(|e| format!("Could not keep {} for recovery: {e}", saved.display()))?;
         }
         let now = Instant::now();
-        let mut card = t
-            .handover_card
-            .take()
-            .filter(|c| {
-                pending_auto.is_some() && c.source == session.id && c.failure.is_none() && c.current == Phase::Save
-            })
+        let automatic = pending_auto.is_some();
+        let target_card = t.handover_card.take();
+        // With two tabs on one session the card (its checks and percent) may sit in the tab the
+        // handover was asked from: it moves here, and no hidden copy stays behind there.
+        let moved = target_card.filter(|c| c.source == session.id).or_else(|| {
+            self.tabs
+                .list
+                .iter_mut()
+                .filter(|o| o.id != tab)
+                .find_map(|o| o.handover_card.take_if(|c| c.source == session.id))
+        });
+        for other in self.tabs.list.iter_mut().filter(|o| o.id != tab) {
+            other.handover_card.take_if(|c| c.source == session.id);
+        }
+        let percent = moved.as_ref().and_then(|c| c.percent);
+        let mut card = moved
+            .filter(|c| automatic && c.failure.is_none() && c.current == Phase::Save)
             .unwrap_or_else(|| Card::new(&session.id, Phase::Save, now));
+        card.percent = card.percent.or(percent);
+        let Some(t) = self.tabs.get_mut(tab) else { return Err("The tab was closed.".into()) };
         if pending_auto.is_none() {
             card.saved_before_start(now);
         }
@@ -1269,5 +1304,98 @@ Third.",
         let _ = tab;
         st.config.compact.new_tab = true;
         assert_eq!(st.in_place_target("s", Some("main")), None);
+    }
+
+    /// Two tabs on one session (review of the progress card, 2026-12-04): the handover continues in
+    /// the tab it was asked from when that tab can take it, and wherever it continues the card with
+    /// its checks and percent moves there, with no hidden copy left in the other tab. Nothing is
+    /// deleted on the way: the original stays until the tab follows the new session.
+    #[test]
+    fn two_tabs_on_one_session_continue_from_the_source_and_move_its_card() {
+        use std::sync::Arc;
+
+        use claude_switch_stream::child::Link;
+        use claude_switch_stream::fake::Fake;
+
+        use crate::{source::Source, tabs::NewTab, term::Term};
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions[0].clone();
+        let root = crate::testing::unique("cs-two-tabs-in-place");
+        let open = |st: &mut AppState| {
+            let mut term = Term::empty((8, 4));
+            let link: Arc<dyn Link + Sync> = Arc::new(Fake::new());
+            term.program = Some(link);
+            let new = NewTab { label: "t".into(), color: [0; 3], session: Some(session.id.clone()), account: None };
+            let id = st.tabs.open(new, term);
+            let pane = st.new_session_pane(crate::view::model::Source::File(root.join("t.jsonl")), root.clone());
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.pane = Some(pane);
+            tab.resume_id = Some(session.id.clone());
+            id
+        };
+        let first = open(&mut st);
+        let source = open(&mut st);
+        assert_eq!(st.in_place_target(&session.id, None), Some(first), "without a source: the first tab");
+        assert_eq!(st.in_place_target_from(&session.id, None, Some(source)), Some(source));
+        // A source that cannot take it gives way to one that can.
+        assert_eq!(st.in_place_target_from(&session.id, None, Some(999)), Some(first));
+
+        // The source tab holds the automatic card: its checks and percent.
+        let card = |phase| {
+            let mut card = Card::new(&session.id, Phase::Summary, Instant::now());
+            card.percent = Some(71);
+            card.done.push((Phase::Background, None));
+            card.advance(phase, Instant::now());
+            card
+        };
+        st.tabs.get_mut(source).unwrap().handover_card = Some(card(Phase::Save));
+        assert_eq!(st.handover_source_tab(&session.id), Some(source), "the tab with the card");
+        let names = || ("Old".to_owned(), "Old".to_owned());
+        let stamp = crate::auto_handover::Stamp::covered_to(0);
+        // Continued in the other tab (as a pipe request may land): the card moves with everything.
+        st.continue_auto_in_place(
+            first,
+            &session,
+            names(),
+            "## Goal
+
+Keep going.",
+            0,
+            stamp,
+        )
+        .unwrap();
+        assert!(st.tabs.get(source).unwrap().handover_card.is_none(), "no hidden card left in the source");
+        let job = st.tabs.get(first).unwrap().in_place.as_ref().unwrap();
+        let moved = job.seen.progress.as_ref().unwrap();
+        assert_eq!(moved.percent, Some(71));
+        assert!(moved.done.iter().any(|(p, _)| *p == Phase::Background), "the earlier checks stay");
+        assert_eq!(moved.current, Phase::Save);
+        assert!(job.delete_original && job.stage == Stage::Clear, "nothing deleted before the tab follows");
+        assert!(st.sessions.iter().any(|s| s.id == session.id));
+        // Only one handover of the session: the source tab cannot start a second one.
+        st.tabs.get_mut(source).unwrap().handover_card = Some(card(Phase::Save));
+        let saved = PathBuf::from("C:/handover/a-1.md");
+        assert!(st.continue_in_place(source, &session, names(), "## Goal", (saved.clone(), 0)).is_err());
+        assert!(st.tabs.get(source).unwrap().in_place.is_none());
+
+        // A manual one keeps the percent of a card moved from the source, with its own steps.
+        st.tabs.get_mut(first).unwrap().in_place = None;
+        st.continue_in_place(
+            first,
+            &session,
+            names(),
+            "## Goal
+
+Keep going.",
+            (saved, 0),
+        )
+        .unwrap();
+        assert!(st.tabs.get(source).unwrap().handover_card.is_none());
+        let job = st.tabs.get(first).unwrap().in_place.as_ref().unwrap();
+        let moved = job.seen.progress.as_ref().unwrap();
+        assert_eq!((moved.percent, moved.current), (Some(71), Phase::Fresh));
+        assert!(st.sessions.iter().any(|s| s.id == session.id));
+        st.tabs.list.clear();
     }
 }

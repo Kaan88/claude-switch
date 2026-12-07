@@ -163,6 +163,13 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Two tabs on one session: the in-place target and the source's card** (review of the progress card,
+  2026-12-04; done 2026-12-07 on `fix/handover-safety`): a handover continues in the tab it was asked
+  from when that tab can take it (`in_place_target_from`: the dialog's `source_tab`, and for a request
+  through the pipe the tab holding the session's card, else the shown tab), and wherever it continues
+  the card with its checks and percent moves there, with no hidden copy left in the other tab
+  (`begin_in_place`). Deletes unchanged: the original still goes only after the tab follows the new
+  session. Test: `two_tabs_on_one_session_continue_from_the_source_and_move_its_card`.
 - **Workers page and plain names** (owner, 2026-12-06; done 2026-12-07 on `feat/workers-page`):
   `opencode_workers.rs` is `opencode_status.rs` (`OpenCodeState`: OpenCode's own status, not workers),
   no "OpenCode worker" left in UI or code; Settings › Workers lists each worker of `workers.json` with
@@ -2602,14 +2609,6 @@ Item 10 C and D (CLI menus as cards, Quick commands settings) were built later a
 
 - If an older release becomes latest, or any publisher fails or is cancelled, run **Claude Code withdrawals**
   by hand on `main` to republish the latest release's list.
-
-## Left from the handover progress card review
-
-- With two tabs on one session, the in-place target can differ from the tab that prepared the handover
-  (`auto_handover.rs:2213`, `handover_in_place.rs:405`): the target starts a fresh card without the earlier checks
-  or the percent, and a hidden card stays in the source tab. Pass the source tab along and move its card.
-  (Not done 2026-12-04: the manual path picks its target with `in_place_target` in `compact_open.rs`
-  `run_loaded`, and which card is the source's there needs a closer look than this round had.)
 
 ## Left from the app self-update review
 

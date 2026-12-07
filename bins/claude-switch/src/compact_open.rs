@@ -546,7 +546,10 @@ impl AppState {
         // would be dropped anyway: this one goes on instead (review round 2, H1).
         self.auto_give_way(&source_id);
         let account = request.explicit_account.then_some(request.account.as_str());
-        let target = request.basis.and_then(|basis| Some((self.in_place_target(&request.session.id, account)?, basis)));
+        let source_tab = self.handover_source_tab(&source_id);
+        let target = request
+            .basis
+            .and_then(|basis| Some((self.in_place_target_from(&request.session.id, account, source_tab)?, basis)));
         let (basis_of, from_name) = (request.basis, request.from.clone());
         let result = if let Some((tab, basis)) = target {
             let names = (request.from.clone(), request.name.clone());
