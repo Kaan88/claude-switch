@@ -55,6 +55,10 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 - A new Claude Code version is checked with `tools/cli-compat.ps1` (by hand) or the `cli-compat`
   workflow (needs the `CLAUDE_CODE_OAUTH_TOKEN` secret, or `ANTHROPIC_API_KEY` as the fallback).
 
+## Open
+
+- **Session list scrollbar does not widen on hover** (owner, 2026-12-07): since 0.1.18 the thumb drags and the track pages, but the bar only widens while pressed, not when the mouse is over it, as other scrollbars do.
+
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
 Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
