@@ -27,7 +27,7 @@ pub(crate) use chat_page::CHAT;
 pub(crate) use claude_code::CLAUDE_CODE;
 pub(crate) use mcp::MCP_SERVERS;
 pub(crate) use mcp::Read as McpRead;
-pub(crate) use mcp::remove as mcp_remove;
+pub(crate) use mcp::{Plan as McpPlan, run_plan as mcp_run};
 pub(crate) use pages::Settings;
 
 pub(crate) const TERMINAL: &str = "Terminal";

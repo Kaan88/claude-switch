@@ -463,6 +463,8 @@ impl AppState {
             "A branch is still being made."
         } else if self.opencode.job_pending() {
             "OpenCode is still being checked."
+        } else if self.mcp_servers.changing() {
+            "An MCP server is still being changed."
         } else if self.workers.cancel_pending() {
             "A worker is still being stopped."
         } else if let Some(why) = self.handover_restart_blocker() {

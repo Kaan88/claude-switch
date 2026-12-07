@@ -353,6 +353,15 @@ impl AppState {
 
     /// The window is asked to close: true when it can at once; otherwise the question is open.
     pub fn ask_quit(&mut self) -> bool {
+        // Closing in the middle of an MCP change would leave it for the user to finish by hand.
+        if self.mcp_servers.changing() {
+            self.error(
+                "Not closed yet",
+                "An MCP server is still being changed in Settings › Claude Code › Status. Close again once it is done."
+                    .into(),
+            );
+            return false;
+        }
         let n = self.tabs.running();
         let handovers = self.handover_close_note();
         if n == 0 && handovers.is_none() {

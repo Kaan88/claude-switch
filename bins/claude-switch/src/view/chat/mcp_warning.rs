@@ -13,8 +13,27 @@ use crate::view::Pane;
 pub(super) const SESSION: &str =
     "This session uses MCP tasks. They run only in the terminal; here a long MCP call holds the turn until it ends.";
 pub(super) const CALL: &str = "MCP tasks run only in the terminal; this call holds the turn until it ends.";
-/// A JSON tab whose claude.ai connectors (artifacts among them) were not connected for a turn.
+/// A JSON tab whose claude.ai connectors (artifacts among them) were still connecting for a turn.
 pub(super) const CONNECTORS: &str = "Your claude.ai connectors (such as artifacts) are not connected in this JSON tab yet, so this turn cannot use them. The terminal has them.";
+/// A connector that needs signing in again: the terminal does not have it either.
+pub(super) const CONNECTORS_SIGN_IN: &str = "A claude.ai connector needs you to sign in again (claude.ai, Settings › Connectors), so this turn cannot use it; the terminal cannot either until then.";
+/// A connector that failed to connect.
+pub(super) const CONNECTORS_FAILED: &str =
+    "A claude.ai connector failed to connect in this JSON tab, so this turn cannot use it.";
+
+fn connectors_text(state: claude_switch_stream::session::ConnectorState) -> Option<&'static str> {
+    use claude_switch_stream::session::ConnectorState as S;
+    match state {
+        S::Fine => None,
+        S::Connecting => Some(CONNECTORS),
+        S::SignIn => Some(CONNECTORS_SIGN_IN),
+        S::Failed => Some(CONNECTORS_FAILED),
+    }
+}
+
+fn about_connectors(text: &str) -> bool {
+    [CONNECTORS, CONNECTORS_SIGN_IN, CONNECTORS_FAILED].contains(&text)
+}
 
 /// Whether `text` is one of the MCP task notices, which a version that supports MCP tasks takes away.
 fn about_tasks(text: &str) -> bool {
@@ -111,14 +130,18 @@ pub(super) fn on_call(pane: &mut Pane, st: &StreamTab, warned: &mut bool, name: 
 
 /// The connectors notice: shown once per tab when a turn's `system/init` lists claude.ai
 /// connectors that are not connected, and taken away again once they are.
-pub(super) fn on_connectors(pane: &mut Pane, warned: &mut bool, missing: bool) {
-    if missing {
-        if !*warned && pane.chat.enabled && pane.chat.mcp_warning.is_none() {
-            pane.chat.mcp_warning = Some(CONNECTORS);
+pub(super) fn on_connectors(pane: &mut Pane, warned: &mut bool, state: claude_switch_stream::session::ConnectorState) {
+    let shown = pane.chat.mcp_warning.is_some_and(about_connectors);
+    match connectors_text(state) {
+        // A notice already shown is worded again for the new state.
+        Some(text) if shown => pane.chat.mcp_warning = Some(text),
+        Some(text) if !*warned && pane.chat.enabled && pane.chat.mcp_warning.is_none() => {
+            pane.chat.mcp_warning = Some(text);
             *warned = true;
         }
-    } else if pane.chat.mcp_warning == Some(CONNECTORS) {
-        pane.chat.mcp_warning = None;
+        Some(_) => {}
+        None if shown => pane.chat.mcp_warning = None,
+        None => {}
     }
 }
 
