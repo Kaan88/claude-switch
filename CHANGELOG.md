@@ -1,11 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.1.17
 
-- **Automatic handover at 250K tokens by default, never earlier, never twice in a row.** "Hand over at" takes a token count (the default) or a percentage (now from 25 %), so a hand-set 25 % is no longer dropped for Claude Code's point. The "Earlier, when quiet" point is gone: it started handovers while agents still ran. A session whose handover was dropped is not handed over or asked about again until its context has grown.
-- **Handovers leave no duplicate.** The original session goes to the Recycle Bin once the new one is verified, in place and in a new tab, automatic or from the dialog (its box is now on by default). The bookkeeping Claude Code writes to the old transcript at `/clear` no longer counts as a change that keeps it.
+- **Switch works with Claude Code alone.** Claude (Haiku) writes handover summaries on the session's own account, and search summaries on the account set for Claude workers. OpenCode and claude-workers are asked about once, tested before use, and can be changed in Settings; an OpenCode model you approved before stays in use. If OpenCode fails, an automatic handover is written by Claude and says so, and the dialog offers "Do it with Claude instead".
+- **Settings › Workers** shows each worker: what runs it, whose plan pays, its model and effort, with a Test button.
+- **Hand over into Codex CLI or the ChatGPT app** from "Open in…", when they are installed.
+- **Automatic handover at 250K tokens by default, never earlier, never twice in a row.** "Hand over at" takes a token count (the default) or a percentage (now from 25 %), so a hand-set 25 % is no longer dropped for Claude Code's point. The "Earlier, when quiet" point is gone: it started handovers while agents still ran. A session whose handover was dropped is not handed over or asked about again until its context has grown. A setup that never chose a point handed over where Claude Code would compact; it now hands over at 250K tokens. Choose "Where Claude Code would compact" under Settings › Handovers to keep the old point. A percentage of 25 to 39 that older versions ignored now applies. With the "Agent" moment the agent can still bring it forward from 90 % of the point.
+- **Handovers leave no duplicate.** The original session goes to the Recycle Bin once the new one is verified, in place and in a new tab, automatic or from the dialog (its box is now on by default). The bookkeeping Claude Code writes to the old transcript at `/clear` no longer counts as a change that keeps it. `claude-switch compact --open` deletes the original too, and automatic handovers have no setting to keep it. The original is kept while it runs, is open in a tab, is pinned, or has turns the summary does not cover. "In OpenCode", "In Codex CLI" and "In ChatGPT app" never delete it.
 - **Moving a session to another account leaves no duplicate.** When a tab goes on in Claude Code's copy for the other account, the copy takes the original's name and pin, and the original goes to the Recycle Bin. "Open a copy" with delete carries the name and pin too.
 - **Summarize for search by meaning runs in the background**, with its progress and Cancel in the strip above the session list instead of a dialog.
+- **Find in Chat** (Ctrl+Shift+F) and **Copy** on every answer; a selection across blocks copies Markdown.
+- **Slash commands from Chat.** A command followed by several lines goes as one paste. Panel commands such as `/mcp` and `/config` open in the terminal drawer; in JSON tabs they open Switch's own pages. A message waits when Chat finds no input line instead of stopping.
+- **MCP servers** of every account, read only, under Settings › Claude Code › Status.
+- **Keep background commands running** (on by default). Background tasks carried over a handover show in the side panel, and a goal no longer pauses while its background work runs.
+- A welcome screen on first start, and the share-or-separate question when adding an account.
+- Fewer dead ends: a refused open checks again once and offers Check again; a stopped handover's card offers Open handover, Show terminal and Try again.
+- Smaller: Undo in single-line fields, the Menu key, shortcuts in tooltips, the updater's install lock.
 - Wording: one vocabulary for the handover feature ("Hand over…", "automatic handover"), reminders instead of nudges, and plainer Chat refusals that say whether the message was sent. The goal dialog explains the follow-ups and starts with "Start goal"; "Set goal" and "Edit goal" are in the palette. A new toast says which view new tabs open in. The list modes and grouping button have tooltips and the narrow search toggle reads "Text".
 
 ## 0.1.16 (2026-12-04)

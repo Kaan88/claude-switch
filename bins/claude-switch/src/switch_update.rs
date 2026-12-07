@@ -101,20 +101,24 @@ struct Installation {
 }
 
 impl Installation {
-    fn identify() -> Option<Self> {
-        let files = updater::installed_files(&APP)?;
+    /// `Ok(None)` for a copy that is not a release installation; `Err` with the reason when it
+    /// is one that could not be opened for updating (the reason is shown, not swallowed).
+    fn identify() -> Result<Option<Self>, String> {
+        let Some(files) = updater::installed_files(&APP) else { return Ok(None) };
         if !cfg!(windows) {
-            return None;
+            return Ok(None);
         }
-        Self::of(files)
+        Self::of(files).map(Some)
     }
 
-    fn of(files: Files) -> Option<Self> {
-        let original = same_file::Handle::from_path(&files.app).ok()?;
+    fn of(files: Files) -> Result<Self, String> {
+        let original = same_file::Handle::from_path(&files.app)
+            .map_err(|e| format!("Claude Switch could not open its own executable to update it: {e}"))?;
         // The toolkit records no version (APP has no uninstall key): `record_version` does,
         // only where the installer's entry names this executable.
-        let session = Guarded::new(APP, files.clone()).ok()?;
-        Some(Self { files, session, original })
+        let session = Guarded::new(APP, files.clone())
+            .map_err(|e| format!("Claude Switch could not prepare its installation for updates: {e}"))?;
+        Ok(Self { files, session, original })
     }
 
     /// The executable is still the one this process started from: only for the check's early
@@ -299,6 +303,8 @@ fn retry_note(version: &Version) -> String {
 #[derive(Default)]
 pub struct SwitchUpdate {
     installation: Option<Arc<Installation>>,
+    /// Why a release installation could not be opened for updating, when that was the case.
+    unavailable: Option<String>,
     phase: Phase,
     pub(crate) restarting: bool,
     pub(crate) feedback: Option<String>,
@@ -375,7 +381,13 @@ impl AppState {
     pub(crate) fn start_switch_update(&mut self) {
         if let crate::source::Source::Real(roots) = &self.source {
             self.switch_update.failed_file = Some(roots.config_file().with_file_name(FAILED_FILE));
-            self.switch_update.installation = Installation::identify().map(Arc::new);
+            match Installation::identify() {
+                Ok(installation) => self.switch_update.installation = installation.map(Arc::new),
+                Err(why) => {
+                    self.switch_update.installation = None;
+                    self.switch_update.unavailable = Some(why);
+                }
+            }
         }
         self.check_switch_update(true);
     }
@@ -462,7 +474,14 @@ impl AppState {
             return;
         }
         let Some(installation) = self.switch_update.installation.clone() else {
-            if !startup {
+            // A release copy that could not be opened says why, also at the start: shown on the
+            // update row, never read as "not a release copy".
+            if let Some(why) = self.switch_update.unavailable.clone() {
+                self.switch_update.feedback = Some(why.clone());
+                if !startup {
+                    self.switch_update_notice(why);
+                }
+            } else if !startup {
                 self.switch_update_notice("Open a release copy of Claude Switch to check for updates.".into());
             }
             return;
@@ -972,6 +991,20 @@ mod tests {
         let parsed = crate::cli_args::parse(args(Some(true)), false).unwrap();
         assert!(parsed.restarted && parsed.forced_dark == Some(true), "the new process reads them");
         assert_eq!(restart_command(target, None).get_program(), target.as_os_str());
+    }
+
+    /// Review e, 2026-12-07: a release copy that cannot be opened for updating says why, on the
+    /// update row and in the notice, instead of "not a release copy".
+    #[test]
+    fn an_installation_that_cannot_be_opened_keeps_its_reason() {
+        let dir = Scratch::created("cs-switch-update-unopened");
+        let missing = Files { app: dir.join("gone").join(EXE), engine: None, extras: Vec::new() };
+        let why = Installation::of(missing).err().unwrap();
+        assert!(why.contains("could not open its own executable"), "{why}");
+        let mut state = AppState::new(crate::source::Source::Demo, None, Default::default());
+        state.switch_update.unavailable = Some(why.clone());
+        state.check_switch_update(false);
+        assert_eq!(state.switch_update.feedback.as_deref(), Some(why.as_str()));
     }
 
     /// A second window notes its executable at the start too: once it takes over (its first

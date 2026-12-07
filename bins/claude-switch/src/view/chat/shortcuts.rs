@@ -396,12 +396,16 @@ impl AppState {
             // and then the keyboard in it, so its panel can be used (owner, 2026-12-06).
             // The keyboard follows once its Enter went (`Chat::focus_after_command`): while the
             // drawer has it, the gate writes nothing and the Enter would be held back.
-            if tab.stream.is_none() && commands::opens_panel(line) {
+            // A command refused (a turn runs) moves nothing: the drawer opens only for one that
+            // is on its way.
+            let panel = tab.stream.is_none() && commands::opens_panel(line);
+            Self::submit_user_slash(tab, now, line, from_editor);
+            let chat = &mut tab.pane.as_mut()?.chat;
+            if panel && chat.error.is_none() && (chat.command_in_flight() || chat.submission_pending()) {
                 chat.open_drawer();
                 chat.drawer_focus = false;
                 chat.focus_after_command = true;
             }
-            Self::submit_user_slash(tab, now, line, from_editor);
             None
         }
     }

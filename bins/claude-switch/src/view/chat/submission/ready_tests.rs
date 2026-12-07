@@ -2560,3 +2560,21 @@ fn a_held_draft_is_dropped_when_the_tab_moves_to_another_session() {
     assert!(f.writes().is_empty(), "not typed into the other session");
     assert!(f.chat().queue.is_none() && f.chat().editor.text == "for one", "draft kept");
 }
+
+/// Review b, 2026-12-07: a panel command refused while a turn runs moves neither the drawer nor
+/// the keyboard.
+#[test]
+fn a_refused_panel_command_leaves_the_drawer_and_the_keyboard_alone() {
+    let mut f = Live::new();
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(SECOND);
+    let now = f.now;
+    assert!(AppState::prepare_slash(f.tab(), now, "/mcp", true).is_none());
+    assert!(f.chat().error.is_some(), "refused while the turn runs");
+    assert!(f.writes().is_empty());
+    let chat = f.chat();
+    assert!(chat.drawer == crate::view::chat::Drawer::Closed && !chat.drawer_focus);
+    f.pass(SECOND);
+    assert!(!f.chat().drawer_focus);
+}

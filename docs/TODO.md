@@ -35,8 +35,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 - **Housekeeping:** locked worktree folders under `Desktop/cs-wt` (`b1-reap`, `b4-bg`, `fix-review`,
   `claude-first`, `workers-page`, `handover-dups`, `ux-dead-ends`, `ux-opening`, `ux-words`) hold merged work; delete
   them once nothing holds them. `E:/cargo-target/main-check` (8.3 GB) and `main-merge` are check
-  builds and can go. The workers bridge lists 14 dead jobs from other projects' sessions (owners
-  gone); the owner asked to be reminded, not to cancel them.
+  builds and can go.
 - **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (open, the owner's to
   merge); the app-pin table PR #314 is merged.
 - **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the

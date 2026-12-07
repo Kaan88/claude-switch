@@ -111,12 +111,57 @@ fn host(url: &str) -> Option<String> {
 }
 
 /// The file name of a command: `npx`, `node.exe`, `uvx`. A command written with its arguments
-/// in one string gives only its program: leading `NAME=value` settings are skipped (they can
-/// hold keys), and nothing after the program is read.
+/// in one string gives only its program: leading `NAME=value` settings are skipped (quoted
+/// values included; they can hold keys), and nothing after the program is read. A Windows path
+/// with spaces counts whole, quoted or not (`C:\Program Files\nodejs\node.exe`).
 fn command_name(command: &str) -> Option<String> {
-    let program = command.split_whitespace().find(|word| !setting(word))?;
-    let name = program.rsplit(['/', '\\']).next()?.trim_matches('"');
+    let words = words(command);
+    let mut rest = words.iter().skip_while(|(word, _)| setting(word));
+    let (mut program, quoted) = rest.next()?.clone();
+    if !quoted {
+        // An unquoted Windows path cut at its spaces: its parts go on while they hold a `\`.
+        for (word, quoted) in rest {
+            if *quoted || !program.contains('\\') || !word.contains('\\') {
+                break;
+            }
+            program.push(' ');
+            program.push_str(word);
+        }
+    }
+    let name = program.rsplit(['/', '\\']).next()?;
     (!name.is_empty() && !name.contains('=')).then(|| name.to_owned())
+}
+
+/// The command's words as a shell splits them: quotes group and are dropped. Each word says
+/// whether any of it was quoted.
+fn words(command: &str) -> Vec<(String, bool)> {
+    let mut words = Vec::new();
+    let (mut word, mut quoted, mut open, mut any) = (String::new(), false, None::<char>, false);
+    for c in command.chars() {
+        match open {
+            Some(q) if c == q => open = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => {
+                open = Some(c);
+                quoted = true;
+                any = true;
+            }
+            None if c.is_whitespace() => {
+                if any {
+                    words.push((std::mem::take(&mut word), quoted));
+                }
+                (quoted, any) = (false, false);
+            }
+            None => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push((word, quoted));
+    }
+    words
 }
 
 /// `NAME=value`, as a shell sets a variable before a command.
@@ -209,5 +254,19 @@ mod tests {
         let main = account(&roots, "main", true);
         std::fs::write(home.join(".claude.json"), "not json").unwrap();
         assert!(list(&roots, &[main], Some(&home.join("nowhere"))).is_empty());
+    }
+
+    #[test]
+    fn a_command_with_spaces_or_quoted_settings_shows_only_its_program() {
+        for (command, name) in [
+            (r"C:\Program Files\nodejs\node.exe", "node.exe"),
+            (r#""C:\Program Files\nodejs\node.exe" server.js"#, "node.exe"),
+            (r#"KEY="a b" uvx --from x"#, "uvx"),
+            (r#"KEY='a b' TOKEN=c npx -y @scope/pkg"#, "npx"),
+            ("/usr/bin/node /srv/script.js", "node"),
+        ] {
+            assert_eq!(command_name(command).as_deref(), Some(name), "{command}");
+        }
+        assert_eq!(command_name("KEY=only"), None);
     }
 }

@@ -413,3 +413,25 @@ fn a_message_with_a_picture_pairs_with_its_prompt_written_without_a_space() {
     assert!(chat.reconcile_queued(&model, false, Instant::now()));
     assert!(chat.queued.is_empty(), "its bubble goes");
 }
+
+/// Review a, 2026-12-07: a command over several lines held for a young call stays a held draft
+/// once the call runs: it is never typed into the running turn.
+#[test]
+fn a_command_with_lines_held_for_a_young_call_stays_held_while_the_call_runs() {
+    let mut f = Live::new();
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.pass(SECOND);
+    let pane = f.tab().pane.as_mut().unwrap();
+    let call = pane.model.chat.prompt.map(|p| p + 5);
+    pane.model.chat.pending = call;
+    let since = f.now;
+    f.chat().pending = call.map(|call| (call, since));
+    f.pass(SECOND / 10);
+    f.send("/skill-name notes\nmore notes");
+    assert!(f.writes().is_empty() && f.chat().queue.is_some());
+    f.pass(SECOND);
+    f.pass(SECOND);
+    assert!(f.writes().is_empty(), "not pasted into the running turn");
+    assert!(f.chat().queue.is_some());
+}
