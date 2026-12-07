@@ -163,6 +163,12 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Installer repair for a missing exe** (CS20; checked 2026-12-07 on `chore/pieces-and-small`):
+  Setup's `[Files]` line for `claude-switch.exe` has only `ignoreversion`, so running Setup again
+  always copies it, a missing one included; a `.old` left beside it is removed by the next clean-up
+  once the target exists. The release runner's smoke test (`tools/test-release-installer.ps1`) now
+  moves the installed exe to `.old`, runs Setup again and checks the exe is back and matches.
+
 - **Publishing review nits** (2026-12-02; done 2026-12-07 on `chore/pieces-and-small`):
   `publish-claude-code-ok.ps1` deletes its own reservation in whatever state a failed upload left
   it, and measures another local publisher's reservation age on GitHub's clock (the `Date` header of
@@ -2510,11 +2516,6 @@ The gaps Switch works around are tracked in the toolkit's `docs/ROADMAP.md`, row
 PR #307). Done there since: the colour swatch on menu items, buttons outside dialogs, badge and
 label/value grid, translucent terminal background, cursor shape, file drop with a point; partly:
 search box, rich text with selection, list rows.
-
-- **Installer repair for a missing exe** (CS20; narrowed 2026-12-06 when the pin moved to
-  `010ac7e` on `feat/toolkit-adopt` with `updater::Guarded`, the notices audit and the `.lck` in the
-  uninstall list): re-running Setup should restore a missing `claude-switch.exe` (the toolkit keeps
-  `.old` as the backup of a missing target). The pin move itself is in "Completed follow-ups".
 
 ## The bridge (`claude-workers`)
 
