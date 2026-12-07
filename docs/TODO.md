@@ -163,6 +163,19 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **No artifacts in JSON tabs** (owner, 2026-12-04; done 2026-12-07 on `fix/handover-safety`): the
+  cause found in Claude Code 2.1.336's bundle: `-p` loads claude.ai connectors (only
+  `--strict-mcp-config`, `--bare`, managed policy, `disableClaudeAiConnectors` or
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` turn them off, and Switch sets none), but without
+  `MCP_CONNECTION_NONBLOCKING=0` it does not wait for them, so a turn that starts first has none of
+  their tools. A JSON tab now launches with `MCP_CONNECTION_NONBLOCKING=0` (Claude Code then waits at
+  most `MCP_CONNECT_TIMEOUT_MS`, 5 s, before the first request) unless the launch or the user's
+  environment sets it, and when a turn's `system/init` still lists a `claude.ai …` server that is not
+  connected Chat says so once per tab, with Switch to the terminal, and takes the notice away once
+  they connect. Tests: `a_json_tab_waits_for_claude_ai_connectors_unless_told_otherwise`,
+  `claude_ai_connectors_that_are_not_connected_are_said_and_unsaid_once_each`,
+  `a_json_tab_says_once_when_its_claude_ai_connectors_are_missing`. Live check owed: a JSON tab
+  publishing an artifact.
 - **Update restart pending marker** (app self-update review; done 2026-12-07 on `fix/handover-safety`):
   the restarting process writes `terminal-tabs.restart` beside the tabs file after its saves and before
   it starts the new one (no restart if it cannot). While it stands (at most 2 minutes) no other window
@@ -2137,12 +2150,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   core busy: no slower than a quiet JSON tab (release, `--demo --demo-stream`). What is left is in
   docs/JSON-MODE.md, "Left after this build".
   Never tried in the running app with real Claude Code (only the demo over fake-claude, for typing).
-  - **No artifacts in JSON tabs** (owner, 2026-12-04): a logged request of each mode (2.1.336, Haiku,
-    this PC) showed the terminal with the claude-artifacts tools loaded in full and JSON mode
-    (`-p` stream-json) with none of them, not even deferred, so a JSON tab cannot publish an
-    artifact. Find why (claude.ai connectors or that server not started for `-p`; the binary has
-    `ENABLE_CLAUDEAI_MCP_SERVERS`) and make JSON tabs get the same MCP servers as a terminal tab, or
-    say so in Chat. The logged requests are in the session's scratchpad (`reqdiff`), private.
 
 ## Reported after 0.1.15 (owner, 2026-12-04)
 

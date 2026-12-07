@@ -2921,3 +2921,26 @@ fn a_command_with_lines_goes_as_typed_in_a_json_tab() {
     let sent: Vec<String> = says(&fake).into_iter().map(|(_, t)| t).collect();
     assert_eq!(sent, [line]);
 }
+
+#[test]
+fn a_json_tab_says_once_when_its_claude_ai_connectors_are_missing() {
+    use super::super::mcp_warning::CONNECTORS;
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let init = |status: &str| {
+        format!(
+            r#"{{"type":"system","subtype":"init","session_id":"{SID}","mcp_servers":[{{"name":"claude.ai Artifacts","status":"{status}"}}]}}"#
+        )
+    };
+    let notice = |app: &mut AppState| tab(app).pane.as_ref().unwrap().chat.mcp_warning;
+    fake.push(&init("pending"));
+    drain(&mut app);
+    assert_eq!(notice(&mut app), Some(CONNECTORS));
+    assert!(tab(&mut app).connectors_warned);
+    fake.push(&init("connected"));
+    drain(&mut app);
+    assert_eq!(notice(&mut app), None, "taken away once they are connected");
+    fake.push(&init("failed"));
+    drain(&mut app);
+    assert_eq!(notice(&mut app), None, "once per tab");
+}

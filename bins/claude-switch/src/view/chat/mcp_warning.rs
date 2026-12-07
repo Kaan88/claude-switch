@@ -13,6 +13,13 @@ use crate::view::Pane;
 pub(super) const SESSION: &str =
     "This session uses MCP tasks. They run only in the terminal; here a long MCP call holds the turn until it ends.";
 pub(super) const CALL: &str = "MCP tasks run only in the terminal; this call holds the turn until it ends.";
+/// A JSON tab whose claude.ai connectors (artifacts among them) were not connected for a turn.
+pub(super) const CONNECTORS: &str = "Your claude.ai connectors (such as artifacts) are not connected in this JSON tab yet, so this turn cannot use them. The terminal has them.";
+
+/// Whether `text` is one of the MCP task notices, which a version that supports MCP tasks takes away.
+fn about_tasks(text: &str) -> bool {
+    text == SESSION || text == CALL
+}
 
 #[derive(Default)]
 struct Evidence {
@@ -83,7 +90,7 @@ impl Knowledge {
             if let (Some(st), Some(pane)) = (&tab.stream, &mut tab.pane)
                 && self.supported(st)
             {
-                changed |= pane.chat.mcp_warning.take().is_some();
+                changed |= pane.chat.mcp_warning.take_if(|t| about_tasks(t)).is_some();
             }
         }
         changed
@@ -100,6 +107,23 @@ pub(super) fn on_call(pane: &mut Pane, st: &StreamTab, warned: &mut bool, name: 
     if !*warned && pane.model.mcp_knowledge.known_call(name) {
         show(pane, st, warned, CALL);
     }
+}
+
+/// The connectors notice: shown once per tab when a turn's `system/init` lists claude.ai
+/// connectors that are not connected, and taken away again once they are.
+pub(super) fn on_connectors(pane: &mut Pane, warned: &mut bool, missing: bool) {
+    if missing {
+        if !*warned && pane.chat.enabled && pane.chat.mcp_warning.is_none() {
+            pane.chat.mcp_warning = Some(CONNECTORS);
+            *warned = true;
+        }
+    } else if pane.chat.mcp_warning == Some(CONNECTORS) {
+        pane.chat.mcp_warning = None;
+    }
+}
+
+pub(super) fn is_task_notice(text: &str) -> bool {
+    about_tasks(text)
 }
 
 fn show(pane: &mut Pane, st: &StreamTab, warned: &mut bool, text: &'static str) {
