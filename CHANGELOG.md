@@ -13,6 +13,8 @@
 - **Summarize for search by meaning runs in the background**, with its progress and Cancel in the strip above the session list instead of a dialog.
 - **Jump lines in Chat:** a mark at the right edge for each message you sent; the one in view is highlighted, pointing shows its first line, a click scrolls to it, and the top mark loads earlier messages.
 - A returned draft no longer comes into the box while an effort change runs or history loads a page, and after `/clear` the model chip reads the new chat's header again.
+- Goal reminders, sends, sleep and automatic handovers wait for a subagent that waits on its own background work, as for a running one; a workflow run with no end and no write for two minutes no longer holds them for ever (its row says Unknown and why).
+- A tab whose terminal ended while Claude Code ran is no longer let go when Windows' process list cannot be read for a moment.
 - **Find in Chat** (Ctrl+Shift+F) and **Copy** on every answer; a selection across blocks copies Markdown.
 - **Slash commands from Chat.** A command followed by several lines goes as one paste. Panel commands such as `/mcp` and `/config` open in the terminal drawer; in JSON tabs they open Switch's own pages. A message waits when Chat finds no input line instead of stopping.
 - **MCP servers** of every account, read only, under Settings › Claude Code › Status.

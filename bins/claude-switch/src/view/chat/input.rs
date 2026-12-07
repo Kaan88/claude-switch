@@ -537,15 +537,18 @@ impl AppState {
             let queued = queued | (decision.0 == super::Gate::Ended && chat.forget_queued());
             let tool = decision.1 == Some(super::Reason::Tool) && chat.reason != Some(super::Reason::Tool);
             chat.set_selection(pane.ui.has_selection());
-            let changed =
-                card | chat.react_at(decision.1, now) | (chat.last_gate.replace(decision.0) != Some(decision.0));
+            let reacted = chat.react_at(decision.1, now);
+            let changed = card | reacted | (chat.last_gate.replace(decision.0) != Some(decision.0));
             let changed = changed
                 | super::screen_context::observe(chat, &pane.model, &tab.term.screen)
                 | super::terminal_card::observe(chat, &tab.term.screen);
             let may_write = window_allows_writes && (!shown || !chat.drawer_focus);
             let recalled = !chat.locked()
                 && chat.recall.advance(&mut chat.editor, &pane.model, shown && may_write && !chat.commands.open);
-            let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes);
+            // The decision once per tick: the steps reuse it while nothing changed what it reads
+            // (a reaction that changed the reason, or a recall into the box, decides afresh).
+            let decided = (!reacted && !recalled).then_some(decision);
+            let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes, decided);
             // A panel command was entered (or given up): the drawer it opened gets the keyboard.
             let advanced = advanced
                 | tab.pane.as_mut().is_some_and(|pane| {

@@ -186,7 +186,7 @@ impl Status {
         }
     }
 
-    /// Running now. The goal, handover and send gates read this and nothing else.
+    /// Running now. With a live wait (`Model::agent_holds`), what the goal, handover and send gates read.
     pub fn running(self) -> bool {
         self.state == State::Running
     }
@@ -328,6 +328,29 @@ mod tests {
         quiet.tool_pending = false;
         quiet.pending_call_ms = None;
         assert_eq!(Status::of(&quiet, None, Parent::Running(90)).state, State::Unknown);
+    }
+
+    #[test]
+    fn a_live_wait_holds_the_gates_and_one_whose_claude_code_is_gone_does_not() {
+        use crate::view::model::{Model, Source};
+        let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+        let start = claude_switch_core::transcript::timestamp_ms("2026-11-21T03:00:00.000Z").unwrap();
+        let waiting = Subagent {
+            waiting: true,
+            recently_written: true,
+            last_activity_at: Some("2026-11-21T03:00:01.000Z".into()),
+            ..agent(None)
+        };
+        model.set_agent_parent(Parent::Running(start));
+        assert!(model.agent_holds(&waiting), "waiting with its Claude Code running: held like a running agent");
+        let finished = agent(Some((AgentEnd::Finished, EndSource::Notification)));
+        assert!(!model.agent_holds(&finished));
+        assert!(!model.agent_holds(&agent(None)), "a fresh write alone is display only");
+        // Resumed in a new process since its notice: nothing will report.
+        let old = Subagent { last_activity_at: Some("2026-11-21T02:00:00.000Z".into()), ..waiting.clone() };
+        assert!(!model.agent_holds(&old));
+        model.set_agent_parent(Parent::Exited);
+        assert!(!model.agent_holds(&waiting), "its Claude Code exited");
     }
 
     #[test]

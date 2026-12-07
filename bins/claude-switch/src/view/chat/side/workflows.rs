@@ -39,6 +39,9 @@ impl RunState {
             Self::Running => "No end is recorded and the Claude Code that started it is still running.",
             Self::Completed | Self::Failed | Self::Stopped => "From the notification Claude Code wrote when it ended.",
             Self::Unknown if run.end == Some(WorkflowEnd::Reported) => "Its notification came without an outcome.",
+            Self::Unknown if run.stalled => {
+                "No end is recorded, and nothing in its folder was written for two minutes: taken as over."
+            }
             Self::Unknown => {
                 "No end is recorded, and the Claude Code that started it has exited or is not the one running now."
             }

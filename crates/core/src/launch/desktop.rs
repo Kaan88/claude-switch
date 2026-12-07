@@ -208,8 +208,30 @@ fn flat(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 }
 
 fn lock_dirs(path: &Path) -> Option<Vec<File>> {
+    let locked = try_lock_dirs(path);
+    if let Err(why) = &locked {
+        LOCK_FAILURE.with(|last| *last.borrow_mut() = Some(why.clone()));
+    }
+    locked.ok()
+}
+
+thread_local! {
+    /// The folder the latest refused [`lock_dirs`] on this thread could not hold, and why: a
+    /// refusal is silent by design (the path is then not trusted), and a transient one (another
+    /// program holding a folder without sharing delete) is otherwise hard to tell from a real one.
+    static LOCK_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Why the latest [`lock_dirs`] on this thread gave `None`, if one did.
+#[cfg(test)]
+pub(crate) fn last_lock_failure() -> Option<String> {
+    LOCK_FAILURE.with(|last| last.borrow().clone())
+}
+
+/// [`lock_dirs`], saying which folder failed and with what error.
+fn try_lock_dirs(path: &Path) -> Result<Vec<File>, String> {
     if !fixed_path(path) {
-        return None;
+        return Err(format!("{}: not a fixed local path", path.display()));
     }
     let mut parts: Vec<_> = path.ancestors().collect();
     parts.reverse();
@@ -221,9 +243,15 @@ fn lock_dirs(path: &Path) -> Option<Vec<File>> {
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
                 .open(dir)
-                .ok()?;
-            let meta = file.metadata().ok()?;
-            (meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(file)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            let meta = file.metadata().map_err(|e| format!("{}: {e}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("{}: not a folder", dir.display()));
+            }
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(format!("{}: a link or junction", dir.display()));
+            }
+            Ok(file)
         })
         .collect()
 }
@@ -434,8 +462,24 @@ mod tests {
                 temp.0.join("Programs/AnthropicClaude").join(EXE),
                 machine.join("Claude").join(EXE),
                 machine.join("AnthropicClaude").join(EXE),
-            ]
+            ],
+            "a folder could not be held: {:?}",
+            last_lock_failure()
         );
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_held_is_named_with_its_error() {
+        let t = TempDir::new("desktop-lock-why");
+        let missing = t.0.join("gone").join("deeper");
+        assert!(lock_dirs(&missing).is_none());
+        let why = last_lock_failure().unwrap();
+        assert!(why.starts_with(&t.0.join("gone").display().to_string()), "{why}");
+        let file = t.0.join("file");
+        put(&file, "");
+        assert!(lock_dirs(&file).is_none());
+        assert_eq!(last_lock_failure().unwrap(), format!("{}: not a folder", file.display()));
+        assert!(lock_dirs(&t.0).is_some());
     }
 
     #[test]
@@ -444,7 +488,9 @@ mod tests {
         let exe = t.0.join(EXE);
         fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         assert_eq!(native_pe(&File::open(&exe).unwrap()), Some(false));
-        assert!(lock_dirs(&t.0).is_some());
+        if let Err(why) = try_lock_dirs(&t.0) {
+            panic!("the test's folder could not be held: {why}");
+        }
         assert!(verify(&exe, None, None).is_none());
         put(&exe, "not a Windows executable");
         assert_eq!(native_pe(&File::open(&exe).unwrap()), None);

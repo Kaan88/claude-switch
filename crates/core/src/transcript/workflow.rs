@@ -399,8 +399,15 @@ pub struct WorkflowRun {
     pub resumed: bool,
     /// The run's folder was found.
     pub found: bool,
+    /// No end is recorded, yet nothing in the run's folder (its journal, its agents' transcripts)
+    /// was written for [`STALL_MS`]: the run is taken as over (a session that hung or crashed
+    /// without its end notice), so the gates stop waiting on it. A write makes it live again.
+    pub stalled: bool,
     pub phases: Vec<WorkflowPhase>,
 }
+
+/// How long a run's folder may go unwritten before a run with no end counts as over.
+pub const STALL_MS: u128 = 120_000;
 
 impl WorkflowRun {
     pub fn agents(&self) -> impl Iterator<Item = &WorkflowAgent> {
@@ -467,6 +474,8 @@ pub(super) struct Follow {
     /// The run has ended and one poll after that read its journal to the end: it is not read again
     /// until a new launch of the run (a resume) or a row opened in the panel asks.
     pub(super) settled: bool,
+    /// The newest write in the run's folder, as of the last poll.
+    pub(super) last_write: Option<std::time::SystemTime>,
 }
 
 impl Follow {
@@ -480,6 +489,7 @@ impl Follow {
             script: launch.script_path.clone(),
             script_tried: false,
             settled: false,
+            last_write: None,
         }
     }
 
@@ -514,7 +524,14 @@ impl Follow {
         }
         let (recs, by_key) = (&mut self.recs, &mut self.by_key);
         journal.append(|_, line| changed |= apply(recs, by_key, line))?;
+        self.last_write = newest_write(&self.dir);
         Ok(changed)
+    }
+
+    /// Whether a run with no end has gone quiet: its folder was found and nothing in it was
+    /// written for [`STALL_MS`] before `now`.
+    pub(super) fn stalled(&self, now: std::time::SystemTime) -> bool {
+        self.last_write.is_some_and(|at| now.duration_since(at).is_ok_and(|quiet| quiet.as_millis() >= STALL_MS))
     }
 
     /// The run's meta: the call's own, else the script file's, read once.
@@ -628,6 +645,16 @@ impl Follow {
         }
         phases.into_iter().map(|(p, _)| p).collect()
     }
+}
+
+/// The newest modification time of the journal and the agents' transcripts in a run's folder.
+fn newest_write(dir: &Path) -> Option<std::time::SystemTime> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()
 }
 
 /// One journal line. True when it changed a row.

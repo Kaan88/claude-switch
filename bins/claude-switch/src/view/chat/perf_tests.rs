@@ -82,3 +82,50 @@ fn perf_what_a_frame_used_to_cost() {
     println!("account limits, read:           {limits:?}");
     println!("account settings, cached:       {limits_cached:?}");
 }
+
+/// A tick makes the gate's decision once, also while a sent message waits for its echo (its
+/// steps used to make it again: docs/TODO.md, "Tick work").
+#[test]
+fn a_tick_decides_once_also_while_a_message_waits() {
+    let decisions = |f: &mut Live| {
+        let now = f.now;
+        f.app.progress_chat_tabs(now, true);
+        let before = super::DECISIONS.with(std::cell::Cell::get);
+        f.app.progress_chat_tabs(now, true);
+        super::DECISIONS.with(std::cell::Cell::get) - before
+    };
+    let mut f = Live::new();
+    f.app.tabs.active = Some(f.tab().id);
+    f.turn();
+    f.show(WORKING_TOOL);
+    assert_eq!(decisions(&mut f), 1, "a turn runs");
+    f.send("queued while a turn runs");
+    assert_eq!(decisions(&mut f), 1, "a message waits");
+    f.show(PLAIN_IDLE);
+    assert_eq!(decisions(&mut f), 1, "idle, the message waits");
+}
+
+#[test]
+#[ignore = "timings, run by hand"]
+fn perf_the_submission_steps_with_and_without_the_ticks_decision() {
+    let mut f = Live::new();
+    f.app.tabs.active = Some(f.tab().id);
+    f.turn();
+    f.show(WORKING_TOOL);
+    f.send("queued while a turn runs");
+    let now = f.now;
+    f.app.progress_chat_tabs(now, true);
+    let tab = f.tab();
+    let pane = tab.pane.as_ref().unwrap();
+    let decided = pane.chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
+    let again = each(200, || {
+        crate::state::AppState::advance_submission_in_tab(f.tab(), now, true, true, None);
+    });
+    super::CHECK_KEPT.with(|c| c.set(false));
+    let kept = each(200, || {
+        crate::state::AppState::advance_submission_in_tab(f.tab(), now, true, true, Some(decided));
+    });
+    super::CHECK_KEPT.with(|c| c.set(true));
+    println!("submission steps, deciding again: {again:?}");
+    println!("submission steps, tick's decision: {kept:?}");
+}

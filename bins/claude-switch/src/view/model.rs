@@ -653,10 +653,11 @@ impl Model {
     }
 
     /// Whether a workflow run still runs: no end is recorded, and the Claude Code that started it
-    /// is not known to be gone (as for an MCP task).
+    /// is not known to be gone (as for an MCP task), and its folder was written in the last two
+    /// minutes (`WorkflowRun::stalled`: a run stuck without its end notice no longer holds the gates).
     pub fn workflow_running(&self, run: &WorkflowRun) -> bool {
         use super::agent_status::Parent;
-        if run.end.is_some() {
+        if run.end.is_some() || run.stalled {
             return false;
         }
         match self.parent {
@@ -680,6 +681,16 @@ impl Model {
 
     pub fn recorded_agent_status(&self, agent: &Subagent) -> Status {
         Status::recorded(agent, self.listed.get(&agent.id).copied())
+    }
+
+    /// Whether an agent holds the goal, handover and send gates: running by explicit evidence
+    /// (`recorded_agent_status`), or waiting on its own background work while the Claude Code that
+    /// holds that work can still report it (not once it exited or the session was resumed in a new
+    /// process since, when `agent_status` says Unknown). A hold only ever delays.
+    pub fn agent_holds(&self, agent: &Subagent) -> bool {
+        use super::agent_status::State;
+        let recorded = self.recorded_agent_status(agent);
+        recorded.running() || recorded.state == State::Waiting && self.agent_status(agent).state == State::Waiting
     }
 
     /// The terminal's agent list as just read; true when that changed what Chat shows.
@@ -1328,6 +1339,7 @@ mod tests {
             end: None,
             resumed: false,
             found: false,
+            stalled: false,
             phases: Vec::new(),
         };
         let send = |model: &mut Model, tasks: Option<Vec<McpTask>>, runs: Option<Vec<WorkflowRun>>| {
@@ -1339,6 +1351,9 @@ mod tests {
         assert_eq!(send(&mut model, Some(vec![task.clone()]), Some(vec![run.clone()])), 2);
         let ended = McpTask { status: McpStatus::Completed, ..task };
         assert_eq!(send(&mut model, Some(vec![ended]), None), 1, "the MCP task's end");
+        let stalled = WorkflowRun { found: true, stalled: true, ..run.clone() };
+        assert_eq!(send(&mut model, None, Some(vec![stalled])), 0, "a run whose folder went quiet");
+        assert_eq!(send(&mut model, None, Some(vec![run.clone()])), 1, "written again: running again");
         let over = WorkflowRun { end: Some(WorkflowEnd::Completed), ..run };
         assert_eq!(send(&mut model, None, Some(vec![over])), 0, "the workflow's end");
     }

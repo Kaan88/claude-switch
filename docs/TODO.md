@@ -111,8 +111,10 @@ the window was not launched, so frames per second before and after were not meas
     stale screen; it needs every screen write to go through one place first. Where a tick's 8.4 ms
     go (debug, one tab): the gate's decision 2.7 ms, made twice (again in
     `advance_submission_in_tab`, 2.7 ms), the question card's sync 2.6 ms, `screen_asks` 1.9 ms,
-    the next-prompt read 1.0 ms, the rest under 0.3 ms each. Making the decision once per tick
-    would be the next cheap step.
+    the next-prompt read 1.0 ms, the rest under 0.3 ms each. The decision is now made once per tick (2026-12-07,
+    `fix/gates-and-tests`: `advance_submission_in_tab` takes the tick's and reuses it until a step
+    changes something; tests check every kept one against a fresh one; with a message waiting, the
+    steps went from 5.0 to 3.0 ms in a debug build, `perf_the_submission_steps_…`).
   - The damage is still ignored but in one case: a frame repaints the whole window (the host clips to the damage), except a typing key's frame of Chat's message box field (2026-12-02, "Composer-only repaint").
     Drawing only the damage touches every draw path; not started.
 - Done (a5986e3), in part: stats for the selected session re-read the whole transcript whenever it
@@ -178,6 +180,48 @@ detects "owner GONE" but does not close the job by itself.
   whole process tree (`record::end_tree`) before a respawn, at the end of a run and when a step is
   stopped, so nothing writes after the scrub. The BLOCKED release stays open (needs a recording).
 
+- **Fixed (2026-12-07, `fix/gates-and-tests`): the flaky lost-terminal test** (`resume_tabs_autosave_tests.rs`,
+  `a_lost_terminal_is_identified_…`, about one run in four, `resume_id` still `None` once the record came).
+  Not reproduced alone (16 of 16 passed); the likely cause, under a loaded machine, is a process snapshot
+  that failed (`CreateToolhelp32Snapshot` fails while processes start and end under it), which read as
+  "Claude Code is gone" and let the lost tab go. `Processes::current` now tries five times, and an
+  empty list (a snapshot that failed) lets nothing go and identifies nothing (`Processes::read`). The
+  test waits for the record by polling `identify_tabs` (10 s cap) instead of one look, and checks that
+  a failed snapshot keeps the tab as it was.
+- **Fixed (2026-12-07): `lock_dirs` says which folder failed and why** (the two `launch::desktop`
+  tests that failed for a few minutes on 2026-12-02). `try_lock_dirs` names the folder and the OS error
+  (or "not a folder", "a link or junction", "not a fixed local path"); `lock_dirs` keeps the latest
+  reason per thread, and the two tests print it when they fail. Core has no log file, so nothing is
+  written outside the tests.
+- **Fixed (2026-12-07): a workflow run with no end no longer counts as running for ever.** A run with
+  no end whose folder (journal and agents' transcripts) was not written for two minutes is `stalled`
+  (`WorkflowRun::stalled`, `STALL_MS`, read from the files' modification times as of `workflows_at`),
+  does not count as running for the gates or the badge, and its row says Unknown with why; a new write
+  makes it live again. A run whose folder was never found is not stalled. Tested with a fixed clock.
+- **Fixed (2026-12-07): the goal, handover and send gates count a waiting agent.** `Model::agent_holds`:
+  running by explicit evidence, or Waiting while the Claude Code that holds its work can still report
+  it (not after it exited or the session was resumed in a new process since). `goal::agents_running`
+  (goal reminders, sleep, the rollover ask, the send's job wait) and `backgrounded_hold` use it. The
+  automatic handover's background gate (`with_waiting_agents`) only turns a clear scan into "a
+  background subagent is still running" for a new process's handover, never the other way and never
+  for an in-place one, so it can only delay a handover; tested. The rest of the Waiting item (the
+  duplicate-notice rule, the sidecar's early `finished`) is as built and decided. The item as it was:
+  - **"Waiting" agent state** (owner, 2026-12-01; built on `feat/agent-waiting`; DESIGN.md "Subagent
+    states"). An agent that stopped with background work of its own still running was shown Finished
+    (its own transcript ends with `end_turn`). Now its "is waiting on its own background work" notice
+    (matched by summary or by note, all three record shapes) is kept by task id and ordered by position
+    in the file, never by time; the card says **Waiting** with a half-filled mark, sorts and counts with
+    the running, can be messaged like one, and turns Unknown ("Claude Code exited while it waited on
+    its own background work") once the tab's process is gone. Without a notice, open launches in the
+    agent's own `agent-<id>.jsonl` after its final answer mean the same. Tested from fixtures cut out
+    of recorded 2.1.332 transcripts (`transcript/fixtures/waiting-2.1.332`). Not seen in the running
+    app. Left: the goal, handover and send gates do not count a waiting agent (watch.rs holds for the
+    notice); a duplicate notice written after the real end reopens the agent by the
+    position rule (the owner's decision), except after a TaskStop: a notice queued before a stop is
+    written after its result in 2 recorded agents, and it reopens nothing unless a SendMessage to the
+    agent lies between the stop and the notice. Claude Code 2.1.332 also writes the sidecar's
+    `finished: true` when an agent starts waiting, so the own-file fallback only helps agents with no
+    sidecar end.
 - **Workers page and plain names** (owner, 2026-12-06; done 2026-12-07 on `feat/workers-page`):
   `opencode_workers.rs` is `opencode_status.rs` (`OpenCodeState`: OpenCode's own status, not workers),
   no "OpenCode worker" left in UI or code; Settings › Workers lists each worker of `workers.json` with
@@ -1945,11 +1989,6 @@ as the second account, Windows Terminal, the desktop hand-over.
 
 ## Defects noticed
 
-- **A flaky test:** `resume_tabs::autosave::tests::a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_process_ends`
-  (`resume_tabs_autosave_tests.rs:1514`, a real `cmd.exe` pty) fails about one run in four, alone
-  or in the whole suite (`resume_id` still `None` once the record came), on code `round3` did not
-  touch (seen 2026-12-02). Not looked into.
-
 - **Automatic handover in daily use (owner, 2026-12-01), two faults** (the early start moved to "Automatic handover trigger"):
   - It often fails to hand over and leaves an empty new window. The old session is not
     deleted, which is right; find where the new session stops (never created, prompt never
@@ -2048,7 +2087,9 @@ as the second account, Windows Terminal, the desktop hand-over.
   selection colours. If Claude Code enables mouse reporting, use Shift+drag to test the terminal's own
   selection; a plain drag goes to the program. In the 760×480 `cmd.exe` demo, the same selection tint
   covered both SGR 7 inverse spaces and ordinary blank cells.
-- Insert and Shift+Insert cannot be typed (`keys::key_name` has no Insert); input-method composition
+- Insert and Shift+Insert cannot be typed (`keys::key_name` has no Insert, and the toolkit's
+  `KeyName` has no variant for it at pin 010ac7e or on its `main`; adding one is a toolkit change and a
+  pin move, since `KeyName` is not `non_exhaustive`); input-method composition
   does not work (the toolkit's host turns it off on Windows); F13 and above; Ctrl+Alt+letter on
   AltGr layouts.
 - **Done: Chat shows incoming session messages, Monitor events and task notifications** as
@@ -2104,14 +2145,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   whose transcript omits `[1m]` trips Auto Handover at the configured threshold, not at 190K.
   With `CLAUDE_CODE_DISABLE_1M_CONTEXT=true`, verify the same setting trips at 190K in a short
   session but still waits for 475K if the session has already passed 200K.
-- **Two core tests failed for a few minutes, then passed again with nothing changed** (seen
-  2026-12-02 on `round4`). `launch::desktop::tests::known_layouts_include_versioned_squirrel_…` and
-  `…::native_but_unsigned_and_non_native_exes_are_refused` failed in a full run and in three runs
-  of their own (`lock_dirs` of the test's folder under `%TEMP%` gave `None`), and passed five
-  minutes later; opening each parent folder as `lock_dirs` does worked by then. Likely another
-  program held one of those folders without sharing delete (other test runs were using `%TEMP%`
-  at the time). Not looked into further: if it comes back, log which folder fails to open and
-  with what error.
 
 ## Next release (after 0.1.11)
 
@@ -2200,10 +2233,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   shared folders miss change events and locks, and the sign-in would be shared; `share.rs`
   already refuses a network share).
 
-- **A workflow run with no end counts as running for ever** (Opus review of the rows, left for the
-  owner). A run whose session crashed before the end notice keeps `workflow_running` true, so goal
-  reminders and handovers wait on it, as the MCP rule in DESIGN.md does today. Possible fix: a run
-  whose journal has not changed for about two minutes counts as over.
 - **Waiting state and workflow rows, unseen live** (0.1.11): checked by tests and screenshots only.
 
 - **Settings as in-window pages, then the toolkit's theme cards** (owner, 2026-12-01: later). The
@@ -2458,22 +2487,6 @@ as the second account, Windows Terminal, the desktop hand-over.
   unchanged. Not checked: a real shell and Claude Code on a screen (only tests and the screenshot
   states `panes`, `panes-shell`, `panes-asking`); a sideways drag-select past the drawer's edge does
   not scroll the view.
-- **"Waiting" agent state** (owner, 2026-12-01; built on `feat/agent-waiting`; DESIGN.md "Subagent
-  states"). An agent that stopped with background work of its own still running was shown Finished
-  (its own transcript ends with `end_turn`). Now its "is waiting on its own background work" notice
-  (matched by summary or by note, all three record shapes) is kept by task id and ordered by position
-  in the file, never by time; the card says **Waiting** with a half-filled mark, sorts and counts with
-  the running, can be messaged like one, and turns Unknown ("Claude Code exited while it waited on
-  its own background work") once the tab's process is gone. Without a notice, open launches in the
-  agent's own `agent-<id>.jsonl` after its final answer mean the same. Tested from fixtures cut out
-  of recorded 2.1.332 transcripts (`transcript/fixtures/waiting-2.1.332`). Not seen in the running
-  app. Left: the goal, handover and send gates do not count a waiting agent (watch.rs holds for the
-  notice); a duplicate notice written after the real end reopens the agent by the
-  position rule (the owner's decision), except after a TaskStop: a notice queued before a stop is
-  written after its result in 2 recorded agents, and it reopens nothing unless a SendMessage to the
-  agent lies between the stop and the notice. Claude Code 2.1.332 also writes the sidecar's
-  `finished: true` when an agent starts waiting, so the own-file fallback only helps agents with no
-  sidecar end.
 - **Ultracode workflow rows** (owner, 2026-12-01; built on `feat/workflow-rows`, on top of the Waiting
   branch; DESIGN.md "Workflow runs"). One expandable row per run in the Agents page and Chat's panel:
   name, description, state, time, phase counts; expanded, the phases with each agent's label, model,

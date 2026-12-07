@@ -800,6 +800,19 @@ struct Waiting {
     paused: bool,
 }
 
+/// The transcript scan found no open work, yet an agent of the tab waits on its own background
+/// work (`Model::agent_holds`): a new process's handover waits for it as for a running agent. It
+/// only ever turns `Clear` into `Open`, never the other way, and leaves an in-place handover (whose
+/// process goes on and receives the reports) as it was: it can delay a handover, never start one.
+fn with_waiting_agents(tab: &crate::tabs::Tab, background: Background, in_place: bool) -> Background {
+    match background {
+        Background::Clear if !in_place && tab.pane.as_ref().is_some_and(crate::view::chat::goal::agents_running) => {
+            Background::Open(BackgroundWork::Agent)
+        }
+        other => other,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BackgroundGate {
     Clear,
@@ -2179,7 +2192,8 @@ impl AppState {
                     .filter(|w| w.session == sample.session)
                     .map(|w| now.saturating_duration_since(w.until - BACKGROUND_WAIT));
                 let decide = if automatic {
-                    tab.auto.wait_for_background(&sample.session, sample.background, in_place, now)
+                    let background = with_waiting_agents(tab, sample.background, in_place);
+                    tab.auto.wait_for_background(&sample.session, background, in_place, now)
                 } else {
                     tab.auto.background = None;
                     BackgroundGate::Clear
@@ -3385,6 +3399,62 @@ mod tests {
                 "{mode:?}, new tab {new_tab}, lost left {lost_left}, consented {consented}"
             );
         }
+    }
+
+    /// TODO 2462: a waiting agent delays a new process's handover as a running one does, and
+    /// never starts, repeats or clears one.
+    #[test]
+    fn a_waiting_agent_only_delays_the_handover() {
+        use crate::{tabs::NewTab, term::Term};
+        use claude_switch_core::transcript::Subagent;
+        let scratch = crate::testing::Scratch::created("rollover-waiting-agent");
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let file = scratch.join(format!("{session}.jsonl"));
+        std::fs::write(&file, "").unwrap();
+        let pane = st.new_session_pane(crate::view::model::Source::File(file.clone()), scratch.to_owned());
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let id = st.tabs.open(new, Term::empty((80, 24)));
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.pane = Some(pane);
+        let kind = |b: Background| format!("{b:?}");
+        let all = [
+            Background::Unchecked,
+            Background::Scanning,
+            Background::Clear,
+            Background::Open(BackgroundWork::Shell),
+            Background::Unreadable,
+        ];
+        // No agent: nothing changes.
+        for b in all {
+            assert_eq!(kind(with_waiting_agents(tab, b, false)), kind(b));
+        }
+        let waiting = Subagent { id: "w".into(), waiting: true, recently_written: true, ..Subagent::default() };
+        tab.pane.as_mut().unwrap().agents_mut().push(waiting);
+        // Only Clear turns into open work, and only for a new process.
+        for b in all {
+            let want = if matches!(b, Background::Clear) { Background::Open(BackgroundWork::Agent) } else { b };
+            assert_eq!(kind(with_waiting_agents(tab, b, false)), kind(want));
+            assert_eq!(kind(with_waiting_agents(tab, b, true)), kind(b), "in place: as it was");
+        }
+        let now = Instant::now();
+        let gate = |tab: &mut crate::tabs::Tab, at: Instant| {
+            let b = with_waiting_agents(tab, Background::Clear, false);
+            tab.auto.wait_for_background(&session, b, false, at)
+        };
+        assert_eq!(gate(tab, now), BackgroundGate::Wait);
+        assert!(matches!(gate(tab, now + BACKGROUND_WAIT), BackgroundGate::Paused(_)), "told once at the deadline");
+        assert_eq!(gate(tab, now + BACKGROUND_WAIT * 3), BackgroundGate::Wait, "then waits on, never clears");
+        // Its end lets the handover go on.
+        let agents = tab.pane.as_mut().unwrap().agents_mut();
+        agents[0].waiting = false;
+        agents[0].end = Some((
+            claude_switch_core::transcript::AgentEnd::Finished,
+            claude_switch_core::transcript::EndSource::Notification,
+        ));
+        assert_eq!(gate(tab, now + BACKGROUND_WAIT * 4), BackgroundGate::Clear);
     }
 
     #[test]

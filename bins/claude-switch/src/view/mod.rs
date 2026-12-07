@@ -191,6 +191,12 @@ impl Pane {
             || chat.prompt.is_some() && chat.latest.map(|(_, phase)| phase) != Some(ChatPhase::EndTurn)
     }
 
+    /// Tests: the agents as the transcript lists them.
+    #[cfg(test)]
+    pub(crate) fn agents_mut(&mut self) -> &mut Vec<claude_switch_core::transcript::Subagent> {
+        &mut self.model.agents
+    }
+
     /// The session's working folder.
     pub(crate) fn folder(&self) -> &std::path::Path {
         &self.cwd
