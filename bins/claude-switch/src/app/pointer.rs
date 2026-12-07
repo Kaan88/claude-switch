@@ -119,6 +119,9 @@ impl AppState {
             Layer::Picture => return self.session_move(x, y).unwrap_or(false),
             Layer::Base => {}
         }
+        if let Some(changed) = self.list_bar_drag(x, y) {
+            return changed;
+        }
         if let Some(changed) = self.chat_move(x, y) {
             return changed;
         }

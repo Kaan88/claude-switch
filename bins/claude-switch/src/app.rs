@@ -67,6 +67,7 @@ impl AppState {
             self.usage.cache_retry_at().filter(|_| self.config.show_usage),
             self.field_deadline(),
             self.folder_scroll_deadline(),
+            self.list_bar.deadline(),
             self.palette.as_ref().and_then(|p| p.text_deadline()),
             self.handover_held(cx.now()),
             self.typing.due(),
@@ -551,6 +552,9 @@ impl AppState {
             self.pressed = hover;
             return;
         }
+        if self.list_bar_press(x, y, cx.now()) {
+            return;
+        }
         self.usage.popup = Default::default();
         if !matches!(hover, Some(Target::Find(_))) {
             self.blur_chat_find();
@@ -632,7 +636,7 @@ impl AppState {
             self.palette_outcome(cx, o);
             return;
         }
-        if self.field_release(x, y, cx.now()) || self.folder_scroll_release(x, y) {
+        if self.field_release(x, y, cx.now()) || self.folder_scroll_release(x, y) || self.list_bar_release(x, y) {
             return;
         }
         if self.chat_end_drag(Some((x, y))) {
@@ -703,6 +707,7 @@ impl AppState {
         self.pressed = None;
         self.field_mouse.cancel();
         self.folder_scroll_cancel();
+        self.list_bar.cancel();
         self.tabs.drag = None;
         self.chat_end_drag(None);
         if self.splitter.release() {

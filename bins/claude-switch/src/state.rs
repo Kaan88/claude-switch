@@ -308,7 +308,9 @@ pub struct AppState {
     pub proxy: Option<Arc<Mutex<Proxy<Msg>>>>,
     pub list_area: Rect,
     pub main_top: f32,
-    pub list_scroll_track: Option<Rect>,
+    /// The session list's scrollbar as last drawn (track, thumb), and its mouse (`list_bar`).
+    pub list_scroll_track: Option<(Rect, Rect)>,
+    pub list_bar: mdshared_ui::scroll::BarPointer,
     /// The terminal tabs, and what the last frame laid out for them.
     pub tabs: Tabs,
     pub restore: crate::resume_tabs::Restore,
@@ -466,6 +468,7 @@ impl AppState {
             list_area: Rect::default(),
             main_top: 0.0,
             list_scroll_track: None,
+            list_bar: Default::default(),
             tabs: Tabs::default(),
             restore: Default::default(),
             cc_update: Default::default(),

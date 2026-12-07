@@ -45,6 +45,7 @@ mod handover_progress;
 mod helpers_offer;
 mod keytrace;
 mod list;
+mod list_bar;
 mod local_clock;
 mod meaning;
 mod opencode_status;

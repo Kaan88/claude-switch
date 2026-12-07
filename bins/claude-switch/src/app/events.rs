@@ -305,6 +305,9 @@ impl AppState {
                 if self.palette.as_mut().is_some_and(|p| crate::fieldmouse::with_gfx(|gfx| p.tick_text(now, gfx))) {
                     cx.request_redraw_all();
                 }
+                if self.list_bar_tick(now) {
+                    cx.request_redraw_all();
+                }
                 if self.folder_scroll_tick(now) {
                     cx.request_redraw_all();
                 }

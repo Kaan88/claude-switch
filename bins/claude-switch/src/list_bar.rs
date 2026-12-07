@@ -1,0 +1,80 @@
+//! The session list's scrollbar under the mouse: the thumb is held where it was taken, the track
+//! pages once and again while held (toolkit `scroll::BarPointer`, as the folder list's).
+
+use mdshared_ui::scroll::{BarPointer, Bars};
+use mdshared_ui::viewport::Viewport;
+use std::time::Instant;
+
+use crate::state::AppState;
+
+impl AppState {
+    /// Runs `f` on the bar with the list's viewport and keeps the offset it leaves.
+    fn with_list_bar<R>(&mut self, f: impl FnOnce(&mut BarPointer, &mut Viewport, Bars) -> R) -> R {
+        let mut vp = Viewport {
+            content: (0.0, self.sections.content()),
+            view: (0.0, f64::from(self.sections.view)),
+            offset: (0.0, self.sections.scroll),
+        };
+        let out = f(&mut self.list_bar, &mut vp, (self.list_scroll_track, None));
+        self.sections.scroll = self.sections.clamp_scroll(vp.offset.1);
+        out
+    }
+
+    /// A press on the list's scrollbar; true when the bar took it.
+    pub(crate) fn list_bar_press(&mut self, x: f32, y: f32, now: Instant) -> bool {
+        self.list_scroll_track.is_some_and(|(track, _)| track.contains(x, y))
+            && self.with_list_bar(|bar, vp, bars| bar.press(vp, bars, x, y, now).over)
+    }
+
+    /// The pointer moved while the bar holds a press: `Some(true)`, the thumb follows it.
+    pub(crate) fn list_bar_drag(&mut self, x: f32, y: f32) -> Option<bool> {
+        self.list_bar.held()?;
+        let _ = self.with_list_bar(|bar, vp, bars| bar.pointer_move(vp, bars, x, y));
+        Some(true)
+    }
+
+    /// The button went up; true when the bar held the press.
+    pub(crate) fn list_bar_release(&mut self, x: f32, y: f32) -> bool {
+        let held = self.list_bar.held().is_some();
+        let _ = self.list_bar.release((self.list_scroll_track, None), x, y);
+        held
+    }
+
+    /// The held track's next page, when due; true when the list moved.
+    pub(crate) fn list_bar_tick(&mut self, now: Instant) -> bool {
+        self.list_bar.deadline().is_some_and(|due| due <= now)
+            && self.with_list_bar(|bar, vp, bars| bar.tick(vp, bars, now).scrolled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mdshared_ui::gfx::Rect;
+    use mdshared_ui::sections::Sections;
+    use std::time::Instant;
+
+    fn app() -> crate::state::AppState {
+        let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+        st.sections = Sections::from_heights(100.0, [20.0; 50]);
+        let (track, thumb) = st.sections.thumb(Rect::new(0.0, 0.0, 200.0, 100.0)).unwrap();
+        st.list_scroll_track = Some((track, thumb));
+        st
+    }
+
+    #[test]
+    fn the_thumb_drags_the_list_and_the_track_pages() {
+        let mut st = app();
+        let (track, thumb) = st.list_scroll_track.unwrap();
+        let (x, y) = (track.cx(), thumb.y + 2.0);
+        assert!(st.list_bar_press(x, y, Instant::now()));
+        assert_eq!(st.list_bar_drag(x, y + 30.0), Some(true));
+        assert!(st.sections.scroll > 0.0);
+        assert!(st.list_bar_release(x, y + 30.0));
+        assert_eq!(st.list_bar_drag(x, y), None);
+
+        let mut st = app();
+        assert!(st.list_bar_press(x, track.bottom() - 1.0, Instant::now()));
+        assert!(st.sections.scroll > 0.0);
+        assert!(!st.list_bar_press(track.x - 20.0, 10.0, Instant::now()));
+    }
+}

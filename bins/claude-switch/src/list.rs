@@ -143,8 +143,8 @@ pub fn draw_with(
         r.h = (bottom - r.y).max(0.0);
     }
     if let Some((track, thumb)) = st.sections.thumb(area) {
-        draw_scrollbar(p, &pal, track, thumb, false);
-        st.list_scroll_track = Some(track);
+        draw_scrollbar(p, &pal, track, thumb, st.list_bar.dragging().is_some());
+        st.list_scroll_track = Some((track, thumb));
     }
     p.restore(old);
     moving

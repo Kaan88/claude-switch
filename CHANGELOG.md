@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.18 (2026-12-07)
+
+- **The session list's scrollbar works with the mouse.** Drag the thumb to scroll, or press the track to page (it repeats while held). Before, only the wheel moved the list.
+
 ## 0.1.17 (2026-12-07)
 
 - **Switch works with Claude Code alone.** Claude (Haiku) writes handover summaries on the session's own account, and search summaries on the account set for Claude workers. OpenCode and claude-workers are asked about once, tested before use, and can be changed in Settings; an OpenCode model you approved before stays in use. If OpenCode fails, an automatic handover is written by Claude and says so, and the dialog offers "Do it with Claude instead".
