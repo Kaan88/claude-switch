@@ -236,8 +236,8 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
                 st.mcp_support_pending = true;
                 pane.chat.mcp_warning.take_if(|t| super::mcp_warning::is_task_notice(t));
             }
-            Event::Connectors { missing } => {
-                super::mcp_warning::on_connectors(pane, &mut tab.connectors_warned, missing);
+            Event::Connectors { state, .. } => {
+                super::mcp_warning::on_connectors(pane, &mut tab.connectors_warned, state);
             }
             Event::Reset { old, new } => {
                 if pane.chat.mcp_warning == Some(super::mcp_warning::SESSION) {

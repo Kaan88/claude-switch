@@ -2943,4 +2943,16 @@ fn a_json_tab_says_once_when_its_claude_ai_connectors_are_missing() {
     fake.push(&init("failed"));
     drain(&mut app);
     assert_eq!(notice(&mut app), None, "once per tab");
+
+    // Worded per state: a connector that needs signing in is not in the terminal either.
+    use super::super::mcp_warning::CONNECTORS_SIGN_IN;
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    fake.push(&init("needs-auth"));
+    drain(&mut app);
+    assert_eq!(notice(&mut app), Some(CONNECTORS_SIGN_IN));
+    assert!(!CONNECTORS_SIGN_IN.contains("The terminal has them"));
+    fake.push(&init("pending"));
+    drain(&mut app);
+    assert_eq!(notice(&mut app), Some(CONNECTORS), "the shown notice is worded again");
 }

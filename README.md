@@ -39,7 +39,7 @@ prompts and menus from cards, and rewind to an earlier prompt. Every key Chat se
 against the terminal screen first, and the CLI keeps running in a drawer underneath.
 
 **🧳 Hand over instead of compacting.** When a session gets long, Claude (Haiku, on the
-session's own account) writes an editable handover, or OpenCode if you chose it. It continues in the same tab, in a new one, as another account, or in OpenCode.
+session's own account) writes an editable handover, or OpenCode if you chose it. It continues in the same tab, in a new one, as another account, or in OpenCode, Codex CLI or the ChatGPT app.
 It can also start by itself when the context fills up, from Chat's Handover chip, or from
 `/switch-compact` inside Claude Code.
 
@@ -60,7 +60,7 @@ transparency, and tabs that reopen after a restart.
 </tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/handover.png" alt="Reviewing a handover before it opens a new session"><br>
-<sub><b>Handover.</b> Read and edit it, then open it as any account, or in OpenCode.</sub></td>
+<sub><b>Handover.</b> Read and edit it, then open it as any account, or in OpenCode, Codex CLI or the ChatGPT app.</sub></td>
 <td width="50%"><img src="docs/screenshots/settings-appearance.png" alt="Settings, Appearance: the dark and light palettes"><br>
 <sub><b>Appearance.</b> Dark and light palettes, Mica and Acrylic, your own accent.</sub></td>
 </tr>

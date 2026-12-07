@@ -75,6 +75,21 @@ pub(super) fn place(fractions: &[f32], top: f32, height: f32, gap: f32) -> Vec<f
     ys
 }
 
+/// Each mark's box for the pointer: the column's width, at most `GAP` tall, and never into a
+/// neighbour's (it ends halfway to it). With the boxes apart, the tooltip and a click pick the
+/// same mark however close the marks stand.
+pub(super) fn shares(ys: &[f32], x: f32, w: f32) -> Vec<Rect> {
+    ys.iter()
+        .enumerate()
+        .map(|(i, &y)| {
+            let above = i.checked_sub(1).map_or(GAP / 2.0, |j| ((y - ys[j]) / 2.0).min(GAP / 2.0));
+            let below = ys.get(i + 1).map_or(GAP / 2.0, |next| ((next - y) / 2.0).min(GAP / 2.0));
+            // A hair short at the foot, so a point on the border is in one box only.
+            Rect::new(x, y - above, w, (above + below - 0.01).max(0.0))
+        })
+        .collect()
+}
+
 /// The message in view among those starting at `tops` (in the conversation's own coordinates):
 /// the last that starts above two fifths of the view, or at the end of the conversation the last
 /// that shows at all.
@@ -123,12 +138,15 @@ impl Ui {
         if !self.jump_lines_shown(m) || strip.w < 4.0 || strip.h < 4.0 * GAP {
             return;
         }
-        let prompts: Vec<(ItemId, f32)> = self
+        // One pass over the rows: each message's place and first line (no search per mark).
+        let prompts: Vec<(ItemId, f32, String)> = self
             .rows
             .iter()
             .filter(|row| row.style == Style::Prompt)
             .filter_map(|row| match row.id {
-                Id::Message(id) if sent(m, &id) => Some((id, row.top)),
+                Id::Message(id) if sent(m, &id) => {
+                    Some((id, row.top, first_line(row.body.as_ref().map_or("", |b| b.raw()))))
+                }
                 _ => None,
             })
             .collect();
@@ -137,23 +155,21 @@ impl Ui {
             return;
         }
         let total = (self.max + self.body.h).max(1.0);
-        let mut fractions: Vec<f32> = prompts.iter().map(|(_, top)| top / total).collect();
+        let mut fractions: Vec<f32> = prompts.iter().map(|(_, top, _)| top / total).collect();
         if earlier {
             fractions.insert(0, 0.0);
         }
         let ys = place(&fractions, strip.y + GAP / 2.0, strip.h - GAP, GAP);
-        let tops: Vec<f32> = prompts.iter().map(|(_, top)| *top).collect();
+        let tops: Vec<f32> = prompts.iter().map(|(_, top, _)| *top).collect();
         let now = current(&tops, self.offset, self.shown_body().h, self.max);
-        let share = |y: f32| Rect::new(strip.x, y - GAP / 2.0, strip.w, GAP);
-        let mut ys = ys.into_iter();
+        let hits = shares(&ys, strip.x, strip.w);
+        let mut placed = ys.into_iter().zip(hits);
         if earlier {
-            let y = ys.next().unwrap();
-            self.jump.earlier = Some(share(y));
-            self.hits.push((share(y), Action::JumpEarlier));
+            let (_, hit) = placed.next().unwrap();
+            self.jump.earlier = Some(hit);
+            self.hits.push((hit, Action::JumpEarlier));
         }
-        for (i, ((id, _), y)) in prompts.into_iter().zip(ys).enumerate() {
-            let line = first_line(self.message_source(&Id::Message(id)).unwrap_or_default());
-            let hit = share(y);
+        for (i, ((id, _, line), (y, hit))) in prompts.into_iter().zip(placed).enumerate() {
             self.hits.push((hit, Action::JumpTo(id)));
             self.jump.marks.push(Mark { hit, y, line, current: now == Some(i) });
         }

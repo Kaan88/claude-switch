@@ -106,20 +106,137 @@ pub fn always_load(server: &Value) -> Option<bool> {
     server.get("alwaysLoad").and_then(Value::as_bool)
 }
 
-/// The calls that change `alwaysLoad`: remove, then add again with the new value; and the call
-/// that puts the old one back when the add fails.
-pub fn set_always_load(account: &Account, name: &str, scope: &Scope, server: &Value, always: Option<bool>) -> Steps {
-    Steps {
-        calls: vec![remove(account, name, scope), add_json(account, name, &with_always_load(server, always), scope)],
-        undo: Some(add_json(account, name, server, scope)),
+/// The name a changed server is added under first, so the original stays until the copy exists.
+pub fn temporary_name(name: &str) -> String {
+    format!("{name}-switch-change")
+}
+
+/// A copy of a server's entry, kept in Switch's data folder while a change runs, so a change
+/// that stops halfway (an error, a closed window, a crash) can be put back from Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub path: PathBuf,
+    /// The account's slug.
+    pub account: String,
+    pub name: String,
+    pub scope: Scope,
+    pub server: Value,
+}
+
+/// Where the copies are kept: `<appdata>/claude-switch/mcp-backups`.
+pub fn backup_dir(roots: &Roots) -> PathBuf {
+    roots.config_file().with_file_name("mcp-backups")
+}
+
+fn scope_json(scope: &Scope) -> Value {
+    match scope {
+        Scope::User => serde_json::json!({"kind": "user"}),
+        Scope::Local(folder) => serde_json::json!({"kind": "local", "folder": folder}),
+        Scope::Project(folder) => serde_json::json!({"kind": "project", "folder": folder}),
     }
 }
 
-/// Calls run in order; when one after the first fails, `undo` runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Steps {
-    pub calls: Vec<Call>,
-    pub undo: Option<Call>,
+fn scope_from(v: &Value) -> Option<Scope> {
+    let folder = || v["folder"].as_str().map(str::to_owned);
+    match v["kind"].as_str()? {
+        "user" => Some(Scope::User),
+        "local" => Some(Scope::Local(folder()?)),
+        "project" => Some(Scope::Project(folder()?)),
+        _ => None,
+    }
+}
+
+/// Writes the copy before anything changes.
+pub fn save_backup(dir: &Path, account: &Account, name: &str, scope: &Scope, server: &Value) -> Result<Backup, String> {
+    let file: String = format!("{}-{}", account.slug, name)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{file}.json"));
+    let body = serde_json::json!({"account": account.slug, "name": name, "scope": scope_json(scope), "server": server});
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&path, body.to_string()))
+        .map_err(|_| format!("{}: a copy of {name} could not be saved first, so nothing was changed.", account.name))?;
+    Ok(Backup { path, account: account.slug.clone(), name: name.into(), scope: scope.clone(), server: server.clone() })
+}
+
+/// The copies left by changes that did not finish.
+pub fn backups(dir: &Path) -> Vec<Backup> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<Backup> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let v: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            Some(Backup {
+                account: v["account"].as_str()?.to_owned(),
+                name: v["name"].as_str()?.to_owned(),
+                scope: scope_from(&v["scope"])?,
+                server: v["server"].as_object().map(|_| v["server"].clone())?,
+                path,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// Runs one call of `claude mcp`; tests give a fake.
+pub type Runner<'a> = dyn FnMut(&Call) -> Result<String, String> + 'a;
+
+/// Changes a server's entry to `new` without a moment where it is gone: the copy is saved,
+/// `new` is added under [`temporary_name`], only then the original is removed and `new` added
+/// under its name, and the temporary one removed. A failure at any point leaves the server as
+/// it was, or (when even that fails) the new entry under the temporary name and the copy on
+/// disk to restore from. Errors name the account and never hold the server's settings.
+pub fn replace_server(
+    run: &mut Runner<'_>,
+    dir: &Path,
+    account: &Account,
+    name: &str,
+    scope: &Scope,
+    old: &Value,
+    new: &Value,
+) -> Result<(), String> {
+    let who = &account.name;
+    let backup = save_backup(dir, account, name, scope, old)?;
+    let done = |b: &Backup| {
+        let _ = std::fs::remove_file(&b.path);
+    };
+    let temp = temporary_name(name);
+    if let Err(e) = run(&add_json(account, &temp, new, scope)) {
+        done(&backup);
+        return Err(format!("{who}: nothing was changed ({e})"));
+    }
+    if let Err(e) = run(&remove(account, name, scope)) {
+        let _ = run(&remove(account, &temp, scope));
+        done(&backup);
+        return Err(format!("{who}: nothing was changed ({e})"));
+    }
+    if let Err(e) = run(&add_json(account, name, new, scope)) {
+        return Err(match run(&add_json(account, name, old, scope)) {
+            Ok(_) => {
+                let _ = run(&remove(account, &temp, scope));
+                done(&backup);
+                format!("{who}: the change failed and {name} was put back as it was ({e})")
+            }
+            Err(_) => format!(
+                "{who}: the change stopped halfway; {name} is kept as {temp} and a copy is in Switch's data \
+                 folder (Restore below puts it back) ({e})"
+            ),
+        });
+    }
+    let removed = run(&remove(account, &temp, scope));
+    done(&backup);
+    removed.map(|_| ()).map_err(|e| format!("{who}: {name} was changed, but {temp} is left over ({e})"))
+}
+
+/// Puts a server back from its copy, then deletes the copy.
+pub fn restore(run: &mut Runner<'_>, account: &Account, backup: &Backup) -> Result<(), String> {
+    run(&add_json(account, &backup.name, &backup.server, &backup.scope))
+        .map_err(|e| format!("{}: {} was not put back ({e})", account.name, backup.name))?;
+    let _ = std::fs::remove_file(&backup.path);
+    Ok(())
 }
 
 /// A server's state from `claude mcp list`.
@@ -229,24 +346,6 @@ pub fn run(program: &Path, call: &Call, limit: std::time::Duration) -> Result<St
     if status.success() { Ok(text) } else { Err(format!("{what} failed ({status}).")) }
 }
 
-/// Runs the steps; on a failure after the first call the undo runs, and the error says so.
-pub fn run_steps(program: &Path, steps: &Steps, limit: std::time::Duration) -> Result<(), String> {
-    for (i, call) in steps.calls.iter().enumerate() {
-        if let Err(e) = run(program, call, limit) {
-            if i > 0
-                && let Some(undo) = &steps.undo
-            {
-                return Err(match run(program, undo, limit) {
-                    Ok(_) => format!("{e} The server was put back as it was."),
-                    Err(_) => format!("{e} Putting it back failed too: add it again with claude mcp add."),
-                });
-            }
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,21 +379,6 @@ mod tests {
         assert!(add.stdin.as_deref().unwrap().contains("sk-secret"));
         assert!(!add.describe().contains("sk-secret") && !add.args.iter().any(|a| a.contains("sk-secret")));
         assert_eq!(list(&work).args, ["mcp", "list"]);
-    }
-
-    #[test]
-    fn always_load_is_set_by_removing_and_adding_with_the_old_server_as_the_undo() {
-        let work = account(false);
-        let server = json!({"type": "http", "url": "https://x.example/mcp"});
-        assert_eq!(always_load(&server), None);
-        let on = with_always_load(&server, Some(false));
-        assert_eq!(always_load(&on), Some(false));
-        assert_eq!(with_always_load(&on, None), server);
-        let steps = set_always_load(&work, "docs", &Scope::User, &server, Some(true));
-        assert_eq!(steps.calls[0].args[1], "remove");
-        assert_eq!(steps.calls[1].args[1], "add-json");
-        assert!(steps.calls[1].stdin.as_deref().unwrap().contains("\"alwaysLoad\":true"));
-        assert_eq!(steps.undo.unwrap().stdin, Some(server.to_string()));
     }
 
     #[test]
@@ -338,5 +422,95 @@ mod tests {
         assert_eq!(server_json(&roots, &work, "docs", &Scope::User), None);
         assert_eq!(server_json(&roots, &work, "files", &Scope::Project("C:/src/app".into())), None);
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// A fake `claude mcp`: records each call as "verb name" and fails the ones listed (by place).
+    struct Fake {
+        calls: Vec<String>,
+        fail: Vec<usize>,
+    }
+
+    impl Fake {
+        fn run(&mut self, call: &Call) -> Result<String, String> {
+            let at = self.calls.len();
+            self.calls.push(format!("{} {}", call.args[1], call.args[2]));
+            if self.fail.contains(&at) {
+                Err(format!("{} failed (exit code: 1).", call.describe()))
+            } else {
+                Ok(String::new())
+            }
+        }
+    }
+
+    fn change(fail: &[usize]) -> (Vec<String>, Result<(), String>, Vec<Backup>) {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-mcp-replace-{}-{}",
+            std::process::id(),
+            fail.len() * 10 + fail.first().copied().unwrap_or(9)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut fake = Fake { calls: Vec::new(), fail: fail.to_vec() };
+        let old = json!({"command": "npx", "env": {"KEY": "sk-secret"}});
+        let new = with_always_load(&old, Some(true));
+        let result = replace_server(&mut |c| fake.run(c), &dir, &account(false), "files", &Scope::User, &old, &new);
+        let left = backups(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        (fake.calls, result, left)
+    }
+
+    #[test]
+    fn a_change_adds_the_new_entry_before_the_old_one_goes_and_leaves_nothing_behind() {
+        let (calls, result, left) = change(&[]);
+        assert_eq!(
+            calls,
+            ["add-json files-switch-change", "remove files", "add-json files", "remove files-switch-change"]
+        );
+        assert!(result.is_ok() && left.is_empty());
+    }
+
+    #[test]
+    fn every_failure_point_keeps_the_server_and_says_which_account() {
+        // The temporary add fails: nothing else runs.
+        let (calls, result, left) = change(&[0]);
+        assert_eq!(calls, ["add-json files-switch-change"]);
+        assert!(result.unwrap_err().starts_with("Work: nothing was changed"));
+        assert!(left.is_empty());
+        // Removing the original fails: the temporary one goes again.
+        let (calls, result, left) = change(&[1]);
+        assert_eq!(calls, ["add-json files-switch-change", "remove files", "remove files-switch-change"]);
+        assert!(result.unwrap_err().starts_with("Work: nothing was changed") && left.is_empty());
+        // Adding under the name fails: the old entry is put back.
+        let (calls, result, left) = change(&[2]);
+        assert_eq!(calls[3..], ["add-json files", "remove files-switch-change"]);
+        assert!(result.unwrap_err().contains("put back as it was") && left.is_empty());
+        // Even putting it back fails: the copy stays on disk and the temporary entry is kept.
+        let (calls, result, left) = change(&[2, 3]);
+        assert_eq!(calls.len(), 4, "the temporary entry is not removed");
+        let e = result.unwrap_err();
+        assert!(e.contains("files-switch-change") && !e.contains("sk-secret"), "{e}");
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].name.as_str(), &left[0].scope, left[0].account.as_str()), ("files", &Scope::User, "work"));
+        assert_eq!(left[0].server["env"]["KEY"], "sk-secret");
+        // Removing the temporary one fails at the end: changed, and it says what is left.
+        let (_, result, left) = change(&[3]);
+        assert!(result.unwrap_err().contains("is left over") && left.is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_put_back_and_then_deleted() {
+        let dir = std::env::temp_dir().join(format!("cs-mcp-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = account(false);
+        let server = json!({"url": "https://d.example"});
+        save_backup(&dir, &work, "docs", &Scope::Local("C:/src/app".into()), &server).unwrap();
+        let copy = backups(&dir).remove(0);
+        let mut fake = Fake { calls: Vec::new(), fail: vec![0] };
+        assert!(restore(&mut |c| fake.run(c), &work, &copy).unwrap_err().starts_with("Work: docs was not put back"));
+        assert_eq!(backups(&dir).len(), 1, "kept after a failed restore");
+        let mut fake = Fake { calls: Vec::new(), fail: vec![] };
+        restore(&mut |c| fake.run(c), &work, &copy).unwrap();
+        assert_eq!(fake.calls, ["add-json docs"]);
+        assert!(backups(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

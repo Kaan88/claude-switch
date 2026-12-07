@@ -5,18 +5,22 @@
 //! 2026-12-06).
 //!
 //! Changes go through `claude mcp` with each account's `CLAUDE_CONFIG_DIR`
-//! (`claude_switch_core::mcp_edit`), on a worker thread, and the list is read again after each:
-//! remove from one account or all (after a confirm), add a user server to every account, and
-//! `alwaysLoad`. "Check" runs `claude mcp list` per account on the user's press (it starts each
-//! server), and only names and states are kept.
+//! (`claude_switch_core::mcp_edit`), on a worker thread, each after a confirm, and the list is read
+//! again after each: remove from one account or all, add a user server to every account (accounts
+//! kept separate only when chosen), and `alwaysLoad` (added under a temporary name first, with a
+//! copy of the entry in Switch's data folder until it is done; a copy left by a change that did
+//! not finish is offered for restore). The window and Restart to update wait while a change runs.
+//! "Check" runs `claude mcp list` per account on the user's press (it starts each server), and only
+//! names and states are kept.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{AppState, Dialog, Row};
 use crate::dialogs::Pending;
-use claude_switch_core::mcp_edit::{self, Call, State};
+use claude_switch_core::mcp_edit::{self, Backup, State};
 use claude_switch_core::mcp_servers::{self, Scope, Server};
+use claude_switch_core::{Account, Roots};
 use mdshared_app::job::Job;
 
 /// The page that holds the list: Claude Code › Status (the rail has no room for one more page
@@ -32,17 +36,23 @@ const ACTIONS: u32 = 7400;
 const LIMIT: Duration = Duration::from_secs(90);
 
 type Listed = Vec<(String, Vec<(String, State)>)>;
-/// The servers and each one's `alwaysLoad`.
-type ReadOut = (Vec<Server>, Vec<Option<bool>>);
-type Work =
-    Box<dyn FnOnce(&claude_switch_core::Roots, &[claude_switch_core::Account]) -> Result<String, String> + Send>;
+
+/// What a read found.
+#[derive(Default)]
+struct Found {
+    servers: Vec<Server>,
+    /// Each server's `alwaysLoad`, by its place (the first account's copy).
+    always: Vec<Option<bool>>,
+    /// Copies left by changes that did not finish.
+    backups: Vec<Backup>,
+}
 
 #[derive(Default)]
 pub(crate) struct Read {
     servers: Option<Vec<Server>>,
-    /// Each server's `alwaysLoad`, by its place in `servers` (the first account's copy).
     always: Vec<Option<bool>>,
-    job: Option<Job<ReadOut>>,
+    backups: Vec<Backup>,
+    job: Option<Job<Found>>,
     again: bool,
     /// The states from the last check, by account name and server name.
     states: HashMap<(String, String), State>,
@@ -50,6 +60,21 @@ pub(crate) struct Read {
     change: Option<Job<Result<String, String>>>,
     /// What the last change or check came to.
     notice: Option<String>,
+}
+
+impl Read {
+    /// A change is running: the window and Restart to update wait for it.
+    pub(crate) fn changing(&self) -> bool {
+        self.change.is_some()
+    }
+}
+
+/// A change, asked about before it runs (`Pending::Mcp`). Accounts by slug.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Plan {
+    Remove { name: String, scope: Scope, accounts: Vec<String> },
+    AddToAll { name: String, from: String, to: Vec<String> },
+    AlwaysLoad { name: String, scope: Scope, accounts: Vec<String>, to: Option<bool> },
 }
 
 /// What a button does.
@@ -61,8 +86,15 @@ enum Op {
         server: usize,
         accounts: Vec<String>,
     },
-    AddToAll(usize),
+    /// Asks, then adds a user server to the accounts without it; accounts kept separate only
+    /// when `separate`.
+    AddToAll {
+        server: usize,
+        separate: bool,
+    },
     AlwaysLoad(usize),
+    /// Puts a server back from a copy a change left, by its place.
+    Restore(usize),
 }
 
 pub(super) fn owns(id: u32) -> bool {
@@ -94,7 +126,7 @@ pub(super) fn load(st: &mut AppState) {
                         mcp_edit::always_load(&mcp_edit::server_json(&roots, account, &s.name, &s.scope)?)
                     })
                     .collect();
-                (servers, always)
+                Found { servers, always, backups: mcp_edit::backups(&mcp_edit::backup_dir(&roots)) }
             });
             match job {
                 Ok(job) => st.mcp_servers.job = Some(job),
@@ -113,9 +145,10 @@ pub(super) fn load(st: &mut AppState) {
 pub(crate) fn take_job(st: &mut AppState) -> bool {
     let mut any = false;
     if st.mcp_servers.job.as_ref().is_some_and(|job| !job.running()) {
-        if let Some((servers, always)) = st.mcp_servers.job.take().and_then(|job| job.take()) {
-            st.mcp_servers.servers = Some(servers);
-            st.mcp_servers.always = always;
+        if let Some(found) = st.mcp_servers.job.take().and_then(|job| job.take()) {
+            st.mcp_servers.servers = Some(found.servers);
+            st.mcp_servers.always = found.always;
+            st.mcp_servers.backups = found.backups;
         }
         if std::mem::take(&mut st.mcp_servers.again) {
             load(st);
@@ -177,6 +210,26 @@ fn slugs(st: &AppState, names: &[String]) -> Vec<String> {
     st.config.accounts.iter().filter(|a| names.contains(&a.name)).map(|a| a.slug.clone()).collect()
 }
 
+/// The names of the accounts with these slugs, for messages.
+fn names(st: &AppState, slugs: &[String]) -> String {
+    let names: Vec<&str> =
+        st.config.accounts.iter().filter(|a| slugs.contains(&a.slug)).map(|a| a.name.as_str()).collect();
+    names.join(", ")
+}
+
+/// The accounts a user server could be added to: (kept in sync, kept separate), by slug.
+fn missing(st: &AppState, server: &Server) -> (Vec<String>, Vec<String>) {
+    let share = &st.config.settings_share;
+    let (separate, shared): (Vec<&Account>, Vec<&Account>) = st
+        .config
+        .accounts
+        .iter()
+        .filter(|a| !server.accounts.contains(&a.name))
+        .partition(|a| share.is_separate(&a.slug));
+    let slugs = |v: Vec<&Account>| v.into_iter().map(|a| a.slug.clone()).collect();
+    (slugs(shared), slugs(separate))
+}
+
 /// The rows and what each button does, in the order shown.
 fn build(st: &AppState) -> (Vec<Row>, Vec<Op>) {
     let r = &st.mcp_servers;
@@ -190,6 +243,14 @@ fn build(st: &AppState) -> (Vec<Row>, Vec<Op>) {
     let note = r.notice.clone().unwrap_or_else(|| "Changes run claude mcp for each account.".into());
     rows.push(Row::choice(INFO, "Read from files", &["Changed with claude mcp"], 0).help(note));
     let mut next = INFO + 1;
+    for (i, b) in r.backups.iter().enumerate().take(20) {
+        if busy {
+            break;
+        }
+        let account = st.config.accounts.iter().find(|a| a.slug == b.account).map_or(b.account.as_str(), |a| &a.name);
+        let id = action(&mut ops, Op::Restore(i));
+        rows.push(Row::action(id, format!("{} in {account}: a change did not finish", b.name), "Restore"));
+    }
     let Some(servers) = &r.servers else {
         rows.push(Row::choice(next, "Servers", &["Reading…"], 0));
         return (rows, ops);
@@ -202,7 +263,6 @@ fn build(st: &AppState) -> (Vec<Row>, Vec<Op>) {
         let id = action(&mut ops, Op::Check);
         rows.push(Row::action(id, "Connection state (starts each server once)", label));
     }
-    let everyone: Vec<&str> = st.config.accounts.iter().map(|a| a.name.as_str()).collect();
     for (i, server) in servers.iter().enumerate().take((LAST - INFO - 3) as usize) {
         let accounts = if server.accounts.is_empty() { "every account".to_owned() } else { server.accounts.join(", ") };
         let value = match &server.target {
@@ -230,10 +290,23 @@ fn build(st: &AppState) -> (Vec<Row>, Vec<Op>) {
             None => "Claude Code's default",
         };
         let id = action(&mut ops, Op::AlwaysLoad(i));
-        rows.push(Row::action(id, format!("{} › Load its tools: {shown}", server.name), "Change"));
-        if server.scope == Scope::User && everyone.iter().any(|n| !server.accounts.iter().any(|a| a == n)) {
-            let id = action(&mut ops, Op::AddToAll(i));
-            rows.push(Row::action(id, format!("{} › Add to every account", server.name), "Add"));
+        rows.push(Row::action(id, format!("{} › Load its tools: {shown}", server.name), "Change\u{2026}"));
+        if server.scope == Scope::User {
+            let (shared, separate) = missing(st, server);
+            if !shared.is_empty() {
+                let id = action(&mut ops, Op::AddToAll { server: i, separate: false });
+                let label =
+                    if separate.is_empty() { "Add to every account" } else { "Add to accounts not kept separate" };
+                rows.push(Row::action(id, format!("{} › {label}", server.name), "Add\u{2026}"));
+            }
+            if !separate.is_empty() {
+                let id = action(&mut ops, Op::AddToAll { server: i, separate: true });
+                rows.push(Row::action(
+                    id,
+                    format!("{} › Add to every account, separate ones too", server.name),
+                    "Add\u{2026}",
+                ));
+            }
         }
         for account in &server.accounts {
             let id = action(&mut ops, Op::Remove { server: i, accounts: slugs(st, std::slice::from_ref(account)) });
@@ -255,109 +328,139 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     build(st).0
 }
 
-/// A button on the page.
+fn confirm(st: &mut AppState, title: String, text: String, ok: &str, plan: Plan) {
+    st.dialog = Some(Dialog::Confirm { title, text, ok: ok.into(), then: Pending::Mcp(plan) });
+}
+
+/// A button on the page: a check runs, a restore runs, every change asks first.
 pub(super) fn apply(st: &mut AppState, id: u32) {
     let ops = build(st).1;
     let Some(op) = id.checked_sub(ACTION).and_then(|i| ops.get(i as usize)).cloned() else { return };
     let Some(servers) = st.mcp_servers.servers.clone() else { return };
     match op {
         Op::Check => check(st),
-        Op::Remove { server, accounts } => {
-            let Some(s) = servers.get(server) else { return };
-            let names: Vec<String> =
-                st.config.accounts.iter().filter(|a| accounts.contains(&a.slug)).map(|a| a.name.clone()).collect();
-            st.dialog = Some(Dialog::Confirm {
-                title: format!("Remove {}?", s.name),
-                text: format!(
-                    "Runs claude mcp remove for {} ({}) as {}. New sessions there no longer get its \
-                     tools; running ones keep them until they restart.",
-                    s.name,
-                    s.scope.label(),
-                    names.join(", ")
-                ),
-                ok: "Remove".into(),
-                then: Pending::McpRemove { name: s.name.clone(), scope: s.scope.clone(), accounts },
+        Op::Restore(i) => {
+            let Some(backup) = st.mcp_servers.backups.get(i).cloned() else { return };
+            change(st, move |_, accounts, run| {
+                let account =
+                    accounts.iter().find(|a| a.slug == backup.account).ok_or("That account is no longer in Switch.")?;
+                mcp_edit::restore(run, account, &backup)?;
+                Ok(format!("{} put back in {}.", backup.name, account.name))
             });
         }
-        Op::AddToAll(server) => {
-            let Some(s) = servers.get(server).cloned() else { return };
-            let missing: Vec<String> =
-                st.config.accounts.iter().filter(|a| !s.accounts.contains(&a.name)).map(|a| a.slug.clone()).collect();
-            let from = slugs(st, &s.accounts[..1.min(s.accounts.len())]);
-            change(
-                st,
-                Box::new(move |roots, accounts| {
-                    let source =
-                        accounts.iter().find(|a| from.contains(&a.slug)).ok_or("The server's account is gone.")?;
-                    let json = mcp_edit::server_json(roots, source, &s.name, &s.scope)
-                        .ok_or_else(|| format!("{} was not found in {}'s settings.", s.name, source.name))?;
-                    let calls: Vec<Call> = accounts
-                        .iter()
-                        .filter(|a| missing.contains(&a.slug))
-                        .map(|a| mcp_edit::add_json(a, &s.name, &json, &Scope::User))
-                        .collect();
-                    run_each(&calls)?;
-                    Ok(format!("{} added to every account.", s.name))
-                }),
+        Op::Remove { server, accounts } => {
+            let Some(s) = servers.get(server) else { return };
+            let text = format!(
+                "Runs claude mcp remove for {} ({}) as {}. New sessions there no longer get its tools; \
+                 running ones keep them until they restart.",
+                s.name,
+                s.scope.label(),
+                names(st, &accounts)
             );
+            let plan = Plan::Remove { name: s.name.clone(), scope: s.scope.clone(), accounts };
+            confirm(st, format!("Remove {}?", s.name), text, "Remove", plan);
+        }
+        Op::AddToAll { server, separate } => {
+            let Some(s) = servers.get(server) else { return };
+            let (mut to, kept) = missing(st, s);
+            if separate {
+                to.extend(kept.iter().cloned());
+            }
+            let Some(from) = slugs(st, &s.accounts).into_iter().next() else { return };
+            let mut text = format!(
+                "Copies {} from {} to {} with claude mcp add-json.",
+                s.name,
+                names(st, std::slice::from_ref(&from)),
+                names(st, &to)
+            );
+            if !separate && !kept.is_empty() {
+                text.push_str(&format!(" Kept separate, so left out: {}.", names(st, &kept)));
+            }
+            confirm(st, format!("Add {}?", s.name), text, "Add", Plan::AddToAll { name: s.name.clone(), from, to });
         }
         Op::AlwaysLoad(server) => {
-            let Some(s) = servers.get(server).cloned() else { return };
+            let Some(s) = servers.get(server) else { return };
             // Claude Code's default, then when needed, then always, then the default again.
-            let next = match st.mcp_servers.always.get(server).copied().flatten() {
+            let to = match st.mcp_servers.always.get(server).copied().flatten() {
                 None => Some(false),
                 Some(false) => Some(true),
                 Some(true) => None,
             };
-            let on = slugs(st, &s.accounts);
-            change(
-                st,
-                Box::new(move |roots, accounts| {
-                    for a in accounts.iter().filter(|a| on.contains(&a.slug)) {
-                        let json = mcp_edit::server_json(roots, a, &s.name, &s.scope)
-                            .ok_or_else(|| format!("{} was not found in {}'s settings.", s.name, a.name))?;
-                        if mcp_edit::always_load(&json) == next {
-                            continue;
-                        }
-                        let steps = mcp_edit::set_always_load(a, &s.name, &s.scope, &json, next);
-                        mcp_edit::run_steps(&program(), &steps, LIMIT).map_err(|e| format!("{}: {e}", a.name))?;
-                    }
-                    Ok(format!("{}: how its tools load was changed.", s.name))
-                }),
+            let word = match to {
+                None => "Claude Code's default",
+                Some(false) => "only when needed (tool search)",
+                Some(true) => "always",
+            };
+            let accounts = slugs(st, &s.accounts);
+            let text = format!(
+                "{}'s tools then load {word}, for {}. Each account gets the changed server under a temporary \
+                 name first, then under its own; a copy is kept in Switch's data folder until it is done.",
+                s.name,
+                names(st, &accounts)
             );
+            let plan = Plan::AlwaysLoad { name: s.name.clone(), scope: s.scope.clone(), accounts, to };
+            confirm(st, format!("Change how {} loads?", s.name), text, "Change", plan);
         }
     }
 }
 
-/// After the confirm: removes the server from those accounts.
-pub(crate) fn remove(st: &mut AppState, name: String, scope: Scope, slugs: Vec<String>) {
-    change(
-        st,
-        Box::new(move |_, accounts| {
-            let calls: Vec<Call> = accounts
-                .iter()
-                .filter(|a| slugs.contains(&a.slug))
-                .map(|a| mcp_edit::remove(a, &name, &scope))
-                .collect();
-            run_each(&calls)?;
-            Ok(format!("{name} removed."))
-        }),
-    );
-}
-
-fn program() -> PathBuf {
-    PathBuf::from("claude")
-}
-
-fn run_each(calls: &[Call]) -> Result<(), String> {
-    for call in calls {
-        mcp_edit::run(&program(), call, LIMIT)?;
+/// Runs `f` for each account in `slugs`, in order. When one fails, the error names it and the
+/// accounts already done.
+fn each(
+    accounts: &[Account],
+    slugs: &[String],
+    mut f: impl FnMut(&Account) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut done: Vec<&str> = Vec::new();
+    for a in accounts.iter().filter(|a| slugs.contains(&a.slug)) {
+        if let Err(e) = f(a) {
+            let e = if e.starts_with(&format!("{}:", a.name)) { e } else { format!("{}: {e}", a.name) };
+            return Err(if done.is_empty() {
+                format!("{e} Nothing else was changed.")
+            } else {
+                format!("{e} Done before it stopped: {}.", done.join(", "))
+            });
+        }
+        done.push(&a.name);
     }
     Ok(())
 }
 
-/// Runs a change on a worker thread; the demo and tests change nothing.
-fn change(st: &mut AppState, work: Work) {
+/// After the confirm: runs the change.
+pub(crate) fn run_plan(st: &mut AppState, plan: Plan) {
+    match plan {
+        Plan::Remove { name, scope, accounts: on } => change(st, move |_, accounts, run| {
+            each(accounts, &on, |a| run(&mcp_edit::remove(a, &name, &scope)).map(|_| ()))?;
+            Ok(format!("{name} removed."))
+        }),
+        Plan::AddToAll { name, from, to } => change(st, move |roots, accounts, run| {
+            let source = accounts.iter().find(|a| a.slug == from).ok_or("The server's account is gone.")?;
+            let json = mcp_edit::server_json(roots, source, &name, &Scope::User)
+                .ok_or_else(|| format!("{}: {name} was not found in its settings.", source.name))?;
+            each(accounts, &to, |a| run(&mcp_edit::add_json(a, &name, &json, &Scope::User)).map(|_| ()))?;
+            Ok(format!("{name} added."))
+        }),
+        Plan::AlwaysLoad { name, scope, accounts: on, to } => change(st, move |roots, accounts, run| {
+            let dir = mcp_edit::backup_dir(roots);
+            each(accounts, &on, |a| {
+                let old = mcp_edit::server_json(roots, a, &name, &scope)
+                    .ok_or_else(|| format!("{name} was not found in its settings."))?;
+                if mcp_edit::always_load(&old) == to {
+                    return Ok(());
+                }
+                let new = mcp_edit::with_always_load(&old, to);
+                mcp_edit::replace_server(run, &dir, a, &name, &scope, &old, &new)
+            })?;
+            Ok(format!("{name}: how its tools load was changed."))
+        }),
+    }
+}
+
+/// Runs a change on a worker thread with Claude Code's `claude`; the demo and tests change nothing.
+fn change(
+    st: &mut AppState,
+    work: impl FnOnce(&Roots, &[Account], &mut mcp_edit::Runner<'_>) -> Result<String, String> + Send + 'static,
+) {
     let Some(roots) = st.source.roots().cloned().filter(|_| !cfg!(test)) else {
         st.mcp_servers.notice = Some("The demo changes nothing.".into());
         refresh(st);
@@ -367,7 +470,11 @@ fn change(st: &mut AppState, work: Work) {
         return;
     }
     let accounts = st.config.accounts.clone();
-    match Job::start(st.wake_fn(), move |_, _| work(&roots, &accounts)) {
+    let job = Job::start(st.wake_fn(), move |_, _| {
+        let program = PathBuf::from("claude");
+        work(&roots, &accounts, &mut |call| mcp_edit::run(&program, call, LIMIT))
+    });
+    match job {
         Ok(job) => {
             st.mcp_servers.change = Some(job);
             st.mcp_servers.notice = Some("Changing\u{2026}".into());
@@ -393,10 +500,11 @@ fn check(st: &mut AppState) {
     }
     let accounts = st.config.accounts.clone();
     let job = Job::start(st.wake_fn(), move |_, _| {
+        let program = PathBuf::from("claude");
         accounts
             .iter()
             .map(|a| {
-                let states = mcp_edit::run(&program(), &mcp_edit::list(a), LIMIT)
+                let states = mcp_edit::run(&program, &mcp_edit::list(a), LIMIT)
                     .map(|out| mcp_edit::parse_list(&out))
                     .unwrap_or_default();
                 (a.name.clone(), states)
@@ -452,6 +560,13 @@ mod tests {
             .unwrap()
     }
 
+    fn plan_of(st: &mut AppState) -> (String, Plan) {
+        let Some(Dialog::Confirm { then: Pending::Mcp(plan), text, .. }) = st.dialog.take() else {
+            panic!("a confirm")
+        };
+        (text, plan)
+    }
+
     #[test]
     fn each_user_or_local_server_has_its_buttons_and_check_fills_in_states() {
         let mut st = demo_state();
@@ -459,7 +574,7 @@ mod tests {
         assert_eq!(ops[0], Op::Check);
         assert!(ops.contains(&Op::AlwaysLoad(0)) && ops.contains(&Op::AlwaysLoad(1)));
         assert!(ops.contains(&Op::Remove { server: 0, accounts: slugs(&st, &["Main".into(), "Work".into()]) }));
-        assert!(!ops.iter().any(|o| matches!(o, Op::AddToAll(1))), "a local server is not copied");
+        assert!(!ops.iter().any(|o| matches!(o, Op::AddToAll { server: 1, .. })), "a local server is not copied");
         let labels = labels(&st);
         assert!(labels.iter().any(|l| l == "files › Remove from every account"), "{labels:?}");
         assert!(labels.iter().any(|l| l == "files › Load its tools: Claude Code's default"), "{labels:?}");
@@ -470,24 +585,75 @@ mod tests {
     }
 
     #[test]
-    fn remove_asks_first_and_names_the_accounts_and_the_demo_changes_nothing() {
+    fn every_change_asks_first_and_the_demo_changes_nothing() {
         let mut st = demo_state();
         let ops = build(&st).1;
         let at =
             ops.iter().position(|o| matches!(o, Op::Remove { server: 0, accounts } if accounts.len() == 2)).unwrap();
         apply(&mut st, ACTION + at as u32);
-        let Some(Dialog::Confirm { then: Pending::McpRemove { name, scope, accounts }, text, .. }) = st.dialog.take()
-        else {
-            panic!("a confirm")
-        };
-        assert_eq!((name.as_str(), &scope, accounts.len()), ("files", &Scope::User, 2));
+        let (text, plan) = plan_of(&mut st);
         assert!(text.contains("Main") && text.contains("Work"), "{text}");
-        assert!(
-            !Pending::McpRemove { name: name.clone(), scope: scope.clone(), accounts: accounts.clone() }
-                .ok_is_primary()
-        );
-        remove(&mut st, name, scope, accounts);
+        let Plan::Remove { ref name, ref scope, ref accounts } = plan else { panic!("{plan:?}") };
+        assert_eq!((name.as_str(), scope, accounts.len()), ("files", &Scope::User, 2));
+        assert!(!Pending::Mcp(plan.clone()).ok_is_primary());
+        let at = ops.iter().position(|o| *o == Op::AlwaysLoad(0)).unwrap();
+        apply(&mut st, ACTION + at as u32);
+        let (text, always) = plan_of(&mut st);
+        assert!(text.contains("temporary name") && text.contains("copy"), "{text}");
+        assert!(matches!(always, Plan::AlwaysLoad { to: Some(false), .. }), "{always:?}");
+        run_plan(&mut st, plan);
         assert_eq!(st.mcp_servers.notice.as_deref(), Some("The demo changes nothing."));
-        assert!(st.mcp_servers.change.is_none());
+        assert!(!st.mcp_servers.changing());
+    }
+
+    #[test]
+    fn add_to_every_account_leaves_separate_accounts_out_unless_chosen() {
+        let mut st = demo_state();
+        let added = claude_switch_core::Account {
+            slug: "side".into(),
+            name: "Side".into(),
+            color: [1, 2, 3],
+            primary: false,
+            cli_dir: "C:/side/cli".into(),
+            desktop_dir: "C:/side/desktop".into(),
+        };
+        st.config.accounts.push(added.clone());
+        let mut other = added;
+        other.slug = "spare".into();
+        other.name = "Spare".into();
+        st.config.accounts.push(other);
+        st.config.settings_share.separate.push("side".into());
+        let ops = build(&st).1;
+        let shared = ops.iter().position(|o| *o == Op::AddToAll { server: 0, separate: false }).unwrap();
+        let all = ops.iter().position(|o| *o == Op::AddToAll { server: 0, separate: true }).unwrap();
+        apply(&mut st, ACTION + shared as u32);
+        let (text, plan) = plan_of(&mut st);
+        assert!(text.contains("left out: Side"), "{text}");
+        assert_eq!(plan, Plan::AddToAll { name: "files".into(), from: "main".into(), to: vec!["spare".into()] });
+        apply(&mut st, ACTION + all as u32);
+        let (_, plan) = plan_of(&mut st);
+        let Plan::AddToAll { to, .. } = plan else { panic!() };
+        assert_eq!(to, ["spare", "side"]);
+    }
+
+    #[test]
+    fn a_change_that_stops_halfway_names_the_account_and_what_was_done() {
+        let accounts: Vec<Account> = ["a", "b", "c"]
+            .iter()
+            .map(|s| Account {
+                slug: (*s).into(),
+                name: s.to_uppercase(),
+                color: [0, 0, 0],
+                primary: false,
+                cli_dir: PathBuf::from(s),
+                desktop_dir: PathBuf::from(s),
+            })
+            .collect();
+        let all: Vec<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
+        let e = each(&accounts, &all, |a| if a.slug == "c" { Err("it failed".into()) } else { Ok(()) }).unwrap_err();
+        assert_eq!(e, "C: it failed Done before it stopped: A, B.");
+        let e = each(&accounts, &all, |_| Err("A: no".into())).unwrap_err();
+        assert_eq!(e, "A: no Nothing else was changed.");
+        assert!(each(&accounts, &all, |_| Ok(())).is_ok());
     }
 }

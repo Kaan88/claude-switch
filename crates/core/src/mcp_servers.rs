@@ -98,13 +98,23 @@ fn describe(server: &Value) -> (String, Option<String>) {
 }
 
 /// The host (and port) of an address: no scheme, user, password, path, query or fragment. The
-/// user part ends at the last `@` before the path, query or fragment that can follow it, and a
-/// password may hold a `/`, so the last `@` of the address before any `?` or `#` is taken first.
+/// authority ends at the first `/`, and only it can hold a user part (an `@` later in the path
+/// is the path's). One exception keeps a password safe: a `user:pass` before the first `/` whose
+/// part after `:` is not a port, with an `@` further on, is a password holding a `/`, and the
+/// host follows that `@`.
 fn host(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let before_query = rest.split(['?', '#']).next()?;
-    let after_user = before_query.rsplit_once('@').map_or(before_query, |(_, h)| h);
-    let authority = after_user.split('/').next()?;
+    let first = before_query.split('/').next()?;
+    let password_with_slash = !first.contains('@')
+        && !first.starts_with('[')
+        && first.split_once(':').is_some_and(|(_, after)| !after.bytes().all(|b| b.is_ascii_digit()))
+        && before_query.contains('@');
+    let authority = if password_with_slash {
+        before_query.split_once('@').map_or(first, |(_, h)| h).split('/').next()?
+    } else {
+        first.rsplit_once('@').map_or(first, |(_, h)| h)
+    };
     let host: String =
         authority.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')).collect();
     (!host.is_empty()).then_some(host)
@@ -244,6 +254,16 @@ mod tests {
             ]
         );
         assert!(!format!("{servers:?}").contains("SECRET"), "no argument, env, header, user or query is read");
+    }
+
+    #[test]
+    fn an_at_sign_in_the_path_is_not_a_user_part() {
+        assert_eq!(host("https://example.com/@scope/pkg").as_deref(), Some("example.com"));
+        assert_eq!(host("https://u:p@example.com:8443/a@b").as_deref(), Some("example.com:8443"));
+        assert_eq!(host("https://example.com:8080/x@evil.test").as_deref(), Some("example.com:8080"));
+        // A password holding a slash still never shows.
+        assert_eq!(host("https://user:pa/secret@slash.example.com/p@q").as_deref(), Some("slash.example.com"));
+        assert_eq!(host("http://[::1]:3000/@x").as_deref(), Some("[::1]:3000"));
     }
 
     #[test]

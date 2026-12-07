@@ -972,7 +972,9 @@ fn claude_ai_connectors_that_are_not_connected_are_said_and_unsaid_once_each() {
     let init = |servers: &str| {
         parse(&format!(r#"{{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{servers}]}}"#))
     };
-    let has = |events: &[Event], missing: bool| events.contains(&Event::Connectors { missing });
+    let has = |events: &[Event], missing: bool| {
+        events.iter().any(|e| matches!(e, Event::Connectors { missing: m, .. } if *m == missing))
+    };
     let pending = r#"{"name":"claude.ai Artifacts","status":"pending"},{"name":"local","status":"failed"}"#;
     assert!(has(&s.feed(init(pending), t0()), true));
     assert!(s.connectors_missing);
@@ -981,4 +983,13 @@ fn claude_ai_connectors_that_are_not_connected_are_said_and_unsaid_once_each() {
     // Another server failing, or none listed, says nothing of connectors.
     assert!(!connectors_missing(&[("local".into(), "failed".into())]));
     assert!(!connectors_missing(&[]));
+    let one = |status: &str| {
+        connectors_state(&[("claude.ai Gmail".into(), status.into()), ("local".into(), "failed".into())])
+    };
+    assert_eq!(one("pending"), ConnectorState::Connecting);
+    assert_eq!(one("needs-auth"), ConnectorState::SignIn);
+    assert_eq!(one("failed"), ConnectorState::Failed);
+    assert_eq!(one("connected"), ConnectorState::Fine);
+    // A change of reason is said again.
+    assert!(has(&s.feed(init(r#"{"name":"claude.ai Artifacts","status":"needs-auth"}"#), t0()), true));
 }

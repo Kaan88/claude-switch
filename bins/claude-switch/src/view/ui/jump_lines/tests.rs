@@ -191,3 +191,24 @@ fn a_wanted_page_is_forgotten_when_the_session_changes() {
     v.draw(&mut m, (-1.0, -1.0));
     assert!(v.ui.jump.wanted.is_none());
 }
+
+#[test]
+fn with_many_marks_each_point_is_in_one_box_so_tooltip_and_click_agree() {
+    for n in [3usize, 116, 400] {
+        let ys = place(&vec![0.5; n], 0.0, 600.0, GAP);
+        let boxes = shares(&ys, 0.0, 8.0);
+        let mut y = -GAP;
+        while y < 600.0 + GAP {
+            let under: Vec<usize> = (0..n).filter(|&i| boxes[i].contains(4.0, y)).collect();
+            assert!(under.len() <= 1, "{n} marks: {y} is under {under:?}");
+            // The first box found (the tooltip) is the last pushed that holds it (a click).
+            let first = boxes.iter().position(|b| b.contains(4.0, y));
+            let last = boxes.iter().rposition(|b| b.contains(4.0, y));
+            assert_eq!(first, last);
+            y += 0.05;
+        }
+        for (i, b) in boxes.iter().enumerate() {
+            assert!(b.contains(4.0, ys[i]), "a mark's own line is in its box");
+        }
+    }
+}
