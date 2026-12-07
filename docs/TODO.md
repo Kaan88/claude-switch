@@ -187,7 +187,7 @@ detects "owner GONE" but does not close the job by itself.
   update restart in the running app.
 - **Two tabs on one session: the in-place target and the source's card** (review of the progress card,
   2026-12-04; done 2026-12-07 on `fix/handover-safety`): a handover continues in the tab it was asked
-  from when that tab can take it (`in_place_target_from`: the dialog's `source_tab`, and for a request
+  from when that tab can take it (`in_place_target` with a source tab: the dialog's `source_tab`, and for a request
   through the pipe the tab holding the session's card, else the shown tab), and wherever it continues
   the card with its checks and percent moves there, with no hidden copy left in the other tab
   (`begin_in_place`). Deletes unchanged: the original still goes only after the tab follows the new

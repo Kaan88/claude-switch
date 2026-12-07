@@ -378,14 +378,10 @@ impl crate::tabs::Tab {
 impl AppState {
     /// The tab a handover of `session` continues in: one that runs it (verified), with the
     /// Chat view's pane, as `account` when one is named; none when Settings say "A new tab".
-    pub fn in_place_target(&self, session: &str, account: Option<&str>) -> Option<u64> {
-        self.in_place_target_from(session, account, None)
-    }
-
-    /// As [`Self::in_place_target`], but `source` (the tab the handover was asked from) first
-    /// when it can take it: with two tabs on one session the handover then continues where its
-    /// card and checks are, not in whichever tab comes first.
-    pub fn in_place_target_from(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
+    /// `source` (the tab the handover was asked from) comes first when it can take it: with two
+    /// tabs on one session the handover then continues where its card and checks are, not in
+    /// whichever tab comes first.
+    pub fn in_place_target(&self, session: &str, account: Option<&str>, source: Option<u64>) -> Option<u64> {
         if self.config.compact.new_tab {
             return None;
         }
@@ -1300,10 +1296,10 @@ Third.",
         let mut st = AppState::new(Source::Demo, Some(false), Default::default());
         let new = NewTab { label: "t".into(), color: [0; 3], session: Some("s".into()), account: Some("main".into()) };
         let tab = st.tabs.open(new, Term::empty((8, 4)));
-        assert_eq!(st.in_place_target("s", None), None, "no Chat pane, not running");
+        assert_eq!(st.in_place_target("s", None, None), None, "no Chat pane, not running");
         let _ = tab;
         st.config.compact.new_tab = true;
-        assert_eq!(st.in_place_target("s", Some("main")), None);
+        assert_eq!(st.in_place_target("s", Some("main"), None), None);
     }
 
     /// Two tabs on one session (review of the progress card, 2026-12-04): the handover continues in
@@ -1336,10 +1332,10 @@ Third.",
         };
         let first = open(&mut st);
         let source = open(&mut st);
-        assert_eq!(st.in_place_target(&session.id, None), Some(first), "without a source: the first tab");
-        assert_eq!(st.in_place_target_from(&session.id, None, Some(source)), Some(source));
+        assert_eq!(st.in_place_target(&session.id, None, None), Some(first), "without a source: the first tab");
+        assert_eq!(st.in_place_target(&session.id, None, Some(source)), Some(source));
         // A source that cannot take it gives way to one that can.
-        assert_eq!(st.in_place_target_from(&session.id, None, Some(999)), Some(first));
+        assert_eq!(st.in_place_target(&session.id, None, Some(999)), Some(first));
 
         // The source tab holds the automatic card: its checks and percent.
         let card = |phase| {
