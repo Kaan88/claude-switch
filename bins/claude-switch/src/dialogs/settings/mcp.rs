@@ -32,6 +32,8 @@ const ACTIONS: u32 = 7400;
 const LIMIT: Duration = Duration::from_secs(90);
 
 type Listed = Vec<(String, Vec<(String, State)>)>;
+/// The servers and each one's `alwaysLoad`.
+type ReadOut = (Vec<Server>, Vec<Option<bool>>);
 type Work =
     Box<dyn FnOnce(&claude_switch_core::Roots, &[claude_switch_core::Account]) -> Result<String, String> + Send>;
 
@@ -40,7 +42,7 @@ pub(crate) struct Read {
     servers: Option<Vec<Server>>,
     /// Each server's `alwaysLoad`, by its place in `servers` (the first account's copy).
     always: Vec<Option<bool>>,
-    job: Option<Job<(Vec<Server>, Vec<Option<bool>>)>>,
+    job: Option<Job<ReadOut>>,
     again: bool,
     /// The states from the last check, by account name and server name.
     states: HashMap<(String, String), State>,

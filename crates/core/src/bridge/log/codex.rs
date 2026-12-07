@@ -231,12 +231,14 @@ fn unquote(body: &str, shell: Shell) -> Option<String> {
             }
             return chars.next().is_none().then_some(out);
         }
-        if c == '\\' && shell == Shell::Posix && quote == '"' {
-            if let Some(&next) = chars.peek().filter(|n| matches!(n, '"' | '\\' | '$' | '`')) {
-                chars.next();
-                out.push(next);
-                continue;
-            }
+        if c == '\\'
+            && shell == Shell::Posix
+            && quote == '"'
+            && let Some(&next) = chars.peek().filter(|n| matches!(n, '"' | '\\' | '$' | '`'))
+        {
+            chars.next();
+            out.push(next);
+            continue;
         }
         out.push(c);
     }
