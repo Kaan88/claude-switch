@@ -581,6 +581,10 @@ impl AppState {
                 // Chat nor saved): identified all the same, at every poll until it is, and kept in
                 // the saved tabs once its session is known. Let go when the process is gone.
                 let processes = processes.get_or_insert_with(process::Processes::current);
+                if tab.pane.is_some() && !processes.read() {
+                    // The process list could not be read: nothing is let go or identified on it.
+                    continue;
+                }
                 let expected = process::filetime(tab.term.started_ms);
                 if tab.pane.is_none() || !processes.claude_alive(own, expected, process::started) {
                     tab.end_checked = true;

@@ -549,3 +549,39 @@ fn opening_a_recorded_session_with_its_head_scanned() {
         eprintln!("{} {} {:?} found={}", run.run_id, run.name, run.end, run.found);
     }
 }
+
+#[test]
+fn a_run_with_no_end_whose_folder_stays_unwritten_for_two_minutes_has_stalled() {
+    use std::time::{Duration, SystemTime};
+    let folder = Folder::new("stall");
+    let mut reader = open(&folder, launch("t1", "w1", RUN, Some(SCRIPT), "2026-12-01T10:00:00Z"), LIVE);
+    let journal = folder.run(RUN).join("journal.jsonl");
+    let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    fs::OpenOptions::new().write(true).open(&journal).unwrap().set_modified(written).unwrap();
+    reader.poll().unwrap();
+    let at = |secs: u64| reader.workflows_at(written + Duration::from_secs(secs)).remove(0).stalled;
+    assert!(!at(0) && !at(119), "written within two minutes: running");
+    assert!(at(120) && at(3600), "quiet for two minutes: taken as over");
+    // An agent's transcript written later keeps the run live.
+    let agent = folder.run(RUN).join(format!("agent-{ENGINE}.jsonl"));
+    fs::write(&agent, RUNNING_AGENT).unwrap();
+    fs::OpenOptions::new().write(true).open(&agent).unwrap().set_modified(written + Duration::from_secs(100)).unwrap();
+    reader.poll().unwrap();
+    let at = |secs: u64| reader.workflows_at(written + Duration::from_secs(secs)).remove(0).stalled;
+    assert!(!at(200) && at(220), "the newest write in the folder counts");
+    // A run with its end is over, not stalled.
+    append(&folder.session(), &rows(vec![notice("w1", "completed", "2026-12-01T10:05:00Z")]));
+    reader.poll().unwrap();
+    let [run] = reader.workflows_at(written + Duration::from_secs(3600)).try_into().unwrap();
+    assert!(run.end.is_some() && !run.stalled);
+}
+
+#[test]
+fn a_run_whose_folder_was_never_found_is_not_stalled() {
+    let folder = Folder::new("stall-nofolder");
+    fs::write(folder.session(), rows(launch("t1", "w1", RUN, Some(SCRIPT), "2026-12-01T10:00:00Z"))).unwrap();
+    let reader = Reader::open(folder.session(), 1024 * 1024).unwrap();
+    let far = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+    let [run] = reader.workflows_at(far).try_into().unwrap();
+    assert!(!run.found && !run.stalled);
+}

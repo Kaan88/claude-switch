@@ -30,7 +30,19 @@ struct Process {
     image: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: this many of the next snapshots fail.
+    pub(crate) static SNAPSHOT_FAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Processes {
+    /// Whether the list was read: a system always runs processes, so an empty one is a snapshot
+    /// that failed, which says nothing about any process.
+    pub fn read(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     pub fn wraps(&self, parent: u32, pid: u32) -> bool {
         self.0.iter().any(|p| p.pid == parent && p.image.eq_ignore_ascii_case("cmd.exe"))
             && self.0.iter().any(|p| {
@@ -95,8 +107,20 @@ impl Processes {
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
         };
 
-        // SAFETY: TH32CS_SNAPPROCESS ignores the second argument and returns a snapshot handle.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        #[cfg(test)]
+        if SNAPSHOT_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
+            return Self::default();
+        }
+        // The snapshot can fail while processes start and end under it (ERROR_BAD_LENGTH, "retry
+        // until it succeeds"): a few tries before the list is given up as unread.
+        let mut snapshot = INVALID_HANDLE_VALUE;
+        for _ in 0..5 {
+            // SAFETY: TH32CS_SNAPPROCESS ignores the second argument and returns a snapshot handle.
+            snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snapshot != INVALID_HANDLE_VALUE {
+                break;
+            }
+        }
         if snapshot == INVALID_HANDLE_VALUE {
             return Self::default();
         }

@@ -1029,11 +1029,21 @@ impl AppState {
 
     #[cfg(test)]
     pub(super) fn advance_submission(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
-        Self::advance_submission_in_tab(tab, now, may_write, may_write)
+        Self::advance_submission_in_tab(tab, now, may_write, may_write, None)
     }
 
-    pub(super) fn advance_submission_in_tab(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
+    /// `decided`: the gate's decision the tick just made, at `now`, with nothing changed since. The
+    /// steps reuse it until one of them changes something, and then decide afresh.
+    pub(super) fn advance_submission_in_tab(
+        tab: &mut Tab,
+        now: Instant,
+        may_write: bool,
+        may_rename: bool,
+        decided: Option<(Gate, Option<super::Reason>)>,
+    ) -> bool {
+        tab.pane.as_mut().unwrap().chat.tick_decision = decided;
         let changed = Self::advance_submission_steps(tab, now, may_write, may_rename);
+        tab.pane.as_mut().unwrap().chat.tick_decision = None;
         settle_job_clear(tab) | changed
     }
 
@@ -1053,6 +1063,10 @@ impl AppState {
             | effort_step::advance(tab, now, may_write)
             | clear_recovery(tab, now)
             | dropped;
+        if changed {
+            // A step changed what the decision reads (a card, a key, a mode): decide afresh.
+            tab.pane.as_mut().unwrap().chat.tick_decision = None;
+        }
         if advance_image(tab, now, may_write) {
             return true;
         }

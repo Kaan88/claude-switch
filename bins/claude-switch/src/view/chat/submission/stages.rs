@@ -407,7 +407,7 @@ pub(super) fn rename_input(tab: &Tab) -> bool {
 fn confirms(tab: &Tab, now: Instant, stamp: Stamp, into_turn: bool, slash: bool) -> bool {
     let pane = tab.pane.as_ref().unwrap();
     let modes = tab.term.screen.modes();
-    let (gate, reason) = pane.chat.decision(&pane.model.chat, &tab.term, &tab.program_title, now);
+    let (gate, reason) = pane.chat.tick_decision(&pane.model.chat, &tab.term, &tab.program_title, now);
     stamp.matches(tab)
         && pane.model.error.is_none()
         && (reason.is_none() || slash && reason == Some(super::Reason::Slash))

@@ -469,6 +469,10 @@ pub struct Chat {
     /// A message or command Chat submitted: the output it was written after, and when.
     sent: Option<(u64, Instant)>,
     last_gate: Option<Gate>,
+    /// The tick's gate decision, made once by the tick (`progress_chat_tabs`) and reused by the
+    /// submission's steps of the same tick while nothing they did could change it
+    /// (`advance_submission_in_tab`); `None` outside that.
+    tick_decision: Option<(Gate, Option<Reason>)>,
     pub(crate) layout_notice: Option<(&'static str, Instant)>,
     pub(crate) mcp_warning: Option<&'static str>,
     /// The reason a stream initialize reply was refused, kept after the process ends.
@@ -907,6 +911,33 @@ impl Chat {
     }
 
     fn decision(&self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) -> (Gate, Option<Reason>) {
+        #[cfg(test)]
+        DECISIONS.with(|n| n.set(n.get() + 1));
+        self.decide(info, term, title, now)
+    }
+
+    /// [`Self::decision`], or the tick's own when it still stands (`tick_decision`). In tests the
+    /// kept one is checked against a fresh one every time.
+    fn tick_decision(
+        &self,
+        info: &ChatInfo,
+        term: &crate::term::Term,
+        title: &str,
+        now: Instant,
+    ) -> (Gate, Option<Reason>) {
+        match self.tick_decision {
+            Some(kept) => {
+                #[cfg(test)]
+                if CHECK_KEPT.with(std::cell::Cell::get) {
+                    assert_eq!(kept, self.decide(info, term, title, now), "the tick's decision went stale");
+                }
+                kept
+            }
+            None => self.decision(info, term, title, now),
+        }
+    }
+
+    fn decide(&self, info: &ChatInfo, term: &crate::term::Term, title: &str, now: Instant) -> (Gate, Option<Reason>) {
         if let Some(gate) = self.stream_gate {
             return gate;
         }
@@ -1224,4 +1255,12 @@ impl WakeNote {
             Self::Stuck => "Claude Code could not be started again in this tab (the session may be open elsewhere).",
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times the gate's decision was made on this thread.
+    pub(crate) static DECISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: check a kept tick decision against a fresh one (off only for timings).
+    pub(crate) static CHECK_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }

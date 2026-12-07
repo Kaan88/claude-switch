@@ -725,8 +725,9 @@ fn rollover_answer(pane: &crate::view::Pane) -> Option<(u64, &str)> {
     (id.offset == latest && info.ends_with(id) && !after).then_some((id.offset, text.as_str()))
 }
 
-pub(super) fn agents_running(pane: &crate::view::Pane) -> bool {
-    pane.model.agents.iter().any(|agent| pane.model.recorded_agent_status(agent).running())
+/// An agent runs or waits on its own background work (`Model::agent_holds`).
+pub(crate) fn agents_running(pane: &crate::view::Pane) -> bool {
+    pane.model.agents.iter().any(|agent| pane.model.agent_holds(agent))
 }
 
 /// Whether a launched agent or workflow still awaits its report: `Some(true)` while nothing
@@ -741,8 +742,8 @@ fn launched_open(model: &crate::view::model::Model, task: &Launched) -> Option<b
     let agent = (task.kind == LaunchKind::Agent).then(|| model.agents.iter().find(|a| a.id == task.id)).flatten();
     match agent.map(|agent| (model.recorded_agent_status(agent).state, agent)) {
         Some((State::Running, _)) => None,
-        // Waiting reads as it did before it existed: an end the wait took the place of ended the
-        // launch, and without one nothing did (watch.rs holds the notice, this gate does not).
+        // A live wait holds through `agents_running`; here an end the wait took the place of ended
+        // the launch, and without one nothing did.
         Some((State::Waiting, agent)) => Some(agent.held_end.is_none()),
         Some((State::Finished | State::Stopped, _)) => Some(false),
         Some((State::Unknown, _)) | None => Some(true),
@@ -893,7 +894,7 @@ pub(crate) fn background_hold(pane: &crate::view::Pane) -> Option<&'static str> 
 pub(crate) fn backgrounded_hold(pane: &crate::view::Pane) -> Option<&'static str> {
     let model = &pane.model;
     let backgrounded = |id: &str| model.launched.iter().any(|t| t.kind == LaunchKind::Agent && t.id == id);
-    if model.agents.iter().any(|agent| backgrounded(&agent.id) && model.recorded_agent_status(agent).running()) {
+    if model.agents.iter().any(|agent| backgrounded(&agent.id) && model.agent_holds(agent)) {
         return Some("a subagent runs");
     }
     if live_shells(pane).next().is_some() {

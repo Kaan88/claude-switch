@@ -1555,9 +1555,22 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
     let first = said(&mut app);
     assert!(first.contains("not known yet") && !first.contains("is kept"), "{first}");
     assert!(rows(&app.tabs, true).is_empty(), "not saved without its session");
-    // Its record comes at a later poll.
+    // A process list that could not be read lets nothing go and identifies nothing.
     app.running = vec![record(B, pid + 4), record(A, pid)];
+    crate::resume_tabs::process::SNAPSHOT_FAILS.with(|n| n.set(1));
     app.identify_tabs();
+    let t = app.tabs.get(tab).unwrap();
+    assert_eq!((t.lost, t.resume_id.as_deref()), (Some(pid), None), "kept as it was");
+    assert!(app.info.is_none());
+    // Its record comes at a later poll: waited for (the record and the process are read anew at
+    // each poll), never a fixed time.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.tabs.get(tab).unwrap().resume_id.is_none() && Instant::now() < deadline {
+        app.identify_tabs();
+        if app.tabs.get(tab).unwrap().resume_id.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     assert_eq!(app.tabs.get(tab).unwrap().resume_id.as_deref(), Some(A));
     assert!(said(&mut app).contains("is kept in the saved tabs"));
     assert_eq!(rows(&app.tabs, true).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [A]);

@@ -82,6 +82,11 @@ impl Reader {
     /// The session's workflow runs: running ones first, then the newest first. Each is one row;
     /// its agents are listed in it and nowhere else.
     pub fn workflows(&self) -> Vec<WorkflowRun> {
+        self.workflows_at(std::time::SystemTime::now())
+    }
+
+    /// [`Self::workflows`] as of `now`, which decides whether a run has stalled.
+    pub fn workflows_at(&self, now: std::time::SystemTime) -> Vec<WorkflowRun> {
         let mut runs: Vec<WorkflowRun> = self
             .workflow_launches()
             .into_iter()
@@ -109,6 +114,7 @@ impl Reader {
                     }),
                     resumed: launches > 1,
                     found: follow.is_some_and(Follow::found),
+                    stalled: task.end.is_none() && follow.is_some_and(|f| f.stalled(now)),
                     phases: follow.map(|f| f.phases(task.end.is_some())).unwrap_or_default(),
                 }
             })
