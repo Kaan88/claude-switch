@@ -373,6 +373,12 @@ fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String
     }
     let claude = tab.pane.is_some() && tab.panes.extra.is_empty() && tab.opencode.is_none();
     if claude {
+        // A new tab with nothing sent yet has no transcript, so nothing of its can be lost: it
+        // does not hold the restart ("the transcript is not read" would, for ever; review 3).
+        let written = tab.pane.as_ref().and_then(|p| p.verified_transcript()).is_some_and(std::path::Path::is_file);
+        if !written {
+            return None;
+        }
         let why = crate::view::chat::goal::unrest_for_memory(tab, now, false)?;
         return Some(format!("Tab \"{}\": {why}. {WHEN_DONE}", tab.title()));
     }
@@ -792,6 +798,18 @@ mod tests {
         let tab = state.tabs.open(new, crate::term::Term::empty((8, 4)));
         assert!(tab_working(state.tabs.get(tab).unwrap(), std::time::Instant::now()).is_none(), "nothing runs in it");
         assert_eq!(state.restart_busy(), None);
+        // A new Claude tab with nothing sent yet (no transcript) holds nothing (review 3).
+        let dir = crate::testing::Scratch::created("restart-new-tab");
+        let pane =
+            state.new_session_pane(crate::view::model::Source::File(dir.join("unwritten.jsonl")), dir.to_path_buf());
+        let mut term = crate::term::Term::empty((80, 24));
+        term.program = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let new =
+            crate::tabs::NewTab { label: "new".into(), color: [0; 3], session: None, account: Some("main".into()) };
+        let tab = state.tabs.open(new, term);
+        state.tabs.get_mut(tab).unwrap().pane = Some(pane);
+        assert!(state.tabs.get(tab).unwrap().any_running(), "its Claude Code runs");
+        assert_eq!(state.restart_busy(), None, "nothing sent: nothing to lose");
     }
 
     #[test]

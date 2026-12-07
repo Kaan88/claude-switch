@@ -111,6 +111,15 @@ pub fn temporary_name(name: &str) -> String {
     format!("{name}-switch-change")
 }
 
+/// The first of [`temporary_name`], `-switch-change-2`, `-3`, ... that `taken` says is free, so
+/// a change never overwrites a server that happens to have that name (a leftover of an earlier
+/// change, say). `None` when none of the first hundred is free.
+pub fn free_temporary_name(name: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    std::iter::once(temporary_name(name))
+        .chain((2..=100).map(|n| format!("{}-{n}", temporary_name(name))))
+        .find(|candidate| !taken(candidate))
+}
+
 /// A copy of a server's entry, kept in Switch's data folder while a change runs, so a change
 /// that stops halfway (an error, a closed window, a crash) can be put back from Settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +198,7 @@ pub type Runner<'a> = dyn FnMut(&Call) -> Result<String, String> + 'a;
 /// under its name, and the temporary one removed. A failure at any point leaves the server as
 /// it was, or (when even that fails) the new entry under the temporary name and the copy on
 /// disk to restore from. Errors name the account and never hold the server's settings.
+#[allow(clippy::too_many_arguments)]
 pub fn replace_server(
     run: &mut Runner<'_>,
     dir: &Path,
@@ -197,13 +207,15 @@ pub fn replace_server(
     scope: &Scope,
     old: &Value,
     new: &Value,
+    taken: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let who = &account.name;
+    let temp = free_temporary_name(name, taken)
+        .ok_or_else(|| format!("{who}: nothing was changed (no free temporary name for {name})"))?;
     let backup = save_backup(dir, account, name, scope, old)?;
     let done = |b: &Backup| {
         let _ = std::fs::remove_file(&b.path);
     };
-    let temp = temporary_name(name);
     if let Err(e) = run(&add_json(account, &temp, new, scope)) {
         done(&backup);
         return Err(format!("{who}: nothing was changed ({e})"));
@@ -229,6 +241,32 @@ pub fn replace_server(
     let removed = run(&remove(account, &temp, scope));
     done(&backup);
     removed.map(|_| ()).map_err(|e| format!("{who}: {name} was changed, but {temp} is left over ({e})"))
+}
+
+/// Puts a server back from its copy over the entry that exists under its name now, in the same
+/// safe order as a change ([`replace_server`]: the copy under a temporary name first), then
+/// deletes the copy left by the crash.
+pub fn restore_over(
+    run: &mut Runner<'_>,
+    dir: &Path,
+    account: &Account,
+    backup: &Backup,
+    current: &Value,
+    taken: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
+    // The copy is read before `replace_server` writes its own under the same file name.
+    let kept = backup.server.clone();
+    replace_server(run, dir, account, &backup.name, &backup.scope, current, &kept, taken)?;
+    let _ = std::fs::remove_file(&backup.path);
+    Ok(())
+}
+
+/// Deletes a copy a change left, without putting anything back.
+pub fn discard(backup: &Backup) -> Result<(), String> {
+    match std::fs::remove_file(&backup.path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("The copy was not deleted ({e}).")),
+        _ => Ok(()),
+    }
 }
 
 /// Puts a server back from its copy, then deletes the copy.
@@ -452,10 +490,37 @@ mod tests {
         let mut fake = Fake { calls: Vec::new(), fail: fail.to_vec() };
         let old = json!({"command": "npx", "env": {"KEY": "sk-secret"}});
         let new = with_always_load(&old, Some(true));
-        let result = replace_server(&mut |c| fake.run(c), &dir, &account(false), "files", &Scope::User, &old, &new);
+        let result =
+            replace_server(&mut |c| fake.run(c), &dir, &account(false), "files", &Scope::User, &old, &new, &|_| false);
         let left = backups(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         (fake.calls, result, left)
+    }
+
+    /// Release review 3: the temporary name is one no server has; a copy a crash left can be put
+    /// back over a server that exists under its name (in the safe order) or discarded.
+    #[test]
+    fn a_free_temporary_name_and_a_restore_over_an_existing_server() {
+        let taken = |n: &str| n == "files-switch-change" || n == "files-switch-change-2";
+        assert_eq!(free_temporary_name("files", &taken).as_deref(), Some("files-switch-change-3"));
+        assert_eq!(free_temporary_name("files", &|_| true), None);
+        let dir = std::env::temp_dir().join(format!("cs-mcp-restore-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = json!({"command": "npx", "alwaysLoad": true});
+        let backup = save_backup(&dir, &account(false), "files", &Scope::User, &kept).unwrap();
+        let mut fake = Fake { calls: Vec::new(), fail: Vec::new() };
+        let current = json!({"command": "other"});
+        restore_over(&mut |c| fake.run(c), &dir, &account(false), &backup, &current, &taken).unwrap();
+        assert_eq!(
+            fake.calls,
+            ["add-json files-switch-change-3", "remove files", "add-json files", "remove files-switch-change-3"]
+        );
+        assert!(backups(&dir).is_empty(), "the crash's copy is gone once put back");
+        let left = save_backup(&dir, &account(false), "files", &Scope::User, &kept).unwrap();
+        discard(&left).unwrap();
+        assert!(backups(&dir).is_empty());
+        discard(&left).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

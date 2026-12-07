@@ -33,6 +33,35 @@ struct Options {
     background: bool,
     /// Read from a background job: its start was logged by the command that wrote it.
     job: bool,
+    /// Who asked, as the command that started a background job saw it (the job runs without
+    /// the caller's Claude Code environment); `None`: read from this process's environment.
+    caller: Option<Caller>,
+}
+
+/// Who asked for a handover: from inside a Claude Code session (the skill, Chat's chip) or not,
+/// and the account that session runs as, when that can be told.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct Caller {
+    skill: bool,
+    runs_as: Option<String>,
+}
+
+/// [`Caller`] from this process's environment: `CLAUDECODE` and `CLAUDE_CONFIG_DIR`, as the
+/// skill's command inherits them from its tab.
+fn caller_from_env(roots: &Roots, config: &claude_switch_core::Config, session: &Session) -> Caller {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+    caller_with(roots, config, session, in_claude_code(), config_dir.as_deref().map(Path::new))
+}
+
+fn caller_with(
+    roots: &Roots,
+    config: &claude_switch_core::Config,
+    session: &Session,
+    skill: bool,
+    config_dir: Option<&Path>,
+) -> Caller {
+    let first = skill.then(|| roots.primary_cli_dir());
+    Caller { skill, runs_as: runs_as(config, config_dir, first.as_deref(), &session.file) }
 }
 
 /// Why a run failed, and whether the running window has shown it already.
@@ -228,7 +257,8 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         log_start(&roots, &config, &session, &account, "command");
     }
     let account = account.as_str();
-    let in_claude_code = in_claude_code();
+    let caller = options.caller.clone().unwrap_or_else(|| caller_from_env(&roots, &config, &session));
+    let in_claude_code = caller.skill;
     // The goal Switch keeps for the session, as the window last saved it, goes into the handover.
     let goal = Marks::load(&roots).ok().and_then(|marks| marks.goal(&session.id).map(str::to_owned));
     let data = compact::Handover::read(session.clone(), name_of(&roots, &session))
@@ -249,13 +279,11 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
             // The account the session runs as, as the dialog uses: its tab's, which the skill's
             // process inherits as `CLAUDE_CONFIG_DIR` (a further account's); else the one it
             // opens as (`--as`, else the current one). The transcript's folder cannot say.
-            let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
-            let first = in_claude_code.then(|| roots.primary_cli_dir());
-            let runs_as = runs_as(&config, config_dir.as_deref().map(Path::new), first.as_deref(), &session.file);
-            let accounts: Vec<_> = claude_switch_core::helpers::writer_accounts(&config, runs_as.as_deref(), account)
-                .into_iter()
-                .cloned()
-                .collect();
+            let accounts: Vec<_> =
+                claude_switch_core::helpers::writer_accounts(&config, caller.runs_as.as_deref(), account)
+                    .into_iter()
+                    .cloned()
+                    .collect();
             compact_runner::make_with_claude(&program, &accounts, &data, &focus, || false)?
         }
     };
