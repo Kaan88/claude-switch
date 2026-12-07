@@ -430,7 +430,7 @@ fn a_request_is_answered_by_its_id_and_a_plain_no_is_the_terminals() {
         Outgoing::Answer { answer: Answer::Deny { message, interrupt }, .. } => Some((message, interrupt)),
         _ => None,
     });
-    assert_eq!(deny, Some((TERMINAL_NO.to_owned(), true)));
+    assert_eq!(deny, Some((TERMINAL_NO.to_owned(), false)), "Esc answers the request, never interrupts the turn");
 }
 
 #[test]

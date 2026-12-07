@@ -806,7 +806,9 @@ impl Session {
         let ask = self.asks.remove(at).expect("found");
         let answer = match reason {
             Some(text) if !text.trim().is_empty() => Answer::Deny { message: text.to_owned(), interrupt: false },
-            _ => Answer::Deny { message: TERMINAL_NO.to_owned(), interrupt: true },
+            // Only this request is answered: an interrupt would end the turn and its running
+            // subagents, which is Stop's job (owner, 2026-12-07).
+            _ => Answer::Deny { message: TERMINAL_NO.to_owned(), interrupt: false },
         };
         self.outbox.push(Outgoing::Answer { request_id: ask.request_id, answer });
         self.after_answer();

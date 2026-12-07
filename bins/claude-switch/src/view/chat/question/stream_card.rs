@@ -27,7 +27,7 @@ const QUESTION_TOOL: &str = "AskUserQuestion";
 /// The tools whose request is answered on a card of their own (a question's form, a plan),
 /// never by a Yes from the request alone.
 const FORM_TOOLS: [&str; 2] = [QUESTION_TOOL, "ExitPlanMode"];
-const FORM_WAITS: &str = "Chat answers it on its own card, which shows once the transcript has the call; until then only No is offered (it declines).";
+const FORM_WAITS: &str = "Chat could not read what it asks, so only No is offered (it declines).";
 pub(crate) const OPEN_TERMINAL: &str = "There is no terminal behind a JSON tab: answer here, or Stop.";
 const UNREADABLE: &str = "Claude Code asked something Chat could not read";
 /// The longest an input summary on a request's card gets.
@@ -161,12 +161,45 @@ fn paired<'a>(model: &'a Model, ask: &Ask) -> Option<super::Pending<'a>> {
     }
 }
 
+/// The id a request's card is kept under: its call's, else (never seen) its own.
+fn call_id(ask: &Ask) -> String {
+    ask.tool_use_id.clone().unwrap_or_else(|| ask.request_id.clone())
+}
+
+/// A question or a plan built from its request's own input, for when the transcript does not
+/// show the call (seen live, 2026-12-07: the card stayed on "only No" for good). The request
+/// carries everything the card needs; `None` when its input cannot be read as one.
+fn request_tool(ask: &Ask) -> Option<ItemKind> {
+    if !form_tool(ask) {
+        return None;
+    }
+    let card = claude_switch_core::transcript::ToolCard::from_input(&ask.tool, &ask.input_value())?;
+    Some(ItemKind::Tool {
+        id: call_id(ask),
+        name: ask.tool.clone(),
+        summary: super::REQUEST_SUMMARY.to_owned(),
+        file_path: None,
+        state: ToolState::Running,
+        duration_ms: None,
+        pictures: vec![],
+        subagent: None,
+        denial: None,
+        card: Some(card),
+    })
+}
+
 /// Fills the card from the session's requests. Whether the card changed.
 pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Session) -> bool {
     let card = &mut chat.question;
+    let json_changed = !std::mem::replace(&mut card.json, true);
     let main = main_ask(session);
+    // The call drawn from the request alone, when the transcript does not show it.
+    let built = main.filter(|ask| paired(model, ask).is_none()).and_then(request_tool);
+    let tool_changed = card.stream_tool != built;
+    card.stream_tool = built;
+    let card_ref: &super::Card = card;
     let wanted = main.and_then(|ask| {
-        let p = paired(model, ask)?;
+        let p = paired(model, ask).or_else(|| super::request_call(card_ref, &call_id(ask)))?;
         match p.kind {
             Kind::Question(_) if ask.tool == QUESTION_TOOL => Some((p.item.offset, None)),
             Kind::Tool(kind) if ask.tool != QUESTION_TOOL => {
@@ -192,7 +225,10 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
         None => (None, false, None),
     };
     // The call the card shows and answers for: the request's own, by its id.
-    let call = answerable.and(main).and_then(|ask| ask.tool_use_id.clone());
+    let call = answerable.and(main).and_then(|ask| match &ask.tool_use_id {
+        Some(id) => Some(id.clone()),
+        None => card.stream_tool.is_some().then(|| call_id(ask)),
+    });
     // A request the conversation's card cannot show waits behind that card, as the prompt card:
     // the conversation's own request whose call the transcript does not show (yet), else a
     // subagent's or an unreadable one.
@@ -205,8 +241,9 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
         (None, Some(a)) => Some(a.request_id.clone()),
         (None, None) => None,
     };
-    let background_changed = sync_background(card, model, session);
-    if card.answerable == answerable
+    let background_changed = sync_background(card, model, session) || json_changed;
+    if !tool_changed
+        && card.answerable == answerable
         && card.approval == approval
         && card.shown == shown
         && card.prompt == prompt
@@ -748,45 +785,156 @@ mod tests {
             .any(|o| matches!(o, Outgoing::Answer { ref request_id, answer: Answer::Deny { .. } } if request_id == id))
     }
 
+    /// The labels of the card's foot as laid out (painted once).
+    fn foot(app: &mut AppState, tab: u64) -> Vec<Hit> {
+        let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+        pane.chat.layout.box_frame = mdshared_ui::gfx::Rect::new(0.0, 400.0, 700.0, 80.0);
+        super::super::place(&mut pane.chat, &pane.model);
+        paint(app, tab);
+        let card = card(app, tab);
+        let mut hits: Vec<Hit> = Vec::new();
+        for part in card.laid.iter().flatten() {
+            if let super::super::cards::Part::Foot { right, .. } = part {
+                hits.extend(right.iter().map(|(_, h)| *h));
+            }
+        }
+        hits
+    }
+
     #[test]
-    fn a_question_or_plan_whose_call_is_not_read_yet_waits_for_its_card_and_is_never_allowed_bare() {
-        let (mut app, tab, fake) = app(vec![q("Fruits?", false)]);
+    fn a_question_whose_call_is_not_in_the_transcript_is_its_form_from_the_request_alone() {
+        // The old stuck case (owner, 2026-12-07): the call never shows in the transcript while
+        // its request waits. The card is the question itself, answered through the request.
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
         feed(&mut app, tab, &fake, READY);
-        // The conversation's question, its call (`toolu_2`) not in the transcript yet.
-        let ask = r#"{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Later?"}]},"tool_use_id":"toolu_2"}}"#;
+        let ask = r#"{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Later?","header":"When","options":[{"label":"Today","description":""},{"label":"Tomorrow","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_2"}}"#;
         feed(&mut app, tab, &fake, ask);
-        let prompt = card(&app, tab).prompt.clone().expect("drawn from the request meanwhile");
-        assert_eq!(prompt.choices, ["No"], "no Yes: it would allow the question with no answers");
-        assert!(card(&app, tab).answerable.is_none());
+        assert!(card(&app, tab).prompt.is_none(), "not the placeholder with only No");
+        assert!(card(&app, tab).answerable.is_some());
+        let hits = foot(&mut app, tab);
+        assert!(!hits.contains(&Hit::Open), "no terminal in a JSON tab: {hits:?}");
+        assert!(press_on(&mut app, tab, Hit::Option(1)));
+        let (id, input) = allowed(&fake).expect("the answer");
+        assert_eq!((id.as_str(), &input["answers"]), ("q2", &serde_json::json!({"Later?": "Tomorrow"})));
+        assert_eq!(input["questions"][0]["question"], "Later?", "the request's own input, kept");
+    }
+
+    #[test]
+    fn a_form_from_the_request_alone_takes_several_choices_and_other_text() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","header":"Fruit","options":[{"label":"Apple","description":""},{"label":"Plum","description":""}],"multiSelect":true},{"question":"Why?","header":"Why","options":[{"label":"Taste","description":""},{"label":"Price","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_f"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        assert!(card(&app, tab).prompt.is_none() && card(&app, tab).answerable.is_some());
+        for hit in [Hit::Option(0), Hit::Option(1), Hit::Next, Hit::Option(1), Hit::Next] {
+            assert!(press_on(&mut app, tab, hit));
+            assert!(allowed(&fake).is_none(), "nothing is sent before Submit");
+        }
+        assert!(press_on(&mut app, tab, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("the answers");
+        assert_eq!(id, "f2");
+        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Apple, Plum", "Why?": "Price"}));
+    }
+
+    #[test]
+    fn a_plan_whose_call_is_not_in_the_transcript_shows_the_plan_and_is_approved_through_its_request() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let plan = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Parse\n2. Print"},"tool_use_id":"toolu_9"}}"#;
+        feed(&mut app, tab, &fake, plan);
+        let c = card(&app, tab);
+        assert!(c.prompt.is_none(), "the plan card, not the placeholder");
+        let shown = c.shown.clone().expect("the plan card");
+        assert_eq!(shown.question, "Approve this plan?");
+        assert_eq!(shown.choices.first().map(String::as_str), Some("Yes"));
+        let pane = app.tabs.get(tab).unwrap().pane.as_ref().unwrap();
+        let p = super::super::card_call(&pane.chat.question, &pane.model).expect("the call from the request");
+        let Kind::Tool(kind) = p.kind else { panic!() };
+        assert_eq!(super::super::detail(kind).0, ["1. Parse", "2. Print"], "the plan is on the card");
+        let hits = foot(&mut app, tab);
+        assert!(!hits.contains(&Hit::Open), "{hits:?}");
+        assert!(press_on(&mut app, tab, Hit::Option(0)));
+        let (id, _) = allowed(&fake).expect("approved");
+        assert_eq!(id, "p1");
+        // Keep planning: the last choice declines, and never interrupts the turn.
+        feed(&mut app, tab, &fake, &plan.replace("p1", "p2"));
+        let last = card(&app, tab).shown.as_ref().unwrap().choices.len() - 1;
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Option(last)));
+        let sent = fake.take_sent();
+        assert!(
+            sent.iter().any(|o| matches!(o, Outgoing::Answer { request_id, answer: Answer::Deny { interrupt: false, .. } } if request_id == "p2")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn esc_on_a_request_card_declines_that_request_only_and_never_interrupts_the_turn() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"q5","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Go?","header":"Go","options":[{"label":"Yes","description":""},{"label":"No","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_5"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Escape));
+        let sent = fake.take_sent();
+        assert!(
+            sent.iter().any(|o| matches!(o, Outgoing::Answer { request_id, answer: Answer::Deny { interrupt: false, .. } } if request_id == "q5")),
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|o| matches!(o, Outgoing::Request { .. })), "no interrupt request: {sent:?}");
+    }
+
+    #[test]
+    fn a_subagent_permission_request_is_a_yes_no_card_naming_it_and_answered_by_its_id() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"sa1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"},"agent_id":"agent7","tool_use_id":"toolu_sub"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        let prompt = card(&app, tab).prompt.clone().expect("the subagent's card");
+        assert_eq!(prompt.rows[0], "A subagent asks (agent7):");
+        assert!(prompt.rows.iter().any(|r| r == "$ cargo test"), "{:?}", prompt.rows);
+        assert_eq!(prompt.choices.first().map(String::as_str), Some("Yes"));
+        assert_eq!(prompt.choices.last().map(String::as_str), Some("No"));
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Option(0)));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("sa1"));
+        // Its No declines that request only.
+        feed(&mut app, tab, &fake, &ask.replace("sa1", "sa2"));
+        paint(&mut app, tab);
+        let no = card(&app, tab).prompt.as_ref().unwrap().choices.len() - 1;
+        assert!(press_on(&mut app, tab, Hit::Option(no)));
+        assert!(denied(&fake, "sa2"));
+    }
+
+    #[test]
+    fn a_question_or_plan_that_cannot_be_read_is_never_allowed_bare() {
+        // A question whose input is not a question (no `questions`): only No, as before.
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"what":1},"tool_use_id":"toolu_2"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        if let Some(prompt) = card(&app, tab).prompt.clone() {
+            assert_eq!(prompt.choices, ["No"], "no Yes: it would allow the question with no answers");
+        }
         for hit in [Hit::Option(0), Hit::Option(1)] {
             press_on(&mut app, tab, hit);
             assert!(allowed(&fake).is_none(), "{hit:?} allows nothing");
         }
-        // A plan the same; its No declines it.
-        let (mut app, tab, fake) = self::app(vec![]);
-        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
-        feed(&mut app, tab, &fake, READY);
-        let plan = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. delete everything"},"tool_use_id":"toolu_9"}}"#;
-        feed(&mut app, tab, &fake, plan);
-        assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
-        paint(&mut app, tab);
-        assert!(press_on(&mut app, tab, Hit::Option(0)));
-        let sent = fake.take_sent();
-        assert!(!sent.iter().any(|o| matches!(o, Outgoing::Answer { answer: Answer::Allow { .. }, .. })), "{sent:?}");
-        assert!(
-            sent.iter().any(
-                |o| matches!(o, Outgoing::Answer { request_id, answer: Answer::Deny { .. } } if request_id == "p1")
-            ),
-            "{sent:?}"
-        );
-        // A subagent's question is never paired with a call of the conversation: only No too.
+        // A subagent's question is never paired with a call of the conversation: only No.
         let (mut app, tab, fake) = self::app(vec![]);
         app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
         feed(&mut app, tab, &fake, READY);
         let agent = r#"{"type":"control_request","request_id":"a9","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]},"agent_id":"t1"}}"#;
         feed(&mut app, tab, &fake, agent);
         assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
-        paint(&mut app, tab);
+        let hits = foot(&mut app, tab);
+        assert!(!hits.contains(&Hit::Open), "{hits:?}");
         press_on(&mut app, tab, Hit::Option(0));
         assert!(denied(&fake, "a9"));
         // A plain permission request is still drawn with its Yes from the request alone.
@@ -800,7 +948,7 @@ mod tests {
     fn a_question_drawn_from_its_request_becomes_its_form_once_the_call_is_read() {
         let (mut app, tab, fake) = app(vec![q("Fruits?", false)]);
         feed(&mut app, tab, &fake, READY);
-        let ask = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?"}]},"tool_use_id":"toolu_7"}}"#;
+        let ask = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","header":"Fruit","options":[{"label":"Apple","description":""},{"label":"Plum","description":""}]}]},"tool_use_id":"toolu_7"}}"#;
         fake.push(ask);
         let _ = crate::view::chat::stream::drain(
             app.tabs.get_mut(tab).unwrap(),
@@ -810,8 +958,8 @@ mod tests {
             &app.cc_update,
         );
         fake.take_sent();
-        assert!(card(&app, tab).answerable.is_none(), "its call is not read yet");
-        assert_eq!(card(&app, tab).prompt.as_ref().map(|p| p.choices.clone()), Some(vec!["No".to_owned()]));
+        assert_eq!(card(&app, tab).answerable, Some(super::super::REQUEST_ITEM.offset), "from the request meanwhile");
+        assert!(card(&app, tab).prompt.is_none());
         // The transcript shows the call: the form, answered with what was picked.
         let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
         let item = pane.model.items.get_mut(&ItemId { offset: AT, block: 0 }).unwrap();

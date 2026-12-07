@@ -503,7 +503,7 @@ fn short(text: &str, limit: usize) -> String {
 }
 
 impl ToolCard {
-    pub(super) fn from_input(name: &str, input: &Value) -> Option<Self> {
+    pub fn from_input(name: &str, input: &Value) -> Option<Self> {
         match name {
             "Write" | "Edit" => {
                 let path = input["file_path"].as_str()?;

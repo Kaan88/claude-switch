@@ -131,11 +131,33 @@ pub(super) fn running_call<'a>(model: &'a Model, tool_use_id: &str) -> Option<Pe
 
 /// The call the card is about: in a JSON tab the one its request was paired with by
 /// `tool_use_id` (`stream_card::sync`), else the pending call.
-pub(super) fn card_call<'a>(card: &Card, model: &'a Model) -> Option<Pending<'a>> {
+pub(super) fn card_call<'a>(card: &'a Card, model: &'a Model) -> Option<Pending<'a>> {
     match &card.stream_call {
-        Some(id) => running_call(model, id),
+        Some(id) => running_call(model, id).or_else(|| request_call(card, id)),
         None => pending(model),
     }
+}
+
+/// Where a call built from a JSON tab's request alone sits: never a transcript offset.
+pub(super) const REQUEST_ITEM: ItemId = ItemId { offset: u64::MAX, block: 0 };
+
+/// A question or a plan drawn from its request alone (`stream_card::sync`), while the transcript
+/// does not show the call: the same card, filled from the request's own input.
+pub(super) fn request_call<'a>(card: &'a Card, tool_use_id: &str) -> Option<Pending<'a>> {
+    let kind = card.stream_tool.as_ref()?;
+    let ItemKind::Tool { id, name, card: tool, .. } = kind else { return None };
+    if id != tool_use_id {
+        return None;
+    }
+    let kind = if name == "AskUserQuestion" {
+        Kind::Question(match tool {
+            Some(ToolCard::Questions(questions)) => Some(questions.as_slice()),
+            _ => None,
+        })
+    } else {
+        Kind::Tool(kind)
+    };
+    Some(Pending { item: REQUEST_ITEM, kind, alone: true })
 }
 
 /// The call whose line says it waits for the card: the card's own call ([`card_call`]) when the
@@ -593,6 +615,11 @@ pub(super) struct Card {
     /// and a click's answer are built from this call, never from whichever call is pending last:
     /// with two calls in one message they differ (review, 2026-12-03).
     pub(super) stream_call: Option<String>,
+    /// JSON mode: the question or plan call built from its request's input, for when the
+    /// transcript does not show the call (yet). [`card_call`] falls back to it.
+    pub(super) stream_tool: Option<ItemKind>,
+    /// The card belongs to a JSON tab: there is no terminal, so no card offers to open one.
+    pub(super) json: bool,
     /// The task each background row's Stop named when last painted (JSON mode): a Stop answers
     /// the task it was drawn for, never the one that moved into its place.
     painted_tasks: Vec<Option<String>>,
@@ -2327,6 +2354,10 @@ const LINE: f32 = 16.0;
 const FIELD: f32 = 30.0;
 const STATUS: f32 = 22.0;
 const DETAIL_LINES: usize = 6;
+/// The plan's lines a card built from the request alone shows (the conversation does not).
+const PLAN_LINES: usize = 60;
+/// The summary of a call built from its request alone (`stream_card`), never a transcript's.
+pub(super) const REQUEST_SUMMARY: &str = "\u{0}request";
 const BODY_LINES: usize = 4;
 /// The widest a usage bar is drawn.
 const BAR_W: f32 = 320.0;
@@ -2343,9 +2374,18 @@ fn copied_row(p: &mut Painter, face: Face, size: f32, x: f32, cy: f32, text: &st
 }
 
 /// The tool call as the transcript has it, a few lines for the card, and how many more it has.
-fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
+pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
     let ItemKind::Tool { summary, file_path, card, .. } = kind else { return (Vec::new(), 0) };
     if is_plan(kind) {
+        // A plan built from its request alone is not in the conversation: the card shows it.
+        if summary == REQUEST_SUMMARY
+            && let Some(ToolCard::Plan(plan)) = card
+        {
+            let mut lines: Vec<String> = plan.lines().map(str::to_owned).collect();
+            let more = lines.len().saturating_sub(PLAN_LINES);
+            lines.truncate(PLAN_LINES);
+            return (lines, more);
+        }
         return (vec!["The plan is shown above, in the conversation.".to_owned()], 0);
     }
     let mut lines: Vec<String> = match card {
@@ -2403,7 +2443,9 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, model).map(|p| p.kind)
         && form(questions)
     {
-        chat.question.form.fit(questions, &chat.question.field);
+        // Owned: a call built from the request lives in the card itself.
+        let questions = questions.to_vec();
+        chat.question.form.fit(&questions, &chat.question.field);
     }
     let rewind = rewind_shown(&chat.question, model);
     // A permission prompt read from the screen is shown whole: it may take more of the window
@@ -2412,16 +2454,21 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     // The cards that are not laid out from parts give their height inside the same padding.
     let old = |inside: f32| 2.0 * cards::INSET + inside - 6.0;
     let mut parts = cards::parts(chat, model, inner_w);
+    if chat.question.json
+        && let Some(parts) = &mut parts
+    {
+        cards::no_terminal(parts);
+    }
     if let Some(parts) = &mut parts {
         let options = match card_call(&chat.question, model).map(|p| p.kind) {
             Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
                 let page = if form(questions) { chat.question.form.page } else { 0 };
-                questions.get(page).map_or(&[][..], |q| q.options.as_slice())
+                questions.get(page).map_or_else(Vec::new, |q| q.options.clone())
             }
-            _ => &[][..],
+            _ => Vec::new(),
         };
         let scale = chat.question.scale();
-        preview::lay(&mut chat.question, parts, inner_w, scale, options);
+        preview::lay(&mut chat.question, parts, inner_w, scale, &options);
         cards::wrap_notes(parts, inner_w, scale);
     } else {
         chat.question.previews.clear();

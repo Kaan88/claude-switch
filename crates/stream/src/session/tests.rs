@@ -300,7 +300,7 @@ fn a_plain_deny_is_the_terminals_no_and_a_reason_goes_as_typed() {
     s.feed(parse(ASK), t0());
     assert!(s.deny("r1", None));
     let Outgoing::Answer { answer: Answer::Deny { message, interrupt }, .. } = &s.take_outbox()[0] else { panic!() };
-    assert_eq!((message.as_str(), *interrupt), (TERMINAL_NO, true));
+    assert_eq!((message.as_str(), *interrupt), (TERMINAL_NO, false), "a No never interrupts the turn");
     s.feed(parse(ASK), t0());
     assert!(s.deny("r1", Some("use y instead")));
     let Outgoing::Answer { answer: Answer::Deny { message, interrupt }, .. } = &s.take_outbox()[0] else { panic!() };
