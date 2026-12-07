@@ -469,6 +469,15 @@ pub(super) fn parts(chat: &Chat, model: &Model, width: f32) -> Option<Vec<Part>>
     }
 }
 
+/// A JSON tab has no terminal behind it: no card there offers to open one.
+pub(super) fn no_terminal(parts: &mut [Part]) {
+    for part in parts {
+        if let Part::Foot { right, .. } = part {
+            right.retain(|(_, hit)| *hit != Hit::Open);
+        }
+    }
+}
+
 /// Claude's question, from the transcript: one question, or a form's question on its page.
 fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32) -> Vec<Part> {
     let card = &chat.question;

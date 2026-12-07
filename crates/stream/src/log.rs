@@ -57,8 +57,9 @@ impl Log {
                 let name = match answer {
                     Answer::Allow { grant, .. } if !grant.is_empty() => "allow_with_grant",
                     Answer::Allow { .. } => "allow",
-                    Answer::Deny { interrupt: true, .. } => "no",
-                    Answer::Deny { interrupt: false, .. } => "deny_with_reason",
+                    Answer::Deny { interrupt: true, .. } => "no_interrupt",
+                    Answer::Deny { message, .. } if message == crate::wire::TERMINAL_NO => "no",
+                    Answer::Deny { .. } => "deny_with_reason",
                     Answer::TabClosed => "deny_tab_closed",
                 };
                 (format!("control_response/{name}"), Some(request_id.clone()))
@@ -113,7 +114,7 @@ mod tests {
     #[test]
     fn actions_have_distinct_names_without_their_contents() {
         let mut log = Log::default();
-        for answer in [Answer::Deny { message: "secret".into(), interrupt: true }, Answer::TabClosed] {
+        for answer in [Answer::Deny { message: crate::wire::TERMINAL_NO.into(), interrupt: false }, Answer::TabClosed] {
             log.outgoing(&Outgoing::Answer { request_id: "r".into(), answer }, 40);
         }
         for body in [

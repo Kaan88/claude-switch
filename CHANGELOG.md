@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.19
+
+- **Questions and plans in a JSON tab show at once.** When Claude asks a question or wants a plan approved, the card is drawn from Claude Code's request itself, with every option, several choices and your own text, or the plan with Approve and Keep planning. Before, the card could stay stuck on a placeholder that offered only No. JSON tabs no longer offer "Open terminal", Esc on a request declines only that request and never stops the turn or its subagents, and a subagent's permission request gets a normal Yes/No card.
+
 ## 0.1.18 (2026-12-07)
 
 - **The session list's scrollbar works with the mouse.** Drag the thumb to scroll, or press the track to page (it repeats while held). Before, only the wheel moved the list.

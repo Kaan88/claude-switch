@@ -545,7 +545,9 @@ impl Draw<'_> {
         if more > 0 {
             right.push((more_label.as_str(), Hit::More));
         }
-        right.push(("Open terminal", Hit::Open));
+        if !chat.question.json {
+            right.push(("Open terminal", Hit::Open));
+        }
         if close {
             right.push(("Esc to cancel", Hit::Escape));
         }
