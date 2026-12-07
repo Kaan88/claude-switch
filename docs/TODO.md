@@ -57,6 +57,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 
 ## Open
 
+- **Ctrl+Shift+F does nothing in Chat** (owner, 2026-12-07, in 0.1.19): Chat search (0.1.17) does not open. Likely the message box or another handler takes the key first; the session list's search shows the same key as its hint.
 - **Windows paths in Chat are not clickable** (owner, 2026-12-07): a plain path such as `C:\Users\kaank\Desktop\koassistant\koassistant.koplugin-main-7cab865f.zip` should open like a link (the file, or its folder).
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched.
 - **Session list scrollbar does not widen on hover** (owner, 2026-12-07): since 0.1.18 the thumb drags and the track pages, but the bar only widens while pressed, not when the mouse is over it, as other scrollbars do.
