@@ -57,6 +57,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 
 ## Open
 
+- **A notification opens a second Switch** (owner, 2026-12-07): with Switch running in desktop mode, clicking a notification starts another instance instead of bringing the running one forward.
 - **Session list scrollbar does not widen on hover** (owner, 2026-12-07): since 0.1.18 the thumb drags and the track pages, but the bar only widens while pressed, not when the mouse is over it, as other scrollbars do.
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
