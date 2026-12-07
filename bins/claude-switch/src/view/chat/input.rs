@@ -552,8 +552,9 @@ impl AppState {
                     let chat = &mut pane.chat;
                     let done = chat.focus_after_command && !chat.command_in_flight() && !chat.enter_only();
                     if done {
+                        // Refused or given up on the way: the keyboard stays in Chat.
                         chat.focus_after_command = false;
-                        chat.drawer_focus = chat.drawer != super::Drawer::Closed;
+                        chat.drawer_focus = chat.drawer != super::Drawer::Closed && chat.error.is_none();
                     }
                     done
                 });

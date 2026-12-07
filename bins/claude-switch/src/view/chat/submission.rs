@@ -704,6 +704,7 @@ fn queue_send(tab: &mut Tab, now: Instant, intent: Intent, prepared: Option<clip
         && chat.pending_call(&pane.model.chat, &tab.term.screen).is_some()
         && !chat.call_running(&tab.term, now)
         && !chat.shell_mode
+        && !slash_with_lines(&chat.editor.text)
         && clean_prompt(&tab.term.screen);
     let previous = chat.queue.take().and_then(|queue| queue.prepared);
     let session = tab.session.clone();

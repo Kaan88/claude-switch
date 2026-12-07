@@ -38,13 +38,14 @@ editor with `@` paths, history and quick-command chips. Answer Claude's question
 prompts and menus from cards, and rewind to an earlier prompt. Every key Chat sends is checked
 against the terminal screen first, and the CLI keeps running in a drawer underneath.
 
-**🧳 Hand over instead of compacting.** When a session gets long, a model you choose writes an
-editable handover. It continues in the same tab, in a new one, as another account, or in OpenCode.
+**🧳 Hand over instead of compacting.** When a session gets long, Claude (Haiku, on the
+session's own account) writes an editable handover, or OpenCode if you chose it. It continues in the same tab, in a new one, as another account, or in OpenCode.
 It can also start by itself when the context fills up, from Chat's Handover chip, or from
 `/switch-compact` inside Claude Code.
 
 **🛡️ Safe by default.** A session already running is never started twice. Deleting moves files to
-the Recycle Bin. Anything that sends your text to a model asks first, and there is no telemetry.
+the Recycle Bin. Switch works with Claude Code alone: OpenCode and claude-workers are used only
+after you say yes once, and are tested before use. There is no telemetry.
 
 **🖥️ A proper terminal, too.** Tabs for Claude Code, OpenCode and plain shells, with Windows
 Terminal mouse behaviour, Shift+Enter for new lines, your own themes, Mica and Acrylic
@@ -108,8 +109,8 @@ claude plugin install switch-handover@kaan88-claude-switch
 ```
 
 `/switch-handover:switch-compact [agent:<name>] [what to keep]` then hands the session over in the
-background. Claude Switch shows the continued session, or why it failed, in its own window. You
-have to approve the summary model's provider once in Claude Switch first.
+background. Claude Switch shows the continued session, or why it failed, in its own window. Claude
+writes the summary by default; OpenCode does only if you chose it in Claude Switch.
 
 ## Privacy
 
@@ -122,8 +123,9 @@ Claude Switch has no telemetry. Some things run on their own, each with a settin
 - **Usage figures** (Settings → Usage, on by default): reads each account's CLI login token and
   sends it only to Anthropic over HTTPS to ask for subscription usage. The figures are cached, the
   token is not. The endpoint is undocumented and may stop working.
-- **Handovers, Suggest names and search by meaning** send conversation excerpts to the model you
-  choose, only after you confirm. The guide says exactly what each one sends.
+- **Handovers, Suggest names and search by meaning** send conversation excerpts to a model: by
+  default Claude (Haiku) on your own account, which already holds the conversation; to OpenCode or
+  claude-workers only if you turned them on. The guide says exactly what each one sends.
 
 Claude Code, Claude Desktop and OpenCode use their own network connections when you run them.
 

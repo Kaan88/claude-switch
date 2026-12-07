@@ -8,8 +8,8 @@ description = "Records Claude Code's terminal screens for Chat's fixtures and ch
 
 [dependencies]
 # The same toolkit revision as bins/claude-switch: raise both together.
-mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
-mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174ed8a0f55d460ef7d67a79c60f7546e3472" }
+mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "010ac7ede770432add93bc6d1cbb19a0492f7e2a" }
+mdshared-pty = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "010ac7ede770432add93bc6d1cbb19a0492f7e2a" }
 # Only for `recorder compat`: its screen, and the check's summary and the transcripts' usage.
 ratatui = "=0.30.2"
 crossterm = "=0.29.0"
