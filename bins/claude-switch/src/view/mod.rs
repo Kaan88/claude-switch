@@ -1035,7 +1035,9 @@ impl AppState {
         if !self.session_visible(self.session_view.area.w) {
             return None;
         }
-        let (link, anchor) = self.tabs.shown()?.pane.as_ref()?.ui.sent_link_at(x, y)?;
+        let ui = &self.tabs.shown()?.pane.as_ref()?.ui;
+        // Or the first line of the message a jump line stands for.
+        let (link, anchor) = ui.sent_link_at(x, y).or_else(|| ui.jump_tip_at(x, y))?;
         Some((link.to_owned(), anchor))
     }
 

@@ -399,6 +399,10 @@ impl Ui {
             }
             Action::Rewind(id) => return Release::Rewind(id),
             Action::Branch(id) => return Release::Branch(id),
+            Action::JumpTo(id) => {
+                self.jump_to_prompt(id);
+            }
+            Action::JumpEarlier => self.jump_earlier(m),
         }
         Release::Handled
     }

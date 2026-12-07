@@ -826,7 +826,16 @@ for by the Shells chip below 900 px stays while another tab is shown. Chat shows
 opens on the newest messages and follows appends until the user scrolls back; Jump to latest resumes
 following. In Chat that is a round button at the foot of the conversation while it is scrolled back,
 in a strip of its own: no text is drawn (or taken by the pointer) under it, and the rows below the
-strip come into view as the conversation reaches its end, where it follows again and the strip goes. Both Chat and Session view support wheel scrolling, thumb drag, and track clicks that page
+strip come into view as the conversation reaches its end, where it follows again and the strip goes.
+Chat also has **jump lines** (owner, 2026-12-02, as ChatGPT has them; `view/ui/jump_lines.rs`): in
+the window's margin right of the conversation, a short mark for each message the user sent (not
+Claude Code's own), placed by where it stands in the loaded conversation, at least 6 px apart or
+spread evenly when more do not fit. The one in view (the last starting above two fifths of the view,
+or at the end the last shown) is drawn in the accent; pointing lengthens a mark and its tooltip says
+the message's first line; a click puts the message at the top of the view. While earlier pages are
+not loaded, a dotted mark at the top stands for them: a click loads page after page until one holds a
+message of the user's, then jumps to the newest of those. No marks while the conversation fits the
+view, in an agent's conversation, or beside the docked Markdown panel. Both Chat and Session view support wheel scrolling, thumb drag, and track clicks that page
 by a viewport. Conversation opens from a 256 KiB tail slice. Each **Load earlier** press reads
 backward on the worker in slices of up to 256 KiB, until it adds 20 visible conversation items
 (before folding tool groups), three earlier prompts, or reaches the start of the file. A press

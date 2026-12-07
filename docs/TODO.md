@@ -163,6 +163,21 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **Jump lines for the user's own messages in Chat** (owner, 2026-12-02; done 2026-12-07 on
+  `fix/chat-polish`): `view/ui/jump_lines.rs`, a mark per message sent in the right margin, the one in
+  view in the accent, first line on hover, click scrolls; a dotted top mark loads earlier pages until
+  one holds a message, then jumps; hidden when the conversation fits, for an agent's conversation and
+  beside the docked panel. Unit tests for placement, the one in view and paging; `chat_shots` states
+  `jump-lines` and `jump-lines-hover`. DESIGN says how.
+- **Effort-queue review nits** (2026-12-02; done 2026-12-07): an unsent draft at the head of the queue
+  waits while an effort runs and while history loads a page (`order::advance`); tests for both and for
+  a typed command with only unsent drafts waiting (it goes at once).
+- **Round 3 review nits** (2026-12-02; done 2026-12-07): the banner is keyed by transcript generation
+  and the newest local `/clear`, and looked for once per screen change; the dropped-entry window ends
+  at the first prompt no kept entry took (`queued::close_dropped`); the recorder ends Claude Code's
+  whole process tree (`record::end_tree`) before a respawn, at the end of a run and when a step is
+  stopped, so nothing writes after the scrub. The BLOCKED release stays open (needs a recording).
+
 - **Workers page and plain names** (owner, 2026-12-06; done 2026-12-07 on `feat/workers-page`):
   `opencode_workers.rs` is `opencode_status.rs` (`OpenCodeState`: OpenCode's own status, not workers),
   no "OpenCode worker" left in UI or code; Settings › Workers lists each worker of `workers.json` with
@@ -2154,26 +2169,11 @@ as the second account, Windows Terminal, the desktop hand-over.
   API response's `Date` header instead of the local clock; the withdrawals workflow's main-only guard
   only stops an accidental dispatch.
 
-- **Left from the effort-queue review (2026-12-02, nits):** with [Effort, restored draft, message]
-  the restored draft pops into the box while the effort runs and the message then waits until the box
-  is cleared or sent; the Restore pop does not check `recall.waiting()` (a late page load can preview
-  over a just-restored draft); no test for a typed command with only restored drafts waiting.
-
-- **Left from the round 3 review (2026-12-02, nits):** the model chip's banner is keyed by
-  transcript generation, so after `/clear` the old banner is not read again (DESIGN says it is);
-  a message queued into a reminder's turn that ends BLOCKED may be released before the screen settles,
-  so one extra reminder can follow (settle with a compat recording); 33 or more never-recorded
-  queued entries leave the dropped-entry window open until a later one pairs; `observe_cli` parses
-  the banner every frame while no model is known; end the recording steps' process tree before the
-  scrub so no writer appends after it.
+- **Left from the round 3 review (2026-12-02):** a message queued into a reminder's turn that ends
+  BLOCKED may be released before the screen settles, so one extra reminder can follow; settle it with
+  a compat recording (the rest of that review's nits is done, see "Completed follow-ups").
 
 - Render emphasis/lists in sent messages safely (path/glob characters, `*` lists).
-
-- **Jump lines for the user's own messages in Chat** (owner, 2026-12-02: "chatgpt like lines to
-  quickly go back to my replies"). As in ChatGPT: a column of short horizontal marks at Chat's right
-  edge, one per prompt the user sent, placed by position in the conversation; the one in view is
-  highlighted, hovering shows the prompt's first line, a click scrolls to it. Works with history paged
-  in later (marks for unloaded prompts load on click), hides when the conversation fits the view.
 
 - **Maybe: a Linux port** (owner, 2026-12-01: a maybe, not planned). Checked 2026-12-01: the
   toolkit at f70174e has a Unix pty (`mdshared-pty/src/unix.rs`), winit with Wayland and X11,

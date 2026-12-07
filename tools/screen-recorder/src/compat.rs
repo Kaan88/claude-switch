@@ -642,6 +642,8 @@ fn run_logged(mut command: Command, log: &Path, out: Option<&Path>, stop: &Atomi
             return Ok(status.success());
         }
         if stop.load(Ordering::Relaxed) {
+            // The whole tree, before the scrub that follows: no writer left to append after it.
+            crate::record::end_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             return Err("stopped".to_owned());

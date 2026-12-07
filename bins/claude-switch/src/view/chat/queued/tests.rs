@@ -400,6 +400,21 @@ fn a_message_put_back_with_its_attachment_paths_goes_and_a_dropped_one_is_no_ans
 }
 
 #[test]
+fn the_dropped_ones_window_ends_at_the_first_prompt_no_entry_took_when_none_is_ever_recorded() {
+    let mut chat = Chat::default();
+    let generation = prompts(&[]).chat.generation;
+    // 33 entries none of which is ever recorded (given back in the terminal): nothing pairs.
+    for i in 0..33 {
+        chat.note_entered(&format!("message {i}"), A, generation, 1_000 + i);
+    }
+    let model = prompts(&[(5_000, "typed at rest"), (6_000, "typed later")]);
+    chat.pair_entered(&model, A);
+    // Claude Code releases in order: only the first prompt after it can be the dropped one's.
+    assert_eq!(chat.entered_at(A, generation, 5_000), Some(1_000), "may be the dropped one's");
+    assert_eq!(chat.entered_at(A, generation, 6_000), None, "the window is closed");
+}
+
+#[test]
 fn a_message_with_a_picture_pairs_with_its_prompt_written_without_a_space() {
     // The owner's screenshot (2026-12-04): the message with a pasted picture showed as sent and
     // its bubble stayed queued; Claude Code had written "[Image #1]look at this".

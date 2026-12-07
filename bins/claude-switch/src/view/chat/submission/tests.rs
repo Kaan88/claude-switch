@@ -356,9 +356,19 @@ fn a_new_sessions_model_chip_names_the_headers_model_until_the_transcript_names_
     chat.cli_report.model = None;
     chat.observe_cli(&cleared, &blank, now);
     assert_eq!(chat.chip_model(&cleared), None);
+    // The banner is looked for once per screen change, not every frame while no model is known.
+    assert!(!chat.observe_cli(&cleared, &banner, now), "same output: not parsed again");
     // The banner drawn again for the new chat is read again.
+    chat.output_epoch += 1;
     assert!(chat.observe_cli(&cleared, &banner, now));
     assert_eq!(chat.chip_model(&cleared), Some("Opus 5.5 · Claude Max"));
+    // A `/clear` Claude Code writes into the same transcript is another reading too (DESIGN).
+    let mut same_file = cleared.clone();
+    same_file.local_clear = Some(900);
+    assert_eq!(chat.chip_model(&same_file), None, "the old banner no longer speaks");
+    chat.output_epoch += 1;
+    assert!(chat.observe_cli(&same_file, &banner, now));
+    assert_eq!(chat.chip_model(&same_file), Some("Opus 5.5 · Claude Max"));
 }
 
 #[test]

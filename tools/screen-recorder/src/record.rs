@@ -294,6 +294,9 @@ impl Recorder {
                 }
             }
         }
+        if self.pty.running() {
+            end_tree(self.pty.pid());
+        }
         let _ = self.pty.kill();
         if let Some(saved) = self.clipboard.take() {
             match clipboard_put_back(saved) {
@@ -669,6 +672,9 @@ impl Recorder {
     /// Ends the recorded Claude Code and starts it again with its own arguments and `extra`.
     fn respawn(&mut self, extra: &[String]) -> Result<(), Abort> {
         self.pump();
+        if self.pty.running() {
+            end_tree(self.pty.pid());
+        }
         let _ = self.pty.kill();
         let mut args = self.args.clone();
         args.extend(extra.iter().cloned());
@@ -1004,6 +1010,15 @@ pub fn secret_var_names() -> Vec<String> {
 
 /// A helper process (a shell, PowerShell, `claude --version`) gets no sign-in secret: only
 /// `claude` itself does, by name, where the recorder starts it.
+/// Ends `pid` and every process it started (`taskkill /T`), so that nothing it left running (a
+/// tool's shell, a server) still writes into the recordings once they are scrubbed.
+pub fn end_tree(pid: u32) {
+    let _ = without_secrets(&mut std::process::Command::new("taskkill"))
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .output();
+}
+
 pub fn without_secrets(command: &mut std::process::Command) -> &mut std::process::Command {
     for name in secret_var_names() {
         command.env_remove(name);
@@ -1268,9 +1283,7 @@ fn run_for_output(
                 let stopped = stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
                 if stopped || Instant::now() > end {
                     // The child's own handle is with `wait_with_output`: end it by its id.
-                    let _ = without_secrets(&mut std::process::Command::new("taskkill"))
-                        .args(["/F", "/T", "/PID", &id.to_string()])
-                        .output();
+                    end_tree(id);
                     return stopped;
                 }
                 std::thread::sleep(Duration::from_millis(100));

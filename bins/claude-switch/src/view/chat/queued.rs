@@ -163,6 +163,25 @@ fn note_pairing(dropped: &mut Option<Dropped>, at: u64, offset: u64) {
     }
 }
 
+/// Claude Code releases its queue in order, so the dropped one's prompt, if it comes, is the first
+/// prompt after its Enter that no kept entry took: the window ends there. Without this, 33 or more
+/// entries that are never recorded (given back, Esc) left it open until a later entry paired.
+fn close_dropped(entries: &mut Entries, model: &Model) {
+    let Some(d) = entries.dropped.as_mut().filter(|d| d.until.is_none()) else { return };
+    let from = ItemId { offset: d.at, block: 0 };
+    let first = model.items.range(from..).find_map(|(id, item)| match &item.kind {
+        ItemKind::Prompt { synthetic: false, .. }
+            if id.offset > d.at && !entries.list.iter().any(|e| e.paired == Some(id.offset)) =>
+        {
+            Some(id.offset)
+        }
+        _ => None,
+    });
+    if let Some(offset) = first {
+        d.until = Some(offset.saturating_add(1));
+    }
+}
+
 /// Text compared without its spacing: the transcript keeps a message's lines, the screen and a
 /// paste may not.
 fn squash(text: &str) -> String {
@@ -313,6 +332,7 @@ impl Chat {
                 None => entry.scanned = entry.scanned.max(end),
             }
         }
+        close_dropped(entries, model);
     }
 
     /// The bubble of entry `seq` was taken off by the prompt at `offset`: that is its pair. Not

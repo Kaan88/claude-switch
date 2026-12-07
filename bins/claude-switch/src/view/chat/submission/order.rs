@@ -229,8 +229,11 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     if !chat.awaiting_transcript {
         chat.outbox.generation.get_or_insert(pane.model.chat.generation);
     }
+    // An unsent draft waits for the effort ahead of it (it would hold back the messages behind it
+    // in the box meanwhile) and for a page history is loading (that page would preview over it).
     if chat.locked()
         || chat.has_draft()
+        || restoring && (chat.effort_step.is_some() || chat.recall.waiting())
         || !restoring && (!may_write || chat.command_in_flight() || chat.cli_report.tracking)
     {
         chat.outbox.blocked_since = None;
