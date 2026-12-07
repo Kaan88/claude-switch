@@ -373,10 +373,21 @@ fn tab_working(tab: &crate::tabs::Tab, now: std::time::Instant) -> Option<String
     }
     let claude = tab.pane.is_some() && tab.panes.extra.is_empty() && tab.opencode.is_none();
     if claude {
-        // A new tab with nothing sent yet has no transcript, so nothing of its can be lost: it
-        // does not hold the restart ("the transcript is not read" would, for ever; review 3).
-        let written = tab.pane.as_ref().and_then(|p| p.verified_transcript()).is_some_and(std::path::Path::is_file);
+        // Without a verified transcript the sleep test cannot read the session ("the transcript
+        // is not read" would hold for ever; review 3). Such a tab holds only for what it can
+        // still have: background work carried over a `/clear` (or any), or a resumed session not
+        // verified yet, whose turn may run. A new tab, or a `/clear` with nothing sent and
+        // nothing in the background, has nothing to lose (review 4).
+        let pane = tab.pane.as_ref()?;
+        let written = pane.verified_transcript().is_some_and(std::path::Path::is_file);
         if !written {
+            if let Some(why) = crate::view::chat::goal::background_hold(pane) {
+                return Some(format!("Tab \"{}\": {why}. {WHEN_DONE}", tab.title()));
+            }
+            let resuming = tab.last_verified.is_none() && tab.resume_id.is_some();
+            if resuming {
+                return Some(format!("Tab \"{}\": its session is still being resumed. {WHEN_DONE}", tab.title()));
+            }
             return None;
         }
         let why = crate::view::chat::goal::unrest_for_memory(tab, now, false)?;
@@ -810,6 +821,25 @@ mod tests {
         state.tabs.get_mut(tab).unwrap().pane = Some(pane);
         assert!(state.tabs.get(tab).unwrap().any_running(), "its Claude Code runs");
         assert_eq!(state.restart_busy(), None, "nothing sent: nothing to lose");
+        // A /clear with nothing sent and nothing in the background: nothing to lose either.
+        state.tabs.get_mut(tab).unwrap().last_verified = Some("old".into());
+        assert_eq!(state.restart_busy(), None, "cleared, idle");
+        // ...but background work carried over the /clear holds it (review 4).
+        let agent = claude_switch_core::transcript::Subagent {
+            id: "w".into(),
+            waiting: true,
+            recently_written: true,
+            ..Default::default()
+        };
+        state.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().agents_mut().push(agent);
+        let why = state.restart_busy().expect("held by the carried background work");
+        assert!(why.contains("subagent"), "{why}");
+        state.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().agents_mut().clear();
+        // A resumed session whose transcript is not verified yet: its turn may run (review 4).
+        let t = state.tabs.get_mut(tab).unwrap();
+        (t.last_verified, t.resume_id) = (None, Some("resumed".into()));
+        let why = state.restart_busy().expect("held while the resume is not verified");
+        assert!(why.contains("being resumed"), "{why}");
     }
 
     #[test]

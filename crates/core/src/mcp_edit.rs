@@ -157,7 +157,20 @@ fn scope_from(v: &Value) -> Option<Scope> {
 
 /// Writes the copy before anything changes.
 pub fn save_backup(dir: &Path, account: &Account, name: &str, scope: &Scope, server: &Value) -> Result<Backup, String> {
-    let file: String = format!("{}-{}", account.slug, name)
+    save_backup_as(dir, account, name, scope, server, "")
+}
+
+/// As [`save_backup`], with `tag` added to the file's name, so two copies of one server (a
+/// crash's, being restored, and the restore's own) never share a file.
+fn save_backup_as(
+    dir: &Path,
+    account: &Account,
+    name: &str,
+    scope: &Scope,
+    server: &Value,
+    tag: &str,
+) -> Result<Backup, String> {
+    let file: String = format!("{}-{}{tag}", account.slug, name)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
         .collect();
@@ -209,10 +222,22 @@ pub fn replace_server(
     new: &Value,
     taken: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
+    replace_tagged(run, dir, account, (name, scope), (old, new), taken, "")
+}
+
+fn replace_tagged(
+    run: &mut Runner<'_>,
+    dir: &Path,
+    account: &Account,
+    (name, scope): (&str, &Scope),
+    (old, new): (&Value, &Value),
+    taken: &dyn Fn(&str) -> bool,
+    tag: &str,
+) -> Result<(), String> {
     let who = &account.name;
     let temp = free_temporary_name(name, taken)
         .ok_or_else(|| format!("{who}: nothing was changed (no free temporary name for {name})"))?;
-    let backup = save_backup(dir, account, name, scope, old)?;
+    let backup = save_backup_as(dir, account, name, scope, old, tag)?;
     let done = |b: &Backup| {
         let _ = std::fs::remove_file(&b.path);
     };
@@ -254,9 +279,10 @@ pub fn restore_over(
     current: &Value,
     taken: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
-    // The copy is read before `replace_server` writes its own under the same file name.
-    let kept = backup.server.clone();
-    replace_server(run, dir, account, &backup.name, &backup.scope, current, &kept, taken)?;
+    // The replace keeps its own copy (of the entry now there) under another file name, so the
+    // crash's copy stays until the restore has succeeded; a failure leaves it to try again.
+    let pair = (&backup.name[..], &backup.scope);
+    replace_tagged(run, dir, account, pair, (current, &backup.server), taken, "-before-restore")?;
     let _ = std::fs::remove_file(&backup.path);
     Ok(())
 }
@@ -520,6 +546,16 @@ mod tests {
         discard(&left).unwrap();
         assert!(backups(&dir).is_empty());
         discard(&left).unwrap();
+        // Review 4: a restore that fails keeps the crash's copy to try again.
+        for fail in [0, 1] {
+            let source = save_backup(&dir, &account(false), "files", &Scope::User, &kept).unwrap();
+            let mut fake = Fake { calls: Vec::new(), fail: vec![fail] };
+            assert!(restore_over(&mut |c| fake.run(c), &dir, &account(false), &source, &current, &|_| false).is_err());
+            let left = backups(&dir);
+            assert_eq!(left.len(), 1, "only the crash's copy, step {fail}: {left:?}");
+            assert_eq!((left[0].path.clone(), left[0].server.clone()), (source.path.clone(), kept.clone()));
+            discard(&source).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
