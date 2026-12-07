@@ -163,6 +163,13 @@ detects "owner GONE" but does not close the job by itself.
 
 ## Completed follow-ups
 
+- **`command_body` cases** (owner, 2026-12-04; Switch's side done 2026-12-07 on
+  `chore/pieces-and-small`): the Workers tab shows a wrapped command only when a shell's own command
+  switch introduces it (`-Command`/`-c` and its prefixes for PowerShell, a short switch with `c` for
+  sh/bash/zsh, `/c` or `/k` for cmd) and the rest is one quoted word; `pwsh -Command 'a' ; 'b'`,
+  `bash -x script.sh` and `pwsh -File` show whole, doubled `''`/`""` in PowerShell and `\"` in bash
+  double quotes are undone (`crates/core/src/bridge/log/codex.rs`, tests in `bridge/tests.rs`).
+
 - **Workers page and plain names** (owner, 2026-12-06; done 2026-12-07 on `feat/workers-page`):
   `opencode_workers.rs` is `opencode_status.rs` (`OpenCodeState`: OpenCode's own status, not workers),
   no "OpenCode worker" left in UI or code; Settings › Workers lists each worker of `workers.json` with
@@ -2503,9 +2510,8 @@ search box, rich text with selection, list rows.
 
 ## The bridge (`claude-workers`)
 
-- To do with Switch's `command_body` (owner, 2026-12-04): fix `codexCommand`'s reading of
-  `pwsh -Command 'a' ; 'b'`, doubled `''` and `bash -x script.sh`, and change Switch's copy in the
-  same step so the Workers tab shows what the bridge runs.
+- Change `codexCommand` the same way as Switch's `command_body` (2026-12-07, see "Completed
+  follow-ups"), so the bridge runs what the Workers tab shows.
 
 The worker-account setting (`claudeAccounts`, `claudeWorkersUse` in `workers.json`) is committed
 (3.2.0, `5cc9ca9`) and installed (the installed clone runs 3.6.0). The app's Settings dialog writes
