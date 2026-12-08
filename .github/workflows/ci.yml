@@ -51,3 +51,31 @@ jobs:
             target/release/claude-switch.exe
             target/THIRD-PARTY-NOTICES
           if-no-files-found: error
+
+  linux:
+    # The Linux port (docs/LINUX-PORT.md), phase P0: everything compiles, and the core's tests
+    # pass. The app itself is not built or run here yet.
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the system libraries
+        # Fontconfig is linked (parley's font list); Wayland, X11 and xkbcommon are opened at run
+        # time, their headers are here for the crates that look for them when built.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Check the workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: Run the core's tests
+        # A disposable home, so that no test can reach a real profile.
+        run: |
+          export HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config"
+          mkdir -p "$XDG_CONFIG_HOME"
+          cargo test -p claude-switch-core --locked -- --test-threads=2
