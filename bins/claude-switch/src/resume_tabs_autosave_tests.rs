@@ -23,7 +23,6 @@ fn fixture(name: &str) -> Fixture {
     let mut app = AppState::new(Source::Demo, None, Default::default());
     app.source = disk;
     app.restore.load_snapshot(&file).unwrap();
-    app.autosave.inline = true;
     Fixture { _scratch: scratch, app, file }
 }
 
@@ -535,7 +534,7 @@ fn nothing_is_written_when_nothing_changed() {
 #[test]
 fn the_write_runs_on_its_own_thread_one_at_a_time_and_a_synchronous_write_waits_for_it() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-thread");
-    app.autosave.inline = false;
+    crate::save_queue::set_threaded(true);
     let now = Instant::now();
     open_tab(&mut app, A);
     app.autosave.due = Some(now);
@@ -546,6 +545,38 @@ fn the_write_runs_on_its_own_thread_one_at_a_time_and_a_synchronous_write_waits_
     app.save_tab_restore().unwrap();
     assert!(app.autosave.writing.is_none());
     assert!(saved(&file).is_empty());
+}
+
+#[test]
+fn input_hands_the_tabs_to_the_writer_and_never_waits_for_it_and_the_latest_tabs_follow() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-checkpoint");
+    crate::save_queue::set_threaded(true);
+    // The writer is busy (a disk that takes seconds): input still returns at once.
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let busy = {
+        let gate = gate.clone();
+        crate::save_queue::submit(|| {}, move || drop(gate.lock()))
+    };
+    let now = Instant::now();
+    open_tab(&mut app, A);
+    app.checkpoint_input(now);
+    assert!(app.autosave.writing.is_some(), "handed to the writer thread");
+    // More input while that write waits: no second write is queued; the check is due instead.
+    open_tab(&mut app, B);
+    app.autosave.due = None;
+    app.checkpoint_input(now);
+    assert_eq!(app.autosave.due, Some(now));
+    assert!(!file.exists(), "nothing was written on this thread");
+    drop(held);
+    assert!(busy.wait().is_some());
+    app.autosave_drain();
+    assert_eq!(saved(&file), vec![A.to_owned()], "the first write, as planned");
+    // The due check (the wake after that write) writes the tabs as they are now.
+    app.autosave_tick(now);
+    app.autosave_drain();
+    assert_eq!(saved(&file), vec![A.to_owned(), B.to_owned()]);
+    crate::save_queue::set_threaded(false);
 }
 
 #[test]
@@ -881,7 +912,6 @@ fn a_second_windows_tabs_survive_a_crash_in_its_own_file_and_closing_it_removes_
         let mut next = AppState::new(Source::Demo, None, Default::default());
         next.source = app_source(&file);
         next.win_file.restore_tabs = mode;
-        next.autosave.inline = true;
         next.load_tab_restore();
         next
     };
@@ -1053,7 +1083,6 @@ fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run(
     for run in 0..30 {
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.source = app_source(&file);
-        app.autosave.inline = true;
         app.load_tab_restore();
         app.scanned = true;
         offered.push(app.restore.pending.len());

@@ -80,12 +80,18 @@ impl AppState {
         }
     }
 
+    /// A setting kept in window.ini changed: it is written on the writer thread, now or right
+    /// after a write still under way; a failure is said, and tried again, by the autosave.
     pub(crate) fn save_window(&mut self) {
-        if let Err(error) = self.write_window() {
-            self.error("Could not save window settings", error.to_string());
+        if self.restore.second_window {
+            return;
         }
+        // The panes' places go into `win_file` also where nothing is written (the demo).
+        self.window_text();
+        self.autosave_window_now(std::time::Instant::now());
     }
 
+    /// Writes window.ini on this thread, after any write still under way (the exit).
     pub(crate) fn write_window(&mut self) -> Result<(), claude_switch_core::Refusal> {
         if self.restore.second_window {
             return Ok(());

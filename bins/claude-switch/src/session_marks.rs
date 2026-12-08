@@ -20,6 +20,15 @@ pub const MARKS_RETRIES: u8 = 3;
 #[cfg(test)]
 mod tests;
 
+/// A save of the marks on the writer thread: the marks as handed over, and its result (the copy
+/// as the save left it, and whether it was written).
+pub(crate) struct MarksJob {
+    sent: claude_switch_core::marks::Marks,
+    ticket: crate::save_queue::Ticket<(claude_switch_core::marks::Marks, Result<(), claude_switch_core::Refusal>)>,
+    /// Another save was asked for while this one ran: it follows once this one is applied.
+    again: bool,
+}
+
 pub struct UndoHide {
     pub key: String,
     pub folder: bool,
@@ -163,16 +172,109 @@ impl AppState {
     /// Saves the marks. While `marks_retries` is set (marks that must not be lost, such as a
     /// handover's links), a failed save stays in memory and is tried again a little later (the
     /// exit saves too while a retry is pending); after that, the next save of any kind carries it.
+    ///
+    /// This writes on this thread, after a save still under way on the writer thread: it is for
+    /// an edit whose result is needed now (it is undone when not saved). The timer's and the
+    /// scan's saves use [`Self::save_marks_soon`].
     pub fn save_marks(&mut self) -> bool {
+        self.drain_marks();
         self.marks_flush_at = None;
         let saved = self.write_marks();
+        self.marks_saved(saved);
+        saved
+    }
+
+    fn marks_saved(&mut self, saved: bool) {
         if saved {
             self.marks_retries = 0;
         } else if self.marks_retries > 0 {
             self.marks_retries -= 1;
             self.marks_flush_at = Some(Instant::now() + MARKS_RETRY);
         }
-        saved
+    }
+
+    /// Saves the marks on the writer thread (`save_queue`): the timer's save (a session seen, a
+    /// retry) and the scan's prune, which no one waits for. The result is applied at the wake its
+    /// end sends ([`Self::collect_marks`]); changes made meanwhile stay and are saved next.
+    pub fn save_marks_soon(&mut self) {
+        let Source::Real(roots) = &self.source else {
+            self.save_marks();
+            return;
+        };
+        if self.marks_read_only {
+            // Says so; writes nothing.
+            self.save_marks();
+            return;
+        }
+        let roots = roots.clone();
+        self.marks_flush_at = None;
+        self.collect_marks();
+        if let Some(job) = &mut self.marks_job {
+            job.again = true;
+            return;
+        }
+        let sent = self.marks.clone();
+        let mut saving = sent.clone();
+        let ticket = crate::save_queue::submit(self.wake_fn(), move || {
+            let result = saving.save(&roots);
+            (saving, result)
+        });
+        self.marks_job = Some(MarksJob { sent, ticket, again: false });
+        if crate::save_queue::inline() {
+            self.collect_marks();
+        }
+    }
+
+    /// Applies a save of the marks that has ended on the writer thread. True when something was
+    /// shown.
+    pub fn collect_marks(&mut self) -> bool {
+        let Some(job) = &self.marks_job else { return false };
+        let done = match job.ticket.poll() {
+            crate::save_queue::Poll::Pending => return false,
+            crate::save_queue::Poll::Done(done) => Some(done),
+            crate::save_queue::Poll::Lost => None,
+        };
+        let job = self.marks_job.take().expect("checked above");
+        self.marks_applied(job.sent, done, job.again)
+    }
+
+    /// Waits for a save of the marks still under way and applies it (before a save on this
+    /// thread, and at the exit).
+    pub fn drain_marks(&mut self) {
+        // A save asked for while one ran follows it: wait for that one too.
+        while let Some(job) = self.marks_job.take() {
+            let done = job.ticket.wait();
+            self.marks_applied(job.sent, done, job.again);
+        }
+    }
+
+    fn marks_applied(
+        &mut self,
+        sent: claude_switch_core::marks::Marks,
+        done: Option<(claude_switch_core::marks::Marks, Result<(), claude_switch_core::Refusal>)>,
+        again: bool,
+    ) -> bool {
+        let shown = match done {
+            Some((saved, result)) => {
+                self.marks.adopt(&sent, saved);
+                let error = result.err();
+                let shown = error.is_some();
+                if let Some(e) = error {
+                    self.error("Could not save session marks", e.to_string());
+                }
+                self.marks_saved(!shown);
+                shown
+            }
+            // The save ended without a result: the changes are still here, tried again shortly.
+            None => {
+                self.marks_flush_at = Some(Instant::now() + MARKS_RETRY);
+                false
+            }
+        };
+        if again && self.marks_flush_at.is_none() {
+            self.save_marks_soon();
+        }
+        shown
     }
 
     fn write_marks(&mut self) -> bool {
@@ -196,7 +298,7 @@ impl AppState {
             && !self.marks_read_only
             && self.marks.prune(self.sessions.iter().map(|s| (s.id.as_str(), s.file.as_path())), crate::list::now_ms())
         {
-            self.save_marks();
+            self.save_marks_soon();
         }
     }
 
@@ -257,6 +359,7 @@ impl AppState {
     }
 
     fn edit_marks(&mut self, edit: impl FnOnce(&mut Self) -> bool) -> bool {
+        self.drain_marks();
         let previous = self.marks.clone();
         let flush = self.marks_flush_at;
         if !edit(self) {

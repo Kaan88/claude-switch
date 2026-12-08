@@ -177,6 +177,8 @@ pub struct AppState {
     pub config: Config,
     config_baseline: Config,
     pub config_damaged: bool,
+    /// A save of the settings under way on the writer thread (`save_config`).
+    pub(crate) config_job: Option<recovery::ConfigJob>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
     /// A launch refused because the running check could not read everything, for "Check again".
@@ -222,6 +224,8 @@ pub struct AppState {
     pub memory_look: Option<Instant>,
     /// Saves left to retry for marks no one will set again (a handover's links); see `save_marks`.
     pub marks_retries: u8,
+    /// A save of the marks under way on the writer thread (`save_marks_soon`).
+    pub(crate) marks_job: Option<crate::session_marks::MarksJob>,
     pub undo_hide: Option<crate::session_marks::UndoHide>,
     pub archive_picks: HashSet<String>,
     pub archive_count: usize,
@@ -370,6 +374,7 @@ impl AppState {
             config_baseline: config.clone(),
             config,
             config_damaged,
+            config_job: None,
             desktop_job: None,
             desktop_folder_open: None,
             check_again: None,
@@ -402,6 +407,7 @@ impl AppState {
             marks_flush_at: None,
             memory_look: None,
             marks_retries: 0,
+            marks_job: None,
             undo_hide: None,
             search_scope: None,
             archive_picks: HashSet::new(),

@@ -363,7 +363,7 @@ impl AppState {
                     cx.request_redraw_all();
                 }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
-                    self.save_marks();
+                    self.save_marks_soon();
                     if self.info.is_some() {
                         cx.request_redraw_all();
                     }
@@ -498,6 +498,8 @@ impl AppState {
                     | self.take_compact_jobs()
                     | self.take_background_handovers()
                     | self.autosave_collect(cx.now())
+                    | self.collect_marks()
+                    | self.collect_config()
                     | self.take_opencode_job(cx.now())
                     | crate::dialogs::take_claude_code_jobs(self)
                     | self.cc_update_tick(cx.now())
@@ -704,6 +706,9 @@ impl AppState {
     }
 
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Saves still under way on the writer thread land first, in their order.
+        self.drain_marks();
+        self.drain_config();
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }
@@ -772,6 +777,8 @@ impl AppState {
         if let crate::source::Source::Real(roots) = &self.source {
             claude_switch_core::compact::release_owner(roots);
         }
+        // Nothing handed to the writer thread is left behind when the process ends.
+        crate::save_queue::flush();
         cx.exit();
     }
 

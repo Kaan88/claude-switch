@@ -233,6 +233,7 @@ impl AppState {
         if let Some(link) = &outcome.plan.linked_folder {
             problems.push(format!("{} is a link and was left in place.", link.display()));
         }
+        self.drain_marks();
         if self.marks.forget(id) {
             if self.marks_read_only {
                 problems.push("its marks were not removed: marks.json is read-only in this window.".into());
