@@ -205,7 +205,7 @@ impl Child {
         #[cfg(windows)]
         return self.job.pids();
         #[cfg(unix)]
-        return group::pids(self.pid);
+        return group::list(self.pid).pids_or(self.pid);
         #[cfg(not(any(windows, unix)))]
         vec![self.pid]
     }
@@ -254,6 +254,10 @@ impl Link for Child {
         // 2026-12-03). Its end is seen by `running`, and the exit thread wakes the window.
         if let Ok(mut p) = self.process.lock() {
             let _ = p.kill();
+            // Everything in its group; a program that left it (a new session) is not touched.
+            // Signalled under the lock, so the leader cannot be reaped in between.
+            #[cfg(unix)]
+            group::end(self.pid, group::unreaped(self.pid));
         }
         // What it started that has no window (`crate::spare`), on a thread of its own: the
         // window list is taken a moment after the process list. Quitting Switch waits for it.
@@ -263,9 +267,6 @@ impl Link for Child {
             let pid = self.pid;
             ending::spawn("claude stream end windowless", move || job.end_windowless(pid));
         }
-        // Everything in its group; a program that left it (a new session) is not touched.
-        #[cfg(unix)]
-        group::end(self.pid);
         self.poll_exit();
     }
 
@@ -273,15 +274,16 @@ impl Link for Child {
         self.leave();
         if let Ok(mut p) = self.process.lock() {
             let _ = p.kill();
+            // The group is signalled before the leader is reaped: until then its number cannot
+            // lead another program's group.
+            #[cfg(unix)]
+            group::end(self.pid, group::unreaped(self.pid));
             let _ = p.wait();
         }
         #[cfg(windows)]
         self.job.end_windowless(self.pid);
         #[cfg(unix)]
-        {
-            group::end(self.pid);
-            group::wait_empty(self.pid, Duration::from_secs(5));
-        }
+        group::wait_empty(self.pid, Duration::from_secs(5));
         self.poll_exit();
     }
 
@@ -814,13 +816,47 @@ mod job {
 mod group {
     use std::time::{Duration, Instant};
 
+    /// What reading a group's members gave.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Group {
+        /// Its live processes (zombies left out); none for a group that is gone.
+        Listed(Vec<u32>),
+        /// The list could not be read (no `/proc`, a failed libproc call): whether the group is
+        /// still there is not known.
+        Unreadable,
+    }
+
+    impl Group {
+        /// The pids, with `leader` standing for a group that could not be read (for
+        /// [`super::Child::tree`], which only reports).
+        pub fn pids_or(self, leader: u32) -> Vec<u32> {
+            match self {
+                Group::Listed(pids) => pids,
+                Group::Unreadable => vec![leader],
+            }
+        }
+    }
+
+    /// Whether group `leader` may be signalled. A listed group that is not empty is there. One
+    /// that could not be read may be signalled only while its leader is an unreaped child of
+    /// ours: until it is reaped its pid, and so the group's number, cannot be given to another
+    /// program. Otherwise nothing is sent.
+    pub(super) fn may_signal(group: &Group, leader_unreaped: bool) -> bool {
+        match group {
+            Group::Listed(pids) => !pids.is_empty(),
+            Group::Unreadable => leader_unreaped,
+        }
+    }
+
     /// The live processes in group `leader` (zombies left out), read from `/proc`.
     #[cfg(not(target_os = "macos"))]
-    pub fn pids(leader: u32) -> Vec<u32> {
-        let Ok(dir) = std::fs::read_dir("/proc") else { return vec![leader] };
-        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|&pid| matches!(stat(pid), Some((state, group)) if group == leader && state != 'Z'))
-            .collect()
+    pub fn list(leader: u32) -> Group {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Group::Unreadable };
+        Group::Listed(
+            dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                .filter(|&pid| matches!(stat(pid), Some((state, group)) if group == leader && state != 'Z'))
+                .collect(),
+        )
     }
 
     /// State and process group of `pid`, from `/proc/<pid>/stat` (read after the name, which
@@ -834,11 +870,10 @@ mod group {
         Some((state, rest.next()?.parse().ok()?))
     }
 
-    /// macOS: the live processes in group `leader` (zombies left out), from libproc. When the
-    /// list cannot be read the leader stands for the group, as on Linux without `/proc`.
+    /// macOS: the live processes in group `leader` (zombies left out), from libproc.
     #[cfg(target_os = "macos")]
-    pub fn pids(leader: u32) -> Vec<u32> {
-        let Ok(group) = libc::pid_t::try_from(leader) else { return vec![leader] };
+    pub fn list(leader: u32) -> Group {
+        let Ok(group) = libc::pid_t::try_from(leader) else { return Group::Unreadable };
         let size = std::mem::size_of::<libc::c_int>();
         let mut buf = vec![0 as libc::c_int; 256];
         let n = loop {
@@ -855,14 +890,19 @@ mod group {
             match read(n, errno, buf.len()) {
                 Read::Whole(n) => break n,
                 Read::Grow => buf.resize(buf.len() * 4, 0),
-                Read::Failed => return vec![leader],
+                Read::Failed => return Group::Unreadable,
             }
         };
         buf.truncate(n);
-        buf.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0)).filter(|&pid| live(pid)).collect()
+        Group::Listed(
+            buf.into_iter()
+                .filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0))
+                .filter(|&pid| live(pid))
+                .collect(),
+        )
     }
 
-    /// The largest buffer, in pids, [`pids`] asks libproc to fill. A group that fills even this
+    /// The largest buffer, in pids, [`list`] asks libproc to fill. A group that fills even this
     /// is taken as read: it is not empty, which is all ending it needs.
     #[cfg(any(target_os = "macos", test))]
     const MOST: usize = 1 << 16;
@@ -903,6 +943,31 @@ mod group {
         assert_eq!(read(1 << 16, 0, MOST), Read::Whole(MOST));
     }
 
+    #[cfg(test)]
+    #[test]
+    fn an_unreadable_group_is_signalled_only_while_its_leader_is_unreaped() {
+        assert!(may_signal(&Group::Listed(vec![7, 8]), false), "a listed group is there");
+        assert!(may_signal(&Group::Listed(vec![7]), true));
+        assert!(!may_signal(&Group::Listed(vec![]), true), "an empty group is gone");
+        assert!(!may_signal(&Group::Listed(vec![]), false));
+        // The pid may lead a stranger's group once reaped: fail closed.
+        assert!(!may_signal(&Group::Unreadable, false));
+        assert!(may_signal(&Group::Unreadable, true));
+        assert_eq!(Group::Unreadable.pids_or(7), vec![7], "tree() still reports the leader");
+        assert_eq!(Group::Listed(vec![]).pids_or(7), Vec::<u32>::new());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_child_is_unreaped_until_waited_for() {
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        wait_exit(pid);
+        assert!(unreaped(pid), "ended but not reaped: a zombie still holds its pid");
+        child.wait().expect("wait");
+        assert!(!unreaped(pid), "reaped");
+    }
+
     /// macOS: `pid` is there and not a zombie.
     #[cfg(target_os = "macos")]
     fn live(pid: u32) -> bool {
@@ -916,9 +981,12 @@ mod group {
     }
 
     /// Asks every process of the group to end at once. Never blocks. An empty group is left
-    /// alone: once its leader is reaped the number may lead another program's group.
-    pub fn end(leader: u32) {
-        if pids(leader).is_empty() {
+    /// alone: once its leader is reaped the number may lead another program's group. So is one
+    /// that could not be read, unless the caller vouches with `leader_unreaped` that the leader
+    /// is a child of ours not yet reaped (see [`unreaped`]; the caller must hold off reaping it
+    /// until this returns).
+    pub fn end(leader: u32, leader_unreaped: bool) {
+        if !may_signal(&list(leader), leader_unreaped) {
             return;
         }
         let Ok(group) = libc::pid_t::try_from(leader) else { return };
@@ -926,10 +994,20 @@ mod group {
         unsafe { libc::killpg(group, libc::SIGKILL) };
     }
 
-    /// Until no live process is left in the group, or `limit`.
+    /// Whether child `pid` has not been reaped yet: it runs, or has ended and waits as a zombie.
+    /// Reaps nothing. Only stays true while no one else may reap it (the process lock).
+    pub fn unreaped(pid: u32) -> bool {
+        // SAFETY: `info` is written by the call; WNOWAIT leaves the child to be reaped and
+        // WNOHANG returns at once. A child already reaped (or not ours) gives ECHILD.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 }
+    }
+
+    /// Until no live process is left in the group, or `limit`. A group that cannot be read is
+    /// not waited for: there is nothing to see it empty by.
     pub fn wait_empty(leader: u32, limit: Duration) {
         let end = Instant::now() + limit;
-        while !pids(leader).is_empty() && Instant::now() < end {
+        while matches!(list(leader), Group::Listed(p) if !p.is_empty()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
