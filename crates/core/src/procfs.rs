@@ -33,9 +33,11 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
     if pid == 0 {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    let text = std::fs::read(format!("/proc/{pid}/stat"))
         .map_err(|e| if e.raw_os_error() == Some(libc::ESRCH) { io::ErrorKind::NotFound.into() } else { e })?;
-    parse(pid, &text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("/proc/{pid}/stat")))
+    // The kernel cuts a name at 15 bytes, which can split a character: read it lossily.
+    parse(pid, &String::from_utf8_lossy(&text))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("/proc/{pid}/stat")))
 }
 
 /// The fields of a `stat` line. The name is read up to the last `)`: it may hold spaces and
@@ -89,7 +91,7 @@ pub fn started_ms(stat: &Stat) -> Option<u64> {
 
 /// The real and effective user ids of `pid` (`Uid:` in `/proc/<pid>/status`).
 pub fn users(pid: u32) -> Option<(u32, u32)> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let text = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/status")).ok()?).into_owned();
     let mut ids = text.lines().find_map(|line| line.strip_prefix("Uid:"))?.split_whitespace();
     Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
 }
@@ -104,6 +106,8 @@ mod tests {
         let s = parse(42, line).unwrap();
         assert_eq!((s.name.as_str(), s.state, s.parent, s.group, s.start_ticks), ("a (b) c", 'S', 7, 42, 12345));
         assert!(parse(42, "42 (x) S 7").is_none(), "a short line is not read");
+        let cut = b"42 (aaaaaaaaaaaaaa\xc3) S 7 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 9 0 0";
+        assert_eq!(parse(42, &String::from_utf8_lossy(cut)).unwrap().parent, 7, "a name cut inside a character");
     }
 
     #[test]

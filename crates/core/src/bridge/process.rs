@@ -149,16 +149,9 @@ mod unix {
             self.signal(0).is_ok()
         }
 
-        /// Waits (up to half a second) until the process is stopped or has ended.
-        fn wait_stopped(&self) {
-            let end = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < end {
-                match procfs::stat(self.pid) {
-                    Ok(s) if !matches!(s.state, 'T' | 't') && !s.ended() => {}
-                    _ => return,
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+        /// Not yet stopped, and not ended.
+        fn running(&self) -> bool {
+            procfs::stat(self.pid).is_ok_and(|s| !matches!(s.state, 'T' | 't') && !s.ended())
         }
     }
 
@@ -191,7 +184,9 @@ mod unix {
         };
         let created = procfs::started_ms(&stat).ok_or(Refused::Unknown(pid))?;
         if !is_jobs(job, stat.parent, created) {
-            return Err(Refused::NotTheJobs(pid));
+            let orphaned =
+                job.owner.is_some_and(|owner| owner != stat.parent && !super::owner_alive(owner, job.started_ms));
+            return Err(if orphaned { Refused::OwnerGone(pid) } else { Refused::NotTheJobs(pid) });
         }
         if !may_end(pid) {
             return Err(Refused::Protected(pid));
@@ -202,8 +197,10 @@ mod unix {
         let mut held = vec![root];
         let mut waited = 0;
         for _ in 0..64 {
-            for h in &held[waited..] {
-                h.wait_stopped();
+            // Until those just stopped are (a stop is delivered later), all within one half second.
+            let end = Instant::now() + Duration::from_millis(500);
+            while held[waited..].iter().any(Held::running) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
             }
             waited = held.len();
             let Ok(all) = procfs::all() else { break };

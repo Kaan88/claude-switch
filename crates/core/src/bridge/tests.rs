@@ -136,9 +136,14 @@ fn a_cancel_says_why_it_cannot_end_a_job_that_is_not_running() {
     assert_eq!(cancel(&t.0, "job_a_2", alive), Err(Refused::Queued));
     assert_eq!(cancel(&t.0, "job_a_3", alive), Err(Refused::NoProcess));
     assert!(matches!(cancel(&t.0, "job_a_9", alive), Err(Refused::Unreadable(_))));
-    for refusal in
-        [Refused::Queued, Refused::NotTheJobs(9), Refused::Ended(9), Refused::Unknown(9), Refused::Protected(9)]
-    {
+    for refusal in [
+        Refused::Queued,
+        Refused::NotTheJobs(9),
+        Refused::Ended(9),
+        Refused::Unknown(9),
+        Refused::Protected(9),
+        Refused::OwnerGone(9),
+    ] {
         assert!(refusal.to_string().ends_with('.'), "{refusal}");
     }
 }
@@ -252,12 +257,26 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
     assert_eq!(process::end_job_tree(&stale), Err(Refused::NotTheJobs(pid)));
     let other_owner = Job::parse(
         "job_a_2",
-        state("job_a_2", "running", json!({"owner": me + 1, "childPid": pid, "started": now - 1_000})).as_bytes(),
+        state(
+            "job_a_2",
+            "running",
+            json!({"owner": crate::procfs::stat(me).unwrap().parent, "childPid": pid, "started": now - 1_000}),
+        )
+        .as_bytes(),
         &t.0,
         now,
     )
     .unwrap();
-    assert_eq!(process::end_job_tree(&other_owner), Err(Refused::NotTheJobs(pid)));
+    assert_eq!(process::end_job_tree(&other_owner), Err(Refused::NotTheJobs(pid)), "its owner still runs");
+    let gone_owner = Job::parse(
+        "job_a_2",
+        state("job_a_2", "running", json!({"owner": 4_000_000_000u32, "childPid": pid, "started": now - 1_000}))
+            .as_bytes(),
+        &t.0,
+        now,
+    )
+    .unwrap();
+    assert_eq!(process::end_job_tree(&gone_owner), Err(Refused::OwnerGone(pid)));
     assert!(child.try_wait().unwrap().is_none(), "a refused cancel ends nothing");
     assert!(matches!(process::lookup(pid), process::Lookup::Created(_)));
     let ended = cancel(&t.0, "job_a_2", |_, _| true).unwrap();
