@@ -58,6 +58,12 @@ fn accept(bytes: &[u8], room: usize) -> Result<(), &'static str> {
         return Err(DRAFT_SIZE);
     }
     let (w, h) = png_dimensions(bytes).ok_or(UNREADABLE)?;
+    check_sides(w, h)
+}
+
+/// The side checks both halves make before anything is decoded or encoded: no side over
+/// [`MAX_DIM`], no empty side, and an area a picture may have.
+fn check_sides(w: u32, h: u32) -> Result<(), &'static str> {
     if w.max(h) > MAX_DIM {
         return Err(PNG_DIMENSIONS);
     }
@@ -144,6 +150,16 @@ mod tests {
         bytes.extend(w.to_be_bytes());
         bytes.extend(h.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn sides_over_the_limits_are_refused_before_any_decode() {
+        assert_eq!(check_sides(7680, 2160), Ok(()));
+        assert_eq!(check_sides(u32::MAX, 1), Err(PNG_DIMENSIONS));
+        assert_eq!(check_sides(1, MAX_DIM + 1), Err(PNG_DIMENSIONS));
+        assert_eq!(check_sides(8192, 8192), Err(PICTURE_SIZE));
+        assert_eq!(check_sides(0, 5), Err(UNREADABLE));
+        assert_eq!(check_sides(5, 0), Err(UNREADABLE));
     }
 
     #[test]
