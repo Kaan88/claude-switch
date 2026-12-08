@@ -48,13 +48,13 @@ cfg-if 1.0.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.i
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 16
 
-claude-switch 0.1.16 [MIT] (Claude Switch workspace)
+claude-switch 0.1.19 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
-claude-switch-core 0.1.16 [MIT] (Claude Switch workspace)
+claude-switch-core 0.1.19 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
-claude-switch-stream 0.1.16 [MIT] (Claude Switch workspace)
+claude-switch-stream 0.1.19 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
 crc32fast 1.5.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
@@ -75,123 +75,123 @@ dpi 0.1.1 [Apache-2.0] (git+https://github.com/Kaan88/winit?rev=89ace86e65387b44
   Repository LICENSE -> text 25
 
 ego-tree 0.11.1 [ISC] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 27
+  LICENSE -> text 26
 
 equivalent 1.0.3 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 28
+  LICENSE-MIT -> text 27
 
 fancy-regex 0.16.2 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 29
+  LICENSE -> text 28
 
 fdeflate 0.3.7 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 30
-  LICENSE-MIT -> text 31
+  LICENSE-APACHE -> text 29
+  LICENSE-MIT -> text 30
 
 flate2 1.1.11 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 32
+  LICENSE-MIT -> text 31
 
 fnv 1.0.7 [Apache-2.0 / MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 33
+  LICENSE-MIT -> text 32
 
 foldhash 0.2.0 [Zlib] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 34
+  LICENSE -> text 33
 
 font-types 0.12.7 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 35
-  LICENSE-MIT -> text 36
+  LICENSE-APACHE -> text 34
+  LICENSE-MIT -> text 35
 
 fontique 0.12.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 37
+  LICENSE-MIT -> text 36
 
 getrandom 0.4.3 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 38
-  LICENSE-MIT -> text 39
+  LICENSE-APACHE -> text 37
+  LICENSE-MIT -> text 38
 
 gif 0.14.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 40
+  LICENSE-MIT -> text 39
 
 harfrust 0.12.0 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 41
+  LICENSE -> text 40
 
 hashbrown 0.17.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 42
+  LICENSE-MIT -> text 41
 
 htmd 0.7.0 [Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 43
+  LICENSE -> text 42
 
 html5ever 0.40.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 44
+  LICENSE-MIT -> text 43
 
 icu_collections 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_locale_core 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_locale_fallback 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_locale_fallback_data 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_normalizer 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_normalizer_data 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_properties 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_properties_data 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_provider 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_segmenter 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 icu_segmenter_data 2.4.0 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 image-webp 0.2.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 30
-  LICENSE-MIT -> text 31
+  LICENSE-APACHE -> text 29
+  LICENSE-MIT -> text 30
 
 indexmap 2.14.2 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 46
+  LICENSE-MIT -> text 45
 
 itoa 1.0.19 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
+  LICENSE-APACHE -> text 46
   LICENSE-MIT -> text 3
 
 libc 0.2.191 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
-  LICENSE-MIT -> text 48
+  LICENSE-APACHE -> text 46
+  LICENSE-MIT -> text 47
 
 linebender_resource_handle 0.1.1 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 49
-  LICENSE-MIT -> text 50
+  LICENSE-APACHE -> text 48
+  LICENSE-MIT -> text 49
 
 linked-hash-map 0.5.6 [MIT/Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 10
-  LICENSE-MIT -> text 51
+  LICENSE-MIT -> text 50
 
 litemap 0.8.3 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 lock_api 0.4.14 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 52
+  LICENSE-MIT -> text 51
 
 log 0.4.35 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
@@ -199,21 +199,21 @@ log 0.4.35 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-
 
 markup5ever 0.40.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 44
-
-mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
-  Repository LICENSE -> text 17
+  LICENSE-MIT -> text 43
 
 mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
+  Repository LICENSE -> text 17
+
+mdshared-app 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
   Repository LICENSE -> text 17
 
 mdshared-fetch 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
   Repository LICENSE -> text 17
 
-mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
+mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
+mdshared-highlight 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
   Repository LICENSE -> text 17
 
 mdshared-pty 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
@@ -222,10 +222,10 @@ mdshared-pty 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6
 mdshared-term 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
   Repository LICENSE -> text 17
 
-mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
+mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
   Repository LICENSE -> text 17
 
-mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779)
+mdshared-text 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
   Repository LICENSE -> text 17
 
 mdshared-ui 0.1.0 [MIT] (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)
@@ -249,117 +249,117 @@ memchr 2.8.3 [Unlicense OR MIT] (registry+https://github.com/rust-lang/crates.io
   UNLICENSE -> text 6
 
 memmap2 0.9.12 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 53
-  LICENSE-MIT -> text 54
+  LICENSE-APACHE -> text 52
+  LICENSE-MIT -> text 53
 
 miniz_oxide 0.8.9 [MIT OR Zlib OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 55
-  LICENSE-APACHE.md -> text 30
-  LICENSE-MIT.md -> text 56
-  LICENSE-ZLIB.md -> text 57
+  LICENSE -> text 54
+  LICENSE-APACHE.md -> text 29
+  LICENSE-MIT.md -> text 55
+  LICENSE-ZLIB.md -> text 56
 
 miniz_oxide 0.9.1 [MIT OR Zlib OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 55
-  LICENSE-APACHE.md -> text 30
-  LICENSE-MIT.md -> text 56
-  LICENSE-ZLIB.md -> text 57
+  LICENSE -> text 54
+  LICENSE-APACHE.md -> text 29
+  LICENSE-MIT.md -> text 55
+  LICENSE-ZLIB.md -> text 56
 
 new_debug_unreachable 1.0.6 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-MIT -> text 58
+  LICENSE-MIT -> text 57
 
 notify 8.2.1 [CC0-1.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-CC0 -> text 59
+  LICENSE-CC0 -> text 58
 
 notify 9.0.0 [CC0-1.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-CC0 -> text 59
+  LICENSE-CC0 -> text 58
 
 notify-types 2.3.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 60
-  LICENSE-MIT -> text 61
+  LICENSE-APACHE -> text 59
+  LICENSE-MIT -> text 60
 
 num-conv 0.2.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-Apache -> text 30
-  LICENSE-MIT -> text 62
+  LICENSE-Apache -> text 29
+  LICENSE-MIT -> text 61
 
 once_cell 1.21.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 3
 
-opencode-cli 0.1.16 [MIT] (Claude Switch workspace)
+opencode-cli 0.1.19 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
 parking_lot 0.12.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 52
+  LICENSE-MIT -> text 51
 
 parking_lot_core 0.9.12 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 52
+  LICENSE-MIT -> text 51
 
 parlance 0.1.1 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 63
+  LICENSE-MIT -> text 62
 
 parley 0.12.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 63
+  LICENSE-MIT -> text 62
 
 parley_data 0.12.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 63
+  LICENSE-MIT -> text 62
 
 parley_emoji 0.12.0 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-MIT -> text 64
+  LICENSE-MIT -> text 63
 
 parley_engine 0.12.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
-  LICENSE-MIT -> text 65
+  LICENSE-APACHE -> text 46
+  LICENSE-MIT -> text 64
 
 phf 0.14.0 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 66
+  LICENSE -> text 65
 
 phf_shared 0.14.0 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 66
+  LICENSE -> text 65
 
 pin-project-lite 0.2.18 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 30
+  LICENSE-APACHE -> text 29
   LICENSE-MIT -> text 3
 
 plist 1.10.4 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENCE -> text 67
+  LICENCE -> text 66
 
 png 0.18.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 68
+  LICENSE-MIT -> text 67
 
 potential_utf 0.1.6 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 powerfmt 0.2.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-Apache -> text 69
-  LICENSE-MIT -> text 70
+  LICENSE-Apache -> text 68
+  LICENSE-MIT -> text 69
 
 precomputed-hash 0.1.1 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 71
+  LICENSE -> text 70
 
 pulldown-cmark 0.13.6 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 72
+  LICENSE -> text 71
 
 quick-error 2.0.1 [MIT/Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 18
-  LICENSE-MIT -> text 73
+  LICENSE-MIT -> text 72
 
 quick-xml 0.42.0 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-MIT.md -> text 74
+  LICENSE-MIT.md -> text 73
 
 raw-window-handle 0.6.2 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE.md -> text 30
-  LICENSE-MIT.md -> text 75
-  LICENSE-ZLIB.md -> text 76
+  LICENSE-APACHE.md -> text 29
+  LICENSE-MIT.md -> text 74
+  LICENSE-ZLIB.md -> text 75
 
 read-fonts 0.41.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 35
-  LICENSE-MIT -> text 36
+  LICENSE-APACHE -> text 34
+  LICENSE-MIT -> text 35
 
 regex-automata 0.4.19 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
@@ -368,126 +368,126 @@ regex-automata 0.4.19 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang
 regex-syntax 0.8.12 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 12
-  src/unicode_tables/LICENSE-UNICODE [Unicode-DFS-2016] -> text 77
+  src/unicode_tables/LICENSE-UNICODE [Unicode-DFS-2016] -> text 76
 
 rfd 0.15.4 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 78
+  LICENSE -> text 77
 
 same-file 1.0.6 [Unlicense/MIT] (registry+https://github.com/rust-lang/crates.io-index)
   COPYING -> text 4
-  LICENSE-MIT -> text 79
+  LICENSE-MIT -> text 78
   UNLICENSE -> text 6
 
 scopeguard 1.2.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 80
+  LICENSE-MIT -> text 79
 
 serde 1.0.229 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
+  LICENSE-APACHE -> text 46
   LICENSE-MIT -> text 3
 
 serde_core 1.0.229 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
+  LICENSE-APACHE -> text 46
   LICENSE-MIT -> text 3
 
 serde_json 1.0.154 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
+  LICENSE-APACHE -> text 46
   LICENSE-MIT -> text 3
 
 simd-adler32 0.3.10 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE.md -> text 81
+  LICENSE.md -> text 80
 
 siphasher 1.0.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  COPYING -> text 82
-  LICENSE-APACHE -> text 43
-  LICENSE-MIT -> text 83
+  COPYING -> text 81
+  LICENSE-APACHE -> text 42
+  LICENSE-MIT -> text 82
 
 skrifa 0.44.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 35
-  LICENSE-MIT -> text 36
+  LICENSE-APACHE -> text 34
+  LICENSE-MIT -> text 35
 
 smallvec 1.16.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 84
+  LICENSE-MIT -> text 83
 
 smol_str 0.2.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 3
 
 softbuffer 0.4.8 [MIT OR Apache-2.0] (git+https://github.com/Kaan88/softbuffer?rev=dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9#dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9)
-  LICENSE-APACHE -> text 85
-  LICENSE-MIT -> text 86
+  LICENSE-APACHE -> text 84
+  LICENSE-MIT -> text 85
 
 stable_deref_trait 1.2.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 87
+  LICENSE-MIT -> text 86
 
 string_cache 0.11.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 88
+  LICENSE-MIT -> text 87
 
 swash 0.2.10 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 89
+  LICENSE-MIT -> text 88
 
 syntect 5.3.0 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE.txt -> text 90
+  LICENSE.txt -> text 89
 
 tendril 0.5.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 91
+  LICENSE-MIT -> text 90
 
 thiserror 2.0.21 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 47
+  LICENSE-APACHE -> text 46
   LICENSE-MIT -> text 3
 
 time 0.3.55 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-Apache -> text 30
-  LICENSE-MIT -> text 92
+  LICENSE-Apache -> text 29
+  LICENSE-MIT -> text 91
 
 time-core 0.1.9 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-Apache -> text 30
-  LICENSE-MIT -> text 92
+  LICENSE-Apache -> text 29
+  LICENSE-MIT -> text 91
 
 tinystr 0.8.5 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 tinyvec 1.13.3 [Zlib OR Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE.md -> text 43
-  LICENSE-MIT.md -> text 93
+  LICENSE-APACHE.md -> text 42
+  LICENSE-MIT.md -> text 92
   LICENSE-ZLIB.md -> text 15
 
 tracing 0.1.44 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 94
+  LICENSE -> text 93
 
 tracing-core 0.1.36 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 94
-  src/spin/LICENSE [MIT] -> text 95
+  LICENSE -> text 93
+  src/spin/LICENSE [MIT] -> text 94
 
 unicase 2.10.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 96
+  LICENSE-MIT -> text 95
 
 unicode-normalization 0.1.26 [(MIT OR Apache-2.0) AND Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  COPYRIGHT -> text 97
+  COPYRIGHT -> text 96
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 51
-  LICENSE-UNICODE -> text 98
+  LICENSE-MIT -> text 50
+  LICENSE-UNICODE -> text 97
 
 unicode-segmentation 1.13.3 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  COPYRIGHT -> text 97
+  COPYRIGHT -> text 96
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 51
+  LICENSE-MIT -> text 50
 
 utf_types 1.0.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  COPYRIGHT -> text 99
-  LICENSE-APACHE -> text 43
-  LICENSE-MIT -> text 100
+  COPYRIGHT -> text 98
+  LICENSE-APACHE -> text 42
+  LICENSE-MIT -> text 99
 
 utf8_iter 1.1.0 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
-  COPYRIGHT -> text 101
-  LICENSE-APACHE -> text 43
-  LICENSE-MIT -> text 100
+  COPYRIGHT -> text 100
+  LICENSE-APACHE -> text 42
+  LICENSE-MIT -> text 99
 
 walkdir 2.5.1 [Unlicense/MIT] (registry+https://github.com/rust-lang/crates.io-index)
   COPYING -> text 4
@@ -496,118 +496,118 @@ walkdir 2.5.1 [Unlicense/MIT] (registry+https://github.com/rust-lang/crates.io-i
 
 web_atoms 0.3.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 44
+  LICENSE-MIT -> text 43
 
 weezl 0.1.12 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 102
+  LICENSE-MIT -> text 101
 
 winapi-util 0.1.11 [Unlicense OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   COPYING -> text 4
-  LICENSE-MIT -> text 79
+  LICENSE-MIT -> text 78
   UNLICENSE -> text 6
 
 windows 0.62.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows_x86_64_msvc 0.52.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-collections 0.3.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-core 0.62.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-future 0.3.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-link 0.2.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-numerics 0.3.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-result 0.4.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-strings 0.5.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-sys 0.52.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-sys 0.59.0 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-sys 0.61.2 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-targets 0.52.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 windows-threading 0.2.1 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
-  license-apache-2.0 -> text 103
-  license-mit -> text 104
+  license-apache-2.0 -> text 102
+  license-mit -> text 103
 
 winit 0.30.13 [Apache-2.0] (git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722)
   Repository LICENSE -> text 25
 
 writeable 0.6.4 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 xxhash-rust 0.8.21 [BSL-1.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 105
+  LICENSE -> text 104
 
 yaml-rust 0.4.5 [MIT/Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 106
+  LICENSE-MIT -> text 105
 
 yazi 0.2.2 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 107
+  LICENSE-MIT -> text 106
 
 yoke 0.8.4 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 zeno 0.3.3 [Apache-2.0 OR MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-APACHE -> text 7
-  LICENSE-MIT -> text 89
+  LICENSE-MIT -> text 88
 
 zerofrom 0.1.8 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 zerotrie 0.2.5 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 zerovec 0.11.9 [Unicode-3.0] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE -> text 45
+  LICENSE -> text 44
 
 zmij 1.0.23 [MIT] (registry+https://github.com/rust-lang/crates.io-index)
   LICENSE-MIT -> text 3
 
 zune-core 0.5.3 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 108
-  LICENSE-MIT -> text 109
-  LICENSE-ZLIB -> text 110
+  LICENSE-APACHE -> text 107
+  LICENSE-MIT -> text 108
+  LICENSE-ZLIB -> text 109
 
 zune-jpeg 0.5.15 [MIT OR Apache-2.0 OR Zlib] (registry+https://github.com/rust-lang/crates.io-index)
-  LICENSE-APACHE -> text 108
-  LICENSE-MIT -> text 109
-  LICENSE-ZLIB -> text 110
+  LICENSE-APACHE -> text 107
+  LICENSE-MIT -> text 108
+  LICENSE-ZLIB -> text 109
 
 Bundled assets
 ==============
@@ -616,13 +616,13 @@ fonts, not bundled font files. The viewer icon and fixtures are not part of thes
 in Claude Switch. The toolkit highlighter loads the embedded Syntect syntax/theme packs.
 
 Sublime Text Packages default syntax definitions [LicenseRef-Sublime-Text-Packages]
-  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 111
+  https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE -> text 110
 
 Sublime Text Packages Rust, C# and YAML syntax notices [MIT]
-  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 112
+  https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122 -> text 111
 
 Syntect default themes (InspiredGitHub, Solarized and Spacegray/Base16) [MIT]
-  Upstream theme notices (sources listed in the text) -> text 113
+  Upstream theme notices (sources listed in the text) -> text 112
 
 Licence and notice texts
 ========================
@@ -2459,59 +2459,6 @@ Apache License
    limitations under the License.
 
 ----- text 26 -----
-rust-lang/libm as a whole is available for use under the MIT license:
-
-------------------------------------------------------------------------------
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-------------------------------------------------------------------------------
-
-This Rust library contains the following copyrights:
-
-    Copyright (c) 2018 Jorge Aparicio
-
-Portions of this software are derived from third-party works licensed under
-terms compatible with the above MIT license:
-
-* musl libc https://www.musl-libc.org/. This library contains the following
-  copyright:
-
-      Copyright © 2005-2020 Rich Felker, et al.
-
-* The CORE-MATH project https://core-math.gitlabpages.inria.fr/. CORE-MATH
-  routines are available under the MIT license on a per-file basis.
-
-The musl libc COPYRIGHT file also includes the following notice relevant to
-math portions of the library:
-
-------------------------------------------------------------------------------
-Much of the math library code (src/math/* and src/complex/*) is
-Copyright © 1993,2004 Sun Microsystems or
-Copyright © 2003-2011 David Schultz or
-Copyright © 2003-2009 Steven G. Kargl or
-Copyright © 2003-2009 Bruce D. Evans or
-Copyright © 2008 Stephen L. Moshier or
-Copyright © 2017-2018 Arm Limited
-and labelled as such in comments in the individual source files. All
-have been licensed under extremely permissive terms.
-------------------------------------------------------------------------------
-
------ text 27 -----
 Copyright © 2016, June McEnroe <june@causal.agency>
 Copyright © 2024-2025, rust-scraper Contributors
 
@@ -2527,7 +2474,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
------ text 28 -----
+----- text 27 -----
 Copyright (c) 2016--2023
 
 Permission is hereby granted, free of charge, to any
@@ -2554,7 +2501,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 29 -----
+----- text 28 -----
 The MIT License
 
 Copyright 2015 The Fancy Regex Authors.
@@ -2577,7 +2524,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 30 -----
+----- text 29 -----
 
                                  Apache License
                            Version 2.0, January 2004
@@ -2756,7 +2703,7 @@ THE SOFTWARE.
 
    END OF TERMS AND CONDITIONS
 
------ text 31 -----
+----- text 30 -----
 MIT License
 
 Permission is hereby granted, free of charge, to any
@@ -2783,7 +2730,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 32 -----
+----- text 31 -----
 Copyright (c) 2014-2026 Alex Crichton
 
 Permission is hereby granted, free of charge, to any
@@ -2810,7 +2757,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 33 -----
+----- text 32 -----
 Copyright (c) 2017 Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -2837,7 +2784,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 34 -----
+----- text 33 -----
 Copyright (c) 2024 Orson Peters
 
 This software is provided 'as-is', without any express or implied warranty. In
@@ -2858,7 +2805,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
------ text 35 -----
+----- text 34 -----
 Apache License
 
 Version 2.0, January 2004
@@ -2927,7 +2874,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
------ text 36 -----
+----- text 35 -----
 Copyright (c) 2019 Fontations Developers
 
 Permission is hereby granted, free of charge, to any
@@ -2954,7 +2901,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 37 -----
+----- text 36 -----
 Copyright 2024 the Parley Authors
 
 Permission is hereby granted, free of charge, to any
@@ -2981,7 +2928,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 38 -----
+----- text 37 -----
                               Apache License
                         Version 2.0, January 2004
                      https://www.apache.org/licenses/
@@ -3184,7 +3131,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
------ text 39 -----
+----- text 38 -----
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
@@ -3212,7 +3159,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 40 -----
+----- text 39 -----
 The MIT License (MIT)
 
 Copyright (c) 2015 nwin
@@ -3235,7 +3182,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 41 -----
+----- text 40 -----
 The MIT License (MIT)
 
 Copyright (c) HarfBuzz developers
@@ -3259,7 +3206,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 42 -----
+----- text 41 -----
 Copyright (c) 2016 Amanieu d'Antras
 
 Permission is hereby granted, free of charge, to any
@@ -3286,7 +3233,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 43 -----
+----- text 42 -----
 
                                  Apache License
                            Version 2.0, January 2004
@@ -3490,7 +3437,7 @@ DEALINGS IN THE SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 44 -----
+----- text 43 -----
 Copyright (c) 2014 The html5ever Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -3517,7 +3464,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 45 -----
+----- text 44 -----
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
@@ -3565,7 +3512,7 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
------ text 46 -----
+----- text 45 -----
 Copyright (c) 2016--2017
 
 Permission is hereby granted, free of charge, to any
@@ -3592,7 +3539,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 47 -----
+----- text 46 -----
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -3770,7 +3717,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
------ text 48 -----
+----- text 47 -----
 Copyright (c) The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -3797,7 +3744,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 49 -----
+----- text 48 -----
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -3975,7 +3922,7 @@ DEALINGS IN THE SOFTWARE.
 
    END OF TERMS AND CONDITIONS
 
------ text 50 -----
+----- text 49 -----
 MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -3996,7 +3943,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 51 -----
+----- text 50 -----
 Copyright (c) 2015 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4023,7 +3970,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 52 -----
+----- text 51 -----
 Copyright (c) 2016 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4050,7 +3997,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 53 -----
+----- text 52 -----
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -4253,7 +4200,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
------ text 54 -----
+----- text 53 -----
 Copyright (c) 2020 Yevhenii Reizner
 Copyright (c) 2015 Dan Burkert
 
@@ -4281,7 +4228,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 55 -----
+----- text 54 -----
 MIT License
 
 Copyright 2013-2014 RAD Game Tools and Valve Software
@@ -4289,6 +4236,32 @@ Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2017 Frommi
 Copyright (c) 2017-2024 oyvindln
 
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----- text 55 -----
+MIT License
+
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+Copyright (c) 2017 Frommi
+Copyright (c) 2017-2024 oyvindln
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -4309,32 +4282,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ----- text 56 -----
-MIT License
-
-Copyright 2013-2014 RAD Game Tools and Valve Software
-Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
-Copyright (c) 2017 Frommi
-Copyright (c) 2017-2024 oyvindln
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
------ text 57 -----
 Copyright 2013-2014 RAD Game Tools and Valve Software
 Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2020 Frommi
@@ -4350,7 +4297,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
------ text 58 -----
+----- text 57 -----
 Copyright (c) 2015 Jonathan Reem
 
 Permission is hereby granted, free of charge, to any
@@ -4377,7 +4324,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 59 -----
+----- text 58 -----
 Creative Commons CC0 1.0 Universal
 
 <<beginOptional;name=ccOptionalIntro>> CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED HEREUNDER.  <<endOptional>>
@@ -4420,7 +4367,7 @@ For these and/or other purposes and motivations, and without any expectation of 
 
      d. Affirmer understands and acknowledges that Creative Commons is not a party to this document and has no duty or obligation with respect to this CC0 or use of the Work. 
 
------ text 60 -----
+----- text 59 -----
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -4623,7 +4570,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
------ text 61 -----
+----- text 60 -----
 Copyright (c) 2023 Notify Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -4650,7 +4597,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 62 -----
+----- text 61 -----
 Copyright (c) Jacob Pratt
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4671,7 +4618,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 63 -----
+----- text 62 -----
 Copyright 2020 the Parley Authors
 
 Permission is hereby granted, free of charge, to any
@@ -4698,7 +4645,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 64 -----
+----- text 63 -----
 Copyright 2020 the Parley Authors
 Copyright (c) 2026 Christian Hansen <chansen@cpan.org>
 <https://github.com/chansen/c-emoji>
@@ -4727,7 +4674,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 65 -----
+----- text 64 -----
 Copyright 2025 the Parley Authors
 
 Permission is hereby granted, free of charge, to any
@@ -4754,7 +4701,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 66 -----
+----- text 65 -----
 The MIT License (MIT)
 
 Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
@@ -4776,7 +4723,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
------ text 67 -----
+----- text 66 -----
 Copyright (c) 2015 Edward Barnard
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -4797,7 +4744,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 68 -----
+----- text 67 -----
 Copyright (c) 2015 nwin
 
 Permission is hereby granted, free of charge, to any
@@ -4824,7 +4771,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 69 -----
+----- text 68 -----
 
                                  Apache License
                            Version 2.0, January 2004
@@ -5028,7 +4975,7 @@ DEALINGS IN THE SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 70 -----
+----- text 69 -----
 Copyright (c) 2023 Jacob Pratt et al.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5049,7 +4996,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 71 -----
+----- text 70 -----
 MIT License
 
 Copyright (c) 2017 Emilio Cobos Álvarez
@@ -5072,7 +5019,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 72 -----
+----- text 71 -----
 The MIT License
 
 Copyright 2015 Google Inc. All rights reserved.
@@ -5095,7 +5042,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 73 -----
+----- text 72 -----
 Copyright (c) 2015 The quick-error Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5116,7 +5063,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 74 -----
+----- text 73 -----
 The MIT License (MIT)
 
 Copyright (c) 2016 Johann Tuffe
@@ -5141,7 +5088,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 75 -----
+----- text 74 -----
 MIT License
 
 Copyright (c) 2019 Osspial
@@ -5164,7 +5111,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 76 -----
+----- text 75 -----
 Copyright (c) 2020 Osspial
 
 This software is provided 'as-is', without any express or implied warranty. In no event will the authors be held liable for any damages arising from the use of this software.
@@ -5177,7 +5124,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
------ text 77 -----
+----- text 76 -----
 UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
 
 Unicode Data Files include all data files under the directories
@@ -5236,7 +5183,7 @@ shall not be used in advertising or otherwise to promote the sale,
 use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
 
------ text 78 -----
+----- text 77 -----
 MIT License
 
 Copyright (c) 2022 Bartłomiej Maryńczak
@@ -5259,7 +5206,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 79 -----
+----- text 78 -----
 The MIT License (MIT)
 
 Copyright (c) 2017 Andrew Gallant
@@ -5282,7 +5229,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 80 -----
+----- text 79 -----
 Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
 
 Permission is hereby granted, free of charge, to any
@@ -5309,7 +5256,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 81 -----
+----- text 80 -----
 MIT License
 
 Copyright (c) [2021] [Marvin Countryman]
@@ -5332,7 +5279,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 82 -----
+----- text 81 -----
 Copyright 2012-2016 The Rust Project Developers.
 Copyright 2016-2026 Frank Denis.
 
@@ -5341,7 +5288,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 option.
 
------ text 83 -----
+----- text 82 -----
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -5360,7 +5307,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 84 -----
+----- text 83 -----
 Copyright (c) 2018 The Servo Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -5387,7 +5334,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 85 -----
+----- text 84 -----
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -5590,7 +5537,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 86 -----
+----- text 85 -----
 Copyright 2022 Kirill Chibisov
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5611,7 +5558,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 87 -----
+----- text 86 -----
 Copyright (c) 2017 Robert Grosse
 
 Permission is hereby granted, free of charge, to any
@@ -5638,7 +5585,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 88 -----
+----- text 87 -----
 Copyright (c) 2012-2013 Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -5665,7 +5612,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 89 -----
+----- text 88 -----
 Copyright (c) 2020 Chad Brokaw
 
 Permission is hereby granted, free of charge, to any
@@ -5692,7 +5639,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 90 -----
+----- text 89 -----
 MIT License
 
 Copyright (c) 2017 Tristan Hume, Keith Hall, Google Inc and other contributors
@@ -5715,7 +5662,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 91 -----
+----- text 90 -----
 Copyright (c) 2015 Keegan McAllister
 
 Permission is hereby granted, free of charge, to any
@@ -5742,7 +5689,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 92 -----
+----- text 91 -----
 Copyright (c) Jacob Pratt et al.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5763,14 +5710,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 93 -----
+----- text 92 -----
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
------ text 94 -----
+----- text 93 -----
 Copyright (c) 2019 Tokio Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -5797,7 +5744,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 95 -----
+----- text 94 -----
 The MIT License (MIT)
 
 Copyright (c) 2014 Mathijs van de Nes
@@ -5820,7 +5767,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 96 -----
+----- text 95 -----
 Copyright (c) 2014-2026 Sean McArthur
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5841,7 +5788,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 97 -----
+----- text 96 -----
 Licensed under the Apache License, Version 2.0
 <LICENSE-APACHE or
 http://www.apache.org/licenses/LICENSE-2.0> or the MIT
@@ -5850,7 +5797,7 @@ at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
 
------ text 98 -----
+----- text 97 -----
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
@@ -5891,7 +5838,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
------ text 99 -----
+----- text 98 -----
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -5913,7 +5860,7 @@ limitations under the Licenses.
 Test code is dedicated to the Public Domain when so designated (see
 the individual files for PD/CC0-dedicated sections).
 
------ text 100 -----
+----- text 99 -----
 Copyright Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -5940,7 +5887,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 101 -----
+----- text 100 -----
 Copyright Mozilla Foundation
 
 Licensed under the Apache License (Version 2.0), or the MIT license,
@@ -5984,7 +5931,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
------ text 102 -----
+----- text 101 -----
 The MIT License (MIT)
 
 Copyright (c) HeroicKatora 2020
@@ -6007,7 +5954,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 103 -----
+----- text 102 -----
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -6210,7 +6157,7 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 104 -----
+----- text 103 -----
     MIT License
 
     Copyright (c) Microsoft Corporation.
@@ -6233,7 +6180,7 @@ SOFTWARE.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
------ text 105 -----
+----- text 104 -----
 Boost Software License - Version 1.0 - August 17th, 2003
 
 Permission is hereby granted, free of charge, to any person or organization
@@ -6258,7 +6205,7 @@ FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
------ text 106 -----
+----- text 105 -----
 The MIT License (MIT)
 
 Copyright (c) 2015 Chen Yuheng
@@ -6281,7 +6228,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 107 -----
+----- text 106 -----
 Copyright (c) 2020 Chad Brokaw
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -6302,7 +6249,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
------ text 108 -----
+----- text 107 -----
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -6505,7 +6452,7 @@ THE SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
------ text 109 -----
+----- text 108 -----
 MIT License
 
 Copyright (c) zune-image developers
@@ -6528,7 +6475,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
------ text 110 -----
+----- text 109 -----
 zlib License
 
 (C) zune-image developers
@@ -6549,7 +6496,7 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
------ text 111 -----
+----- text 110 -----
 If not otherwise specified (see below), files in this repository fall under the following license:
 
     Permission to copy, use, modify, sell and distribute this
@@ -6559,7 +6506,7 @@ If not otherwise specified (see below), files in this repository fall under the 
 
 An exception is made for files in readable text which contain their own license information, or files where an accompanying file exists (in the same directory) with a “-license” suffix added to the base-name name of the original file, and an extension of txt, html, or similar. For example “tidy” is accompanied by “tidy-license.txt”.
 
------ text 112 -----
+----- text 111 -----
 Rust/LICENSE.txt:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -6611,7 +6558,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
------ text 113 -----
+----- text 112 -----
 InspiredGitHub:
 https://github.com/sethlopezme/InspiredGitHub.tmtheme/blob/18ddb271179e118cfc2dd83abf88b915b7328a25/LICENSE
 Copyright (c) 2015 Seth Lopez
