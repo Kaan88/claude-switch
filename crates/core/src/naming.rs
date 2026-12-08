@@ -173,8 +173,21 @@ fn run(
 /// One headless, tool-less Claude request with the same isolation as name suggestions (Haiku, an
 /// empty private folder, no tools, MCP, settings or session persistence). Returns the model's text.
 pub fn ask_claude(program: &Path, account: &Account, prompt: &str, cancelled: impl Fn() -> bool) -> io::Result<String> {
-    result_text(&run_text(account, prompt, cancelled, program, &[])?)
-        .ok_or_else(|| io::Error::other("Claude returned no usable answer"))
+    let envelope = run_text(account, prompt, cancelled, program, &[])?;
+    result_text(&envelope).ok_or_else(|| {
+        io::Error::other(error_text(&envelope).unwrap_or_else(|| "Claude returned no usable answer".into()))
+    })
+}
+
+/// Claude Code's own words for an error envelope (a refused login, a plan that cannot be used),
+/// shortened to one line.
+pub fn error_text(envelope: &str) -> Option<String> {
+    let envelope = serde_json::from_str::<Value>(envelope.trim()).ok()?;
+    if envelope["is_error"].as_bool() != Some(true) {
+        return None;
+    }
+    let text = envelope["result"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then(|| text.chars().take(300).collect())
 }
 
 /// The answer text of the CLI's JSON envelope; `None` for an error or an unreadable envelope.
@@ -262,7 +275,16 @@ fn run_text(
     }
     let status = status?;
     if !status.success() {
-        return Err(io::Error::other(format!("Claude exited with {status}")));
+        // Its JSON says why (a refused login, a plan past due) when it wrote one.
+        let until = Instant::now() + Duration::from_secs(2);
+        while !reader.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let why = reader.is_finished().then(|| reader.join().ok()).flatten().and_then(Result::ok);
+        return Err(io::Error::other(match why.as_deref().and_then(error_text) {
+            Some(why) => format!("Claude exited with {status}: {why}"),
+            None => format!("Claude exited with {status}"),
+        }));
     }
     while !writer.is_finished() || !reader.is_finished() {
         if cancelled() {
@@ -280,6 +302,17 @@ fn run_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_envelope_gives_claude_codes_own_reason() {
+        let refused = r#"{"type":"result","is_error":true,"api_error_status":403,"result":"Claude Code can't use your Claude subscription,\n usually because a payment is past due"}"#;
+        assert_eq!(
+            error_text(refused).as_deref(),
+            Some("Claude Code can't use your Claude subscription, usually because a payment is past due")
+        );
+        assert_eq!(error_text(r#"{"is_error":false,"result":"OK"}"#), None);
+        assert_eq!(error_text("not json"), None);
+    }
 
     #[test]
     fn request_contains_only_bounded_excerpts_and_numeric_labels() {

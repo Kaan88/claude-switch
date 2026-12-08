@@ -185,3 +185,18 @@ fn a_copy_of_a_session_this_computer_has_is_refused() {
     assert!(error && text.contains("Reading list") && text.contains("already on this computer"), "{text}");
     assert!(st.compact.imports.is_empty());
 }
+
+#[test]
+fn a_missing_destination_is_made_and_a_relative_or_file_one_is_refused() {
+    let scratch = Scratch::created("cs-import-make");
+    let new = scratch.join("a").join("sbx");
+    assert_eq!(make_folder(&new, false), Ok(()));
+    assert!(new.is_dir(), "made with its parents");
+    assert_eq!(make_folder(&new, false), Ok(()), "there already");
+    assert!(make_folder(Path::new("relative/sbx"), false).is_err());
+    let file = scratch.join("file");
+    std::fs::write(&file, "").unwrap();
+    assert!(make_folder(&file, false).unwrap_err().contains("file"));
+    assert_eq!(make_folder(&scratch.join("demo-only"), true), Ok(()));
+    assert!(!scratch.join("demo-only").exists(), "nothing made in the demo");
+}

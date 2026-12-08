@@ -372,6 +372,8 @@ pub struct Config {
     /// The welcome screen was shown (or skipped). A config written before it existed counts as
     /// seen: only a first start shows it by itself.
     pub welcome_seen: bool,
+    /// The Claude folder last imported from ("Import sessions…"); empty when none.
+    pub import_folder: String,
 }
 
 /// Convenience for callers: the account with this slug.

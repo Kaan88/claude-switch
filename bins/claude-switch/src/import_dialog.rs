@@ -83,7 +83,13 @@ pub struct Queued {
 
 impl AppState {
     pub fn ask_import(&mut self) {
-        self.dialog = Some(Dialog::Import(Box::new(ImportDialog::new())));
+        let mut d = Box::new(ImportDialog::new());
+        // The folder imported from last time, read again.
+        if !self.config.import_folder.is_empty() {
+            d.fields[0].set_text(&self.config.import_folder);
+            d.read(self);
+        }
+        self.dialog = Some(Dialog::Import(d));
     }
 
     /// A folder from the system's picker, for an open Import dialog.
@@ -118,6 +124,20 @@ impl AppState {
             _ => false,
         }
     }
+}
+
+/// The folder a session goes into, made when it is not there yet. Nothing is made in the demo.
+fn make_folder(folder: &Path, demo: bool) -> Result<(), String> {
+    if demo || folder.is_dir() {
+        return Ok(());
+    }
+    if !folder.is_absolute() {
+        return Err("Give the folder's full path.".into());
+    }
+    if folder.exists() {
+        return Err("That is a file, not a folder.".into());
+    }
+    std::fs::create_dir_all(folder).map_err(|e| format!("Switch couldn\u{2019}t make the folder: {e}."))
 }
 
 fn field() -> TextField {
@@ -433,14 +453,18 @@ impl ImportDialog {
             (Phase::Paths(i), OK) => {
                 self.store();
                 let new = PathBuf::from(&self.folders[i].new_folder);
-                if !(st.source.is_demo() || new.is_dir()) {
-                    self.message = Some(("Choose a folder on this computer that exists.".into(), true));
+                if let Err(why) = make_folder(&new, st.source.is_demo()) {
+                    self.message = Some((why, true));
                 } else if i + 1 < self.folders.len() {
                     self.show_folder(i + 1);
                 } else {
                     match self.queue(st.source.is_demo()) {
                         Ok(queued) => {
                             st.compact.imports.extend(queued);
+                            if st.config.import_folder != self.root_text.trim() {
+                                st.config.import_folder = self.root_text.trim().to_owned();
+                                st.save_config();
+                            }
                             return false;
                         }
                         Err((k, why)) => {

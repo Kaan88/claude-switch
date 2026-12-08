@@ -139,6 +139,7 @@ pub fn config() -> Config {
         helpers: Default::default(),
         updates: Default::default(),
         welcome_seen: true,
+        import_folder: String::new(),
     }
 }
 

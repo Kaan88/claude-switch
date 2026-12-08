@@ -348,6 +348,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         helpers,
         updates: UpdatePrefs::read(&file["updates"]),
         welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
+        import_folder: str_field(&file, "importFolder").unwrap_or_default().to_owned(),
     }
 }
 
@@ -537,6 +538,7 @@ fn config_value(config: &Config) -> Value {
         "helpers": config.helpers.json(),
         "updates": config.updates.json(),
         "welcomeSeen": config.welcome_seen,
+        "importFolder": config.import_folder,
     })
 }
 
