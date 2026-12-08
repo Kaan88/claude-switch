@@ -22,6 +22,10 @@ Plan: [LINUX-PORT.md](LINUX-PORT.md) (scope, later, dropped, phases). Read it fi
 4. Before merging into `main`: the Windows checks must pass too (CI's Windows job covers it).
 5. Then P1 in LINUX-PORT.md: process handling (`crates/core/src/running.rs`, the handover pipe, the stream crate's child) is stubbed or Windows-only and is the largest piece; then tray (StatusNotifierItem), notifications, clipboard, single instance (P2), AppImage with the toolkit's updater (P3).
 
+## Workers on Linux (claude-workers, 2026-12-08)
+
+The bridge (Node, no build) has Linux code paths but has never been run on Linux. Install: clone claude-workers to `~/.claude/mcp-servers/workers`, run `./setup.sh`, then `node workers.mjs add`, `list`, `test`. Check first: `node test/test.mjs`, `node test/workers-cli.mjs`, then `node workers.mjs test <worker>` per worker. Claude Code, OpenCode and Codex workers should work once each CLI is installed and signed in; Codex's sandbox differs on Linux (check network and read-only jobs). Windows-only: the Claude Workers desktop app and its installer. State dir: `$TMPDIR/claude-workers`. Docs: its README, docs/bridge.md, docs/configuration.md.
+
 ## Rules that carry over
 
 - Ask before any release; a Fable review of everything since the last tag and the open PRs settled first.
