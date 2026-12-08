@@ -17,13 +17,57 @@ fn v(s: &str) -> Version {
     Version::parse(s).unwrap()
 }
 
-/// A stand-in `claude.cmd` in `dir` that says `version`, records each call in `calls.txt`, and
-/// installs by rewriting its version; a file `slow` makes the install wait, `fail` makes it fail,
-/// `touch` makes it change the program's file, and `linger` makes it start a process of its own
-/// (`linger.cmd`) that writes `late.txt` five seconds later (thirty with a file `long`).
+/// A stand-in program's file name: a batch file on Windows, a shell script elsewhere.
+const PROGRAM: &str = if cfg!(windows) { "claude.cmd" } else { "claude" };
+
+/// Writes a stand-in program at `path`: the batch `windows` text there, else the `sh` text (made
+/// executable).
+fn program_at(path: &Path, windows: &str, unix: &str) {
+    if cfg!(windows) {
+        std::fs::write(path, windows).unwrap();
+    } else {
+        std::fs::write(path, format!("#!/bin/sh\n{unix}")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+/// The text of a stand-in that prints `line`.
+fn says(line: &str) -> (String, String) {
+    (format!("@echo {line}\r\n"), format!("echo '{line}'\n"))
+}
+
+/// A stand-in at `path` that prints `line`.
+fn saying(path: &Path, line: &str) {
+    let (windows, unix) = says(line);
+    program_at(path, &windows, &unix);
+}
+
+/// A stand-in at `path` that waits about `secs` seconds, then prints `line`.
+fn slow_saying(path: &Path, secs: u32, line: &str) {
+    program_at(
+        path,
+        &format!("@ping -n {} 127.0.0.1 >nul\r\n@echo {line}\r\n", secs + 1),
+        &format!("sleep {secs}\necho '{line}'\n"),
+    );
+}
+
+/// A stand-in at `path` that fails with exit code 3.
+fn failing(path: &Path) {
+    program_at(path, "@exit /b 3\r\n", "exit 3\n");
+}
+
+/// A stand-in `claude` in `dir` ([`PROGRAM`]) that says `version`, records each call in
+/// `calls.txt`, and installs by rewriting its version; a file `slow` makes the install wait,
+/// `fail` makes it fail, `touch` makes it change the program's file, and `linger` makes it start a
+/// process of its own (`linger`) that writes `late.txt` five seconds later (thirty with a file
+/// `long`).
 fn stand_in(dir: &Path, version: &str) -> PathBuf {
-    let program = dir.join("claude.cmd");
-    let script = [
+    let program = dir.join(PROGRAM);
+    let windows = [
         "@echo off",
         ">>\"%~dp0calls.txt\" echo %*",
         "if \"%~1\"==\"--version\" goto version",
@@ -49,7 +93,23 @@ fn stand_in(dir: &Path, version: &str) -> PathBuf {
         "",
     ]
     .join("\r\n");
-    std::fs::write(&program, script).unwrap();
+    let unix = r#"d=$(dirname "$0")
+echo "$*" >>"$d/calls.txt"
+case "$1" in
+--version) cat "$d/version.txt"; exit 0 ;;
+install)
+    echo "Downloading $2"
+    if [ -e "$d/linger" ]; then "$d/linger.sh" & fi
+    if [ -e "$d/touch" ]; then touch "$0"; fi
+    if [ -e "$d/slow" ]; then sleep 7; fi
+    if [ -e "$d/fail" ]; then echo "Could not download $2"; exit 1; fi
+    echo "$2 (Claude Code)" >"$d/version.txt"
+    echo "Installed $2"
+    exit 0 ;;
+esac
+exit 9
+"#;
+    program_at(&program, &windows, unix);
     let linger = [
         "@echo off",
         "if exist \"%~dp0long\" (ping -n 31 127.0.0.1 >nul) else (ping -n 6 127.0.0.1 >nul)",
@@ -57,8 +117,13 @@ fn stand_in(dir: &Path, version: &str) -> PathBuf {
         "",
     ]
     .join("\r\n");
-    std::fs::write(dir.join("linger.cmd"), linger).unwrap();
-    std::fs::write(dir.join("version.txt"), format!("{version} (Claude Code)\r\n")).unwrap();
+    let linger_unix = r#"d=$(dirname "$0")
+if [ -e "$d/long" ]; then sleep 30; else sleep 5; fi
+echo late >"$d/late.txt"
+"#;
+    program_at(&dir.join(if cfg!(windows) { "linger.cmd" } else { "linger.sh" }), &linger, linger_unix);
+    let end = if cfg!(windows) { "\r\n" } else { "\n" };
+    std::fs::write(dir.join("version.txt"), format!("{version} (Claude Code){end}")).unwrap();
     program
 }
 
@@ -185,7 +250,7 @@ fn an_address_that_times_out_or_gives_no_list_is_a_reason_and_only_the_file_is_a
     let base = "https://updates.example/cs".to_owned();
     let answer = lookup::run(&ask(&dir, base.clone(), None, timeout, 1), || {});
     assert_eq!(answer.passed.unwrap_err(), "the update address did not answer in time");
-    assert_eq!(answer.installed.unwrap_err(), "no claude.exe was found");
+    assert_eq!(answer.installed.unwrap_err(), lookup::NOT_FOUND);
     assert_eq!(*asked.lock().unwrap(), [("https://updates.example/cs/claude-code-ok.txt".to_owned(), LOOKUP_LIMIT)]);
     let page: lookup::Fetch = Arc::new(|_, _| Ok(b"<html>404</html>".to_vec()));
     let answer = lookup::run(&ask(&dir, base, None, page, 1), || {});
@@ -584,13 +649,17 @@ fn a_running_program_is_the_native_one_by_its_file_not_by_how_its_path_is_spelle
     let versions = dir.join("versions");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&versions).unwrap();
-    let native = bin.join("claude.exe");
+    let native = bin.join(install::PROGRAM);
     std::fs::write(&native, "x").unwrap();
     std::fs::write(versions.join("2.1.333"), "x").unwrap();
     std::fs::write(dir.join("other.exe"), "x").unwrap();
     let programs = [native.clone()];
-    // Another spelling of the same file: other case, a `.` and a `..` on the way.
-    let spelled = PathBuf::from(dir.display().to_string().to_uppercase()).join("bin").join(".").join("CLAUDE.EXE");
+    // Another spelling of the same file: a `.` on the way (and on Windows, other case).
+    let spelled = if cfg!(windows) {
+        PathBuf::from(dir.display().to_string().to_uppercase()).join("bin").join(".").join("CLAUDE.EXE")
+    } else {
+        dir.join("bin").join(".").join(install::PROGRAM)
+    };
     assert!(install::is_native(&spelled, &programs, &versions));
     assert!(install::is_native(&bin.join("..").join("versions").join("2.1.333"), &programs, &versions));
     // Not the same file though its name is (the desktop app's copy, elsewhere).
@@ -600,10 +669,11 @@ fn a_running_program_is_the_native_one_by_its_file_not_by_how_its_path_is_spelle
     assert!(!install::is_native(&dir.join("versions-old"), &programs, &versions));
 }
 
-/// Seams with a native install at `dir/bin/claude.cmd` and kept versions in `dir/versions`.
+/// Seams with a native install at `dir/bin/claude.cmd` ([`PROGRAM`]) and kept versions in
+/// `dir/versions`.
 fn native_seams(dir: &Path, program: Option<PathBuf>) -> Seams {
     let mut s = seams(dir, program, Vec::new());
-    s.native = Some(dir.join("bin").join("claude.cmd"));
+    s.native = Some(dir.join("bin").join(PROGRAM));
     s.versions = Some(dir.join("versions"));
     s
 }
@@ -611,11 +681,11 @@ fn native_seams(dir: &Path, program: Option<PathBuf>) -> Seams {
 /// A kept version in `dir/versions` that answers `--version` with `says` (or fails, for `None`).
 fn kept(dir: &Path, version: &str, says: Option<&str>) {
     std::fs::create_dir_all(dir.join("versions")).unwrap();
-    let body = match says {
-        Some(says) => format!("@echo {says} (Claude Code)\r\n"),
-        None => "@exit /b 3\r\n".to_owned(),
-    };
-    std::fs::write(dir.join("versions").join(version), body).unwrap();
+    let path = dir.join("versions").join(version);
+    match says {
+        Some(says) => saying(&path, &format!("{says} (Claude Code)")),
+        None => failing(&path),
+    }
 }
 
 #[test]
@@ -625,7 +695,7 @@ fn a_claude_first_on_the_path_that_is_not_the_native_install_is_not_updated_and_
     std::fs::create_dir_all(&elsewhere).unwrap();
     let program = stand_in(&elsewhere, "2.1.333");
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    std::fs::write(dir.join("bin").join("claude.cmd"), "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    saying(&dir.join("bin").join(PROGRAM), "2.1.333 (Claude Code)");
     let base = served(&dir, &["2.1.335"]);
     for start in 0..2 {
         let mut app = window(native_seams(&dir, Some(program.clone())));
@@ -680,14 +750,16 @@ fn a_working_native_program_not_on_the_path_is_read_directly_and_nothing_is_touc
 
 #[test]
 fn a_program_whose_version_is_slow_or_fails_is_only_said_once_and_nothing_is_touched() {
-    for (tag, body) in
-        [("slow", "@ping -n 6 127.0.0.1 >nul\r\n@echo 2.1.335 (Claude Code)\r\n"), ("fails", "@exit /b 3\r\n")]
-    {
+    for tag in ["slow", "fails"] {
         let dir = Scratch::created(&format!("cs-cc-unreadable-{tag}"));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let native = bin.join("claude.cmd");
-        std::fs::write(&native, body).unwrap();
+        let native = bin.join(PROGRAM);
+        if tag == "slow" {
+            slow_saying(&native, 5, "2.1.335 (Claude Code)");
+        } else {
+            failing(&native);
+        }
         // A kept version that would answer: it is not put in place by itself.
         kept(&dir, "2.1.335", Some("2.1.335"));
         let before = (listing(&bin), listing(&dir.join("versions")));
@@ -702,7 +774,7 @@ fn a_program_whose_version_is_slow_or_fails_is_only_said_once_and_nothing_is_tou
             let info = format!("{:?}", app.info);
             if start == 0 {
                 assert!(info.contains("could not be read") && info.contains("nothing was changed"), "{tag}: {info}");
-                assert!(info.contains("irm https://claude.ai/install.ps1 | iex"), "{tag}: {info}");
+                assert!(info.contains(install::REINSTALL), "{tag}: {info}");
             } else {
                 assert!(app.info.is_none(), "{tag}: said once: {info}");
             }
@@ -712,7 +784,7 @@ fn a_program_whose_version_is_slow_or_fails_is_only_said_once_and_nothing_is_tou
     }
 }
 
-/// A missing native program: `dir/bin` without `claude.cmd`, nothing on the PATH.
+/// A missing native program: `dir/bin` without its program, nothing on the PATH.
 fn missing_window(dir: &Path, base: String) -> AppState {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     let mut app = window(native_seams(dir, None));
@@ -745,8 +817,8 @@ fn a_missing_program_is_offered_back_only_from_a_list_read_now_and_only_put_back
     let mut app = missing_window(&dir, base.clone());
     let info = shown(&app);
     assert!(info.contains("Put back Claude Code 2.1.333") && !info.contains("2.1.335"), "{info}");
-    assert!(info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
-    let native = dir.join("bin").join("claude.cmd");
+    assert!(info.contains(install::REINSTALL), "{info}");
+    let native = dir.join("bin").join(PROGRAM);
     assert!(!native.exists(), "nothing is put back by itself");
     assert!(!app.tabs.list.is_empty(), "the tabs open (as they can)");
     // Asked: it is put back, checked, and said; no trial copy is left.
@@ -782,7 +854,7 @@ fn a_missing_program_is_offered_back_only_from_a_list_read_now_and_only_put_back
     // ...nor one remembered from another address: only reinstalling is offered.
     let app = missing_window(&dir, dir.join("elsewhere").display().to_string());
     let info = shown(&app);
-    assert!(!info.contains("Put back") && info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
+    assert!(!info.contains("Put back") && info.contains(install::REINSTALL), "{info}");
 }
 
 #[test]
@@ -791,17 +863,18 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
     kept(&dir, "2.1.335", Some("2.1.335"));
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let native = bin.join("claude.cmd");
+    let native = bin.join(PROGRAM);
     let versions = dir.join("versions");
     let busy: install::Running = Arc::new(|| vec!["process 7".into()]);
     let idle: install::Running = Arc::new(Vec::new);
     let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.335"), v("2.1.336")]));
     let why = install::put_back(&native, &versions, &v("2.1.335"), &busy, &counts).unwrap_err();
     assert!(why.contains("Claude Code runs (process 7)"), "{why}");
-    std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    saying(&native, "2.1.333 (Claude Code)");
+    let there = std::fs::read_to_string(&native).unwrap();
     let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts).unwrap_err();
     assert!(why.contains("is there again"), "{why}");
-    assert_eq!(std::fs::read_to_string(&native).unwrap(), "@echo 2.1.333 (Claude Code)\r\n", "never replaced");
+    assert_eq!(std::fs::read_to_string(&native).unwrap(), there, "never replaced");
     // A kept copy that does not answer as its version: nothing is moved, the trial copy goes.
     std::fs::remove_file(&native).unwrap();
     kept(&dir, "2.1.336", Some("2.1.330"));
@@ -819,11 +892,11 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
     assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
     // A program that comes while the copy is checked is never replaced: the kept copy, run from
     // beside the program, puts one there itself.
-    std::fs::write(
-        versions.join("2.1.337"),
+    program_at(
+        &versions.join("2.1.337"),
         "@echo came meanwhile>\"%~dp0claude.cmd\"\r\n@echo 2.1.337 (Claude Code)\r\n",
-    )
-    .unwrap();
+        "echo 'came meanwhile' >\"$(dirname \"$0\")/claude\"\necho '2.1.337 (Claude Code)'\n",
+    );
     let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.337")]));
     let why = install::put_back(&native, &versions, &v("2.1.337"), &idle, &counts).unwrap_err();
     assert!(why.contains("is there again"), "{why}");
@@ -857,8 +930,8 @@ fn an_install_is_refused_when_the_program_changed_since_the_starts_check() {
 fn the_lookups_limit_covers_the_lookup_only_and_a_given_up_lookup_writes_nothing() {
     // A remembered list is known at once, though the version takes two seconds.
     let dir = Scratch::created("cs-cc-listed");
-    let slow = dir.join("claude.cmd");
-    std::fs::write(&slow, "@ping -n 3 127.0.0.1 >nul\r\n@echo 2.1.335 (Claude Code)\r\n").unwrap();
+    let slow = dir.join(PROGRAM);
+    slow_saying(&slow, 2, "2.1.335 (Claude Code)");
     let base = served(&dir, &["2.1.335"]);
     let now_ms = claude_switch_core::usage::now_ms();
     list::Remembered { base: base.clone(), checked_ms: now_ms, passed: vec![v("2.1.335")], ..Default::default() }
@@ -1035,8 +1108,8 @@ fn a_version_withdrawn_in_any_list_read_from_the_address_is_never_offered_or_ins
     let base = served_text(&dir, "claude-code-ok: 1\nok: 2.1.333\nwithdrawn: 2.1.335\n");
     // A start with the program there reads the withdrawal.
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let native = dir.join("bin").join("claude.cmd");
-    std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    let native = dir.join("bin").join(PROGRAM);
+    saying(&native, "2.1.333 (Claude Code)");
     let mut app = window(native_seams(&dir, Some(native.clone())));
     app.config.updates.base = base.clone();
     app.start_cc_update(Instant::now());
@@ -1048,7 +1121,7 @@ fn a_version_withdrawn_in_any_list_read_from_the_address_is_never_offered_or_ins
     let info = shown(&app);
     assert!(info.contains("Put back Claude Code 2.1.333") && !info.contains("2.1.335"), "{info}");
     // With the program there, it is not installed either.
-    std::fs::write(&native, "@echo 2.1.333 (Claude Code)\r\n").unwrap();
+    saying(&native, "2.1.333 (Claude Code)");
     let mut app = window(native_seams(&dir, Some(native.clone())));
     app.config.updates.base = base;
     app.start_cc_update(Instant::now());
@@ -1067,7 +1140,7 @@ fn a_list_that_does_not_read_is_not_stood_in_for_by_the_remembered_one() {
         .unwrap();
     let app = missing_window(&dir, base);
     let info = shown(&app);
-    assert!(!info.contains("Put back") && info.contains("irm https://claude.ai/install.ps1 | iex"), "{info}");
+    assert!(!info.contains("Put back") && info.contains(install::REINSTALL), "{info}");
 }
 
 #[test]

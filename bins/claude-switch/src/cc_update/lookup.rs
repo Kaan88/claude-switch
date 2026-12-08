@@ -5,8 +5,8 @@
 //! It changes nothing of Claude Code: it reads, and writes only Switch's own remembered answer
 //! (and not even that once the window has given up on it, [`Ask::cancel`]).
 
-/// The lookup's answer when no `claude.exe` was found anywhere.
-pub const NOT_FOUND: &str = "no claude.exe was found";
+/// The lookup's answer when no Claude Code program was found anywhere.
+pub const NOT_FOUND: &str = if cfg!(windows) { "no claude.exe was found" } else { "no claude program was found" };
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

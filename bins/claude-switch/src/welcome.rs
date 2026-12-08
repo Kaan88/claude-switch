@@ -197,7 +197,8 @@ impl Welcome {
                 None => "Looking…".to_owned(),
                 Some(Some(path)) => format!("Found: {}", path.display()),
                 Some(None) => format!(
-                    "Not found. Switch opens your sessions in it. In PowerShell, run: {}",
+                    "Not found. Switch opens your sessions in it. {}, run: {}",
+                    if cfg!(windows) { "In PowerShell" } else { "In a terminal" },
                     crate::cc_update::INSTALL_LINE
                 ),
             };

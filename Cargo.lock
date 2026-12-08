@@ -436,6 +436,7 @@ dependencies = [
  "claude-switch-stream",
  "getrandom 0.4.3",
  "htmd",
+ "libc",
  "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",
  "mdshared-fetch",
  "mdshared-highlight 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",

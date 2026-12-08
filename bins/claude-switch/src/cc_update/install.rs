@@ -181,13 +181,20 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
 /// The installer and everything it starts, in a Windows job object: started suspended, put in
 /// the job, then let go, so no process it starts is outside the job, and ending the job ends them
 /// all. Closing the job ends nothing: after a normal end, what the installer left runs on.
+///
+/// On Unix the job is a process group the installer leads from its start, which what it starts
+/// joins (unless it makes a session of its own); held still with SIGSTOP, ended with SIGKILL.
 mod tree {
     use std::process::{Child, Command};
 
     #[cfg(windows)]
     pub struct Job(windows_sys::Win32::Foundation::HANDLE);
 
-    #[cfg(not(windows))]
+    /// The process group, by its leader's id.
+    #[cfg(unix)]
+    pub struct Job(libc::pid_t);
+
+    #[cfg(not(any(windows, unix)))]
     pub struct Job;
 
     #[cfg(windows)]
@@ -226,9 +233,40 @@ mod tree {
         Ok((child, job))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+        let child = command.spawn()?;
+        let job = libc::pid_t::try_from(child.id()).ok().map(Job);
+        Ok((child, job))
+    }
+
+    #[cfg(not(any(windows, unix)))]
     pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Option<Job>)> {
         Ok((command.spawn()?, None))
+    }
+
+    /// Sends `signal` to the whole group.
+    #[cfg(unix)]
+    fn signal(job: &Job, signal: libc::c_int) {
+        // SAFETY: a plain system call; a group that is gone gives ESRCH.
+        unsafe { libc::killpg(job.0, signal) };
+    }
+
+    /// The live processes of the group and whether each is stopped, from `/proc`.
+    #[cfg(unix)]
+    pub(super) fn members(job: &Job) -> Vec<(u32, bool)> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| {
+                let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let mut rest = text.get(text.rfind(')')? + 1..)?.split_whitespace();
+                let state = rest.next()?.chars().next()?;
+                let _parent = rest.next()?;
+                let group: libc::pid_t = rest.next()?.parse().ok()?;
+                (group == job.0 && state != 'Z' && state != 'X').then_some((pid, state == 'T' || state == 't'))
+            })
+            .collect()
     }
 
     /// Lets the suspended threads of `pid` run; how many were let go.
@@ -266,7 +304,11 @@ mod tree {
     }
 
     /// The threads of the job's processes (or the installer's alone, without a job), held still.
-    pub struct Frozen(#[cfg(windows)] pub(super) Vec<windows_sys::Win32::Foundation::HANDLE>);
+    /// On Unix: the group that was stopped.
+    pub struct Frozen(
+        #[cfg(windows)] pub(super) Vec<windows_sys::Win32::Foundation::HANDLE>,
+        #[cfg(unix)] Option<libc::pid_t>,
+    );
 
     impl Frozen {
         /// Lets the threads go on (`resume`), or only lets go of them (their processes ended).
@@ -281,7 +323,11 @@ mod tree {
                     windows_sys::Win32::Foundation::CloseHandle(h);
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            if let (Some(group), true) = (self.0, resume) {
+                signal(&Job(group), libc::SIGCONT);
+            }
+            #[cfg(not(any(windows, unix)))]
             let _ = resume;
         }
     }
@@ -397,7 +443,20 @@ mod tree {
         true
     }
 
-    #[cfg(not(windows))]
+    /// Stops the whole group, and returns once every process in it has stopped (or after a
+    /// second): a process still running could change the program after the look that follows.
+    #[cfg(unix)]
+    pub fn freeze(job: Option<&Job>, _child: u32) -> Frozen {
+        let Some(job) = job else { return Frozen(None) };
+        signal(job, libc::SIGSTOP);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while members(job).iter().any(|&(_, stopped)| !stopped) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Frozen(Some(job.0))
+    }
+
+    #[cfg(not(any(windows, unix)))]
     pub fn freeze(_job: Option<&Job>, _child: u32) -> Frozen {
         Frozen()
     }
@@ -409,7 +468,12 @@ mod tree {
             // SAFETY: the job handle is open.
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) };
         }
-        #[cfg(not(windows))]
+        // SIGKILL ends a stopped process too; SIGCONT lets nothing run in between.
+        #[cfg(unix)]
+        if let Some(job) = job {
+            signal(job, libc::SIGKILL);
+        }
+        #[cfg(not(any(windows, unix)))]
         let _ = job;
         let _ = child.kill();
         let _ = child.wait();
@@ -418,7 +482,15 @@ mod tree {
 
 /// What to do when Claude Code's program is missing or broken and nothing can be put back: the
 /// official installer, run by the owner.
-pub const REINSTALL: &str = "irm https://claude.ai/install.ps1 | iex";
+pub const REINSTALL: &str = if cfg!(windows) {
+    "irm https://claude.ai/install.ps1 | iex"
+} else {
+    "curl -fsSL https://claude.ai/install.sh | bash"
+};
+/// Where [`REINSTALL`] is run, for the notices.
+pub const IN_SHELL: &str = if cfg!(windows) { "in PowerShell" } else { "in a terminal" };
+/// The native program's file name (`~/.local/bin/claude.exe`; elsewhere a link to the kept version).
+pub const PROGRAM: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
 
 /// The versions that count now, read from the address at the moment of asking (`Err`: it could
 /// not be read). Injected for tests.
@@ -463,8 +535,8 @@ pub fn put_back(
     let dir = native.parent().ok_or("the program's folder is unknown")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be made ({e})", dir.display()))?;
     let stem = native.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = native.extension().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let trial = dir.join(format!("{stem}-put-back-{}.{ext}", claude_switch_core::usage::now_ms()));
+    let ext = native.extension().map(|n| format!(".{}", n.to_string_lossy())).unwrap_or_default();
+    let trial = dir.join(format!("{stem}-put-back-{}{ext}", claude_switch_core::usage::now_ms()));
     let result = (|| {
         std::fs::copy(&kept, &trial).map_err(|e| format!("the kept copy could not be copied ({e})"))?;
         match lookup::read_version(&trial, lookup::VERSION_LIMIT) {
@@ -534,7 +606,7 @@ pub fn is_native(image: &Path, programs: &[PathBuf], versions: &Path) -> bool {
 /// `claude.exe` whose file cannot be read (another user's, an elevated one) counts: it may hold
 /// the file.
 pub fn native_running(programs: Vec<PathBuf>, versions: PathBuf) -> Vec<String> {
-    processes("claude.exe")
+    processes(PROGRAM)
         .into_iter()
         .filter(|(_, image)| image.as_deref().is_none_or(|image| is_native(image, &programs, &versions)))
         .map(|(pid, image)| match image {
@@ -591,7 +663,32 @@ fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
     out
 }
 
-#[cfg(not(windows))]
+/// Unix: every process whose program file is the native install's (its `exe` link read, not its
+/// name: started through `~/.local/bin/claude` a version file runs as `claude`, started directly
+/// as its version), and, as `None`, those named `name` whose link cannot be read (another
+/// user's). This process is left out.
+#[cfg(unix)]
+fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mine = std::process::id();
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != mine)
+        .filter_map(|pid| match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            // A file replaced while it runs reads with " (deleted)" after its path.
+            Ok(image) => {
+                let text = image.to_string_lossy();
+                let image = text.strip_suffix(" (deleted)").map_or(image.clone(), PathBuf::from);
+                Some((pid, Some(image)))
+            }
+            Err(_) => {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+                (comm.trim_end() == name).then_some((pid, None))
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(any(windows, unix)))]
 fn processes(_name: &str) -> Vec<(u32, Option<PathBuf>)> {
     Vec::new()
 }
@@ -613,6 +710,58 @@ mod tests {
         assert_eq!(clean("\u{1b}[32m✔\u{1b}[0m Installed 2.1.335"), "✔ Installed 2.1.335");
         assert_eq!(clean("Downloading 10%\rDownloading 55%"), "Downloading 55%");
         assert_eq!(clean(&"x".repeat(400)).len(), 160);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_frozen_installer_is_in_its_group_held_still_and_ended_with_it() {
+        // sh starts sleep: the installer and a process of its own, both in the group.
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30; true"]);
+        let (mut child, job) = tree::spawn(&mut command).unwrap();
+        let job = job.expect("the installer leads its group");
+        let until = Instant::now() + Duration::from_secs(10);
+        while tree::members(&job).len() < 2 {
+            assert!(Instant::now() < until, "sleep started in the group");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let frozen = tree::freeze(Some(&job), child.id());
+        assert!(tree::members(&job).iter().all(|&(_, stopped)| stopped), "all held still");
+        frozen.release(true);
+        assert!(tree::members(&job).iter().all(|&(_, stopped)| !stopped), "all let go");
+        tree::end(&mut child, Some(&job));
+        assert!(child.try_wait().unwrap().is_some());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !tree::members(&job).is_empty() {
+            assert!(Instant::now() < until, "sleep ended with the group");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A program of the versions folder runs, under its version's name: it is found by its file.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_kept_version_is_found_by_its_file_and_another_program_is_not() {
+        let dir = crate::testing::Scratch::created("cs-cc-running");
+        let versions = dir.join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        let kept = versions.join("2.1.333");
+        std::fs::copy("/bin/sleep", &kept).unwrap();
+        let programs = vec![dir.join("bin").join(PROGRAM)];
+        let before = native_running(programs.clone(), versions.clone());
+        let mut running = Command::new(&kept).arg("30").spawn().unwrap();
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let found = loop {
+            let now = native_running(programs.clone(), versions.clone());
+            if now.len() > before.len() || Instant::now() >= until {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = (running.kill(), other.kill(), running.wait(), other.wait());
+        assert!(found.contains(&format!("process {}", running.id())), "{found:?}");
+        assert!(!found.contains(&format!("process {}", other.id())), "{found:?}");
     }
 
     #[cfg(windows)]

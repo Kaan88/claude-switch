@@ -43,7 +43,7 @@ const SKIP: u32 = 77;
 pub const PUT_BACK: u32 = 0x4600_0001;
 /// The info bar's button that copies the install line.
 pub const COPY_INSTALL: u32 = 0x4600_0002;
-/// The PowerShell line that installs Claude Code.
+/// The line that installs Claude Code (PowerShell on Windows, a shell elsewhere).
 pub const INSTALL_LINE: &str = install::REINSTALL;
 
 /// A notice of the update, shown in the info bar.
@@ -89,7 +89,7 @@ impl Seams {
     fn production(roots: &claude_switch_core::Roots) -> Seams {
         let program = crate::compact_runner::native_program("claude");
         let local = roots.home.join(".local");
-        let native = local.join("bin").join("claude.exe");
+        let native = local.join("bin").join(install::PROGRAM);
         let versions = local.join("share").join("claude").join("versions");
         let programs: Vec<PathBuf> = program.iter().cloned().chain([native.clone()]).collect();
         let for_running = versions.clone();
@@ -451,7 +451,8 @@ impl AppState {
                     "Claude Code does not answer",
                     format!(
                         "Claude Code's version could not be read ({why}); nothing was changed. If Claude Code \
-                         does not start, reinstall it: in PowerShell, run {}. This is said once.",
+                         does not start, reinstall it: {}, run {}. This is said once.",
+                        install::IN_SHELL,
                         install::REINSTALL
                     ),
                 );
@@ -487,9 +488,10 @@ impl AppState {
                     Notice::Warn,
                     "Claude Code is not updated by Switch",
                     format!(
-                        "The claude.exe first on the PATH ({}) is not Claude Code's native install \
-                         (~/.local/bin/claude.exe), so Switch does not install {version} into it. This is said once.",
-                        program.display()
+                        "The {name} first on the PATH ({}) is not Claude Code's native install \
+                         (~/.local/bin/{name}), so Switch does not install {version} into it. This is said once.",
+                        program.display(),
+                        name = install::PROGRAM,
                     ),
                 );
             }
@@ -504,7 +506,7 @@ impl AppState {
     /// The native program is missing: said with what can be put back (a button), or only how to
     /// reinstall.
     fn cc_missing(&mut self, missing: lookup::Missing) {
-        let reinstall = format!("To reinstall Claude Code instead, in PowerShell run: {}", install::REINSTALL);
+        let reinstall = format!("To reinstall Claude Code instead, {} run: {}", install::IN_SHELL, install::REINSTALL);
         let at = missing.native.display().to_string();
         self.cc_update.outcome = Some("Not updated: its program is missing.".to_owned());
         match &missing.offer {
@@ -578,7 +580,8 @@ impl AppState {
                 Notice::Warn,
                 "Claude Code was not put back",
                 format!(
-                    "Claude Code was not put back: {why}. To reinstall it, in PowerShell run: {}",
+                    "Claude Code was not put back: {why}. To reinstall it, {} run: {}",
+                    install::IN_SHELL,
                     install::REINSTALL
                 ),
             ),
@@ -684,10 +687,14 @@ impl AppState {
         self.cc_notice_with(
             Notice::Warn,
             "Claude Code was not found",
-            format!(
-                "Switch found no claude.exe. A copy installed with npm or a batch file does not count. To install it, in PowerShell run: {}",
-                install::REINSTALL
-            ),
+            if cfg!(windows) {
+                format!(
+                    "Switch found no claude.exe. A copy installed with npm or a batch file does not count. To install it, in PowerShell run: {}",
+                    install::REINSTALL
+                )
+            } else {
+                format!("Switch found no claude program. To install it, in a terminal run: {}", install::REINSTALL)
+            },
             Some((COPY_INSTALL, "Copy the install line".to_owned())),
         );
         self.cc_release(now);
