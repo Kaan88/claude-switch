@@ -86,27 +86,29 @@ fn service_of(config_dir: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-/// Whether the login Keychain holds the item (never reads its secret).
-pub fn has_login(service: &str) -> bool {
+/// Whether the login Keychain holds the item (never reads its secret), or why that could not be
+/// told (a locked Keychain, ...). Only a known answer is reused for [`FRESH`].
+pub fn has_login(service: &str) -> Result<bool, ReadError> {
     static SEEN: Mutex<Vec<(String, Instant, bool)>> = Mutex::new(Vec::new());
     let now = Instant::now();
     if let Ok(seen) = SEEN.lock()
         && let Some((_, _, found)) = seen.iter().find(|(s, at, _)| s == service && now.duration_since(*at) < FRESH)
     {
-        return *found;
+        return Ok(*found);
     }
-    let found = Command::new(SECURITY)
+    let status = Command::new(SECURITY)
         .args(["find-generic-password", "-s", service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
+        .map_err(|_| ReadError::NotRun)?;
+    let found = outcome(status.code())?;
     if let Ok(mut seen) = SEEN.lock() {
         seen.retain(|(s, ..)| s != service);
         seen.push((service.to_string(), now, found));
     }
-    found
+    Ok(found)
 }
 
 /// The item's secret (the credentials JSON), `Ok(None)` when there is no item, or why the
