@@ -420,6 +420,7 @@ pub fn is_login(launch: &Launch) -> bool {
 }
 
 /// The launch of the desktop executable `exe` as `account`.
+#[cfg(windows)]
 fn desktop_launch(exe: PathBuf, account: &Account) -> Launch {
     let args = if account.primary {
         Vec::new()
@@ -472,6 +473,7 @@ pub fn detect_desktop() -> bool {
 }
 
 /// The first of `names` found in a folder of `path` (a `PATH`-style list).
+#[cfg(any(windows, test))]
 fn first_on_path(path: Option<&std::ffi::OsStr>, names: &[&'static str]) -> Option<&'static str> {
     let dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
     names.iter().copied().find(|name| dirs.iter().any(|d| d.join(name).is_file()))
@@ -484,17 +486,32 @@ fn without_cli_env() -> Vec<String> {
 /// A plain shell (`pwsh.exe`, else `powershell.exe`, else `cmd.exe`, whichever is on the `PATH`) in `cwd`.
 /// It gets no Claude session's identity or login and no `CLAUDE_CONFIG_DIR`: a `claude` typed in it
 /// is the first account's, as in any new terminal.
+/// Elsewhere the shell is `$SHELL` when it names an absolute path, else `bash`.
 pub fn shell(cwd: &Path) -> Launch {
-    let path = std::env::var_os("PATH");
-    let program = first_on_path(path.as_deref(), &["pwsh.exe", "powershell.exe", "cmd.exe"]).unwrap_or("cmd.exe");
+    #[cfg(windows)]
+    let program = {
+        let path = std::env::var_os("PATH");
+        PathBuf::from(first_on_path(path.as_deref(), &["pwsh.exe", "powershell.exe", "cmd.exe"]).unwrap_or("cmd.exe"))
+    };
+    #[cfg(not(windows))]
+    let program = unix_shell(std::env::var_os("SHELL"));
     Launch {
-        program: PathBuf::from(program),
+        program,
         args: Vec::new(),
         cwd: Some(cwd.to_path_buf()),
         env: BTreeMap::new(),
         env_remove: without_cli_env(),
         place: Place::Terminal,
         label: format!("Shell · {}", folder_name(cwd)),
+    }
+}
+
+/// `$SHELL` when it is an absolute path, else `bash` (found on the `PATH` by the runner).
+#[cfg(not(windows))]
+fn unix_shell(value: Option<std::ffi::OsString>) -> PathBuf {
+    match value.map(PathBuf::from) {
+        Some(shell) if shell.is_absolute() => shell,
+        _ => PathBuf::from("bash"),
     }
 }
 

@@ -197,15 +197,17 @@ fn no_launch_passes_on_a_sessions_identity_or_login() {
     let t = TempDir::new("lau-identity");
     let (roots, config) = setup(&t);
     for account in ["main", "work"] {
-        let launches = [
+        #[allow(unused_mut)] // the desktop app's launch is Windows-only
+        let mut launches = vec![
             resume(&roots, &config, &session(&t.0), account, App::Cli, &[]).unwrap(),
             resume(&roots, &config, &session(&t.0), account, App::Desktop, &[]).unwrap(),
             new_session(&roots, &config, account, App::Cli, &t.0).unwrap(),
             login(&roots, &config, account).unwrap(),
             fork(&roots, &config, &session(&t.0), account, COPY).unwrap(),
             shell(&t.0),
-            desktop_launch(PathBuf::from("Claude.exe"), find_account(&config, account).unwrap()),
         ];
+        #[cfg(windows)]
+        launches.push(desktop_launch(PathBuf::from("Claude.exe"), find_account(&config, account).unwrap()));
         for l in launches {
             for var in [
                 "CLAUDE_CODE_OAUTH_TOKEN",
@@ -358,6 +360,7 @@ fn new_sessions_and_logins_are_terminal_launches() {
     assert!(!is_login(&other));
 }
 
+#[cfg(windows)]
 #[test]
 fn the_desktop_app_gets_its_own_data_folder_for_a_further_account() {
     let t = TempDir::new("lau-desktop");
