@@ -1,20 +1,12 @@
-//! The notification area off this platform: no icon, no balloons, no menu. Phase P2 of the Linux
-//! port (docs/LINUX-PORT.md) puts a StatusNotifierItem here. `enabled` stays false, so the app
+//! The notification area off this platform: no icon, no balloons, no menu. Linux has its own
+//! (`tray_linux.rs`); this is for the other Unix systems. `enabled` stays false, so the app
 //! never hides its window to a tray it does not have.
 
 use std::time::Instant;
 
 use winit::window::Window;
 
-#[derive(Clone, Copy)]
-#[allow(dead_code)] // Only the Windows tray sends these.
-pub enum Event {
-    Menu(Option<(i32, i32)>),
-    Open,
-    BalloonClick,
-    BalloonDone,
-    ExplorerRestarted,
-}
+pub use crate::tray_menu::Event;
 
 #[derive(Default)]
 pub struct Tray;
@@ -48,6 +40,12 @@ impl Tray {
         None
     }
 
+    pub fn set_menu(&mut self, _entries: Vec<(crate::tray_menu::Choice, String)>) {}
+
+    pub fn events(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+
     pub fn menu(&self, _at: Option<(i32, i32)>, _labels: &[String]) -> Option<usize> {
         None
     }
@@ -55,6 +53,11 @@ impl Tray {
 
 pub fn flash(window: &Window) {
     window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+}
+
+pub fn hide(window: &Window) -> bool {
+    window.set_visible(false);
+    true
 }
 
 pub fn show(window: &Window) {

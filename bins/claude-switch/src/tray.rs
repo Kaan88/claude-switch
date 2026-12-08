@@ -15,14 +15,7 @@ const SUBCLASS: usize = 71;
 const ICON: u32 = 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1; // SDK: NIN_SELECT | NINF_KEY
 
-#[derive(Clone, Copy)]
-pub enum Event {
-    Menu(Option<(i32, i32)>),
-    Open,
-    BalloonClick,
-    BalloonDone,
-    ExplorerRestarted,
-}
+pub use crate::tray_menu::Event;
 
 type Callback = Box<dyn Fn(Event)>;
 thread_local! {
@@ -221,6 +214,14 @@ impl Tray {
         target
     }
 
+    /// The menu is built when it is opened ([`Tray::menu`]); nothing is kept.
+    pub fn set_menu(&mut self, _entries: Vec<(crate::tray_menu::Choice, String)>) {}
+
+    /// Only the Linux tray has events of its own to take.
+    pub fn events(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+
     pub fn menu(&self, at: Option<(i32, i32)>, labels: &[String]) -> Option<usize> {
         if !self.added {
             return None;
@@ -371,6 +372,12 @@ pub fn flash(window: &Window) {
         // SAFETY: hwnd is the live app window and data lives through the call.
         unsafe { FlashWindowEx(&data) };
     }
+}
+
+/// Takes the window off the screen for close to tray; true when it is hidden.
+pub fn hide(window: &Window) -> bool {
+    window.set_visible(false);
+    true
 }
 
 pub fn show(window: &Window) {

@@ -1,0 +1,410 @@
+//! The notification area on Linux: a StatusNotifierItem (KDE Plasma's tray) through the toolkit's
+//! `tray`, and notices through the desktop's notification server (`mdshared_ui::notify`,
+//! `org.freedesktop.Notifications`). The same interface as the Windows tray (`tray.rs`), so the
+//! app's call sites do not change; what differs:
+//!
+//! - The menu is the panel's own, drawn from a copy kept current ([`Tray::set_menu`]); a choice
+//!   comes back as [`Event::Chosen`], not from a menu the app opens.
+//! - Notices do not need the icon, and the notification server queues them: there is no balloon
+//!   to wait for. A click on one comes back as [`Event::NoticeClicked`] with its tab.
+//! - Everything the bus says arrives as [`Event::Pending`]; [`Tray::events`] turns it into the
+//!   events above.
+//! - A Wayland window cannot be hidden (winit's `set_visible` does nothing there), so closing to
+//!   the tray minimizes it instead ([`hide`]).
+//!
+//! Not yet (toolkit roadmap): the icon is not put back when the panel's watcher restarts, and the
+//! XDG activation token the panel and the notification server hand over is not passed on, so
+//! bringing the window forward from a click is up to the compositor.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mdshared_ui::menu::{Item, escape_access};
+use mdshared_ui::notify::{self, Notification, Notifier};
+use mdshared_ui::tray as sni;
+use winit::window::Window;
+
+pub use crate::tray_menu::Event;
+use crate::tray_menu::{self, Choice};
+
+const NAME: &str = "Claude Switch";
+/// The desktop file's name, which the notification server takes the icon and settings from.
+const APP_ID: &str = "claude-switch";
+/// How long a failed try to put the icon in the tray is not repeated, unless the app insists.
+const RETRY: Duration = Duration::from_secs(60);
+/// Click targets kept for notices shown. A notice that times out says nothing, so the oldest go.
+const KEPT: usize = 32;
+
+type Send = Arc<dyn Fn(Event) + std::marker::Send + Sync>;
+
+#[derive(Default)]
+pub struct Tray {
+    send: Option<Send>,
+    icon: Option<sni::Tray>,
+    notifier: Option<Notifier>,
+    /// The tooltip and the menu last given to the icon.
+    tip: Option<String>,
+    menu: Vec<(Choice, String)>,
+    /// When putting the icon in the tray last failed.
+    failed_at: Option<Instant>,
+    /// The notices shown and what a click on each shows, oldest first.
+    notices: VecDeque<(notify::Id, Option<u64>)>,
+    /// The usage notice shown, which the app may take back.
+    usage: Option<notify::Id>,
+}
+
+impl Tray {
+    pub fn attach(&mut self, _window: &Window, send: impl Fn(Event) + std::marker::Send + Sync + 'static) {
+        if self.send.is_some() {
+            return;
+        }
+        let send: Send = Arc::new(send);
+        let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
+        let wake = send.clone();
+        self.notifier = Notifier::new(&identity, move || wake(Event::Pending)).ok();
+        self.send = Some(send);
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.icon.as_ref().is_some_and(sni::Tray::is_shown)
+    }
+
+    pub fn sync(&mut self, enabled: bool, tip: String, force: bool) {
+        let Some(send) = &self.send else { return };
+        if !enabled {
+            // Dropping it takes the icon away.
+            self.icon = None;
+            self.tip = None;
+            self.menu.clear();
+            self.failed_at = None;
+            return;
+        }
+        if self.icon.is_none() {
+            if !force && self.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
+                return;
+            }
+            let wake = send.clone();
+            let identity = sni::Identity { name: NAME, id: APP_ID };
+            match app_icon().and_then(|icon| sni::Tray::new(&identity, &icon, move || wake(Event::Pending)).ok()) {
+                Some(icon) => {
+                    self.icon = Some(icon);
+                    self.failed_at = None;
+                }
+                None => {
+                    self.failed_at = Some(Instant::now());
+                    return;
+                }
+            }
+        }
+        if self.tip.as_deref() != Some(tip.as_str())
+            && let Some(icon) = &mut self.icon
+        {
+            // Kept even when refused, so a refusal is not sent again on every tick.
+            _ = icon.set_tooltip(&tip);
+            self.tip = Some(tip);
+        }
+    }
+
+    /// Keeps the panel's copy of the menu current. Only a change goes over the bus.
+    pub fn set_menu(&mut self, entries: Vec<(Choice, String)>) {
+        let Some(icon) = &mut self.icon else { return };
+        if entries == self.menu {
+            return;
+        }
+        _ = icon.set_menu(&menu_items(&entries));
+        self.menu = entries;
+    }
+
+    /// What the icon and the notices said since the last call.
+    pub fn events(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        if let Some(icon) = &self.icon {
+            for event in icon.events() {
+                match event {
+                    sni::Event::Clicked => out.push(Event::Open),
+                    sni::Event::Chosen(id) => out.extend(tray_menu::choice(id).map(Event::Chosen)),
+                    sni::Event::MiddleClicked => {}
+                }
+            }
+        }
+        let notified = self.notifier.as_ref().map(Notifier::events).unwrap_or_default();
+        for event in notified {
+            match event {
+                notify::Event::Clicked(id) => out.push(Event::NoticeClicked(self.forget(id).flatten())),
+                notify::Event::Dismissed(id) => _ = self.forget(id),
+                notify::Event::Action(..) => {}
+            }
+        }
+        out
+    }
+
+    /// Forgets a notice that is gone; what a click on it would have shown, if it was known.
+    fn forget(&mut self, id: notify::Id) -> Option<Option<u64>> {
+        if self.usage == Some(id) {
+            self.usage = None;
+        }
+        let at = self.notices.iter().position(|(shown, _)| *shown == id)?;
+        self.notices.remove(at).map(|(_, tab)| tab)
+    }
+
+    fn remember(&mut self, id: notify::Id, tab: Option<u64>) {
+        if self.notices.len() == KEPT {
+            self.notices.pop_front();
+        }
+        self.notices.push_back((id, tab));
+    }
+
+    pub fn explorer_restarted(&mut self) {}
+
+    /// Shows a notice; a click on it shows `tab`. False when there is no notification server.
+    pub fn notice(&mut self, title: &str, text: &str, tab: Option<u64>) -> bool {
+        let Some(notifier) = &mut self.notifier else { return false };
+        let notification = Notification { silent: true, ..Notification::new(title, text) };
+        let Ok(id) = notifier.show(&notification) else { return false };
+        self.remember(id, tab);
+        true
+    }
+
+    /// A usage warning: a newer one replaces the one shown, and `discard_usage_notices` takes it back.
+    pub fn usage_notice(&mut self, title: &str, text: &str) -> bool {
+        let Some(notifier) = &mut self.notifier else { return false };
+        let notification = Notification { silent: true, tag: Some("usage".into()), ..Notification::new(title, text) };
+        let Ok(id) = notifier.show(&notification) else { return false };
+        if let Some(old) = self.usage.replace(id) {
+            self.forget_quietly(old);
+        }
+        self.remember(id, None);
+        true
+    }
+
+    fn forget_quietly(&mut self, id: notify::Id) {
+        self.notices.retain(|(shown, _)| *shown != id);
+    }
+
+    pub fn stuck_wake(&self) -> Option<Instant> {
+        None
+    }
+
+    pub fn discard_usage_notices(&mut self) {
+        let Some(id) = self.usage.take() else { return };
+        self.forget_quietly(id);
+        if let Some(notifier) = &mut self.notifier {
+            _ = notifier.close(id);
+        }
+    }
+
+    pub fn balloon_done(&mut self) -> Option<Option<u64>> {
+        None
+    }
+
+    /// The panel opens its own menu; the app never asks for one here.
+    pub fn menu(&self, _at: Option<(i32, i32)>, _labels: &[String]) -> Option<usize> {
+        None
+    }
+}
+
+/// The menu as the panel gets it: labels with `&` kept as text, a line above the app's own items.
+fn menu_items(entries: &[(Choice, String)]) -> Vec<Item<u32>> {
+    let mut items = Vec::new();
+    for (i, (choice, label)) in entries.iter().enumerate() {
+        let Some(id) = tray_menu::id(*choice) else { continue };
+        let mut item = Item::new(id, escape_access(label));
+        let first_own = !matches!(choice, Choice::Tab(_)) && i > 0 && matches!(entries[i - 1].0, Choice::Tab(_));
+        if first_own {
+            item = item.sep();
+        }
+        items.push(item);
+    }
+    items
+}
+
+fn app_icon() -> Option<mdshared_text::image::Image> {
+    let png = include_bytes!("../../../assets/logo-256.png");
+    mdshared_text::image::decode(png, mdshared_text::image::Limits::DEFAULT).ok()
+}
+
+pub fn flash(window: &Window) {
+    window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+}
+
+/// Takes the window off the screen for close to tray; true when it is hidden, false when it
+/// could only be minimized (Wayland, where a window cannot be hidden).
+pub fn hide(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
+        window.set_minimized(true);
+        return false;
+    }
+    window.set_visible(false);
+    true
+}
+
+pub fn show(window: &Window) {
+    window.set_visible(true);
+    if window.is_minimized() == Some(true) {
+        window.set_minimized(false);
+    }
+    window.focus_window();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(items: &[Item<u32>]) -> Vec<(u32, String, bool)> {
+        items.iter().map(|i| (i.id, i.label.clone(), i.separator_before)).collect()
+    }
+
+    #[test]
+    fn the_panels_menu_keeps_ampersands_and_sets_the_apps_items_apart() {
+        let entries = tray_menu::entries([(4, "Fix & ship".to_owned())]);
+        let items = menu_items(&entries);
+        assert_eq!(
+            labels(&items),
+            [
+                (tray_menu::id(Choice::Tab(4)).unwrap(), "Fix && ship".to_owned(), false),
+                (1, "New session".to_owned(), true),
+                (2, "Open window".to_owned(), false),
+                (3, "Quit".to_owned(), false),
+            ]
+        );
+        let parsed = mdshared_ui::menu::parse_access(&items[0].label);
+        assert_eq!(parsed.text, "Fix & ship");
+    }
+
+    #[test]
+    fn with_no_session_there_is_no_line_at_the_top() {
+        let items = menu_items(&tray_menu::entries([]));
+        assert!(items.iter().all(|i| !i.separator_before));
+        assert_eq!(items.len(), 3);
+    }
+
+    #[test]
+    fn a_tab_whose_id_does_not_fit_is_left_out_not_misnamed() {
+        let items = menu_items(&tray_menu::entries([(u64::MAX, "huge".to_owned()), (3, "ok".to_owned())]));
+        assert_eq!(
+            items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["ok", "New session", "Open window", "Quit"]
+        );
+    }
+
+    #[test]
+    fn the_icon_decodes() {
+        let icon = app_icon().expect("the bundled logo decodes");
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
+
+    #[test]
+    fn without_a_bus_nothing_is_shown_and_nothing_is_retried_each_tick() {
+        let mut tray = Tray::default();
+        // Not attached: no icon, no notices, and no work.
+        tray.sync(true, "tip".into(), true);
+        assert!(!tray.enabled());
+        assert!(!tray.notice("t", "x", Some(1)));
+        assert!(!tray.usage_notice("Usage", "x"));
+        tray.set_menu(tray_menu::entries([]));
+        assert!(tray.menu.is_empty(), "no icon, so no copy of a menu it never got");
+        assert!(tray.events().is_empty());
+    }
+
+    /// Run by hand on a desktop with a tray (`cargo test -p claude-switch live_ -- --ignored`).
+    /// Nothing on the desktop is clicked: the test calls its own item over the bus, as the panel
+    /// would, and reads what the panel's watcher has registered.
+    #[test]
+    #[ignore = "puts an icon in the desktop's tray and shows a notice for a moment"]
+    fn live_icon_registers_serves_its_menu_and_hears_choices() {
+        use std::process::Command;
+        let busctl = |args: &[&str]| {
+            let out = Command::new("busctl").arg("--user").args(args).output().expect("busctl");
+            assert!(out.status.success(), "busctl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+        let registered = || {
+            busctl(&[
+                "get-property",
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "RegisteredStatusNotifierItems",
+            ])
+            .contains(&name)
+        };
+        let mut tray = Tray::default();
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = woken.clone();
+        tray.send = Some(Arc::new(move |e| {
+            assert_eq!(e, Event::Pending);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        tray.sync(true, "Claude Switch - test".into(), true);
+        assert!(tray.enabled(), "the icon was taken");
+        tray.set_menu(tray_menu::entries([(7, "Fix & ship".to_owned())]));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(registered(), "the watcher lists the item");
+        let tip = busctl(&["get-property", &name, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "ToolTip"]);
+        assert!(tip.contains("Claude Switch - test"), "{tip}");
+        let layout =
+            busctl(&["call", "--", &name, "/MenuBar", "com.canonical.dbusmenu", "GetLayout", "iias", "0", "-1", "0"]);
+        // The panel's rows have ids of their own (the tab is row 1, the line row 2); the tray
+        // turns a row back into the item's id.
+        for label in ["\"Fix & ship\"", "\"separator\"", "\"New session\"", "\"Open window\"", "\"Quit\""] {
+            assert!(layout.contains(label), "{label} in {layout}");
+        }
+        // A choice and a click, as the panel sends them.
+        busctl(&[
+            "call",
+            "--",
+            &name,
+            "/MenuBar",
+            "com.canonical.dbusmenu",
+            "Event",
+            "isvu",
+            "1",
+            "clicked",
+            "s",
+            "",
+            "0",
+        ]);
+        busctl(&["call", "--", &name, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", "ii", "0", "0"]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the app was woken");
+        assert_eq!(tray.events(), [Event::Chosen(Choice::Tab(7)), Event::Open]);
+        // Turned off and on again at once, the icon comes back (the bus name is let go).
+        tray.sync(false, String::new(), false);
+        assert!(!tray.enabled());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!registered(), "turned off, the item is gone");
+        tray.sync(true, "Claude Switch - again".into(), false);
+        assert!(tray.enabled(), "taken again right away");
+        // A notice through the notification server, closed again at once.
+        let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
+        tray.notifier = Some(Notifier::new(&identity, || {}).expect("a notification server"));
+        assert!(tray.usage_notice("Claude Switch test", "Checking notices; this closes by itself."));
+        std::thread::sleep(Duration::from_millis(500));
+        tray.discard_usage_notices();
+    }
+
+    #[test]
+    fn click_targets_are_kept_for_the_latest_notices_only() {
+        let mut tray = Tray::default();
+        for n in 0..(KEPT as u64 + 3) {
+            tray.remember(notify::Id(n), Some(n));
+        }
+        assert_eq!(tray.notices.len(), KEPT);
+        assert_eq!(tray.forget(notify::Id(0)), None, "the oldest were let go");
+        assert_eq!(tray.forget(notify::Id(KEPT as u64 + 2)), Some(Some(KEPT as u64 + 2)));
+        assert_eq!(tray.forget(notify::Id(KEPT as u64 + 2)), None, "forgotten once used");
+    }
+
+    #[test]
+    fn a_usage_notice_taken_back_is_forgotten() {
+        let mut tray = Tray { usage: Some(notify::Id(5)), ..Tray::default() };
+        tray.remember(notify::Id(5), None);
+        tray.remember(notify::Id(6), Some(2));
+        tray.discard_usage_notices();
+        assert_eq!(tray.usage, None);
+        assert_eq!(tray.notices.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [notify::Id(6)]);
+    }
+}
