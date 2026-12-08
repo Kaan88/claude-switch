@@ -282,19 +282,22 @@ mod tests {
 
     #[test]
     fn a_folder_is_trusted_when_it_or_a_folder_above_it_was_accepted() {
+        use crate::util::testing::native;
         let t = TempDir::new("acc-trust");
         let roots = t.roots();
         let config = crate::config::load(&roots);
         let main = &config.accounts[0];
-        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work")), None, "no file: unknown");
-        put(
-            &roots.home.join(".claude.json"),
-            r#"{"projects":{"C:/Work/repo":{"hasTrustDialogAccepted":true},"C:/other":{"hasTrustDialogAccepted":false}}}"#,
-        );
-        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work\repo")), Some(true));
-        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work\repo\sub")), Some(true));
-        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\other")), Some(false));
-        assert_eq!(folder_trusted(&roots, main, std::path::Path::new(r"C:\work")), Some(false));
+        let at = |p: &str| folder_trusted(&roots, main, std::path::Path::new(&native(p)));
+        assert_eq!(at(r"C:\work"), None, "no file: unknown");
+        let projects = serde_json::json!({"projects": {
+            native("C:/Work/repo"): {"hasTrustDialogAccepted": true},
+            native("C:/other"): {"hasTrustDialogAccepted": false},
+        }});
+        put(&roots.home.join(".claude.json"), &projects.to_string());
+        assert_eq!(at(r"C:\work\repo"), Some(true));
+        assert_eq!(at(r"C:\work\repo\sub"), Some(true));
+        assert_eq!(at(r"C:\other"), Some(false));
+        assert_eq!(at(r"C:\work"), Some(false));
     }
 
     #[test]

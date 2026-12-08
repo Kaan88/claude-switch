@@ -200,12 +200,13 @@ fn no_launch_passes_on_a_sessions_identity_or_login() {
         #[allow(unused_mut)] // the desktop app's launch is Windows-only
         let mut launches = vec![
             resume(&roots, &config, &session(&t.0), account, App::Cli, &[]).unwrap(),
-            resume(&roots, &config, &session(&t.0), account, App::Desktop, &[]).unwrap(),
             new_session(&roots, &config, account, App::Cli, &t.0).unwrap(),
             login(&roots, &config, account).unwrap(),
             fork(&roots, &config, &session(&t.0), account, COPY).unwrap(),
             shell(&t.0),
         ];
+        #[cfg(windows)]
+        launches.push(resume(&roots, &config, &session(&t.0), account, App::Desktop, &[]).unwrap());
         #[cfg(windows)]
         launches.push(desktop_launch(PathBuf::from("Claude.exe"), find_account(&config, account).unwrap()));
         for l in launches {

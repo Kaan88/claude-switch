@@ -74,8 +74,10 @@ jobs:
       - name: Check the workspace
         run: cargo check --workspace --all-targets --locked
       - name: Run the core's tests
-        # A disposable home, so that no test can reach a real profile.
+        # A disposable home, so that no test can reach a real profile. Rustup and Cargo keep
+        # their own homes, or the toolchain is lost with HOME.
         run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config"
           mkdir -p "$XDG_CONFIG_HOME"
           cargo test -p claude-switch-core --locked -- --test-threads=2

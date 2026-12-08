@@ -226,6 +226,11 @@ pub(crate) fn regular_target(path: &Path) -> Result<(), Refusal> {
     if !metadata.is_file() || reparse(&metadata) {
         return Err(io_refusal("replace", path, &"not a regular file"));
     }
+    // Windows refuses to rename over a read-only file; elsewhere the rename would go through, so
+    // a file the user marked read-only is refused here alike, on every system.
+    if cfg!(not(windows)) && metadata.permissions().readonly() {
+        return Err(io_refusal("replace", path, &"the file is read-only"));
+    }
     Ok(())
 }
 
@@ -614,6 +619,19 @@ pub(crate) mod testing {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A fixture path written the Windows way, as this system spells it: as is on Windows, and
+    /// elsewhere without the drive and with `/` (`C:\work\repo` is `/work/repo`).
+    pub(crate) fn native(windows: &str) -> String {
+        if cfg!(windows) {
+            return windows.to_string();
+        }
+        let rest = match windows.as_bytes() {
+            [d, b':', ..] if d.is_ascii_alphabetic() => &windows[2..],
+            _ => windows,
+        };
+        rest.replace('\\', "/")
     }
 
     /// Writes a file, creating its folders.

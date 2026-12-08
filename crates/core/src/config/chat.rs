@@ -364,11 +364,12 @@ mod tests {
     fn trusted_folders_are_kept_by_key_and_cover_the_folders_below() {
         let mut p = ChatPrefs::default();
         assert!(p.json().get("trustedFolders").is_none(), "none: not written");
-        assert!(p.trust(std::path::Path::new(r"C:\Work\Repo\")));
-        assert!(!p.trust(std::path::Path::new("c:/work/repo")), "the same folder");
-        assert!(p.trusts(std::path::Path::new(r"C:\work\repo\sub")));
-        assert!(!p.trusts(std::path::Path::new(r"C:\work")));
-        assert_eq!(p.trusted_folders, ["c:/work/repo"]);
+        let path = |s: &str| std::path::PathBuf::from(crate::util::testing::native(s));
+        assert!(p.trust(&path(r"C:\Work\Repo\")));
+        assert!(!p.trust(&path("c:/work/repo")), "the same folder");
+        assert!(p.trusts(&path(r"C:\work\repo\sub")));
+        assert!(!p.trusts(&path(r"C:\work")));
+        assert_eq!(p.trusted_folders, [crate::util::testing::native("c:/work/repo")]);
         assert_eq!(ChatPrefs::read(&p.json()), p);
         assert!(ChatPrefs::read(&json!({"trustedFolders": [3, ""]})).trusted_folders.is_empty());
     }

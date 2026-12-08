@@ -201,6 +201,7 @@ fn naming_runs_never_enter_the_index_even_with_tools_shown() {
     let projects = roots.primary_cli_dir().join("projects");
     transcript(&projects.join("C--Temp-claude-switch-naming-123-456-0"), "private-project", &[user("hi")]);
     let tool = |folder: &str| {
+        let folder = crate::util::testing::native(folder);
         json!({"type":"user","cwd":folder,"entrypoint":"sdk-cli","message":{"content":"go"}}).to_string()
     };
     transcript(&projects.join("other-encoding"), "private-cwd", &[tool(r"C:\Temp\claude-switch-naming-123-456-1")]);
