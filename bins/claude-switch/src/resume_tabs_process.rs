@@ -1,4 +1,6 @@
 //! A Windows npm shim runs through cmd.exe. Its immediate Node/Claude child owns the session.
+//! On Linux the tab's process is Claude Code itself (`claude`, or `node` for an npm install):
+//! there is no shim, and the list is read from `/proc`.
 
 #[derive(Default)]
 pub struct Processes(Vec<Process>);
@@ -17,11 +19,31 @@ pub fn started(pid: u32) -> Option<u64> {
     {
         crate::tab_memory::win::started(pid)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use claude_switch_core::procfs;
+        let stat = procfs::stat(pid).ok().filter(|s| !s.ended())?;
+        procfs::started_ms(&stat).map(|ms| filetime(i64::try_from(ms).unwrap_or(i64::MAX)))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = pid;
         None
     }
+}
+
+/// The programs that wrap a Claude Code (the npm shim) and those that are one.
+#[cfg(windows)]
+const WRAPPERS: &[&str] = &["cmd.exe"];
+#[cfg(windows)]
+const CLAUDES: &[&str] = &["claude.exe", "node.exe"];
+#[cfg(not(windows))]
+const WRAPPERS: &[&str] = &[];
+#[cfg(not(windows))]
+const CLAUDES: &[&str] = &["claude", "node"];
+
+fn is_one_of(image: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| image.eq_ignore_ascii_case(name))
 }
 
 struct Process {
@@ -44,22 +66,16 @@ impl Processes {
     }
 
     pub fn wraps(&self, parent: u32, pid: u32) -> bool {
-        self.0.iter().any(|p| p.pid == parent && p.image.eq_ignore_ascii_case("cmd.exe"))
-            && self.0.iter().any(|p| {
-                p.pid == pid
-                    && p.parent == parent
-                    && (p.image.eq_ignore_ascii_case("node.exe") || p.image.eq_ignore_ascii_case("claude.exe"))
-            })
+        self.0.iter().any(|p| p.pid == parent && is_one_of(&p.image, WRAPPERS))
+            && self.0.iter().any(|p| p.pid == pid && p.parent == parent && is_one_of(&p.image, CLAUDES))
     }
 
     /// The process is still there, is a Claude Code (or the npm shim's cmd that wraps one), and
     /// was started near `expected` (100 ns since 1601, as `born` gives it): an id Windows has
     /// given to a newer process is not it. A start time that cannot be read is not held against it.
     pub fn claude_alive(&self, pid: u32, expected: u64, born: impl Fn(u32) -> Option<u64>) -> bool {
-        let claude = self.0.iter().any(|p| {
-            p.pid == pid
-                && ["claude.exe", "node.exe", "cmd.exe"].iter().any(|image| p.image.eq_ignore_ascii_case(image))
-        });
+        let claude =
+            self.0.iter().any(|p| p.pid == pid && (is_one_of(&p.image, CLAUDES) || is_one_of(&p.image, WRAPPERS)));
         claude && born(pid).is_none_or(|at| at.abs_diff(expected) <= START_SLACK)
     }
 
@@ -72,7 +88,7 @@ impl Processes {
     /// parent id Windows has given to a newer process can make an older, unrelated process look
     /// like a child: `started` (a process's creation time, when it can be read) leaves out a
     /// child that is older than its parent.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn tree(&self, root: u32, started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
         if root == 0 || !self.0.iter().any(|p| p.pid == root) {
             return Vec::new();
@@ -96,7 +112,23 @@ impl Processes {
         tree
     }
 
-    #[cfg(not(windows))]
+    /// Every process `/proc` lists now that has not ended, by its command name.
+    #[cfg(unix)]
+    pub fn current() -> Self {
+        #[cfg(test)]
+        if SNAPSHOT_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
+            return Self::default();
+        }
+        let Ok(all) = claude_switch_core::procfs::all() else { return Self::default() };
+        Self(
+            all.into_iter()
+                .filter(|s| !s.ended())
+                .map(|s| Process { pid: s.pid, parent: s.parent, image: s.name })
+                .collect(),
+        )
+    }
+
+    #[cfg(not(any(windows, unix)))]
     pub fn current() -> Self {
         Self::default()
     }
@@ -149,6 +181,7 @@ impl Processes {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn only_the_immediate_claude_or_node_child_of_the_shim_can_match() {
         let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
@@ -160,6 +193,7 @@ mod tests {
         assert!(!all.wraps(11, 12));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_lost_terminals_process_counts_only_while_it_is_a_claude_code() {
         let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
@@ -202,5 +236,55 @@ mod tests {
         };
         all.tree(10, counted);
         assert!(opened.get() <= 10, "{} opens for a tree of five", opened.get());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_linux_claude_code_is_the_tabs_own_process_with_no_shim() {
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let all = Processes(vec![p(10, 1, "claude"), p(11, 1, "node"), p(12, 1, "bash"), p(13, 12, "claude")]);
+        let tab = filetime(1_764_000_000_000);
+        let unknown = |_| None;
+        assert!(all.claude_alive(10, tab, unknown) && all.claude_alive(11, tab, unknown));
+        assert!(!all.claude_alive(12, tab, unknown), "a shell is not a Claude Code");
+        assert!(!all.wraps(12, 13), "nor does it wrap one");
+        assert!(!all.claude_alive(10, tab, |_| Some(tab + 3600 * 10_000_000)), "a newer claude given the id");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_linux_the_list_and_start_times_come_from_proc() {
+        use std::time::{Duration, Instant};
+        // `sh` starts `sleep` under it and waits: a tree of two.
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 30; true"]).spawn().unwrap();
+        let root = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tree = loop {
+            let tree = Processes::current().tree(root, started);
+            if tree.len() >= 2 {
+                break tree;
+            }
+            assert!(Instant::now() < deadline, "sleep did not start under sh");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let all = Processes::current();
+        assert!(all.read());
+        assert_eq!(all.describe(root), Some((std::process::id(), "sh")));
+        assert_eq!(
+            all.describe(tree[1]).map(|(parent, image)| (parent, image.to_owned())),
+            Some((root, "sleep".into()))
+        );
+        let now = filetime(claude_switch_core::usage::now_ms() as i64);
+        let born = started(root).unwrap();
+        assert!(born.abs_diff(now) < 5 * 10_000_000, "started about now");
+        assert!(started(tree[1]).unwrap() >= born, "the child is no older than its parent");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::process::Command::new("kill").arg(tree[1].to_string()).status();
+        assert_eq!(started(root), None, "gone");
+        assert!(Processes::current().describe(root).is_none());
+        SNAPSHOT_FAILS.with(|n| n.set(1));
+        assert!(!Processes::current().read(), "a list that could not be read says so");
+        assert!(Processes::current().read());
     }
 }

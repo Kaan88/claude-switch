@@ -286,6 +286,9 @@ pub enum Refused {
     Ended(u32),
     /// The pid now belongs to another program: Windows gave it out again.
     NotTheJobs(u32),
+    /// Linux: the job's server instance has ended, so its worker has another parent now and
+    /// cannot be told from a program given the same number.
+    OwnerGone(u32),
     /// The process cannot be looked at (another user's, or an elevated one).
     Unknown(u32),
     /// It runs as another user, or elevated while Switch is: Switch does not end it.
@@ -307,7 +310,11 @@ impl std::fmt::Display for Refused {
             Self::Ended(pid) => write!(f, "Its process ({pid}) has already ended."),
             Self::NotTheJobs(pid) => write!(
                 f,
-                "Process {pid} is no longer the job's: Windows has given its number to another program. Nothing was ended."
+                "Process {pid} is no longer the job's: the system has given its number to another program. Nothing was ended."
+            ),
+            Self::OwnerGone(pid) => write!(
+                f,
+                "The bridge server that started process {pid} has ended, so Switch cannot tell whether the process is still the job's worker. Nothing was ended."
             ),
             Self::Unknown(pid) => write!(
                 f,

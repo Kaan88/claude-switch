@@ -8,6 +8,10 @@ pub(crate) struct ConfigLock {
     _directory: std::fs::File,
     #[cfg(not(windows))]
     directory: std::path::PathBuf,
+    /// The directory made, held open so its inode cannot go to another file while the lock is
+    /// held: the one removed on drop.
+    #[cfg(unix)]
+    made: std::fs::File,
 }
 
 impl ConfigLock {
@@ -23,7 +27,24 @@ impl ConfigLock {
         };
         #[cfg(windows)]
         return new_directory(name).map(|f| Self { _directory: f }).map_err(busy);
-        #[cfg(not(windows))]
+        // Unix has no directory that cannot be removed while held (a `flock` would not keep
+        // Claude Code's mkdir lock out either): the directory is made, and on drop removed only
+        // while it is still the one made. A taker that thought it stale and made its own keeps it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::create_dir(name).map_err(busy)?;
+            let made =
+                std::fs::File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(name);
+            match made {
+                Ok(made) => Ok(Self { directory: name.to_owned(), made }),
+                Err(e) => {
+                    let _ = std::fs::remove_dir(name);
+                    Err(io_refusal("lock", path, &e))
+                }
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             std::fs::create_dir(name).map_err(busy)?;
             Ok(Self { directory: name.to_owned() })
@@ -31,7 +52,21 @@ impl ConfigLock {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        let made = self.made.metadata().map(id);
+        let same =
+            made.is_ok_and(|made| std::fs::symlink_metadata(&self.directory).map(id).is_ok_and(|now| now == made));
+        if same {
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 impl Drop for ConfigLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir(&self.directory);
