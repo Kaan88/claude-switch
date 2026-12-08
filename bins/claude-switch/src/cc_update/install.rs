@@ -773,13 +773,12 @@ mod tests {
         let versions = dir.join("versions");
         std::fs::create_dir_all(&versions).unwrap();
         let kept = versions.join("2.1.333");
-        std::fs::copy("/bin/sleep", &kept).unwrap();
+        // dash, not sleep: Ubuntu 26.04's sleep is uutils' coreutils, one program for every
+        // tool, which will not run under a name that is no tool's. dash runs under any name and
+        // waits here on its input, which stays open until it is ended.
+        std::fs::copy("/bin/dash", &kept).unwrap();
         let programs = vec![dir.join("bin").join(PROGRAM)];
-        // Where sleep is a link to a multi-call program (uutils' coreutils, Ubuntu 26.04), the
-        // copy, under a name that is no tool's, takes the tool from its first argument.
-        let multi = std::fs::canonicalize("/bin/sleep").is_ok_and(|real| real.file_name() != Some("sleep".as_ref()));
-        let args: &[&str] = if multi { &["sleep", "30"] } else { &["30"] };
-        let mut running = Command::new(&kept).args(args).spawn().unwrap();
+        let mut running = Command::new(&kept).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap();
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         // Waits for this process itself: other tests start and end programs named `claude` meanwhile.

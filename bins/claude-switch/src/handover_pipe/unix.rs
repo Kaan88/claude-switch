@@ -116,7 +116,21 @@ fn read_all(stream: &mut UnixStream, limit: usize, deadline: Instant) -> Result<
         if left.is_zero() {
             return Err(ReadEnd::TimedOut);
         }
-        stream.set_read_timeout(Some(left)).map_err(|_| ReadEnd::Failed)?;
+        // poll, not a read timeout: macOS refuses `SO_RCVTIMEO` (EINVAL) on a socket that has
+        // been shut down, as the client's is once its request is written.
+        let mut ready = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd for a descriptor `stream` keeps open.
+        match unsafe { libc::poll(&raw mut ready, 1, ms) } {
+            0 => continue,
+            n if n < 0 => {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ReadEnd::Failed);
+            }
+            _ => {}
+        }
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(out),
             Ok(n) => {

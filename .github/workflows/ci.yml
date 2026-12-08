@@ -64,12 +64,12 @@ jobs:
         # Fontconfig and Xlib-xcb are linked; Wayland and xkbcommon are opened at run
         # time, their headers are here for the crates that look for them when built.
         # squashfs-tools packs the AppImage. The fonts are a Plasma desktop's, so the layout tests
-        # measure text as it is drawn there.
+        # measure text as it is drawn there (CJK included: a prompt test sets a row of it).
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
-            fonts-inter fonts-noto-core fonts-noto-color-emoji \
+            fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
             squashfs-tools
       - name: Install appimagetool
         # A pinned release, hash checked. No FUSE on the runner: unpack it and put its AppRun on PATH.
