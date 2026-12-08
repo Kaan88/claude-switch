@@ -161,6 +161,11 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 'tracing-core/src/spin/LICENSE' { 'MIT' }
                 # The vendored protocol descriptions the Wayland code is generated from.
                 'wayland-protocols/protocols/COPYING' { 'MIT' }
+                # ring (Linux: the usage request's TLS): its vendored fiat-crypto field arithmetic
+                # and once_cell polyfill.
+                'ring/third_party/fiat/LICENSE' { 'Apache-2.0' }
+                'ring/src/polyfill/once_cell/LICENSE-APACHE' { 'Apache-2.0' }
+                'ring/src/polyfill/once_cell/LICENSE-MIT' { 'MIT' }
                 # KDE's protocol descriptions; winit generates its blur and shadow code from two
                 # of them (blur.xml, shadow.xml: LGPL-2.1-or-later). Accepted for this one file
                 # only, awaiting the owner's decision (P3, 2026-12-08); not in $allowed.
