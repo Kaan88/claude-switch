@@ -401,7 +401,7 @@ fn sessions(st: &AppState) -> Vec<Row> {
         Row::toggle(SET_TRIM_IDLE, "Free the memory of idle Claude tabs", st.config.idle_tabs.trim)
             .help("After 5 minutes with nothing running. Claude Code keeps running."),
         Row::choice(SET_SLEEP_IDLE, "Sleep idle Claude tabs", &sleep_refs, sleep_at)
-            .help("Ends Claude Code until the tab is shown again. Not with work running."),
+            .help("Ends Claude Code until the tab shows again; not while it works."),
         Row::choice(
             SET_CHAT_READING,
             "Chat reading width",
@@ -411,7 +411,7 @@ fn sessions(st: &AppState) -> Vec<Row> {
                 .position(|r| *r == crate::view::Reading::from_key(&st.win_file.chat_reading))
                 .unwrap_or(1),
         )
-        .help("The Markdown viewer has its own width control."),
+        .help("The Markdown viewer sets its own width."),
         Row::toggle(SET_ARCHIVED, "Show sessions archived in the desktop app", st.config.show_archived)
             .help("Claude Desktop's own archive. Switch's Archive is separate."),
         Row::toggle(SET_WORKERS_SHOWN, "Show sessions started by tools", st.config.show_workers)
@@ -424,7 +424,7 @@ fn sessions(st: &AppState) -> Vec<Row> {
             &claude_switch_core::config::Attention::OPTIONS.map(|(_, _, label)| label),
             st.config.notifications.attention.index(),
         )
-        .help("Toast mode needs the tray; otherwise flashes."),
+        .help("Toasts need the tray; otherwise a flash."),
         Row::toggle(SET_SUGGEST_TOPICS, "Include topics when suggesting names", st.config.suggest_topics)
             .help("Shares existing topic labels only when you confirm Suggest names. No extra request."),
     ];
@@ -563,7 +563,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
             &claude_switch_core::rollover::Mode::OPTIONS.map(|(_, _, label)| label),
             st.config.compact.trigger.index(),
         )
-        .help("Agent: from 90%; needs a 1M-context model."),
+        .help("Agent: at 90%; 1M-context models only."),
         Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
     ]);
     rows

@@ -153,6 +153,17 @@ pub(super) fn name_room(card: Rect) -> Rect {
     name_rect(card)
 }
 
+/// The size a card's name is drawn at: `NAME_SIZE`, or smaller, down to `NAME_MIN`, where the
+/// font is wider than Segoe UI (Noto Sans, the Mac's) and the name would not fit whole.
+pub(super) fn name_size(p: &mut Painter, face: Face, name: &str, room: f32) -> f32 {
+    let mut size = NAME_SIZE;
+    while size > NAME_MIN && p.measure(face, size, name) > room {
+        size -= 0.5;
+    }
+    size
+}
+const NAME_MIN: f32 = 10.5;
+
 fn name_rect(card: Rect) -> Rect {
     let top = card.y + PAD + PREVIEW_H;
     Rect::new(card.x + 6.0, top, card.w - 12.0, card.bottom() - top)
@@ -252,9 +263,10 @@ pub(super) fn draw(
             }
             let room = name_rect(card);
             let (face, colour) = if s.selected { (Face::Semibold, pal.text) } else { (Face::Ui, pal.text) };
-            let shown = p.elide(face, NAME_SIZE, name, room.w);
-            let w = p.measure(face, NAME_SIZE, &shown).min(room.w);
-            p.text(face, NAME_SIZE, room.cx() - w / 2.0, room.cy(), &shown, colour, room.w + 1.0);
+            let size = name_size(p, Face::Semibold, name, room.w);
+            let shown = p.elide(face, size, name, room.w);
+            let w = p.measure(face, size, &shown).min(room.w);
+            p.text(face, size, room.cx() - w / 2.0, room.cy(), &shown, colour, room.w + 1.0);
             if hovered && shown != *name {
                 tip = Some((name.clone(), card));
             }

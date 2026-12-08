@@ -203,7 +203,7 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         "timeFormat",
         "Time format",
-        "Clock format for times shown.",
+        "Clock format for times.",
         Settings,
         Kind::Choice {
             options: &[
@@ -316,7 +316,7 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         "teammateMode",
         "Teammate mode",
-        "Where they run.",
+        "How they run.",
         Global,
         Kind::Choice {
             options: &[

@@ -110,7 +110,7 @@ fn chip_width(control: Control) -> f32 {
         Control::Effort => EFFORT_CHIP_MAX,
         Control::Context => CONTEXT_CHIP_MAX,
         Control::Mode => MODE_W,
-        Control::Compact | Control::Handover => 62.0,
+        Control::Compact | Control::Handover => 64.0,
         Control::Clear => 44.0,
         _ => 32.0,
     }

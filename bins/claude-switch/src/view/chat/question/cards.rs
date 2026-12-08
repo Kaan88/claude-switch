@@ -1602,8 +1602,11 @@ mod tests {
         let Part::Choices { rows, .. } = &parts[0] else { unreachable!() };
         let (short, long_h) = (rows[0].note_h.unwrap(), rows[1].note_h.unwrap());
         assert!(long_h >= 2.0 * short, "wrapped over lines: {short} {long_h}");
-        assert_eq!(choice_height(&rows[0], Density::Roomy), NOTED_ROW);
-        assert!(choice_height(&rows[1], Density::Roomy) > NOTED_ROW);
+        // One line keeps the standard row, unless the font's line is taller than Segoe UI's
+        // (Noto Sans on Linux): then the row holds that line.
+        assert_eq!(choice_height(&rows[0], Density::Roomy), NOTED_ROW.max(NOTE_TOP + short + 8.0));
+        assert!(choice_height(&rows[0], Density::Roomy) <= NOTED_ROW + 2.0, "one line: {short}");
+        assert!(choice_height(&rows[1], Density::Roomy) > choice_height(&rows[0], Density::Roomy));
         assert_eq!(choice_height(&rows[1], Density::Plain), CHOICE_ROW, "a short window still drops it");
         // Beside a preview the list is narrower: more lines.
         let side = preview::Size { w: 200.0, rows: 3, cell: 16.0 };

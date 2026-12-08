@@ -74,7 +74,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     }
     rows.extend([
         Row::choice(SET_ACCENT, "Accent source", &ACCENT_SOURCES.map(|(_, name)| name), accent)
-            .help("Default: clay for built-ins; saved accent for named themes."),
+            .help("Built-ins: clay. Named themes: their saved accent."),
         colour(SET_ACCENT_COLOUR, "Window accent", &a.accent_colour, st.pal().accent)
             .help("Used when Accent source is Custom."),
         Row::toggle(SET_REDUCE_MOTION, "Reduce motion", a.reduce_motion)
@@ -312,7 +312,8 @@ mod tests {
                         assert!(room.h >= 1.6 * tiles::NAME_SIZE, "{at}: room for descenders");
                         let Row::Choice { options, .. } = &form.rows()[i] else { unreachable!() };
                         let name = &options[*k];
-                        let fits = p.measure(Face::Semibold, tiles::NAME_SIZE, name) <= room.w;
+                        let size = tiles::name_size(&mut p, Face::Semibold, name, room.w);
+                        let fits = p.measure(Face::Semibold, size, name) <= room.w;
                         assert!(fits || name.chars().count() > 20, "{at}: {name} is clipped");
                     }
                     if h == 480.0 {
@@ -379,11 +380,9 @@ mod tests {
             assert!(card.bottom() + 8.0 <= line.bottom() && card.right() <= line.right());
             let i = page.form.rows().iter().position(|r| r.id() == Some(id)).unwrap();
             let Row::Choice { options, .. } = &page.form.rows()[i] else { unreachable!() };
-            assert!(
-                p.measure(Face::Semibold, tiles::NAME_SIZE, &options[k]) <= tiles::name_room(card).w,
-                "{}",
-                options[k]
-            );
+            let room = tiles::name_room(card).w;
+            let size = tiles::name_size(p, Face::Semibold, &options[k], room);
+            assert!(p.measure(Face::Semibold, size, &options[k]) <= room, "{}", options[k]);
         }
     }
 }

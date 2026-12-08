@@ -377,7 +377,10 @@ fn review_footer_fits_from_the_smallest_window_to_a_wide_one_at_every_scale() {
     let footer_ids = [OK, OPENCODE, CANCEL, BACK, COPY, SAVE, OPEN_IN, MORE];
     // Without, then with Codex and the ChatGPT app installed ("Open in… ▾" joins the left group
     // and the card widens to 880 px; every action shows from a 900 px window).
-    for (offered, card_w, unfolded_from) in [(false, 760.0_f32, 760.0), (true, 880.0, 900.0)] {
+    // Segoe UI's labels unfold at 760 px without them; Noto Sans (Linux) and the Mac's font are
+    // wider, and fold behind More until the next size.
+    let unfolded_plain = if cfg!(windows) { 760.0 } else { 900.0 };
+    for (offered, card_w, unfolded_from) in [(false, 760.0_f32, unfolded_plain), (true, 880.0, 900.0)] {
         dialog.offers = crate::codex_open::Offers { codex: offered, chatgpt: offered };
         // 620 px is narrower than the window can be made: it stands for a card with less room.
         for (w, h) in [(620.0, 480.0), (760.0, 480.0), (900.0, 600.0), (1400.0, 900.0)] {
