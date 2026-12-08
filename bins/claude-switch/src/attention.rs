@@ -11,6 +11,7 @@ use mdshared_ui::host::Cx;
 use crate::state::{AppState, Msg, POLL};
 use crate::tabs::{NewTab, Tab};
 use crate::tray::{self, Event, Tray};
+use crate::tray_menu::{self, Choice};
 
 pub struct TabAttention {
     pub marked: bool,
@@ -268,6 +269,10 @@ impl AppState {
         let tip = if enabled { self.usage_tray_tip() } else { String::new() };
         // Never strand a hidden window if the setting is changed or Explorer loses its icon.
         self.notifications.tray.sync(enabled, tip, force);
+        if enabled {
+            let menu = self.tray_menu();
+            self.notifications.tray.set_menu(menu);
+        }
         if self.notifications.hidden && !self.notifications.tray.enabled() {
             self.show_from_tray(cx);
         }
@@ -276,9 +281,10 @@ impl AppState {
     pub fn request_window_close(&mut self, cx: &mut Cx<'_, Msg>) {
         self.sync_tray(cx, self.config.notifications.close_to_tray);
         if self.config.notifications.close_to_tray && self.notifications.tray.enabled() {
-            self.notifications.hidden = true;
+            // A Wayland window cannot be hidden, only minimized: it is then not "hidden", since
+            // nothing but the tray would bring a hidden one back.
+            self.notifications.hidden = tray::hide(cx.window());
             self.term_focus(false);
-            cx.window().set_visible(false);
         } else if self.ask_quit() {
             self.quit = true;
         }
@@ -312,47 +318,67 @@ impl AppState {
         tray::show(cx.window());
     }
 
+    /// The tray menu's model: the running sessions (any with a session in the demo), then the
+    /// app's own items.
+    fn tray_menu(&self) -> Vec<(Choice, String)> {
+        let demo = self.notifications.demo;
+        let tabs =
+            self.tabs.list.iter().filter(|t| t.term.running() && t.pane.is_some() || demo && t.session.is_some());
+        tray_menu::entries(tabs.map(|t| (t.id, tab_name(self, t))).collect::<Vec<_>>())
+    }
+
     pub fn tray_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // Linux says only that something waits; the tray turns it into events.
+        let events = if event == Event::Pending { self.notifications.tray.events() } else { vec![event] };
+        for event in events {
+            self.tray_event_one(cx, event);
+        }
+        self.attention_tick(cx);
+        cx.request_redraw_all();
+    }
+
+    fn tray_event_one(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         match event {
             Event::Open => self.show_from_tray(cx),
             Event::ExplorerRestarted => self.notifications.tray.explorer_restarted(),
             Event::BalloonClick => {
                 if let Some(tab) = self.notifications.tray.balloon_done() {
-                    if let Some(id) = tab {
-                        self.show_tab(id);
-                    }
-                    self.show_from_tray(cx);
+                    self.notice_clicked(cx, tab);
                 }
             }
+            Event::NoticeClicked(tab) => self.notice_clicked(cx, tab),
             Event::BalloonDone => {
                 self.notifications.tray.balloon_done();
             }
             Event::Menu(at) => {
-                let mut tabs = self
-                    .tabs
-                    .list
-                    .iter()
-                    .filter(|t| t.term.running() && t.pane.is_some() || self.notifications.demo && t.session.is_some())
-                    .map(|t| (t.id, tab_name(self, t)))
-                    .collect::<Vec<_>>();
-                let mut labels = tabs.drain(..).map(|(id, label)| (Some(id), label)).collect::<Vec<_>>();
-                labels.extend(["New session", "Open window", "Quit"].map(|s| (None, s.to_owned())));
-                let names = labels.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>();
-                if let Some(i) = self.notifications.tray.menu(at, &names).filter(|&i| i < labels.len()) {
-                    self.show_from_tray(cx);
-                    match labels[i].0 {
-                        Some(id) => self.show_tab(id),
-                        None if i == labels.len() - 3 && self.dialog.is_none() => {
-                            self.command(cx.now(), crate::actions::NEW_SESSION, None);
-                        }
-                        None if i == labels.len() - 1 && self.ask_quit() => self.quit = true,
-                        None => {}
-                    }
+                let menu = self.tray_menu();
+                let names = menu.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>();
+                if let Some(&(choice, _)) = self.notifications.tray.menu(at, &names).and_then(|i| menu.get(i)) {
+                    self.tray_chose(cx, choice);
                 }
             }
+            Event::Chosen(choice) => self.tray_chose(cx, choice),
+            Event::Pending => {}
         }
-        self.attention_tick(cx);
-        cx.request_redraw_all();
+    }
+
+    fn notice_clicked(&mut self, cx: &mut Cx<'_, Msg>, tab: Option<u64>) {
+        if let Some(id) = tab {
+            self.show_tab(id);
+        }
+        self.show_from_tray(cx);
+    }
+
+    fn tray_chose(&mut self, cx: &mut Cx<'_, Msg>, choice: Choice) {
+        self.show_from_tray(cx);
+        match choice {
+            Choice::Tab(id) => self.show_tab(id),
+            Choice::NewSession if self.dialog.is_none() => {
+                self.command(cx.now(), crate::actions::NEW_SESSION, None);
+            }
+            Choice::Quit if self.ask_quit() => self.quit = true,
+            Choice::NewSession | Choice::OpenWindow | Choice::Quit => {}
+        }
     }
 
     pub fn attention_tick(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -502,6 +528,38 @@ mod tests {
 
     fn waiting(prompt: u64) -> Option<(u64, TurnActivity)> {
         Some((10, TurnActivity { prompt: Some(prompt), waiting: true, waiting_since: None }))
+    }
+
+    #[test]
+    fn the_tray_menu_lists_open_sessions_by_name_then_the_apps_own_items() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        st.notifications.demo = true;
+        let tab = |label: &str, session: Option<&str>| NewTab {
+            label: label.into(),
+            color: [0; 3],
+            session: session.map(Into::into),
+            account: None,
+        };
+        let named = st.tabs.open(tab("Build notes", Some("s1")), crate::term::Term::empty(st.grid));
+        st.tabs.get_mut(named).unwrap().rename = Some("Release & docs".into());
+        let plain = st.tabs.open(tab("Shell", None), crate::term::Term::empty(st.grid));
+        let menu = st.tray_menu();
+        assert_eq!(
+            menu.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [Choice::Tab(named), Choice::NewSession, Choice::OpenWindow, Choice::Quit]
+        );
+        assert_eq!(menu[0].1, "Release & docs", "the name the tab is shown by");
+        assert!(
+            !menu.iter().any(|(c, _)| *c == Choice::Tab(plain)),
+            "in the demo, a tab with no session is not offered"
+        );
+        // Outside the demo a tab is offered only while its program runs in a pane: these were
+        // never started.
+        st.notifications.demo = false;
+        assert_eq!(
+            st.tray_menu().iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [Choice::NewSession, Choice::OpenWindow, Choice::Quit]
+        );
     }
 
     #[test]
