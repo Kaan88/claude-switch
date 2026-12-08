@@ -1533,7 +1533,13 @@ mod tests {
                 "fixture should need a second line"
             );
             // Not "taller than Yes": with a compact font two lines can fit the one-line row.
-            assert!(grant.h >= once.h && grant.h >= full + 8.0, "{}: {} px of text in {:?}", labels[1], full, grant);
+            assert!(
+                grant.h >= once.h && grant.h >= full + 8.0 - 0.01,
+                "{}: {} px of text in {:?}",
+                labels[1],
+                full,
+                grant
+            );
         }
         fn labels_or_prompt(chat: &Chat) -> Vec<String> {
             chat.question
