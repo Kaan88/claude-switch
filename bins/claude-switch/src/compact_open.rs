@@ -182,8 +182,11 @@ pub fn prepare(
     text: &str,
     saved: &Path,
 ) -> Result<NewHandover, String> {
-    let program = compact_runner::native_program("claude")
-        .ok_or("A native claude.exe on PATH is required to pass a multiline prompt safely.");
+    let program = compact_runner::native_program("claude").ok_or(if cfg!(windows) {
+        "A native claude.exe on PATH is required to pass a multiline prompt safely."
+    } else {
+        "Claude Code's native `claude` on PATH is required to pass a multiline prompt safely."
+    });
     prepare_with(roots, config, session, (from, name), account, (text, saved), program)
 }
 

@@ -51,7 +51,12 @@ pub(super) fn spawn(
     let key = format!("cs-handover-{}-{}", std::process::id(), now.as_nanos());
     let arguments = arguments(id, account, file, &key, agent, name)?;
     let dir = ack_dir(&key).ok_or("Invalid handover acknowledgement")?;
-    std::fs::create_dir(&dir).map_err(|_| "Could not create a handover acknowledgement directory.")?;
+    // Private to this user: on Unix the temporary folder is shared with other users.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut create = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+    create.create(&dir).map_err(|_| "Could not create a handover acknowledgement directory.")?;
     let result = (|| {
         let until = Instant::now() + Duration::from_secs(30);
         spawn_window(exe, &arguments, until).map_err(|error| {
@@ -118,7 +123,10 @@ pub(super) fn acknowledge(key: &str, opened: bool) {
             }
             #[cfg(not(windows))]
             {
-                meta.is_dir() && !meta.file_type().is_symlink()
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: no arguments; it cannot fail.
+                let me = unsafe { libc::geteuid() };
+                meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == me && meta.mode() & 0o077 == 0
             }
         })
     {
@@ -181,14 +189,25 @@ pub(super) fn spawn_window(exe: &Path, arguments: &str, until: Instant) -> std::
     }
 }
 
+/// As on Windows, the window (or background job) outlives the caller: in a session of its own,
+/// with no controlling terminal, so Claude Code ending (or its terminal closing) does not end it.
 #[cfg(not(windows))]
 pub(super) fn spawn_window(exe: &Path, arguments: &str, _: Instant) -> std::io::Result<()> {
     use claude_switch_core::{Place, launch};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
     let mut spec = launch::shell(&std::env::temp_dir());
     spec.program = exe.to_owned();
     spec.place = Place::Detached;
     spec.args = arguments.split_ascii_whitespace().map(str::to_owned).collect();
-    crate::run::run(&spec)
+    let program = crate::run::native_program(&spec.program)?;
+    let mut cmd = crate::run::command_for(&spec, &program);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches nothing of the parent.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    cmd.spawn().map(drop)
 }
 
 #[cfg(test)]
@@ -250,5 +269,29 @@ mod tests {
         }
         assert!(ack_dir("cs-handover-1-../../other").is_none());
         assert!(ack_dir("cs-handover-1-42").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_started_window_has_a_session_of_its_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::Scratch::created("spawn-window");
+        let (script, out) = (dir.join("window.sh"), dir.join("stat"));
+        std::fs::write(&script, "#!/bin/sh\ncat /proc/$$/stat > \"$1.part\" && mv \"$1.part\" \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spawn_window(&script, &out.to_string_lossy(), Instant::now()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let stat = loop {
+            if let Ok(stat) = std::fs::read_to_string(&out) {
+                break stat;
+            }
+            assert!(Instant::now() < until, "the script did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // `pid (comm) state ppid pgrp session ...`: it leads its own session.
+        let pid = stat.split_whitespace().next().unwrap();
+        let after: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        assert_eq!(after[3], pid, "{stat}");
+        assert_ne!(after[3], std::process::id().to_string());
     }
 }

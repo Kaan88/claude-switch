@@ -275,7 +275,12 @@ fn job_path(key: &str) -> Option<PathBuf> {
 
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut file = std::fs::File::create_new(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only this user may read it: on Unix the temporary folder is shared with other users.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
     let wrote = file.write_all(bytes);
     drop(file);
     if wrote.is_err() {
@@ -289,6 +294,17 @@ mod tests {
     use super::*;
 
     const ID: &str = "5eed3dde-1c2d-4e5f-8a9b-000000033232";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_file_only_its_user_may_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::Scratch::created("bg-job");
+        let path = dir.join("job.json");
+        write_new(&path, b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_new(&path, b"{}").is_err(), "never one that is there already");
+    }
 
     fn parse(args: &[&str]) -> Options {
         super::super::parse(args.iter().map(|a| a.to_string())).unwrap()

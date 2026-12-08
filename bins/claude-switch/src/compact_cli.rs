@@ -186,7 +186,11 @@ struct Ready {
 }
 
 fn ready(options: &Options) -> Result<Ready, String> {
-    let roots = Roots::from_env().ok_or("USERPROFILE or APPDATA is not set.")?;
+    let roots = Roots::from_env().ok_or(if cfg!(windows) {
+        "USERPROFILE or APPDATA is not set."
+    } else {
+        "HOME is not set."
+    })?;
     let config = config::load(&roots);
     // `--model` asks for OpenCode by name; otherwise the chosen writer, which is Claude unless
     // the user opted into OpenCode.
