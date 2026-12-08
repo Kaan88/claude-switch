@@ -56,7 +56,7 @@ impl AppState {
 
     pub fn index_running(&mut self) {
         self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
-        self.identify_tabs();
+        crate::keytrace::time("identify_tabs", || self.identify_tabs());
     }
 
     fn update_running(

@@ -596,7 +596,7 @@ impl AppState {
         {
             let scan = job.take().unwrap_or_default();
             self.scan_job = None;
-            self.apply_scan(scan);
+            crate::keytrace::time("apply_scan", || self.apply_scan(scan));
             changed = true;
         }
         if let Some(job) = &self.running_job
@@ -605,11 +605,11 @@ impl AppState {
             let r = job.take();
             self.running_job = None;
             if let Some(r) = r {
-                changed |= self.apply_activity(r);
+                changed |= crate::keytrace::time("apply_activity", || self.apply_activity(r));
             }
         }
         if let Some(reader) = &mut self.details_reader {
-            changed |= reader.collect();
+            changed |= crate::keytrace::time("details_collect", || reader.collect());
         }
         changed |= self.take_conversation_search();
         changed |= self.take_related();

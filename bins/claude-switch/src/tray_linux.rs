@@ -90,7 +90,8 @@ impl Tray {
         if self.notifier.is_none() && self.notifier_failed_at.is_none_or(|at| at.elapsed() >= RETRY) {
             let wake = self.send.clone()?;
             let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
-            self.notifier = Notifier::new(&identity, move || wake(Event::Pending)).ok();
+            self.notifier =
+                crate::keytrace::time("notifier_new", || Notifier::new(&identity, move || wake(Event::Pending)).ok());
             self.notifier_failed_at = self.notifier.is_none().then(Instant::now);
         }
         self.notifier.as_mut()
@@ -119,8 +120,9 @@ impl Tray {
             }
             let wake = send.clone();
             let identity = sni::Identity { name: NAME, id: APP_ID };
-            let made =
-                glyph(TRAY_SIZE).and_then(|icon| sni::Tray::new(&identity, &icon, move || wake(Event::Pending)).ok());
+            let made = crate::keytrace::time("tray_new", || {
+                glyph(TRAY_SIZE).and_then(|icon| sni::Tray::new(&identity, &icon, move || wake(Event::Pending)).ok())
+            });
             match made {
                 Some(mut icon) => {
                     // macOS only: a template image at the menu bar's 18 points, on one and two
@@ -141,7 +143,7 @@ impl Tray {
             && let Some(icon) = &mut self.icon
         {
             // Kept even when refused, so a refusal is not sent again on every tick.
-            _ = icon.set_tooltip(&tip);
+            _ = crate::keytrace::time("tray_tooltip", || icon.set_tooltip(&tip));
             self.tip = Some(tip);
         }
     }
@@ -152,7 +154,7 @@ impl Tray {
         if entries == self.menu {
             return;
         }
-        _ = icon.set_menu(&menu_items(&entries));
+        _ = crate::keytrace::time("tray_menu", || icon.set_menu(&menu_items(&entries)));
         self.menu = entries;
     }
 
@@ -201,7 +203,7 @@ impl Tray {
     pub fn notice(&mut self, title: &str, text: &str, tab: Option<u64>) -> bool {
         let Some(notifier) = self.reach_notifier() else { return false };
         let notification = Notification { silent: true, ..Notification::new(title, text) };
-        let Ok(id) = notifier.show(&notification) else { return false };
+        let Ok(id) = crate::keytrace::time("notify_show", || notifier.show(&notification)) else { return false };
         self.remember(id, tab);
         true
     }
@@ -210,7 +212,7 @@ impl Tray {
     pub fn usage_notice(&mut self, title: &str, text: &str) -> bool {
         let Some(notifier) = self.reach_notifier() else { return false };
         let notification = Notification { silent: true, tag: Some("usage".into()), ..Notification::new(title, text) };
-        let Ok(id) = notifier.show(&notification) else { return false };
+        let Ok(id) = crate::keytrace::time("notify_show", || notifier.show(&notification)) else { return false };
         if let Some(old) = self.usage.replace(id) {
             self.forget_quietly(old);
         }
@@ -230,7 +232,7 @@ impl Tray {
         let Some(id) = self.usage.take() else { return };
         self.forget_quietly(id);
         if let Some(notifier) = &mut self.notifier {
-            _ = notifier.close(id);
+            _ = crate::keytrace::time("notify_close", || notifier.close(id));
         }
     }
 
