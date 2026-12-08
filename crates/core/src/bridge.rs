@@ -307,7 +307,7 @@ impl std::fmt::Display for Refused {
             Self::Ended(pid) => write!(f, "Its process ({pid}) has already ended."),
             Self::NotTheJobs(pid) => write!(
                 f,
-                "Process {pid} is no longer the job's: Windows has given its number to another program. Nothing was ended."
+                "Process {pid} is no longer the job's: the system has given its number to another program. Nothing was ended."
             ),
             Self::Unknown(pid) => write!(
                 f,

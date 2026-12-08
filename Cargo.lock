@@ -460,6 +460,7 @@ dependencies = [
 name = "claude-switch-core"
 version = "0.1.19"
 dependencies = [
+ "libc",
  "pulldown-cmark",
  "same-file",
  "serde",

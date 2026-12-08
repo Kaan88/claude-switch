@@ -212,6 +212,74 @@ fn a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_with_its_chi
     assert!(!process::owner_alive(me, 0), "a process newer than the job is not its owner");
 }
 
+#[cfg(unix)]
+#[test]
+fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_with_its_tree() {
+    use std::time::{Duration, Instant};
+    let t = TempDir::new("bridge-end-unix");
+    let now = unix_ms(SystemTime::now());
+    let me = std::process::id();
+    put(
+        &t.0.join("job_a_1.json"),
+        &state("job_a_1", "running", json!({"owner": 1, "childPid": me, "started": now - 1_000})),
+    );
+    assert_eq!(cancel(&t.0, "job_a_1", |_, _| true), Err(Refused::NotTheJobs(me)));
+    // A worker with a child, and a grandchild that left the group in a session of its own.
+    let ready = t.0.join("ready");
+    let script = format!("sleep 30 & setsid sleep 31 & echo x > '{}'; wait", ready.display());
+    let mut child = std::process::Command::new("sh").args(["-c", &script]).spawn().unwrap();
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let under = || -> Vec<u32> {
+        crate::procfs::all().unwrap().into_iter().filter(|s| s.parent == pid && !s.ended()).map(|s| s.pid).collect()
+    };
+    while !ready.exists() || under().len() < 2 {
+        assert!(Instant::now() < deadline, "the worker's children started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let children = under();
+    put(
+        &t.0.join("job_a_2.json"),
+        &state("job_a_2", "running", json!({"owner": me, "childPid": pid, "started": now - 1_000})),
+    );
+    let stale = Job::parse(
+        "job_a_2",
+        state("job_a_2", "running", json!({"owner": me, "childPid": pid, "started": now - 60_000})).as_bytes(),
+        &t.0,
+        now - 30_000,
+    )
+    .unwrap();
+    assert_eq!(process::end_job_tree(&stale), Err(Refused::NotTheJobs(pid)));
+    let other_owner = Job::parse(
+        "job_a_2",
+        state("job_a_2", "running", json!({"owner": me + 1, "childPid": pid, "started": now - 1_000})).as_bytes(),
+        &t.0,
+        now,
+    )
+    .unwrap();
+    assert_eq!(process::end_job_tree(&other_owner), Err(Refused::NotTheJobs(pid)));
+    assert!(child.try_wait().unwrap().is_none(), "a refused cancel ends nothing");
+    assert!(matches!(process::lookup(pid), process::Lookup::Created(_)));
+    let ended = cancel(&t.0, "job_a_2", |_, _| true).unwrap();
+    assert_eq!((ended.pid, ended.count), (pid, 3), "the worker and both children: {ended:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the worker ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for kid in children {
+        // Reaped by init, or a zombie until then.
+        while crate::procfs::stat(kid).is_ok_and(|s| !s.ended()) {
+            assert!(Instant::now() < deadline, "child {kid} ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(cancel(&t.0, "job_a_2", |_, _| true), Err(Refused::Ended(pid)));
+    assert_eq!(process::lookup(pid), process::Lookup::Gone);
+    assert!(process::owner_alive(me, now));
+    assert!(!process::owner_alive(me, 0), "a process newer than the job is not its owner");
+}
+
 #[test]
 fn opencode_and_claude_code_events_read_as_entries() {
     let lines = [

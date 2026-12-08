@@ -244,9 +244,22 @@ fn record_pid_state(pid: u32, path: &Path) -> Option<bool> {
     windows_pid_state(pid, Some(last_write))
 }
 
-#[cfg(not(windows))]
-fn record_pid_state(pid: u32, _path: &Path) -> Option<bool> {
-    pid_state(pid)
+/// Whether the process that wrote the record runs: the pid runs and started before the record
+/// was last written (a newer process given the same pid is not it). The start time is read as
+/// `/proc` gives it, up to a second early; a second more is allowed for the record's own clock.
+#[cfg(unix)]
+fn record_pid_state(pid: u32, path: &Path) -> Option<bool> {
+    let written = std::fs::metadata(path).ok()?.modified().ok()?;
+    let written_ms = u64::try_from(written.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+    let stat = match crate::procfs::stat(pid) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    if stat.ended() {
+        return Some(false);
+    }
+    Some(crate::procfs::started_ms(&stat)? <= written_ms + 1_000)
 }
 
 #[cfg(windows)]
@@ -312,10 +325,15 @@ fn windows_pid_state(pid: u32, record_time: Option<u64>) -> Option<bool> {
     alive
 }
 
-/// Whether a process with this id exists now.
-#[cfg(not(windows))]
+/// Whether a process with this id runs now: one that has ended and waits for its parent (a
+/// zombie) does not, as a signalled process handle does not on Windows.
+#[cfg(unix)]
 fn pid_state(pid: u32) -> Option<bool> {
-    Some(pid != 0 && std::path::Path::new("/proc").join(pid.to_string()).exists())
+    match crate::procfs::stat(pid) {
+        Ok(stat) => Some(!stat.ended()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// The running entry for a session id, if it is open anywhere.
@@ -381,7 +399,6 @@ mod tests {
         assert!(find(&running, "dead").is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_live_pid_does_not_validate_a_record_written_before_that_process_started() {
         let t = TempDir::new("run-reused");
@@ -397,6 +414,43 @@ mod tests {
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
             .unwrap();
+        let (running, complete) = scan_checked(&roots, &config);
+        assert!(running.is_empty() && complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_child_not_yet_waited_for_is_not_alive() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(pid_alive(pid));
+        child.kill().unwrap();
+        // Until `wait`, the pid stays taken by the ended process (a zombie).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pid_alive(pid) {
+            assert!(std::time::Instant::now() < deadline, "the killed child still counts as running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(crate::procfs::stat(pid).is_ok(), "still listed");
+        child.wait().unwrap();
+        assert!(!pid_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_s_record_counts_while_it_runs_and_not_after() {
+        let t = TempDir::new("run-child");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let path = roots.primary_cli_dir().join("sessions").join(format!("{pid}.json"));
+        put(&path, &json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000009"}).to_string());
+        let (running, complete) = scan_checked(&roots, &config);
+        assert!(complete);
+        assert_eq!(running.iter().map(|r| r.pid).collect::<Vec<_>>(), [pid]);
+        child.kill().unwrap();
+        child.wait().unwrap();
         let (running, complete) = scan_checked(&roots, &config);
         assert!(running.is_empty() && complete);
     }

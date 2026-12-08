@@ -1006,4 +1006,19 @@ mod tests {
         drop(owner);
         assert!(!lock.exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_taken_over_by_another_is_left_to_it() {
+        let t = TempDir::new("ccc-lock-taken");
+        let path = t.0.join(".claude.json");
+        put_file(&path, "{}");
+        let lock = t.0.join(".claude.json.lock");
+        let owner = ConfigLock::take(&path).unwrap();
+        // A taker that judged it stale removes it and makes its own.
+        std::fs::remove_dir(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        drop(owner);
+        assert!(lock.is_dir(), "the other taker's lock stays");
+    }
 }

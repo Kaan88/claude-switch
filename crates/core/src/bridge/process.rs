@@ -5,6 +5,9 @@
 //! Windows keeps a process's parent pid after the parent exits) and it was created while the job
 //! ran: not before the job was made, and not after the bridge last saved the state that names it
 //! (it saves the state right after each spawn). Anything else is a number Windows gave out again.
+//!
+//! Linux gives an orphan a new parent, so there the worker counts only while the server instance
+//! that started it is still its parent: a worker whose server has gone is not ended.
 
 use super::{Job, Refused};
 
@@ -46,7 +49,7 @@ const FILETIME_UNIX: u64 = 116_444_736_000_000_000;
 /// held (`held`, whose handles keep their pids from being given out again), not yet held, and
 /// never `me` (Switch itself): it is skipped, and with it everything under it, since nothing it
 /// started is ever held as a parent.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 pub(crate) fn next_round(all: &[(u32, u32)], held: &[u32], me: u32) -> Vec<(u32, u32)> {
     all.iter().filter(|(pid, parent)| *pid != me && held.contains(parent) && !held.contains(pid)).copied().collect()
 }
@@ -63,7 +66,7 @@ pub(crate) fn accept(created: u64, snapshot: u64, parent_created: u64) -> bool {
 /// Whether Switch may end a process: one of its own user's, and, when Switch runs elevated, one
 /// that does not. The job file lies in the user's own temporary folder, so an elevated Switch
 /// must not end for it a process the user could not end.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 pub(crate) fn may_end(same_user: bool, me_elevated: bool, target_elevated: bool) -> bool {
     same_user && (!me_elevated || !target_elevated)
 }
@@ -73,14 +76,155 @@ fn filetime_ms(ticks: u64) -> u64 {
     ticks.saturating_sub(FILETIME_UNIX) / 10_000
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn lookup(_pid: u32) -> Lookup {
     Lookup::Unknown
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub(super) fn end_job_tree(job: &Job) -> Result<usize, Refused> {
     Err(Refused::Unknown(job.child_pid.unwrap_or(0)))
+}
+
+#[cfg(unix)]
+pub(super) use unix::end_job_tree;
+#[cfg(unix)]
+pub use unix::lookup;
+
+/// Linux: `/proc` in the place of ToolHelp, and pidfds in the place of process handles: a pidfd
+/// keeps the pid it was opened on from being given out again until its process is reaped.
+#[cfg(unix)]
+mod unix {
+    use super::{Job, Lookup, Refused, is_jobs};
+    use crate::procfs;
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::time::{Duration, Instant};
+
+    pub fn lookup(pid: u32) -> Lookup {
+        match procfs::stat(pid) {
+            Ok(stat) if stat.ended() => Lookup::Gone,
+            Ok(stat) => procfs::started_ms(&stat).map_or(Lookup::Unknown, Lookup::Created),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Lookup::Gone,
+            Err(_) => Lookup::Unknown,
+        }
+    }
+
+    /// A process held by a pidfd.
+    struct Held {
+        pid: u32,
+        fd: OwnedFd,
+    }
+
+    impl Held {
+        /// Opens `pid` and reads it; `NotFound` when it is gone or has ended. The stat is
+        /// the held process's own: it was read while the pidfd kept the pid from changing hands.
+        fn open(pid: u32) -> io::Result<(Held, procfs::Stat)> {
+            let raw = libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+            // SAFETY: a plain system call; it returns a new descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw, 0) };
+            if fd < 0 {
+                let e = io::Error::last_os_error();
+                return Err(if e.raw_os_error() == Some(libc::ESRCH) { io::ErrorKind::NotFound.into() } else { e });
+            }
+            // SAFETY: the call returned a descriptor that nothing else owns.
+            let held = Held { pid, fd: unsafe { OwnedFd::from_raw_fd(fd as i32) } };
+            let stat = procfs::stat(pid)?;
+            if !held.holds() || stat.ended() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok((held, stat))
+        }
+
+        fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+            // SAFETY: the descriptor is open; no siginfo is passed.
+            let r = unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, self.fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0)
+            };
+            if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        }
+
+        /// The process is not yet reaped, so its pid is still its own.
+        fn holds(&self) -> bool {
+            self.signal(0).is_ok()
+        }
+
+        /// Waits (up to half a second) until the process is stopped or has ended.
+        fn wait_stopped(&self) {
+            let end = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < end {
+                match procfs::stat(self.pid) {
+                    Ok(s) if !matches!(s.state, 'T' | 't') && !s.ended() => {}
+                    _ => return,
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Whether Switch may end `pid` (`super::may_end`): it runs as Switch's own user, and not
+    /// as root when Switch does.
+    fn may_end(pid: u32) -> bool {
+        let Some((real, effective)) = procfs::users(pid) else { return false };
+        // SAFETY: plain calls without arguments.
+        let (my_real, my_effective) = unsafe { (libc::getuid(), libc::geteuid()) };
+        super::may_end(real == my_real && effective == my_real, my_effective == 0, effective == 0)
+    }
+
+    /// Ends the job's worker and what runs under it. A process that is killed hands its
+    /// children to another parent at once, so the tree cannot be found after its top is ended:
+    /// the worker is stopped first, then what runs under it round by round (a stopped process
+    /// starts nothing), and once a round finds nothing new every process held is killed. Each is
+    /// held by a pidfd from before its parent is checked, and taken only when it still names a
+    /// held (stopped, so living) parent and may be ended (`super::may_end`). Switch itself, and
+    /// all under it, is never ended.
+    pub(in crate::bridge) fn end_job_tree(job: &Job) -> Result<usize, Refused> {
+        let pid = job.child_pid.ok_or(Refused::NoProcess)?;
+        let me = std::process::id();
+        if pid == me {
+            return Err(Refused::NotTheJobs(pid));
+        }
+        let (root, stat) = match Held::open(pid) {
+            Ok(found) => found,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refused::Ended(pid)),
+            Err(_) => return Err(Refused::Unknown(pid)),
+        };
+        let created = procfs::started_ms(&stat).ok_or(Refused::Unknown(pid))?;
+        if !is_jobs(job, stat.parent, created) {
+            return Err(Refused::NotTheJobs(pid));
+        }
+        if !may_end(pid) {
+            return Err(Refused::Protected(pid));
+        }
+        if let Err(e) = root.signal(libc::SIGSTOP) {
+            return Err(Refused::Denied(pid, e.to_string()));
+        }
+        let mut held = vec![root];
+        let mut waited = 0;
+        for _ in 0..64 {
+            for h in &held[waited..] {
+                h.wait_stopped();
+            }
+            waited = held.len();
+            let Ok(all) = procfs::all() else { break };
+            let all: Vec<(u32, u32)> = all.iter().filter(|s| !s.ended()).map(|s| (s.pid, s.parent)).collect();
+            let pids: Vec<u32> = held.iter().map(|h| h.pid).collect();
+            for (child, parent) in super::next_round(&all, &pids, me) {
+                if held.len() >= 512 {
+                    break;
+                }
+                let Ok((h, stat)) = Held::open(child) else { continue };
+                if stat.parent != parent || !may_end(child) || h.signal(libc::SIGSTOP).is_err() {
+                    continue;
+                }
+                held.push(h);
+            }
+            if held.len() == waited {
+                break;
+            }
+        }
+        Ok(held.iter().filter(|h| h.signal(libc::SIGKILL).is_ok()).count())
+    }
 }
 
 #[cfg(windows)]

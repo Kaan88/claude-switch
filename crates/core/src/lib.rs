@@ -38,6 +38,8 @@ pub mod meaning;
 mod merge;
 pub mod naming;
 pub mod pieces;
+#[cfg(unix)]
+pub mod procfs;
 mod prompt_clean;
 pub mod rollover;
 pub mod running;
