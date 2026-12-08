@@ -458,7 +458,9 @@ fn plain_root(path: &Path) -> bool {
             return false;
         }
         partial.push(part.as_os_str());
-        if matches!(part, Component::Normal(_)) && !plain_meta(&partial).is_some_and(|m| m.is_dir()) {
+        // The system's own links under `/` (macOS's `/var`, `/tmp`) are folders here too.
+        let system = || fs::symlink_metadata(&partial).is_ok_and(|m| claude_switch_core::system_link(&partial, &m));
+        if matches!(part, Component::Normal(_)) && !plain_meta(&partial).is_some_and(|m| m.is_dir()) && !system() {
             return false;
         }
     }

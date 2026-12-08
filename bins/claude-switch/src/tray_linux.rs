@@ -26,8 +26,11 @@
 //! (made on the main thread, which is the one `sync` runs on), its menu opens on a secondary
 //! click or a Control-click, and a primary click is [`Event::Open`]. The toolkit has no
 //! notifications on macOS yet (`notify` answers `Unsupported`, retried every [`RETRY`]), so
-//! notices fall back as where there is no notification server. The icon keeps its colours; a
-//! one-colour template icon is not drawn yet.
+//! notices fall back as where there is no notification server.
+//!
+//! The icon is the logo's two arrows alone, white on transparency ([`glyph`]): the menu bar's
+//! icons and Plasma's dark panel draw theirs in one colour. On macOS it is a template icon, which
+//! the system colours for the menu bar (white on a dark one, black on a light one).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -114,8 +117,15 @@ impl Tray {
             }
             let wake = send.clone();
             let identity = sni::Identity { name: NAME, id: APP_ID };
-            match app_icon().and_then(|icon| sni::Tray::new(&identity, &icon, move || wake(Event::Pending)).ok()) {
-                Some(icon) => {
+            let made =
+                glyph(TRAY_SIZE).and_then(|icon| sni::Tray::new(&identity, &icon, move || wake(Event::Pending)).ok());
+            match made {
+                Some(mut icon) => {
+                    // macOS only: a template image at the menu bar's 18 points, on one and two
+                    // pixels a point. Elsewhere this does nothing. Refused, the white one stays.
+                    if let (Some(one), Some(two)) = (glyph(18), glyph(36)) {
+                        _ = icon.set_template_icon(&[one, two]);
+                    }
                     self.icon = Some(icon);
                     self.failed_at = None;
                 }
@@ -248,9 +258,52 @@ fn menu_items(entries: &[(Choice, String)]) -> Vec<Item<u32>> {
     items
 }
 
-fn app_icon() -> Option<mdshared_text::image::Image> {
-    let png = include_bytes!("../../../assets/logo-256.png");
-    mdshared_text::image::decode(png, mdshared_text::image::Limits::DEFAULT).ok()
+/// The side of the icon given to the tray; the panel scales it to its own size.
+const TRAY_SIZE: u32 = 64;
+
+/// The two arrows of `assets/logo.svg` (its 16-unit square), without the square behind them.
+const ARROWS: [&[(f32, f32)]; 2] = [
+    &[(3., 4.), (9., 4.), (9., 2.), (13., 5.), (9., 8.), (9., 6.), (3., 6.)],
+    &[(13., 10.), (7., 10.), (7., 8.), (3., 11.), (7., 14.), (7., 12.), (13., 12.)],
+];
+/// The part of that square drawn: the arrows span 2 to 14 down, so one unit is left around them.
+const VIEW: (f32, f32) = (1., 14.);
+
+/// The tray icon: the logo's arrows in white on transparency, `size` pixels square, their edges
+/// smoothed by 4 × 4 samples a pixel.
+fn glyph(size: u32) -> Option<mdshared_text::image::Image> {
+    const N: u32 = 4;
+    let scale = VIEW.1 / size as f32;
+    let mut rgba = Vec::with_capacity(size as usize * size as usize * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let mut hits = 0;
+            for sy in 0..N {
+                for sx in 0..N {
+                    let px = VIEW.0 + (x as f32 + (sx as f32 + 0.5) / N as f32) * scale;
+                    let py = VIEW.0 + (y as f32 + (sy as f32 + 0.5) / N as f32) * scale;
+                    hits += u32::from(ARROWS.iter().any(|arrow| inside(arrow, px, py)));
+                }
+            }
+            let alpha = u8::try_from(hits * 255 / (N * N)).unwrap_or(u8::MAX);
+            rgba.extend_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    mdshared_text::image::Image::new(size, size, rgba)
+}
+
+/// Whether the point is inside the polygon (even-odd rule).
+fn inside(polygon: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let mut odd = false;
+    let mut j = polygon.len() - 1;
+    for (i, &(xi, yi)) in polygon.iter().enumerate() {
+        let (xj, yj) = polygon[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            odd = !odd;
+        }
+        j = i;
+    }
+    odd
 }
 
 pub fn flash(window: &Window) {
@@ -351,9 +404,25 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_decodes() {
-        let icon = app_icon().expect("the bundled logo decodes");
-        assert_eq!((icon.width, icon.height), (256, 256));
+    fn the_icon_is_the_arrows_in_white_on_transparency() {
+        for size in [18, 36, TRAY_SIZE] {
+            let icon = glyph(size).expect("the icon is drawn");
+            assert_eq!((icon.width, icon.height), (size, size));
+            let pixels: Vec<&[u8]> = icon.rgba.chunks_exact(4).collect();
+            // One colour: every pixel white, the shape in the alpha alone.
+            assert!(pixels.iter().all(|p| p[..3] == [255, 255, 255]));
+            let alpha = |x: u32, y: u32| pixels[(y * size + x) as usize][3];
+            // The corners are clear (no square behind the arrows), and so is the edge.
+            assert!((0..size).all(|i| [alpha(i, 0), alpha(i, size - 1), alpha(0, i), alpha(size - 1, i)] == [0; 4]));
+            // Both arrows' shafts (units 4 to 6 and 10 to 12 down) are solid, and below the
+            // lower shaft, right of its head, is clear.
+            let at = |u: f32| ((u - VIEW.0) / VIEW.1 * size as f32) as u32;
+            assert_eq!(alpha(at(6.), at(5.)), 255);
+            assert_eq!(alpha(at(11.), at(13.)), 0);
+            assert_eq!(alpha(at(12.), at(11.)), 255);
+            // Smoothed edges: some pixels are partly covered.
+            assert!(pixels.iter().any(|p| p[3] > 0 && p[3] < 255));
+        }
     }
 
     #[test]

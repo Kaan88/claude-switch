@@ -119,7 +119,8 @@ impl Volume {
     pub fn open(&self, path: &Path, _: bool) -> std::io::Result<std::fs::File> {
         let path = normalize(path).filter(|p| self.accepts(p)).ok_or(std::io::ErrorKind::InvalidInput)?;
         for at in path.ancestors() {
-            if crate::util::reparse(&std::fs::symlink_metadata(at)?) {
+            let metadata = std::fs::symlink_metadata(at)?;
+            if crate::util::reparse(&metadata) && !crate::util::system_link(at, &metadata) {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
         }

@@ -108,8 +108,8 @@ jobs:
 
   macos:
     # The macOS port (docs/MACOS-PORT.md): the whole workspace's tests on Apple silicon, and the
-    # zipped .app bundle built by tools/package-macos.sh, which also runs the bundled program's
-    # --help. PowerShell is on the runner for the notices audit.
+    # zipped .app bundle and its disk image built by tools/package-macos.sh, which also runs the
+    # bundled program's --help. PowerShell is on the runner for the notices audit.
     runs-on: macos-latest
     env:
       CARGO_BUILD_JOBS: '3'
@@ -121,6 +121,18 @@ jobs:
           rustup default stable
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Packaged before the tests, so a build to try is there while the tests' macOS failures
+      # (docs/MACOS-PORT.md) are being fixed; the job still fails on them.
+      - name: Build the app bundle
+        run: tools/package-macos.sh --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: claude-switch-macos
+          path: |
+            dist/claude-switch-macos-aarch64.zip
+            dist/claude-switch-macos-aarch64.dmg
+            dist/THIRD-PARTY-NOTICES
+          if-no-files-found: error
       - name: Run tests
         # A disposable home, so that no test can reach a real profile. Rustup and Cargo keep
         # their own homes, or the toolchain is lost with HOME.
@@ -129,12 +141,3 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           cargo test --workspace --locked -- --test-threads=3
-      - name: Build the app bundle
-        run: tools/package-macos.sh --out dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: claude-switch-macos
-          path: |
-            dist/claude-switch-macos-aarch64.zip
-            dist/THIRD-PARTY-NOTICES
-          if-no-files-found: error

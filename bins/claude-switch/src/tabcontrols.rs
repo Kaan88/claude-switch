@@ -278,10 +278,12 @@ mod tests {
         assert_eq!(number(&KeyName::Char('0'), ctrl, false), None);
         assert_eq!(number(&KeyName::Char('2'), ctrl, true), None);
         assert_eq!(number(&KeyName::Char('2'), Mods { alt: true, ..ctrl }, false), None);
+        // The terminal's Ctrl+2 (NUL): Control on macOS, where Command is the window's.
+        let terminal_ctrl = if mdshared_ui::keys::MAC { Mods { control: true, ..Default::default() } } else { ctrl };
         assert_eq!(
             crate::termkeys::key(
                 Some(&KeyName::Char('2')),
-                ctrl,
+                terminal_ctrl,
                 None,
                 &Default::default(),
                 false,

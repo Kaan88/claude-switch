@@ -267,6 +267,26 @@ pub(crate) fn reparse(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// A link the system keeps directly under `/`, which only root can change: macOS's `/var`,
+/// `/tmp` and `/etc` (links to `/private/…`, so `$TMPDIR` is under one), or `/bin` and `/lib` on
+/// a merged-`/usr` Linux. A walk that refuses links in a path's folders follows these: replacing
+/// one needs root, which could change any folder anyway.
+pub fn system_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.file_type().is_symlink()
+            && metadata.uid() == 0
+            && path.parent() == Some(Path::new("/"))
+            && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    }
+    #[cfg(not(unix))]
+    {
+        _ = (path, metadata);
+        false
+    }
+}
+
 pub(crate) fn ensure_parent(path: &Path) -> Result<(), Refusal> {
     check_parent(path, true)
 }
@@ -288,7 +308,7 @@ pub(crate) fn check_parent(path: &Path, create: bool) -> Result<(), Refusal> {
             }
             Err(e) => return Err(io_refusal("inspect", dir, &e)),
         };
-        if !meta.is_dir() || reparse(&meta) {
+        if (!meta.is_dir() || reparse(&meta)) && !system_link(dir, &meta) {
             return Err(io_refusal("use the folder", dir, &"not a regular directory"));
         }
     }
@@ -426,6 +446,29 @@ pub(crate) fn squeeze(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The system's own links under `/` are followed (macOS's `/var` and `/tmp`, where the temp
+    /// folder is; `/bin` on a merged-`/usr` Linux); a link of the user's in a path's folders is
+    /// still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_system_link_under_the_root_is_followed_and_a_users_link_is_not() {
+        use std::path::Path;
+        for top in ["/var", "/tmp", "/bin"] {
+            let meta = std::fs::symlink_metadata(top).unwrap();
+            if meta.file_type().is_symlink() {
+                assert!(super::system_link(Path::new(top), &meta), "{top}");
+                assert!(super::check_parent(&Path::new(top).join("x").join("y"), false).is_ok(), "{top}");
+            }
+        }
+        let t = super::testing::TempDir::new("user-link");
+        let real = t.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = t.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(!super::system_link(&link, &std::fs::symlink_metadata(&link).unwrap()));
+        assert!(super::check_parent(&link.join("file"), false).is_err());
+    }
+
     #[test]
     fn crash_review_recreated_lock_name_cannot_have_two_owners() {
         let t = super::testing::TempDir::new("lock-name-reused");

@@ -114,7 +114,9 @@ fn the_row_menu_offers_delete_after_archive_and_copy_then_delete_after_open_a_co
     let item = &menu.items[at(DELETE_ROW)];
     assert_eq!((item.label.as_str(), item.enabled, item.hint.as_str()), ("Delete session…", true, ""));
     let hide = &menu.items[at(crate::actions::HIDE)];
-    assert_eq!((hide.label.as_str(), hide.hint.as_str()), ("Session hidden", "Delete"), "the Delete key still hides");
+    // macOS names the key by its symbol, as its menus do.
+    let delete = if mdshared_ui::keys::MAC { "⌦" } else { "Delete" };
+    assert_eq!((hide.label.as_str(), hide.hint.as_str()), ("Session hidden", delete), "the Delete key still hides");
 }
 
 #[test]

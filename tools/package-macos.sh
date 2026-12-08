@@ -10,19 +10,21 @@ Usage: tools/package-macos.sh [options]
 Builds the release executable for this Mac's processor (or --arch), writes its third-party
 notices, puts both with the icon into "Claude Switch.app", signs it ad hoc and zips it as
 dist/claude-switch-macos-<arch>.zip. The self-update unpacks the release asset of that name,
-checks its signature and bundle identifier, and swaps it for the running bundle.
+checks its signature and bundle identifier, and swaps it for the running bundle. The same bundle
+also goes into dist/claude-switch-macos-<arch>.dmg, the disk image a person installs from: drag
+the app onto the Applications link beside it.
 
 Options:
   --version X.Y.Z    Fail unless the workspace version is X.Y.Z (as package.ps1 -AppVersion)
   --arch ARCH        aarch64 or x86_64 (default: this Mac's)
-  --out DIR          Where to write the zip and notices (default: dist)
+  --out DIR          Where to write the zip, disk image and notices (default: dist)
   --sign IDENTITY    A codesign identity (default: "-", an ad-hoc signature, which Gatekeeper
                      does not trust for a download: see docs/MACOS-PORT.md)
   --offline          Pass --offline to cargo (needs a filled cache)
   -h, --help         Show this text
 
 Needs: cargo, pwsh (the notices audit, tools/write-third-party-notices.ps1), and the system's
-sips, iconutil, codesign, ditto and shasum. CARGO_TARGET_DIR is honoured.
+sips, iconutil, codesign, ditto, hdiutil and shasum. CARGO_TARGET_DIR is honoured.
 EOF
 }
 
@@ -64,7 +66,8 @@ case "$arch" in
 esac
 target="$arch-apple-darwin"
 asset="$app-macos-$arch.zip"
-for tool in cargo pwsh sips iconutil codesign ditto shasum; do
+image="$app-macos-$arch.dmg"
+for tool in cargo pwsh sips iconutil codesign ditto hdiutil shasum; do
     command -v "$tool" >/dev/null || { echo "package-macos.sh: $tool not found." >&2; exit 1; }
 done
 
@@ -168,5 +171,17 @@ case "$help" in
     *) echo "package-macos.sh: the bundled program did not print its help." >&2; exit 1 ;;
 esac
 
-ls -l "$zip"
-shasum -a 256 "$zip"
+# 6. The disk image: the unpacked bundle (the one the smoke test ran) beside a link to
+#    /Applications, compressed read-only. A real identity signs the image too.
+stage="$scratch/dmg"
+mkdir -p "$stage"
+ditto "$scratch/unpacked/$bundle_name.app" "$stage/$bundle_name.app"
+ln -s /Applications "$stage/Applications"
+dmg="$out/$image"
+rm -f "$dmg"
+hdiutil create -quiet -volname "$bundle_name" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
+[ "$sign" = "-" ] || codesign --force --timestamp --sign "$sign" "$dmg"
+hdiutil verify -quiet "$dmg"
+
+ls -l "$zip" "$dmg"
+shasum -a 256 "$zip" "$dmg"

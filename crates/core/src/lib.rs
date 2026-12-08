@@ -57,7 +57,7 @@ pub use util::write_atomic as write_app_file;
 pub use util::write_recovery_file;
 pub use util::{
     APP_FILE_LIMIT, STALE_TEMP, hold_lock, lock_held, read_bounded, remove_free_lock, replace_if_unchanged,
-    sweep_app_temp,
+    sweep_app_temp, system_link,
 };
 
 /// Where the files of this computer are, so that tests can point everything at a temporary folder.

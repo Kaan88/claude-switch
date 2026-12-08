@@ -320,7 +320,7 @@ mod tests {
     }
 
     fn private_scratch(tag: &str) -> Scratch {
-        let scratch = Scratch::created(tag);
+        let scratch = Scratch::short(tag);
         fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
         scratch
     }

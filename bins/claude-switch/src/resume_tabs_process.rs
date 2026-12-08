@@ -269,7 +269,15 @@ mod tests {
         };
         let all = Processes::current();
         assert!(all.read());
-        assert_eq!(all.describe(root), Some((std::process::id(), "sh")));
+        // macOS's /bin/sh starts the shell it is set to (bash by default) in its own place.
+        let described = all.describe(root);
+        if cfg!(target_os = "macos") {
+            assert!(
+                matches!(described, Some((parent, "sh" | "bash" | "dash" | "zsh")) if parent == std::process::id())
+            );
+        } else {
+            assert_eq!(described, Some((std::process::id(), "sh")));
+        }
         assert_eq!(
             all.describe(tree[1]).map(|(parent, image)| (parent, image.to_owned())),
             Some((root, "sleep".into()))

@@ -21,11 +21,11 @@ expect fixes from its first runs.
 | Process groups | stream/src/child.rs | `proc_listpgrppids`, with zombies left out |
 | Claude Code installer's processes | cc_update/install.rs | Through `procfs` (`all`, `pids`, `exe`, `stat`) instead of `/proc` |
 | Keys | termkeys.rs | Command is the window's: Command+C copies the selection (Command+Shift+C always copies), Command+V pastes, Command+F finds, and every other Command key does nothing. Control is the program's Ctrl, so Control+V is Claude Code's picture paste and Control+C interrupts. Option types the layout's character (`@`, `€`), as Terminal.app does by default. Option is Meta only for a key that typed nothing, or typed only itself |
-| Tray | tray_linux.rs | The toolkit's `NSStatusItem` in the menu bar: a primary click opens the window, and a secondary click or Control-click opens the menu. The icon keeps its colours; it is not a one-colour template icon yet |
+| Tray | tray_linux.rs | The toolkit's `NSStatusItem` in the menu bar: a primary click opens the window, and a secondary click or Control-click opens the menu. The icon is a template image of the logo's two arrows, which the menu bar draws white on a dark bar (black on a light one) |
 | Notices | tray_linux.rs | None: the toolkit's `notify` answers `Unsupported` on macOS. Notices fall back as they do when there is no notification server |
 | Clipboard picture | view/chat/clipboard/unix/mac.rs | The general pasteboard's `public.png`, else its `public.tiff` turned into PNG by AppKit. The shared part (`unix.rs`) checks and stages it, as on Linux |
 | Self-update | switch_update.rs | The toolkit's bundle install: the release asset `claude-switch-macos-<arch>.zip`, a zip of `Claude Switch.app`. A bundle opened from its download place, from its disk image, or from a folder this account cannot write to explains why it cannot update itself |
-| Package | tools/package-macos.sh | The release build, the notices, `Info.plist` (`io.github.kaan88.claude-switch`), an `.icns` made from `assets/logo-256.png`, an ad-hoc signature, then the zip. A smoke test runs the bundled `--help` |
+| Package | tools/package-macos.sh | The release build, the notices, `Info.plist` (`io.github.kaan88.claude-switch`), an `.icns` made from `assets/logo-256.png`, an ad-hoc signature, then the zip (for the self-update) and a disk image with an Applications link (for a person). A smoke test runs the bundled `--help` |
 | Update list | tools/write-switch-update.ps1 | `-MacArm64`, `-MacX64` add the `macos-aarch64` and `macos-x86_64` entries |
 
 ## Not done, or not known
@@ -54,7 +54,10 @@ expect fixes from its first runs.
 
 ## Releases
 
-A release that ships macOS also uploads `claude-switch-macos-aarch64.zip` (and the x86_64 zip
-if one is built) to the GitHub release, and passes the zips to `write-switch-update.ps1`.
+`release.yml`'s job `macos` builds the tag on macos-latest and uploads `claude-switch-macos-aarch64.zip`
+and `claude-switch-macos-aarch64.dmg` to the release; its job `linux` does the same for the
+AppImage. The job `manifest` then downloads the Windows exe, the AppImage and the zip back from the
+release and rewrites `claude-switch-update.txt` with all three entries, and only after that does
+`carry` make the release the newest. Intel Macs get no package from it yet.
 Builds that read the list accept the macOS keys, because the toolkit knows those platforms.
 Ask the owner before any release.

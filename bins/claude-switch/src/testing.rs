@@ -35,6 +35,17 @@ impl Scratch {
         Scratch(unique(tag))
     }
 
+    /// A created one with a short path, directly in `/tmp`: a Unix socket's path must stay under
+    /// 104 bytes on macOS, and its temporary folder (`/var/folders/…/T/`) takes half of that.
+    #[cfg(unix)]
+    pub(crate) fn short(tag: &str) -> Scratch {
+        let long = unique(tag);
+        let name = long.file_name().expect("a unique name");
+        let scratch = Scratch(Path::new("/tmp").join(name));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        scratch
+    }
+
     /// The same, created.
     pub(crate) fn created(tag: &str) -> Scratch {
         let scratch = Scratch::new(tag);

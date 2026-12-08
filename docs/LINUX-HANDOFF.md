@@ -37,7 +37,7 @@ Seven branches, each reviewed by Opus before merging, are merged into `feat/linu
 **Owner's call:** the LGPL-2.1+ file in winit's KDE blur/shadow code (let through by name in the notices); the AppImage's glibc floor (build on an older system for a public release).
 
 **Open:**
-- `release.yml` does not build the AppImage or add the Linux update entry yet.
+- `release.yml` builds the AppImage (job `linux`) and adds the Linux update entry (job `manifest`); not run on a tag yet.
 - Inside an AppImage the handover starts the binary from its temporary mount (needs `$APPIMAGE`), and `/switch-compact` finds `claude-switch` only on PATH.
 - A failed background handover with no window open is only printed to stderr.
 - Terminal picture paste needs `wl-clipboard`.

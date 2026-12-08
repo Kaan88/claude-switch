@@ -115,9 +115,114 @@ jobs:
             dist/claude-switch-update.txt
             dist/notes.md
 
+  # The Linux AppImage and the macOS bundle (zip for the self-update, disk image for a person) go
+  # onto the release the job `release` published, still not the newest; the job `manifest` then
+  # writes claude-switch-update.txt with every platform's entry, and only after it does `carry`
+  # make the release the newest. Their tests run in ci.yml: here they only package the tag.
+  linux:
+    name: Package the Linux AppImage
+    needs: release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            squashfs-tools
+      - name: Install appimagetool
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool.AppImage" \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool.AppImage" \
+            | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool.AppImage"
+          (cd "$RUNNER_TEMP" && ./appimagetool.AppImage --appimage-extract >/dev/null)
+          sudo ln -s "$RUNNER_TEMP/squashfs-root/AppRun" /usr/local/bin/appimagetool
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build the AppImage
+        run: tools/package-appimage.sh --version "${GITHUB_REF_NAME#v}" --out dist
+      - name: Upload it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp dist/THIRD-PARTY-NOTICES dist/THIRD-PARTY-NOTICES-linux
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            dist/claude-switch-x86_64.AppImage dist/THIRD-PARTY-NOTICES-linux
+
+  macos:
+    name: Package the macOS app
+    needs: release
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    env:
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build the bundle, its zip and its disk image
+        run: tools/package-macos.sh --version "${GITHUB_REF_NAME#v}" --out dist
+      - name: Upload them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp dist/THIRD-PARTY-NOTICES dist/THIRD-PARTY-NOTICES-macos
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            dist/claude-switch-macos-aarch64.zip dist/claude-switch-macos-aarch64.dmg \
+            dist/THIRD-PARTY-NOTICES-macos
+
+  manifest:
+    name: Write the update manifest for every platform
+    needs: [linux, macos]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The entries are of the files as published: downloaded back from the release itself.
+      - name: Write and upload claude-switch-update.txt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $v = $env:GITHUB_REF_NAME.Substring(1)
+          New-Item -ItemType Directory -Force dist | Out-Null
+          gh release download $env:GITHUB_REF_NAME --dir dist `
+            --pattern claude-switch.exe --pattern claude-switch-x86_64.AppImage `
+            --pattern claude-switch-macos-aarch64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'The packages could not be downloaded from the release.' }
+          ./tools/write-switch-update.ps1 -Version $v -Exe dist/claude-switch.exe `
+            -AppImage dist/claude-switch-x86_64.AppImage -MacArm64 dist/claude-switch-macos-aarch64.zip `
+            -Out dist/claude-switch-update.txt
+          Get-Content -LiteralPath dist/claude-switch-update.txt
+          gh release upload $env:GITHUB_REF_NAME --clobber dist/claude-switch-update.txt
+          if ($LASTEXITCODE -ne 0) { throw 'claude-switch-update.txt was not uploaded.' }
+
   carry:
     name: Carry the checked Claude Code versions onto the release
-    needs: release
+    needs: manifest
     permissions:
       actions: read
       contents: write
