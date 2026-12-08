@@ -212,10 +212,10 @@ fn install_error(error: InstallError) -> String {
     // On macOS the toolkit refuses a volume that cannot swap a bundle in one step (mdshared-app
     // bundle/macos.rs at the pinned rev) as `Failed`; the user can act on it, so say how.
     #[cfg(target_os = "macos")]
-    if let InstallError::Failed(why) = &error {
-        if cannot_exchange_bundles(why) {
-            return NO_EXCHANGE.into();
-        }
+    if let InstallError::Failed(why) = &error
+        && cannot_exchange_bundles(why)
+    {
+        return NO_EXCHANGE.into();
     }
     match error {
         InstallError::InstallationChanged => CHANGED.into(),
