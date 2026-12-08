@@ -14,6 +14,8 @@ pub(crate) mod mcp_warning;
 mod paint;
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod platform_shots;
 mod popups;
 pub(super) mod question;
 mod queued;

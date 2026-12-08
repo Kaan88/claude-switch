@@ -23,10 +23,13 @@ const COPY_INSTALL: u32 = 903;
 /// A row's action on step 2: `EXTRA + index`.
 const EXTRA: u32 = 910;
 
+/// Claude Code's program file name.
+const CLAUDE_PROGRAM: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
+
 /// What is installed, read when the screen opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// Claude Code's `claude.exe` on the `PATH`, or the native install's.
+    /// Claude Code's program on the `PATH`, or the native install's.
     pub claude: Option<PathBuf>,
     pub opencode: bool,
     pub workers: bool,
@@ -56,7 +59,7 @@ pub struct Extra {
 /// `None`: still looking, every row unknown.
 pub fn extras(found: Option<&Found>) -> Vec<Extra> {
     let known = |f: fn(&Found) -> bool| found.map(f);
-    vec![
+    let mut rows = vec![
         Extra {
             name: "OpenCode",
             found: known(|f| f.opencode),
@@ -67,7 +70,11 @@ pub fn extras(found: Option<&Found>) -> Vec<Extra> {
         Extra {
             name: "claude-workers",
             found: known(|f| f.workers),
-            adds: "Optional: lets Claude hand tasks to workers (other Claude accounts, OpenCode, Codex). Windows: the installer from its Releases page; elsewhere setup.sh, then node workers.mjs add.",
+            adds: if cfg!(windows) {
+                "Optional: lets Claude hand tasks to workers (other Claude accounts, OpenCode, Codex). Windows: the installer from its Releases page; elsewhere setup.sh, then node workers.mjs add."
+            } else {
+                "Optional: lets Claude hand tasks to workers (other Claude accounts). Install: setup.sh, then node workers.mjs add."
+            },
             button: "How to",
             action: Action::Open(if cfg!(windows) {
                 "https://github.com/Kaan88/claude-workers/releases/latest"
@@ -89,18 +96,24 @@ pub fn extras(found: Option<&Found>) -> Vec<Extra> {
             button: "Install",
             action: Action::Open("https://claude.ai/download"),
         },
-    ]
+    ];
+    // OpenCode and the desktop app are off outside Windows (docs/LINUX-PORT.md): not offered.
+    if !cfg!(windows) {
+        rows.retain(|e| !matches!(e.name, "OpenCode" | "Claude desktop app"));
+    }
+    rows
 }
 
 /// What is installed, looked for on a worker thread (`PATH` walks, the plugin's discovery and the
 /// desktop app's signature check).
 fn detect(roots: &claude_switch_core::Roots, account: Option<PathBuf>) -> Found {
-    let native = roots.home.join(".local").join("bin").join("claude.exe");
+    let native = roots.home.join(".local").join("bin").join(CLAUDE_PROGRAM);
     let claude = crate::compact_runner::native_program("claude").or_else(|| native.is_file().then_some(native));
     let primary = roots.primary_cli_dir();
     Found {
         claude,
-        opencode: crate::compact_runner::opencode().is_ok(),
+        // Off outside Windows: never offered, never asked about.
+        opencode: cfg!(windows) && crate::compact_runner::opencode().is_ok(),
         // The bridge itself: a workers list left behind is not an installed claude-workers.
         workers: primary.join("mcp-servers").join("workers").join("workers.mjs").is_file(),
         plugin: crate::view::chat::handover_plugin_installed(
@@ -125,8 +138,8 @@ impl Welcome {
     pub fn start(st: &AppState) -> Self {
         let Some(roots) = st.source.roots().cloned() else {
             let found = Found {
-                claude: Some(PathBuf::from("claude.exe")),
-                opencode: true,
+                claude: Some(PathBuf::from(CLAUDE_PROGRAM)),
+                opencode: cfg!(windows),
                 workers: false,
                 plugin: false,
                 desktop: Some(true),
@@ -376,8 +389,13 @@ mod tests {
         let rows = extras(Some(&found));
         assert!(extras(None).iter().all(|e| e.found.is_none()), "still looking: nothing claimed");
         let names: Vec<_> = rows.iter().map(|e| e.name).collect();
-        assert_eq!(names, ["OpenCode", "claude-workers", "Handover plugin", "Claude desktop app"]);
-        assert_eq!(rows.iter().map(|e| e.found).collect::<Vec<_>>(), [Some(true), Some(false), Some(false), None]);
+        if cfg!(windows) {
+            assert_eq!(names, ["OpenCode", "claude-workers", "Handover plugin", "Claude desktop app"]);
+            assert_eq!(rows.iter().map(|e| e.found).collect::<Vec<_>>(), [Some(true), Some(false), Some(false), None]);
+        } else {
+            assert_eq!(names, ["claude-workers", "Handover plugin"], "OpenCode and the desktop app are off");
+            assert_eq!(rows.iter().map(|e| e.found).collect::<Vec<_>>(), [Some(false), Some(false)]);
+        }
         assert!(rows.iter().all(|e| matches!(e.action, Action::Open(u) if u.starts_with("https://"))));
         assert!(rows.iter().all(|e| !e.adds.is_empty()));
     }

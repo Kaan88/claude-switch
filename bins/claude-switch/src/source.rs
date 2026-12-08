@@ -298,7 +298,7 @@ impl Source {
     pub fn home(&self) -> PathBuf {
         match self {
             Source::Real(roots) => roots.home.clone(),
-            Source::Demo => PathBuf::from(r"C:\Users\demo"),
+            Source::Demo => crate::demo::home(),
         }
     }
 

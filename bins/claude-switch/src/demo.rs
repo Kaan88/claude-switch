@@ -29,7 +29,7 @@ const FOLDERS: [(&str, &str); 7] = [
 ];
 
 /// The demo user's home, as this system spells one.
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     PathBuf::from(if cfg!(windows) { r"C:\Users\demo" } else { "/home/demo" })
 }
 
