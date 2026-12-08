@@ -29,7 +29,6 @@ pub mod goal;
 pub mod grouping;
 pub mod helpers;
 pub mod import;
-#[cfg(target_os = "macos")]
 pub mod keychain;
 pub mod launch;
 pub mod limit;

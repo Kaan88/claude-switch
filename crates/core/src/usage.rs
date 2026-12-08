@@ -19,6 +19,8 @@ pub enum Error {
     SettingsUnavailable,
     Http(u16),
     NotUnderstood,
+    /// macOS: the Keychain holds or may hold the login but could not be read (locked, denied).
+    Keychain(crate::keychain::ReadError),
 }
 
 impl fmt::Display for Error {
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             Self::SettingsUnavailable => f.write_str("usage settings unavailable or off"),
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::NotUnderstood => f.write_str("not understood"),
+            Self::Keychain(why) => write!(f, "keychain: {why}"),
         }
     }
 }
@@ -124,7 +127,8 @@ pub fn now_ms() -> u64 {
 /// The CLI folder's login. On macOS Claude Code reads the Keychain first and the plaintext
 /// `.credentials.json` only when there is no Keychain item, so Switch does the same: a Keychain
 /// item, when there is one, is the login (an item that does not parse is `NotUnderstood`, never
-/// hidden behind a stale file); without one, the file decides, as on other systems.
+/// hidden behind a stale file); without one, the file decides, as on other systems. A Keychain that
+/// cannot be read (locked, read denied) is `Keychain`, never a fallback to the file.
 pub fn read_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
     #[cfg(target_os = "macos")]
     if let Some(found) = keychain_token(cli_dir, now) {
@@ -154,7 +158,10 @@ fn file_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
 fn keychain_token(cli_dir: &Path, now: u64) -> Option<Result<Token, Error>> {
     let roots = crate::Roots::from_env()?;
     let service = crate::keychain::service(cli_dir, &roots.primary_cli_dir());
-    let mut bytes = crate::keychain::read(&service)?;
+    let mut bytes = match crate::keychain::read(&service) {
+        Ok(found) => found?,
+        Err(why) => return Some(Err(Error::Keychain(why))),
+    };
     let parsed = parse_token(&bytes, now);
     bytes.fill(0);
     std::hint::black_box(&bytes);
@@ -481,8 +488,11 @@ impl Attempt {
             return false;
         }
         // These errors occur before HTTP submission. An explicit Refresh or a completed local
-        // sign-in may have new credentials now, so the previous attempt is not a rate limit.
-        if !auto && matches!(self.error(), Some(Error::NoFile | Error::NotLoggedIn | Error::Expired)) {
+        // sign-in (or an unlocked Keychain) may have new credentials now, so the previous attempt
+        // is not a rate limit.
+        if !auto
+            && matches!(self.error(), Some(Error::NoFile | Error::NotLoggedIn | Error::Expired | Error::Keychain(_)))
+        {
             return true;
         }
         if (auto || self.started.is_none()) && cached_age.is_some_and(|age| age < floor) {

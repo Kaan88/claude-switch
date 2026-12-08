@@ -89,8 +89,8 @@ fn reset(limit: &Limit, now: u64) -> String {
 }
 
 /// What went wrong with a usage reading, in plain words and what to do.
-fn plain(err: Error) -> &'static str {
-    match err {
+fn plain(err: Error) -> std::borrow::Cow<'static, str> {
+    let text = match err {
         Error::NoFile | Error::NotLoggedIn => "Not signed in",
         Error::Expired => "Login expired. Open a session in this account to refresh it.",
         Error::Network => "Could not reach Anthropic. Check the connection and try again.",
@@ -102,14 +102,18 @@ fn plain(err: Error) -> &'static str {
         Error::Http(_) | Error::NotUnderstood => "Usage could not be read. Try again later.",
         Error::SettingsBusy => "Usage settings are busy. Try again.",
         Error::SettingsUnavailable => "Usage is off in Settings.",
-    }
+        Error::Keychain(why) => {
+            return format!("Could not read the Claude Code login from the Keychain ({why}).").into();
+        }
+    };
+    text.into()
 }
 
 fn state(reading: Option<&Reading>, attempt: Option<&Attempt>, signed_in: Option<bool>, now: u64) -> String {
     let info = if attempt.is_some_and(|a| a.busy) {
         "Reading usage…".into()
     } else if let Some(err) = attempt.and_then(Attempt::error) {
-        plain(err).into()
+        plain(err).into_owned()
     } else if reading.is_some_and(|r| r.limits.is_empty()) {
         "No limits reported".into()
     } else if reading.is_none() && signed_in == Some(false) {
