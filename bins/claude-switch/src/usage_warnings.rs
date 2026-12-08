@@ -163,6 +163,9 @@ impl AppState {
             if self.window_focused || self.notifications.demo {
                 self.toast(text, now);
             } else if !native {
+                // No notification server: the toast waits for the window to come in front. The
+                // taskbar flash is the only other signal, and there is none on Wayland
+                // (`tray::flash`); nothing ever asks to activate the window for it.
                 let deferred = &mut self.usage_warnings.deferred;
                 if deferred.len() == 16 {
                     deferred.pop_front();

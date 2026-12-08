@@ -454,3 +454,21 @@ fn an_opencode_failure_offers_claude_on_the_card_and_never_switches_by_itself() 
     settle(&mut st);
     assert!(!offers(&draw(&mut st)));
 }
+
+#[test]
+fn a_handover_is_said_in_the_tray_when_hidden_or_when_the_taskbar_cannot_flash() {
+    use super::tray_notice_wanted;
+    // In front: the info bar says it, whatever the platform.
+    assert_eq!(tray_notice_wanted(true, false, false, true), None);
+    assert_eq!(tray_notice_wanted(true, false, false, false), None);
+    // Behind or minimized where the taskbar flashes (X11, macOS, Windows): the flash alone.
+    assert_eq!(tray_notice_wanted(false, false, false, true), Some(false));
+    assert_eq!(tray_notice_wanted(true, false, true, true), Some(false));
+    // The same on Wayland, where nothing flashes: a tray notice.
+    assert_eq!(tray_notice_wanted(false, false, false, false), Some(true));
+    assert_eq!(tray_notice_wanted(false, false, true, false), Some(true));
+    assert_eq!(tray_notice_wanted(true, false, true, false), Some(true));
+    // Hidden in the tray: a notice everywhere, even if focus was not given up.
+    assert_eq!(tray_notice_wanted(true, true, false, true), Some(true));
+    assert_eq!(tray_notice_wanted(false, true, false, false), Some(true));
+}
