@@ -104,7 +104,16 @@ function Test-ConfigKeys {
         return @()
     }
     $version = (& $claude.Source --version) -join ' '
+    # Up to 2.1.337 the bundle held Claude Code's JavaScript as text, where a key is written
+    # `name:` and a label `"Label"`. From 2.1.339 it is compiled, and only a table of its strings is
+    # readable, the names run together with nothing between them: there only the bare name can be
+    # looked for, a weaker check (a removed key whose name is part of a longer one still passes).
+    # Which of the two the file is shows by `label:"`, which the text form has hundreds of times.
+    $bare = @{}
+    foreach ($name in $patterns.Keys) { $bare[$name] = $patterns[$name].Trim('"').TrimEnd(':') }
     $missing = [System.Collections.Generic.HashSet[string]]::new([string[]]@($patterns.Keys))
+    $missingBare = [System.Collections.Generic.HashSet[string]]::new([string[]]@($patterns.Keys))
+    $source = $false
     # Chunks with an overlap, as Latin-1 so that every byte is one character.
     $latin1 = [System.Text.Encoding]::Latin1
     $size = 64MB
@@ -113,17 +122,25 @@ function Test-ConfigKeys {
     $carry = 0
     $stream = [System.IO.File]::OpenRead($claude.Source)
     try {
-        while ($missing.Count -gt 0 -and ($read = $stream.Read($buffer, $carry, $size)) -gt 0) {
+        while (($missing.Count -gt 0 -or -not $source) -and ($read = $stream.Read($buffer, $carry, $size)) -gt 0) {
             $total = $carry + $read
             $text = $latin1.GetString($buffer, 0, $total)
+            if ($text.Contains('label:"', [StringComparison]::Ordinal)) { $source = $true }
             foreach ($name in @($missing)) {
                 if ($text.Contains($patterns[$name], [StringComparison]::Ordinal)) { [void]$missing.Remove($name) }
+            }
+            foreach ($name in @($missingBare)) {
+                if ($text.Contains($bare[$name], [StringComparison]::Ordinal)) { [void]$missingBare.Remove($name) }
             }
             $carry = [Math]::Min($overlap, $total)
             [Array]::Copy($buffer, $total - $carry, $buffer, 0, $carry)
         }
     } finally {
         $stream.Dispose()
+    }
+    if (-not $source) {
+        Write-Host "note      Claude Code $version is compiled: its /config keys and labels are looked for by their bare names"
+        $missing = $missingBare
     }
     if ($missing.Count -eq 0) {
         Write-Host "ok        /config keys and labels: all $($patterns.Count) are in Claude Code $version"

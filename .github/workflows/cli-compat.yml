@@ -211,6 +211,9 @@ jobs:
             @('### /config keys', '', '```') + $lines + '```' >> $env:GITHUB_STEP_SUMMARY
             "::warning::Settings > Claude Code > Advanced writes /config keys or labels that Claude Code $env:VERSION no longer has; see the step summary."
           }
+          # A warning only: the recordings still run (their run checks the keys again, and fails
+          # the version on a missing one). Otherwise pwsh would end the step with the script's code.
+          $global:LASTEXITCODE = 0
         env:
           VERSION: ${{ steps.installed.outputs.version }}
       - name: Set up Rust stable

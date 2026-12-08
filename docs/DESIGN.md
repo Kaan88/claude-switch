@@ -2857,7 +2857,9 @@ settings schema's descriptions. Many entries only show when a feature flag, the 
 terminal allows; "shown when" says so. `tools/screen-recorder/scripts/config-list.txt` (written by `tools/screen-recorder/config-list.py`)
 searches `/config` for each label Switch writes, so a recording shows which ones an account sees.
 `crates/core/src/cc_config.rs` holds the same table for the page, and `tools/cli-compat.ps1`
-checks that an installed Claude Code still has each of its keys and labels.
+checks that an installed Claude Code still has each of its keys and labels. Up to 2.1.337 it
+finds them in the bundled JavaScript (`key:`, `"Label"`). From 2.1.339 the JavaScript is compiled
+and only a table of its strings is readable, so it looks for the bare names there, a weaker check.
 
 Store: **S** `settings.json` (user scope), **G** `.claude.json`. Page: **CC** Settings › Claude
 Code, **Adv** Settings › Claude Code › Advanced, **—** left out (why, after the table). The default
