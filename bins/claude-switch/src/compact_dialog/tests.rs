@@ -650,3 +650,34 @@ fn in_codex_and_in_chatgpt_never_delete_the_original() {
         assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_some(), "says the original was kept");
     }
 }
+
+#[test]
+fn an_imported_session_tells_the_summary_its_paths_fixes_the_note_and_keeps_the_original() {
+    let mut st = app();
+    let now = Instant::now();
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source, None);
+    dialog.focus.set("Keep the plan.".into());
+    dialog.picked = Some((None, "Keep the plan.".into()));
+    let pairs = vec![
+        claude_switch_core::import::Pair { old: r"C:\Users\anna\tiles".into(), new: "/home/kaan/tiles".into() },
+        claude_switch_core::import::Pair { old: r"C:\Users\anna".into(), new: "/home/kaan".into() },
+    ];
+    dialog.set_import(pairs, false);
+    dialog.set_import(dialog.import.clone().unwrap().0, false);
+    assert!(dialog.focus.text.starts_with("Keep the plan.\n\nThis session was imported"));
+    assert_eq!(dialog.focus.text.matches("imported from another machine").count(), 1, "told once");
+    assert!(dialog.focus.text.contains(r"`C:\Users\anna\tiles` is now `/home/kaan/tiles`"));
+    dialog.apply(&mut st, Ok(Update::Preview(r"Edit C:\Users\anna\tiles\src\main.rs and E:\data\x.bin".into())));
+    assert_eq!(
+        dialog.preview.text,
+        concat!(
+            r"Imported from Windows: `C:\Users\anna\tiles` is now `/home/kaan/tiles`; ",
+            "other Windows paths may not exist here.\n\n",
+            r"Edit /home/kaan/tiles/src/main.rs and E:\data\x.bin"
+        )
+    );
+    assert!(!dialog.delete_original);
+    assert!(dialog.click(&mut st, now, DELETE_ORIGINAL, 0.0));
+    assert!(!dialog.delete_original, "the copied original is never deleted");
+}

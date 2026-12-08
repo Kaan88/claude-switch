@@ -246,7 +246,10 @@ impl Compact {
         self.draw_editor(d, p, Rect::new(body.x, body.y + editor_y, body.w, (body.h - 60.0 - editor_y).max(0.0)), true);
         let row = Rect::new(body.x, footer.y - 50.0, body.w, 20.0);
         let json_w = if self.json_offered { self.draw_json_box(d, p, row) } else { 0.0 };
-        self.draw_delete_box(d, p, Rect::new(row.x, row.y, (row.w - json_w).max(0.0), row.h));
+        // An imported session's original is a copied file: it is never deleted.
+        if self.import.is_none() {
+            self.draw_delete_box(d, p, Rect::new(row.x, row.y, (row.w - json_w).max(0.0), row.h));
+        }
         // Copy and Save as… keep the text without acting on it, and Open in… hands it to another
         // tool: their own group on the left, folded into “More ▾” when the card is too narrow.
         self.more_at = d.footer_split(

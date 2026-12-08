@@ -95,6 +95,8 @@ pub struct Cache {
     /// Settings › Handovers' agent choice: (name, label), read when that page opens.
     pub settings_agents: Vec<(String, String)>,
     pub auto: crate::auto_handover::Watcher,
+    /// Imported sessions whose Hand over dialog opens next (`import_dialog`).
+    pub imports: std::collections::VecDeque<crate::import_dialog::Queued>,
 }
 
 pub(crate) enum Update {
@@ -190,6 +192,9 @@ pub struct Compact {
     /// A review that opened by itself has the dialog focused, not its editor or name field:
     /// typing edits nothing until a click in one of them, or Tab.
     unfocused: bool,
+    /// An imported session: its path pairs (the project folder's first) and whether this
+    /// machine writes Windows paths. Told to the summary, and fixed in the note it writes.
+    import: Option<(Vec<claude_switch_core::import::Pair>, bool)>,
 }
 
 impl Drop for Compact {
@@ -475,6 +480,7 @@ impl Compact {
             acted: false,
             settle_until: None,
             unfocused: false,
+            import: None,
         };
         this.reset_agents();
         this.check_in_place(st);
@@ -564,6 +570,7 @@ impl Compact {
                     self.focus.set(picked.1.clone());
                     self.picked = Some(picked);
                     self.data = Some(data);
+                    self.tell_import();
                 }
                 match models {
                     Ok(listed) => {
@@ -594,6 +601,11 @@ impl Compact {
                 }
             }
             Ok(Update::Preview(text)) => {
+                // An imported session's old paths, left by the summary, in their new form.
+                let text = match &self.import {
+                    Some((pairs, windows)) => claude_switch_core::import::check_note(&text, pairs, *windows),
+                    None => text,
+                };
                 // A real run of the OpenCode model counts as a test: a success clears a failure.
                 if self.tried_opencode && !st.source.is_demo() {
                     let model = self.models.get(self.model).cloned().unwrap_or_default();
@@ -1014,7 +1026,7 @@ impl Compact {
                     st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
                 }
             }
-            DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() => {
+            DELETE_ORIGINAL if self.phase == Phase::Preview && self.choice.is_none() && self.import.is_none() => {
                 self.delete_original = !self.delete_original;
             }
             JSON_BOX if self.phase == Phase::Preview && self.choice.is_none() && self.json_enabled() => {
@@ -1154,6 +1166,26 @@ impl Compact {
 
 /// The dialog's side of a handover written in the background (`handover_jobs`).
 impl Compact {
+    /// Makes this the Hand over of an imported session: the original (a copied file) is never
+    /// deleted, and the summary is told the path pairs.
+    pub(crate) fn set_import(&mut self, pairs: Vec<claude_switch_core::import::Pair>, windows: bool) {
+        self.delete_original = false;
+        self.import = Some((pairs, windows));
+        if self.picked.is_some() {
+            self.tell_import();
+        }
+    }
+
+    /// Adds the path pairs to the focus the summary is asked for, once.
+    fn tell_import(&mut self) {
+        let Some((pairs, windows)) = &self.import else { return };
+        let note = claude_switch_core::import::prompt_note(pairs, *windows);
+        if !self.focus.text.contains(&note) {
+            let text = if self.focus.text.trim().is_empty() { note } else { format!("{}\n\n{note}", self.focus.text) };
+            self.focus.set(text);
+        }
+    }
+
     pub(crate) fn title(&self) -> &str {
         &self.name
     }
