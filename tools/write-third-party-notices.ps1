@@ -68,6 +68,19 @@ $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a'
     'git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99'
 )
+# These exact registry releases ship no licence text of their own (it is in their repository, or
+# nowhere): the text below, in tools/notice-assets, was checked against each one's manifest and
+# repository. A new version fails again until it is checked. All are macOS only (winit, trash).
+$objc2 = @('notice-assets/objc2-mit.txt', 'notice-assets/objc2-license.md')
+$reviewedTexts = @{
+    'dispatch 0.2.0' = @('notice-assets/dispatch-mit.txt')
+}
+foreach ($label in @(
+    'block2 0.5.1', 'block2 0.6.2', 'dispatch2 0.3.1', 'objc-sys 0.3.5', 'objc2 0.5.3', 'objc2 0.6.5',
+    'objc2-app-kit 0.2.2', 'objc2-app-kit 0.3.2', 'objc2-core-foundation 0.3.2',
+    'objc2-core-graphics 0.3.2', 'objc2-core-services 0.3.2', 'objc2-core-text 0.3.2',
+    'objc2-encode 4.1.0', 'objc2-foundation 0.2.2', 'objc2-foundation 0.3.2', 'objc2-quartz-core 0.3.2'
+)) { $reviewedTexts[$label] = $objc2 }
 $packages = @(
     foreach ($line in ($tree | Sort-Object -Unique -CaseSensitive)) {
         if ($line -cnotmatch '^(\S+) v(\S+)(?: \((.+)\))?$') { throw "Unrecognized cargo tree row: $line" }
@@ -141,11 +154,17 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
     if ($p.license_file) { $files += Join-Path $dir $p.license_file }
     # A NOTICE does not replace the workspace/checkout licence.
     if ($fallback) { $files += $fallback }
-    if (-not ($p.license_file -or $fallback -or ($files | Where-Object {
+    $upstream = @()
+    if (($p.source -clike 'registry+*' -or $p.source -clike 'sparse+*') -and $reviewedTexts.ContainsKey($label)) {
+        if (-not ($licence -split ' OR ' -ceq 'MIT')) { throw "$label is no longer MIT: review its text in tools/notice-assets" }
+        $upstream = @($reviewedTexts[$label] | ForEach-Object { Join-Path $PSScriptRoot $_ })
+        $files += $upstream
+    }
+    if (-not ($p.license_file -or $fallback -or $upstream -or ($files | Where-Object {
         (Split-Path $_ -Leaf) -match '^(licen[sc]e|copying|unlicense)([-_.]|$)'
     }))) { throw "No licence text found for $label" }
     foreach ($file in ($files | Sort-Object -Unique -CaseSensitive -Culture en-US)) {
-        $fileLabel = if ($file -eq $fallback) { 'Repository LICENSE' } else { [IO.Path]::GetRelativePath($dir, $file).Replace('\', '/') }
+        $fileLabel = if ($file -eq $fallback) { 'Repository LICENSE' } elseif ($file -cin $upstream) { "Upstream $(Split-Path $file -Leaf)" } else { [IO.Path]::GetRelativePath($dir, $file).Replace('\', '/') }
         Add-Notice $fileLabel $file
     }
     # Registry packages can carry additional notices beside vendored code or data.
@@ -174,10 +193,13 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 # The mascot pictures it covers (Linux only, through wl-clipboard-rs) are docs
                 # assets: no source file of petgraph 0.8.3 includes them.
                 'petgraph/assets/images/LICENSE.md' { $null }
+                # Code, not notices: Foundation's NSCopying protocol and its tests (macOS only).
+                'objc2-foundation/src/copying.rs' { $null }
+                'objc2-foundation/src/tests/copying.rs' { $null }
                 default { throw "Unaudited nested licence/notice for $label`: $fileLabel" }
             }
             if (-not $nestedLicence) {
-                if ("$($p.name) $($p.version)" -cne 'petgraph 0.8.3') { throw "Re-audit $label`: $fileLabel" }
+                if ("$($p.name) $($p.version)" -cnotin @('petgraph 0.8.3', 'objc2-foundation 0.2.2', 'objc2-foundation 0.3.2')) { throw "Re-audit $label`: $fileLabel" }
                 continue
             }
             if ($nestedLicence -cne 'LGPL-2.1-or-later') { Assert-License $nestedLicence "$label $fileLabel" }
