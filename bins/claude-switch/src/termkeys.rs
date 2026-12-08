@@ -206,13 +206,13 @@ pub fn key(
                 return KeyAction::Send(t.as_bytes().to_vec());
             }
             // macOS: Option types the layout's character (`@` on many layouts, `€`, `™`), as in
-            // Terminal.app by default; Option is Meta for a key that typed nothing or only itself.
+            // Terminal.app by default. winit already applies Option to the logical key and its
+            // text (`Char('@')` with text `@`), so the text is sent whatever the key is; Option
+            // is Meta only for a key that typed nothing printable (control characters are not).
             if MAC
                 && tm.alt
                 && !tm.ctrl
                 && let Some(t) = printable(text)
-                && !t.chars().eq(std::iter::once(*c))
-                && !t.chars().eq(c.to_uppercase())
             {
                 return KeyAction::Send(t.as_bytes().to_vec());
             }
@@ -501,7 +501,15 @@ mod tests {
         assert_eq!(k(KeyName::Left, PRIMARY, None), KeyAction::None);
         assert_eq!(k(KeyName::Char('v'), CTRL, None), send(b"\x16"));
         assert_eq!(k(KeyName::Char('c'), CTRL, None), send(b"\x03"));
+        assert_eq!(k(KeyName::Char('@'), ALT, Some("@")), send(b"@"), "winit's real shape: key and text agree");
+        assert_eq!(k(KeyName::Char('∫'), ALT, Some("∫")), send("∫".as_bytes()));
         assert_eq!(k(KeyName::Char('l'), ALT, Some("@")), send(b"@"));
+        assert_eq!(
+            k(KeyName::Char('Ò'), Mods { shift: true, ..ALT }, Some("Ò")),
+            send("Ò".as_bytes()),
+            "Option+Shift types too"
+        );
+        assert_eq!(k(KeyName::Char('['), ALT, Some("\x1b")), send(b"\x1b["), "a control text is not typed");
         assert_eq!(k(KeyName::Char('b'), ALT, None), send(b"\x1bb"), "Option is Meta when it types nothing");
     }
 

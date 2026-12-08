@@ -9,7 +9,66 @@ permissions:
   contents: read
 
 jobs:
+  # The Linux and macOS test suites of ci.yml, run here for the tagged commit itself. The job
+  # `release` needs both, so nothing is published, and `carry` never makes a release the
+  # newest, unless the tests pass on every platform for this exact commit.
+  test-linux:
+    name: Test on Linux
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the system libraries
+        # As in ci.yml: the fonts are a Plasma desktop's, so the layout tests measure text as it
+        # is drawn there.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
+            squashfs-tools
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Check the workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: Run tests
+        # A disposable home, so that no test can reach a real profile. Rustup and Cargo keep
+        # their own homes, or the toolchain is lost with HOME.
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config"
+          mkdir -p "$XDG_CONFIG_HOME"
+          cargo test --workspace --locked -- --test-threads=2
+
+  test-macos:
+    name: Test on macOS
+    runs-on: macos-latest
+    env:
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run tests
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          cargo test --workspace --locked -- --test-threads=3
+
   release:
+    needs: [test-linux, test-macos]
     permissions:
       contents: write
     runs-on: windows-latest
@@ -118,7 +177,8 @@ jobs:
   # The Linux AppImage and the macOS bundle (zip for the self-update, disk image for a person) go
   # onto the release the job `release` published, still not the newest; the job `manifest` then
   # writes claude-switch-update.txt with every platform's entry, and only after it does `carry`
-  # make the release the newest. Their tests run in ci.yml: here they only package the tag.
+  # make the release the newest. Their tests run before `release` (jobs test-linux and
+  # test-macos): here they only package the tag.
   linux:
     name: Package the Linux AppImage
     needs: release
