@@ -84,7 +84,7 @@ $reviewedTexts = @{
 foreach ($label in @(
     'block2 0.5.1', 'block2 0.6.2', 'dispatch2 0.3.1', 'objc-sys 0.3.5', 'objc2 0.5.3', 'objc2 0.6.5',
     'objc2-app-kit 0.2.2', 'objc2-app-kit 0.3.2', 'objc2-core-foundation 0.3.2',
-    'objc2-core-graphics 0.3.2', 'objc2-core-services 0.3.2', 'objc2-core-text 0.3.2',
+    'objc2-core-graphics 0.3.2', 'objc2-core-services 0.3.2', 'objc2-core-text 0.3.2', 'objc2-image-io 0.3.2',
     'objc2-encode 4.1.0', 'objc2-foundation 0.2.2', 'objc2-foundation 0.3.2', 'objc2-quartz-core 0.3.2'
 )) { $reviewedTexts[$label] = $objc2 }
 $packages = @(
