@@ -669,7 +669,8 @@ fn the_json_box_fits_at_the_minimum_window_size() {
         assert!((json.cy() - ok.cy()).abs() < 1.0 && json.x == field.x, "{size:?}: on the footer's left");
         let mut gfx = Gfx::new();
         let mut bmp = Bitmap::new(10, 10);
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        // Measured as the dialog measures it, at its scale: a size changes a font's fitting.
+        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
         let text = mdshared_ui::check::TICK + 8.0 + p.measure(Face::Ui, 13.0, "Open in JSON mode");
         let note = 10.0 + p.measure(Face::Ui, 12.0, "for this opening only");
         assert!(

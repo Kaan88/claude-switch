@@ -18,6 +18,8 @@ use super::links;
 /// the rendered messages beside them; `monospace` is Courier.
 const UI: &str =
     if cfg!(target_os = "macos") { "system-ui, Helvetica Neue, sans-serif" } else { "Segoe UI, Noto Sans, sans-serif" };
+/// Segoe UI's line height as a share of its size ((ascender + descender) / em: 2724 / 2048).
+const SEGOE_LINE: f32 = 1.33;
 const MONO: &str =
     if cfg!(target_os = "macos") { "SF Mono, Menlo, Monaco, monospace" } else { "Cascadia Mono, Consolas, monospace" };
 
@@ -77,6 +79,9 @@ impl TextLayout {
             build.push_default(StyleProperty::FontSize(size));
             build.push_default(StyleProperty::Brush(brush(pal.text)));
             build.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+            // macOS: SF sets its lines at about 1.19 of the size, where the layouts were made for
+            // Segoe UI's 1.33 (Noto Sans's is 1.36); prose keeps Segoe's spacing there.
+            let line = line.or((cfg!(target_os = "macos") && !mono).then_some(SEGOE_LINE));
             if let Some(line) = line {
                 build.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(line)));
             }

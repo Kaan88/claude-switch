@@ -982,6 +982,20 @@ mod tests {
         peek::pill_rect(&mut Painter::new(&mut bmp, &mut gfx, scale), PEEK_WINDOW)
     }
 
+    /// The bounds (device px: left, top, right, bottom) of every pixel that differs.
+    fn changed_bounds(a: &Bitmap, b: &Bitmap) -> Option<(usize, usize, usize, usize)> {
+        let w = a.width as usize;
+        let mut bounds: Option<(usize, usize, usize, usize)> = None;
+        for (i, (x, y)) in a.pixels.chunks_exact(4).zip(b.pixels.chunks_exact(4)).enumerate() {
+            if x != y {
+                let (px, py) = (i % w, i / w);
+                let (l, t, r, bo) = bounds.unwrap_or((px, py, px, py));
+                bounds = Some((l.min(px), t.min(py), r.max(px), bo.max(py)));
+            }
+        }
+        bounds
+    }
+
     /// Pixels that differ between two frames, outside `except` (logical px).
     fn differing(a: &Bitmap, b: &Bitmap, except: Rect, scale: f32) -> usize {
         let e = Rect::new(except.x * scale, except.y * scale, except.w * scale, except.h * scale);
@@ -1204,7 +1218,8 @@ mod tests {
             }
             let (peeking, moving) = last.unwrap();
             assert!(!moving);
-            assert_eq!(differing(&peeking, &base, peek::pill_bounds(pill_at(1.0)), 1.0), 0, "{backdrop}");
+            let changed = differing(&peeking, &base, peek::pill_bounds(pill_at(1.0)), 1.0);
+            assert_eq!(changed, 0, "{backdrop}: {:?}", changed_bounds(&peeking, &base));
             let pill = peek::pill_bounds(pill_at(1.0));
             let pill_area = (pill.w * pill.h) as usize;
             assert!(see_through(&peeking, key) + pill_area >= see_through(&base, key), "{backdrop}: no dim left");
