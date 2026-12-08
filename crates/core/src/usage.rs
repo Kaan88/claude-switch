@@ -123,14 +123,29 @@ pub fn now_ms() -> u64 {
 
 pub fn read_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
     const MAX: u64 = 1024 * 1024;
-    let file = File::open(cli_dir.join(".credentials.json")).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Error::NoFile,
-        _ => Error::NotUnderstood,
-    })?;
+    let file = match File::open(cli_dir.join(".credentials.json")) {
+        Ok(file) => file,
+        #[cfg(target_os = "macos")]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return keychain_token(cli_dir, now),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoFile),
+        Err(_) => return Err(Error::NotUnderstood),
+    };
     let mut bytes = Vec::new();
     let read = file.take(MAX + 1).read_to_end(&mut bytes);
     let parsed =
         if read.is_ok() && bytes.len() as u64 <= MAX { parse_token(&bytes, now) } else { Err(Error::NotUnderstood) };
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    parsed
+}
+
+/// macOS: the login Claude Code keeps in the Keychain when the folder has no `.credentials.json`.
+#[cfg(target_os = "macos")]
+fn keychain_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
+    let roots = crate::Roots::from_env().ok_or(Error::NoFile)?;
+    let service = crate::keychain::service(cli_dir, &roots.primary_cli_dir());
+    let mut bytes = crate::keychain::read(&service).ok_or(Error::NoFile)?;
+    let parsed = parse_token(&bytes, now);
     bytes.fill(0);
     std::hint::black_box(&bytes);
     parsed

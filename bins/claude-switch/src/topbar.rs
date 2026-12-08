@@ -31,6 +31,11 @@ pub struct Bar {
 
 const NEW_W: f32 = 118.0;
 const BRAND_W: f32 = 124.0;
+/// macOS keeps the system's close, minimise and zoom buttons at the row's left
+/// ([`chrome::NATIVE_FRAME`]): the logo and name start after them, where the tabs would.
+const LEAD: f32 = if chrome::NATIVE_FRAME { chrome::TABS_LEFT - 10.0 } else { 0.0 };
+/// The app's own caption buttons at the right; none on macOS, whose buttons are the system's.
+const CAPTIONS_W: f32 = if chrome::NATIVE_FRAME { 0.0 } else { 3.0 * WIN_BTN_W };
 pub const RESET_SETTINGS: u32 = 90;
 const LOGO: &[u8] = include_bytes!("../../../assets/logo-256.png");
 
@@ -38,9 +43,9 @@ impl Bar {
     pub fn layout(w: f32) -> Bar {
         let y = ((TITLE_H - DROPDOWN_H) / 2.0).round();
         let row = Rect::new(0.0, 0.0, w, TITLE_H);
-        let right_free = w - 3.0 * WIN_BTN_W - 16.0;
+        let right_free = w - CAPTIONS_W - 16.0;
         let tools_w = NEW_W + 8.0 + 32.0 + 4.0 + 32.0;
-        let dot = Rect::new(BRAND_W, (TITLE_H - 10.0) / 2.0, 10.0, 10.0);
+        let dot = Rect::new(LEAD + BRAND_W, (TITLE_H - 10.0) / 2.0, 10.0, 10.0);
         let account_x = dot.x + 18.0;
         let mode_w = if w < 890.0 { 34.0 } else { 112.0 };
         let mode_space = mode_w + 4.0;
@@ -72,7 +77,15 @@ pub fn caption(w: f32, b: WinButton) -> Rect {
     chrome::win_button_rect(w, n)
 }
 
-pub fn draw(st: &mut AppState, p: &mut Painter, w: f32, maximized: bool, focused: bool, caret_on: bool) -> Rect {
+/// Draws the title row; the maximize button's rectangle, for snap layouts (`None` on macOS).
+pub fn draw(
+    st: &mut AppState,
+    p: &mut Painter,
+    w: f32,
+    maximized: bool,
+    focused: bool,
+    caret_on: bool,
+) -> Option<Rect> {
     let pal = *st.pal();
     let bar = Bar::layout(w);
     p.fill(bar.row, pal.title);
@@ -82,9 +95,9 @@ pub fn draw(st: &mut AppState, p: &mut Painter, w: f32, maximized: bool, focused
     if let Some(im) =
         ICON.get_or_init(|| mdshared_text::image::decode(LOGO, mdshared_text::image::Limits::DEFAULT).ok())
     {
-        p.image(&im.rgba, im.width, im.height, Rect::new(10.0, (TITLE_H - 18.0) / 2.0, 18.0, 18.0), 0.0, 1.0);
+        p.image(&im.rgba, im.width, im.height, Rect::new(LEAD + 10.0, (TITLE_H - 18.0) / 2.0, 18.0, 18.0), 0.0, 1.0);
     }
-    p.text(Face::Semibold, 13.0, 34.0, TITLE_H / 2.0, "Claude Switch", pal.text, BRAND_W - 39.0);
+    p.text(Face::Semibold, 13.0, LEAD + 34.0, TITLE_H / 2.0, "Claude Switch", pal.text, BRAND_W - 39.0);
 
     // The account: its colour, then the drop-down.
     let current = st.current().clone();
@@ -153,6 +166,9 @@ pub fn draw(st: &mut AppState, p: &mut Painter, w: f32, maximized: bool, focused
     st.hits.push((bar.menu, Target::MenuButton));
 
     // The caption buttons, with snap layouts over Maximize.
+    if chrome::NATIVE_FRAME {
+        return None;
+    }
     for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
         let t = Some(Target::Caption(b));
         let r = caption(w, b);
@@ -164,7 +180,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, w: f32, maximized: bool, focused
         max.y += window::EDGE;
         max.h -= window::EDGE;
     }
-    max
+    Some(max)
 }
 
 fn icon_button(st: &mut AppState, p: &mut Painter, r: Rect, icon: &str, t: Target) {
@@ -299,9 +315,9 @@ mod tests {
         let mut w = 760.0;
         while w <= 3000.0 {
             let b = Bar::layout(w);
-            let min = caption(w, WinButton::Min);
-            assert!(b.menu.right() <= min.x, "width {w}");
-            assert!(b.dot.x >= 14.0 && b.account.x > b.dot.right());
+            let min = if chrome::NATIVE_FRAME { w } else { caption(w, WinButton::Min).x };
+            assert!(b.menu.right() <= min, "width {w}");
+            assert!(b.dot.x >= LEAD + 14.0 && b.account.x > b.dot.right());
             assert!(b.search.x > b.account.right() && b.search.w >= 102.0, "width {w}");
             assert!(b.search_mode.x > b.search.right() && b.new_session.x > b.search_mode.right());
             w += 20.0;

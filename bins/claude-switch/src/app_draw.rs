@@ -29,7 +29,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     }
     let max = topbar::draw(st, p, w, cx.maximized(), search_focus, caret_on);
     cx.frost(p, Bar::layout(w).row);
-    cx.set_maximize_button(Some(max));
+    cx.set_maximize_button(max);
     let top = topbar::draw_below_title(st, cx, p, w);
     let top = st.draw_tab_restore(p, top, w);
     let top = st.draw_cc_update_bar(p, top, w, cx.now());

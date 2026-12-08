@@ -39,13 +39,28 @@ pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path
     Some(folder.ancestors().any(|p| trusted.contains(&key(&p.to_string_lossy()))))
 }
 
+/// Whether the CLI folder has a saved login: `.credentials.json` in it, or on macOS, where Claude
+/// Code keeps the login in the Keychain, the folder's Keychain item. Never reads the secret.
+pub fn has_saved_login(roots: &Roots, cli_dir: &std::path::Path) -> bool {
+    if cli_dir.join(".credentials.json").exists() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    return crate::keychain::has_login(&crate::keychain::service(cli_dir, &roots.primary_cli_dir()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = roots;
+        false
+    }
+}
+
 /// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
 /// Never opens `.credentials.json`; only asks whether it exists.
 pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
     let desktop = &account.desktop_dir;
     let desktop_used = desktop.join("claude-code-sessions").is_dir() || desktop.join("Local State").is_file();
     let mut status = AccountStatus { desktop_used, ..AccountStatus::default() };
-    if !account.cli_dir.join(".credentials.json").exists() {
+    if !has_saved_login(roots, &account.cli_dir) {
         return status;
     }
     let Ok(Some(json)) = crate::cc_config::read(&claude_json(roots, account)) else { return status };

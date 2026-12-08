@@ -29,6 +29,8 @@ pub mod goal;
 pub mod grouping;
 pub mod helpers;
 pub mod import;
+#[cfg(target_os = "macos")]
+pub mod keychain;
 pub mod launch;
 pub mod limit;
 pub mod marks;
@@ -143,7 +145,8 @@ pub struct Account {
 /// What the files say about an account's login. Read by [`accounts::status`]; nothing here is a secret.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountStatus {
-    /// The CLI has a saved login (`.credentials.json` exists in the CLI folder and `oauthAccount` is
+    /// The CLI has a saved login (`.credentials.json` exists in the CLI folder, or on macOS its
+    /// Keychain item, and `oauthAccount` is
     /// in its `.claude.json`).
     pub cli_logged_in: bool,
     /// The desktop app has been run with this account's data folder (the folder holds a

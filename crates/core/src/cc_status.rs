@@ -103,7 +103,7 @@ pub fn managed_settings() -> Option<PathBuf> {
 pub fn status(roots: &Roots, account: &Account) -> Status {
     let global = json(&crate::accounts::claude_json(roots, account)).and_then(Result::ok).unwrap_or(Value::Null);
     let settings = json(&account.cli_dir.join("settings.json"));
-    let logged_in = account.cli_dir.join(".credentials.json").exists() && global.get("oauthAccount").is_some();
+    let logged_in = crate::accounts::has_saved_login(roots, &account.cli_dir) && global.get("oauthAccount").is_some();
     let sign_in = if logged_in {
         SignIn::ClaudeAccount
     } else if settings.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.get("apiKeyHelper").is_some()) {

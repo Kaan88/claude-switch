@@ -61,7 +61,7 @@ that pid is alive.
   `sessions`, `settings.json`, `skills`, `agents`, `plugins`. Without the variable the CLI uses
   `%USERPROFILE%\.claude`, and its `.claude.json` is `%USERPROFILE%\.claude.json` (beside the folder, not
   in it). The Accounts dialog reads these per-account records directly and checks that the credentials
-  file exists without opening it. Usage is a separate path described below. `claude auth login` signs in.
+  file exists without opening it (on macOS the login is a Keychain item instead: see MACOS-PORT.md). Usage is a separate path described below. `claude auth login` signs in.
 - Desktop: Switch checks Windows' registration of `Claude_pzs8sxrjxfjjc` for the current user and
   its exact `app\Claude.exe` in a Store or developer-signed package, never a development-mode
   registration. A present embedded signature must pass offline Authenticode validation for

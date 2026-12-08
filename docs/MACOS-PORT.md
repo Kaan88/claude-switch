@@ -14,6 +14,9 @@ expect fixes from its first runs.
 | Area | Where | macOS |
 |---|---|---|
 | Folders | `Roots::from_env`, core/src/lib.rs | `$HOME`. `~/Library/Application Support` takes the place of `%APPDATA%`: Switch's `claude-switch/config.json` and Claude Desktop's `Claude` folder are there |
+| CLI login | core/src/keychain.rs | Claude Code keeps a claude.ai login in the login Keychain, not in `.credentials.json`: a generic password whose service is `Claude Code-credentials`, with `-` and 8 hex digits of the SHA-256 of `CLAUDE_CONFIG_DIR` appended for every account but the first. Switch asks `/usr/bin/security` whether the item exists (cached for 5 s) and, for usage, reads its JSON, so no Keychain prompt shows. A `.credentials.json` still counts first |
+| PATH | run.rs `with_install_dirs`, main.rs | An app opened from the Finder gets the short system PATH. At startup `~/.local/bin` (the native installer's `claude`), `/opt/homebrew/bin` and `/usr/local/bin` join its end when they exist |
+| Title row | topbar.rs | The system's close, minimise and zoom buttons stay at the left: the logo and name start after them, and the app draws no caption buttons of its own |
 | Shell | core/src/launch.rs | `$SHELL`, else `zsh` |
 | Trash | core/src/delete.rs | `trash` crate through NSFileManager: no Finder scripting, no permission prompt, no sound. The Finder's "Put Back" may not be offered |
 | Process reader | core/src/procfs.rs | libproc: `proc_listallpids`, `proc_pidinfo(PROC_PIDTBSDINFO)` (name, state, parent, group, start time, real and effective uid), `proc_pidpath` for the executable |
