@@ -1,7 +1,10 @@
-# Generate the notices for the locked Windows executable (PowerShell 7).
+# Generate the notices for the locked executable of one target (PowerShell 7): the Windows
+# executable by default, the Linux one (packed by package-appimage.sh) with -Target.
 [CmdletBinding()]
 param(
     [string] $Out = (Join-Path $PSScriptRoot '../THIRD-PARTY-NOTICES'),
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu')]
+    [string] $Target = 'x86_64-pc-windows-msvc',
     [switch] $Offline
 )
 
@@ -9,25 +12,34 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $outPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $root = Split-Path -Parent $PSScriptRoot
-$target = 'x86_64-pc-windows-msvc'
+$target = $Target
 $flags = @('--locked')
 if ($Offline) { $flags += '--offline' }
 
 # Review all alternatives, not just the first acceptable choice. Slash is Cargo's legacy OR.
 $allowed = 'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'Zlib', 'Unicode-3.0',
     'MPL-2.0', '0BSD', 'BSL-1.0', 'Unlicense', 'CC0-1.0', 'Unicode-DFS-2016', 'LicenseRef-Sublime-Text-Packages'
+# Exceptions a licence may carry (`Apache-2.0 WITH LLVM-exception`): each only widens it.
+$allowedExceptions = @('LLVM-exception')
 function Assert-License([string] $expression, [string] $label) {
     $tokens = [regex]::Matches($expression, '[A-Za-z0-9.-]+|[()/]|\S').Value
     $operand = $true
+    $exception = $false
     $depth = 0
     foreach ($token in $tokens) {
+        if ($exception) {
+            if ($token -cnotin $allowedExceptions) { throw "$label uses an unsupported licence exception: $expression" }
+            $exception = $false
+            continue
+        }
         if ($operand -and $token -ceq '(') { $depth++; continue }
         if ($operand -and $token -cin $allowed) { $operand = $false; continue }
+        if (-not $operand -and $token -ceq 'WITH') { $exception = $true; continue }
         if (-not $operand -and $token -cin @('AND', 'OR', '/')) { $operand = $true; continue }
         if (-not $operand -and $token -ceq ')' -and $depth -gt 0) { $depth--; continue }
         throw "$label uses an unsupported licence expression: $expression"
     }
-    if ($operand -or $depth -ne 0) { throw "$label has a missing or invalid licence expression: $expression" }
+    if ($operand -or $exception -or $depth -ne 0) { throw "$label has a missing or invalid licence expression: $expression" }
 }
 
 Push-Location -LiteralPath $root
@@ -136,7 +148,8 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
         Add-Notice $fileLabel $file
     }
     # Registry packages can carry additional notices beside vendored code or data.
-    # The two current nested notices are Unicode tables and tracing-core's vendored spin lock.
+    # The nested notices shipped so far: Unicode tables, tracing-core's vendored spin lock and the
+    # Wayland protocol descriptions (Linux).
     if ($p.source -clike 'registry+*' -or $p.source -clike 'sparse+*') {
         $nested = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object {
             $_.DirectoryName -ne $dir -and $_.Name -match '^(licen[sc]e|copying|notice|copyright|unlicense)([-_.]|$)'
@@ -146,19 +159,33 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
             $nestedLicence = switch -CaseSensitive ("$($p.name)/$fileLabel") {
                 'regex-syntax/src/unicode_tables/LICENSE-UNICODE' { 'Unicode-DFS-2016' }
                 'tracing-core/src/spin/LICENSE' { 'MIT' }
+                # The vendored protocol descriptions the Wayland code is generated from.
+                'wayland-protocols/protocols/COPYING' { 'MIT' }
+                # KDE's protocol descriptions; winit generates its blur and shadow code from two
+                # of them (blur.xml, shadow.xml: LGPL-2.1-or-later). Accepted for this one file
+                # only, awaiting the owner's decision (P3, 2026-12-08); not in $allowed.
+                'wayland-protocols-plasma/plasma-wayland-protocols/COPYING.LIB' { 'LGPL-2.1-or-later' }
+                # The mascot pictures it covers (Linux only, through wl-clipboard-rs) are docs
+                # assets: no source file of petgraph 0.8.3 includes them.
+                'petgraph/assets/images/LICENSE.md' { $null }
                 default { throw "Unaudited nested licence/notice for $label`: $fileLabel" }
             }
-            Assert-License $nestedLicence "$label $fileLabel"
+            if (-not $nestedLicence) {
+                if ("$($p.name) $($p.version)" -cne 'petgraph 0.8.3') { throw "Re-audit $label`: $fileLabel" }
+                continue
+            }
+            if ($nestedLicence -cne 'LGPL-2.1-or-later') { Assert-License $nestedLicence "$label $fileLabel" }
             Add-Notice "$fileLabel [$nestedLicence]" $file.FullName
         }
     }
 }
 
+$fonts = if ($target -clike '*-windows-*') { 'Windows' } else { 'system (Fontconfig)' }
 $lines.AddRange([string[]]@(
     ''
     'Bundled assets'
     '=============='
-    'The reviewed markdown-shared-rs and markdown-viewer-rs checkouts use installed Windows'
+    "The reviewed markdown-shared-rs and markdown-viewer-rs checkouts use installed $fonts"
     'fonts, not bundled font files. The viewer icon and fixtures are not part of these libraries'
     'in Claude Switch. The toolkit highlighter loads the embedded Syntect syntax/theme packs.'
 ))

@@ -14,7 +14,15 @@ use crate::cc_update::Notice;
 use crate::state::AppState;
 
 const FILE: &str = "claude-switch-update.txt";
+/// The installed executable on Windows.
+#[cfg(any(windows, all(test, target_arch = "x86_64")))]
 const EXE: &str = "claude-switch.exe";
+/// The release asset this platform updates from: the executable on Windows, on Linux the AppImage
+/// `tools/package-appimage.sh` packs (the toolkit replaces the running `$APPIMAGE` with it).
+#[cfg(not(target_os = "linux"))]
+const ASSET: &str = "claude-switch.exe";
+#[cfg(target_os = "linux")]
+const ASSET: &str = "claude-switch-x86_64.AppImage";
 const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -54,8 +62,8 @@ fn check(base: &str, current: &Version, fetch: Fetch<'_>) -> Result<Option<Offer
         return Ok(None);
     };
     // A mirror can provide the manifest. The executable must come from the matching GitHub release.
-    let url = format!("https://github.com/Kaan88/claude-switch/releases/download/v{}/{EXE}", manifest.version);
-    if asset.name != EXE || asset.url != url {
+    let url = format!("https://github.com/Kaan88/claude-switch/releases/download/v{}/{ASSET}", manifest.version);
+    if asset.name != ASSET || asset.url != url {
         return Err("The update list names an unexpected app download.".into());
     }
     if manifest.version.is_prerelease() && !current.is_prerelease() {
@@ -93,7 +101,9 @@ fn source_is_current(updates: &UpdatePrefs, second: bool, automatic: bool, base:
 /// word. The session takes the installation's permanent lock (`claude-switch.exe.lck`) for every
 /// write, so a second Switch process, or a second install in this one, cannot stage over the
 /// first, and it checks the identity under that lock before staging and again before the swap:
-/// an older process never installs over a newer file.
+/// an older process never installs over a newer file. On Linux the toolkit's AppImage install
+/// does the same with its `.lck` and `.lku` claim beside the image, verifying the running image
+/// again before the swap (mdshared-app `docs/LINUX.md`).
 struct Installation {
     files: Files,
     session: Guarded,
@@ -102,10 +112,20 @@ struct Installation {
 
 impl Installation {
     /// `Ok(None)` for a copy that is not a release installation; `Err` with the reason when it
-    /// is one that could not be opened for updating (the reason is shown, not swallowed).
+    /// is one that could not be opened for updating (the reason is shown, not swallowed). On
+    /// Linux a release installation is an AppImage the toolkit verified as the one this process
+    /// runs from, in a folder this account can write to; a bare binary is not one.
     fn identify() -> Result<Option<Self>, String> {
-        let Some(files) = updater::installed_files(&APP) else { return Ok(None) };
-        if !cfg!(windows) {
+        let Some(files) = updater::installed_files(&APP) else {
+            // An AppImage the toolkit would not update (a folder this account cannot write to,
+            // or a launch it cannot verify) says so instead of "not a release copy".
+            #[cfg(target_os = "linux")]
+            if mdshared_app::appimage::path().is_some() {
+                return Err(NOT_IN_PLACE.into());
+            }
+            return Ok(None);
+        };
+        if !cfg!(any(windows, target_os = "linux")) {
             return Ok(None);
         }
         Self::of(files).map(Some)
@@ -133,8 +153,25 @@ const BUSY: &str = "Another Claude Switch is installing an update. Try again lat
 /// What an installation this account cannot lock (or write) needs.
 const INSTALLER: &str = "Run the Claude Switch installer to update this installation.";
 
+/// Why an AppImage cannot update in place (`Installation::identify`).
+#[cfg(target_os = "linux")]
+const NOT_IN_PLACE: &str =
+    "This AppImage cannot update itself: keep it in a folder you can write to and start it from there.";
+
 /// The words for a refused or failed install. `CHANGED` and `BUSY` are not failures of the version.
 fn install_error(error: InstallError) -> String {
+    // Outside Windows the toolkit says every refusal as `Failed`; its AppImage install's two that
+    // are no fault of the version (mdshared-app updater.rs at the pinned rev) read as on Windows.
+    #[cfg(target_os = "linux")]
+    let error = match error {
+        InstallError::Failed(why) if why == "the running AppImage no longer identifies this installation" => {
+            InstallError::InstallationChanged
+        }
+        InstallError::Failed(why) if why.starts_with("cannot lock the installed AppImage for updating") => {
+            InstallError::Busy
+        }
+        other => other,
+    };
     match error {
         InstallError::InstallationChanged => CHANGED.into(),
         InstallError::Busy => BUSY.into(),
@@ -234,6 +271,17 @@ fn record_major_minor(version: &Version) {
 
 #[cfg(not(windows))]
 fn record_version(_: &Files, _: &Version) {}
+
+/// The program to name in a command that may run after this process has ended (a hook in a
+/// settings file other tabs read): inside an AppImage the executable lives only while this
+/// process's image is mounted, so the verified AppImage itself; else this executable.
+pub(crate) fn lasting_program() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(files) = updater::installed_files(&APP) {
+        return Ok(files.app);
+    }
+    std::env::current_exe()
+}
 
 /// The command that starts the updated executable: the toolkit's restart, with the look the
 /// command line forced on this window (`--theme`) carried over.
@@ -1188,5 +1236,60 @@ mod tests {
         // checkout that gave the fixture CRLF (core.autocrlf, kept off by .gitattributes) must not
         // fail the release's tests.
         assert_eq!(vectors()[0].2, FIXTURE.replace("\r\n", "\n").as_bytes());
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod linux_tests {
+    use super::*;
+
+    const BASE: &str = "https://mirror.example/raw/branch/main";
+    const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn manifest(asset: &str, url: &str) -> String {
+        format!(
+            "manifest: 1\nversion: 0.2.0\nlinux-x86_64.asset: {asset}\nlinux-x86_64.url: {url}\n\
+             linux-x86_64.sha256: {SHA256}\nlinux-x86_64.size: 3\n"
+        )
+    }
+
+    fn look(text: String) -> Result<Option<Offer>, String> {
+        check(BASE, &"0.1.19".parse().unwrap(), &|url, _, _| {
+            assert_eq!(url, format!("{BASE}/{FILE}"));
+            Ok(text.clone().into_bytes())
+        })
+    }
+
+    #[test]
+    fn linux_takes_the_appimage_of_the_matching_release() {
+        let url = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch-x86_64.AppImage";
+        let offer = look(manifest(ASSET, url)).unwrap().unwrap();
+        assert_eq!(offer.app.url, url);
+        assert_eq!(offer.app.size(), Some(3));
+    }
+
+    #[test]
+    fn linux_refuses_another_file_and_ignores_a_windows_only_list() {
+        let url = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/other.AppImage";
+        assert!(look(manifest("other.AppImage", url)).is_err());
+        let exe = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe";
+        assert!(look(manifest(EXE, exe)).is_err());
+        let windows = include_str!("../../../tools/fixtures/claude-switch-update.txt");
+        assert!(look(windows.into()).unwrap().is_none());
+    }
+
+    /// The AppImage install's refusals that are no fault of the version are not remembered.
+    #[test]
+    fn the_appimage_refusals_read_as_on_windows() {
+        let failed = |why: &str| install_error(InstallError::Failed(why.into()));
+        assert_eq!(failed("the running AppImage no longer identifies this installation"), CHANGED);
+        assert_eq!(failed("cannot lock the installed AppImage for updating: busy"), BUSY);
+        assert_eq!(failed("disk full"), "Could not install the update (disk full).");
+    }
+
+    /// A test binary is not an AppImage: no installation, and no reason to show for it.
+    #[test]
+    fn a_plain_binary_is_not_a_release_installation() {
+        assert!(matches!(Installation::identify(), Ok(None)));
     }
 }

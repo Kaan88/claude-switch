@@ -5,6 +5,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('cs-update-manifest-' + [guid]:
 $null = [IO.Directory]::CreateDirectory($scratch)
 $exe = Join-Path $scratch 'claude-switch.exe'
 $out = Join-Path $scratch 'claude-switch-update.txt'
+$image = Join-Path $scratch 'claude-switch-x86_64.AppImage'
 $writer = Join-Path $PSScriptRoot 'write-switch-update.ps1'
 
 try {
@@ -17,6 +18,19 @@ try {
             throw "Unexpected manifest for $version."
         }
     }
+
+    # With the AppImage, its entry follows the Windows one.
+    [IO.File]::WriteAllText($image, 'abc')
+    & $writer -Version '0.2.0' -Exe $exe -Out $out -AppImage $image
+    $linux = @(
+        'linux-x86_64.asset: claude-switch-x86_64.AppImage'
+        'linux-x86_64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch-x86_64.AppImage'
+        'linux-x86_64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+        'linux-x86_64.size: 3'
+    )
+    $expected = (($fixture + $linux) -join "`n") + "`n"
+    $actual = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($out))
+    if ($actual -cne $expected) { throw 'Unexpected manifest with the AppImage.' }
 
     foreach ($version in '1.2', '01.2.3', '1.2.3-rc.01', '1.2.3+meta') {
         $refused = $false
@@ -35,8 +49,8 @@ try {
         $refused = $_.Exception.Message -like '*nonempty file*'
     }
     if (-not $refused) { throw 'Expected the writer to refuse an empty app.' }
-    Write-Host '7 update manifest writer cases passed.'
+    Write-Host '8 update manifest writer cases passed.'
 } finally {
-    Remove-Item -LiteralPath $exe, $out -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $exe, $out, $image -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $scratch
 }

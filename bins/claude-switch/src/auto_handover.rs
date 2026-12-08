@@ -1791,7 +1791,8 @@ impl AppState {
         if self.config.compact.trigger != rollover::Mode::Agent {
             return false;
         }
-        let (Some(dir), Ok(exe)) = (crate::rollover_hook::state_dir(roots), std::env::current_exe()) else {
+        let (Some(dir), Ok(exe)) = (crate::rollover_hook::state_dir(roots), crate::switch_update::lasting_program())
+        else {
             return false;
         };
         crate::rollover_hook::add_to_launch(launch, &dir, &exe, self.config.compact.new_tab)
