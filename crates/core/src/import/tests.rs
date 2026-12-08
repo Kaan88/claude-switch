@@ -45,6 +45,20 @@ fn windows_to_linux_moves_paths_and_separators() {
 }
 
 #[test]
+fn a_path_already_in_its_new_form_under_the_old_folder_is_left_alone() {
+    let pairs = [pair("/home/kaan", "/home/kaan/imported"), pair(r"D:\work", r"D:\work\restored")];
+    assert_eq!(rewrite_paths("/home/kaan/imported/src/a.rs", &pairs), "/home/kaan/imported/src/a.rs");
+    assert_eq!(rewrite_paths("/home/kaan/src/a.rs", &pairs), "/home/kaan/imported/src/a.rs");
+    assert_eq!(
+        rewrite_paths(r"D:\work\restored\a.rs and D:\work\b.rs", &pairs),
+        r"D:\work\restored\a.rs and D:\work\restored\b.rs"
+    );
+    // A shorter new prefix (the home pair) does not stop a longer old one (the project's).
+    let pairs = [pair("/home/kaan/src/x", "/home/kaan/work/x"), pair("/home/kaan", "/home/kaan")];
+    assert_eq!(rewrite_paths("/home/kaan/src/x/a.rs", &pairs), "/home/kaan/work/x/a.rs");
+}
+
+#[test]
 fn the_longest_prefix_wins_and_a_name_must_end_there() {
     let pairs = [pair(r"C:\Users\kaank", "/home/kaan"), pair(r"C:\Users\kaank\Desktop\x", "/work/x")];
     assert_eq!(rewrite_paths(r"C:\Users\kaank\Desktop\x\a.rs", &pairs), "/work/x/a.rs");

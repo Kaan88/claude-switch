@@ -106,9 +106,12 @@ impl AppState {
             return false;
         }
         let Some(next) = self.compact.imports.pop_front() else { return false };
+        let file = next.session.file.clone();
         self.ask_compact_for(next.session, None, false);
         match &mut self.dialog {
-            Some(Dialog::Compact(d)) => {
+            // Only the dialog of this import takes its pairs: another session's (a review that
+            // opened instead) is left as it is.
+            Some(Dialog::Compact(d)) if d.session.file == file => {
                 d.set_import(next.pairs, cfg!(windows));
                 true
             }
@@ -201,6 +204,19 @@ impl ImportDialog {
 
     /// From the picked sessions to their old folders' paths.
     fn ask_paths(&mut self, st: &AppState) {
+        // A copy of a session this computer has (a backup of this `.claude`): its id would name
+        // the local one, and the handover would act on that (its tab, pin and links). It is
+        // opened from the main list instead.
+        if let Some(s) = self.picked.iter().map(|&i| &self.sessions[i]).find(|s| st.by_id.contains_key(&s.id)) {
+            self.message = Some((
+                format!(
+                    "\u{201c}{}\u{201d} is already on this computer: untick it and open it from the list.",
+                    s.title
+                ),
+                true,
+            ));
+            return;
+        }
         let home = st.source.home();
         let mut folders: Vec<OldFolder> = Vec::new();
         for &i in &self.picked {

@@ -703,9 +703,12 @@ fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
                 let image = text.strip_suffix(" (deleted)").map_or(image.clone(), PathBuf::from);
                 Some((pid, Some(image)))
             }
+            // A process that has ended but is not yet reaped has no link either, and holds no file.
             Err(_) => {
                 let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-                (comm.trim_end() == name).then_some((pid, None))
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let state = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().next()?;
+                (comm.trim_end() == name && state != "Z" && state != "X").then_some((pid, None))
             }
         })
         .collect();
@@ -783,13 +786,14 @@ mod tests {
         let kept = versions.join("2.1.333");
         std::fs::copy("/bin/sleep", &kept).unwrap();
         let programs = vec![dir.join("bin").join(PROGRAM)];
-        let before = native_running(programs.clone(), versions.clone());
         let mut running = Command::new(&kept).arg("30").spawn().unwrap();
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
         let until = Instant::now() + Duration::from_secs(10);
+        // Waits for this process itself: other tests start and end programs named `claude` meanwhile.
+        let mine = format!("process {}", running.id());
         let found = loop {
             let now = native_running(programs.clone(), versions.clone());
-            if now.len() > before.len() || Instant::now() >= until {
+            if now.contains(&mine) || Instant::now() >= until {
                 break now;
             }
             std::thread::sleep(Duration::from_millis(20));

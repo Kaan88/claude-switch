@@ -53,19 +53,26 @@ impl Default for Disk {
     }
 }
 
-/// The keys of `%TEMP%`, `%TMP%`, `%LOCALAPPDATA%\Temp`, `%SystemRoot%\Temp`, `$TMPDIR` and the
-/// system's answer. A relative value or a drive root is not taken for a temporary folder.
+/// The keys of `%TEMP%`, `%TMP%`, `%LOCALAPPDATA%\Temp`, `%SystemRoot%\Temp`, `$TMPDIR` (off
+/// Windows: there an MSYS shell may set it to a working folder) and the system's answer. A relative value or a drive root is not taken for a temporary folder.
 fn temp_roots(var: impl Fn(&str) -> Option<OsString>, system: PathBuf) -> Vec<String> {
     let path = |name| var(name).map(PathBuf::from);
     let temp_in = |name| path(name).map(|p| p.join("Temp"));
-    [path("TEMP"), path("TMP"), temp_in("LOCALAPPDATA"), temp_in("SystemRoot"), path("TMPDIR"), Some(system)]
-        .into_iter()
-        .flatten()
-        .filter(|p| p.is_absolute())
-        .map(|p| clean(&p))
-        .filter(|p| p.parent().is_some())
-        .map(|p| folder_key(&p))
-        .collect()
+    [
+        path("TEMP"),
+        path("TMP"),
+        temp_in("LOCALAPPDATA"),
+        temp_in("SystemRoot"),
+        path("TMPDIR").filter(|_| cfg!(not(windows))),
+        Some(system),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|p| p.is_absolute())
+    .map(|p| clean(&p))
+    .filter(|p| p.parent().is_some())
+    .map(|p| folder_key(&p))
+    .collect()
 }
 
 /// Whether the folder of `key` is one of the `roots` or lies under one.

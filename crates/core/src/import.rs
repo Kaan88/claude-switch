@@ -169,7 +169,10 @@ pub fn rewrite_paths(text: &str, pairs: &[Pair]) -> String {
     while i < text.len() {
         let rest = &text[i..];
         let hit = if boundary { pairs.iter().find_map(|p| prefix_len(rest, &p.old).map(|n| (*p, n))) } else { None };
-        if let Some((pair, n)) = hit {
+        // A path already in a new form that lies under an old prefix (the new folder inside the
+        // old one) is left alone: its longer new prefix is what it names.
+        let new_form = hit.is_some_and(|(_, n)| pairs.iter().any(|p| prefix_len(rest, &p.new).is_some_and(|m| m > n)));
+        if let Some((pair, n)) = hit.filter(|_| !new_form) {
             let new = pair.new.trim_end_matches(['\\', '/']);
             let sep = if is_windows_path(new) { '\\' } else { '/' };
             out.push_str(new);

@@ -167,3 +167,21 @@ fn the_import_dialog_draws_both_steps() {
         }
     }
 }
+
+#[test]
+fn a_copy_of_a_session_this_computer_has_is_refused() {
+    let scratch = Scratch::created("cs-import-here");
+    let claude = copied(&scratch);
+    let mut st = readme_shots::window(true);
+    let mut d = open(&mut st, &claude.join("projects"));
+    let reading = d.shown.iter().position(|&i| d.sessions[i].title == "Reading list").unwrap();
+    assert!(d.click(&mut st, ROW + reading as u32));
+    // The same session is in this computer's list (a backup of this `.claude`).
+    let id = d.sessions[d.shown[reading]].id.clone();
+    st.by_id.insert(id, 0);
+    assert!(d.click(&mut st, OK));
+    assert_eq!(d.phase, Phase::Pick, "no paths are asked");
+    let (text, error) = d.message.clone().unwrap();
+    assert!(error && text.contains("Reading list") && text.contains("already on this computer"), "{text}");
+    assert!(st.compact.imports.is_empty());
+}

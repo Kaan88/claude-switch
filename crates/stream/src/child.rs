@@ -832,8 +832,12 @@ mod group {
         Some((state, rest.next()?.parse().ok()?))
     }
 
-    /// Asks every process of the group to end at once. Never blocks.
+    /// Asks every process of the group to end at once. Never blocks. An empty group is left
+    /// alone: once its leader is reaped the number may lead another program's group.
     pub fn end(leader: u32) {
+        if pids(leader).is_empty() {
+            return;
+        }
         let Ok(group) = libc::pid_t::try_from(leader) else { return };
         // SAFETY: a plain system call; a group that is already gone gives ESRCH.
         unsafe { libc::killpg(group, libc::SIGKILL) };

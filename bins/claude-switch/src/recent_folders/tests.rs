@@ -206,6 +206,8 @@ fn temporary_folders_are_left_out_by_name() {
             "TMP" => "D:/scratch",
             "LOCALAPPDATA" => r"C:\Users\longname\AppData\Local",
             "SystemRoot" => r"C:\Windows",
+            // An MSYS shell's: a working folder, not a temporary one, on Windows.
+            "TMPDIR" => r"C:\work",
             _ => return None,
         };
         Some(OsString::from(value))

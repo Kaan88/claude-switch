@@ -123,7 +123,7 @@ enum Phase {
 }
 
 pub struct Compact {
-    session: Session,
+    pub(crate) session: Session,
     source_tab: Option<u64>,
     /// A tab runs this session as the chosen account: the handover continues there.
     pub(super) in_place: bool,
@@ -500,7 +500,10 @@ impl Compact {
 
     pub(super) fn check_in_place(&mut self, st: &AppState) {
         let account = self.accounts.get(self.account).map(|a| a.0.as_str());
-        self.in_place = account.is_some() && st.in_place_target(&self.session.id, account, self.source_tab).is_some();
+        // An imported session has no tab here; a local one with its id is not it.
+        self.in_place = self.import.is_none()
+            && account.is_some()
+            && st.in_place_target(&self.session.id, account, self.source_tab).is_some();
     }
 
     #[cfg(test)]
@@ -814,8 +817,12 @@ impl Compact {
             }
         };
         let basis = self.data.as_ref().map(|data| data.basis());
-        if let (Some(tab), Some(basis)) = (st.in_place_target(&self.session.id, Some(account), self.source_tab), basis)
-        {
+        let target = if self.import.is_none() {
+            st.in_place_target(&self.session.id, Some(account), self.source_tab)
+        } else {
+            None
+        };
+        if let (Some(tab), Some(basis)) = (target, basis) {
             self.saved = Some(saved.clone());
             let names = (self.name.clone(), name);
             let text = self.preview.text.clone();
@@ -1170,6 +1177,7 @@ impl Compact {
     /// deleted, and the summary is told the path pairs.
     pub(crate) fn set_import(&mut self, pairs: Vec<claude_switch_core::import::Pair>, windows: bool) {
         self.delete_original = false;
+        self.in_place = false;
         self.import = Some((pairs, windows));
         if self.picked.is_some() {
             self.tell_import();
