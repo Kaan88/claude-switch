@@ -14,13 +14,18 @@ Plan: [LINUX-PORT.md](LINUX-PORT.md) (scope, later, dropped, phases). Read it fi
 - **CI:** the run on `96c616e8` failed: `tiny-xlib` build script, `x11-xcb` not found by pkg-config. `33a86694` adds `libx11-xcb-dev`; its run was still going at handoff (run 48025647759).
 - **Not verified on the branch:** the Windows checks (fmt, clippy `-D warnings`, tests) after these commits; nothing has run on a real Linux machine.
 
-## Next steps on CachyOS
+## On CachyOS (2026-12-08, second pass)
 
-1. `git fetch && git checkout feat/linux-p0`; `git merge main` (import landed after the branch started; only `crates/core/src/lib.rs`'s module list is shared).
-2. Build and run natively: `cargo build`, `cargo test --workspace`. Packages likely needed: `libx11`, `libxcb`, `libxkbcommon`, `wayland`, `pkgconf`, `dbus` (pacman names).
-3. Fix what fails, then run on Wayland: session list, Chat, a PTY tab launching `claude`, the import dialog against a copied `.claude` folder.
-4. Before merging into `main`: the Windows checks must pass too (CI's Windows job covers it).
-5. Then P1 in LINUX-PORT.md: process handling (`crates/core/src/running.rs`, the handover pipe, the stream crate's child) is stubbed or Windows-only and is the largest piece; then tray (StatusNotifierItem), notifications, clipboard, single instance (P2), AppImage with the toolkit's updater (P3).
+`main` merged into `feat/linux-p0`; built and tested natively (Rust 1.100.1). Packages: all were already there.
+
+- **Tests:** core 664/664, stream 97/97 (child 6/6), opencode 6/6, app 1977 pass and 23 fail, all in `cc_update` (below). Run them with a throwaway `HOME` and `XDG_CONFIG_HOME`, keeping `RUSTUP_HOME`/`CARGO_HOME`, as CI now does.
+- **Lint:** fmt and clippy `-D warnings` clean on Linux and for `x86_64-pc-windows-gnu` (from Linux, with the rustup 1.99.1 toolchain; MSVC's build script needs rc.exe). Windows tests themselves have not run: CI's Windows job covers them.
+- **Product fixes for Linux:** terminal tabs could not start (only a `.exe` counted as a program; any executable file does now); `recent_folders::clean` turned `/` into `\` (New session's folders); a file marked read-only is refused before a replace, as Windows does; locks unlock before they close (flock stays taken in a child forked meanwhile); the Chat child runs in its own process group (`/proc` list, `killpg`, exit wake through `waitid`); the handover's `Read(//home/…)` rule and its automatic Yes; discovery and JSON-tab path comparisons keep case and `\`; the demo lives under `/home/demo`.
+- **Left:** `cc_update` (Claude Code update at start) is Windows-shaped: `claude.exe` names, `~/.local/bin/claude.exe`, the running-process scan, batch-file test fakes. The install itself is `claude install <version>`, which Linux has. Port it or turn it off on Linux (then `DISABLE_AUTOUPDATER` must not be set there): owner's call.
+- **Known, not changed:** folder keys fold case on Linux too (`sessions::folder_key`, trust lists), so `/a/Repo` and `/a/repo` count as one folder. Unverified: how Claude Code on Linux spells the path in its Read prompt (the automatic Yes needs the absolute path).
+- **Not run yet:** the app itself on Wayland (session list, Chat, a PTY tab with `claude`, the import dialog).
+
+Next: decide `cc_update`, run the app on Wayland, then the rest of P1 (`crates/core/src/running.rs`, the handover pipe), then P2/P3 as in LINUX-PORT.md.
 
 ## Workers on Linux (claude-workers, 2026-12-08)
 

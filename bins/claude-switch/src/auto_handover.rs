@@ -3139,7 +3139,10 @@ mod tests {
     #[test]
     fn only_switch_started_claude_tabs_get_compaction_off_while_on() {
         let mut st = AppState::new(
-            Source::Real(Roots { home: "C:/none".into(), appdata: "C:/none".into() }),
+            Source::Real(Roots {
+                home: crate::testing::native("C:/none").into(),
+                appdata: crate::testing::native("C:/none").into(),
+            }),
             None,
             Default::default(),
         );
