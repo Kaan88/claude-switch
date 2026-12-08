@@ -28,6 +28,7 @@ pub mod fulltext;
 pub mod goal;
 pub mod grouping;
 pub mod helpers;
+pub mod import;
 pub mod launch;
 pub mod limit;
 pub mod marks;
