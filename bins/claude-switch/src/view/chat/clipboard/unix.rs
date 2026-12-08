@@ -76,7 +76,8 @@ struct Entered(&'static Gate);
 
 impl Gate {
     fn enter(&'static self) -> Option<Entered> {
-        (!self.0.swap(true, Ordering::AcqRel)).then_some(Entered(self))
+        // Lazy: an eager guard built for a refused entry would clear the flag the running read holds.
+        (!self.0.swap(true, Ordering::AcqRel)).then(|| Entered(self))
     }
 }
 
@@ -132,6 +133,8 @@ mod tests {
         static GATE: Gate = Gate(AtomicBool::new(false));
         let first = GATE.enter().expect("the first read goes in");
         assert!(GATE.enter().is_none(), "a second read is refused while the first runs");
+        assert!(GATE.enter().is_none(), "a refused read does not let a third one in");
+        assert!(GATE.0.load(Ordering::Acquire), "the gate stays held by the first read");
         drop(first);
         assert!(GATE.enter().is_some(), "the next read goes in once the first has ended");
     }
