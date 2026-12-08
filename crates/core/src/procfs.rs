@@ -150,7 +150,9 @@ fn c_name(raw: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// macOS: every pid now (`proc_listallpids`). An error when the list cannot be read.
+/// macOS: every pid now (`proc_listallpids`). An error when the list cannot be read, or cannot be
+/// read whole: a caller that checks a list against what it holds must not take a short one for
+/// the whole.
 #[cfg(target_os = "macos")]
 pub fn pids() -> io::Result<Vec<u32>> {
     // SAFETY: with no buffer the call returns how many pids there are.
@@ -161,14 +163,45 @@ pub fn pids() -> io::Result<Vec<u32>> {
     }
     // Room for those started between the two calls.
     let mut buf = vec![0 as libc::c_int; count as usize + 64];
-    let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::c_int>()).unwrap_or(libc::c_int::MAX);
-    // SAFETY: `buf` is writable for `bytes` bytes until the call returns.
-    let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
-    if n <= 0 {
-        return Err(io::Error::other("the process list cannot be read"));
+    for _ in 0..PID_LIST_TRIES {
+        let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::c_int>()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `buf` is writable for `bytes` bytes until the call returns.
+        let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+        match listed(n, buf.len()) {
+            Listed::Whole(n) => {
+                buf.truncate(n);
+                return Ok(buf.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0)).collect());
+            }
+            Listed::Grow => buf.resize(buf.len() * 2, 0),
+            Listed::Failed => return Err(io::Error::other("the process list cannot be read")),
+        }
     }
-    buf.truncate(n as usize);
-    Ok(buf.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0)).collect())
+    Err(io::Error::other("the process list cannot be read whole"))
+}
+
+/// How many times [`pids`] doubles its buffer for a list that keeps filling it before it gives up.
+#[cfg(target_os = "macos")]
+const PID_LIST_TRIES: u32 = 8;
+
+/// What one `proc_listallpids` call into a buffer of `len` pids gave.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum Listed {
+    /// The first `n` slots hold the whole list.
+    Whole(usize),
+    /// The call filled the buffer, so the list may have been cut short: ask again with more room.
+    Grow,
+    /// The call failed (libproc gives a count, and 0 on failure: there is always a process).
+    Failed,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn listed(n: i32, len: usize) -> Listed {
+    match usize::try_from(n) {
+        Ok(0) | Err(_) => Listed::Failed,
+        Ok(n) if n < len => Listed::Whole(n),
+        Ok(_) => Listed::Grow,
+    }
 }
 
 /// macOS: when the process `stat` describes started, in ms since 1970 (the kernel keeps it to the
@@ -213,6 +246,17 @@ pub fn exe(pid: u32) -> io::Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pid_list_that_fills_its_buffer_is_asked_again() {
+        assert_eq!(listed(10, 74), Listed::Whole(10));
+        assert_eq!(listed(73, 74), Listed::Whole(73));
+        assert_eq!(listed(74, 74), Listed::Grow);
+        // A count past the buffer is never a whole list either.
+        assert_eq!(listed(80, 74), Listed::Grow);
+        assert_eq!(listed(0, 74), Listed::Failed);
+        assert_eq!(listed(-1, 74), Listed::Failed);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

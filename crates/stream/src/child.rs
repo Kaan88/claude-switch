@@ -843,19 +843,64 @@ mod group {
         let mut buf = vec![0 as libc::c_int; 256];
         let n = loop {
             let bytes = libc::c_int::try_from(buf.len() * size).unwrap_or(libc::c_int::MAX);
-            // SAFETY: `buf` is writable for `bytes` bytes until the call returns.
-            let n = unsafe { libc::proc_listpgrppids(group, buf.as_mut_ptr().cast(), bytes) };
-            if n < 0 {
-                return vec![leader];
+            // libproc gives 0 both for an empty group and for a failed call, which leaves errno
+            // set; a successful call leaves it alone, so it is cleared first to tell them apart.
+            // SAFETY: `__error` gives this thread's errno; `buf` is writable for `bytes` bytes
+            // until the call returns.
+            let (n, errno) = unsafe {
+                *libc::__error() = 0;
+                let n = libc::proc_listpgrppids(group, buf.as_mut_ptr().cast(), bytes);
+                (n, *libc::__error())
+            };
+            match read(n, errno, buf.len()) {
+                Read::Whole(n) => break n,
+                Read::Grow => buf.resize(buf.len() * 4, 0),
+                Read::Failed => return vec![leader],
             }
-            // The call returns how many it wrote; a full buffer may have cut the list short.
-            if (n as usize) < buf.len() || buf.len() >= 1 << 16 {
-                break n as usize;
-            }
-            buf.resize(buf.len() * 4, 0);
         };
         buf.truncate(n);
         buf.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0)).filter(|&pid| live(pid)).collect()
+    }
+
+    /// The largest buffer, in pids, [`pids`] asks libproc to fill. A group that fills even this
+    /// is taken as read: it is not empty, which is all ending it needs.
+    #[cfg(any(target_os = "macos", test))]
+    const MOST: usize = 1 << 16;
+
+    /// What one `proc_listpgrppids` call into a buffer of `len` pids gave.
+    #[cfg(any(target_os = "macos", test))]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Read {
+        /// The first `n` slots hold the group (none for a group that is gone).
+        Whole(usize),
+        /// The call filled the buffer, so the list may have been cut short: ask with more room.
+        Grow,
+        /// The call failed: it gave a negative count, or 0 with errno set.
+        Failed,
+    }
+
+    /// Reads the count `n` a `proc_listpgrppids` call gave into a buffer of `len` pids, with the
+    /// errno it left (cleared before the call).
+    #[cfg(any(target_os = "macos", test))]
+    fn read(n: i32, errno: i32, len: usize) -> Read {
+        match usize::try_from(n) {
+            Err(_) => Read::Failed,
+            Ok(0) if errno != 0 => Read::Failed,
+            Ok(n) if n < len || len >= MOST => Read::Whole(n.min(len)),
+            Ok(_) => Read::Grow,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_failed_group_read_is_not_an_empty_group() {
+        assert_eq!(read(0, 0, 256), Read::Whole(0));
+        assert_eq!(read(3, 0, 256), Read::Whole(3));
+        // libproc gives 0 for a failed call: errno is what tells it from an empty group.
+        assert_eq!(read(0, libc::EPERM, 256), Read::Failed);
+        assert_eq!(read(-1, 0, 256), Read::Failed);
+        assert_eq!(read(256, 0, 256), Read::Grow);
+        assert_eq!(read(1 << 16, 0, MOST), Read::Whole(MOST));
     }
 
     /// macOS: `pid` is there and not a zombie.
