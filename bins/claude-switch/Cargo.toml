@@ -9,7 +9,7 @@ claude-switch-core = { path = "../../crates/core" }
 opencode-cli = { path = "../../crates/opencode" }
 claude-switch-stream = { path = "../../crates/stream" }
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9", features = ["host-shadow", "client-margin", "term"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9" }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9", features = ["exchange-required"] }
 # HTTPS downloads for the app and Claude Code updaters.
 mdshared-fetch = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9" }
 mdshared-term = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9" }
