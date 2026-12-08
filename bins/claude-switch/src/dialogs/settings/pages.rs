@@ -986,7 +986,7 @@ mod tests {
     fn changed_bounds(a: &Bitmap, b: &Bitmap) -> Option<(usize, usize, usize, usize)> {
         let w = a.width as usize;
         let mut bounds: Option<(usize, usize, usize, usize)> = None;
-        for (i, (x, y)) in a.pixels.chunks_exact(4).zip(b.pixels.chunks_exact(4)).enumerate() {
+        for (i, (x, y)) in a.pixels.as_chunks::<4>().0.iter().zip(b.pixels.as_chunks::<4>().0).enumerate() {
             if x != y {
                 let (px, py) = (i % w, i / w);
                 let (l, t, r, bo) = bounds.unwrap_or((px, py, px, py));
