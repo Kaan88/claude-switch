@@ -30,39 +30,41 @@ Works as is (crates/core): session scan, transcript parsing, search, grouping, n
 
 To check on Linux: font shaping (no DirectWrite), IME and dead keys on Wayland, key mapping in termkeys.rs, fractional scaling.
 
-## Windows sessions on Linux, and back
+## Scope (owner, 2026-12-08)
 
-- Claude Code keeps a session at `<cli_dir>/projects/<mangled cwd>/<id>.jsonl`; the folder is the cwd with every non-alphanumeric character as `-`. `claude --resume` looks only in the folder of the current cwd, so a Windows session is invisible on Linux without mapping.
-- Mapping: a per-machine prefix table (`C:\Users\kaank\` ↔ `/home/kaank/` or `/mnt/C/Users/kaank/`), separators, case (Windows is case-insensitive). On open, copy the jsonl into the Linux-mangled folder; paths inside old tool calls stay Windows paths (history only).
-- Conflicts: a transcript is append-only. Two machines appending to one id fork it beyond merging. Rule: one writer per session; better, continue on the other machine as a new session through a handover, which Switch already makes.
-- Sync options: Syncthing on `projects/` plus mapping (forks if both write), a mounted drive (risky with live writes), git (poor fit). Best fit: Switch's own export/import of a session or handover (start from core/src/share.rs, archive.rs).
+**Now:** Claude Code only, on Wayland (KDE, CachyOS), shipped as an AppImage with the toolkit's AppImage updater. The same accounts as on Windows, each signed in on Linux itself.
+
+**Import a session from elsewhere:** the user picks a transcript (`.jsonl`) from any folder, for example one copied from another machine. Switch compacts it into a handover note and opens that as a new session in a folder the user chooses. The original file is only read.
+
+Its paths are the other machine's (`C:\Users\kaank\Desktop\x\src\main.rs`). Switch handles that in three steps:
+
+1. **Find the old folder.** The transcript's records carry their `cwd`; the most common one is the session's folder. The import dialog shows it beside the new folder the user picks, and a home pair (`C:\Users\kaank\` → `$HOME/`) found from the same records; both pairs can be edited.
+2. **Tell the compact.** The compact prompt gets the pairs and is asked to write every path in its new form, with `/` separators.
+3. **Check the note.** After the compact, Switch rewrites any old path the model left (longest prefix first, `\` to `/`, Windows case ignored). A path no pair covers stays as written, and the note gets one line at the top: "Imported from Windows: `C:\...\x` is now `/home/.../x`; other Windows paths may not exist here."
+
+Old paths inside the original transcript are not rewritten: they are history, and the new session only sees the note.
+
+## Later
+
+- **Codex CLI handoff and OpenCode:** both run on Linux; they need the `.exe` lookup and the PowerShell parsing (core/src/bridge/log/codex.rs) given a Unix half.
+- **Settings import from Windows** and reading sessions from a mounted Windows drive: left out as too personal for now.
+- **Carrying one session on across machines:** not planned; import and compact instead.
+- **X11.**
+
+## Dropped on Linux
+
+- **Claude Desktop:** Anthropic ships it for Windows and macOS only.
+- **Opening in the ChatGPT app** (`codex:` links, bins/claude-switch/src/codex_open.rs): there is no ChatGPT desktop app for Linux.
 
 ## Settings and accounts
 
-- Switch's data is `%APPDATA%\claude-switch` (settings, handover notes, tab memory, marks, groups, logs, caches). Accounts: core/src/accounts.rs, one `cli_dir` each.
-- Secrets: `<cli_dir>/.credentials.json` on both systems (Claude Code on Linux uses this file, no keyring); `~/.claude.json` holds `oauthAccount`.
-- Safe to sync: UI settings, themes, folder defaults, marks, groups, handover notes, shared skills/agents/settings.json (hooks and MCP commands with Windows paths need mapping).
-- Per machine only: credentials, `~/.claude.json`, locks, caches, logs, running/tab state, update config. Each machine logs in each account itself; tokens are never synced.
+- Secrets: `<cli_dir>/.credentials.json` (Claude Code on Linux uses this file, no keyring) and `~/.claude.json`; never copied or synced.
+- Each machine keeps its own settings.
 
 ## Phases
 
-- **P0 compile** (1–2 weeks): Linux target check, stub every Windows-only module, XDG roots. Risk: gaps in the pinned shared libraries.
-- **P1 core use** (2–3 weeks): session list, Chat, PTY tabs, launching `claude`, /proc process detection, Trash, symlinks, `$SHELL`. Risk: handover pipe and stream process semantics.
+- **P0 compile** (1–2 weeks): Linux target check, stub every Windows-only module (Codex, OpenCode, Desktop off), XDG roots. Risk: gaps in the pinned shared libraries.
+- **P1 core use** (2–3 weeks): session list, Chat, PTY tabs, launching `claude`, /proc process detection, Trash, symlinks, `$SHELL`, handovers. Risk: handover pipe and stream process semantics.
 - **P2 desktop** (1–2 weeks): tray, notifications, clipboard, single instance, KDE effects, preview.
-- **P3 packaging** (1 week): AppImage with the toolkit's AppImage updater.
-- **P4 cross-machine** (1–2 weeks): path-mapping table, "Import as compact and open" from the mounted drive, one-time settings import.
-
-## Decided (owner, 2026-12-08)
-
-1. **Wayland** (KDE on CachyOS) is the target; X11 is not tested.
-2. **The Windows drive is mounted** on Linux (`/mnt/C/...`), so Windows sessions are read from there; no sync tool.
-3. **No carrying on across machines.** "Import as compact and open": Switch reads a Windows session from the mounted drive, makes a compact handover of it, and opens that as a new Linux session in the mapped folder. The Windows transcript is only read, never written, so nothing forks and nothing syncs back.
-4. **Dropped on Linux:**
-   - **Claude Desktop:** Anthropic ships it for Windows and macOS only, so there is nothing to launch or read.
-   - **Opening in the ChatGPT app** (`codex:` links, bins/claude-switch/src/codex_open.rs): the ChatGPT desktop app does not exist for Linux, so the link has nothing to open.
-   - **Kept:** handing over to the Codex CLI. It runs on Linux; only its `.exe` lookup and the PowerShell command parsing in core/src/bridge/log/codex.rs need a Unix half.
-   - **Self-update is kept:** the AppImage updater in mdshared-app (`appimage/`, `swap.rs`) replaces the Windows installer path.
-5. **The same accounts on both machines**, each signed in on each machine; credentials never synced.
-6. **AppImage**, not AUR (mdshared-app `appimage/`, `bundle.rs`).
-
-Settings: with the drive mounted, Switch on Linux can read the Windows settings, marks and groups at first start and import them once (paths mapped); after that each machine keeps its own.
+- **P3 AppImage** (1 week): build in CI, the toolkit's updater.
+- **P4 import** (1 week): "Import and compact" with the path pairs above. Works on Windows too (a session copied from Linux, or from another Windows user).
