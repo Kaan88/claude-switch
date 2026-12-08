@@ -190,7 +190,7 @@ const NO_EXCHANGE: &str = "Could not install the update: the disk Claude Switch 
 
 /// The toolkit's refusal for a volume that cannot exchange application bundles atomically. Not
 /// platform-gated so the prefix match is tested everywhere.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn cannot_exchange_bundles(why: &str) -> bool {
     why.starts_with("this volume cannot exchange application bundles atomically")
 }
