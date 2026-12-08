@@ -60,14 +60,19 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         }
     }
     let accent = ACCENT_SOURCES.iter().position(|(id, _)| *id == a.accent_source).unwrap_or(0);
+    // Mica and Acrylic are Windows' own; elsewhere the window is drawn plain (docs/LINUX-PORT.md).
+    if cfg!(windows) {
+        rows.push(
+            Row::choice(
+                SET_BACKDROP,
+                Backdrop::TITLE,
+                &Backdrop::LABELS,
+                Backdrop::parse(&a.backdrop).unwrap_or_default().index(),
+            )
+            .help("Windows 11 22H2 or later. Terminal opacity is set separately."),
+        );
+    }
     rows.extend([
-        Row::choice(
-            SET_BACKDROP,
-            Backdrop::TITLE,
-            &Backdrop::LABELS,
-            Backdrop::parse(&a.backdrop).unwrap_or_default().index(),
-        )
-        .help("Windows 11 22H2 or later. Terminal opacity is set separately."),
         Row::choice(SET_ACCENT, "Accent source", &ACCENT_SOURCES.map(|(_, name)| name), accent)
             .help("Default: clay for built-ins; saved accent for named themes."),
         colour(SET_ACCENT_COLOUR, "Window accent", &a.accent_colour, st.pal().accent)

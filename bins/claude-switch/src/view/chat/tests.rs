@@ -384,6 +384,32 @@ fn an_uncertain_draft_is_held_and_cancel_or_send_now_stay_explicit() {
     );
 }
 
+#[cfg(not(windows))]
+#[test]
+fn off_windows_a_picture_goes_as_a_saved_png_path_in_front_of_the_caption() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    tab.term = crate::term::Term::empty((80, 20));
+    tab.term.feed("\x1b[?2004h❯ ".as_bytes());
+    let picture = clipboard::Picture::sample_png(42);
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    chat.chips.push(Chip::Clipboard(picture.clone()));
+    chat.editor.insert("caption");
+    AppState::chat_send(tab, now, true);
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    let [paste, enter] = &chat.writes[..] else { panic!("{:?}", chat.writes) };
+    let paste = std::str::from_utf8(paste).unwrap();
+    let path = paste.strip_prefix("\x1b[200~").and_then(|p| p.strip_suffix(" caption\x1b[201~")).unwrap();
+    assert!(path.ends_with(".png") && !path.contains(' '), "{paste}");
+    assert_eq!(std::fs::read(path).unwrap(), picture.to_png().unwrap());
+    let _ = std::fs::remove_file(path);
+    assert_eq!(enter, b"\r");
+    assert!(chat.editor.text.is_empty() && chat.chips.is_empty());
+}
+
+#[cfg(windows)]
 pub(super) fn image_draft(tab: &mut crate::tabs::Tab, text: &str) {
     tab.term = crate::term::Term::empty((80, 20));
     tab.term.feed("\x1b[?2004h❯ ".as_bytes());
@@ -392,6 +418,8 @@ pub(super) fn image_draft(tab: &mut crate::tabs::Tab, text: &str) {
     chat.editor.insert(text);
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn picture_pastes_only_after_a_new_cursor_row_marker_then_enters_exactly_once() {
     use crate::state::AppState;
@@ -413,6 +441,8 @@ fn picture_pastes_only_after_a_new_cursor_row_marker_then_enters_exactly_once() 
     assert!(!AppState::advance_submission(tab, now, true));
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn two_pictures_wait_for_fresh_ordered_markers_then_the_caption_before_enter() {
     use crate::state::AppState;
@@ -458,6 +488,8 @@ fn two_pictures_wait_for_fresh_ordered_markers_then_the_caption_before_enter() {
     assert!(tab.pane.as_ref().unwrap().chat.chips.is_empty());
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn losing_the_second_picture_marker_does_not_submit_the_first_picture() {
     use crate::state::AppState;
@@ -479,6 +511,8 @@ fn losing_the_second_picture_marker_does_not_submit_the_first_picture() {
     assert!(chat.recovery_notice().is_some());
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn picture_timeout_and_permission_never_press_enter_and_keep_the_draft() {
     use crate::state::AppState;
@@ -1175,6 +1209,8 @@ fn the_chat_layout_takes_the_keyboard_to_claudes_pane_and_back() {
     assert_eq!(app.tabs.get(tab).unwrap().focused_pane(), 1, "the shell pane has it again");
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn a_queued_send_is_saved_as_its_draft_text_and_a_restored_draft_is_never_sent() {
     use crate::state::AppState;

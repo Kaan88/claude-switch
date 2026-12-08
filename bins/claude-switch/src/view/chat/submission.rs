@@ -876,6 +876,14 @@ impl AppState {
             chat.refused(REMOVE_ATTACHMENTS, None);
             return;
         }
+        // Off Windows a picture goes as a saved PNG's path, once none is still loading.
+        #[cfg(not(windows))]
+        if !chat.pictures_loading()
+            && let Err(error) = pictures_to_files(&mut chat.chips, super::super::attach::save_picture)
+        {
+            chat.refused(error, None);
+            return;
+        }
         let Some(bytes) = message_bytes(&chat.chips, text, notice) else {
             chat.refused(BAD_TEXT, None);
             return;
@@ -2262,6 +2270,31 @@ fn attached_line(chips: &[Chip], line: &str) -> Result<String, &'static str> {
         return Err(NO_ATTACH_PATH);
     }
     Ok(format!("{} {paths}", line.trim_end()))
+}
+
+/// Off Windows a pasted picture reaches Claude Code as a PNG file with its path in the message
+/// (Claude Code takes an image file's path as the picture): Chat does not stage pictures on that
+/// clipboard (`clipboard/linux.rs`). Each ready picture becomes a file chip; on an error none does.
+#[cfg(not(windows))]
+fn pictures_to_files(
+    chips: &mut [Chip],
+    save: impl Fn(&[u8]) -> std::io::Result<std::path::PathBuf>,
+) -> Result<(), &'static str> {
+    let mut saved = Vec::new();
+    for (index, chip) in chips.iter().enumerate() {
+        let Chip::Clipboard(picture) = chip else { continue };
+        let png = picture.to_png().ok_or(NO_PICTURE_FILE)?;
+        let path = save(&png).map_err(|_| NO_PICTURE_FILE)?;
+        // A path the paste cannot carry would be dropped from the message without a word.
+        if super::super::attach::paths(std::slice::from_ref(&path)).is_empty() {
+            return Err(NO_PICTURE_FILE);
+        }
+        saved.push((index, path));
+    }
+    for (index, path) in saved {
+        chips[index] = Chip::Path(path);
+    }
+    Ok(())
 }
 
 /// Built-in commands that only change settings or show a panel and never start a model turn. Any

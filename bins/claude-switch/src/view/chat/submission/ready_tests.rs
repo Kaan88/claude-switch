@@ -451,6 +451,8 @@ fn text_on_the_cli_input_is_never_an_idle_prompt_and_a_draft_waits_until_it_is_g
     assert!(f.chat().queue.is_none());
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn a_picture_recheck_holds_for_a_redraw_or_typed_text_and_reuses_the_prepared_block() {
     for (intent, screen, expected) in [
@@ -493,6 +495,8 @@ fn a_picture_recheck_holds_for_a_redraw_or_typed_text_and_reuses_the_prepared_bl
     }
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn a_picture_recheck_still_refuses_when_bracketed_paste_is_disabled() {
     let mut f = Live::new();
@@ -514,6 +518,8 @@ fn a_picture_recheck_still_refuses_when_bracketed_paste_is_disabled() {
     assert_eq!(chat.chips.len(), 1);
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn a_busy_clipboard_permit_holds_picture_sends_with_or_without_a_prepared_block() {
     for prepared in [false, true] {
@@ -555,6 +561,8 @@ fn a_busy_clipboard_permit_holds_picture_sends_with_or_without_a_prepared_block(
     }
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn a_requeued_picture_override_uses_the_override_gate_not_the_draft_gate() {
     let mut f = Live::new();
@@ -2577,4 +2585,30 @@ fn a_refused_panel_command_leaves_the_drawer_and_the_keyboard_alone() {
     assert!(chat.drawer == crate::view::chat::Drawer::Closed && !chat.drawer_focus);
     f.pass(SECOND);
     assert!(!f.chat().drawer_focus);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn off_windows_every_ready_picture_becomes_a_saved_file_or_none_does() {
+    let png = clipboard::Picture::sample_png(9);
+    let mut chips = vec![Chip::Path("/a/notes.md".into()), Chip::Clipboard(png.clone())];
+    let saved = std::cell::RefCell::new(Vec::new());
+    let save = |bytes: &[u8]| {
+        saved.borrow_mut().push(bytes.to_vec());
+        Ok(std::path::PathBuf::from(format!("/tmp/picture-{}.png", saved.borrow().len())))
+    };
+    assert_eq!(pictures_to_files(&mut chips, save), Ok(()));
+    assert_eq!(chips, [Chip::Path("/a/notes.md".into()), Chip::Path("/tmp/picture-1.png".into())]);
+    assert_eq!(*saved.borrow(), [png.to_png().unwrap()]);
+
+    // A picture that cannot be saved (or read as PNG) leaves every chip as it was.
+    let unreadable = clipboard::Picture::sample(1);
+    let mut chips = vec![Chip::Clipboard(png.clone()), Chip::Clipboard(unreadable.clone())];
+    assert_eq!(pictures_to_files(&mut chips, |_| Ok("/tmp/p.png".into())), Err(NO_PICTURE_FILE));
+    assert_eq!(chips, [Chip::Clipboard(png.clone()), Chip::Clipboard(unreadable)]);
+    let mut chips = vec![Chip::Clipboard(png.clone())];
+    assert_eq!(pictures_to_files(&mut chips, |_| Err(std::io::ErrorKind::Other.into())), Err(NO_PICTURE_FILE));
+    // A path the paste cannot carry.
+    assert_eq!(pictures_to_files(&mut chips, |_| Ok("/tmp/a\"b.png".into())), Err(NO_PICTURE_FILE));
+    assert_eq!(chips, [Chip::Clipboard(png)]);
 }

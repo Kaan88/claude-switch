@@ -365,7 +365,12 @@ fn terminal(st: &AppState) -> Vec<Row> {
         .unit("px"),
         terminal_appearance::cursor_row(a),
         Row::toggle(SET_CURSOR_BLINK, "Blink", a.cursor_blink).help("Follows the program and system when enabled."),
-        terminal_appearance::opacity_row(a, st.high_contrast, st.window_focused),
+    ]);
+    // The terminal shows the backdrop through it, and only Windows has one.
+    if cfg!(windows) {
+        rows.push(terminal_appearance::opacity_row(a, st.high_contrast, st.window_focused));
+    }
+    rows.extend([
         Row::choice(
             SET_RESTORE_TABS,
             "Reopen terminal tabs on startup",
@@ -1159,7 +1164,13 @@ mod tests {
             }
             prepare_page(&mut st, index);
             let form = page_form(&st, index);
-            assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), *ids);
+            // Mica, Acrylic and the terminal opacity over them are Windows' own.
+            let ids: Vec<u32> = ids
+                .iter()
+                .copied()
+                .filter(|id| cfg!(windows) || ![SET_BACKDROP, terminal_appearance::OPACITY].contains(id))
+                .collect();
+            assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
         }
         assert_eq!(
             expected.iter().flat_map(|ids| ids.iter()).collect::<std::collections::HashSet<_>>().len(),

@@ -1,6 +1,6 @@
 //! Each draft picture owns a snapshot, not a reference to a changing clipboard.
 
-// Only the Windows half uses all of this yet; P2 of the Linux port brings picture paste (docs/LINUX-PORT.md).
+// Off Windows a picture is only read (`linux.rs`): the DIB, staging and restore parts are unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::Cell;
@@ -9,9 +9,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod budget;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 pub(super) mod worker;
+#[cfg(target_os = "linux")]
+pub(super) use linux::picture;
 #[cfg(windows)]
 pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
 
@@ -441,7 +445,7 @@ impl Lease {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn picture(_: usize, _: Option<crate::view::Wake>) -> Result<Option<LoadingPicture>, &'static str> {
     Ok(None)
 }

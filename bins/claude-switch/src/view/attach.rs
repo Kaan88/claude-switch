@@ -11,9 +11,13 @@ use crate::termkeys;
 pub fn clipboard(text: Option<&str>, modes: &Modes) -> Vec<u8> {
     match text.filter(|text| !text.is_empty()) {
         Some(text) => termkeys::paste(text, modes),
-        None => b"\x1bv".to_vec(),
+        None => IMAGE_PASTE.to_vec(),
     }
 }
+
+/// Claude Code's own picture paste when the clipboard holds no text: Alt+V on Windows, Ctrl+V
+/// elsewhere (it reads the picture itself, through `wl-paste` on Wayland).
+pub const IMAGE_PASTE: &[u8] = if cfg!(windows) { b"\x1bv" } else { b"\x16" };
 
 pub fn paths(paths: &[PathBuf]) -> String {
     paths
@@ -144,8 +148,9 @@ mod tests {
     #[test]
     fn pastes_image_keystroke_without_wrapping_and_preserves_text_paste() {
         let modes = Modes { bracketed_paste: true, ..Modes::default() };
-        assert_eq!(clipboard(None, &modes), b"\x1bv");
-        assert_eq!(clipboard(Some(""), &modes), b"\x1bv");
+        assert_eq!(clipboard(None, &modes), IMAGE_PASTE);
+        assert_eq!(clipboard(Some(""), &modes), IMAGE_PASTE);
+        assert_eq!(IMAGE_PASTE, if cfg!(windows) { b"\x1bv".as_slice() } else { b"\x16" });
         assert_eq!(clipboard(Some(" "), &modes), b"\x1b[200~ \x1b[201~");
     }
 

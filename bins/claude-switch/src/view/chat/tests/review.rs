@@ -1,5 +1,7 @@
 use super::*;
-use crate::{state::AppState, tabs::SESSIONS};
+use crate::state::AppState;
+#[cfg(windows)]
+use crate::tabs::SESSIONS;
 
 #[test]
 fn command_uses_separate_writes_and_times_out_on_wrong_or_unfresh_echo() {
@@ -32,6 +34,8 @@ fn command_uses_separate_writes_and_times_out_on_wrong_or_unfresh_echo() {
     }
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn timed_out_image_blocks_plain_overrides_and_slashes_until_a_fresh_clean_input_row() {
     let mut app = demo();
@@ -59,6 +63,8 @@ fn timed_out_image_blocks_plain_overrides_and_slashes_until_a_fresh_clean_input_
     assert_eq!(tab.pane.as_ref().unwrap().chat.writes[1..], [b"\x1b[200~caption\x1b[201~".as_slice(), b"\r"]);
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn direct_terminal_input_cancels_image_wait_but_cannot_clear_the_staged_picture_guard() {
     let mut app = demo();
@@ -76,6 +82,8 @@ fn direct_terminal_input_cancels_image_wait_but_cannot_clear_the_staged_picture_
     assert!(chat.error.unwrap().contains("was interrupted"));
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn failed_enter_uses_only_enter_and_never_repeats_the_paste_or_command() {
     for (text, picture, command) in [("caption", false, false), ("caption", true, false), ("/model opus", false, true)]
@@ -145,6 +153,8 @@ fn stop_releases_the_queue_only_after_working_disappears_and_the_input_is_clean(
     assert_eq!(pane.chat.writes, [b"\x1b".as_slice(), b"\x1b[200~next\x1b[201~", b"\r"]);
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn background_queue_and_image_respect_window_vetoes_but_still_progress_or_expire() {
     for picture in [false, true] {
@@ -245,6 +255,8 @@ fn clipboard_text_wins_without_consulting_the_bitmap_and_picture_can_be_requeste
     assert_eq!(chat.chips, [two()]);
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn an_unsaved_clipboard_needs_an_explicit_fresh_choice_and_never_overrides_the_gate() {
     for permitted in [false, true] {
@@ -276,6 +288,8 @@ fn an_unsaved_clipboard_needs_an_explicit_fresh_choice_and_never_overrides_the_g
     }
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn a_restore_failure_is_reported_only_in_the_originating_chat_even_after_send() {
     let mut app = demo();
@@ -308,6 +322,8 @@ fn a_closed_picture_tabs_restore_failure_gets_a_window_toast() {
     assert!(app.toasts.find(|text| text == clipboard::RESTORE_FAILED).is_some());
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn send_waits_for_placeholders_and_does_not_send_past_a_failed_picture() {
     for succeeds in [false, true] {
@@ -372,6 +388,8 @@ fn placeholders_keep_paste_order_count_toward_draft_space_and_can_be_removed() {
     assert_eq!(clipboard::draft_room(chat.chips.iter().filter_map(Chip::picture_bytes)), Ok(limit - 2));
 }
 
+// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
+#[cfg(windows)]
 #[test]
 fn prefetch_and_marker_must_both_be_ready_and_a_changed_cli_line_vetoes_the_next_picture() {
     for change_line in [false, true] {
