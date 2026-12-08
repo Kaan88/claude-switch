@@ -6,6 +6,11 @@ pub fn text_input(st: &mut AppState, text: &str) {
         st.dialog = Some(Dialog::NewSession(picker));
         return;
     }
+    if let Some(Dialog::Import(mut d)) = st.dialog.take_if(|d| matches!(d, Dialog::Import(_))) {
+        d.text_input(st, text);
+        st.dialog = Some(Dialog::Import(d));
+        return;
+    }
     if let Some(Dialog::Session(mut panel)) = st.dialog.take_if(|d| matches!(d, Dialog::Session(_))) {
         panel.text_input(st, text);
         st.dialog = Some(Dialog::Session(panel));
@@ -29,6 +34,7 @@ pub fn wheel(st: &mut AppState, x: f32, y: f32, dy: f32) {
         Some(Dialog::Session(panel)) => panel.wheel(dy),
         Some(Dialog::Compact(compact)) => compact.wheel(dy),
         Some(Dialog::NewSession(picker)) => picker.wheel(dy),
+        Some(Dialog::Import(d)) => d.wheel(dy),
         Some(Dialog::Confirm { .. }) => st.confirm_scroll = (st.confirm_scroll - dy).max(0.0),
         _ => {}
     }

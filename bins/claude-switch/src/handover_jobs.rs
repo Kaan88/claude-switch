@@ -226,7 +226,10 @@ impl AppState {
         if !self.nothing_over() || self.usage.popup.open || self.quit || self.handover_held(now).is_some() {
             return false;
         }
-        let Some(i) = self.compact.jobs.list.iter().position(|j| j.state == State::Finished) else { return false };
+        // Else the next imported session's Hand over dialog (`import_dialog`).
+        let Some(i) = self.compact.jobs.list.iter().position(|j| j.state == State::Finished) else {
+            return self.open_next_import();
+        };
         let job = self.compact.jobs.list.remove(i);
         self.show_review(job.dialog, Some(now));
         true

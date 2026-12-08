@@ -208,6 +208,8 @@ pub enum Dialog {
     Archive(Box<crate::archive::ArchiveDialog>),
     ArchiveReport(crate::archive_report::Report),
     Compact(Box<crate::compact_dialog::Compact>),
+    /// "Import sessions…" (`import_dialog`).
+    Import(Box<crate::import_dialog::ImportDialog>),
     Session(Box<Panel>),
     Settings(Box<settings::Settings>),
     About,
@@ -549,6 +551,7 @@ pub fn draw_with(
         Dialog::Archive(archive) => archive.draw(&mut d, p, window),
         Dialog::ArchiveReport(report) => report.draw(&mut d, p, window),
         Dialog::Compact(dialog) => dialog.draw(&mut d, p, w, h),
+        Dialog::Import(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Session(panel) => panel.draw(&mut d, p, window),
         Dialog::Settings(_) => {}
         Dialog::Welcome(welcome) => welcome.draw((&st.config, &st.statuses), &mut d, p, w, h),
@@ -876,6 +879,13 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         }
         Dialog::FolderOpen(editor) => editor.click(st, id),
         Dialog::Archive(archive) => archive.click(st, id),
+        Dialog::Import(mut d) => {
+            if d.click(st, id) {
+                st.dialog = Some(Dialog::Import(d));
+            } else {
+                st.open_next_import();
+            }
+        }
         Dialog::ArchiveReport(report) => report.click(st, id),
         Dialog::Session(panel) => panel.click(st, now, id, false),
         Dialog::Compact(mut compact) => {
@@ -1104,6 +1114,12 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         }
         Dialog::FolderOpen(editor) => editor.key(k),
         Dialog::Archive(archive) => archive.key(st, k),
+        Dialog::Import(d) => {
+            if d.key(st, k, mods, text) {
+                st.dialog = Some(dialog);
+                return true;
+            }
+        }
         Dialog::Compact(compact) => {
             let action = compact.key(k, mods, text);
             st.dialog = Some(dialog);
