@@ -104,6 +104,13 @@ use crate::source::Source;
 use crate::state::AppState;
 
 fn main() {
+    // Before any thread starts: the folders a login shell would have put on the PATH (Finder
+    // and desktop-menu launches get a short one), so `claude` from the native installer is found.
+    #[cfg(not(windows))]
+    if let Some(path) = run::with_install_dirs(std::env::var_os("PATH").as_deref(), std::env::home_dir().as_deref()) {
+        // SAFETY: the first statement of `main`; no other thread exists yet to read the environment.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|a| a == "compact").is_some() {
         std::process::exit(compact_cli::entry(args));

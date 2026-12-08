@@ -200,6 +200,29 @@ fn native_on_path(program: &Path, path: &OsString) -> io::Result<PathBuf> {
     found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, not_native_text(program)))
 }
 
+/// `path` with the folders that installers put programs in added at its end, those that exist
+/// and are not on it yet: `~/.local/bin` (Claude Code's native installer), then on macOS
+/// Homebrew's `/opt/homebrew/bin` and `/usr/local/bin`. An app opened from the Finder or a
+/// desktop menu gets the system's short PATH, not the one the login shell sets up, so a
+/// `claude` a terminal finds would otherwise be missing. `None` when nothing is added.
+#[cfg(not(windows))]
+pub fn with_install_dirs(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let before = dirs.len();
+    let usual = home.map(|h| h.join(".local/bin")).into_iter().chain(
+        cfg!(target_os = "macos")
+            .then(|| [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
+            .into_iter()
+            .flatten(),
+    );
+    for dir in usual {
+        if dir.is_absolute() && dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    (dirs.len() > before).then(|| std::env::join_paths(dirs).ok()).flatten()
+}
+
 /// A regular file (through links) that may be started: on Unix, one with an execute bit.
 pub(crate) fn executable(path: &Path) -> bool {
     #[cfg(windows)]
@@ -230,6 +253,26 @@ fn not_native_text(program: &Path) -> &'static str {
 #[cfg(test)]
 mod not_native_tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_native_installers_folder_joins_a_short_path_at_its_end_once() {
+        let home = crate::testing::Scratch::created("cs-install-dirs");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let short = std::ffi::OsString::from("/usr/bin:/bin");
+        let longer = with_install_dirs(Some(&short), Some(&home)).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&longer).collect();
+        assert_eq!(&dirs[..2], [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        assert_eq!(dirs[2], bin);
+        assert_eq!(with_install_dirs(Some(&longer), Some(&home)), None, "nothing new to add");
+        // A home without the folder adds nothing for it.
+        let bare = crate::testing::Scratch::created("cs-install-dirs-bare");
+        assert!(
+            with_install_dirs(Some(&short), Some(&bare))
+                .is_none_or(|p| !std::env::split_paths(&p).any(|d| d.starts_with(&*bare)))
+        );
+    }
 
     #[test]
     fn only_claude_gets_the_install_text() {
