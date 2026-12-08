@@ -11,17 +11,23 @@ use objc2_image_io::{CGImageSource, kCGImagePropertyPixelHeight, kCGImagePropert
 
 use super::{MAX_PICTURE_BYTES, Taken, UNREADABLE, check_sides, too_large};
 
-/// A TIFF is read up to this size before it is turned into a PNG: a picture's PNG may be several
-/// times smaller than its TIFF, so the PNG's own limit is checked after.
-const MAX_TIFF_BYTES: usize = 4 * MAX_PICTURE_BYTES;
+/// A TIFF larger than this (192 MiB) is refused before ImageIO or AppKit look at it. The PNG's own
+/// limit is checked after the re-encode, as a picture's PNG may be several times smaller than its
+/// TIFF. Twice the picture limit holds, give or take its header, an uncompressed TIFF of the
+/// largest area [`check_sides`] lets through at 16 bits per channel (RGBA, 8 bytes a pixel); a
+/// larger one would have to be deeper still or carry several pages, and is not worth decoding.
+const MAX_TIFF_BYTES: usize = 2 * MAX_PICTURE_BYTES;
 
 /// The TIFF's first image's sides in pixels, read from its header by ImageIO without decoding any
 /// pixels. `None` when ImageIO finds no image or no sides. A side past `u32` reads as `u32::MAX`
 /// and a negative one as 0, so [`check_sides`] refuses both.
 fn tiff_sides(data: &NSData) -> Option<(u32, u32)> {
-    let bytes = CFData::from_bytes(&data.to_vec());
+    // NSData and CFData are toll-free bridged: the pasteboard's bytes are handed to ImageIO as they
+    // are, without a copy (a TIFF may be up to `MAX_TIFF_BYTES`).
+    let bytes: &CFData = data.as_ref();
     // SAFETY: `bytes` is a live CFData and no options is allowed; a source it cannot read is `None`.
-    let source = unsafe { CGImageSource::with_data(&bytes, None) }?;
+    // The source retains the data it reads.
+    let source = unsafe { CGImageSource::with_data(bytes, None) }?;
     // SAFETY: the source is live; index 0 is the first image, and a missing one is `None`.
     let properties = unsafe { source.properties_at_index(0, None) }?;
     let side = |key: &'static CFString| {
