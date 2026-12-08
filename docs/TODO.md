@@ -372,6 +372,11 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - **Raise Switch's toolkit pin** (2026-12-06, `feat/toolkit-adopt`): pinned to `010ac7e`;
   `$reviewedGit` and THIRD-PARTY-NOTICES updated; `updater::Guarded` adopted and the `.lck` added
   to the uninstall list. The rows taken are in `docs/toolkit-suggestions-2026-12.md`.
+  Raised again to `6aef65e` (2026-12-08): the window host's Linux shadow and rounded corners
+  (`host-shadow`, `client-margin`, the winit and softbuffer forks under `[patch.crates-io]`, both
+  added to `$reviewedGit`). Nothing deprecated since `010ac7e`; the new opt-ins (settings
+  `category_pages` and footer actions, native context menus over web views, `glyph::SPEAKER`)
+  are not needed by Switch.
 
 - **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05; done on
   `feat/bg-shell-reap`): Settings > Claude Code > "Keep background commands running", on by default

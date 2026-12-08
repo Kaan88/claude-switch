@@ -437,12 +437,12 @@ dependencies = [
  "getrandom 0.4.3",
  "htmd",
  "libc",
- "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",
+ "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
  "mdshared-fetch",
- "mdshared-highlight 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",
+ "mdshared-highlight 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
  "mdshared-pty",
  "mdshared-term",
- "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",
+ "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
  "mdshared-ui",
  "mdview-core",
  "mdview-preview",
@@ -645,9 +645,8 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dpi"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+version = "0.1.1"
+source = "git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722"
 
 [[package]]
 name = "dtor"
@@ -1456,16 +1455,6 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
-dependencies = [
- "libc",
- "notify 9.0.0",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "mdshared-app"
-version = "0.1.0"
 source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779"
 dependencies = [
  "notify 8.2.1",
@@ -1473,9 +1462,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdshared-app"
+version = "0.1.0"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+dependencies = [
+ "libc",
+ "notify 9.0.0",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "mdshared-fetch"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
 dependencies = [
  "libc",
  "libloading 0.9.1",
@@ -1485,7 +1484,7 @@ dependencies = [
 [[package]]
 name = "mdshared-highlight"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779"
 dependencies = [
  "syntect",
 ]
@@ -1493,7 +1492,7 @@ dependencies = [
 [[package]]
 name = "mdshared-highlight"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
 dependencies = [
  "syntect",
 ]
@@ -1501,7 +1500,7 @@ dependencies = [
 [[package]]
 name = "mdshared-pty"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -1510,12 +1509,23 @@ dependencies = [
 [[package]]
 name = "mdshared-term"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
 
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779"
+dependencies = [
+ "parley",
+ "png",
+ "swash",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "mdshared-text"
+version = "0.1.0"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
 dependencies = [
  "parley",
  "png",
@@ -1527,27 +1537,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "mdshared-text"
-version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=48eb3cefb17f5025f3ac418f7a01b31b7a914779#48eb3cefb17f5025f3ac418f7a01b31b7a914779"
-dependencies = [
- "parley",
- "png",
- "swash",
- "zune-jpeg",
-]
-
-[[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
 dependencies = [
  "arboard",
  "block2 0.6.2",
  "icu_properties",
- "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",
+ "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
  "mdshared-term",
- "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a)",
+ "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -1564,6 +1563,7 @@ dependencies = [
  "windows",
  "windows-sys 0.59.0",
  "winit",
+ "x11rb",
  "zbus",
  "zeno",
 ]
@@ -2964,8 +2964,7 @@ dependencies = [
 [[package]]
 name = "softbuffer"
 version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aac18da81ebbf05109ab275b157c22a653bb3c12cf884450179942f81bcbf6c3"
+source = "git+https://github.com/Kaan88/softbuffer?rev=dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9#dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9"
 dependencies = [
  "as-raw-xcb-connection",
  "bytemuck",
@@ -3891,8 +3890,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
+source = "git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722"
 dependencies = [
  "ahash",
  "android-activity",

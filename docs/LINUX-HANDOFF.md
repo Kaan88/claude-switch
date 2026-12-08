@@ -30,6 +30,7 @@ Plan: [LINUX-PORT.md](LINUX-PORT.md) (scope, later, dropped, phases). Read it fi
 Seven branches, each reviewed by Opus before merging, are merged into `feat/linux-p0`. All tests pass (app 2051, core 671, stream 97, opencode 6), and fmt and clippy `-D warnings` are clean on Linux and the Windows GNU target.
 
 - **P1:** running sessions, worker cancel, config lock and tab processes from `/proc`; the handover channel on a Unix socket in a private runtime folder (lock file decides the owning window; peer uid checked); usage over ureq + rustls.
+- **Window shadow and corners** (toolkit pin `6aef65e`): the window host draws them (`host-shadow`, `client-margin`, and the winit and softbuffer forks under the root `[patch.crates-io]`). On Wayland the shadow is a client-drawn margin with rounded corners, on KDE too; on X11 the window stays opaque and square unless `MD_SHADOW=client`. Maximized, tiled and fullscreen windows are square with no margin. `MDSHARED_NO_SHADOW=1` or `MD_SHADOW=none` turns it off; `MDSHARED_SHADOW_LOG=1` prints the route taken. Switch has no shadow or corner code of its own; it saves no window place on Wayland (no position is given there), so the margin never enters a saved size.
 - **P2:** tray (StatusNotifierItem) and notices through the toolkit's `notify`; pictures from the Wayland clipboard in Chat; plain window look (Backdrop rows hidden); single instance and preview needed nothing.
 - **P3:** `tools/package-appimage.sh`; CI's linux job runs every test and uploads the AppImage; self-update through the toolkit's AppImage updater.
 - **First Wayland run:** starts clean, screens right at 100–200 %; welcome screen, demo home and three xkb key bugs fixed. Screens: `CS_PLATFORM_SHOTS=<dir> cargo test -p claude-switch -- --ignored platform_screenshots`.
@@ -42,7 +43,7 @@ Seven branches, each reviewed by Opus before merging, are merged into `feat/linu
 - A failed background handover with no window open is only printed to stderr.
 - Terminal picture paste needs `wl-clipboard`.
 - Terminal tabs don't show IME preedit; New session still shows a greyed "Desktop"; `workers_tab.rs` demo uses `C:\Users\demo`; no SIGTERM handler.
-- Toolkit: square corners and no shadow (the window host never attaches `shadow::Shadow`; being built in the toolkit, then Switch bumps the rev and turns on `client-margin` with the winit/softbuffer patches); `⏺` as colour emoji; combining accents dropped; no Insert key; Ctrl+letter on non-Latin layouts; `desktop_entry::ensure` trusts an inherited `$APPIMAGE`.
+- Toolkit: `⏺` as colour emoji; combining accents dropped; no Insert key; Ctrl+letter on non-Latin layouts; `desktop_entry::ensure` trusts an inherited `$APPIMAGE`.
 - Not run live: a real handover, two real windows, usage with a valid login, picture paste, the tray menu.
 
 ## Workers on Linux (claude-workers, 2026-12-08)
