@@ -38,6 +38,9 @@ pub enum FieldId {
     SessionTopic,
     /// The handover dialog's new session name.
     CompactName,
+    /// The Import sessions dialog's first and second box.
+    ImportA,
+    ImportB,
     /// The answer field of Chat's question or permission card.
     Question,
     /// A text row of the Settings form, by its setting id.
@@ -188,6 +191,10 @@ impl AppState {
             (Some(Dialog::Name { .. }), Target::Dialog(dialogs::FIELD)) => Some(FieldId::Name),
             (Some(Dialog::NewSession(_)), Target::Dialog(dialogs::FIELD)) => Some(FieldId::NewSession),
             (Some(Dialog::Session(panel)), Target::Dialog(id)) => panel.field_of(id),
+            (Some(Dialog::Import(_)), Target::Dialog(crate::import_dialog::FIELD_A)) => Some(FieldId::ImportA),
+            (Some(Dialog::Import(d)), Target::Dialog(crate::import_dialog::FIELD_B)) if d.has_field(true) => {
+                Some(FieldId::ImportB)
+            }
             (Some(Dialog::Compact(compact)), Target::Dialog(crate::compact_dialog::NAME_FIELD))
                 if compact.name_editable() =>
             {
@@ -215,6 +222,10 @@ impl AppState {
                 let (field, hit) = compact.name_parts();
                 Some(f(field, hit))
             }
+            (FieldId::ImportA | FieldId::ImportB, Some(Dialog::Import(d))) => {
+                let (field, hit) = d.field_parts(id == FieldId::ImportB);
+                Some(f(field, hit))
+            }
             (FieldId::Question, None) => self.question_field_parts().map(|(field, hit)| f(field, hit)),
             _ => None,
         }
@@ -230,6 +241,7 @@ impl AppState {
                 panel.focus_topic(id == FieldId::SessionTopic);
             }
             (FieldId::CompactName, Some(Dialog::Compact(compact))) => compact.focus_name(),
+            (FieldId::ImportA | FieldId::ImportB, Some(Dialog::Import(d))) => d.focus_field(id == FieldId::ImportB),
             (FieldId::Question, None) => self.focus_question_field(),
             _ => {} // The Settings form focuses its own rows.
         }
@@ -240,10 +252,15 @@ impl AppState {
         match id {
             FieldId::Search => self.after_search(),
             FieldId::TermFind => self.find_edited(),
-            FieldId::NewSession | FieldId::SessionName | FieldId::SessionTopic => {
+            FieldId::NewSession
+            | FieldId::SessionName
+            | FieldId::SessionTopic
+            | FieldId::ImportA
+            | FieldId::ImportB => {
                 let Some(mut dialog) = self.dialog.take() else { return };
                 match &mut dialog {
                     Dialog::NewSession(picker) => picker.edited(self),
+                    Dialog::Import(d) => d.edited(self),
                     Dialog::Session(panel) => panel.edited(self),
                     _ => {}
                 }
@@ -398,6 +415,7 @@ impl AppState {
             Some(Dialog::NewSession(picker)) => picker.folder_focused().then_some(FieldId::NewSession),
             Some(Dialog::Session(panel)) => panel.focused_field(),
             Some(Dialog::Compact(compact)) => compact.name_has_keys().then_some(FieldId::CompactName),
+            Some(Dialog::Import(d)) => d.focused_field().map(|b| if b { FieldId::ImportB } else { FieldId::ImportA }),
             Some(_) => None,
             None if self.palette.is_some() || self.menu.is_some() => None,
             None if self.find_focused() => Some(FieldId::TermFind),

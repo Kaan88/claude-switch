@@ -567,6 +567,7 @@ impl AppState {
             }
             Msg::FolderPicked(folder) => {
                 self.new_session_folder_picked(&folder);
+                self.import_folder_picked(&folder);
                 cx.request_redraw_all();
             }
             Msg::SessionFolderPicked(id, folder, then) => {
