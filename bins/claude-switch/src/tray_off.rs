@@ -55,6 +55,10 @@ pub fn flash(window: &Window) {
     window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
 }
 
+pub fn flash_signals(_window: &Window) -> bool {
+    true
+}
+
 pub fn hide(window: &Window) -> bool {
     window.set_visible(false);
     true

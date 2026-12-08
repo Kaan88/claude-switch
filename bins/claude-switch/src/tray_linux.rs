@@ -15,8 +15,10 @@
 //!   events above.
 //! - A Wayland window cannot be hidden (winit's `set_visible` does nothing there), so closing to
 //!   the tray minimizes it instead ([`hide`]). Nor can the app bring it back (winit's
-//!   `focus_window` is empty there and un-minimizing is ignored): [`show`] asks for attention,
-//!   which marks its taskbar entry.
+//!   `focus_window` is empty there and un-minimizing is ignored): [`show`], run on the person's
+//!   click, asks the compositor to activate it. [`flash`] does nothing there (its request would
+//!   be the same activation, unasked), so a notice for a window not in front goes to the
+//!   notification server instead ([`flash_signals`]).
 //!
 //! Not yet (toolkit roadmap W12, W10): the icon is not put back when the panel's watcher
 //! restarts, and the XDG activation token the panel and the notification server hand over is not
@@ -308,13 +310,18 @@ fn inside(polygon: &[(f32, f32)], x: f32, y: f32) -> bool {
 
 /// Marks the window as wanting attention without bringing it forward: an X11 urgency hint, a
 /// bounce of the Dock icon on macOS. Nothing on Wayland, where winit's request is an
-/// xdg-activation of the window, which a compositor such as KWin grants by focusing it; the
-/// notice shown with it says the same there.
+/// xdg-activation of the window, which a compositor such as KWin grants by focusing it: an
+/// unsolicited notice must never ask for that. [`flash_signals`] says which; where it is false,
+/// callers say it with a tray notice instead.
 pub fn flash(window: &Window) {
-    if is_wayland(window) {
-        return;
+    if flash_signals(window) {
+        request_attention(window);
     }
-    request_attention(window);
+}
+
+/// Whether [`flash`] shows anything: false on Wayland, where it does nothing.
+pub fn flash_signals(window: &Window) -> bool {
+    !is_wayland(window)
 }
 
 fn request_attention(window: &Window) {

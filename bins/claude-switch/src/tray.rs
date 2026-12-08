@@ -374,6 +374,11 @@ pub fn flash(window: &Window) {
     }
 }
 
+/// Whether [`flash`] shows anything: the taskbar button always flashes on Windows.
+pub fn flash_signals(_window: &Window) -> bool {
+    true
+}
+
 /// Takes the window off the screen for close to tray; true when it is hidden.
 pub fn hide(window: &Window) -> bool {
     window.set_visible(false);
