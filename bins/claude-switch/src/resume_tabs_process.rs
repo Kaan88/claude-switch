@@ -261,7 +261,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let tree = loop {
             let tree = Processes::current().tree(root, started);
-            if tree.len() >= 2 {
+            // The shell forks and then execs `sleep`: wait until the child is `sleep`, not the
+            // shell's own copy between the two (seen on macOS).
+            let all = Processes::current();
+            if tree.len() >= 2 && all.read() && all.describe(tree[1]).is_some_and(|(_, image)| image == "sleep") {
                 break tree;
             }
             assert!(Instant::now() < deadline, "sleep did not start under sh");

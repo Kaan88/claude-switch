@@ -355,6 +355,10 @@ mod tests {
         assert_eq!(k(KeyName::Char('c'), CTRL, Some("\u{3}")), send(b"\x03"));
         assert_eq!(k(KeyName::Char('k'), CTRL, None), send(b"\x0b"), "Ctrl+K is the program's");
         assert_eq!(k(KeyName::Char('d'), CTRL, Some("\u{4}")), send(b"\x04"));
+        if MAC {
+            // Option types its text and Control+Option is the window's: see the macOS test below.
+            return;
+        }
         assert_eq!(k(KeyName::Char('b'), ALT, Some("b")), send(b"\x1bb"));
         assert_eq!(k(KeyName::Char('x'), ALTGR, None), send(b"\x1b\x18"));
         if cfg!(windows) {
