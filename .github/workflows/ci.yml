@@ -61,12 +61,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the system libraries
-        # Fontconfig is linked (parley's font list); Wayland, X11 and xkbcommon are opened at run
+        # Fontconfig and Xlib-xcb are linked; Wayland and xkbcommon are opened at run
         # time, their headers are here for the crates that look for them when built.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
-            libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev
       - name: Set up Rust stable
         run: |
           rustup toolchain install stable --profile minimal --component clippy
