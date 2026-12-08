@@ -6,11 +6,14 @@
 use super::*;
 use claude_switch_core::usage::read_token;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use ureq::Agent;
 use ureq::http::HeaderValue;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
@@ -46,14 +49,93 @@ fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Set once the caller has given up (usage turned off, deadline passed). The worker thread may
+/// still be resolving, connecting or in the TLS handshake; it must not write the request then.
+#[derive(Debug, Clone, Default)]
+struct Abandoned(Arc<AtomicBool>);
+
+impl Abandoned {
+    fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Raises the flag when `request` returns, by any path.
+struct Abandon(Abandoned);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn cancelled() -> ureq::Error {
+    ureq::Error::Io(std::io::Error::other("usage request abandoned"))
+}
+
+/// The last link of the connector chain, above TLS: every byte of the request goes through
+/// [`Gated::transmit_output`], which refuses once the caller has given up. As with WinHTTP, a
+/// request already written cannot be unsent.
+#[derive(Debug)]
+struct Gate(Abandoned);
+
+impl Connector<Box<dyn Transport>> for Gate {
+    type Out = Gated;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<Box<dyn Transport>>,
+    ) -> Result<Option<Gated>, ureq::Error> {
+        if self.0.is_set() {
+            return Err(cancelled());
+        }
+        Ok(chained.map(|inner| Gated { inner, abandoned: self.0.clone() }))
+    }
+}
+
+#[derive(Debug)]
+struct Gated {
+    inner: Box<dyn Transport>,
+    abandoned: Abandoned,
+}
+
+impl Transport for Gated {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.abandoned.is_set() {
+            return Err(cancelled());
+        }
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        if self.abandoned.is_set() {
+            return Err(cancelled());
+        }
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.abandoned.is_set() && self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
 /// One agent per request, so nothing (connections, TLS sessions) outlives it.
-fn agent(secure: bool, timeout: Duration) -> Agent {
+fn agent(secure: bool, timeout: Duration, abandoned: Abandoned) -> Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(RootCerts::PlatformVerifier)
         .unversioned_rustls_crypto_provider(crypto())
         .build();
-    Agent::config_builder()
+    let config = Agent::config_builder()
         .tls_config(tls)
         .https_only(secure)
         .proxy(None)
@@ -66,8 +148,8 @@ fn agent(secure: bool, timeout: Duration) -> Agent {
         .timeout_global(Some(timeout))
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
-        .build()
-        .new_agent()
+        .build();
+    Agent::with_parts(config, DefaultConnector::new().chain(Gate(abandoned)), DefaultResolver::default())
 }
 
 /// Runs on its own thread so the caller can give up when usage is turned off or the deadline
@@ -129,12 +211,14 @@ fn request<T>(
     }
     let url = endpoint.url.to_owned();
     let (tx, rx) = mpsc::sync_channel(1);
+    let abandoned = Abandoned::default();
+    let _abandon = Abandon(abandoned.clone());
     {
         let _permit = permit()?;
         let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
         let Some(left) = left.filter(|_| enabled()) else { return Err(Error::SettingsUnavailable) };
         token.bearer(token_clock())?;
-        let agent = agent(endpoint.secure, left);
+        let agent = agent(endpoint.secure, left, abandoned);
         std::thread::Builder::new()
             .name("usage-fetch".into())
             .spawn(move || {

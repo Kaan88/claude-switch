@@ -103,7 +103,7 @@ fn untouched(listener: &TcpListener) {
 fn the_agent_has_no_proxy_no_redirects_and_https_only_in_production() {
     let prod = production_endpoint();
     assert_eq!((prod.url, prod.secure), ("https://api.anthropic.com/api/oauth/usage", true));
-    let agent = agent(prod.secure, TIMEOUT);
+    let agent = agent(prod.secure, TIMEOUT, Abandoned::default());
     let config = agent.config();
     assert!(config.proxy().is_none());
     assert_eq!(config.max_redirects(), 0);
@@ -335,4 +335,32 @@ fn turning_usage_off_abandons_a_pending_request() {
     assert_eq!(request(&dir.0, endpoint, TIMEOUT, enabled, reading, None, now_ms), Err(Error::Network));
     assert!(started.elapsed() < Duration::from_millis(1000));
     job.join().unwrap();
+}
+
+#[test]
+fn an_abandoned_request_writes_nothing_after_it_connects() {
+    let sock = listener();
+    let url = base(&sock);
+    let job = thread::spawn(move || {
+        let mut stream = accept(&sock);
+        let mut seen = Vec::new();
+        let _ = stream.read_to_end(&mut seen);
+        seen
+    });
+    let abandoned = Abandoned::default();
+    drop(Abandon(abandoned.clone()));
+    let mut header = HeaderValue::from_static("Bearer synthetic-loopback-token");
+    header.set_sensitive(true);
+    assert_eq!(send(agent(false, TIMEOUT, abandoned), &url, header), Err(Error::Network));
+    assert!(job.join().unwrap().is_empty());
+}
+
+#[test]
+fn a_request_given_up_on_raises_the_flag_for_its_worker() {
+    let abandoned = Abandoned::default();
+    {
+        let _abandon = Abandon(abandoned.clone());
+        assert!(!abandoned.is_set());
+    }
+    assert!(abandoned.is_set());
 }
