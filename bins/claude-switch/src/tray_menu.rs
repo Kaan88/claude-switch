@@ -50,9 +50,10 @@ pub fn entries(tabs: impl IntoIterator<Item = (u64, String)>) -> Vec<(Choice, St
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const TAB_BASE: u32 = 16;
 
-/// The id an item has in the Linux menu. It names the item, not its row, so a choice made in a
-/// menu the panel drew before the list changed still means what was clicked (a tab closed
-/// meanwhile is simply not found). `None` for a tab whose id does not fit.
+/// The id an item has in the Linux menu: it names the item, not its row, so the app reads a
+/// choice by what it is. (The panel itself sees the toolkit's row numbers, which a change of the
+/// menu renumbers; `tray_linux.rs` keeps the app's own items in rows that do not move.) `None`
+/// for a tab whose id does not fit.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn id(choice: Choice) -> Option<u32> {
     match choice {
@@ -112,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn ids_name_items_not_rows() {
+    fn ids_name_items_not_their_place_in_the_list() {
         // The same tab keeps its id when a tab before it closes.
         let before = entries([(2, "a".to_owned()), (5, "b".to_owned())]);
         let after = entries([(5, "b".to_owned())]);

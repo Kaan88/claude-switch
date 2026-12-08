@@ -4,17 +4,23 @@
 //! app's call sites do not change; what differs:
 //!
 //! - The menu is the panel's own, drawn from a copy kept current ([`Tray::set_menu`]); a choice
-//!   comes back as [`Event::Chosen`], not from a menu the app opens.
+//!   comes back as [`Event::Chosen`], not from a menu the app opens. The app's own items come
+//!   first there: the toolkit numbers the panel's rows afresh with every change and reads a click
+//!   against the menu it holds then, so a click in a menu drawn just before a session ended would
+//!   land on the row below. With New session, Open window and Quit on top, their rows never move,
+//!   and a late click on a session row at worst shows another session.
 //! - Notices do not need the icon, and the notification server queues them: there is no balloon
 //!   to wait for. A click on one comes back as [`Event::NoticeClicked`] with its tab.
 //! - Everything the bus says arrives as [`Event::Pending`]; [`Tray::events`] turns it into the
 //!   events above.
 //! - A Wayland window cannot be hidden (winit's `set_visible` does nothing there), so closing to
-//!   the tray minimizes it instead ([`hide`]).
+//!   the tray minimizes it instead ([`hide`]). Nor can the app bring it back (winit's
+//!   `focus_window` is empty there and un-minimizing is ignored): [`show`] asks for attention,
+//!   which marks its taskbar entry.
 //!
-//! Not yet (toolkit roadmap): the icon is not put back when the panel's watcher restarts, and the
-//! XDG activation token the panel and the notification server hand over is not passed on, so
-//! bringing the window forward from a click is up to the compositor.
+//! Not yet (toolkit roadmap W12, W10): the icon is not put back when the panel's watcher
+//! restarts, and the XDG activation token the panel and the notification server hand over is not
+//! passed on, which is what bringing the window forward on Wayland needs.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -31,7 +37,8 @@ use crate::tray_menu::{self, Choice};
 const NAME: &str = "Claude Switch";
 /// The desktop file's name, which the notification server takes the icon and settings from.
 const APP_ID: &str = "claude-switch";
-/// How long a failed try to put the icon in the tray is not repeated, unless the app insists.
+/// How long a failed try to put the icon in the tray, or to reach the notification server, is
+/// not repeated. Each try is bus calls on the UI thread, of up to five seconds each.
 const RETRY: Duration = Duration::from_secs(60);
 /// Click targets kept for notices shown. A notice that times out says nothing, so the oldest go.
 const KEPT: usize = 32;
@@ -48,6 +55,8 @@ pub struct Tray {
     menu: Vec<(Choice, String)>,
     /// When putting the icon in the tray last failed.
     failed_at: Option<Instant>,
+    /// When reaching the notification server last failed.
+    notifier_failed_at: Option<Instant>,
     /// The notices shown and what a click on each shows, oldest first.
     notices: VecDeque<(notify::Id, Option<u64>)>,
     /// The usage notice shown, which the app may take back.
@@ -59,18 +68,30 @@ impl Tray {
         if self.send.is_some() {
             return;
         }
-        let send: Send = Arc::new(send);
-        let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
-        let wake = send.clone();
-        self.notifier = Notifier::new(&identity, move || wake(Event::Pending)).ok();
-        self.send = Some(send);
+        self.send = Some(Arc::new(send));
+        self.reach_notifier();
+    }
+
+    /// The notification server, reached again once a while has passed since the last failure (a
+    /// server that starts after the app at login).
+    fn reach_notifier(&mut self) -> Option<&mut Notifier> {
+        if self.notifier.is_none() && self.notifier_failed_at.is_none_or(|at| at.elapsed() >= RETRY) {
+            let wake = self.send.clone()?;
+            let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
+            self.notifier = Notifier::new(&identity, move || wake(Event::Pending)).ok();
+            self.notifier_failed_at = self.notifier.is_none().then(Instant::now);
+        }
+        self.notifier.as_mut()
     }
 
     pub fn enabled(&self) -> bool {
         self.icon.as_ref().is_some_and(sni::Tray::is_shown)
     }
 
-    pub fn sync(&mut self, enabled: bool, tip: String, force: bool) {
+    /// `force` changes nothing here: the menu is the panel's and the tooltip is sent on change, and
+    /// a failed try is not repeated before [`RETRY`] even when closing asks (a watcher that hangs
+    /// would freeze every click on the close button).
+    pub fn sync(&mut self, enabled: bool, tip: String, _force: bool) {
         let Some(send) = &self.send else { return };
         if !enabled {
             // Dropping it takes the icon away.
@@ -81,7 +102,7 @@ impl Tray {
             return;
         }
         if self.icon.is_none() {
-            if !force && self.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
+            if self.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
                 return;
             }
             let wake = send.clone();
@@ -159,7 +180,7 @@ impl Tray {
 
     /// Shows a notice; a click on it shows `tab`. False when there is no notification server.
     pub fn notice(&mut self, title: &str, text: &str, tab: Option<u64>) -> bool {
-        let Some(notifier) = &mut self.notifier else { return false };
+        let Some(notifier) = self.reach_notifier() else { return false };
         let notification = Notification { silent: true, ..Notification::new(title, text) };
         let Ok(id) = notifier.show(&notification) else { return false };
         self.remember(id, tab);
@@ -168,7 +189,7 @@ impl Tray {
 
     /// A usage warning: a newer one replaces the one shown, and `discard_usage_notices` takes it back.
     pub fn usage_notice(&mut self, title: &str, text: &str) -> bool {
-        let Some(notifier) = &mut self.notifier else { return false };
+        let Some(notifier) = self.reach_notifier() else { return false };
         let notification = Notification { silent: true, tag: Some("usage".into()), ..Notification::new(title, text) };
         let Ok(id) = notifier.show(&notification) else { return false };
         if let Some(old) = self.usage.replace(id) {
@@ -204,17 +225,18 @@ impl Tray {
     }
 }
 
-/// The menu as the panel gets it: labels with `&` kept as text, a line above the app's own items.
+/// The menu as the panel gets it: the app's own items first (their rows never move, see the
+/// module's doc), a line, then the sessions; labels with `&` kept as text.
 fn menu_items(entries: &[(Choice, String)]) -> Vec<Item<u32>> {
-    let mut items = Vec::new();
-    for (i, (choice, label)) in entries.iter().enumerate() {
-        let Some(id) = tray_menu::id(*choice) else { continue };
-        let mut item = Item::new(id, escape_access(label));
-        let first_own = !matches!(choice, Choice::Tab(_)) && i > 0 && matches!(entries[i - 1].0, Choice::Tab(_));
-        if first_own {
-            item = item.sep();
-        }
-        items.push(item);
+    let is_tab = |c: &Choice| matches!(c, Choice::Tab(_));
+    let own = entries.iter().filter(|(c, _)| !is_tab(c));
+    let tabs = entries.iter().filter(|(c, _)| is_tab(c));
+    let mut items =
+        own.filter_map(|(c, label)| Some(Item::new(tray_menu::id(*c)?, escape_access(label)))).collect::<Vec<_>>();
+    let own_count = items.len();
+    items.extend(tabs.filter_map(|(c, label)| Some(Item::new(tray_menu::id(*c)?, escape_access(label)))));
+    if let Some(first_tab) = items.get_mut(own_count).filter(|_| own_count > 0) {
+        first_tab.separator_before = true;
     }
     items
 }
@@ -231,8 +253,7 @@ pub fn flash(window: &Window) {
 /// Takes the window off the screen for close to tray; true when it is hidden, false when it
 /// could only be minimized (Wayland, where a window cannot be hidden).
 pub fn hide(window: &Window) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))) {
+    if is_wayland(window) {
         window.set_minimized(true);
         return false;
     }
@@ -240,7 +261,17 @@ pub fn hide(window: &Window) -> bool {
     true
 }
 
+fn is_wayland(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+}
+
 pub fn show(window: &Window) {
+    if is_wayland(window) {
+        // The app cannot raise or un-minimize its window there; its taskbar entry asks instead.
+        flash(window);
+        return;
+    }
     window.set_visible(true);
     if window.is_minimized() == Some(true) {
         window.set_minimized(false);
@@ -263,14 +294,37 @@ mod tests {
         assert_eq!(
             labels(&items),
             [
-                (tray_menu::id(Choice::Tab(4)).unwrap(), "Fix && ship".to_owned(), false),
-                (1, "New session".to_owned(), true),
+                (1, "New session".to_owned(), false),
                 (2, "Open window".to_owned(), false),
                 (3, "Quit".to_owned(), false),
+                (tray_menu::id(Choice::Tab(4)).unwrap(), "Fix && ship".to_owned(), true),
             ]
         );
-        let parsed = mdshared_ui::menu::parse_access(&items[0].label);
+        let parsed = mdshared_ui::menu::parse_access(&items[3].label);
         assert_eq!(parsed.text, "Fix & ship");
+    }
+
+    /// The toolkit reads a click by its row in the menu it holds when the click comes; rows that
+    /// did not move mean the same item in a menu the panel drew before a change.
+    #[test]
+    fn the_apps_own_rows_do_not_move_when_sessions_come_and_go() {
+        let rows = |tabs: Vec<(u64, String)>| {
+            let items = menu_items(&tray_menu::entries(tabs));
+            // The toolkit's rows: one per item, plus one for each line.
+            let mut rows = Vec::new();
+            for item in items {
+                if item.separator_before {
+                    rows.push(None);
+                }
+                rows.push(Some(item.id));
+            }
+            rows
+        };
+        let none = rows(vec![]);
+        let two = rows(vec![(2, "a".into()), (5, "b".into())]);
+        let one = rows(vec![(5, "b".into())]);
+        assert_eq!(&two[..3], &none[..], "New session, Open window and Quit keep rows 1-3");
+        assert_eq!(&one[..3], &none[..]);
     }
 
     #[test]
@@ -285,7 +339,7 @@ mod tests {
         let items = menu_items(&tray_menu::entries([(u64::MAX, "huge".to_owned()), (3, "ok".to_owned())]));
         assert_eq!(
             items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["ok", "New session", "Open window", "Quit"]
+            ["New session", "Open window", "Quit", "ok"]
         );
     }
 
@@ -296,9 +350,34 @@ mod tests {
     }
 
     #[test]
-    fn without_a_bus_nothing_is_shown_and_nothing_is_retried_each_tick() {
+    fn a_failed_try_is_not_repeated_before_its_time_even_when_closing_asks() {
+        let now = Instant::now();
+        let mut tray = Tray {
+            send: Some(Arc::new(|_| {})),
+            failed_at: Some(now),
+            notifier_failed_at: Some(now),
+            ..Tray::default()
+        };
+        // Both just failed: neither the icon nor the server is asked again (no bus is touched,
+        // or this would put an icon in the tray), not even by a forced sync.
+        tray.sync(true, "tip".into(), true);
+        assert_eq!(tray.failed_at, Some(now), "not tried again");
+        assert!(tray.reach_notifier().is_none());
+        assert_eq!(tray.notifier_failed_at, Some(now), "not tried again");
+        assert!(!tray.enabled());
+        assert!(!tray.notice("t", "x", Some(1)));
+        assert!(!tray.usage_notice("Usage", "x"));
+        tray.set_menu(tray_menu::entries([]));
+        assert!(tray.menu.is_empty(), "no icon, so no copy of a menu it never got");
+        assert!(tray.events().is_empty());
+        // Turned off, the icon's failure is forgotten, so turning it on tries at once.
+        tray.sync(false, String::new(), false);
+        assert_eq!(tray.failed_at, None);
+    }
+
+    #[test]
+    fn not_attached_nothing_is_tried() {
         let mut tray = Tray::default();
-        // Not attached: no icon, no notices, and no work.
         tray.sync(true, "tip".into(), true);
         assert!(!tray.enabled());
         assert!(!tray.notice("t", "x", Some(1)));
@@ -347,8 +426,8 @@ mod tests {
         assert!(tip.contains("Claude Switch - test"), "{tip}");
         let layout =
             busctl(&["call", "--", &name, "/MenuBar", "com.canonical.dbusmenu", "GetLayout", "iias", "0", "-1", "0"]);
-        // The panel's rows have ids of their own (the tab is row 1, the line row 2); the tray
-        // turns a row back into the item's id.
+        // The panel's rows have ids of their own (New session, Open window and Quit are rows
+        // 1-3, the line row 4, the tab row 5); the toolkit turns a row back into the item's id.
         for label in ["\"Fix & ship\"", "\"separator\"", "\"New session\"", "\"Open window\"", "\"Quit\""] {
             assert!(layout.contains(label), "{label} in {layout}");
         }
@@ -361,7 +440,7 @@ mod tests {
             "com.canonical.dbusmenu",
             "Event",
             "isvu",
-            "1",
+            "5",
             "clicked",
             "s",
             "",

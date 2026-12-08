@@ -549,7 +549,17 @@ mod tests {
             [Choice::Tab(named), Choice::NewSession, Choice::OpenWindow, Choice::Quit]
         );
         assert_eq!(menu[0].1, "Release & docs", "the name the tab is shown by");
-        assert!(!menu.iter().any(|(c, _)| *c == Choice::Tab(plain)), "a tab with no running session is not offered");
+        assert!(
+            !menu.iter().any(|(c, _)| *c == Choice::Tab(plain)),
+            "in the demo, a tab with no session is not offered"
+        );
+        // Outside the demo a tab is offered only while its program runs in a pane: these were
+        // never started.
+        st.notifications.demo = false;
+        assert_eq!(
+            st.tray_menu().iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [Choice::NewSession, Choice::OpenWindow, Choice::Quit]
+        );
     }
 
     #[test]
