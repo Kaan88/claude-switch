@@ -56,9 +56,12 @@ for tool in cargo pwsh appimagetool mksquashfs sha256sum; do
 done
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root"
-out="$(realpath -m "${out:-$root/dist}")"
+# Paths given on the command line are the caller's, read before moving to the repository.
+[ -z "$out" ] || out="$(realpath -m "$out")"
+[ -z "$runtime" ] || runtime="$(realpath -m "$runtime")"
 target_dir="$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")"
+cd "$root"
+out="${out:-$root/dist}"
 
 version="$(awk '/^\[workspace\.package\]/{p=1;next} /^\[/{p=0} p&&/^version[ ]*=/{gsub(/[" ]/,"",$3);print $3;exit}' Cargo.toml)"
 [ -n "$version" ] || { echo "package-appimage.sh: cannot read the version from Cargo.toml." >&2; exit 1; }
@@ -113,6 +116,9 @@ if [ -z "$runtime" ]; then
         mkdir -p "$cache"
         curl -fsSL -o "$runtime.part" \
             "https://github.com/AppImage/type2-runtime/releases/download/$runtime_tag/runtime-x86_64"
+        # Kept only once it matches, so a bad download is fetched again next time.
+        echo "$runtime_sha256  $runtime.part" | sha256sum -c --quiet - \
+            || { rm -f "$runtime.part"; echo "package-appimage.sh: the downloaded runtime does not match its pin." >&2; exit 1; }
         mv "$runtime.part" "$runtime"
     fi
 fi

@@ -15,12 +15,12 @@ use crate::state::AppState;
 
 const FILE: &str = "claude-switch-update.txt";
 /// The installed executable on Windows.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_arch = "x86_64")))]
 const EXE: &str = "claude-switch.exe";
 /// The release asset this platform updates from: the executable on Windows, on Linux the AppImage
 /// `tools/package-appimage.sh` packs (the toolkit replaces the running `$APPIMAGE` with it).
 #[cfg(not(target_os = "linux"))]
-const ASSET: &str = EXE;
+const ASSET: &str = "claude-switch.exe";
 #[cfg(target_os = "linux")]
 const ASSET: &str = "claude-switch-x86_64.AppImage";
 const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
@@ -116,7 +116,15 @@ impl Installation {
     /// Linux a release installation is an AppImage the toolkit verified as the one this process
     /// runs from, in a folder this account can write to; a bare binary is not one.
     fn identify() -> Result<Option<Self>, String> {
-        let Some(files) = updater::installed_files(&APP) else { return Ok(None) };
+        let Some(files) = updater::installed_files(&APP) else {
+            // An AppImage the toolkit would not update (a folder this account cannot write to,
+            // or a launch it cannot verify) says so instead of "not a release copy".
+            #[cfg(target_os = "linux")]
+            if mdshared_app::appimage::path().is_some() {
+                return Err(NOT_IN_PLACE.into());
+            }
+            return Ok(None);
+        };
         if !cfg!(any(windows, target_os = "linux")) {
             return Ok(None);
         }
@@ -145,8 +153,25 @@ const BUSY: &str = "Another Claude Switch is installing an update. Try again lat
 /// What an installation this account cannot lock (or write) needs.
 const INSTALLER: &str = "Run the Claude Switch installer to update this installation.";
 
+/// Why an AppImage cannot update in place (`Installation::identify`).
+#[cfg(target_os = "linux")]
+const NOT_IN_PLACE: &str =
+    "This AppImage cannot update itself: keep it in a folder you can write to and start it from there.";
+
 /// The words for a refused or failed install. `CHANGED` and `BUSY` are not failures of the version.
 fn install_error(error: InstallError) -> String {
+    // Outside Windows the toolkit says every refusal as `Failed`; its AppImage install's two that
+    // are no fault of the version (mdshared-app updater.rs at the pinned rev) read as on Windows.
+    #[cfg(target_os = "linux")]
+    let error = match error {
+        InstallError::Failed(why) if why == "the running AppImage no longer identifies this installation" => {
+            InstallError::InstallationChanged
+        }
+        InstallError::Failed(why) if why.starts_with("cannot lock the installed AppImage for updating") => {
+            InstallError::Busy
+        }
+        other => other,
+    };
     match error {
         InstallError::InstallationChanged => CHANGED.into(),
         InstallError::Busy => BUSY.into(),
@@ -246,6 +271,17 @@ fn record_major_minor(version: &Version) {
 
 #[cfg(not(windows))]
 fn record_version(_: &Files, _: &Version) {}
+
+/// The program to name in a command that may run after this process has ended (a hook in a
+/// settings file other tabs read): inside an AppImage the executable lives only while this
+/// process's image is mounted, so the verified AppImage itself; else this executable.
+pub(crate) fn lasting_program() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(files) = updater::installed_files(&APP) {
+        return Ok(files.app);
+    }
+    std::env::current_exe()
+}
 
 /// The command that starts the updated executable: the toolkit's restart, with the look the
 /// command line forced on this window (`--theme`) carried over.
@@ -1240,6 +1276,15 @@ mod linux_tests {
         assert!(look(manifest(EXE, exe)).is_err());
         let windows = include_str!("../../../tools/fixtures/claude-switch-update.txt");
         assert!(look(windows.into()).unwrap().is_none());
+    }
+
+    /// The AppImage install's refusals that are no fault of the version are not remembered.
+    #[test]
+    fn the_appimage_refusals_read_as_on_windows() {
+        let failed = |why: &str| install_error(InstallError::Failed(why.into()));
+        assert_eq!(failed("the running AppImage no longer identifies this installation"), CHANGED);
+        assert_eq!(failed("cannot lock the installed AppImage for updating: busy"), BUSY);
+        assert_eq!(failed("disk full"), "Could not install the update (disk full).");
     }
 
     /// A test binary is not an AppImage: no installation, and no reason to show for it.
