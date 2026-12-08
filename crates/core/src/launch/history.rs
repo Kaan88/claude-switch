@@ -45,8 +45,24 @@ impl Reservation {
 }
 
 pub fn reserve(roots: &Roots, config: &Config, id: &str, account: &str) -> Result<Reservation, Refusal> {
+    reserve_checked(roots, id, account, || crate::running::scan_explained(roots, config))
+}
+
+/// [`reserve`] for the window's thread: its running check never waits for a record being
+/// written ([`crate::running::scan_explained_now`]) but refuses as unverified, and the caller
+/// waits for it off that thread ([`crate::running::settle`]) before it tries again.
+pub fn reserve_now(roots: &Roots, config: &Config, id: &str, account: &str) -> Result<Reservation, Refusal> {
+    reserve_checked(roots, id, account, || crate::running::scan_explained_now(roots, config))
+}
+
+fn reserve_checked(
+    roots: &Roots,
+    id: &str,
+    account: &str,
+    scan: impl FnOnce() -> (Vec<crate::Running>, Option<String>),
+) -> Result<Reservation, Refusal> {
     reserve_with(roots, id, account, || {
-        let (running, gap) = crate::running::scan_explained(roots, config);
+        let (running, gap) = scan();
         if let Some(r) = crate::running::find(&running, id) {
             Err(Refusal::AlreadyRunning(r.clone()))
         } else if let Some(gap) = gap {

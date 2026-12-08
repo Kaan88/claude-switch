@@ -1550,6 +1550,12 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
         cwd: cwd.clone(),
     };
     app.running = vec![record(B, pid + 4)];
+    // Nothing is decided on a list read before the terminal ended, nor without one.
+    app.identify_tabs();
+    assert_eq!(app.tabs.get(tab).unwrap().lost, None);
+    // The running poll reads the list (`ActivityScan::processes`).
+    let read = |app: &mut AppState| app.restore.processes = Some(crate::resume_tabs::process::Snapshot::now());
+    read(&mut app);
     app.identify_tabs();
     let t = app.tabs.get(tab).unwrap();
     assert_eq!((t.lost, t.lost_told), (Some(pid), Some(false)));
@@ -1560,6 +1566,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
     // A process list that could not be read lets nothing go and identifies nothing.
     app.running = vec![record(B, pid + 4), record(A, pid)];
     crate::resume_tabs::process::SNAPSHOT_FAILS.with(|n| n.set(1));
+    read(&mut app);
     app.identify_tabs();
     let t = app.tabs.get(tab).unwrap();
     assert_eq!((t.lost, t.resume_id.as_deref()), (Some(pid), None), "kept as it was");
@@ -1568,6 +1575,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
     // each poll), never a fixed time.
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.tabs.get(tab).unwrap().resume_id.is_none() && Instant::now() < deadline {
+        read(&mut app);
         app.identify_tabs();
         if app.tabs.get(tab).unwrap().resume_id.is_none() {
             std::thread::sleep(Duration::from_millis(20));
@@ -1587,6 +1595,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    read(&mut app);
     app.identify_tabs();
     let t = app.tabs.get_mut(tab).unwrap();
     assert_eq!(t.lost, None);
@@ -1609,10 +1618,13 @@ fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
         account: "kweb".into(),
         cwd: std::path::PathBuf::from(crate::testing::native(r"C:\work\Sfera")),
     }];
-    let line = super::super::identity_line(t, 31908, &running, &crate::resume_tabs::process::Processes::default());
+    let empty = crate::resume_tabs::process::Processes::default();
+    let line = super::super::identity_line(t, 31908, &running, Some(&empty));
     for part in ["tab=Sfera", "pid=31908 (gone)", "running=false", "account=kweb", "[pid=31908 account=kweb", A] {
         assert!(line.contains(part), "{part} in {line}");
     }
+    let line = super::super::identity_line(t, 31908, &running, None);
+    assert!(line.contains("pid=31908 (process list not read yet)"), "{line}");
 }
 
 #[test]

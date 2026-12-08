@@ -528,6 +528,9 @@ impl AppState {
             claude_switch_core::Refusal::AlreadyRunning(_) if now.saturating_duration_since(since) < STILL_RUNNING => {
                 None
             }
+            // A record being written as it was read (the check does not wait for it on the
+            // window's thread): the next try reads it.
+            claude_switch_core::Refusal::Unverified(_) if now.saturating_duration_since(since) < STILL_RUNNING => None,
             other => Some(other.to_string()),
         };
         let session = self.by_id.get(&asleep.session).and_then(|&i| self.sessions.get(i)).cloned();
@@ -543,7 +546,7 @@ impl AppState {
                     launch.args.extend(asleep.carry.iter().cloned());
                     // As every launch of a session: checked and noted under the launch lock.
                     let reservation =
-                        self.source.reserve(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
+                        self.source.reserve_now(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
                     let started = self.relaunch_tab(id, &launch, &asleep.session, &asleep.account);
                     if let Some(Err(error)) = reservation.map(|r| r.finish(started.is_ok())) {
                         self.error("Could not finish the launch record", error.to_string());

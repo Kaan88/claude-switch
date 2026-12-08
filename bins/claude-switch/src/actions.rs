@@ -859,7 +859,7 @@ impl AppState {
             return false; // Pending is not success; do not persist a folder preference yet.
         }
         let in_tab = self.config.embedded_terminal && l.place == Place::Terminal;
-        let (started, history) = match self.start_launch(l, note, account, in_tab) {
+        let (started, history) = match self.start_launch(l, note, account, in_tab, false) {
             Ok(outcome) => outcome,
             Err(r @ Refusal::Unverified(_)) => {
                 self.refused_unverified(r);

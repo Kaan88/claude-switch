@@ -81,7 +81,10 @@ impl AppState {
         }
     }
 
-    pub fn apply_activity(&mut self, activity: ActivityScan) -> bool {
+    pub fn apply_activity(&mut self, mut activity: ActivityScan) -> bool {
+        if let Some(processes) = activity.processes.take() {
+            self.restore.processes = Some(processes);
+        }
         let mut changed = self.update_running(activity.running, |tab| tab.term.running(), Self::identify_tabs);
         if !changed {
             changed |= self.verify_external_owners();

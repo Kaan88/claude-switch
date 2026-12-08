@@ -59,8 +59,9 @@ fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf
 }
 
 /// The content of the session file of process `pid` (from its name), when it names a session. A file
-/// of a live process that does not is read again up to [`RETRIES`] times, calling `wait` before each.
-fn read_entry(path: &Path, pid: u32, mut wait: impl FnMut()) -> Option<Value> {
+/// of a live process that does not is read again up to `retries` times ([`RETRIES`] for a scan
+/// that may wait), calling `wait` before each.
+fn read_entry(path: &Path, pid: u32, retries: u32, mut wait: impl FnMut()) -> Option<Value> {
     let read = || {
         read_json(path).filter(|v| {
             v.get("pid").is_none_or(|p| p.as_u64() == Some(pid.into()))
@@ -68,8 +69,8 @@ fn read_entry(path: &Path, pid: u32, mut wait: impl FnMut()) -> Option<Value> {
         })
     };
     let mut entry = read();
-    if entry.is_none() && pid_alive(pid) {
-        for _ in 0..RETRIES {
+    if entry.is_none() && retries > 0 && pid_alive(pid) {
+        for _ in 0..retries {
             wait();
             entry = read();
             if entry.is_some() {
@@ -91,8 +92,36 @@ pub fn scan(roots: &Roots, config: &Config) -> Vec<Running> {
 }
 
 pub fn scan_checked(roots: &Roots, config: &Config) -> (Vec<Running>, bool) {
-    let (found, gap) = scan_folders(roots, config);
+    let (found, gap) = scan_folders(roots, config, Look::Wait);
     (found.into_iter().map(|(running, _)| running).collect(), gap.is_none())
+}
+
+/// [`scan_checked`] without waiting: a live process's record that names no session yet is not
+/// read again but leaves the scan incomplete, as one that stays unreadable does. For the window's
+/// thread, which must not sleep; [`settle`] (off that thread) waits for such a record instead.
+pub fn scan_checked_now(roots: &Roots, config: &Config) -> (Vec<Running>, bool) {
+    let (found, gap) = scan_folders(roots, config, Look::Now);
+    (found.into_iter().map(|(running, _)| running).collect(), gap.is_none())
+}
+
+/// The records of the processes `pids` alone (`<cli_dir>/sessions/<pid>.json` in every CLI
+/// folder), read as [`scan_checked_now`] reads them: no other record is opened, and only these
+/// can leave the scan incomplete. What a full scan gives for these pids, at the cost of a few
+/// files: for checking one tab's process before acting on it, on the window's thread.
+pub fn scan_pids_now(roots: &Roots, config: &Config, pids: &[u32]) -> (Vec<Running>, bool) {
+    let (found, gap) = scan_folders(roots, config, Look::Pids(pids));
+    (found.into_iter().map(|(running, _)| running).collect(), gap.is_none())
+}
+
+/// How [`scan_folders`] reads.
+#[derive(Clone, Copy)]
+enum Look<'a> {
+    /// Every record; one of a live process that names no session is read again a few times.
+    Wait,
+    /// Every record, each read once.
+    Now,
+    /// Only the records of these processes, each read once.
+    Pids(&'a [u32]),
 }
 
 /// How long [`settle`] keeps scanning again while a record cannot be read.
@@ -101,7 +130,16 @@ const SETTLE: Duration = Duration::from_millis(1200);
 /// One scan, like [`scan_checked`], with what could not be read named in a plain sentence
 /// (`None` when the scan is complete).
 pub fn scan_explained(roots: &Roots, config: &Config) -> (Vec<Running>, Option<String>) {
-    let (found, gap) = scan_folders(roots, config);
+    scan_explained_as(roots, config, Look::Wait)
+}
+
+/// [`scan_explained`] without waiting ([`scan_checked_now`]), for the window's thread.
+pub fn scan_explained_now(roots: &Roots, config: &Config) -> (Vec<Running>, Option<String>) {
+    scan_explained_as(roots, config, Look::Now)
+}
+
+fn scan_explained_as(roots: &Roots, config: &Config, look: Look) -> (Vec<Running>, Option<String>) {
+    let (found, gap) = scan_folders(roots, config, look);
     (found.into_iter().map(|(running, _)| running).collect(), gap)
 }
 
@@ -111,7 +149,7 @@ pub fn scan_explained(roots: &Roots, config: &Config) -> (Vec<Running>, Option<S
 pub fn settle(roots: &Roots, config: &Config) -> bool {
     let start = std::time::Instant::now();
     loop {
-        if scan_folders(roots, config).1.is_none() {
+        if scan_folders(roots, config, Look::Wait).1.is_none() {
             return true;
         }
         if start.elapsed() >= SETTLE {
@@ -132,7 +170,7 @@ fn account_name(config: &Config, slug: &str) -> String {
 /// record could not be read, or a live process's record names no session yet: the list may then
 /// miss one.
 pub fn live_folders(roots: &Roots, config: &Config) -> (Vec<PathBuf>, bool) {
-    let (found, gap) = scan_folders(roots, config);
+    let (found, gap) = scan_folders(roots, config, Look::Wait);
     let complete = gap.is_none();
     let mut folders: Vec<PathBuf> = found.into_iter().map(|(_, folder)| folder).collect();
     folders.sort();
@@ -141,7 +179,7 @@ pub fn live_folders(roots: &Roots, config: &Config) -> (Vec<PathBuf>, bool) {
 }
 
 /// The first thing that could not be read is returned as a sentence; `None` when the scan is complete.
-fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, Option<String>) {
+fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, PathBuf)>, Option<String>) {
     let mut out: Vec<(Running, PathBuf)> = Vec::new();
     let mut gap: Option<String> = None;
     let mut note = |text: String| {
@@ -168,25 +206,45 @@ fn scan_folders(roots: &Roots, config: &Config) -> (Vec<(Running, PathBuf)>, Opt
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) => {
-                note(format!("The sessions folder of account {who} could not be read ({e})."));
-                continue;
-            }
+        let paths: Vec<PathBuf> = match look {
+            Look::Pids(pids) => pids
+                .iter()
+                .map(|pid| dir.join(format!("{pid}.json")))
+                .filter(|path| match std::fs::symlink_metadata(path) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    // Present or not, it cannot be told: the read below names it.
+                    Err(_) => true,
+                })
+                .collect(),
+            Look::Wait | Look::Now => match std::fs::read_dir(&dir) {
+                Ok(entries) => entries
+                    .filter_map(|entry| {
+                        if entry.is_err() {
+                            note(format!("The sessions folder of account {who} could not be read."));
+                        }
+                        Some(entry.ok()?.path())
+                    })
+                    .collect(),
+                Err(e) => {
+                    note(format!("The sessions folder of account {who} could not be read ({e})."));
+                    continue;
+                }
+            },
         };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                note(format!("The sessions folder of account {who} could not be read."));
-                continue;
-            };
-            let path = entry.path();
+        for path in paths {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
             let stem_pid = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok());
             let Some(stem_pid) = stem_pid else { continue };
-            let Some(v) = read_entry(&path, stem_pid, || std::thread::sleep(RETRY_PAUSE)) else {
+            let wait = || {
+                if matches!(look, Look::Wait) {
+                    std::thread::sleep(RETRY_PAUSE);
+                }
+            };
+            let retries = if matches!(look, Look::Wait) { RETRIES } else { 0 };
+            let Some(v) = read_entry(&path, stem_pid, retries, wait) else {
                 if pid_state(stem_pid) != Some(false) {
                     note(format!(
                         "The record of running process {stem_pid} in account {who} could not be read (sessions/{stem_pid}.json)."
@@ -473,7 +531,7 @@ mod tests {
         for half in ["{\"pid\":", "{}"] {
             put(&file, half);
             let mut waits = 0;
-            let entry = read_entry(&file, me, || {
+            let entry = read_entry(&file, me, RETRIES, || {
                 waits += 1;
                 if waits == 3 {
                     put(&file, &whole);
@@ -486,9 +544,9 @@ mod tests {
         }
         put(&file, "{");
         let mut waits = 0;
-        assert!(read_entry(&file, me, || waits += 1).is_none());
+        assert!(read_entry(&file, me, RETRIES, || waits += 1).is_none());
         assert_eq!(waits, 3, "then it is left out: there is no id to report");
-        assert!(read_entry(&file, DEAD, || panic!("a dead process's file is not waited for")).is_none());
+        assert!(read_entry(&file, DEAD, RETRIES, || panic!("a dead process's file is not waited for")).is_none());
     }
 
     #[test]
@@ -514,6 +572,45 @@ mod tests {
         assert!(!settle(&roots, &config));
         let gap = scan_explained(&roots, &config).1.unwrap();
         assert!(gap.contains(&format!("process {me}")) && gap.contains("could not be read"), "{gap}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_for_the_window_neither_waits_nor_reads_other_processes_records() {
+        let t = TempDir::new("run-now");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let me = std::process::id();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let kid = child.id();
+        let sessions = roots.primary_cli_dir().join("sessions");
+        // This process's record is being written; the child's is whole, and so is a record in a
+        // second account's folder for the same child (a desktop app's session of that account).
+        put(&sessions.join(format!("{me}.json")), "{\"pid\":");
+        let whole = |id: &str| json!({"pid":kid,"sessionId":id,"cwd":"/w"}).to_string();
+        put(&sessions.join(format!("{kid}.json")), &whole("00000000-0000-4000-a000-000000000007"));
+        put(
+            &config.accounts[1].cli_dir.join("sessions").join(format!("{kid}.json")),
+            &whole("00000000-0000-4000-a000-000000000008"),
+        );
+        let (running, complete) = scan_checked_now(&roots, &config);
+        assert!(!complete, "a record being written leaves the scan incomplete, unwaited");
+        assert_eq!(running.len(), 2);
+        assert!(scan_explained_now(&roots, &config).1.unwrap().contains(&format!("process {me}")));
+
+        let (running, complete) = scan_pids_now(&roots, &config, &[kid]);
+        assert!(complete, "only the child's records count");
+        let ids: Vec<(&str, &str)> = running.iter().map(|r| (r.session_id.as_str(), r.account.as_str())).collect();
+        assert_eq!(
+            ids,
+            [("00000000-0000-4000-a000-000000000007", "main"), ("00000000-0000-4000-a000-000000000008", "work")]
+        );
+        assert_eq!(running, scan_checked(&roots, &config).0.into_iter().filter(|r| r.pid == kid).collect::<Vec<_>>());
+        assert!(!scan_pids_now(&roots, &config, &[me]).1, "its own record unreadable: cannot be told");
+        assert_eq!(scan_pids_now(&roots, &config, &[DEAD]), (Vec::new(), true), "no record: none running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(scan_pids_now(&roots, &config, &[kid]), (Vec::new(), true), "its process ended");
     }
 
     #[test]
