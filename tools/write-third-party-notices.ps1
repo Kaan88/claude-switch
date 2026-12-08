@@ -56,8 +56,11 @@ try {
     Pop-Location
 }
 
-# These exact checkouts were reviewed for assets and have a repository-level MIT LICENSE,
-# but their crate manifests omit the licence expression. New pins require another audit.
+# These exact checkouts were reviewed for assets. The toolkit's have a repository-level MIT
+# LICENSE but crate manifests that omit the licence expression; the winit and softbuffer forks
+# (the toolkit's Wayland shadow margin, root Cargo.toml's [patch.crates-io]) are the crates.io
+# releases with one small patch each, their licences and licence files unchanged. New pins
+# require another audit.
 # This list says nothing about runtime behaviour: see docs/FABLE-REVIEW.md for what of a pin was read.
 $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=137121c6a0006ad524cffc40ef4d29410dcb332f#137121c6a0006ad524cffc40ef4d29410dcb332f'
@@ -66,6 +69,9 @@ $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=7613c96608f83d49789684baf8a3e8a60936b0d6#7613c96608f83d49789684baf8a3e8a60936b0d6'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a'
+    'git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9'
+    'git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722'
+    'git+https://github.com/Kaan88/softbuffer?rev=dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9#dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9'
     'git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99'
 )
 # These exact registry releases ship no licence text of their own (it is in their repository, or
@@ -139,6 +145,12 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
         }
         if (-not $checkout) { throw "Cannot find pinned checkout for $label" }
         $fallback = Join-Path $checkout.FullName 'LICENSE'
+        # The softbuffer fork has no repository LICENSE: its manifest names the licences, and its
+        # LICENSE-MIT and LICENSE-APACHE sit beside it.
+        if (-not (Test-Path -LiteralPath $fallback -PathType Leaf)) {
+            if (-not $licence) { throw "No licence for $label" }
+            $fallback = $null
+        }
         if (-not $licence) { $licence = 'MIT' }
     } elseif ($p.id -cin $metadata.workspace_members) {
         $fallback = Join-Path $root 'LICENSE'

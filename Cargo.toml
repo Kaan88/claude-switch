@@ -17,3 +17,10 @@ opt-level = 2
 
 [profile.dev.package.serde_json]
 opt-level = 2
+
+# The toolkit's `client-margin` (the window's shadow and rounded corners on Wayland, drawn in a
+# margin around the content) calls `set_content_margin` and `set_premultiplied_alpha`, which only
+# these forks have: the toolkit's docs/LINUX.md, "In a window of the host".
+[patch.crates-io]
+winit = { git = "https://github.com/Kaan88/winit", rev = "89ace86e65387b44cec55730e5691e894b451722" }
+softbuffer = { git = "https://github.com/Kaan88/softbuffer", rev = "dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9" }
