@@ -555,11 +555,23 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// An empty stand-in for Claude Code in `dir` that counts as a program: `claude.exe` on
+    /// Windows, an executable `claude` elsewhere.
+    fn fake_claude(dir: &Path) -> PathBuf {
+        let path = dir.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+        std::fs::write(&path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
     #[test]
     fn a_detached_launch_runs_the_program_itself_in_its_folder_with_its_environment() {
         let d = scratch("detached");
-        let path = d.join("claude.exe");
-        std::fs::write(&path, b"").unwrap();
+        let path = fake_claude(&d);
         let c = command(&launch(Place::Detached), &d.to_path_buf().into_os_string(), &".EXE".into()).unwrap();
         assert_eq!(c.get_program(), path.as_os_str());
         assert_eq!(args(&c), ["--resume", "abc def"]);
@@ -573,11 +585,11 @@ mod tests {
     #[test]
     fn a_terminal_launch_uses_the_executable_and_never_interprets_the_folder_as_a_command() {
         let d = scratch("terminal");
-        std::fs::write(d.join("claude.exe"), b"").unwrap();
+        let program = fake_claude(&d);
         let mut l = launch(Place::Terminal);
         l.cwd = Some(d.join("R&D"));
         let c = command(&l, &d.to_path_buf().into_os_string(), &".EXE".into()).unwrap();
-        assert_eq!(c.get_program(), d.join("claude.exe").as_os_str());
+        assert_eq!(c.get_program(), program.as_os_str());
         assert_eq!(args(&c), ["--resume", "abc def"]);
         assert_eq!(c.get_current_dir(), l.cwd.as_deref());
         assert!(envs(&c).contains(&("CLAUDE_CONFIG_DIR".into(), Some(r"C:\x\cli".into()))));
@@ -600,7 +612,7 @@ mod tests {
     #[test]
     fn a_launch_with_no_folder_names_none() {
         let d = scratch("no-folder");
-        std::fs::write(d.join("claude.exe"), b"").unwrap();
+        fake_claude(&d);
         let mut l = launch(Place::Terminal);
         l.cwd = None;
         let c = command(&l, &d.to_path_buf().into_os_string(), &".EXE".into()).unwrap();

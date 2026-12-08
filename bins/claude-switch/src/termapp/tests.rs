@@ -18,6 +18,7 @@ fn shift_enter_uses_the_shown_tabs_launch_executable_not_its_label_or_modes() {
         (r"C:\Tools\claude-helper.exe", b"\r"),
     ];
     for &(program, bytes) in cases {
+        let program = &crate::testing::native(program);
         let mut term = Term::for_command(&mdshared_pty::Command::new(program), (30, 4));
         term.feed(b"\x1b[?2004h");
         app.tabs.open(NewTab { label: "Claude".into(), color: [0; 3], account: None, session: None }, term);
@@ -176,11 +177,11 @@ fn claude_tabs_get_the_classic_renderer_only_when_the_setting_is_on() {
     classic_renderer(&mut off, false);
     assert!(off.env.is_empty());
     for handover in [r"C:\Users\me\.local\bin\claude.exe", r"C:\Tools\Claude.EXE", "claude.cmd"] {
-        let mut tab = launch(handover);
+        let mut tab = launch(&crate::testing::native(handover));
         classic_renderer(&mut tab, true);
         assert_eq!(tab.env.get(CLASSIC_RENDERER).map(String::as_str), Some("1"), "{handover}");
     }
-    let mut lookalike = launch(r"C:\Tools\claude-helper.exe");
+    let mut lookalike = launch(&crate::testing::native(r"C:\Tools\claude-helper.exe"));
     classic_renderer(&mut lookalike, true);
     assert!(lookalike.env.is_empty());
     let mut shell = launch("cmd.exe");
@@ -200,7 +201,7 @@ fn claude_tabs_name_their_terminal_so_claude_code_draws_with_unicode() {
         label: String::new(),
     };
     for program in ["claude", r"C:\Users\me\.local\bin\claude.exe"] {
-        let mut tab = launch(program);
+        let mut tab = launch(&crate::testing::native(program));
         terminal_name(&mut tab);
         assert_eq!(tab.env.get("TERM").map(String::as_str), Some("xterm-256color"), "{program}");
         // A launch's settings are applied after its removals (`term::command`), so it reaches the child.

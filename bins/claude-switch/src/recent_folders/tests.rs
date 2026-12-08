@@ -30,6 +30,7 @@ fn paths(st: &AppState) -> Vec<String> {
     st.recent_folders().iter().map(|f| f.path.to_string_lossy().into_owned()).collect()
 }
 
+#[cfg(windows)]
 #[test]
 fn one_row_per_folder_ordered_by_its_most_recent_session() {
     let st = state(&[
@@ -47,6 +48,49 @@ fn one_row_per_folder_ordered_by_its_most_recent_session() {
     assert_eq!((found[1].name.as_str(), found[1].parent.as_str()), ("new", r"C:\w"));
 }
 
+#[cfg(not(windows))]
+#[test]
+fn one_row_per_folder_ordered_by_its_most_recent_session() {
+    let st = state(&[
+        ("/w/old", 50),
+        ("/w/busy", 90),
+        ("/w/new", 10),
+        ("/w//busy/", 5),
+        ("/w/busy/.", 70),
+        ("/w/new/", 60),
+        ("", 1),
+    ]);
+    let found = st.recent_folders();
+    assert_eq!(paths(&st), ["/w/busy", "/w/new", "/w/old"], "the newest session's spelling, cleaned");
+    assert_eq!(found[0].last_active_ms, 1_000_000_000_000 - 5 * 60_000);
+    assert_eq!((found[1].name.as_str(), found[1].parent.as_str()), ("new", "/w"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_unix_path_is_cleaned_without_reading_the_disk() {
+    assert_eq!(clean(Path::new("/")), PathBuf::from("/"));
+    assert_eq!(clean(Path::new("/w//x/./y/")), PathBuf::from("/w/x/y"));
+    assert_eq!(clean(Path::new("/w/x/../y")), PathBuf::from("/w/x/../y"), "a link may lie before `..`");
+    assert_eq!(clean(Path::new(r"/w/back\slash")), PathBuf::from(r"/w/back\slash"), "a name may hold a backslash");
+    assert_eq!(clean(Path::new("relative/x/")), PathBuf::from("relative/x"));
+    let root = &state(&[("/", 1)]).recent_folders()[0];
+    assert_eq!((root.name.as_str(), root.parent.as_str()), ("/", ""));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn temporary_folders_are_left_out_by_name() {
+    let env = |name: &str| (name == "TMPDIR").then(|| OsString::from("/run/user/1000/tmp/"));
+    let temp = temp_roots(env, PathBuf::from("/tmp"));
+    let mut st = state(&[("/run/user/1000/tmp/x", 1), ("/tmp/claude/scratchpad", 2), ("/home/me/tmp", 3)]);
+    st.folders.temp = temp;
+    assert_eq!(paths(&st), ["/home/me/tmp"]);
+    let odd = |name: &str| (name == "TMPDIR").then(|| OsString::from("/"));
+    assert!(temp_roots(odd, PathBuf::from("relative")).is_empty(), "the root or a relative path rules nothing out");
+}
+
+#[cfg(windows)]
 #[test]
 fn roots_and_shares_keep_their_meaning() {
     assert_eq!(clean(Path::new("C:/")), PathBuf::from(r"C:\"));
@@ -153,6 +197,7 @@ fn a_real_git_worktree_and_its_subfolders_are_left_out_once_the_worker_has_looke
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(windows)]
 #[test]
 fn temporary_folders_are_left_out_by_name() {
     let env = |name: &str| {

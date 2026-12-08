@@ -165,12 +165,16 @@ fn a_transcript_reached_through_a_junction_is_the_same_file() {
     // A further account's `projects` folder, as `share::apply` links it.
     let linked = root.join("further").join("projects");
     std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    #[cfg(windows)]
     let made = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(&linked)
         .arg(&real)
         .output()
         .is_ok_and(|o| o.status.success());
+    // Elsewhere `share` links with a symbolic link.
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&real, &linked).is_ok();
     assert!(made, "a junction can be made without elevation");
     let through = linked.join("0a1b2c3d-1111-4222-8333-444455556666.jsonl");
     assert_ne!(through.to_string_lossy().to_lowercase(), file.to_string_lossy().to_lowercase());

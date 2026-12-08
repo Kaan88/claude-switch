@@ -53,12 +53,12 @@ impl Default for Disk {
     }
 }
 
-/// The keys of `%TEMP%`, `%TMP%`, `%LOCALAPPDATA%\Temp`, `%SystemRoot%\Temp` and the system's
-/// answer. A relative value or a drive root is not taken for a temporary folder.
+/// The keys of `%TEMP%`, `%TMP%`, `%LOCALAPPDATA%\Temp`, `%SystemRoot%\Temp`, `$TMPDIR` and the
+/// system's answer. A relative value or a drive root is not taken for a temporary folder.
 fn temp_roots(var: impl Fn(&str) -> Option<OsString>, system: PathBuf) -> Vec<String> {
     let path = |name| var(name).map(PathBuf::from);
     let temp_in = |name| path(name).map(|p| p.join("Temp"));
-    [path("TEMP"), path("TMP"), temp_in("LOCALAPPDATA"), temp_in("SystemRoot"), Some(system)]
+    [path("TEMP"), path("TMP"), temp_in("LOCALAPPDATA"), temp_in("SystemRoot"), path("TMPDIR"), Some(system)]
         .into_iter()
         .flatten()
         .filter(|p| p.is_absolute())
@@ -82,16 +82,29 @@ fn under(key: &str, roots: &[String]) -> bool {
 /// path given with the verbatim prefix is read the same way once stripped. A volume GUID path
 /// keeps its prefix and its names as written. The disk is not read.
 pub fn clean(cwd: &Path) -> PathBuf {
-    let text = cwd.to_string_lossy().replace('/', "\\");
-    let text = match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => absolute(rest.to_string()),
-        Some(rest) => rest.strip_prefix(r"UNC\").map_or_else(|| text.clone(), |share| absolute(format!(r"\\{share}"))),
-        None => absolute(text),
-    };
-    Path::new(&text).components().collect()
+    #[cfg(windows)]
+    {
+        let text = cwd.to_string_lossy().replace('/', "\\");
+        let text = match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => absolute(rest.to_string()),
+            Some(rest) => {
+                rest.strip_prefix(r"UNC\").map_or_else(|| text.clone(), |share| absolute(format!(r"\\{share}")))
+            }
+            None => absolute(text),
+        };
+        Path::new(&text).components().collect()
+    }
+    // Elsewhere: `/` only, and an absolute path made so without reading the disk (`.` and
+    // repeated or trailing separators dropped; `..` kept, as a link may lie before it).
+    #[cfg(not(windows))]
+    {
+        let path = if cwd.is_absolute() { std::path::absolute(cwd).unwrap_or_else(|_| cwd.into()) } else { cwd.into() };
+        path.components().collect()
+    }
 }
 
 /// An absolute path as Windows reads it (`std::path::absolute`); any other as it is.
+#[cfg(windows)]
 fn absolute(text: String) -> String {
     if !Path::new(&text).is_absolute() {
         return text;
