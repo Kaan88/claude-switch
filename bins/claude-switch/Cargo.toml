@@ -40,8 +40,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Notices through the desktop's notification server (`tray_linux.rs`); Windows shows tray balloons.
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "010ac7ede770432add93bc6d1cbb19a0492f7e2a", features = ["notify"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 # Pictures from the Wayland clipboard (Chat's paste). Already in the build through arboard.
 wl-clipboard-rs = "0.9.3"
 

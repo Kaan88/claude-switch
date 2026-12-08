@@ -25,7 +25,25 @@ Plan: [LINUX-PORT.md](LINUX-PORT.md) (scope, later, dropped, phases). Read it fi
 - **Known, not changed:** folder keys fold case on Linux too (`sessions::folder_key`, trust lists), so `/a/Repo` and `/a/repo` count as one folder. Unverified: how Claude Code on Linux spells the path in its Read prompt (the automatic Yes needs the absolute path).
 - **Not run yet:** the app itself on Wayland (session list, Chat, a PTY tab with `claude`, the import dialog).
 
-Next: run the app on Wayland, then the rest of P1 (`crates/core/src/running.rs`, the handover pipe), then P2/P3 as in LINUX-PORT.md.
+## Third pass (2026-12-08): P1–P3 merged
+
+Seven branches, each reviewed by Opus before merging, are merged into `feat/linux-p0`. All tests pass (app 2051, core 671, stream 97, opencode 6), and fmt and clippy `-D warnings` are clean on Linux and the Windows GNU target.
+
+- **P1:** running sessions, worker cancel, config lock and tab processes from `/proc`; the handover channel on a Unix socket in a private runtime folder (lock file decides the owning window; peer uid checked); usage over ureq + rustls.
+- **P2:** tray (StatusNotifierItem) and notices through the toolkit's `notify`; pictures from the Wayland clipboard in Chat; plain window look (Backdrop rows hidden); single instance and preview needed nothing.
+- **P3:** `tools/package-appimage.sh`; CI's linux job runs every test and uploads the AppImage; self-update through the toolkit's AppImage updater.
+- **First Wayland run:** starts clean, screens right at 100–200 %; welcome screen, demo home and three xkb key bugs fixed. Screens: `CS_PLATFORM_SHOTS=<dir> cargo test -p claude-switch -- --ignored platform_screenshots`.
+
+**Owner's call:** the LGPL-2.1+ file in winit's KDE blur/shadow code (let through by name in the notices); the AppImage's glibc floor (build on an older system for a public release).
+
+**Open:**
+- `release.yml` does not build the AppImage or add the Linux update entry yet.
+- Inside an AppImage the handover starts the binary from its temporary mount (needs `$APPIMAGE`), and `/switch-compact` finds `claude-switch` only on PATH.
+- A failed background handover with no window open is only printed to stderr.
+- Terminal picture paste needs `wl-clipboard`.
+- Terminal tabs don't show IME preedit; New session still shows a greyed "Desktop"; `workers_tab.rs` demo uses `C:\Users\demo`; no SIGTERM handler.
+- Toolkit: square corners and no shadow (the window host never attaches `shadow::Shadow`; being built in the toolkit, then Switch bumps the rev and turns on `client-margin` with the winit/softbuffer patches); `⏺` as colour emoji; combining accents dropped; no Insert key; Ctrl+letter on non-Latin layouts; `desktop_entry::ensure` trusts an inherited `$APPIMAGE`.
+- Not run live: a real handover, two real windows, usage with a valid login, picture paste, the tray menu.
 
 ## Workers on Linux (claude-workers, 2026-12-08)
 
