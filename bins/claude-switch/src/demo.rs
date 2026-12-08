@@ -17,15 +17,26 @@ use claude_switch_core::{
 
 use crate::source::Scan;
 
+/// The demo's folders under [`home`], each with its branch.
 const FOLDERS: [(&str, &str); 7] = [
-    (r"C:\Users\demo\Desktop\trail-planner", "main"),
-    (r"C:\Users\demo\Desktop\weather-station", "main"),
-    (r"C:\Users\demo\Desktop\pixel-forge", "feature/export"),
-    (r"C:\Users\demo\Desktop\recipe-box", "main"),
-    (r"C:\Users\demo\Desktop\tide-tables", "dev"),
-    (r"C:\Users\demo\Documents\notes", "master"),
-    (r"C:\Users\demo\Desktop\garden-sensors", "main"),
+    ("Desktop/trail-planner", "main"),
+    ("Desktop/weather-station", "main"),
+    ("Desktop/pixel-forge", "feature/export"),
+    ("Desktop/recipe-box", "main"),
+    ("Desktop/tide-tables", "dev"),
+    ("Documents/notes", "master"),
+    ("Desktop/garden-sensors", "main"),
 ];
+
+/// The demo user's home, as this system spells one.
+fn home() -> PathBuf {
+    PathBuf::from(if cfg!(windows) { r"C:\Users\demo" } else { "/home/demo" })
+}
+
+/// `rel` (`/`-separated) under [`home`], with this system's separators.
+fn under_home(rel: &str) -> PathBuf {
+    rel.split('/').fold(home(), |path, part| path.join(part))
+}
 
 const TITLES: [&str; 24] = [
     "Fix the notification that comes back after a swipe",
@@ -88,7 +99,7 @@ fn now_ms() -> u64 {
 }
 
 fn account(slug: &str, name: &str, color: [u8; 3], primary: bool) -> Account {
-    let base = PathBuf::from(r"C:\Users\demo");
+    let base = home();
     Account {
         slug: slug.into(),
         name: name.into(),
@@ -187,7 +198,7 @@ fn sessions() -> Vec<Session> {
             },
             turn_ended: i % 3 == 1,
             transcript_ms: at,
-            cwd: PathBuf::from(cwd),
+            cwd: under_home(cwd),
             branch: (i % 6 != 5).then(|| branch.to_string()),
             last_active_ms: at,
             bytes: (i * 7_919 % 97 + 1) * 180_000,
@@ -196,7 +207,7 @@ fn sessions() -> Vec<Session> {
             desktop_account: desktop.then(|| if i % 8 == 1 { "work" } else { "main" }.to_string()),
             archived: i % 13 == 12,
             worker: i % 9 == 4,
-            file: PathBuf::from(format!(r"C:\Users\demo\.claude\projects\demo\{i}.jsonl")),
+            file: under_home(&format!(".claude/projects/demo/{i}.jsonl")),
         });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
@@ -244,7 +255,7 @@ pub fn scan(c: &Config) -> Scan {
         })
         .collect();
     let mut sessions = sessions();
-    let main = PathBuf::from(FOLDERS[0].0);
+    let main = under_home(FOLDERS[0].0);
     sessions[3].cwd = main.join("src");
     sessions[6].cwd = main.with_file_name("trail-planner-offline");
     sessions[6].branch = Some("offline".into());
@@ -253,10 +264,8 @@ pub fn scan(c: &Config) -> Scan {
         .map(|s| {
             use claude_switch_core::{grouping::Project, sessions::folder_key};
             let mut p = Project::folder(&s.cwd);
-            p.branch = FOLDERS
-                .iter()
-                .find(|(folder, _)| s.cwd == std::path::Path::new(folder))
-                .map(|(_, branch)| (*branch).to_owned());
+            p.branch =
+                FOLDERS.iter().find(|(folder, _)| s.cwd == under_home(folder)).map(|(_, branch)| (*branch).to_owned());
             if s.cwd.starts_with(&main) || s.cwd == main.with_file_name("trail-planner-offline") {
                 p = Project::folder(&main);
                 p.branch = Some("main".into());

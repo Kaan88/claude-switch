@@ -372,7 +372,9 @@ fn window_flags(_c: &mut Command, _place: Place) {}
 
 /// A bare program name found on `path`, trying each of `pathext` when it has no extension (so an
 /// npm-installed `claude.cmd` is found as well as `claude.exe`). A name with a folder in it, or
-/// one not found, is `None`: the caller passes it on as it is.
+/// one not found, is `None`: the caller passes it on as it is. Windows only: elsewhere a program
+/// has no extension to try.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn resolve(program: &Path, path: &OsString, pathext: &OsString) -> Option<PathBuf> {
     if program.components().count() != 1 || program.as_os_str().is_empty() {
         return None;

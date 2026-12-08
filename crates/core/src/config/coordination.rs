@@ -2,16 +2,16 @@
 
 use super::{parse, read_settings};
 use crate::usage::Error;
+use crate::util::Held;
 use crate::util::{LockError, io_refusal, lock_beside, lock_beside_until, regular_target, write_json};
 use crate::{Config, Refusal, Roots, WorkersUse};
 use serde_json::{Map, Value};
-use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Instant;
 
 /// Try to hold the configuration lock across credential access or request submission.
-pub fn usage_permit(roots: &Roots, dir: &Path) -> Option<File> {
+pub fn usage_permit(roots: &Roots, dir: &Path) -> Option<Held> {
     usage_permit_until(roots, dir, Instant::now(), || true).ok()
 }
 
@@ -20,7 +20,7 @@ pub fn usage_permit_until(
     dir: &Path,
     deadline: Instant,
     enabled: impl Fn() -> bool,
-) -> Result<File, Error> {
+) -> Result<Held, Error> {
     let path = roots.config_file();
     let lock = lock_beside_until(&path, deadline, enabled).map_err(|error| match error {
         LockError::Busy => Error::SettingsBusy,

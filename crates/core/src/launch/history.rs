@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::util::{io_refusal, lock_beside, write_json};
-use std::fs::File;
 use std::io;
 
 const PENDING_MS: u64 = 60_000;
@@ -20,7 +19,7 @@ pub(super) fn recent(entry: &Value) -> Option<bool> {
 }
 
 pub struct Reservation {
-    _lock: File,
+    _lock: crate::util::Held,
     path: PathBuf,
     id: String,
     account: String,

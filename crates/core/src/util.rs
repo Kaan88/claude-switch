@@ -7,7 +7,29 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub fn lock_beside(path: &Path) -> Result<std::fs::File, Refusal> {
+/// A lock on a file, held until this is dropped. Dropping it unlocks before the file is closed:
+/// on Unix a process started on another thread at that moment holds a copy of the handle until it
+/// runs its program, and the lock, which belongs to the handle and all its copies, would stay
+/// taken until then.
+#[derive(Debug)]
+#[must_use = "the lock is let go when this is dropped"]
+pub struct Held(std::fs::File);
+
+impl std::ops::Deref for Held {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &std::fs::File {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock_beside(path: &Path) -> Result<Held, Refusal> {
     lock_beside_until(path, std::time::Instant::now(), || true).map_err(|error| match error {
         LockError::Refused(error) => error,
         LockError::Busy => io_refusal("lock", path, &"another window is writing"),
@@ -23,7 +45,7 @@ pub(crate) fn lock_beside_until(
     path: &Path,
     deadline: std::time::Instant,
     enabled: impl Fn() -> bool,
-) -> Result<std::fs::File, LockError> {
+) -> Result<Held, LockError> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     let lock = PathBuf::from(name);
@@ -42,7 +64,7 @@ pub(crate) fn lock_beside_until(
             return Err(LockError::Busy);
         }
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Held(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
@@ -64,11 +86,11 @@ pub(crate) fn lock_beside_until(
 /// here and locking it, such a remover could take the name away, and the lock would then be on a
 /// file nobody else can find by its name. So the name is looked up again once the lock is held,
 /// and when it is gone the whole step is done again.
-pub fn hold_lock(path: &Path) -> Option<std::fs::File> {
+pub fn hold_lock(path: &Path) -> Option<Held> {
     hold_lock_with(path, || {})
 }
 
-fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<std::fs::File> {
+fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<Held> {
     let pause = || std::thread::sleep(std::time::Duration::from_millis(2));
     for _ in 0..5 {
         let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
@@ -77,6 +99,7 @@ fn hold_lock_with(path: &Path, mut between: impl FnMut()) -> Option<std::fs::Fil
             pause();
             continue;
         };
+        let file = Held(file);
         between();
         match file.try_lock() {
             Ok(()) if named_lock(&file, path) => return Some(file),

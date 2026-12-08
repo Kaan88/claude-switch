@@ -183,7 +183,8 @@ fn a_transcript_reached_through_a_junction_is_the_same_file() {
     // Paths that do not resolve compare as written, in any case.
     let gone = root.join("Gone.jsonl");
     assert!(super::same_file(&gone, &root.join("gone.JSONL")));
-    std::fs::remove_dir(&linked).unwrap();
+    // A junction goes as a folder, a symbolic link as a file.
+    if cfg!(windows) { std::fs::remove_dir(&linked) } else { std::fs::remove_file(&linked) }.unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }
 

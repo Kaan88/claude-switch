@@ -67,9 +67,13 @@ fn main() {
             {
                 assert!(std::path::Path::new(path).is_absolute());
                 assert!(!first.contains("long private marker"));
-                let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
-                let (drive, tail) = plain.split_once(':').unwrap();
-                let want = format!("--allowedTools=Read(//{}{})", drive.to_ascii_lowercase(), tail.replace('\\', "/"));
+                let want = if cfg!(windows) {
+                    let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
+                    let (drive, tail) = plain.split_once(':').unwrap();
+                    format!("--allowedTools=Read(//{}{})", drive.to_ascii_lowercase(), tail.replace('\\', "/"))
+                } else {
+                    format!("--allowedTools=Read(/{path})")
+                };
                 assert_eq!(rule, Some(want.as_str()), "the rule names exactly the file, as one argument");
                 fs::read_to_string(path).unwrap()
             } else {

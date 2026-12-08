@@ -96,16 +96,21 @@ pub(crate) fn first_args(id: &str, text: &str, saved: &Path) -> Result<Vec<Strin
 }
 
 /// Claude Code's permission rule for reading exactly `path` (`Read(//c/Users/…/file.md)`, the
-/// form it writes such paths in), or `None` for a path the rule could not name exactly: not a
-/// drive path, or with a character a rule gives a meaning (`*`, brackets, quotes). The handover
-/// then waits for the question, which Chat's card answers.
+/// form it writes such paths in; `Read(//home/…/file.md)` on Unix), or `None` for a path the rule
+/// could not name exactly: not a drive path (on Unix, not absolute), or with a character a rule
+/// gives a meaning (`*`, brackets, quotes). The handover then waits for the question, which
+/// Chat's card answers.
 pub(crate) fn read_rule(path: &Path) -> Option<String> {
     let path = path.to_str()?;
+    let special = |c: char| "*?[](){}\"'`,".contains(c) || c.is_control();
+    // Elsewhere an absolute path is the rule's `//` and the path after its first `/`.
+    if cfg!(not(windows)) {
+        return (path.starts_with('/') && !path.chars().any(special)).then(|| format!("Read(/{path})"));
+    }
     // A verbatim drive path (`\\?\C:\…`) names the same file.
     let path = path.strip_prefix(r"\\?\").filter(|rest| !rest.starts_with("UNC")).unwrap_or(path);
     let (drive, rest) = path.split_once(':')?;
     let drive = drive.chars().next().filter(|c| c.is_ascii_alphabetic() && drive.len() == 1)?;
-    let special = |c: char| "*?[](){}\"'`,".contains(c) || c.is_control();
     if !rest.starts_with(['\\', '/']) || rest.chars().any(special) {
         return None;
     }
@@ -673,6 +678,24 @@ mod tests {
         assert_eq!(refused.err().as_deref(), Some("none"));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_handover_read_from_its_file_may_read_exactly_that_file() {
+        let saved = Path::new("/home/someone/.local/share/claude-switch/handover/a-1.md");
+        assert_eq!(
+            read_rule(saved).as_deref(),
+            Some("Read(//home/someone/.local/share/claude-switch/handover/a-1.md)")
+        );
+        assert_eq!(read_rule(Path::new("/home/John Smith/a-1.md")).as_deref(), Some("Read(//home/John Smith/a-1.md)"));
+        let args = first_args("new-id", &"words ".repeat(3000), Path::new("/home/John Smith/a-1.md")).unwrap();
+        assert_eq!(args.len(), 5, "{args:?}");
+        assert_eq!(args[2], "--allowedTools=Read(//home/John Smith/a-1.md)");
+        for odd in ["/x (copy)/a.md", "/x/a*.md", "relative/a.md", "/x,y/a.md", r"C:\x\a.md"] {
+            assert_eq!(read_rule(Path::new(odd)), None, "{odd}");
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn a_handover_read_from_its_file_may_read_exactly_that_file() {
         let saved = Path::new(r"C:\Users\someone\AppData\Roaming\claude-switch\handover\a-1.md");

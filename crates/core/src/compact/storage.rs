@@ -339,7 +339,7 @@ pub(super) fn owner_name(name: &str) -> bool {
 }
 
 /// The locks this process holds, one for each handover folder it marked in (tests use several).
-static OWNERS: std::sync::Mutex<Vec<(PathBuf, String, fs::File)>> = std::sync::Mutex::new(Vec::new());
+static OWNERS: std::sync::Mutex<Vec<(PathBuf, String, crate::util::Held)>> = std::sync::Mutex::new(Vec::new());
 
 /// The name of this process's lock in `dir`, made and taken at its first mark there.
 fn owner(dir: &Path) -> Option<String> {

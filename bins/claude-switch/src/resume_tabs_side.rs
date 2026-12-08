@@ -12,7 +12,7 @@
 //! (`claude_switch_core::hold_lock`), so a window never ends up holding a lock that the others
 //! can no longer find.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "terminal-tabs-window-";
@@ -43,7 +43,7 @@ fn plain_file(path: &Path) -> bool {
 /// This window's own file while it is a second window.
 pub struct Side {
     pub file: PathBuf,
-    lock: File,
+    lock: claude_switch_core::HeldLock,
     /// The text last written to it.
     pub written: Option<String>,
 }
@@ -80,7 +80,7 @@ impl Side {
 /// its lock so that no other window takes its rows too.
 pub struct Left {
     file: PathBuf,
-    lock: Option<File>,
+    lock: Option<claude_switch_core::HeldLock>,
 }
 
 impl Left {

@@ -2408,7 +2408,7 @@ fn advance_image(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             wait.markers.push(marker);
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             if chat.chips.iter().filter_map(Chip::picture).nth(wait.markers.len()).is_none() {
-                drop(wait.clipboard.take());
+                wait.clipboard = None;
                 let text = if wait.demo_text.is_empty() { "[Picture]".into() } else { wait.demo_text };
                 finish(tab, now, &wait.bytes, Completion::Message(text), wait.markers, wait.into_turn);
             } else if let ImageStep::Marker { next: Some(task) } = wait.step {

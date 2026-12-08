@@ -317,7 +317,7 @@ pub(crate) fn sync_lock(
     roots: &Roots,
     config: &Config,
     share: &Share,
-) -> Result<(std::fs::File, std::fs::File), Refusal> {
+) -> Result<(crate::util::Held, crate::util::Held), Refusal> {
     let lock = crate::util::lock_beside(&state_file(roots))?;
     let membership = crate::util::lock_beside(&roots.config_file())?;
     if let Some(saved) = crate::config::saved_config(roots)? {

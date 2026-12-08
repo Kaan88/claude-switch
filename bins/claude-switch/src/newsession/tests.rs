@@ -41,7 +41,7 @@ fn state_with(folders: &[String]) -> AppState {
 }
 
 fn numbered(n: usize) -> Vec<String> {
-    (0..n).map(|i| format!(r"C:\work\project-{i:02}")).collect()
+    (0..n).map(|i| crate::testing::native(&format!(r"C:\work\project-{i:02}"))).collect()
 }
 
 fn picker(st: &AppState) -> &NewSession {
@@ -174,8 +174,9 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
 fn real_folder_validation_refuses_blank_missing_and_file_paths() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     assert_eq!(folder_from_text(&here.to_string_lossy(), Path::is_dir), Ok(here.to_owned()));
-    let accepted = folder_from_text(r" C:\work\Sfera\ ", |_| true).unwrap();
-    assert_eq!(accepted.as_os_str(), r"C:\work\Sfera");
+    let typed = format!(" {}{} ", crate::testing::native(r"C:\work\Sfera"), std::path::MAIN_SEPARATOR);
+    let accepted = folder_from_text(&typed, |_| true).unwrap();
+    assert_eq!(accepted.as_os_str(), crate::testing::native(r"C:\work\Sfera").as_str());
     assert!(folder_from_text(" ", Path::is_dir).is_err());
     let file = here.join("Cargo.toml");
     assert!(folder_from_text(&file.to_string_lossy(), Path::is_dir).is_err());
@@ -209,7 +210,7 @@ fn the_arrows_enter_the_list_and_move_through_it_and_enter_picks_before_it_start
     assert_eq!((highlighted(&st), picker(&st).list.scroll()), (Some(0), 0.0));
     press(&mut st, KeyName::Down);
     press(&mut st, KeyName::Enter);
-    assert_eq!(picker(&st).field.text(), r"C:\work\project-01");
+    assert_eq!(picker(&st).field.text(), crate::testing::native(r"C:\work\project-01"));
     assert_eq!((highlighted(&st), picker(&st).focus), (None, FOLDER));
     assert!(st.toasts.is_empty(), "the first Enter only picks");
     press(&mut st, KeyName::Enter);
@@ -248,7 +249,7 @@ fn the_wheel_and_the_scrollbar_scroll_and_only_rows_in_view_take_a_click() {
     assert_eq!(rows[0].1, 2, "row 2 is half in view");
     assert!(rows.iter().all(|(r, _)| r.y >= list_top && r.bottom() <= list_top + ROWS as f32 * ROW_H));
     dialogs::click(&mut st, Instant::now(), ROW + rows[1].1 as u32, 0.0);
-    assert_eq!(picker(&st).field.text(), r"C:\work\project-03");
+    assert_eq!(picker(&st).field.text(), crate::testing::native(r"C:\work\project-03"));
     assert_eq!(picker(&st).list.scroll(), 70.0, "picking does not move the list");
 
     dialogs::wheel(&mut st, 0.0, 0.0, -10_000.0);
@@ -388,7 +389,10 @@ fn a_folder_left_out_of_the_list_can_still_be_typed_or_browsed_to() {
 #[test]
 fn a_row_tooltip_gives_the_full_path() {
     let mut st = state_with(&numbered(3));
-    assert_eq!(st.dialog_tip(Target::Dialog(ROW + 2)).as_deref(), Some(r"C:\work\project-02"));
+    assert_eq!(
+        st.dialog_tip(Target::Dialog(ROW + 2)).as_deref(),
+        Some(crate::testing::native(r"C:\work\project-02").as_str())
+    );
     assert_eq!(st.dialog_tip(Target::Dialog(ROW + 3)), None);
     assert_eq!(st.dialog_tip(Target::Dialog(OK)), None);
     st.dialog = None;
@@ -590,7 +594,7 @@ fn start_says_json_mode_only_when_it_was_ticked() {
     assert!(st.toasts.find(|t| t.contains("Started a new session in project-01 as Main in JSON mode")).is_some());
     assert_eq!(st.streams.json_once, None, "the one-off ends with its launch");
     assert_eq!(st.config.chat.engine, None);
-    let cwd = PathBuf::from(r"C:\work\project-01");
+    let cwd = PathBuf::from(crate::testing::native(r"C:\work\project-01"));
     assert_eq!(st.folder_open(&cwd, App::Desktop), ("main", App::Cli), "the folder keeps account and app only");
 }
 

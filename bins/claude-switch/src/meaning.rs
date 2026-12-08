@@ -67,8 +67,9 @@ impl Meaning {
         }
     }
 
-    /// A test's own run, held until cancelled.
+    /// A test's own run, held until cancelled (the update's tests, which are Windows-only).
     #[cfg(test)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn hold(&mut self) {
         let job = Job::start(
             || {},
