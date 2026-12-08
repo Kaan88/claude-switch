@@ -1,0 +1,88 @@
+//! The main screens drawn by the window's own code at the scales a desktop uses (1, 1.25, 1.5
+//! and 2), to check this platform's fonts: shaping, missing glyphs, fallback, and layout at a
+//! fractional scale. No window opens and only the demo data is drawn, plus one terminal tab whose
+//! program runs in a real pseudo-terminal. To draw them:
+//!
+//! ```text
+//! CS_PLATFORM_SHOTS=<folder> cargo test -p claude-switch -- --ignored platform_screenshots
+//! ```
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use super::readme_shots::{IDLE, Size, chat_window, settled_at, show, tab, window};
+use crate::dialogs::{self, Dialog};
+
+/// Text a terminal has to draw right: accented, Turkish, CJK, emoji, box drawing, a combining
+/// mark, and the SGR styles Claude Code uses.
+#[cfg(unix)]
+const SAMPLE: &str = r#"printf '\033[1mBold\033[0m \033[3mitalic\033[0m \033[4munder\033[0m \033[2mdim\033[0m \033[7mreverse\033[0m\n'
+printf 'Türkçe: ğüşıöç İĞÜŞÖÇ  Deutsch: Größe straße  Français: déjà vu, e\314\201\n'
+printf 'CJK: 漢字かなカナ 한국어  Emoji: 🚀 ✅ ❯ ⏺ ⎿ ✻ ★ ✓ ✗  Arrows: ← ↑ → ↓ ↵\n'
+printf '╭──────────────╮\n│ box drawing  │\n╰──────────────╯  ▁▂▃▄▅▆▇█ ░▒▓\n'
+for c in 31 32 33 34 35 36; do printf "\033[${c}m■ \033[0m"; done
+printf '\033[38;5;208m256-colour\033[0m \033[38;2;120;160;255mtruecolour\033[0m\n'
+printf 'TERM=%s  COLUMNS=%s  LINES=%s\n' "$TERM" "$(tput cols 2>/dev/null)" "$(tput lines 2>/dev/null)"
+"#;
+
+/// Starts `bash -c SAMPLE` in a real pseudo-terminal of `cols` by `rows` and waits for its end.
+#[cfg(unix)]
+fn sample_term(cols: u16, rows: u16) -> crate::term::Term {
+    let command = mdshared_pty::Command::new("bash").arg("--noprofile").arg("--norc").arg("-c").arg(SAMPLE);
+    let mut term = crate::term::Term::spawn(&command, (cols, rows), || {}).expect("bash starts in a pseudo-terminal");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !term.pump().ended {
+        assert!(Instant::now() < deadline, "the sample ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    term
+}
+
+#[test]
+#[ignore = "writes screenshots at several scales; run by hand"]
+fn platform_screenshots() {
+    let scratch = crate::testing::Scratch::created("cs-platform-shots");
+    let dir = std::env::var_os("CS_PLATFORM_SHOTS").map(PathBuf::from).unwrap_or_else(|| scratch.to_path_buf());
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = Instant::now() + Duration::from_secs(1);
+    let demo = crate::demo::Transcript::new_showcase(None).unwrap();
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let size = Size { w: 1280.0, h: 800.0, scale };
+        let save = |name: &str, st: &mut crate::state::AppState, at: Instant| {
+            let bmp = settled_at(st, at, size);
+            bmp.write_png(&dir.join(format!("{name}-{}.png", (scale * 100.0) as u32))).unwrap();
+        };
+
+        let mut st = window(true);
+        save("sessions-dark", &mut st, now);
+        let mut st = window(false);
+        save("sessions-light", &mut st, now);
+
+        let (mut st, id) = chat_window(true, &demo);
+        let later = show(&mut st, id, IDLE, now);
+        tab(&mut st, id).pane.as_mut().unwrap().chat.editor.set("Türkçe ğış, 漢字, 🚀 in the composer".into());
+        save("chat", &mut st, later);
+
+        #[cfg(unix)]
+        {
+            use super::readme_shots::{claude_tab, frame_at};
+            let mut st = window(true);
+            let id = claude_tab(&mut st, "bash");
+            frame_at(&mut st, &mut mdshared_ui::anim::Animator::new(), now, size);
+            let (cols, rows) = (tab(&mut st, id).term.screen.cols(), tab(&mut st, id).term.screen.rows());
+            tab(&mut st, id).term = sample_term(cols as u16, rows as u16);
+            save("terminal", &mut st, now);
+        }
+
+        let mut st = window(true);
+        st.open_welcome();
+        save("welcome-1", &mut st, now);
+        let Some(Dialog::Welcome(mut w)) = st.dialog.take() else { panic!("no welcome") };
+        assert!(w.click(&mut st, now, dialogs::OK), "Next shows step 2");
+        st.dialog = Some(Dialog::Welcome(w));
+        save("welcome-2", &mut st, now);
+
+        let mut st = window(true);
+        st.ask_new_session();
+        save("new-session", &mut st, now);
+    }
+}

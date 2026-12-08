@@ -166,10 +166,19 @@ pub fn key(
         KeyName::Enter if keyboard == Keyboard::Claude && tm.shift && !tm.ctrl && !tm.alt => {
             KeyAction::Send(b"\x1b[13;2u".to_vec())
         }
+        // xkb names the key Space whatever it typed: a dead key then Space types the accent alone
+        // (`~`, `^`, `` ` `` on many layouts), and a Space inside a Compose sequence types nothing
+        // yet. Windows keeps its encoder's space.
+        KeyName::Space if !cfg!(windows) && !tm.ctrl && !tm.alt => {
+            printable(text).map_or(KeyAction::None, |t| KeyAction::Send(t.as_bytes().to_vec()))
+        }
         KeyName::Char(c) => {
             // AltGr is Ctrl+Alt on Windows: a key that typed a character with both held typed
-            // that character (`@`, `€`, `{` on many layouts).
-            if tm.ctrl
+            // that character (`@`, `€`, `{` on many layouts). Elsewhere AltGr is no modifier the
+            // window sees, and a key's text is never Ctrl's (xkb gives `x` for Ctrl+Alt+X), so
+            // Ctrl+Alt is the program's.
+            if cfg!(windows)
+                && tm.ctrl
                 && tm.alt
                 && let Some(t) = printable(text)
             {
@@ -312,8 +321,24 @@ mod tests {
         assert_eq!(k(KeyName::Char('k'), CTRL, None), send(b"\x0b"), "Ctrl+K is the program's");
         assert_eq!(k(KeyName::Char('d'), CTRL, Some("\u{4}")), send(b"\x04"));
         assert_eq!(k(KeyName::Char('b'), ALT, Some("b")), send(b"\x1bb"));
-        assert_eq!(k(KeyName::Char('q'), ALTGR, Some("@")), send(b"@"));
         assert_eq!(k(KeyName::Char('x'), ALTGR, None), send(b"\x1b\x18"));
+        if cfg!(windows) {
+            assert_eq!(k(KeyName::Char('q'), ALTGR, Some("@")), send(b"@"));
+        } else {
+            // xkb: AltGr is not a modifier the window sees, and Ctrl+Alt+X's text is `x`.
+            assert_eq!(k(KeyName::Char('@'), NONE, Some("@")), send(b"@"));
+            assert_eq!(k(KeyName::Char('x'), ALTGR, Some("x")), send(b"\x1b\x18"));
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_dead_key_then_space_types_the_accent_and_a_compose_space_types_nothing_yet() {
+        assert_eq!(k(KeyName::Space, NONE, Some("~")), send(b"~"));
+        assert_eq!(k(KeyName::Space, SHIFT, Some("^")), send(b"^"));
+        assert_eq!(k(KeyName::Space, NONE, Some(" ")), send(b" "));
+        assert_eq!(k(KeyName::Space, NONE, None), KeyAction::None);
+        assert_eq!(k(KeyName::Space, CTRL, Some(" ")), send(b"\0"), "Ctrl+Space is still NUL");
     }
 
     #[test]
