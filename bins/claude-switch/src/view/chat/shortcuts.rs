@@ -274,7 +274,6 @@ impl AppState {
             }
             Control::PinCommand(i) => {
                 let Some(cmd) = chat.commands.catalog.get(i) else { return };
-                let old = self.win_file.chat_pins.clone();
                 let pins = &mut self.win_file.chat_pins;
                 if let Some(at) = pins.iter().position(|p| *p == cmd.name) {
                     pins.remove(at);
@@ -286,10 +285,9 @@ impl AppState {
                     return;
                 }
                 chat.commands.reset();
-                if let Err(err) = self.write_window() {
-                    self.win_file.chat_pins = old;
-                    self.error("Could not save command pins", err.to_string());
-                }
+                // On the writer thread: a failed write keeps the pins here, says so and is tried
+                // again (`autosave_apply`).
+                self.save_window();
             }
             _ => {}
         }

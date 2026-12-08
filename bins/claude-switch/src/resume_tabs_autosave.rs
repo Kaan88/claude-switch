@@ -12,18 +12,20 @@
 //! and a tab whose live record is missing for the moment, or whose program has just ended, keeps
 //! the id it was opened with or last verified as (`rows`).
 //!
-//! The write itself (a temporary file, a flush to disk and a rename) runs on a thread of its own,
-//! one at a time, so a busy disk never stalls a frame; the UI thread only compares text. The next
-//! check waits until the write before it has ended and its result is applied (the written text is
-//! the next baseline). Every synchronous write (the exit, dismissing the offer) first waits for a
-//! write still under way ([`AppState::autosave_drain`]), so the order of writes and the conflict
-//! check stay those of a single thread.
+//! The write itself (a lock, a read of the file to compare, a temporary file flushed to disk and a
+//! rename) runs on the writer thread (`save_queue`), one at a time, so a busy disk never stalls a
+//! frame, a key or a click; the UI thread only compares text. The next check waits until the write
+//! before it has ended and its result is applied (the written text is the next baseline): a check
+//! asked for meanwhile, also the one after input that opened or closed a tab
+//! ([`AppState::checkpoint_input`]), runs at the wake that write's end sends, with the tabs as they
+//! are then, so a burst of input is one write. Every synchronous write (the exit, dismissing the
+//! offer) first waits for a write still under way ([`AppState::autosave_drain`]), so the order of
+//! writes and the conflict check stay those of a single thread.
 //!
 //! A second window writes neither file while it runs. Its tabs go to a file of its own instead
 //! (`side`), which the next first window takes in when this window ended without closing.
 
 use std::path::PathBuf;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use claude_switch_core::Refusal;
@@ -31,6 +33,7 @@ use mdshared_ui::infobar::{InfoBar, Severity};
 
 use super::side::{Left, Side};
 use super::{Entry, RestoreTabs, UNREAD_TITLE, encode, path, rows, saved_id};
+use crate::save_queue::{self, Poll, Ticket};
 use crate::state::AppState;
 
 /// How long after a change the check runs: a burst of changes (a drag, a restore) is one write.
@@ -59,7 +62,7 @@ struct Planned {
 type Outcome = Option<(String, Result<(), Refusal>)>;
 
 #[derive(Default)]
-struct Done {
+pub(crate) struct Done {
     tabs: Outcome,
     window: Outcome,
     /// A second window's own file.
@@ -101,7 +104,7 @@ pub struct Autosave {
     tabs_retry: Retry,
     window_retry: Retry,
     /// The write under way on the writer thread.
-    writing: Option<JoinHandle<Done>>,
+    pub(crate) writing: Option<Ticket<Done>>,
     /// Another window replaced the saved tabs: this one writes none until the user takes over.
     pub(crate) blocked: bool,
     /// Saved rows this window keeps beside its own tabs: those of a first window that ended
@@ -125,9 +128,6 @@ pub struct Autosave {
     adopted: Vec<Left>,
     /// Older side files already superseded by the files we are adopting.
     pub(super) absorbed: std::collections::BTreeSet<String>,
-    /// Writes run on the calling thread (tests).
-    #[cfg(test)]
-    pub(crate) inline: bool,
 }
 
 impl Autosave {
@@ -214,20 +214,65 @@ fn run(tabs: Option<Planned>, window: Option<Planned>, side: Option<Planned>) ->
 }
 
 impl AppState {
-    /// A user action that can change the tabs or the text in a message box has finished.
+    /// A user action that can change the tabs or the text in a message box has finished: the
+    /// tabs are handed to the writer thread now, not at the next check. This never waits for the
+    /// disk. While a write is under way the check is due at once instead, and runs at the wake
+    /// that write's end sends (`autosave_collect`, then the timer), with the tabs as they are then:
+    /// the latest state is what is written, after the write before it.
     pub(crate) fn checkpoint_input(&mut self, now: Instant) {
         if self.source.window_file().is_none() || self.quit {
             return;
         }
-        self.autosave_drain();
+        self.autosave_collect(now);
+        if self.autosave.writing.is_some() {
+            self.autosave.due = Some(now);
+            return;
+        }
         let side = self.side_plan(now);
         let tabs = self.tabs_plan(now);
-        self.autosave_apply(run(tabs, None, side), now);
-        // A compare refused above: keep this edit in our private file immediately.
-        if self.autosave.blocked {
+        self.autosave_write(tabs, None, side, now);
+        // A compare refused above (written here, in tests): keep this edit in our private file
+        // now. On the writer thread the refusal makes the check due at once (`autosave_apply`).
+        if self.autosave.blocked && self.autosave.writing.is_none() {
             let side = self.side_plan(now);
-            self.autosave_apply(run(None, None, side), now);
+            self.autosave_write(None, None, side, now);
         }
+    }
+
+    /// A setting kept in window.ini changed (`save_window`): window.ini is handed to the writer
+    /// thread now, or due at once while a write is under way. A wait after a failed write is
+    /// cut short, as this was asked for.
+    pub(crate) fn autosave_window_now(&mut self, now: Instant) {
+        if self.source.window_file().is_none() || self.quit {
+            return;
+        }
+        self.autosave.window_retry.at = None;
+        self.autosave_collect(now);
+        if self.autosave.writing.is_some() {
+            self.autosave.due = Some(now);
+            return;
+        }
+        let window = self.window_plan(now);
+        self.autosave_write(None, window, None, now);
+    }
+
+    /// Hands the planned writes to the writer thread (in tests: writes them here and applies the
+    /// result). True when something was shown.
+    fn autosave_write(
+        &mut self,
+        tabs: Option<Planned>,
+        window: Option<Planned>,
+        side: Option<Planned>,
+        now: Instant,
+    ) -> bool {
+        if tabs.is_none() && window.is_none() && side.is_none() {
+            return false;
+        }
+        if save_queue::inline() {
+            return self.autosave_apply(run(tabs, window, side), now);
+        }
+        self.autosave.writing = Some(save_queue::submit(self.wake_fn(), move || run(tabs, window, side)));
+        false
     }
 
     /// After the window opened: window.ini as read is the baseline, and the slow check starts.
@@ -283,43 +328,28 @@ impl AppState {
         let side = self.side_plan(now);
         let tabs = self.tabs_plan(now);
         let window = self.window_plan(now);
-        if tabs.is_some() || window.is_some() || side.is_some() {
-            #[cfg(test)]
-            let inline = self.autosave.inline;
-            #[cfg(not(test))]
-            let inline = false;
-            if inline {
-                shown |= self.autosave_apply(run(tabs, window, side), now);
-            } else {
-                let wake = self.wake_fn();
-                let spawned = std::thread::Builder::new().name("autosave".into()).spawn(move || {
-                    let done = run(tabs, window, side);
-                    wake();
-                    done
-                });
-                match spawned {
-                    Ok(handle) => self.autosave.writing = Some(handle),
-                    // No thread: the next check tries again.
-                    Err(_) => self.autosave.due = Some(now + SETTLE),
-                }
-            }
-        }
+        shown |= self.autosave_write(tabs, window, side, now);
         shown | self.autosave_hint()
     }
 
     /// Applies a write that has ended. True when something was shown.
     pub fn autosave_collect(&mut self, now: Instant) -> bool {
-        if !self.autosave.writing.as_ref().is_some_and(JoinHandle::is_finished) {
-            return false;
-        }
-        let done = self.autosave.writing.take().map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+        let Some(ticket) = &self.autosave.writing else { return false };
+        let done = match ticket.poll() {
+            Poll::Pending => return false,
+            Poll::Done(done) => done,
+            // Nothing is known of it: the baseline stays, so the next check plans it again.
+            Poll::Lost => Done::default(),
+        };
+        self.autosave.writing = None;
         self.autosave_apply(done, now) | self.autosave_hint()
     }
 
-    /// Waits for a write still under way and applies it, before a synchronous write.
+    /// Waits for a write still under way and applies it, before a synchronous write (the exit,
+    /// and rare explicit actions: dismissing the offer, taking over, reading the file again).
     pub fn autosave_drain(&mut self) {
-        if let Some(handle) = self.autosave.writing.take() {
-            let done = handle.join().unwrap_or_default();
+        if let Some(ticket) = self.autosave.writing.take() {
+            let done = ticket.wait().unwrap_or_default();
             self.autosave_apply(done, Instant::now());
         }
     }
@@ -333,8 +363,12 @@ impl AppState {
                 // What was taken in from other windows' files is in that text (`tabs_to_save`).
                 self.autosave.saved_adopted();
             }
-            // The file holds what another window wrote: refused, never overwritten.
-            Some((_, Err(Refusal::Invalid(_)))) => self.autosave.blocked = true,
+            // The file holds what another window wrote: refused, never overwritten. This window's
+            // tabs go to its private file at the check that is now due.
+            Some((_, Err(Refusal::Invalid(_)))) => {
+                self.autosave.blocked = true;
+                self.autosave.due = Some(now);
+            }
             // Reported once until a write succeeds again.
             Some((_, Err(error))) if self.autosave.tabs_retry.failed(now) => {
                 self.error("Could not save terminal tabs", format!("{error} Trying again while Switch runs."));

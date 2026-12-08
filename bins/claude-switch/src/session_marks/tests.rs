@@ -148,3 +148,42 @@ fn handover_for_a_verified_tab_missing_from_the_index_refreshes_and_explains() {
     assert!(st.info.is_some());
     assert!(st.dialog.is_none());
 }
+
+#[test]
+fn the_timers_save_runs_on_the_writer_thread_and_keeps_changes_made_meanwhile() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    st.select_first();
+    let s = st.selected_session().unwrap().clone();
+    st.marks = Marks::default();
+    let scratch = crate::testing::Scratch::new("cs-marks-soon");
+    let root = scratch.to_path_buf();
+    let roots = Roots { home: root.clone(), appdata: root.clone() };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    st.source = Source::Real(roots.clone());
+    crate::save_queue::set_threaded(true);
+    // The writer is busy (a slow disk): the save is handed over and nothing here waits for it.
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let busy = {
+        let gate = gate.clone();
+        crate::save_queue::submit(|| {}, move || drop(gate.lock()))
+    };
+    st.marks.rename(&s.id, &s.file, "First");
+    st.save_marks_soon();
+    assert!(st.marks_job.is_some());
+    assert!(!st.collect_marks(), "still waiting behind the busy writer");
+    // Another change and another save meanwhile: it follows the one under way.
+    st.marks.pin(&s.id, &s.file, true);
+    st.save_marks_soon();
+    drop(held);
+    assert!(busy.wait().is_some());
+    st.drain_marks();
+    st.drain_marks();
+    let disk = Marks::load(&roots).unwrap();
+    assert_eq!((disk.name(&s.id), disk.pinned(&s.id)), (Some("First"), true));
+    assert_eq!((st.marks.name(&s.id), st.marks.pinned(&s.id)), (Some("First"), true));
+    assert!(st.info.is_none());
+    assert!(st.marks.unchanged(&roots), "what is here is what was written");
+    crate::save_queue::set_threaded(false);
+}

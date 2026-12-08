@@ -1,5 +1,13 @@
 use super::*;
 
+type ConfigResult = Result<Config, Box<(claude_switch_core::Refusal, (Config, bool))>>;
+
+/// A save of the settings on the writer thread: the settings as handed over, and its result.
+pub(crate) struct ConfigJob {
+    sent: Config,
+    ticket: crate::save_queue::Ticket<ConfigResult>,
+}
+
 impl AppState {
     pub fn apply_committed_usage(&mut self, enabled: bool) {
         self.config.show_usage = enabled;
@@ -16,11 +24,69 @@ impl AppState {
         }
     }
 
+    /// Saves the settings on the writer thread (`save_queue`): the result (the settings as saved,
+    /// with another window's changes merged in, or a refusal) is applied at the wake its end
+    /// sends ([`Self::collect_config`]). A change made meanwhile is saved right after, from the
+    /// same baseline, so the merge takes in what the first save wrote.
     pub fn save_config(&mut self) {
         if self.config_damaged {
             return;
         }
-        match self.source.save_config(&self.config_baseline, &self.config) {
+        self.collect_config();
+        if self.config_job.is_some() {
+            // Saved again once that one has ended (`config_applied`).
+            return;
+        }
+        let source = self.source.clone();
+        let baseline = self.config_baseline.clone();
+        let sent = self.config.clone();
+        let saving = sent.clone();
+        let ticket = crate::save_queue::submit(self.wake_fn(), move || {
+            source.save_config(&baseline, &saving).map_err(|error| Box::new((error, source.load_config())))
+        });
+        self.config_job = Some(ConfigJob { sent, ticket });
+        if crate::save_queue::inline() {
+            self.collect_config();
+        }
+    }
+
+    /// Applies a save of the settings that has ended. True when something changed.
+    pub fn collect_config(&mut self) -> bool {
+        let Some(job) = &self.config_job else { return false };
+        let done = match job.ticket.poll() {
+            crate::save_queue::Poll::Pending => return false,
+            crate::save_queue::Poll::Done(done) => Some(done),
+            crate::save_queue::Poll::Lost => None,
+        };
+        let job = self.config_job.take().expect("checked above");
+        self.config_applied(&job.sent, done);
+        true
+    }
+
+    /// Waits for a save of the settings still under way and applies it (the exit).
+    pub fn drain_config(&mut self) {
+        // A change made while one ran is saved after it: wait for that one too.
+        while let Some(job) = self.config_job.take() {
+            let done = job.ticket.wait();
+            self.config_applied(&job.sent, done);
+        }
+    }
+
+    fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
+        let done = match done {
+            // Changed here meanwhile: saved again from the same baseline, which also takes in what
+            // this save wrote; its result is the one applied.
+            Some(Ok(_)) if self.config != *sent => {
+                self.save_config();
+                return;
+            }
+            Some(done) => done,
+            None => Err(Box::new((
+                claude_switch_core::Refusal::Io("The save ended without a result.".into()),
+                self.source.load_config(),
+            ))),
+        };
+        match done {
             Ok(config) => {
                 let workers_changed =
                     config.workers != self.config_baseline.workers || config.accounts != self.config_baseline.accounts;
@@ -34,8 +100,8 @@ impl AppState {
                     self.sync_worker_accounts();
                 }
             }
-            Err(error) => {
-                let (config, damaged) = self.source.load_config();
+            Err(failed) => {
+                let (error, (config, damaged)) = *failed;
                 self.config_damaged = damaged;
                 self.config_baseline = config.clone();
                 self.config = config;
@@ -49,6 +115,7 @@ impl AppState {
     }
 
     pub fn reset_settings(&mut self, now: Instant) {
+        self.drain_config();
         if !self.config_damaged {
             return;
         }
@@ -124,4 +191,39 @@ fn ui_settings_publish_bridge_only_after_commit_and_after_reset() {
     app.reset_settings(Instant::now());
     assert!(!app.config_damaged);
     assert_eq!(bridge(), before);
+}
+
+#[test]
+fn a_settings_save_runs_on_the_writer_thread_and_a_change_made_meanwhile_follows_it() {
+    use claude_switch_core::{Roots, config};
+    let scratch = crate::testing::Scratch::new("cs-config-soon");
+    let folder = scratch.to_path_buf();
+    let roots = Roots { home: folder.clone(), appdata: folder };
+    config::save(&roots, &config::load(&roots)).unwrap();
+    let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    crate::save_queue::set_threaded(true);
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let busy = {
+        let gate = gate.clone();
+        crate::save_queue::submit(|| {}, move || drop(gate.lock()))
+    };
+    let archived = app.config.show_archived;
+    app.config.show_archived = !archived;
+    app.save_config();
+    assert!(app.config_job.is_some(), "handed to the writer thread");
+    assert!(!app.collect_config());
+    // Changed again before that save ran: saved right after it, from the same baseline.
+    let embedded = app.config.embedded_terminal;
+    app.config.embedded_terminal = !embedded;
+    app.save_config();
+    drop(held);
+    assert!(busy.wait().is_some());
+    app.drain_config();
+    app.drain_config();
+    assert!(app.config_job.is_none());
+    let disk = config::load(&roots);
+    assert_eq!((disk.show_archived, disk.embedded_terminal), (!archived, !embedded));
+    assert_eq!((app.config.show_archived, app.config.embedded_terminal), (!archived, !embedded));
+    crate::save_queue::set_threaded(false);
 }

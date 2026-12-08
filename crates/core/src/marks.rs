@@ -178,6 +178,22 @@ impl Marks {
         self.write_locked(&path)
     }
 
+    /// Takes in what a save made of `sent`, a copy of these marks handed to another thread:
+    /// `saved` is that copy as the save left it (the file as it was then, with `sent`'s changes
+    /// applied, written or not). Changes made here since `sent` was taken stay, and win over a
+    /// value the save took in from another window; the next save writes them.
+    pub fn adopt(&mut self, sent: &Marks, saved: Marks) {
+        if self.data == sent.data {
+            *self = saved;
+            return;
+        }
+        // `theirs` is kept for a field both changed: here, that is this window's newer change.
+        let merged = crate::merge::three_way(Some(&sent.data), Some(&saved.data), Some(&self.data), DEPTH);
+        self.data = merged.value.unwrap_or_else(|| json!({}));
+        self.base = saved.base;
+        self.original = saved.original;
+    }
+
     fn write_locked(&mut self, path: &Path) -> Result<(), Refusal> {
         let written = json_bytes(path, &self.data)?;
         write_atomic(path, &written)?;
@@ -629,6 +645,30 @@ impl Marks {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adopting_a_save_keeps_the_changes_made_while_it_ran() {
+        let file = Path::new("/t/a.jsonl");
+        let mut here = Marks::default();
+        here.rename("a", file, "Sent");
+        let sent = here.clone();
+        // The save took in another window's mark and wrote both.
+        let mut saved = sent.clone();
+        saved.data["sessions"]["b"] = json!({"name": "Theirs"});
+        saved.base = saved.data.clone();
+        saved.original = Some(b"written".to_vec());
+        // Meanwhile, here: a pin, and the same name changed again.
+        here.pin("a", file, true);
+        here.rename("a", file, "Newer");
+        here.adopt(&sent, saved.clone());
+        assert_eq!((here.name("a"), here.pinned("a"), here.name("b")), (Some("Newer"), true, Some("Theirs")));
+        assert_eq!(here.original, saved.original);
+        assert_ne!(here.data, here.base, "the newer changes are still to be saved");
+        // Nothing changed meanwhile: the save's result is taken whole.
+        let mut quiet = sent.clone();
+        quiet.adopt(&sent, saved.clone());
+        assert_eq!(quiet.data, saved.data);
+    }
+
     #[test]
     fn unchanged_but_damaged_hidden_marks_do_not_authorize_batch_naming() {
         let t = TempDir::new("marks-privacy");
