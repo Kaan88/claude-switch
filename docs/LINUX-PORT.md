@@ -42,6 +42,8 @@ Its paths are the other machine's (`C:\Users\kaank\Desktop\x\src\main.rs`). Swit
 2. **Tell the compact.** The compact prompt gets the pairs and is asked to write every path in its new form, with `/` separators.
 3. **Check the note.** After the compact, Switch rewrites any old path the model left (longest prefix first, `\` to `/`, Windows case ignored). A path no pair covers stays as written, and the note gets one line at the top: "Imported from Windows: `C:\...\x` is now `/home/.../x`; other Windows paths may not exist here."
 
+**Picking sessions:** "Import sessions…" opens a window where the user gives a Claude folder (a copied `.claude` or its `projects` folder). Switch lists its sessions the way the main window does (names, folders, dates, the same search, read through the same core scan with that folder as the root) instead of bare ids. The user ticks one or more; each is compacted and opened as above, and the path pairs are asked once per old project folder. Nothing in the picked folder is written.
+
 Old paths inside the original transcript are not rewritten: they are history, and the new session only sees the note.
 
 ## Later
