@@ -408,7 +408,7 @@ mod tests {
         for size in [18, 36, TRAY_SIZE] {
             let icon = glyph(size).expect("the icon is drawn");
             assert_eq!((icon.width, icon.height), (size, size));
-            let pixels: Vec<&[u8]> = icon.rgba.chunks_exact(4).collect();
+            let (pixels, _) = icon.rgba.as_chunks::<4>();
             // One colour: every pixel white, the shape in the alpha alone.
             assert!(pixels.iter().all(|p| p[..3] == [255, 255, 255]));
             let alpha = |x: u32, y: u32| pixels[(y * size + x) as usize][3];
