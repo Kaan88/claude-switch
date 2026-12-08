@@ -69,4 +69,4 @@ Old paths inside the original transcript are not rewritten: they are history, an
 - **P1 core use** (2–3 weeks): session list, Chat, PTY tabs, launching `claude`, /proc process detection, Trash, symlinks, `$SHELL`, handovers. Risk: handover pipe and stream process semantics.
 - **P2 desktop** (1–2 weeks): tray, notifications, clipboard, single instance, KDE effects, preview.
 - **P3 AppImage** (1 week): build in CI, the toolkit's updater.
-- **P4 import** (1 week): "Import and compact" with the path pairs above. Works on Windows too (a session copied from Linux, or from another Windows user).
+- **P4 import** (1 week): "Import and compact" with the path pairs above. Works on Windows too (a session copied from Linux, or from another Windows user). Built on Windows (2026-12-08): "Import sessions…" in the main menu and the palette (`bins/claude-switch/src/import_dialog.rs`, `crates/core/src/import.rs`); not yet run against Claude Code with a real copied folder.
