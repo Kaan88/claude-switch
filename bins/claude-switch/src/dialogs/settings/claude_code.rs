@@ -88,11 +88,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         let (list, index) = options(st, setting);
         let names: Vec<&str> = list.iter().map(|(name, _)| name.as_str()).collect();
         let row = Row::choice(id, label, &names, index);
-        rows.push(if id == SET_MODEL {
-            row.help(format!("Saved in {master}, shared with the accounts."))
-        } else {
-            row
-        });
+        rows.push(if id == SET_MODEL { row.help(format!("Shared; saved in {master}.")) } else { row });
     }
     let switches = ["Chrome by default", "Auto-compact", "Verbose output"];
     for ((id, setting, default), label) in SWITCHES.into_iter().zip(switches) {

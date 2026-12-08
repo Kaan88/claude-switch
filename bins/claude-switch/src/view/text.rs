@@ -13,8 +13,13 @@ use mdshared_ui::theme::Palette;
 
 use super::links;
 
-const UI: &str = "Segoe UI, Noto Sans, sans-serif";
-const MONO: &str = "Cascadia Mono, Consolas, monospace";
+/// On macOS the families the toolkit's painter and Markdown use there: SF (fontique's `system-ui`),
+/// then Helvetica Neue. The generic `sans-serif` is Helvetica, whose lines are set tighter than
+/// the rendered messages beside them; `monospace` is Courier.
+const UI: &str =
+    if cfg!(target_os = "macos") { "system-ui, Helvetica Neue, sans-serif" } else { "Segoe UI, Noto Sans, sans-serif" };
+const MONO: &str =
+    if cfg!(target_os = "macos") { "SF Mono, Menlo, Monaco, monospace" } else { "Cascadia Mono, Consolas, monospace" };
 
 thread_local! {
     static SHAPER: RefCell<(FontContext, LayoutContext<Brush>)> =

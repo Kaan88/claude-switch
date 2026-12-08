@@ -672,7 +672,10 @@ fn the_json_box_fits_at_the_minimum_window_size() {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let text = mdshared_ui::check::TICK + 8.0 + p.measure(Face::Ui, 13.0, "Open in JSON mode");
         let note = 10.0 + p.measure(Face::Ui, 12.0, "for this opening only");
-        assert!(json.w >= text, "{size:?}: the label is whole");
+        assert!(
+            json.w >= text,
+            "{size:?}: the label is whole ({json:?} for {text}; field {field:?}, ok {ok:?}, cancel {cancel:?})"
+        );
         assert!(json.x + text + note + 24.0 <= cancel.x.min(ok.x), "{size:?}: the note ends before the buttons");
         if let Some(folder) = &shots {
             bitmap.write_png(&folder.join(format!("new-session-json-{}x{}-{scale}.png", size.0, size.1))).unwrap();

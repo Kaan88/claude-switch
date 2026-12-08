@@ -336,7 +336,7 @@ mod tests {
                 let mut bmp = Bitmap::new((760.0 * scale) as u32, (TITLE_H * scale) as u32);
                 demo.hits.clear();
                 draw(&mut demo, &mut Painter::new(&mut bmp, &mut gfx, scale), 760.0, false, false, true);
-                let logo = (10.0 * scale) as usize..(28.0 * scale) as usize;
+                let logo = ((LEAD + 10.0) * scale) as usize..((LEAD + 28.0) * scale) as usize;
                 let painted_logo_pixels = bmp
                     .pixels
                     .chunks_exact(bmp.width as usize * 4)

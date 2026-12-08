@@ -1532,7 +1532,8 @@ mod tests {
                 full > ask_layout("Yes", &mdshared_ui::theme::DARK, 1.0, grant.w - 58.0, 13.5).height() * 1.5,
                 "fixture should need a second line"
             );
-            assert!(grant.h > once.h && grant.h >= full + 8.0, "{}: {} px of text in {:?}", labels[1], full, grant);
+            // Not "taller than Yes": with a compact font two lines can fit the one-line row.
+            assert!(grant.h >= once.h && grant.h >= full + 8.0, "{}: {} px of text in {:?}", labels[1], full, grant);
         }
         fn labels_or_prompt(chat: &Chat) -> Vec<String> {
             chat.question
