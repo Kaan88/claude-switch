@@ -266,9 +266,12 @@ tokens are never sent; the window keeps any previous figures and says “Login e
 
 WinHTTP sends the token as a bearer header only to `https://api.anthropic.com/api/oauth/usage`,
 with normal Windows TLS certificate validation, no proxy, no redirects, and a 10-second request
-deadline. There is no URL override outside tests. The token lives only for the request; it is not
-part of app state, error details, logs, UI, clipboard or storage. Responses are reduced to the
-fields described below; errors carry only a kind, never response bodies or headers.
+deadline. On Linux the same request goes through ureq on rustls (ring), verified against the
+system's certificate store; the proxy variables are ignored, and once usage is turned off or the
+deadline passes, a request still connecting is not written. There is no URL override outside
+tests. The token lives only for the request; it is not part of app state, error details, logs,
+UI, clipboard or storage. Responses are reduced to the fields described below; errors carry only
+a kind, never response bodies or headers.
 
 Opening the window, account selector or Accounts page can request a reading if it is at least five
   minutes old. The selected-account usage popup can do the same for that account. The manual Refresh

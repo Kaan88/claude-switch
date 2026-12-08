@@ -1,27 +1,34 @@
-//! WinHTTP transport. No configurable destination, proxy, redirects or certificate bypass.
+//! The usage request: WinHTTP on Windows, ureq with rustls elsewhere. No configurable
+//! destination, proxy, redirects or certificate bypass.
 
 use claude_switch_core::Roots;
 use claude_switch_core::usage::{Error, Reading};
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use claude_switch_core::usage::{Token, now_ms};
 use std::path::Path;
 
 #[cfg(windows)]
+use win as transport;
+
+#[cfg(unix)]
+use unix as transport;
+
+#[cfg(any(windows, unix))]
 pub fn fetch(roots: &Roots, dir: &Path, enabled: &dyn Fn() -> bool) -> Result<Reading, Error> {
-    win::production(roots, dir, enabled, reading)
+    transport::production(roots, dir, enabled, reading)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn reading(token: &Token, body: &[u8]) -> Result<Reading, Error> {
     token.reading(body, now_ms())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub fn fetch_shape(roots: &Roots, dir: &Path, labels: bool) -> Result<serde_json::Value, Error> {
-    win::production(roots, dir, || true, |token, body| token.shape(body, labels))
+    transport::production(roots, dir, || true, |token, body| token.shape(body, labels))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn fetch_shape(_roots: &Roots, _dir: &Path, _labels: bool) -> Result<serde_json::Value, Error> {
     Err(Error::Network)
 }
@@ -44,10 +51,13 @@ pub fn attach_diagnostic_console() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn fetch(_roots: &Roots, _dir: &Path, _enabled: &dyn Fn() -> bool) -> Result<Reading, Error> {
     Err(Error::Network)
 }
+
+#[cfg(unix)]
+mod unix;
 
 #[cfg(windows)]
 mod win {
