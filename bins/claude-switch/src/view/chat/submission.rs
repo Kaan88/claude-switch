@@ -876,14 +876,6 @@ impl AppState {
             chat.refused(REMOVE_ATTACHMENTS, None);
             return;
         }
-        // Off Windows a picture goes as a saved PNG's path, once none is still loading.
-        #[cfg(not(windows))]
-        if !chat.pictures_loading()
-            && let Err(error) = pictures_to_files(&mut chat.chips, super::super::attach::save_picture)
-        {
-            chat.refused(error, None);
-            return;
-        }
         let Some(bytes) = message_bytes(&chat.chips, text, notice) else {
             chat.refused(BAD_TEXT, None);
             return;
@@ -2272,31 +2264,6 @@ fn attached_line(chips: &[Chip], line: &str) -> Result<String, &'static str> {
     Ok(format!("{} {paths}", line.trim_end()))
 }
 
-/// Off Windows a pasted picture reaches Claude Code as a PNG file with its path in the message
-/// (Claude Code takes an image file's path as the picture): Chat does not stage pictures on that
-/// clipboard (`clipboard/linux.rs`). Each ready picture becomes a file chip; on an error none does.
-#[cfg(not(windows))]
-fn pictures_to_files(
-    chips: &mut [Chip],
-    save: impl Fn(&[u8]) -> std::io::Result<std::path::PathBuf>,
-) -> Result<(), &'static str> {
-    let mut saved = Vec::new();
-    for (index, chip) in chips.iter().enumerate() {
-        let Chip::Clipboard(picture) = chip else { continue };
-        let png = picture.to_png().ok_or(NO_PICTURE_FILE)?;
-        let path = save(&png).map_err(|_| NO_PICTURE_FILE)?;
-        // A path the paste cannot carry would be dropped from the message without a word.
-        if super::super::attach::paths(std::slice::from_ref(&path)).is_empty() {
-            return Err(NO_PICTURE_FILE);
-        }
-        saved.push((index, path));
-    }
-    for (index, path) in saved {
-        chips[index] = Chip::Path(path);
-    }
-    Ok(())
-}
-
 /// Built-in commands that only change settings or show a panel and never start a model turn. Any
 /// other command (skills, plugins, custom prompts, unknown names) is taken to start one.
 const LOCAL_COMMANDS: [&str; 22] = [
@@ -2487,6 +2454,9 @@ fn stage_picture(
     let pane = tab.pane.as_mut().unwrap();
     let chat = &mut pane.chat;
     let allow_loss = initial.is_some_and(|(_, allowed)| allowed);
+    // Off Windows the prepared picture carries its own key (its path, pasted); on Windows, and
+    // in the demo, Alt+V takes it from the clipboard.
+    let key = prepared.as_ref().and_then(clipboard::PreparedPicture::paste).unwrap_or(IMAGE_KEY).to_vec();
     let showing = if let Some(clipboard) = &mut wait.clipboard {
         clipboard
             .show(prepared.expect("native clipboard uses the handoff worker"), allow_loss)
@@ -2519,7 +2489,7 @@ fn stage_picture(
     chat.error = None;
     chat.retry = None;
     chat.image_wait = Some(wait);
-    if let Err(error) = write(tab, IMAGE_KEY, "") {
+    if let Err(error) = write(tab, &key, "") {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.image_wait = None;
         chat.staging.recovery = Some(Recovery::Picture(stamp));

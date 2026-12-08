@@ -3252,8 +3252,6 @@ fn a_draft_held_for_the_input_carries_the_notice_once_when_it_goes() {
     assert_eq!(user_sends(&mut f, "next"), "next");
 }
 
-// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
-#[cfg(windows)]
 #[test]
 fn a_message_with_a_picture_carries_the_notice_once_or_leaves_it_pending() {
     use crate::view::chat::clipboard;

@@ -226,8 +226,6 @@ fn a_command_goes_through_its_echo_to_enter_at_the_idle_input_of_a_cut_off_call(
     assert!(f.writes().is_empty() && f.chat().error.is_none());
 }
 
-// The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
-#[cfg(windows)]
 #[test]
 fn a_picture_goes_at_the_idle_input_of_a_cut_off_call() {
     let mut f = resumed(RESUMED_INTERRUPTED);

@@ -1061,8 +1061,6 @@ mod tests {
         assert_eq!(FieldBasis::of(&chat, &info), command, "more of the command: the field alone");
     }
 
-    // The Windows clipboard lease and its Alt+V; off Windows a picture goes as a file.
-    #[cfg(windows)]
     #[test]
     fn the_clipboard_loss_choice_fits_and_is_not_the_send_gate_override() {
         let mut app = super::super::tests::demo();

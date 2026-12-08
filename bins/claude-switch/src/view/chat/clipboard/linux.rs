@@ -1,9 +1,9 @@
 //! Pictures from the Wayland clipboard: its `image/png`, read through the compositor's data-control
 //! protocol (the same route the toolkit's text paste takes through arboard).
 //!
-//! Chat only reads the clipboard here. A pasted picture reaches Claude Code as a PNG file whose
-//! path goes in the message (`submission::pictures_to_files`), so nobody's copy is replaced and
-//! there is nothing to put back: the Windows lease (stage, Alt+V, restore) has no Linux half.
+//! Chat only reads the clipboard here. A picture is staged as a PNG file whose path is pasted alone
+//! on Claude Code's input (`PreparedPicture` in `clipboard.rs`), so nobody's copy is replaced and
+//! there is nothing to put back.
 
 use std::io::Read;
 use std::sync::mpsc;
@@ -54,12 +54,13 @@ fn offer<'a>(types: impl IntoIterator<Item = &'a str>) -> Offer {
 enum Taken {
     Nothing,
     Bytes(Vec<u8>),
-    TooLarge,
+    TooLarge(&'static str),
 }
 
-/// Reads the clipboard's PNG, at most `MAX_PICTURE_BYTES`. Blocks until the copying application
-/// has written it all: call it off the UI thread.
-fn read_png() -> Result<Taken, &'static str> {
+/// Reads the clipboard's PNG, at most `room` bytes and never more than a picture may hold, so a
+/// huge copy is not held in memory only to be refused. Blocks until the copying application has
+/// written it: call it off the UI thread.
+fn read_png(room: usize) -> Result<Taken, &'static str> {
     use paste::Error;
     let types = match paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified) {
         Ok(types) => types,
@@ -83,9 +84,16 @@ fn read_png() -> Result<Taken, &'static str> {
     if !kind.eq_ignore_ascii_case(PNG_TYPE) {
         return Ok(Taken::Nothing);
     }
+    let limit = room.min(MAX_PICTURE_BYTES);
     let mut bytes = Vec::new();
-    pipe.take(MAX_PICTURE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| UNREADABLE)?;
-    Ok(if bytes.len() > MAX_PICTURE_BYTES { Taken::TooLarge } else { Taken::Bytes(bytes) })
+    pipe.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| UNREADABLE)?;
+    Ok(if bytes.len() <= limit {
+        Taken::Bytes(bytes)
+    } else if limit == MAX_PICTURE_BYTES {
+        Taken::TooLarge(PICTURE_SIZE)
+    } else {
+        Taken::TooLarge(DRAFT_SIZE)
+    })
 }
 
 /// The size and side checks the Windows half makes for its PNG, in the same order.
@@ -114,7 +122,7 @@ pub(in crate::view::chat) fn picture(
     std::thread::Builder::new()
         .name("clipboard-picture".into())
         .spawn(move || {
-            let _ = send.send(read_png());
+            let _ = send.send(read_png(room));
         })
         .map_err(|_| UNREADABLE)?;
     let bytes = match receive.recv_timeout(READ_LIMIT) {
@@ -125,7 +133,7 @@ pub(in crate::view::chat) fn picture(
     };
     let bytes = match bytes {
         Taken::Nothing => return Ok(None),
-        Taken::TooLarge => return Err(PICTURE_SIZE),
+        Taken::TooLarge(error) => return Err(error),
         Taken::Bytes(bytes) => bytes,
     };
     accept(&bytes, room)?;
