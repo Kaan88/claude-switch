@@ -400,31 +400,29 @@ impl AppState {
     /// whatever the user was doing, other apps included (owner, 2026-12-02): a window in front
     /// shows it in its info bar; one behind or minimized flashes its taskbar button, or says it in
     /// a tray notice where that cannot flash (Wayland); one hidden in the tray also says it in a
-    /// tray notice. Only a handover started in this window may bring it forward.
+    /// tray notice. Where that notice cannot be shown (no notification server) and the taskbar
+    /// cannot flash, an in-app toast says it once the window comes in front
+    /// ([`Self::signal_attention`]). Only a handover started in this window may bring it forward.
     pub fn external_handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>, text: &str) {
         let Some(notice) = self.handover_signal(cx) else { return };
-        if notice {
-            self.notifications.tray.notice("Handover", text, None);
-        }
-        crate::tray::flash(cx.window());
+        self.signal_attention(cx, "Handover", text, None, notice);
     }
 
     /// A handover finished (written or failed) while the window was not in front: said as
-    /// [`Self::external_handover_attention`] says it. It never takes the focus from another program.
+    /// [`Self::external_handover_attention`] says it, a toast on the window's return included
+    /// where neither a notice nor the flash can say it. It never takes the focus from another
+    /// program.
     pub fn handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) {
         let Some(text) = self.compact.jobs.flash.take() else { return };
         let session = self.compact.jobs.flash_session.take();
         let Some(notice) = self.handover_signal(cx) else { return };
-        if notice {
-            // The session's name is the title (the app's own name labels the notice already), and a
-            // click shows its tab when one is open.
-            let (title, tab) = match &session {
-                Some((title, id)) if !title.trim().is_empty() => (title.as_str(), self.tab_of_session(id)),
-                _ => ("Handover", None),
-            };
-            self.notifications.tray.notice(title, &text, tab);
-        }
-        crate::tray::flash(cx.window());
+        // The session's name is the title (the app's own name labels the notice already), and a
+        // click shows its tab when one is open.
+        let (title, tab) = match &session {
+            Some((title, id)) if !title.trim().is_empty() => (title.clone(), self.tab_of_session(id)),
+            _ => ("Handover".to_owned(), None),
+        };
+        self.signal_attention(cx, &title, &text, tab, notice);
     }
 
     fn handover_signal(&self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) -> Option<bool> {

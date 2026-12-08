@@ -25,9 +25,56 @@ pub struct Warnings {
     // moves down does not re-arm a notice. Unknown resets conservatively share a single window.
     seen: WarningWindows,
     pub next: Option<Instant>,
-    deferred: VecDeque<String>,
+    /// Toasts waiting for the window to come in front: usage warnings, and the attention signals
+    /// of [`AppState::signal_attention`], when no notice could say them.
+    pub(crate) deferred: Deferred,
     pending: VecDeque<(String, Limit, u8)>,
     flash: bool,
+}
+
+/// What a deferred toast is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Topic {
+    /// A usage warning, dropped when usage warnings are turned off.
+    Usage,
+    /// A tab's session: dropped once that tab is closed or shown.
+    Tab(u64),
+    /// Anything else (a handover with no tab open).
+    Other,
+}
+
+/// Toasts that could not be said when they happened and wait for the window to come in front.
+#[derive(Default)]
+pub(crate) struct Deferred(VecDeque<(Topic, String)>);
+
+impl Deferred {
+    const KEPT: usize = 16;
+
+    /// Queues a toast. The same text about the same tab is said once: the older one goes.
+    pub(crate) fn push(&mut self, topic: Topic, text: String) {
+        if matches!(topic, Topic::Tab(_)) {
+            self.0.retain(|(t, old)| !(*t == topic && *old == text));
+        }
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((topic, text));
+    }
+
+    fn forget_usage(&mut self) {
+        self.0.retain(|(topic, _)| *topic != Topic::Usage);
+    }
+
+    /// Takes every queued toast, oldest first, leaving out those about a tab `stale` names (closed,
+    /// or shown already, so the user has seen it).
+    pub(crate) fn take(&mut self, stale: impl Fn(u64) -> bool) -> Vec<String> {
+        let keep = |(topic, _): &(Topic, String)| !matches!(topic, Topic::Tab(id) if stale(*id));
+        std::mem::take(&mut self.0).into_iter().filter(keep).map(|(_, text)| text).collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 fn active(limit: &Limit, now: u64) -> bool {
@@ -122,7 +169,7 @@ impl AppState {
     }
 
     pub fn clear_usage_notices(&mut self) {
-        self.usage_warnings.deferred.clear();
+        self.usage_warnings.deferred.forget_usage();
         self.usage_warnings.pending.clear();
         self.usage_warnings.flash = false;
         self.notifications.tray.discard_usage_notices();
@@ -166,31 +213,41 @@ impl AppState {
                 // No notification server: the toast waits for the window to come in front. The
                 // taskbar flash is the only other signal, and there is none on Wayland
                 // (`tray::flash`); nothing ever asks to activate the window for it.
-                let deferred = &mut self.usage_warnings.deferred;
-                if deferred.len() == 16 {
-                    deferred.pop_front();
-                }
-                deferred.push_back(text);
+                self.usage_warnings.deferred.push(Topic::Usage, text);
                 self.usage_warnings.flash = true;
             }
         }
     }
 
-    pub fn usage_warning_present(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// Says the deferred toasts once the window is in front (focused, not hidden, not minimized);
+    /// until then a usage warning flashes the taskbar where that shows (not on Wayland).
+    pub fn deferred_toasts_present(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.config.show_usage || !self.config.notifications.usage_warnings {
             self.clear_usage_notices();
-            return;
         }
         if cx.focused() && !self.notifications.hidden && cx.window().is_minimized() != Some(true) {
-            let mut pending = std::mem::take(&mut self.usage_warnings.deferred);
-            while let Some(text) = pending.pop_front() {
-                self.toast(text, cx.now());
+            if self.toast_deferred(cx.now()) {
                 cx.request_redraw_all();
             }
             self.usage_warnings.flash = false;
         } else if std::mem::take(&mut self.usage_warnings.flash) {
             crate::tray::flash(cx.window());
         }
+    }
+
+    /// Toasts what was deferred, now that the window is in front; true when anything was said. A
+    /// toast about a tab that was closed, or that is the one shown, is dropped.
+    pub(crate) fn toast_deferred(&mut self, now: Instant) -> bool {
+        if self.usage_warnings.deferred.is_empty() {
+            return false;
+        }
+        let (tabs, active) = (&self.tabs, self.tabs.active);
+        let texts = self.usage_warnings.deferred.take(|id| active == Some(id) || tabs.get(id).is_none());
+        let said = !texts.is_empty();
+        for text in texts {
+            self.toast(text, now);
+        }
+        said
     }
 
     pub fn usage_constrained(&self, clock: u64) -> Option<(&str, Vec<&Limit>)> {
