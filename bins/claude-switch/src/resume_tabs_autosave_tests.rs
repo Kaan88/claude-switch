@@ -50,7 +50,7 @@ fn row(id: &str) -> Entry {
     Entry {
         id: id.into(),
         account: "main".into(),
-        cwd: "C:/a".into(),
+        cwd: crate::testing::native("C:/a").into(),
         active: false,
         chat: None,
         opencode: false,
@@ -599,8 +599,10 @@ fn a_snapshot_another_window_wrote_blocks_the_autosave_with_a_lasting_hint_until
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-conflict");
     open_tab(&mut app, A);
     assert!(app.autosave_tabs().unwrap());
-    let other = r#"[{"id":"33333333-0000-0000-0000-000000000000","account":"main","folder":"C:/c","active":true}]"#;
-    std::fs::write(&file, other).unwrap();
+    let other = serde_json::json!([{"id":"33333333-0000-0000-0000-000000000000","account":"main",
+        "folder":crate::testing::native("C:/c"),"active":true}])
+    .to_string();
+    std::fs::write(&file, &other).unwrap();
     open_tab(&mut app, B);
     assert!(app.autosave_tabs().is_err());
     assert!(app.autosave.blocked);
@@ -1599,13 +1601,13 @@ fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
     let new = NewTab { label: "Sfera".into(), color: [0; 3], session: None, account: Some("kweb".into()) };
     let tab = tabs.open(new, Term::empty((8, 4)));
     let t = tabs.get_mut(tab).unwrap();
-    t.cwd = Some(std::path::PathBuf::from(r"C:\work\Sfera"));
+    t.cwd = Some(std::path::PathBuf::from(crate::testing::native(r"C:\work\Sfera")));
     let running = [claude_switch_core::Running {
         session_id: A.into(),
         pid: 31908,
         app: claude_switch_core::App::Cli,
         account: "kweb".into(),
-        cwd: std::path::PathBuf::from(r"C:\work\Sfera"),
+        cwd: std::path::PathBuf::from(crate::testing::native(r"C:\work\Sfera")),
     }];
     let line = super::super::identity_line(t, 31908, &running, &crate::resume_tabs::process::Processes::default());
     for part in ["tab=Sfera", "pid=31908 (gone)", "running=false", "account=kweb", "[pid=31908 account=kweb", A] {

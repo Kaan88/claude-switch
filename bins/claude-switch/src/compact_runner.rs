@@ -18,7 +18,7 @@ pub fn native_program(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|p| p.is_absolute())
         .map(|dir| dir.join(&name))
-        .find(|path| path.is_file())
+        .find(|path| crate::run::executable(path))
 }
 
 pub fn opencode() -> Result<PathBuf, String> {

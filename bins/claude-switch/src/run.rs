@@ -174,24 +174,56 @@ pub fn native_program(program: &Path) -> io::Result<PathBuf> {
     native_on_path(program, &std::env::var_os("PATH").unwrap_or_default())
 }
 
+/// Windows: only an `.exe` (a batch file would go through `cmd.exe`, which reparses the
+/// arguments). Elsewhere the system starts any executable file with its arguments as given, a
+/// script with a `#!` line too, so an executable regular file counts.
 fn native_on_path(program: &Path, path: &OsString) -> io::Result<PathBuf> {
-    let native = |p: &Path| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    #[cfg(windows)]
+    let found = {
+        let native = |p: &Path| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if program.is_absolute() {
+            (native(program) && program.is_file()).then(|| program.to_owned())
+        } else if program.extension().is_none() || native(program) {
+            resolve(program, path, &".EXE".into())
+        } else {
+            None
+        }
+    };
+    #[cfg(not(windows))]
     let found = if program.is_absolute() {
-        (native(program) && program.is_file()).then(|| program.to_owned())
-    } else if program.extension().is_none() || native(program) {
-        resolve(program, path, &".EXE".into())
+        executable(program).then(|| program.to_owned())
+    } else if program.components().count() == 1 && !program.as_os_str().is_empty() {
+        std::env::split_paths(path).filter(|dir| dir.is_absolute()).map(|dir| dir.join(program)).find(|p| executable(p))
     } else {
         None
     };
     found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, not_native_text(program)))
 }
 
+/// A regular file (through links) that may be started: on Unix, one with an execute bit.
+pub(crate) fn executable(path: &Path) -> bool {
+    #[cfg(windows)]
+    return path.is_file();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+}
+
 /// Why a program cannot be started: for Claude Code with the way to install it, otherwise generic.
 fn not_native_text(program: &Path) -> &'static str {
-    if program.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("claude")) {
-        "Claude Code was not found. Switch needs the native claude.exe; npm and batch copies do not count.          Install it in PowerShell with: irm https://claude.ai/install.ps1 | iex"
+    let claude = program.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("claude"));
+    if cfg!(windows) {
+        if claude {
+            "Claude Code was not found. Switch needs the native claude.exe; npm and batch copies do not count.          Install it in PowerShell with: irm https://claude.ai/install.ps1 | iex"
+        } else {
+            "A native .exe is required; batch shims are not supported"
+        }
+    } else if claude {
+        "Claude Code was not found. Install it with: curl -fsSL https://claude.ai/install.sh | bash"
     } else {
-        "A native .exe is required; batch shims are not supported"
+        "The program was not found, or it is not executable"
     }
 }
 
@@ -202,8 +234,33 @@ mod not_native_tests {
     #[test]
     fn only_claude_gets_the_install_text() {
         assert!(not_native_text(Path::new("claude")).contains("Claude Code was not found"));
-        assert!(not_native_text(Path::new(r"C:in\claude.cmd")).contains("irm https://claude.ai"));
-        assert_eq!(not_native_text(Path::new("pwsh.cmd")), "A native .exe is required; batch shims are not supported");
+        if cfg!(windows) {
+            assert!(not_native_text(Path::new(r"C:\bin\claude.cmd")).contains("irm https://claude.ai"));
+            assert_eq!(
+                not_native_text(Path::new("pwsh.cmd")),
+                "A native .exe is required; batch shims are not supported"
+            );
+        } else {
+            assert!(not_native_text(Path::new("/opt/bin/claude")).contains("claude.ai/install.sh"));
+            assert!(!not_native_text(Path::new("pwsh")).contains("claude.ai"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn on_unix_an_executable_file_counts_and_a_plain_one_does_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testing::Scratch::created("cs-native-unix");
+        let script = dir.join("tool");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let path = OsString::from(dir.as_os_str());
+        assert!(native_on_path(&script, &path).is_err(), "not executable");
+        assert!(native_on_path(Path::new("tool"), &path).is_err());
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(native_on_path(&script, &path).unwrap(), script);
+        assert_eq!(native_on_path(Path::new("tool"), &path).unwrap(), script);
+        assert!(native_on_path(Path::new("sub/tool"), &path).is_err(), "a relative path with a folder");
+        assert!(native_on_path(&dir, &path).is_err(), "a folder");
     }
 }
 

@@ -13,6 +13,19 @@ pub(crate) fn unique(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{tag}-{}-{n}-{nanos}", std::process::id()))
 }
 
+/// A fixture path written the Windows way, as this system spells it: as is on Windows, and
+/// elsewhere without the drive and with `/` (`C:\work\repo` is `/work/repo`).
+pub(crate) fn native(windows: &str) -> String {
+    if cfg!(windows) {
+        return windows.to_string();
+    }
+    let rest = match windows.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => &windows[2..],
+        _ => windows,
+    };
+    rest.replace('\\', "/")
+}
+
 /// A [`unique`] folder (not created) that goes, with all it holds, when the test ends, also when
 /// it fails.
 pub(crate) struct Scratch(PathBuf);

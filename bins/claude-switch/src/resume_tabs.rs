@@ -1557,7 +1557,7 @@ mod tests {
         let unknown = open("unknown", None);
         tabs.get_mut(unknown).unwrap().session = Some("33333333-0000-0000-0000-000000000000".into());
         for id in [a, b, unknown] {
-            tabs.get_mut(id).unwrap().cwd = Some(r"C:\fake".into());
+            tabs.get_mut(id).unwrap().cwd = Some(crate::testing::native(r"C:\fake").into());
         }
         tabs.list.swap(0, 2);
         tabs.activate(a);
@@ -1626,7 +1626,7 @@ mod tests {
         let saved = Entry {
             id: A.into(),
             account: "main".into(),
-            cwd: "C:/a".into(),
+            cwd: crate::testing::native("C:/a").into(),
             active: true,
             chat: None,
             opencode: false,
@@ -1678,7 +1678,7 @@ mod tests {
         let first = Entry {
             id: A.into(),
             account: "main".into(),
-            cwd: "C:/a".into(),
+            cwd: crate::testing::native("C:/a").into(),
             active: true,
             chat: None,
             opencode: false,
@@ -1700,7 +1700,7 @@ mod tests {
                 let id = app.tabs.open(new, Term::empty((8, 4)));
                 let tab = app.tabs.get_mut(id).unwrap();
                 tab.resume_id = Some(B.into());
-                tab.cwd = Some("C:/b".into());
+                tab.cwd = Some(crate::testing::native("C:/b").into());
                 app.tabs.active = Some(id);
             }
             app
@@ -1759,7 +1759,7 @@ mod tests {
 
     #[test]
     fn live_identity_requires_matching_process_folder_and_account_and_rejects_ambiguity() {
-        let cwd = PathBuf::from(r"C:\test");
+        let cwd = PathBuf::from(crate::testing::native(r"C:\test"));
         let running = |id: &str, pid| Running {
             session_id: id.into(),
             pid,
@@ -1770,7 +1770,7 @@ mod tests {
         let records = [running(A, 10), running(B, 11)];
         assert_eq!(live_id(&records, "main", &cwd, |pid| pid == 10), Some(A));
         assert_eq!(live_id(&records, "elsewhere", &cwd, |_| true), None);
-        assert_eq!(live_id(&records, "main", Path::new(r"C:\other"), |_| true), None);
+        assert_eq!(live_id(&records, "main", Path::new(&crate::testing::native(r"C:\other")), |_| true), None);
         assert_eq!(live_id(&records, "main", &cwd, |_| true), None);
     }
 
@@ -1778,7 +1778,7 @@ mod tests {
     fn a_background_fork_of_the_tabs_session_is_not_taken_for_the_tab() {
         // `/fork` (Claude Code 2.1.332) starts a background session in the same folder and account,
         // with its own process and live record (`kind: bg`).
-        let cwd = PathBuf::from(r"C:\test");
+        let cwd = PathBuf::from(crate::testing::native(r"C:\test"));
         let record = |id: &str, pid| Running {
             session_id: id.into(),
             pid,
