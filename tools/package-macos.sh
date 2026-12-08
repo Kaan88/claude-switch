@@ -88,7 +88,7 @@ fi
 
 # 1. The release executable.
 rustup target add "$target" >/dev/null 2>&1 || true
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release --locked "${offline[@]}" -p "$app" \
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release --locked ${offline[@]+"${offline[@]}"} -p "$app" \
     --target "$target" --target-dir "$target_dir"
 exe="$target_dir/$target/release/$app"
 [ -x "$exe" ] || { echo "package-macos.sh: the build left no $exe." >&2; exit 1; }
