@@ -67,8 +67,16 @@ pub struct Roots {
 
 impl Roots {
     /// The real folders of the current user, from the environment. `None` when either is unset.
+    #[cfg(windows)]
     pub fn from_env() -> Option<Roots> {
         Some(Roots { home: std::env::var_os("USERPROFILE")?.into(), appdata: std::env::var_os("APPDATA")?.into() })
+    }
+    /// The real folders of the current user: `$HOME`, and `$XDG_CONFIG_HOME` (else `~/.config`) in
+    /// the place of `%APPDATA%`. `None` when `$HOME` is unset or empty.
+    #[cfg(not(windows))]
+    pub fn from_env() -> Option<Roots> {
+        let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
+        Some(Roots { appdata: xdg_config(&home, std::env::var_os("XDG_CONFIG_HOME")), home })
     }
     /// The first account's CLI folder: `<home>/.claude`.
     pub fn primary_cli_dir(&self) -> PathBuf {
@@ -89,6 +97,16 @@ impl Roots {
     /// The bridge's worker list: `<home>/.config/claude-workers/workers.json`.
     pub fn workers_file(&self) -> PathBuf {
         crate::util::resolve_profile(&self.home).join(".config").join("claude-workers").join("workers.json")
+    }
+}
+
+/// `$XDG_CONFIG_HOME` when it is an absolute path (the XDG spec ignores a relative one), else
+/// `<home>/.config`.
+#[cfg(not(windows))]
+fn xdg_config(home: &std::path::Path, value: Option<std::ffi::OsString>) -> PathBuf {
+    match value.map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => home.join(".config"),
     }
 }
 
