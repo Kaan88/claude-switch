@@ -49,14 +49,20 @@ To check on Linux: font shaping (no DirectWrite), IME and dead keys on Wayland, 
 - **P0 compile** (1–2 weeks): Linux target check, stub every Windows-only module, XDG roots. Risk: gaps in the pinned shared libraries.
 - **P1 core use** (2–3 weeks): session list, Chat, PTY tabs, launching `claude`, /proc process detection, Trash, symlinks, `$SHELL`. Risk: handover pipe and stream process semantics.
 - **P2 desktop** (1–2 weeks): tray, notifications, clipboard, single instance, KDE effects, preview.
-- **P3 packaging** (1 week): AUR or AppImage, updater off.
-- **P4 cross-machine** (2–3 weeks): path-mapping table, "Import Windows session", handover export/import, settings sync with a fixed ignore list for secrets, locks and caches.
+- **P3 packaging** (1 week): AppImage with the toolkit's AppImage updater.
+- **P4 cross-machine** (1–2 weeks): path-mapping table, "Import as compact and open" from the mounted drive, one-time settings import.
 
-## Open questions for the owner
+## Decided (owner, 2026-12-08)
 
-1. Wayland or X11 on CachyOS?
-2. Windows drive mounted on Linux, or data only through sync?
-3. Continue the same session across machines, or copy and continue as a new one?
-4. Drop on Linux: Claude Desktop, Codex handoff, self-update?
-5. Same accounts on both machines?
-6. AUR packaging fine?
+1. **Wayland** (KDE on CachyOS) is the target; X11 is not tested.
+2. **The Windows drive is mounted** on Linux (`/mnt/C/...`), so Windows sessions are read from there; no sync tool.
+3. **No carrying on across machines.** "Import as compact and open": Switch reads a Windows session from the mounted drive, makes a compact handover of it, and opens that as a new Linux session in the mapped folder. The Windows transcript is only read, never written, so nothing forks and nothing syncs back.
+4. **Dropped on Linux:**
+   - **Claude Desktop:** Anthropic ships it for Windows and macOS only, so there is nothing to launch or read.
+   - **Opening in the ChatGPT app** (`codex:` links, bins/claude-switch/src/codex_open.rs): the ChatGPT desktop app does not exist for Linux, so the link has nothing to open.
+   - **Kept:** handing over to the Codex CLI. It runs on Linux; only its `.exe` lookup and the PowerShell command parsing in core/src/bridge/log/codex.rs need a Unix half.
+   - **Self-update is kept:** the AppImage updater in mdshared-app (`appimage/`, `swap.rs`) replaces the Windows installer path.
+5. **The same accounts on both machines**, each signed in on each machine; credentials never synced.
+6. **AppImage**, not AUR (mdshared-app `appimage/`, `bundle.rs`).
+
+Settings: with the drive mounted, Switch on Linux can read the Windows settings, marks and groups at first start and import them once (paths mapped); after that each machine keeps its own.
