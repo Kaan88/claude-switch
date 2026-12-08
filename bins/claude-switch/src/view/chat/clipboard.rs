@@ -1,6 +1,6 @@
 //! Each draft picture owns a snapshot, not a reference to a changing clipboard.
 
-// Only the Windows half uses all of this yet; P2 of the Linux port brings picture paste (docs/LINUX-PORT.md).
+// Off Windows a picture is only read (`linux.rs`): the DIB, staging and restore parts are unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::Cell;
@@ -9,9 +9,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod budget;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 pub(super) mod worker;
+#[cfg(target_os = "linux")]
+pub(super) use linux::picture;
 #[cfg(windows)]
 pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
 
@@ -392,11 +396,18 @@ fn png_into_dib(data: &[u8], block: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+/// Off Windows a picture is staged as a file, not on the clipboard: the worker saves its PNG, and
+/// the key that puts it on Claude Code's input is a bracketed paste of that file's path alone,
+/// which Claude Code takes as `[Image #N]` (as it does a path dropped on the terminal). The
+/// caption and Enter then follow the marker as on Windows. Nobody's clipboard is touched, so the
+/// lease holds nothing and there is nothing to put back.
 #[cfg(not(windows))]
 pub(super) struct Lease;
 
 #[cfg(not(windows))]
-pub(super) struct PreparedPicture;
+pub(super) struct PreparedPicture {
+    paste: Vec<u8>,
+}
 
 /// A queued send no longer holds the clipboard permit. Charge its cached native block to
 /// the draft budget so several tabs waiting for the prompt cannot keep unbounded copies.
@@ -415,43 +426,73 @@ impl QueuedPicture {
 #[cfg(not(windows))]
 impl PreparedPicture {
     fn bytes(&self) -> usize {
-        0
+        self.paste.len()
     }
-}
 
-#[cfg(all(not(windows), test))]
-impl PreparedPicture {
+    /// The bytes that put this picture on Claude Code's input.
+    pub(super) fn paste(&self) -> Option<&[u8]> {
+        Some(&self.paste)
+    }
+
+    /// A prepared picture whose key is the one the demo answers with its marker, so the flow's
+    /// tests read the same on every system.
+    #[cfg(test)]
     pub fn sample() -> Self {
-        Self
+        Self { paste: b"\x1bv".to_vec() }
+    }
+
+    /// A picture prepared as saved at `path`.
+    #[cfg(test)]
+    pub fn pasted(path: &str) -> Self {
+        prepare_with(&Picture::sample_png(1), |_| Ok(path.into())).ok().unwrap()
     }
 }
 
 #[cfg(not(windows))]
 impl Lease {
     pub fn start(_: RestoreReport, _: Option<super::super::Wake>) -> Result<Self, StartError> {
-        Err(StartError::Other("Picture input is unavailable on this platform."))
+        Ok(Self)
     }
 
     pub fn show(&mut self, _: PreparedPicture, _: bool) -> Result<(), ShowError> {
-        unreachable!()
+        Ok(())
     }
 
     pub fn unchanged(&self) -> bool {
-        false
+        true
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn picture(_: usize, _: Option<crate::view::Wake>) -> Result<Option<LoadingPicture>, &'static str> {
     Ok(None)
 }
 
 #[cfg(not(windows))]
+const NO_PICTURE_FILE: &str = "Chat couldn’t save a pasted picture as a file. Remove it or try again.";
+
+#[cfg(not(windows))]
 pub(super) fn prepare(
-    _: &Picture,
-    _: Option<crate::view::Wake>,
+    picture: &Picture,
+    wake: Option<crate::view::Wake>,
 ) -> Result<worker::Task<PreparedPicture>, &'static str> {
-    unreachable!()
+    let picture = picture.clone();
+    worker::Task::start(worker::Lane::Handoff, wake, move || prepare_with(&picture, crate::view::attach::save_picture))
+}
+
+#[cfg(not(windows))]
+fn prepare_with(
+    picture: &Picture,
+    save: impl FnOnce(&[u8]) -> std::io::Result<std::path::PathBuf>,
+) -> Result<PreparedPicture, &'static str> {
+    let png = picture.to_png().ok_or(NO_PICTURE_FILE)?;
+    let path = save(&png).map_err(|_| NO_PICTURE_FILE)?;
+    // A path the paste cannot carry (a quote, a control character) is never typed at all.
+    let text = crate::view::attach::paths(std::slice::from_ref(&path));
+    if text.is_empty() {
+        return Err(NO_PICTURE_FILE);
+    }
+    Ok(PreparedPicture { paste: mdshared_term::input::encode_paste(&text, true) })
 }
 
 #[cfg(not(windows))]
@@ -467,6 +508,31 @@ pub(super) fn shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_a_picture_is_staged_as_a_pasted_png_path() {
+        let picture = Picture::sample_png(7);
+        let saved = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_with(&picture, |png| {
+            saved.borrow_mut().push(png.to_vec());
+            Ok("/run/user/1000/claude-switch-pictures/picture-1.png".into())
+        })
+        .unwrap();
+        assert_eq!(*saved.borrow(), [picture.to_png().unwrap()]);
+        assert_eq!(
+            prepared.paste(),
+            Some(&b"\x1b[200~/run/user/1000/claude-switch-pictures/picture-1.png\x1b[201~"[..])
+        );
+        // Nothing to put back: the lease never touches the clipboard.
+        let mut lease = Lease::start(RestoreReport::default(), None).ok().unwrap();
+        assert_eq!(lease.show(prepared, false), Ok(()));
+        assert!(lease.unchanged());
+
+        assert!(prepare_with(&picture, |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert!(prepare_with(&picture, |_| Ok("/tmp/a\"b.png".into())).is_err());
+        assert!(prepare_with(&Picture::sample(1), |_| Ok("/tmp/p.png".into())).is_err());
+    }
 
     #[test]
     fn dib_thumbnail_uses_bottom_up_rows_and_checks_truncation() {

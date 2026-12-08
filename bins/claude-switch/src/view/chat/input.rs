@@ -1398,6 +1398,7 @@ impl Chat {
 
     fn paste_clipboard_as(&mut self, picture_only: bool, plain: bool) {
         let wake = self.clipboard_wake.clone();
+        let picture_only = picture_only || crate::view::attach::picture_first();
         self.paste_from(
             picture_only,
             move || pasted_text(plain),

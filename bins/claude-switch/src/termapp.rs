@@ -560,7 +560,8 @@ impl AppState {
             return;
         }
         self.note_chat_terminal_input();
-        let text = clipboard_text();
+        // A copied image with only HTML beside it goes to Claude Code as a picture.
+        let text = if crate::view::attach::picture_first() { None } else { clipboard_text() };
         if let Some(tab) = self.tabs.shown_mut() {
             let t = tab.focused_term_mut();
             if !t.screen.modes().bracketed_paste && text.as_ref().is_some_and(|s| s.contains(['\r', '\n'])) {

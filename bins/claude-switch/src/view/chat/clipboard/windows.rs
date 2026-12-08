@@ -288,6 +288,11 @@ impl PreparedPicture {
         self.bytes
     }
 
+    /// None: the picture goes in through the clipboard and Alt+V.
+    pub(in crate::view::chat) fn paste(&self) -> Option<&[u8]> {
+        None
+    }
+
     #[cfg(test)]
     pub fn sample() -> Self {
         Self { formats: Vec::new(), bytes: 0 }

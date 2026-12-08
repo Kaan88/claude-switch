@@ -392,6 +392,33 @@ pub(super) fn image_draft(tab: &mut crate::tabs::Tab, text: &str) {
     chat.editor.insert(text);
 }
 
+#[cfg(not(windows))]
+#[test]
+fn off_windows_the_picture_goes_in_as_its_pasted_path_then_the_caption_after_its_marker() {
+    use crate::state::AppState;
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    image_draft(tab, "caption");
+    let (ready, task) = clipboard::worker::Task::controlled();
+    tab.pane.as_mut().unwrap().chat.handoff_tasks.push_back(task);
+    AppState::chat_send(tab, now, true);
+    assert!(tab.pane.as_ref().unwrap().chat.writes.is_empty(), "nothing typed while the file is saved");
+    assert!(ready.send(Ok(clipboard::PreparedPicture::pasted("/run/user/1000/p.png"))).is_ok());
+    AppState::advance_submission(tab, now, true);
+    let path: &[u8] = b"\x1b[200~/run/user/1000/p.png\x1b[201~";
+    assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [path]);
+    // Claude Code shows the pasted path as its picture: then the caption, then Enter.
+    tab.term.feed("\r\n❯ [Image #1]".as_bytes());
+    tab.pane.as_mut().unwrap().chat.output(now, true, false);
+    for _ in 0..3 {
+        AppState::advance_submission(tab, now, true);
+    }
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.writes, [path, b"\x1b[200~caption\x1b[201~", b"\r"]);
+    assert!(chat.editor.text.is_empty() && chat.chips.is_empty());
+}
+
 #[test]
 fn picture_pastes_only_after_a_new_cursor_row_marker_then_enters_exactly_once() {
     use crate::state::AppState;

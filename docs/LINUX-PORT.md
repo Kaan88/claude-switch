@@ -20,10 +20,10 @@ Works as is (crates/core): session scan, transcript parsing, search, grouping, n
 | Usage over WinHTTP | usage_fetch.rs | rustls HTTP client | M |
 | Tray | tray.rs | StatusNotifierItem (ksni) | M |
 | Notifications | mdshared-ui notify | org.freedesktop.Notifications | S–M |
-| Clipboard | view/chat/clipboard/windows.rs | arboard / wl-clipboard (image paste on Wayland) | M |
-| Single instance | mdshared-ui `single_mutex` | lock file + socket | S–M |
-| Mica/Acrylic | windowlook/ | KDE blur or none | S |
-| Preview (WebView2) | mdview-preview | webkit2gtk or off | S–M |
+| Clipboard | view/chat/clipboard/windows.rs | Done: text through the toolkit (arboard, Wayland data-control). Chat reads a picture as `image/png` (`clipboard/linux.rs`, wl-clipboard-rs) and stages it as a PNG in a private folder (`$XDG_RUNTIME_DIR`), pasting the path alone so Claude Code shows `[Image #N]`; caption and Enter follow the marker as on Windows; the clipboard is never written. A browser's "Copy image" (PNG and HTML, no plain text) pastes the picture. A terminal tab's picture paste is Ctrl+V, which needs `wl-clipboard` installed (Claude Code runs `wl-paste`) | M |
+| Single instance | (none) | Nothing of its own: Switch never used `single_mutex`; several windows are allowed on Windows too, and the handover pipe picks the window that restores tabs. Until the Unix pipe (P1, `claude/linux-p1-handover-pipe-6b50a1`) is merged, every Linux window takes that part, so two windows both reopen the saved tabs | — |
+| Mica/Acrylic | windowlook/ | Plain: the toolkit draws no backdrop off Windows, and Settings hides the Backdrop and terminal opacity rows; KDE blur is the toolkit's ROADMAP row CS21 (branch `docs/roadmap-kde-blur`, after W1b) | S |
+| Preview | view/preview.rs | Nothing to port: the Markdown preview is drawn by `mdview-render`, no WebView2 (`mdview-preview` only gives a size constant) | — |
 | Installer, self-update | installer/*.iss, switch_update.rs | AUR PKGBUILD or AppImage; updater off | M |
 | Claude Desktop | launch/desktop.rs | off (no official Linux build) | S |
 | Release scripts | tools/*.ps1 | bash | M |
@@ -68,5 +68,6 @@ Old paths inside the original transcript are not rewritten: they are history, an
 - **P0 compile** (1–2 weeks): Linux target check, stub every Windows-only module (Codex, OpenCode, Desktop off), XDG roots. Risk: gaps in the pinned shared libraries.
 - **P1 core use** (2–3 weeks): session list, Chat, PTY tabs, launching `claude`, /proc process detection, Trash, symlinks, `$SHELL`, handovers. Risk: handover pipe and stream process semantics.
 - **P2 desktop** (1–2 weeks): tray, notifications, clipboard, single instance, KDE effects, preview.
+  - Clipboard, look and preview done on `claude/linux-p2-desktop-bd4355` (2026-12-08); single instance waits for the P1 handover pipe. Not run in a Wayland session yet: the picture paste end to end (that a pasted PNG path shows as `[Image #N]` was read from Claude Code 2.1.337's paste handler, not tried).
 - **P3 AppImage** (1 week): build in CI, the toolkit's updater.
 - **P4 import** (1 week): "Import and compact" with the path pairs above. Works on Windows too (a session copied from Linux, or from another Windows user). Built on Windows (2026-12-08): "Import sessions…" in the main menu and the palette (`bins/claude-switch/src/import_dialog.rs`, `crates/core/src/import.rs`); not yet run against Claude Code with a real copied folder.

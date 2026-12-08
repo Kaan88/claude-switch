@@ -2454,6 +2454,9 @@ fn stage_picture(
     let pane = tab.pane.as_mut().unwrap();
     let chat = &mut pane.chat;
     let allow_loss = initial.is_some_and(|(_, allowed)| allowed);
+    // Off Windows the prepared picture carries its own key (its path, pasted); on Windows, and
+    // in the demo, Alt+V takes it from the clipboard.
+    let key = prepared.as_ref().and_then(clipboard::PreparedPicture::paste).unwrap_or(IMAGE_KEY).to_vec();
     let showing = if let Some(clipboard) = &mut wait.clipboard {
         clipboard
             .show(prepared.expect("native clipboard uses the handoff worker"), allow_loss)
@@ -2486,7 +2489,7 @@ fn stage_picture(
     chat.error = None;
     chat.retry = None;
     chat.image_wait = Some(wait);
-    if let Err(error) = write(tab, IMAGE_KEY, "") {
+    if let Err(error) = write(tab, &key, "") {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         chat.image_wait = None;
         chat.staging.recovery = Some(Recovery::Picture(stamp));
