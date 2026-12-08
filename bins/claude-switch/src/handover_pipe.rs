@@ -15,6 +15,9 @@
 //!   `opened`, `continuing`, `shown` (a notice was shown), `shown:` and the reason the window has
 //!   put on screen, or `failed:` and a reason nobody has seen (its wait ran out, it was closing).
 
+// Only the Windows half uses all of this yet; P1 of the Linux port gives the handover a Unix socket (docs/LINUX-PORT.md).
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::time::Duration;
 
 pub const MAX_REQUEST: usize = 2048;

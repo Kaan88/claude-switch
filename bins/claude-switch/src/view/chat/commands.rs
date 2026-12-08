@@ -425,7 +425,10 @@ fn fixed(path: &Path) -> bool {
         direct && unsafe { GetDriveTypeW(root.as_ptr()) } == 3
     }
     #[cfg(not(windows))]
-    true
+    {
+        let _ = path;
+        true
+    }
 }
 
 fn plain_meta(path: &Path) -> Option<fs::Metadata> {

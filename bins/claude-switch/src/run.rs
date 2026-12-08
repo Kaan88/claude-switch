@@ -227,6 +227,7 @@ pub fn command_for(launch: &Launch, program: &Path) -> Command {
 /// The verb and target `open_folder` hands the shell: "explore" and the folder with a trailing
 /// separator, so the shell opens the folder itself and never resolves `C:\proj\build` to a
 /// sibling `build.exe`, `.bat` or `.cmd` (review of `s-chat`, 2026-12-04).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn folder_shell_call(folder: &Path) -> (&'static str, OsString) {
     let mut target = folder.as_os_str().to_owned();
     if !target.to_string_lossy().ends_with(['\\', '/']) {

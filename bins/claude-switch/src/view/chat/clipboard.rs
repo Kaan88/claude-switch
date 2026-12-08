@@ -1,5 +1,8 @@
 //! Each draft picture owns a snapshot, not a reference to a changing clipboard.
 
+// Only the Windows half uses all of this yet; P2 of the Linux port brings picture paste (docs/LINUX-PORT.md).
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;

@@ -72,6 +72,7 @@ impl Processes {
     /// parent id Windows has given to a newer process can make an older, unrelated process look
     /// like a child: `started` (a process's creation time, when it can be read) leaves out a
     /// child that is older than its parent.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn tree(&self, root: u32, started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
         if root == 0 || !self.0.iter().any(|p| p.pid == root) {
             return Vec::new();

@@ -14,7 +14,6 @@ fn recorded_read_with_stale_flags(call: &str) -> Screen {
 
 #[test]
 fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
-    use screens::recorded::PERM_READ_OUTSIDE;
     use std::path::Path;
     let screen = recorded_read_with_stale_flags(RECORDED_READ);
     assert!(screen.line(12).unwrap().wrapped() && screen.line(14).unwrap().wrapped());
@@ -23,6 +22,7 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     assert_eq!((choice, prompt.choices[choice].as_str()), (0, "Yes"));
     #[cfg(windows)]
     {
+        use screens::recorded::PERM_READ_OUTSIDE;
         let screen = recorded(&PERM_READ_OUTSIDE.replace(r"\one\h.md)", r"\öNE\h.md)"));
         let saved = Path::new(r"\\?\c:/USERS/user1/AppData/Local/Temp/cs-hand/data/handover/Öne/H.md");
         assert!(handover_read(&screen, saved).is_some(), "Windows compares non-ASCII case ordinally");

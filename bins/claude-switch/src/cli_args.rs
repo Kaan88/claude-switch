@@ -194,7 +194,10 @@ pub fn message_box(text: &str, error: bool) {
         }
     }
     #[cfg(not(windows))]
-    eprintln!("{text}");
+    {
+        let _ = error;
+        eprintln!("{text}");
+    }
 }
 
 /// Whether standard output reaches someone: inherited redirects, or the parent's console. A

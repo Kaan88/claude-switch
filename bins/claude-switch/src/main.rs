@@ -74,6 +74,10 @@ mod termtheme;
 #[cfg(test)]
 mod testing;
 mod topbar;
+#[cfg(windows)]
+mod tray;
+#[cfg(not(windows))]
+#[path = "tray_off.rs"]
 mod tray;
 mod typing;
 mod usage;
