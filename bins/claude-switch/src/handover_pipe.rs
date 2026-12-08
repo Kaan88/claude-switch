@@ -10,13 +10,14 @@
 //!   the server checks that the client runs as the same user at no lower integrity level (an
 //!   elevated window also labels the pipe High). The client allows identification only.
 //! - A client gets [`READ_WAIT`] to write its request; repeated connect errors back off.
+//! - On Unix it is a socket in a private per-user directory (`$XDG_RUNTIME_DIR/claude-switch`,
+//!   else `claude-switch-<uid>` in the temp directory, 0700 and checked to be this user's); a
+//!   `flock` beside it decides which window holds the name, so a socket file left by a crashed
+//!   window is replaced, never shared. Both ends check the other's uid (`SO_PEERCRED`).
 //! - The payload is a fixed versioned list of validated words (`compact_cli::encode_request`),
 //!   at most [`MAX_REQUEST`] bytes, decoded and revalidated by the receiving window; the reply is
 //!   `opened`, `continuing`, `shown` (a notice was shown), `shown:` and the reason the window has
 //!   put on screen, or `failed:` and a reason nobody has seen (its wait ran out, it was closing).
-
-// Only the Windows half uses all of this yet; P1 of the Linux port gives the handover a Unix socket (docs/LINUX-PORT.md).
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::time::Duration;
 
@@ -229,18 +230,21 @@ pub fn await_window(
 
 /// Whether a client may hand this window a request: never from a lower integrity level (a
 /// normal process must not steer an elevated window), and only when both levels are known.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn integrity_allows(client: Option<u32>, own: Option<u32>) -> bool {
     matches!((client, own), (Some(client), Some(own)) if client >= own)
 }
 
 /// The pipe's security descriptor: owned by and open only to `sid`; an elevated window also
 /// labels it High with no-write-up, so lower-integrity processes cannot even open it to write.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn descriptor(sid: &str, own_integrity: Option<u32>) -> String {
     let label = if own_integrity.is_some_and(|rid| rid >= HIGH_RID) { "S:(ML;;NW;;;HI)" } else { "" };
     format!("O:{sid}D:P(A;;GA;;;{sid}){label}")
 }
 
 /// `SECURITY_MANDATORY_HIGH_RID`.
+#[cfg_attr(not(windows), allow(dead_code))]
 const HIGH_RID: u32 = 0x3000;
 /// How long a connected client may take to write its request.
 const READ_WAIT: Duration = Duration::from_secs(5);
@@ -258,23 +262,29 @@ pub enum Claim {
 #[cfg(windows)]
 pub use win::{Listener, claim, send};
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub use unix::{Listener, claim, send};
+
+#[cfg(not(any(windows, unix)))]
 pub struct Listener;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl Listener {
     pub fn serve(self, _: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) {}
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn claim() -> Claim {
     Claim::Mine(Listener)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn send(_: &[u8]) -> Sent {
     Sent::NotRunning
 }
+
+#[cfg(unix)]
+mod unix;
 
 #[cfg(windows)]
 mod win {
