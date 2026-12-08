@@ -137,14 +137,13 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
         {
             show(n);
         }
-        // Skip and the replacement are one decision: the program's file is looked at again
-        // right before the installer is ended, and once it changed Skip is refused.
         // Skip and the replacement are one decision: the installer's processes are held still,
         // then the program's file is looked at; unchanged, they are ended, else they go on and
-        // Skip is refused.
+        // Skip is refused. Processes not seen held still could still change it after the look,
+        // so Skip is refused then too.
         if cancel.cancelled() && !shared.writing.load(Ordering::Relaxed) {
-            let frozen = tree::freeze(job.as_ref(), child.id());
-            if Stamp::of(program) == original {
+            let (frozen, held) = tree::freeze(job.as_ref(), child.id());
+            if held && Stamp::of(program) == original {
                 tree::end(&mut child, job.as_ref());
                 frozen.release(false);
                 return Outcome::Skipped;
@@ -253,11 +252,13 @@ mod tree {
         unsafe { libc::killpg(job.0, signal) };
     }
 
-    /// The live processes of the group and whether each is stopped, from `/proc`.
+    /// The live processes of the group and whether each is stopped, from `/proc`; `None` when
+    /// `/proc` cannot be read.
     #[cfg(unix)]
-    pub(super) fn members(job: &Job) -> Vec<(u32, bool)> {
-        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
-        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+    pub(super) fn members(job: &Job) -> Option<Vec<(u32, bool)>> {
+        let dir = std::fs::read_dir("/proc").ok()?;
+        let found = dir
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
             .filter_map(|pid| {
                 let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
                 let mut rest = text.get(text.rfind(')')? + 1..)?.split_whitespace();
@@ -266,7 +267,8 @@ mod tree {
                 let group: libc::pid_t = rest.next()?.parse().ok()?;
                 (group == job.0 && state != 'Z' && state != 'X').then_some((pid, state == 'T' || state == 't'))
             })
-            .collect()
+            .collect();
+        Some(found)
     }
 
     /// Lets the suspended threads of `pid` run; how many were let go.
@@ -366,9 +368,10 @@ mod tree {
     }
 
     /// Holds every thread of the job's processes still. Passes repeat until one finds nothing
-    /// new (a thread or process started while the last pass ran is held too).
+    /// new (a thread or process started while the last pass ran is held too). Always reported
+    /// as held: each thread's stop is waited for where it can be.
     #[cfg(windows)]
-    pub fn freeze(job: Option<&Job>, child: u32) -> Frozen {
+    pub fn freeze(job: Option<&Job>, child: u32) -> (Frozen, bool) {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -417,7 +420,7 @@ mod tree {
                 break;
             }
         }
-        Frozen(held)
+        (Frozen(held), true)
     }
 
     /// Waits until a suspended thread has really stopped: `GetThreadContext` returns only then.
@@ -443,22 +446,31 @@ mod tree {
         true
     }
 
-    /// Stops the whole group, and returns once every process in it has stopped (or after a
-    /// second): a process still running could change the program after the look that follows.
+    /// Stops the whole group, and returns once every process in it is seen stopped, or after a
+    /// second. The flag says whether they were seen stopped: a process still running (one in an
+    /// uninterruptible wait, or one `/proc` could not show) could change the program after the
+    /// look that follows, so the caller must not end the installer on that look. A group with no
+    /// process left counts as held: nothing in it can change anything.
     #[cfg(unix)]
-    pub fn freeze(job: Option<&Job>, _child: u32) -> Frozen {
-        let Some(job) = job else { return Frozen(None) };
+    pub fn freeze(job: Option<&Job>, _child: u32) -> (Frozen, bool) {
+        let Some(job) = job else { return (Frozen(None), false) };
         signal(job, libc::SIGSTOP);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while members(job).iter().any(|&(_, stopped)| !stopped) && std::time::Instant::now() < until {
+        let held = loop {
+            if members(job).is_some_and(|m| m.iter().all(|&(_, stopped)| stopped)) {
+                break true;
+            }
+            if std::time::Instant::now() >= until {
+                break false;
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        Frozen(Some(job.0))
+        };
+        (Frozen(Some(job.0)), held)
     }
 
     #[cfg(not(any(windows, unix)))]
-    pub fn freeze(_job: Option<&Job>, _child: u32) -> Frozen {
-        Frozen()
+    pub fn freeze(_job: Option<&Job>, _child: u32) -> (Frozen, bool) {
+        (Frozen(), false)
     }
 
     /// Ends the installer and every process of its job.
@@ -604,11 +616,17 @@ pub fn is_native(image: &Path, programs: &[PathBuf], versions: &Path) -> bool {
 /// The processes of the native install that run now ([`is_native`]). The desktop app's own copy
 /// (and the desktop app, also `claude.exe`) runs from elsewhere and does not count. A
 /// `claude.exe` whose file cannot be read (another user's, an elevated one) counts: it may hold
-/// the file.
+/// the file. A scan that could not be made counts as one: what runs is not known.
 pub fn native_running(programs: Vec<PathBuf>, versions: PathBuf) -> Vec<String> {
-    processes(PROGRAM)
+    native_of(processes(PROGRAM), &programs, &versions)
+}
+
+/// [`native_running`] for a scan's result; `None`, the scan failed.
+fn native_of(found: Option<Vec<(u32, Option<PathBuf>)>>, programs: &[PathBuf], versions: &Path) -> Vec<String> {
+    let Some(found) = found else { return vec![UNLISTED.to_string()] };
+    found
         .into_iter()
-        .filter(|(_, image)| image.as_deref().is_none_or(|image| is_native(image, &programs, &versions)))
+        .filter(|(_, image)| image.as_deref().is_none_or(|image| is_native(image, programs, versions)))
         .map(|(pid, image)| match image {
             Some(_) => format!("process {pid}"),
             None => format!("process {pid}, whose file could not be read"),
@@ -616,9 +634,13 @@ pub fn native_running(programs: Vec<PathBuf>, versions: PathBuf) -> Vec<String> 
         .collect()
 }
 
-/// Every process with this file name, with its image file when it can be read.
+/// Shown for the running processes when they could not be listed.
+pub const UNLISTED: &str = "processes that could not be listed";
+
+/// Every process with this file name, with its image file when it can be read; `None` when the
+/// processes could not be listed.
 #[cfg(windows)]
-fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
+fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
     use std::os::windows::ffi::OsStringExt as _;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -631,7 +653,7 @@ fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
     // SAFETY: TH32CS_SNAPPROCESS ignores the second argument; the handle is checked and closed.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return out;
+        return None;
     }
     let mut p = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     // SAFETY: the snapshot is open and `p` has its size set.
@@ -660,18 +682,19 @@ fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
     }
     // SAFETY: the snapshot handle is ours, closed once.
     unsafe { CloseHandle(snapshot) };
-    out
+    Some(out)
 }
 
 /// Unix: every process whose program file is the native install's (its `exe` link read, not its
 /// name: started through `~/.local/bin/claude` a version file runs as `claude`, started directly
 /// as its version), and, as `None`, those named `name` whose link cannot be read (another
-/// user's). This process is left out.
+/// user's). This process is left out. `None` when `/proc` cannot be read.
 #[cfg(unix)]
-fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
+    let dir = std::fs::read_dir("/proc").ok()?;
     let mine = std::process::id();
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+    let found = dir
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .filter(|&pid| pid != mine)
         .filter_map(|pid| match std::fs::read_link(format!("/proc/{pid}/exe")) {
             // A file replaced while it runs reads with " (deleted)" after its path.
@@ -685,12 +708,13 @@ fn processes(name: &str) -> Vec<(u32, Option<PathBuf>)> {
                 (comm.trim_end() == name).then_some((pid, None))
             }
         })
-        .collect()
+        .collect();
+    Some(found)
 }
 
 #[cfg(not(any(windows, unix)))]
-fn processes(_name: &str) -> Vec<(u32, Option<PathBuf>)> {
-    Vec::new()
+fn processes(_name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
+    None
 }
 
 #[cfg(test)]
@@ -721,21 +745,32 @@ mod tests {
         let (mut child, job) = tree::spawn(&mut command).unwrap();
         let job = job.expect("the installer leads its group");
         let until = Instant::now() + Duration::from_secs(10);
-        while tree::members(&job).len() < 2 {
+        let members = || tree::members(&job).expect("/proc is readable");
+        while members().len() < 2 {
             assert!(Instant::now() < until, "sleep started in the group");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let frozen = tree::freeze(Some(&job), child.id());
-        assert!(tree::members(&job).iter().all(|&(_, stopped)| stopped), "all held still");
+        let (frozen, held) = tree::freeze(Some(&job), child.id());
+        assert!(held, "seen held still");
+        assert!(members().iter().all(|&(_, stopped)| stopped), "all held still");
         frozen.release(true);
-        assert!(tree::members(&job).iter().all(|&(_, stopped)| !stopped), "all let go");
+        assert!(members().iter().all(|&(_, stopped)| !stopped), "all let go");
         tree::end(&mut child, Some(&job));
         assert!(child.try_wait().unwrap().is_some());
         let until = Instant::now() + Duration::from_secs(10);
-        while !tree::members(&job).is_empty() {
+        while !members().is_empty() {
             assert!(Instant::now() < until, "sleep ended with the group");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Processes that could not be listed may hold the file: the check refuses, as for a
+    /// running one.
+    #[test]
+    fn a_process_list_that_could_not_be_read_counts_as_running() {
+        let (programs, versions) = (vec![PathBuf::from("claude")], PathBuf::from("versions"));
+        assert_eq!(native_of(None, &programs, &versions), vec![UNLISTED.to_string()]);
+        assert!(native_of(Some(Vec::new()), &programs, &versions).is_empty());
     }
 
     /// A program of the versions folder runs, under its version's name: it is found by its file.
@@ -778,7 +813,7 @@ mod tests {
             assert!(Instant::now() < until, "ping started in the job");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let frozen = tree::freeze(job.as_ref(), child.id());
+        let (frozen, _) = tree::freeze(job.as_ref(), child.id());
         assert!(frozen.0.len() >= 2, "the threads of both processes are held");
         for &h in &frozen.0 {
             // SAFETY: a thread handle the freeze holds. Suspending again returns the earlier

@@ -155,7 +155,11 @@ fn main() {
         match Roots::from_env() {
             Some(roots) => Source::Real(roots),
             None => {
-                eprintln!("claude-switch: USERPROFILE or APPDATA is not set");
+                if cfg!(windows) {
+                    eprintln!("claude-switch: USERPROFILE or APPDATA is not set");
+                } else {
+                    eprintln!("claude-switch: HOME is not set");
+                }
                 std::process::exit(1);
             }
         }

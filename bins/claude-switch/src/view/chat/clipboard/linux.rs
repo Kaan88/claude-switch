@@ -6,6 +6,7 @@
 //! there is nothing to put back.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -114,20 +115,43 @@ fn accept(bytes: &[u8], room: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// One clipboard read at a time: a read the copying application never answers blocks its thread
+/// for good, and a paste while it does gets [`BUSY`] instead of another blocked thread.
+struct Gate(AtomicBool);
+
+/// A read that holds the [`Gate`]; dropping it lets the next one in.
+struct Entered(&'static Gate);
+
+impl Gate {
+    fn enter(&'static self) -> Option<Entered> {
+        (!self.0.swap(true, Ordering::AcqRel)).then_some(Entered(self))
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
+    }
+}
+
+static READER: Gate = Gate(AtomicBool::new(false));
+
 pub(in crate::view::chat) fn picture(
     room: usize,
     wake: Option<crate::view::Wake>,
 ) -> Result<Option<LoadingPicture>, &'static str> {
+    let entered = READER.enter().ok_or(BUSY)?;
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("clipboard-picture".into())
         .spawn(move || {
+            let _entered = entered;
             let _ = send.send(read_png(room));
         })
         .map_err(|_| UNREADABLE)?;
     let bytes = match receive.recv_timeout(READ_LIMIT) {
         Ok(read) => read?,
-        // The thread finishes on its own and its picture is dropped.
+        // The thread keeps the gate until its read ends, and its picture is dropped then.
         Err(mpsc::RecvTimeoutError::Timeout) => return Err(BUSY),
         Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UNREADABLE),
     };
@@ -150,6 +174,15 @@ pub(in crate::view::chat) fn picture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_read_waits_until_the_first_has_ended() {
+        static GATE: Gate = Gate(AtomicBool::new(false));
+        let first = GATE.enter().expect("the first read goes in");
+        assert!(GATE.enter().is_none(), "a second read is refused while the first runs");
+        drop(first);
+        assert!(GATE.enter().is_some(), "the next read goes in once the first has ended");
+    }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
