@@ -121,12 +121,22 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// The CLI folder's login. On macOS Claude Code reads the Keychain first and the plaintext
+/// `.credentials.json` only when there is no Keychain item, so Switch does the same: a Keychain
+/// item, when there is one, is the login (an item that does not parse is `NotUnderstood`, never
+/// hidden behind a stale file); without one, the file decides, as on other systems.
 pub fn read_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
+    #[cfg(target_os = "macos")]
+    if let Some(found) = keychain_token(cli_dir, now) {
+        return found;
+    }
+    file_token(cli_dir, now)
+}
+
+fn file_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
     const MAX: u64 = 1024 * 1024;
     let file = match File::open(cli_dir.join(".credentials.json")) {
         Ok(file) => file,
-        #[cfg(target_os = "macos")]
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return keychain_token(cli_dir, now),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoFile),
         Err(_) => return Err(Error::NotUnderstood),
     };
@@ -139,16 +149,16 @@ pub fn read_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
     parsed
 }
 
-/// macOS: the login Claude Code keeps in the Keychain when the folder has no `.credentials.json`.
+/// macOS: the login Claude Code keeps in the Keychain, or `None` when the folder has no item.
 #[cfg(target_os = "macos")]
-fn keychain_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
-    let roots = crate::Roots::from_env().ok_or(Error::NoFile)?;
+fn keychain_token(cli_dir: &Path, now: u64) -> Option<Result<Token, Error>> {
+    let roots = crate::Roots::from_env()?;
     let service = crate::keychain::service(cli_dir, &roots.primary_cli_dir());
-    let mut bytes = crate::keychain::read(&service).ok_or(Error::NoFile)?;
+    let mut bytes = crate::keychain::read(&service)?;
     let parsed = parse_token(&bytes, now);
     bytes.fill(0);
     std::hint::black_box(&bytes);
-    parsed
+    Some(parsed)
 }
 
 fn parse_token(bytes: &[u8], now: u64) -> Result<Token, Error> {
