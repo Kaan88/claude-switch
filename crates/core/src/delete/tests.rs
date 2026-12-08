@@ -156,6 +156,7 @@ fn the_test_bin_moves_nothing_outside_its_folder() {
     assert!(s.transcript.is_file() && bin.moved().is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn the_shell_gets_paths_without_the_long_path_prefix() {
     assert_eq!(shell_path(Path::new(r"\\?\C:\a\b.jsonl")), PathBuf::from(r"C:\a\b.jsonl"));

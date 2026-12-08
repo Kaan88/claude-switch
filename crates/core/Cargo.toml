@@ -34,3 +34,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+trash = { version = "5.4", default-features = false, features = ["freedesktop"] }

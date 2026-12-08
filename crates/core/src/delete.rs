@@ -79,7 +79,16 @@ impl Bin for RecycleBin {
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    /// The freedesktop Trash (`~/.local/share/Trash`, or the drive's own `.Trash-<uid>`).
+    #[cfg(target_os = "linux")]
+    fn recycle(&self, path: &Path) -> io::Result<()> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
+        }
+        trash::delete(path).map_err(|e| io::Error::other(format!("it was not moved to the Trash ({e})")))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn recycle(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "there is no Recycle Bin here"))
     }
@@ -207,6 +216,7 @@ mod windows_bin {
 }
 
 /// The shell takes no `\\?\` prefix, which `canonicalize` adds.
+#[cfg(windows)]
 fn shell_path(path: &Path) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
