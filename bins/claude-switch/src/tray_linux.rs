@@ -306,7 +306,18 @@ fn inside(polygon: &[(f32, f32)], x: f32, y: f32) -> bool {
     odd
 }
 
+/// Marks the window as wanting attention without bringing it forward: an X11 urgency hint, a
+/// bounce of the Dock icon on macOS. Nothing on Wayland, where winit's request is an
+/// xdg-activation of the window, which a compositor such as KWin grants by focusing it; the
+/// notice shown with it says the same there.
 pub fn flash(window: &Window) {
+    if is_wayland(window) {
+        return;
+    }
+    request_attention(window);
+}
+
+fn request_attention(window: &Window) {
     window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
 }
 
@@ -328,8 +339,9 @@ fn is_wayland(window: &Window) -> bool {
 
 pub fn show(window: &Window) {
     if is_wayland(window) {
-        // The app cannot raise or un-minimize its window there; its taskbar entry asks instead.
-        flash(window);
+        // The app cannot raise or un-minimize its window there; it asks the compositor to
+        // activate it, which is what the person asked for with the click.
+        request_attention(window);
         return;
     }
     window.set_visible(true);
