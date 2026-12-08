@@ -23,6 +23,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+# The process group Claude Code runs in: listed, ended and waited for (`child::group`).
+libc = "0.2"
+
 [features]
 # fake-claude, the stand-in for Claude Code in tests. Never packaged.
 fake = []

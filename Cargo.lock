@@ -473,6 +473,7 @@ version = "0.1.19"
 dependencies = [
  "claude-switch-core",
  "claude-switch-stream",
+ "libc",
  "serde_json",
  "windows-sys 0.61.2",
 ]

@@ -154,10 +154,7 @@ fn the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open() {
     assert!(wait_for(
         || {
             grandchild = grandchild.or_else(|| {
-                child
-                    .tree()
-                    .into_iter()
-                    .find(|p| Some(*p) != child.pid() && image(*p).eq_ignore_ascii_case("fake-claude.exe"))
+                child.tree().into_iter().find(|p| Some(*p) != child.pid() && image(*p).eq_ignore_ascii_case(FAKE))
             });
             grandchild.is_some()
         },
@@ -166,7 +163,7 @@ fn the_end_of_the_process_wakes_the_window_even_with_its_stdout_still_open() {
     child.drain();
     let before = wakes.load(Ordering::SeqCst);
     let pid = child.pid().unwrap().to_string();
-    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+    kill(&pid);
     assert!(wait_for(|| wakes.load(Ordering::SeqCst) > before, 5), "the end wakes the window");
     assert!(child.has_news() && !child.running());
     assert!(alive(grandchild.unwrap()), "its program still holds the pipe");
@@ -183,8 +180,8 @@ fn a_hung_childs_windowless_orphan_whose_shell_exited_is_ended_too() {
         || {
             let others: Vec<u32> = child.tree().into_iter().filter(|p| Some(*p) != child.pid()).collect();
             let images: Vec<(u32, String)> = others.iter().map(|p| (*p, image(*p))).collect();
-            let shell = images.iter().any(|(_, i)| i.eq_ignore_ascii_case("cmd.exe"));
-            orphan = images.iter().find(|(_, i)| i.eq_ignore_ascii_case("fake-claude.exe")).map(|(p, _)| *p);
+            let shell = images.iter().any(|(_, i)| i.eq_ignore_ascii_case(SHELL));
+            orphan = images.iter().find(|(_, i)| i.eq_ignore_ascii_case(FAKE)).map(|(p, _)| *p);
             orphan.is_some() && !shell
         },
         10,
@@ -196,12 +193,45 @@ fn a_hung_childs_windowless_orphan_whose_shell_exited_is_ended_too() {
     assert!(wait_for(|| !child.running(), 20));
     let gone = wait_for(|| !alive(orphan.unwrap()), 20);
     if !gone {
-        let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &orphan.unwrap().to_string()]).output();
+        kill(&orphan.unwrap().to_string());
     }
     assert!(gone, "the orphan, on Claude Code's hidden console with no window, is ended too");
 }
 
+#[cfg(windows)]
+const FAKE: &str = "fake-claude.exe";
+#[cfg(windows)]
+const SHELL: &str = "cmd.exe";
+#[cfg(not(windows))]
+const FAKE: &str = "fake-claude";
+#[cfg(not(windows))]
+const SHELL: &str = "sh";
+
+#[cfg(windows)]
+fn kill(pid: &str) {
+    let _ = std::process::Command::new("taskkill").args(["/F", "/PID", pid]).output();
+}
+
+#[cfg(not(windows))]
+fn kill(pid: &str) {
+    let _ = std::process::Command::new("kill").args(["-KILL", pid]).output();
+}
+
+/// The name of a running process (`fake-claude`), or empty.
+#[cfg(not(windows))]
+fn image(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim_end().to_owned()).unwrap_or_default()
+}
+
+/// Running and not a zombie (an ended process its parent has not reaped yet).
+#[cfg(not(windows))]
+fn alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next()).is_some_and(|state| state != "Z")
+}
+
 /// The image name of a running process (`node.exe`), or empty.
+#[cfg(windows)]
 fn image(pid: u32) -> String {
     let out = std::process::Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
@@ -215,6 +245,7 @@ fn image(pid: u32) -> String {
     first.split(',').next().unwrap_or_default().trim_matches('"').to_owned()
 }
 
+#[cfg(windows)]
 fn alive(pid: u32) -> bool {
     let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
@@ -222,6 +253,7 @@ fn alive(pid: u32) -> bool {
 
 /// Opens a console window on the desktop for a few seconds, so it is run by hand:
 /// `cargo test -p claude-switch-stream --test child -- --ignored a_program_with_a_window`.
+#[cfg(windows)]
 #[test]
 #[ignore = "opens a window"]
 fn a_program_with_a_window_is_spared_with_the_shell_that_started_it() {

@@ -117,6 +117,9 @@ impl Child {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        // A process group of its own, which what it starts joins: the job object's part here.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut process = command.spawn()?;
         #[cfg(windows)]
         let job = Arc::new(job::Job::new(&process));
@@ -149,6 +152,16 @@ impl Child {
             let exit_wake = wake.clone();
             std::thread::Builder::new().name("claude stream exit".into()).spawn(move || {
                 exit.wait();
+                exit_shared.wake_pending.store(true, Ordering::SeqCst);
+                exit_wake();
+            })?;
+        }
+        #[cfg(unix)]
+        {
+            let exit_shared = shared.clone();
+            let exit_wake = wake.clone();
+            std::thread::Builder::new().name("claude stream exit".into()).spawn(move || {
+                group::wait_exit(pid);
                 exit_shared.wake_pending.store(true, Ordering::SeqCst);
                 exit_wake();
             })?;
@@ -191,7 +204,9 @@ impl Child {
     pub fn tree(&self) -> Vec<u32> {
         #[cfg(windows)]
         return self.job.pids();
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        return group::pids(self.pid);
+        #[cfg(not(any(windows, unix)))]
         vec![self.pid]
     }
 }
@@ -248,6 +263,9 @@ impl Link for Child {
             let pid = self.pid;
             ending::spawn("claude stream end windowless", move || job.end_windowless(pid));
         }
+        // Everything in its group; a program that left it (a new session) is not touched.
+        #[cfg(unix)]
+        group::end(self.pid);
         self.poll_exit();
     }
 
@@ -259,6 +277,11 @@ impl Link for Child {
         }
         #[cfg(windows)]
         self.job.end_windowless(self.pid);
+        #[cfg(unix)]
+        {
+            group::end(self.pid);
+            group::wait_empty(self.pid, Duration::from_secs(5));
+        }
         self.poll_exit();
     }
 
@@ -784,6 +807,59 @@ mod job {
 /// leave by itself is still ended as a closed tab's is, instead of being left running unseen when
 /// Switch's own process goes (review, 2026-12-03). The job has no kill-on-close on purpose: a
 /// program a tool started with its own window outlives Switch, as it outlives a closed tab.
+/// Unix: Claude Code leads a process group of its own ([`Child::spawn`]), which everything it
+/// starts joins unless it makes a session of its own. The group stands in for the job object;
+/// there is no window to spare a program by, so ending it ends the whole group.
+#[cfg(unix)]
+mod group {
+    use std::time::{Duration, Instant};
+
+    /// The live processes in group `leader` (zombies left out), read from `/proc`.
+    pub fn pids(leader: u32) -> Vec<u32> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return vec![leader] };
+        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&pid| matches!(stat(pid), Some((state, group)) if group == leader && state != 'Z'))
+            .collect()
+    }
+
+    /// State and process group of `pid`, from `/proc/<pid>/stat` (read after the name, which
+    /// may hold spaces and parentheses).
+    fn stat(pid: u32) -> Option<(char, u32)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut rest = text.get(text.rfind(')')? + 1..)?.split_whitespace();
+        let state = rest.next()?.chars().next()?;
+        let _parent = rest.next()?;
+        Some((state, rest.next()?.parse().ok()?))
+    }
+
+    /// Asks every process of the group to end at once. Never blocks.
+    pub fn end(leader: u32) {
+        let Ok(group) = libc::pid_t::try_from(leader) else { return };
+        // SAFETY: a plain system call; a group that is already gone gives ESRCH.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+
+    /// Until no live process is left in the group, or `limit`.
+    pub fn wait_empty(leader: u32, limit: Duration) {
+        let end = Instant::now() + limit;
+        while !pids(leader).is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Returns once child `pid` has ended, without reaping it: `try_wait` still gets its status.
+    pub fn wait_exit(pid: u32) {
+        loop {
+            // SAFETY: `info` is written by the call; WNOWAIT leaves the child to be reaped.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let r = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    }
+}
+
 pub mod ending {
     use super::{Duration, Instant};
     use std::sync::Mutex;

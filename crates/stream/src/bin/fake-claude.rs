@@ -137,11 +137,16 @@ fn main() {
             let window = args.get(1).is_some_and(|a| a == "window");
             let orphan = args.get(1).is_some_and(|a| a == "orphan");
             let me = std::env::current_exe().expect("own path");
-            let pid = if orphan {
+            let pid = if orphan && cfg!(windows) {
                 // cmd starts the sleeper on this (hidden) console and exits at once.
                 let mut c = std::process::Command::new("cmd.exe");
                 c.args(["/c", "start", "/b"]).arg(&me).arg("sleep");
                 c.spawn().expect("cmd").id()
+            } else if orphan {
+                // sh starts the sleeper in the background and exits at once.
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", "\"$0\" sleep >/dev/null 2>&1 &"]).arg(&me);
+                c.spawn().expect("sh").id()
             } else if window {
                 // A console program in a new console of its own: it has a visible window.
                 let mut c = std::process::Command::new("cmd.exe");
