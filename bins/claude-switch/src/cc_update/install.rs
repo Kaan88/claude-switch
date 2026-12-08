@@ -775,7 +775,11 @@ mod tests {
         let kept = versions.join("2.1.333");
         std::fs::copy("/bin/sleep", &kept).unwrap();
         let programs = vec![dir.join("bin").join(PROGRAM)];
-        let mut running = Command::new(&kept).arg("30").spawn().unwrap();
+        // Where sleep is a link to a multi-call program (uutils' coreutils, Ubuntu 26.04), the
+        // copy, under a name that is no tool's, takes the tool from its first argument.
+        let multi = std::fs::canonicalize("/bin/sleep").is_ok_and(|real| real.file_name() != Some("sleep".as_ref()));
+        let args: &[&str] = if multi { &["sleep", "30"] } else { &["30"] };
+        let mut running = Command::new(&kept).args(args).spawn().unwrap();
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         // Waits for this process itself: other tests start and end programs named `claude` meanwhile.
