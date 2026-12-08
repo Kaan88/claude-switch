@@ -14,7 +14,15 @@ use crate::cc_update::Notice;
 use crate::state::AppState;
 
 const FILE: &str = "claude-switch-update.txt";
+/// The installed executable on Windows.
+#[cfg(any(windows, test))]
 const EXE: &str = "claude-switch.exe";
+/// The release asset this platform updates from: the executable on Windows, on Linux the AppImage
+/// `tools/package-appimage.sh` packs (the toolkit replaces the running `$APPIMAGE` with it).
+#[cfg(not(target_os = "linux"))]
+const ASSET: &str = EXE;
+#[cfg(target_os = "linux")]
+const ASSET: &str = "claude-switch-x86_64.AppImage";
 const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -54,8 +62,8 @@ fn check(base: &str, current: &Version, fetch: Fetch<'_>) -> Result<Option<Offer
         return Ok(None);
     };
     // A mirror can provide the manifest. The executable must come from the matching GitHub release.
-    let url = format!("https://github.com/Kaan88/claude-switch/releases/download/v{}/{EXE}", manifest.version);
-    if asset.name != EXE || asset.url != url {
+    let url = format!("https://github.com/Kaan88/claude-switch/releases/download/v{}/{ASSET}", manifest.version);
+    if asset.name != ASSET || asset.url != url {
         return Err("The update list names an unexpected app download.".into());
     }
     if manifest.version.is_prerelease() && !current.is_prerelease() {
@@ -93,7 +101,9 @@ fn source_is_current(updates: &UpdatePrefs, second: bool, automatic: bool, base:
 /// word. The session takes the installation's permanent lock (`claude-switch.exe.lck`) for every
 /// write, so a second Switch process, or a second install in this one, cannot stage over the
 /// first, and it checks the identity under that lock before staging and again before the swap:
-/// an older process never installs over a newer file.
+/// an older process never installs over a newer file. On Linux the toolkit's AppImage install
+/// does the same with its `.lck` and `.lku` claim beside the image, verifying the running image
+/// again before the swap (mdshared-app `docs/LINUX.md`).
 struct Installation {
     files: Files,
     session: Guarded,
@@ -102,10 +112,12 @@ struct Installation {
 
 impl Installation {
     /// `Ok(None)` for a copy that is not a release installation; `Err` with the reason when it
-    /// is one that could not be opened for updating (the reason is shown, not swallowed).
+    /// is one that could not be opened for updating (the reason is shown, not swallowed). On
+    /// Linux a release installation is an AppImage the toolkit verified as the one this process
+    /// runs from, in a folder this account can write to; a bare binary is not one.
     fn identify() -> Result<Option<Self>, String> {
         let Some(files) = updater::installed_files(&APP) else { return Ok(None) };
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "linux")) {
             return Ok(None);
         }
         Self::of(files).map(Some)
@@ -1188,5 +1200,51 @@ mod tests {
         // checkout that gave the fixture CRLF (core.autocrlf, kept off by .gitattributes) must not
         // fail the release's tests.
         assert_eq!(vectors()[0].2, FIXTURE.replace("\r\n", "\n").as_bytes());
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod linux_tests {
+    use super::*;
+
+    const BASE: &str = "https://mirror.example/raw/branch/main";
+    const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn manifest(asset: &str, url: &str) -> String {
+        format!(
+            "manifest: 1\nversion: 0.2.0\nlinux-x86_64.asset: {asset}\nlinux-x86_64.url: {url}\n\
+             linux-x86_64.sha256: {SHA256}\nlinux-x86_64.size: 3\n"
+        )
+    }
+
+    fn look(text: String) -> Result<Option<Offer>, String> {
+        check(BASE, &"0.1.19".parse().unwrap(), &|url, _, _| {
+            assert_eq!(url, format!("{BASE}/{FILE}"));
+            Ok(text.clone().into_bytes())
+        })
+    }
+
+    #[test]
+    fn linux_takes_the_appimage_of_the_matching_release() {
+        let url = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch-x86_64.AppImage";
+        let offer = look(manifest(ASSET, url)).unwrap().unwrap();
+        assert_eq!(offer.app.url, url);
+        assert_eq!(offer.app.size(), Some(3));
+    }
+
+    #[test]
+    fn linux_refuses_another_file_and_ignores_a_windows_only_list() {
+        let url = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/other.AppImage";
+        assert!(look(manifest("other.AppImage", url)).is_err());
+        let exe = "https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch.exe";
+        assert!(look(manifest(EXE, exe)).is_err());
+        let windows = include_str!("../../../tools/fixtures/claude-switch-update.txt");
+        assert!(look(windows.into()).unwrap().is_none());
+    }
+
+    /// A test binary is not an AppImage: no installation, and no reason to show for it.
+    #[test]
+    fn a_plain_binary_is_not_a_release_installation() {
+        assert!(matches!(Installation::identify(), Ok(None)));
     }
 }

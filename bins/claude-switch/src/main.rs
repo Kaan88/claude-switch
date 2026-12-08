@@ -234,6 +234,19 @@ fn main() {
         .enumerate()
         .map(|(k, t)| (start + std::time::Duration::from_secs(2 * (k as u64 + 1)), termkeys::unescape(t)))
         .collect();
+    // Run from an AppImage, the launcher learns of Switch through an entry and icon the toolkit
+    // writes under the XDG data folder (nothing outside an AppImage; the demo writes nothing).
+    #[cfg(target_os = "linux")]
+    if !demo {
+        mdshared_ui::desktop_entry::ensure(mdshared_ui::desktop_entry::Spec {
+            name: "claude-switch",
+            display_name: "Claude Switch",
+            comment: "Lists the Claude Code sessions of this computer and opens them",
+            icon_png: include_bytes!("../../../assets/logo-256.png"),
+            mime_types: &[],
+            categories: &["Development", "Utility"],
+        });
+    }
     let config = Config::new("Claude Switch")
         .size(win_file.w, win_file.h)
         .min_size(760.0, 480.0)

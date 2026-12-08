@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Switch
+Comment=Lists the Claude Code sessions of this computer and opens them
+Exec=claude-switch
+Icon=claude-switch
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=claude-switch

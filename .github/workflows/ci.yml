@@ -53,8 +53,8 @@ jobs:
           if-no-files-found: error
 
   linux:
-    # The Linux port (docs/LINUX-PORT.md), phase P0: everything compiles, and the core's tests
-    # pass. The app itself is not built or run here yet.
+    # The Linux port (docs/LINUX-PORT.md): the whole workspace's tests, and the AppImage (P3)
+    # built by tools/package-appimage.sh, which also runs the packed program's --help.
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: '2'
@@ -63,21 +63,43 @@ jobs:
       - name: Install the system libraries
         # Fontconfig and Xlib-xcb are linked; Wayland and xkbcommon are opened at run
         # time, their headers are here for the crates that look for them when built.
+        # squashfs-tools packs the AppImage.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev \
-            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev
+            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            squashfs-tools
+      - name: Install appimagetool
+        # A pinned release, hash checked. No FUSE on the runner: unpack it and put its AppRun on PATH.
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool.AppImage" \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool.AppImage" \
+            | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool.AppImage"
+          (cd "$RUNNER_TEMP" && ./appimagetool.AppImage --appimage-extract >/dev/null)
+          sudo ln -s "$RUNNER_TEMP/squashfs-root/AppRun" /usr/local/bin/appimagetool
+          appimagetool --version 2>&1 | head -1
       - name: Set up Rust stable
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       - name: Check the workspace
         run: cargo check --workspace --all-targets --locked
-      - name: Run the core's tests
+      - name: Run tests
         # A disposable home, so that no test can reach a real profile. Rustup and Cargo keep
         # their own homes, or the toolchain is lost with HOME.
         run: |
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/home" XDG_CONFIG_HOME="$RUNNER_TEMP/home/.config"
           mkdir -p "$XDG_CONFIG_HOME"
-          cargo test -p claude-switch-core --locked -- --test-threads=2
+          cargo test --workspace --locked -- --test-threads=2
+      - name: Build the AppImage
+        run: tools/package-appimage.sh --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: claude-switch-linux
+          path: |
+            dist/claude-switch-x86_64.AppImage
+            dist/THIRD-PARTY-NOTICES
+          if-no-files-found: error
