@@ -338,6 +338,8 @@ mod tests {
         for dir in [&cwd, &repo, &older, &cwd.join("docs")] {
             std::fs::write(dir.join("CHANGELOG.md"), "# Changes").unwrap();
         }
+        // Windows names the same file without case; elsewhere only the same spelling does.
+        let newest = repo.join(if cfg!(windows) { "changelog.md" } else { "CHANGELOG.md" });
         let id = |offset| ItemId { offset, block: 0 };
         let edit = |path: &Path| Item {
             kind: ItemKind::Tool {
@@ -369,16 +371,12 @@ mod tests {
         assert!(files["CHANGELOG.md"].other().is_none());
 
         // Writes elsewhere arrive later: the already loaded answer is resolved again.
-        let changed = refs.update(
-            false,
-            &[(id(1), edit(&older.join("CHANGELOG.md"))), (id(3), edit(&repo.join("changelog.md")))],
-            &cwd,
-            no_extra,
-        );
+        let changed =
+            refs.update(false, &[(id(1), edit(&older.join("CHANGELOG.md"))), (id(3), edit(&newest))], &cwd, no_extra);
         assert!(changed.iter().any(|(i, _)| *i == id(5)));
         let files = refs.get(id(5)).unwrap();
         let bare = &files["CHANGELOG.md"];
-        assert_eq!(bare.path(), repo.join("changelog.md"), "the newest write of that name");
+        assert_eq!(bare.path(), newest, "the newest write of that name");
         let other = bare.other().expect("the session's file is offered too");
         assert_eq!(other.path(), cwd.join("CHANGELOG.md"));
         assert_eq!(other.other().unwrap().path(), bare.path(), "and back");
@@ -387,9 +385,19 @@ mod tests {
         // With no file of that name in the session folder, the outside one stands alone.
         std::fs::remove_file(cwd.join("CHANGELOG.md")).unwrap();
         let mut refs = FileRefs::default();
-        refs.update(true, &[(id(3), edit(&repo.join("changelog.md"))), (id(5), answer)], &cwd, no_extra);
+        refs.update(true, &[(id(3), edit(&newest)), (id(5), answer.clone())], &cwd, no_extra);
         let bare = &refs.get(id(5)).unwrap()["CHANGELOG.md"];
-        assert_eq!(bare.path(), repo.join("changelog.md"));
+        assert_eq!(bare.path(), newest);
         assert!(bare.other().is_none());
+
+        // A write of `changelog.md` here is another file: `CHANGELOG.md` does not mean it.
+        #[cfg(not(windows))]
+        {
+            let lower = older.join("changelog.md");
+            std::fs::write(&lower, "# Other").unwrap();
+            let mut refs = FileRefs::default();
+            refs.update(true, &[(id(3), edit(&lower)), (id(5), answer)], &cwd, no_extra);
+            assert!(refs.get(id(5)).is_none_or(|files| !files.contains_key("CHANGELOG.md")));
+        }
     }
 }

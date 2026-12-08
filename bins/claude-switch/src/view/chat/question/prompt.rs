@@ -153,6 +153,23 @@ pub(super) fn same_read_path(actual: &str, saved: &Path) -> bool {
     windows_read_path(actual)
         .zip(saved.to_str().and_then(windows_read_path))
         .is_some_and(|(a, b)| same_path_case(&a, &b))
+        || unix_read_path(actual).is_some_and(|a| saved.to_str() == Some(a))
+}
+
+/// Elsewhere the saved file is an absolute `/` path, and only that exact spelling names it: no
+/// case folding, repeated separators, `.` or `..`.
+#[cfg(not(windows))]
+fn unix_read_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix('/')?;
+    (rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && !rest.contains('\u{2026}')
+        && !rest.chars().any(char::is_control))
+    .then_some(path)
+}
+
+#[cfg(windows)]
+fn unix_read_path(_: &str) -> Option<&str> {
+    None
 }
 
 /// Ink redraws each continuation with one margin cell. Ignore wrap flags, which can be stale

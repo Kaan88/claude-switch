@@ -10,10 +10,8 @@ fn normalized(cwd: &str) -> String {
     if cfg!(windows) {
         return crate::recent_folders::clean(Path::new(cwd)).to_string_lossy().to_lowercase();
     }
-    let path = cwd.replace('\\', "/");
-    let path = path.strip_prefix("//?/").unwrap_or(&path);
-    let path = path.trim_end_matches('/');
-    path.to_owned()
+    // Elsewhere case counts and `\` is part of a name, not a separator.
+    crate::recent_folders::clean(Path::new(cwd)).to_string_lossy().into_owned()
 }
 
 pub fn cwd_matches(path: &Path, cwd: &Path) -> bool {
@@ -39,6 +37,7 @@ fn check(reader: impl BufRead, cwd: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn a_lossy_folder_collision_does_not_match_a_different_recorded_cwd() {
         let data = b"{\"type\":\"system\"}\n{\"cwd\":\"C:/work/my.folder\"}\n";
@@ -47,5 +46,17 @@ mod tests {
         assert!(check(b"{\"type\":\"system\"}\n".as_slice(), &normalized(r"C:\work\my-folder")));
         assert_eq!(normalized(r"\\?\UNC\server\share\work\"), normalized(r"\\server\share\work"));
         assert_ne!(normalized(r"C:\"), normalized("C:"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_lossy_folder_collision_does_not_match_a_different_recorded_cwd_on_unix() {
+        let data = b"{\"type\":\"system\"}\n{\"cwd\":\"/work/my.folder\"}\n";
+        assert!(check(data.as_slice(), &normalized("/work/my.folder")));
+        assert!(!check(data.as_slice(), &normalized("/work/my-folder")));
+        assert!(check(b"{\"type\":\"system\"}\n".as_slice(), &normalized("/work/my-folder")));
+        assert_eq!(normalized("/work//my.folder/"), normalized("/work/my.folder"));
+        assert_ne!(normalized("/work/My.folder"), normalized("/work/my.folder"), "case counts");
+        assert_ne!(normalized(r"/work\my.folder"), normalized("/work/my.folder"), "`\\` is in the name");
     }
 }

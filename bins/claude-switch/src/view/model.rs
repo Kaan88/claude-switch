@@ -1284,8 +1284,9 @@ mod tests {
         use claude_switch_core::transcript::ToolCard;
         let dir = crate::testing::Scratch::created("cs-tool-row-folder");
         std::fs::create_dir(dir.join("out")).unwrap();
-        let there = format!(r"{}\out\", dir.display());
-        let gone = format!(r"{}\gone\", dir.display());
+        let sep = std::path::MAIN_SEPARATOR;
+        let there = format!("{}{sep}out{sep}", dir.display());
+        let gone = format!("{}{sep}gone{sep}", dir.display());
         let item = Item {
             timestamp: None,
             kind: ItemKind::Tool {
@@ -1385,6 +1386,22 @@ mod tests {
         assert_eq!(model.task_state(&model.tasks[1]), TaskState::Inactive);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_project_slugs_turn_every_other_character_into_a_dash() {
+        // As Claude Code names the folder on Linux: `/home/x/my.repo` is `-home-x-my-repo`.
+        for (cwd, slug) in [
+            ("/home/x/my.repo", "-home-x-my-repo"),
+            ("/home/x/my.repo/", "-home-x-my-repo"),
+            ("/home/x//my repo", "-home-x-my-repo"),
+            (r"/home/x/a\b", "-home-x-a-b"),
+            ("/", "-"),
+        ] {
+            assert_eq!(project_slug(Path::new(cwd)), slug, "{cwd}");
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_project_slugs_keep_roots_and_ignore_trailing_separators() {
         for (cwd, slug) in [

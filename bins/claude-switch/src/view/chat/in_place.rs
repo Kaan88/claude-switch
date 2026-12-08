@@ -224,6 +224,10 @@ impl FirstRead {
     /// A JSON tab's request to read `path` in `session` is this handover's one Read of its saved
     /// file.
     pub(super) fn stream_matches(&self, session: Option<&str>, path: &str) -> bool {
+        // Elsewhere names keep their case and `\` is no separator: only the same path counts.
+        #[cfg(not(windows))]
+        let same = |a: &std::path::Path, b: &std::path::Path| a == b;
+        #[cfg(windows)]
         let same = |a: &std::path::Path, b: &std::path::Path| {
             let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
             norm(a) == norm(b)
@@ -2181,15 +2185,15 @@ Continue.",
 
     #[test]
     fn only_the_file_handover_first_turn_can_answer_its_read_and_only_once() {
-        use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, recorded};
+        use crate::view::chat::question::screens::recorded::recorded;
 
-        let (mut r, settled) = prepared_read("first-read", HANDOVER_PATH);
-        set_pending_read(&mut r, HANDOVER_PATH);
+        let (mut r, settled) = prepared_read("first-read", &handover_path());
+        set_pending_read(&mut r, &handover_path());
         let now = settled - super::super::QUIET;
-        r.tab().term.screen = recorded(&PERM_READ_OUTSIDE.replace("Read(C:", "Read(E:"));
+        r.tab().term.screen = recorded(&read_outside().replace("h.md)", "g.md)"));
         r.chat().output(now, true, false);
         assert!(!r.st.handover_reads_tick(settled, true), "a different path never gets a key");
-        r.tab().term.screen = recorded(PERM_READ_OUTSIDE);
+        r.tab().term.screen = recorded(&read_outside());
         r.chat().output(now, true, false);
         assert!(!r.st.handover_reads_tick(settled, false), "window veto");
 
@@ -2206,19 +2210,44 @@ Continue.",
         assert!(!r.st.handover_reads_tick(settled, true));
     }
 
-    const HANDOVER_PATH: &str = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md";
+    const RECORDED_PATH: &str = r"C:\Users\user1\AppData\Local\Temp\cs-hand\data\handover\one\h.md";
 
+    /// The recorded prompt's file, as this system spells it.
+    fn handover_path() -> String {
+        crate::testing::native(RECORDED_PATH)
+    }
+
+    /// The recorded outside-read prompt, asking for [`handover_path`].
+    fn read_outside() -> String {
+        use crate::view::chat::question::screens::recorded::PERM_READ_OUTSIDE;
+        PERM_READ_OUTSIDE.replace(&format!("Read({RECORDED_PATH})"), &format!("Read({})", handover_path()))
+    }
+
+    #[cfg(windows)]
     #[test]
     fn first_read_accepts_the_reconstructed_two_choice_box_with_a_verbatim_drive_path() {
+        first_read_accepts_the_reconstructed_two_choice_box(
+            r"\\?\C:\Users\user1\AppData\Roaming\claude-switch\handover\aaaaaaaa-0000-4000-8000-000000000001-01795914157162215000.md",
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn first_read_accepts_the_reconstructed_two_choice_box_with_an_absolute_path() {
+        first_read_accepts_the_reconstructed_two_choice_box(
+            "/home/user1/.config/claude-switch/handover/aaaaaaaa-0000-4000-8000-000000000001-01795914157162215000.md",
+        );
+    }
+
+    fn first_read_accepts_the_reconstructed_two_choice_box(saved: &str) {
         use serde_json::json;
 
-        const SAVED: &str = r"\\?\C:\Users\user1\AppData\Roaming\claude-switch\handover\aaaaaaaa-0000-4000-8000-000000000001-01795914157162215000.md";
         for clear_seen_before_send in [true, false] {
             let mut r = Real::new("read-verbatim");
             let now = Instant::now();
             let mut handover = job(Stage::Follow, now);
             handover.from_session = OLD.into();
-            handover.saved = SAVED.into();
+            handover.saved = saved.into();
             handover.file_prompt = true;
             handover.prompt = crate::compact_open::first_prompt(&"long ".repeat(4000), &handover.saved).unwrap();
             let file = crate::view::handover_transcript(&r.root, &r.root, NEW);
@@ -2242,7 +2271,7 @@ Continue.",
             let first = json!({"type":"user","cwd":r.root,"message":{"role":"user","content":handover.prompt}});
             let request = json!({"type":"api-request-blob","data":"x".repeat(270 * 1024)});
             let call = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
-                {"type":"tool_use","id":"one-read","name":"Read","input":{"file_path":SAVED}}]}});
+                {"type":"tool_use","id":"one-read","name":"Read","input":{"file_path":saved}}]}});
             r.tab().in_place = Some(handover);
             r.tab().apply_live_identity(Some(NEW));
             if clear_seen_before_send {
@@ -2262,7 +2291,7 @@ Continue.",
             let dash = "╌".repeat(149);
             screen.feed(
                 format!(
-                    " Read file\r\n{dash}\r\n Read({SAVED})\r\n{dash}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend"
+                    " Read file\r\n{dash}\r\n Read({saved})\r\n{dash}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel · Tab to amend"
                 )
                 .as_bytes(),
             );
@@ -2277,7 +2306,7 @@ Continue.",
     }
 
     fn prepared_read(tag: &str, saved: &str) -> (Real, Instant) {
-        use crate::view::chat::question::screens::recorded::{PERM_READ_OUTSIDE, recorded};
+        use crate::view::chat::question::screens::recorded::recorded;
         use claude_switch_core::transcript::{Item, ItemId};
 
         let mut r = Real::new(tag);
@@ -2304,7 +2333,7 @@ Continue.",
             },
         );
         pane.model.chat.prompt = Some(1);
-        r.tab().term.screen = recorded(PERM_READ_OUTSIDE);
+        r.tab().term.screen = recorded(&read_outside());
         r.chat().output(now, true, false);
         r.chat().writes.clear();
         (r, now + super::super::QUIET)
@@ -2348,7 +2377,7 @@ Continue.",
 
     #[test]
     fn a_handover_read_scope_is_consumed_by_the_automatic_yes_or_terminal_input() {
-        let (mut r, settled) = prepared_read("read-once", HANDOVER_PATH);
+        let (mut r, settled) = prepared_read("read-once", &handover_path());
         // A raw terminal key disarms the scope even if its bytes have not changed the screen.
         let scope = r.chat().handover_read.take().unwrap();
         r.chat().handover_read = Some(scope.clone());
@@ -2370,7 +2399,7 @@ Continue.",
         let later = settled + Duration::from_secs(10);
         assert!(!r.st.handover_reads_tick(later, true), "waiting never authorizes approval from the screen alone");
         assert!(r.chat().writes.is_empty());
-        set_pending_read(&mut r, HANDOVER_PATH);
+        set_pending_read(&mut r, &handover_path());
         assert!(r.st.handover_reads_tick(later, true));
         assert_eq!(r.chat().writes, [b"\r".to_vec()], "one-time Yes is already highlighted");
         assert!(!r.st.handover_reads_tick(later, true));
@@ -2379,7 +2408,7 @@ Continue.",
 
     #[test]
     fn the_exact_transcript_read_still_needs_its_path_on_screen() {
-        let saved = HANDOVER_PATH.replace("h.md", "h\u{200b}.md");
+        let saved = handover_path().replace("h.md", "h\u{200b}.md");
         let (mut r, now) = prepared_read("read-hidden-char", &saved);
         set_pending_read(&mut r, &saved);
         assert!(!r.st.handover_reads_tick(now, true));
@@ -2389,8 +2418,8 @@ Continue.",
     #[test]
     fn visually_identical_paths_cannot_override_the_pending_read() {
         for hidden in ['\u{0301}', '\u{200b}', '\u{fe0f}'] {
-            let (mut r, now) = prepared_read("read-transcript-evidence", HANDOVER_PATH);
-            let other = HANDOVER_PATH.replace("h.md", &format!("h{hidden}.md"));
+            let (mut r, now) = prepared_read("read-transcript-evidence", &handover_path());
+            let other = handover_path().replace("h.md", &format!("h{hidden}.md"));
             set_pending_read(&mut r, &other);
             assert!(!r.st.handover_reads_tick(now, true));
             r.tab().pane.as_mut().unwrap().model.chat.pending = None;
@@ -3142,8 +3171,8 @@ Continue.",
     fn the_automatic_yes_waits_out_a_window_that_takes_no_writes_and_gives_up_only_with_one_that_does() {
         // The window is minimized while Claude Code asks: no key goes, but the two minutes do
         // not run out meanwhile, and the Yes still goes when the window is back.
-        let (mut r, settled) = prepared_read("read-held", HANDOVER_PATH);
-        set_pending_read(&mut r, HANDOVER_PATH);
+        let (mut r, settled) = prepared_read("read-held", &handover_path());
+        set_pending_read(&mut r, &handover_path());
         let long = settled + READ_WAIT * 30;
         assert!(!r.st.handover_reads_tick(settled, false));
         assert!(!r.st.handover_reads_tick(long, false), "an hour later, still no key");
@@ -3153,7 +3182,7 @@ Continue.",
         assert_eq!(r.chat().writes, [b"\r".to_vec()]);
 
         // With a window that does take writes, a prompt that never matches ends the wait.
-        let (mut r, settled) = prepared_read("read-gave-up", HANDOVER_PATH);
+        let (mut r, settled) = prepared_read("read-gave-up", &handover_path());
         assert!(!r.st.handover_reads_tick(settled + READ_WAIT + Duration::from_secs(1), true));
         assert!(r.chat().handover_read.is_none() && r.chat().writes.is_empty());
     }

@@ -497,18 +497,51 @@ mod tests {
         std::fs::create_dir(dir.join("build")).unwrap();
         let cwd = dir.join("a");
         let base = dir.display().to_string();
+        let sep = std::path::MAIN_SEPARATOR;
         let none = |name: String| assert!(resolve(&name, &cwd, &BTreeSet::new()).is_none(), "{name}");
-        none(format!(r"{base}\a\b\..\"));
-        none(r"..\".into());
+        none(format!("{base}{sep}a{sep}b{sep}..{sep}"));
+        none(format!("..{sep}"));
         none(r"\\server\share\folder\".into());
         none(r"//server/share/folder/".into());
         none(r"\\?\UNC\server\share\folder\".into());
-        none(format!(r"{base}\build.cmd"));
+        none(format!("{base}{sep}build.cmd"));
         // The folder beside a script of its name is the folder, never the script.
-        let folder = resolve(&format!(r"{base}\build\"), &cwd, &BTreeSet::new()).unwrap();
+        let folder = resolve(&format!("{base}{sep}build{sep}"), &cwd, &BTreeSet::new()).unwrap();
         assert!(folder.folder && folder.path().ends_with("build") && folder.path().is_dir());
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_folders_are_found_with_or_without_the_slash_and_link_only_when_they_exist() {
+        let outside = crate::testing::Scratch::created("cs-folder-links");
+        let folder = outside.join("mockups").join("out");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(outside.join("notes.txt"), "x").unwrap();
+        let cwd = crate::testing::Scratch::created("cs-folder-cwd");
+        let text = folder.to_str().unwrap().to_owned();
+        let quoted = format!("Saved to \"{text}/\" and {text} then.");
+        let names: Vec<String> = detect(&quoted).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, [format!("{text}/"), text.clone()]);
+        for name in [format!("{text}/"), text.clone()] {
+            assert!(folder_shaped(&name), "{name}");
+            let file = resolve(&name, &cwd, &BTreeSet::new()).unwrap_or_else(|| panic!("{name}"));
+            assert!(file.folder && file.available() && !file.markdown() && !file.supports_default_app(), "{name}");
+            assert_eq!(file.path(), folder.as_path());
+        }
+        // `\` is part of a name here: `out\` is not the folder `out`.
+        assert!(resolve(&format!("{text}\\"), &cwd, &BTreeSet::new()).is_none());
+        // Only what exists, and a file outside the session folder is still not linked.
+        assert!(resolve(&format!("{text}-gone/"), &cwd, &BTreeSet::new()).is_none());
+        assert!(resolve(outside.join("notes.txt").to_str().unwrap(), &cwd, &BTreeSet::new()).is_none());
+        // A relative name is a folder only when written as one and in the session folder.
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        assert!(resolve("out/", &cwd, &BTreeSet::new()).is_some_and(|f| f.folder));
+        assert!(resolve("out", &cwd, &BTreeSet::new()).is_none());
+        let names = crate::view::preview::markdown_names(&format!("Open \"{text}/\" or `{text}/`."));
+        assert!(names.iter().any(|n| n.trim_end_matches('/') == text), "{names:?}");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn folders_are_found_in_every_written_form_and_link_only_when_they_exist() {
         // Owner, 2026-12-04: "C:\Users\…\mockups\out\" printed in Chat was no link.

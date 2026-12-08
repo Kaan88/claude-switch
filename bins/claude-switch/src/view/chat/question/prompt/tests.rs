@@ -37,6 +37,24 @@ fn the_recorded_read_matches_only_its_full_path_and_the_one_time_yes() {
     }
 }
 
+#[cfg(not(windows))]
+#[test]
+fn a_unix_read_matches_only_the_same_absolute_spelling() {
+    let saved = Path::new("/home/user1/.config/claude-switch/handover/h.md");
+    assert!(same_read_path("/home/user1/.config/claude-switch/handover/h.md", saved));
+    for bad in [
+        "/home/user1/.config/claude-switch/handover/H.md",
+        "/home/user1/.config/claude-switch//handover/h.md",
+        "/home/user1/.config/claude-switch/./handover/h.md",
+        "/home/user1/.config/claude-switch/x/../handover/h.md",
+        "~/.config/claude-switch/handover/h.md",
+        ".config/claude-switch/handover/h.md",
+        "/home/user1/.config/claude-switch/handover/h.md\u{2026}",
+    ] {
+        assert!(!same_read_path(bad, saved), "{bad}");
+    }
+}
+
 #[test]
 fn a_two_choice_read_without_a_solid_divider_requires_the_exact_dashed_frame_and_footer() {
     let path = Path::new(r"\\?\C:\data\handover\fixture.md");
