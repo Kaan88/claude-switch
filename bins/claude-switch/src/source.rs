@@ -47,6 +47,8 @@ impl Scan {
 pub struct ActivityScan {
     pub running: Vec<Running>,
     pub updates: Vec<ActivityUpdate>,
+    /// The process list, when the poll was asked to read it (`AppState::wants_processes`).
+    pub processes: Option<crate::resume_tabs::process::Snapshot>,
 }
 
 pub struct ActivityUpdate {
@@ -115,12 +117,24 @@ impl Source {
         }
     }
 
+    /// [`Source::running`] without waiting for a record being written (`running::scan_checked_now`),
+    /// for a first look on the window's thread.
+    pub fn running_now(&self, c: &Config) -> Vec<Running> {
+        match self {
+            Source::Real(roots) => running::scan_checked_now(roots, c).0,
+            Source::Demo => demo::running(),
+        }
+    }
+
     pub fn activity(
         &self,
         c: &Config,
         mut files: HashMap<String, (PathBuf, Stamp)>,
         mut watch: HashSet<String>,
+        processes: bool,
     ) -> ActivityScan {
+        // Read before the records: a record names a process that ran when the list was read.
+        let processes = processes.then(crate::resume_tabs::process::Snapshot::now);
         let running = self.running(c);
         let mut updates = Vec::new();
         if !self.is_demo() {
@@ -132,7 +146,7 @@ impl Source {
                 }
             }
         }
-        ActivityScan { running, updates }
+        ActivityScan { running, updates, processes }
     }
 
     pub fn last_account(&self, c: &Config, s: &Session) -> Option<String> {
@@ -209,6 +223,20 @@ impl Source {
     ) -> Result<Option<launch::Reservation>, Refusal> {
         match self {
             Source::Real(roots) => launch::reserve(roots, config, session_id, account).map(Some),
+            Source::Demo => Ok(None),
+        }
+    }
+
+    /// [`Source::reserve`] for the window's thread: refuses as unverified rather than wait for a
+    /// record being written (`launch::reserve_now`).
+    pub fn reserve_now(
+        &self,
+        config: &Config,
+        session_id: &str,
+        account: &str,
+    ) -> Result<Option<launch::Reservation>, Refusal> {
+        match self {
+            Source::Real(roots) => launch::reserve_now(roots, config, session_id, account).map(Some),
             Source::Demo => Ok(None),
         }
     }

@@ -585,7 +585,9 @@ impl AppState {
             .chain(self.tabs.list.iter().filter_map(|tab| tab.session.clone()))
             .chain(self.selected.clone())
             .collect();
-        self.running_job = Job::start(self.wake_fn(), move |_, _| source.activity(&config, files, watch)).ok();
+        let processes = self.wants_processes();
+        self.running_job =
+            Job::start(self.wake_fn(), move |_, _| source.activity(&config, files, watch, processes)).ok();
     }
 
     /// Takes what finished jobs give. True when something changed.

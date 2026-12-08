@@ -5,6 +5,41 @@
 #[derive(Default)]
 pub struct Processes(Vec<Process>);
 
+/// A process list read off the window's thread (the running poll's worker), with when it was
+/// read. Walking `/proc` opens a file per process: with thousands of them (a large build), on a
+/// loaded machine, it took the window seconds. The window decides on the last one it was given,
+/// as far as its age allows ([`Snapshot::after`], [`Snapshot::fresh`]).
+pub struct Snapshot {
+    pub processes: Processes,
+    /// When the reading began: everything it lists ran at some moment after this.
+    pub taken: std::time::Instant,
+    /// The same moment in ms since 1970, to compare with a tab's start (`Term::started_ms`).
+    pub taken_ms: i64,
+}
+
+/// How old a process list may be for a running tab's wrapped process (the npm shim's child on
+/// Windows) to be read from it: two polls.
+pub const FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Snapshot {
+    /// Reads the process list now. Not for the window's thread on Linux (see [`Snapshot`]).
+    pub fn now() -> Self {
+        let taken = std::time::Instant::now();
+        let taken_ms = claude_switch_core::usage::now_ms() as i64;
+        Self { processes: Processes::current(), taken, taken_ms }
+    }
+
+    /// Read whole, and begun after `moment`: what it says of a process holds for after then.
+    pub fn after(&self, moment: std::time::Instant) -> bool {
+        self.processes.read() && self.taken > moment
+    }
+
+    /// Read whole, begun after `started_ms` (ms since 1970), and no older than [`FRESH`].
+    pub fn fresh(&self, started_ms: i64, now: std::time::Instant) -> bool {
+        self.processes.read() && self.taken_ms > started_ms && now.saturating_duration_since(self.taken) <= FRESH
+    }
+}
+
 /// How far a tab's process may have started from the tab's own start (100 ns units: a minute).
 const START_SLACK: u64 = 60 * 10_000_000;
 
@@ -42,6 +77,10 @@ const WRAPPERS: &[&str] = &[];
 #[cfg(not(windows))]
 const CLAUDES: &[&str] = &["claude", "node"];
 
+/// Whether a tab's Claude Code can run under a wrapper ([`Processes::wraps`]): then a running
+/// tab's identity needs the process list.
+pub const WRAPS: bool = !WRAPPERS.is_empty();
+
 fn is_one_of(image: &str, names: &[&str]) -> bool {
     names.iter().any(|name| image.eq_ignore_ascii_case(name))
 }
@@ -50,12 +89,26 @@ struct Process {
     pid: u32,
     parent: u32,
     image: String,
+    /// When it started (100 ns since 1601), when the list says (Linux reads it with the rest).
+    born: Option<u64>,
 }
 
 #[cfg(test)]
 thread_local! {
     /// Tests: this many of the next snapshots fail.
     pub(crate) static SNAPSHOT_FAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many process lists this thread has read.
+    pub(crate) static LISTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Snapshot {
+    /// Tests: a list of `(pid, parent, image)` as read at `taken`.
+    pub(crate) fn of(list: &[(u32, u32, &str)], taken: std::time::Instant) -> Self {
+        let processes =
+            list.iter().map(|&(pid, parent, image)| Process { pid, parent, image: image.into(), born: None }).collect();
+        Self { processes: Processes(processes), taken, taken_ms: claude_switch_core::usage::now_ms() as i64 }
+    }
 }
 
 impl Processes {
@@ -70,6 +123,11 @@ impl Processes {
             && self.0.iter().any(|p| p.pid == pid && p.parent == parent && is_one_of(&p.image, CLAUDES))
     }
 
+    /// The Claude Codes `parent` started (the npm shim's child, when `parent` is the shim).
+    pub fn children(&self, parent: u32) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().filter(move |p| p.parent == parent && is_one_of(&p.image, CLAUDES)).map(|p| p.pid)
+    }
+
     /// The process is still there, is a Claude Code (or the npm shim's cmd that wraps one), and
     /// was started near `expected` (100 ns since 1601, as `born` gives it): an id Windows has
     /// given to a newer process is not it. A start time that cannot be read is not held against it.
@@ -77,6 +135,16 @@ impl Processes {
         let claude =
             self.0.iter().any(|p| p.pid == pid && (is_one_of(&p.image, CLAUDES) || is_one_of(&p.image, WRAPPERS)));
         claude && born(pid).is_none_or(|at| at.abs_diff(expected) <= START_SLACK)
+    }
+
+    /// When `pid` started (100 ns since 1601): as the list read it where it holds start times
+    /// (Unix), else asked of the system now ([`started`]: one process opened, on Windows).
+    pub fn started(&self, pid: u32) -> Option<u64> {
+        match self.0.iter().find(|p| p.pid == pid) {
+            Some(Process { born: Some(at), .. }) => Some(*at),
+            _ if cfg!(unix) => None,
+            _ => started(pid),
+        }
     }
 
     /// The process's parent id and image name, for the identity log.
@@ -116,14 +184,20 @@ impl Processes {
     #[cfg(unix)]
     pub fn current() -> Self {
         #[cfg(test)]
+        LISTS_READ.with(|n| n.set(n.get() + 1));
+        #[cfg(test)]
         if SNAPSHOT_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
             return Self::default();
         }
-        let Ok(all) = claude_switch_core::procfs::all() else { return Self::default() };
+        use claude_switch_core::procfs;
+        let Ok(all) = procfs::all() else { return Self::default() };
         Self(
             all.into_iter()
                 .filter(|s| !s.ended())
-                .map(|s| Process { pid: s.pid, parent: s.parent, image: s.name })
+                .map(|s| {
+                    let born = procfs::started_ms(&s).map(|ms| filetime(i64::try_from(ms).unwrap_or(i64::MAX)));
+                    Process { pid: s.pid, parent: s.parent, image: s.name, born }
+                })
                 .collect(),
         )
     }
@@ -140,6 +214,8 @@ impl Processes {
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
         };
 
+        #[cfg(test)]
+        LISTS_READ.with(|n| n.set(n.get() + 1));
         #[cfg(test)]
         if SNAPSHOT_FAILS.with(|n| n.get().checked_sub(1).inspect(|left| n.set(*left)).is_some()) {
             return Self::default();
@@ -167,6 +243,7 @@ impl Processes {
                 pid: p.th32ProcessID,
                 parent: p.th32ParentProcessID,
                 image: String::from_utf16_lossy(&p.szExeFile[..end]),
+                born: None,
             });
             // SAFETY: the snapshot is still open and p remains initialized and writable.
             ok = unsafe { Process32NextW(snapshot, &mut p) };
@@ -184,7 +261,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_the_immediate_claude_or_node_child_of_the_shim_can_match() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
         let all =
             Processes(vec![p(10, 1, "cmd.exe"), p(11, 10, "node.exe"), p(12, 11, "claude.exe"), p(13, 10, "foo.exe")]);
         assert!(all.wraps(10, 11));
@@ -196,7 +273,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_lost_terminals_process_counts_only_while_it_is_a_claude_code() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
         let all = Processes(vec![p(10, 1, "claude.exe"), p(11, 1, "CMD.EXE"), p(12, 1, "notepad.exe")]);
         let tab = filetime(1_764_000_000_000);
         let unknown = |_| None;
@@ -211,7 +288,7 @@ mod tests {
 
     #[test]
     fn a_tree_holds_every_descendant_and_nothing_older_than_its_parent() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
         let all = Processes(vec![
             p(1, 0, "explorer.exe"),
             p(10, 1, "cmd.exe"),
@@ -241,7 +318,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn on_linux_claude_code_is_the_tabs_own_process_with_no_shim() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into() };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
         let all = Processes(vec![p(10, 1, "claude"), p(11, 1, "node"), p(12, 1, "bash"), p(13, 12, "claude")]);
         let tab = filetime(1_764_000_000_000);
         let unknown = |_| None;
