@@ -1,5 +1,5 @@
 //! The notification area off this platform: no icon, no balloons, no menu. Linux has its own
-//! (`tray_linux.rs`); this is for the other Unix systems. `enabled` stays false, so the app
+//! (`tray_linux.rs`, also used on macOS); this is for the other Unix systems. `enabled` stays false, so the app
 //! never hides its window to a tray it does not have.
 
 use std::time::Instant;

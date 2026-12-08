@@ -21,6 +21,13 @@
 //! Not yet (toolkit roadmap W12, W10): the icon is not put back when the panel's watcher
 //! restarts, and the XDG activation token the panel and the notification server hand over is not
 //! passed on, which is what bringing the window forward on Wayland needs.
+//!
+//! macOS uses this module too: the toolkit's `tray` is an `NSStatusItem` in the menu bar there
+//! (made on the main thread, which is the one `sync` runs on), its menu opens on a secondary
+//! click or a Control-click, and a primary click is [`Event::Open`]. The toolkit has no
+//! notifications on macOS yet (`notify` answers `Unsupported`, retried every [`RETRY`]), so
+//! notices fall back as where there is no notification server. The icon keeps its colours; a
+//! one-colour template icon is not drawn yet.
 
 use std::collections::VecDeque;
 use std::sync::Arc;

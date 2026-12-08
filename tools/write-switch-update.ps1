@@ -1,11 +1,14 @@
 # Write the toolkit manifest after packaging the tagged executable, and with -AppImage the Linux
-# AppImage (tools/package-appimage.sh) beside it.
+# AppImage (tools/package-appimage.sh) beside it; with -MacArm64 and -MacX64 the macOS bundle zips
+# (tools/package-macos.sh).
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Version,
     [Parameter(Mandatory)][string] $Exe,
     [Parameter(Mandatory)][string] $Out,
-    [string] $AppImage
+    [string] $AppImage,
+    [string] $MacArm64,
+    [string] $MacX64
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +40,8 @@ $lines = @(
     "version: $Version"
     Get-Entry 'windows-x86_64' $Exe 'claude-switch.exe'
     if ($AppImage) { Get-Entry 'linux-x86_64' $AppImage 'claude-switch-x86_64.AppImage' }
+    if ($MacArm64) { Get-Entry 'macos-aarch64' $MacArm64 'claude-switch-macos-aarch64.zip' }
+    if ($MacX64) { Get-Entry 'macos-x86_64' $MacX64 'claude-switch-macos-x86_64.zip' }
 )
 $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 [IO.File]::WriteAllText($path, ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))

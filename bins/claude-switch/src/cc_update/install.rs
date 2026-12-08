@@ -252,23 +252,18 @@ mod tree {
         unsafe { libc::killpg(job.0, signal) };
     }
 
-    /// The live processes of the group and whether each is stopped, from `/proc`; `None` when
-    /// `/proc` cannot be read.
+    /// The live processes of the group and whether each is stopped (`procfs`); `None` when the
+    /// process list cannot be read.
     #[cfg(unix)]
     pub(super) fn members(job: &Job) -> Option<Vec<(u32, bool)>> {
-        let dir = std::fs::read_dir("/proc").ok()?;
-        let found = dir
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(|pid| {
-                let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let mut rest = text.get(text.rfind(')')? + 1..)?.split_whitespace();
-                let state = rest.next()?.chars().next()?;
-                let _parent = rest.next()?;
-                let group: libc::pid_t = rest.next()?.parse().ok()?;
-                (group == job.0 && state != 'Z' && state != 'X').then_some((pid, state == 'T' || state == 't'))
-            })
-            .collect();
-        Some(found)
+        let group = u32::try_from(job.0).ok()?;
+        let all = claude_switch_core::procfs::all().ok()?;
+        Some(
+            all.into_iter()
+                .filter(|s| s.group == group && !s.ended())
+                .map(|s| (s.pid, matches!(s.state, 'T' | 't')))
+                .collect(),
+        )
     }
 
     /// Lets the suspended threads of `pid` run; how many were let go.
@@ -685,30 +680,24 @@ fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
     Some(out)
 }
 
-/// Unix: every process whose program file is the native install's (its `exe` link read, not its
-/// name: started through `~/.local/bin/claude` a version file runs as `claude`, started directly
-/// as its version), and, as `None`, those named `name` whose link cannot be read (another
-/// user's). This process is left out. `None` when `/proc` cannot be read.
+/// Unix: every process whose program file is the native install's (its program file read, not
+/// its name: started through `~/.local/bin/claude` a version file runs as `claude`, started
+/// directly as its version), and, as `None`, those named `name` whose file cannot be read
+/// (another user's). This process is left out. `None` when the process list cannot be read.
 #[cfg(unix)]
 fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
-    let dir = std::fs::read_dir("/proc").ok()?;
+    use claude_switch_core::procfs;
     let mine = std::process::id();
-    let found = dir
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+    let found = procfs::pids()
+        .ok()?
+        .into_iter()
         .filter(|&pid| pid != mine)
-        .filter_map(|pid| match std::fs::read_link(format!("/proc/{pid}/exe")) {
-            // A file replaced while it runs reads with " (deleted)" after its path.
-            Ok(image) => {
-                let text = image.to_string_lossy();
-                let image = text.strip_suffix(" (deleted)").map_or(image.clone(), PathBuf::from);
-                Some((pid, Some(image)))
-            }
-            // A process that has ended but is not yet reaped has no link either, and holds no file.
+        .filter_map(|pid| match procfs::exe(pid) {
+            Ok(image) => Some((pid, Some(image))),
+            // A process that has ended but is not yet reaped has no file either, and holds none.
             Err(_) => {
-                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let state = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().next()?;
-                (comm.trim_end() == name && state != "Z" && state != "X").then_some((pid, None))
+                let stat = procfs::stat(pid).ok()?;
+                (stat.name == name && !stat.ended()).then_some((pid, None))
             }
         })
         .collect();

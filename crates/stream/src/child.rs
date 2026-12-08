@@ -815,6 +815,7 @@ mod group {
     use std::time::{Duration, Instant};
 
     /// The live processes in group `leader` (zombies left out), read from `/proc`.
+    #[cfg(not(target_os = "macos"))]
     pub fn pids(leader: u32) -> Vec<u32> {
         let Ok(dir) = std::fs::read_dir("/proc") else { return vec![leader] };
         dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
@@ -824,12 +825,49 @@ mod group {
 
     /// State and process group of `pid`, from `/proc/<pid>/stat` (read after the name, which
     /// may hold spaces and parentheses).
+    #[cfg(not(target_os = "macos"))]
     fn stat(pid: u32) -> Option<(char, u32)> {
         let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let mut rest = text.get(text.rfind(')')? + 1..)?.split_whitespace();
         let state = rest.next()?.chars().next()?;
         let _parent = rest.next()?;
         Some((state, rest.next()?.parse().ok()?))
+    }
+
+    /// macOS: the live processes in group `leader` (zombies left out), from libproc. When the
+    /// list cannot be read the leader stands for the group, as on Linux without `/proc`.
+    #[cfg(target_os = "macos")]
+    pub fn pids(leader: u32) -> Vec<u32> {
+        let Ok(group) = libc::pid_t::try_from(leader) else { return vec![leader] };
+        let size = std::mem::size_of::<libc::c_int>();
+        let mut buf = vec![0 as libc::c_int; 256];
+        let n = loop {
+            let bytes = libc::c_int::try_from(buf.len() * size).unwrap_or(libc::c_int::MAX);
+            // SAFETY: `buf` is writable for `bytes` bytes until the call returns.
+            let n = unsafe { libc::proc_listpgrppids(group, buf.as_mut_ptr().cast(), bytes) };
+            if n < 0 {
+                return vec![leader];
+            }
+            // The call returns how many it wrote; a full buffer may have cut the list short.
+            if (n as usize) < buf.len() || buf.len() >= 1 << 16 {
+                break n as usize;
+            }
+            buf.resize(buf.len() * 4, 0);
+        };
+        buf.truncate(n);
+        buf.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0)).filter(|&pid| live(pid)).collect()
+    }
+
+    /// macOS: `pid` is there and not a zombie.
+    #[cfg(target_os = "macos")]
+    fn live(pid: u32) -> bool {
+        // SAFETY: proc_bsdinfo is plain data; all zeroes is a valid value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` is writable for `size` bytes until the call returns.
+        let n =
+            unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+        n == size && info.pbi_status != libc::SZOMB
     }
 
     /// Asks every process of the group to end at once. Never blocks. An empty group is left

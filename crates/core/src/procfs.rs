@@ -1,22 +1,24 @@
-//! Unix: what `/proc` says of a process, in the place of ToolHelp snapshots and process handles
-//! (`running`, `bridge::process`, and the app's tab identity).
+//! Unix: what the system says of a process, in the place of ToolHelp snapshots and process
+//! handles (`running`, `bridge::process`, and the app's tab identity). Linux reads `/proc`;
+//! macOS, which has none, asks libproc (`proc_listallpids`, `proc_pidinfo`).
 //!
 //! A pid read here can be given to another process as soon as the one read ends; each caller
 //! checks what it read against a start time ([`started_ms`]) or holds the process otherwise.
 
 use std::io;
 
-/// What `/proc/<pid>/stat` says of one process.
+/// What the system says of one process (Linux: `/proc/<pid>/stat`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stat {
     pub pid: u32,
-    /// Its command name (`comm`: the program's file name, at most 15 bytes).
+    /// Its command name (the program's file name: at most 15 bytes on Linux, 31 on macOS).
     pub name: String,
-    /// `R`, `S`, `D`, `T`, `Z` and so on.
+    /// `R`, `S`, `D`, `T`, `Z` and so on (macOS's states are given the same letters).
     pub state: char,
     pub parent: u32,
     pub group: u32,
-    /// When it started, in clock ticks since boot.
+    /// When it started: Linux, in clock ticks since boot; macOS, in microseconds since 1970.
+    /// Read it through [`started_ms`].
     pub start_ticks: u64,
 }
 
@@ -27,6 +29,7 @@ impl Stat {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// The process `pid` from `/proc/<pid>/stat`. `NotFound` once it is gone (also when it ends
 /// while being read, which gives `ESRCH`).
 pub fn stat(pid: u32) -> io::Result<Stat> {
@@ -40,6 +43,7 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("/proc/{pid}/stat")))
 }
 
+#[cfg(target_os = "linux")]
 /// The fields of a `stat` line. The name is read up to the last `)`: it may hold spaces and
 /// parentheses of its own.
 fn parse(pid: u32, text: &str) -> Option<Stat> {
@@ -57,6 +61,7 @@ fn parse(pid: u32, text: &str) -> Option<Stat> {
     })
 }
 
+#[cfg(target_os = "linux")]
 /// Every pid in `/proc` now. An error when `/proc` cannot be read.
 pub fn pids() -> io::Result<Vec<u32>> {
     Ok(std::fs::read_dir("/proc")?.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()).collect())
@@ -67,6 +72,7 @@ pub fn all() -> io::Result<Vec<Stat>> {
     Ok(pids()?.into_iter().filter_map(|pid| stat(pid).ok()).collect())
 }
 
+#[cfg(target_os = "linux")]
 /// The clock ticks a second (`sysconf(_SC_CLK_TCK)`, 100 on every Linux in use).
 fn ticks_per_second() -> u64 {
     // SAFETY: sysconf takes a plain value and returns a number or -1.
@@ -74,6 +80,7 @@ fn ticks_per_second() -> u64 {
     u64::try_from(hz).ok().filter(|&hz| hz > 0).unwrap_or(100)
 }
 
+#[cfg(target_os = "linux")]
 /// When the system started, in seconds since 1970 (`btime` in `/proc/stat`). Whole seconds, cut
 /// short: a time made from it is up to a second early.
 fn boot_seconds() -> Option<u64> {
@@ -81,6 +88,7 @@ fn boot_seconds() -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix("btime ")).and_then(|s| s.trim().parse().ok())
 }
 
+#[cfg(target_os = "linux")]
 /// When the process `stat` describes started, in ms since 1970. Up to a second early (the boot
 /// time is kept in whole seconds), never late; the order of two processes' starts is exact to a
 /// clock tick.
@@ -89,6 +97,7 @@ pub fn started_ms(stat: &Stat) -> Option<u64> {
     Some(boot_seconds()? * 1000 + stat.start_ticks.checked_mul(1000)? / hz)
 }
 
+#[cfg(target_os = "linux")]
 /// The real and effective user ids of `pid` (`Uid:` in `/proc/<pid>/status`).
 pub fn users(pid: u32) -> Option<(u32, u32)> {
     let text = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/status")).ok()?).into_owned();
@@ -96,10 +105,116 @@ pub fn users(pid: u32) -> Option<(u32, u32)> {
     Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
 }
 
+/// macOS: the process `pid` from libproc. `NotFound` once it is gone; a zombie is still read
+/// (`Z`), as `/proc` lists one.
+#[cfg(target_os = "macos")]
+pub fn stat(pid: u32) -> io::Result<Stat> {
+    let info = bsd_info(pid)?;
+    // The longer name when there is one: `pbi_comm` is cut at 16 bytes, `pbi_name` at 32.
+    let name = if info.pbi_name[0] != 0 { c_name(&info.pbi_name) } else { c_name(&info.pbi_comm) };
+    let state = match info.pbi_status {
+        libc::SIDL => 'I',
+        libc::SRUN => 'R',
+        libc::SSLEEP => 'S',
+        libc::SSTOP => 'T',
+        libc::SZOMB => 'Z',
+        _ => '?',
+    };
+    let start = info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec);
+    Ok(Stat { pid, name, state, parent: info.pbi_ppid, group: info.pbi_pgid, start_ticks: start })
+}
+
+/// macOS: `PROC_PIDTBSDINFO` for `pid`.
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
+    let raw = libc::c_int::try_from(pid).ok().filter(|&p| p > 0).ok_or(io::ErrorKind::NotFound)?;
+    // SAFETY: proc_bsdinfo is plain data; all zeroes is a valid value.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is writable for `size` bytes until the call returns.
+    let n = unsafe { libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if n == size {
+        return Ok(info);
+    }
+    let e = io::Error::last_os_error();
+    // A pid that is not there gives ESRCH; one of another user's that cannot be read, EPERM.
+    Err(match e.raw_os_error() {
+        Some(libc::ESRCH) | Some(0) | None => io::ErrorKind::NotFound.into(),
+        _ => e,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn c_name(raw: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = raw.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// macOS: every pid now (`proc_listallpids`). An error when the list cannot be read.
+#[cfg(target_os = "macos")]
+pub fn pids() -> io::Result<Vec<u32>> {
+    // SAFETY: with no buffer the call returns how many pids there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // libproc gives 0 on failure.
+    if count <= 0 {
+        return Err(io::Error::other("the process list cannot be read"));
+    }
+    // Room for those started between the two calls.
+    let mut buf = vec![0 as libc::c_int; count as usize + 64];
+    let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::c_int>()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `buf` is writable for `bytes` bytes until the call returns.
+    let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return Err(io::Error::other("the process list cannot be read"));
+    }
+    buf.truncate(n as usize);
+    Ok(buf.into_iter().filter_map(|pid| u32::try_from(pid).ok().filter(|&p| p > 0)).collect())
+}
+
+/// macOS: when the process `stat` describes started, in ms since 1970 (the kernel keeps it to the
+/// microsecond).
+#[cfg(target_os = "macos")]
+pub fn started_ms(stat: &Stat) -> Option<u64> {
+    (stat.start_ticks > 0).then_some(stat.start_ticks / 1000)
+}
+
+/// macOS: the real and effective user ids of `pid`.
+#[cfg(target_os = "macos")]
+pub fn users(pid: u32) -> Option<(u32, u32)> {
+    let info = bsd_info(pid).ok()?;
+    Some((info.pbi_ruid, info.pbi_uid))
+}
+
+/// The program file `pid` runs (Linux: its `exe` link, without the " (deleted)" a file replaced
+/// while it runs reads with). An error for another user's process and for one that has ended.
+#[cfg(target_os = "linux")]
+pub fn exe(pid: u32) -> io::Result<std::path::PathBuf> {
+    let image = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+    let text = image.to_string_lossy();
+    Ok(text.strip_suffix(" (deleted)").map_or(image.clone(), std::path::PathBuf::from))
+}
+
+/// macOS: the program file `pid` runs (`proc_pidpath`). An error for another user's process and
+/// for one that has ended.
+#[cfg(target_os = "macos")]
+pub fn exe(pid: u32) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let raw = libc::c_int::try_from(pid).ok().filter(|&p| p > 0).ok_or(io::ErrorKind::NotFound)?;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` is writable for its length until the call returns.
+    let n = unsafe { libc::proc_pidpath(raw, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_name_with_spaces_and_parentheses_is_read_whole() {
         let line = "42 (a (b) c) S 7 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";

@@ -77,10 +77,10 @@ mod testing;
 mod topbar;
 #[cfg(windows)]
 mod tray;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "tray_linux.rs"]
 mod tray;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[path = "tray_off.rs"]
 mod tray;
 mod tray_menu;

@@ -41,3 +41,6 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 trash = { version = "5.4", default-features = false, features = ["freedesktop"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+trash = { version = "5.4", default-features = false }

@@ -1,6 +1,6 @@
 //! Each draft picture owns a snapshot, not a reference to a changing clipboard.
 
-// Off Windows a picture is only read (`linux.rs`): the DIB, staging and restore parts are unused.
+// Off Windows a picture is only read (`unix.rs`): the DIB, staging and restore parts are unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::Cell;
@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod budget;
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 #[cfg(windows)]
 mod windows;
 pub(super) mod worker;
-#[cfg(target_os = "linux")]
-pub(super) use linux::picture;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use unix::picture;
 #[cfg(windows)]
 pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
 
@@ -463,7 +463,7 @@ impl Lease {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(super) fn picture(_: usize, _: Option<crate::view::Wake>) -> Result<Option<LoadingPicture>, &'static str> {
     Ok(None)
 }

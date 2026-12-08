@@ -121,8 +121,26 @@ pub fn term_key(name: &KeyName) -> Key {
     }
 }
 
+/// The terminal's modifiers for the toolkit's. On macOS Command ([`Mods::ctrl`] there) is the
+/// window's and never reaches the program: the program's Ctrl is the Control key.
 pub fn term_mods(mods: Mods) -> mdshared_term::Mods {
-    mdshared_term::Mods { ctrl: mods.ctrl || mods.control, shift: mods.shift, alt: mods.alt }
+    let ctrl = if MAC { mods.control } else { mods.ctrl || mods.control };
+    mdshared_term::Mods { ctrl, shift: mods.shift, alt: mods.alt }
+}
+
+/// Whether this is a Mac, where Command is the window's modifier and Option types characters.
+const MAC: bool = mdshared_ui::keys::MAC;
+
+/// macOS: what Command with a key does in a terminal tab. Command is the window's alone, as in
+/// Terminal.app: Command+C copies (nothing without a selection; Command+Shift+C copies as Ctrl+Shift+C does elsewhere), Command+V pastes, Command+F finds,
+/// and any other Command key is not sent to the program.
+fn mac_command(name: &KeyName, mods: Mods, selected: bool) -> KeyAction {
+    match name {
+        KeyName::Char('c') if !mods.alt && (selected || mods.shift) => KeyAction::Copy,
+        KeyName::Char('v') if !mods.alt => KeyAction::Paste,
+        KeyName::Char('f') if !mods.alt => KeyAction::Find,
+        _ => KeyAction::None,
+    }
 }
 
 /// Text that types something: not empty and no control characters in it.
@@ -146,6 +164,9 @@ pub fn key(
     };
     if let Some(id) = shortcut(name, mods) {
         return KeyAction::Command(id);
+    }
+    if MAC && mods.ctrl {
+        return mac_command(name, mods, selected);
     }
     let ctrl_shift = mods.ctrl && mods.shift && !mods.alt;
     match name {
@@ -181,6 +202,17 @@ pub fn key(
                 && tm.ctrl
                 && tm.alt
                 && let Some(t) = printable(text)
+            {
+                return KeyAction::Send(t.as_bytes().to_vec());
+            }
+            // macOS: Option types the layout's character (`@` on many layouts, `€`, `™`), as in
+            // Terminal.app by default; Option is Meta for a key that typed nothing or only itself.
+            if MAC
+                && tm.alt
+                && !tm.ctrl
+                && let Some(t) = printable(text)
+                && !t.chars().eq(std::iter::once(*c))
+                && !t.chars().eq(c.to_uppercase())
             {
                 return KeyAction::Send(t.as_bytes().to_vec());
             }
@@ -283,11 +315,14 @@ mod tests {
     use Keyboard::{Classic, Claude};
 
     const NONE: Mods = Mods { ctrl: false, shift: false, alt: false, control: false };
-    const CTRL: Mods = Mods { ctrl: true, ..NONE };
+    /// The program's Ctrl: the Control key, which on macOS is not the primary modifier.
+    const CTRL: Mods = if MAC { Mods { control: true, ..NONE } } else { Mods { ctrl: true, ..NONE } };
+    /// The window's primary modifier: Command on macOS, Ctrl elsewhere.
+    const PRIMARY: Mods = Mods { ctrl: true, ..NONE };
     const SHIFT: Mods = Mods { shift: true, ..NONE };
     const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, ..NONE };
     const ALT: Mods = Mods { alt: true, ..NONE };
-    const ALTGR: Mods = Mods { ctrl: true, alt: true, ..NONE };
+    const ALTGR: Mods = Mods { alt: true, ..CTRL };
 
     #[test]
     fn typed_text_reads_its_escapes() {
@@ -428,14 +463,14 @@ mod tests {
             assert_eq!(enter(SHIFT, Claude), send(b"\x1b[13;2u"));
             assert_eq!(enter(NONE, Claude), plain);
             assert_eq!(enter(SHIFT, Classic), plain);
-            assert_eq!(enter(CTRL_SHIFT, Claude), enter(CTRL, Classic));
+            assert_eq!(enter(Mods { shift: true, ..CTRL }, Claude), enter(CTRL, Classic));
             assert_eq!(enter(Mods { shift: true, ..ALT }, Claude), enter(ALT, Classic));
         }
     }
 
     #[test]
     fn the_window_keeps_its_few_shortcuts_and_the_copy_and_paste_keys() {
-        assert_eq!(k(KeyName::Tab, CTRL, None), KeyAction::Command(actions::NEXT_TAB));
+        assert_eq!(k(KeyName::Tab, PRIMARY, None), KeyAction::Command(actions::NEXT_TAB));
         assert_eq!(k(KeyName::Tab, CTRL_SHIFT, None), KeyAction::Command(actions::PREV_TAB));
         assert_eq!(k(KeyName::Char('w'), CTRL_SHIFT, None), KeyAction::Command(actions::CLOSE_TAB));
         assert_eq!(k(KeyName::Char('t'), CTRL_SHIFT, None), KeyAction::Command(actions::NEW_SHELL));
@@ -448,10 +483,26 @@ mod tests {
         assert_eq!(k(KeyName::Char('w'), CTRL, Some("\u{17}")), send(b"\x17"), "Ctrl+W is the program's");
         assert_eq!(k(KeyName::Char('c'), CTRL_SHIFT, None), KeyAction::Copy);
         assert_eq!(k(KeyName::Char('v'), CTRL_SHIFT, None), KeyAction::Paste);
-        assert_eq!(k(KeyName::Char('v'), CTRL, None), KeyAction::Paste);
-        // Ctrl+C copies a selection, and is the program's interrupt without one.
-        assert_eq!(key(Some(&KeyName::Char('c')), CTRL, None, &Modes::default(), true, Classic), KeyAction::Copy);
+        assert_eq!(k(KeyName::Char('v'), PRIMARY, None), KeyAction::Paste);
+        // Ctrl+C (Command+C on macOS) copies a selection; Ctrl+C is the program's interrupt
+        // without one.
+        assert_eq!(key(Some(&KeyName::Char('c')), PRIMARY, None, &Modes::default(), true, Classic), KeyAction::Copy);
         assert_eq!(key(Some(&KeyName::Char('c')), CTRL, None, &Modes::default(), false, Classic), send(b"\x03"));
+    }
+
+    /// macOS: Command is the window's and never the program's, Control is the program's Ctrl
+    /// (Control+V is Claude Code's picture paste), and Option types its character.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_mac_command_is_the_windows_control_the_programs_and_option_types() {
+        assert_eq!(k(KeyName::Char('c'), PRIMARY, None), KeyAction::None, "nothing selected, nothing sent");
+        assert_eq!(k(KeyName::Char('f'), PRIMARY, None), KeyAction::Find);
+        assert_eq!(k(KeyName::Char('q'), PRIMARY, Some("q")), KeyAction::None);
+        assert_eq!(k(KeyName::Left, PRIMARY, None), KeyAction::None);
+        assert_eq!(k(KeyName::Char('v'), CTRL, None), send(b"\x16"));
+        assert_eq!(k(KeyName::Char('c'), CTRL, None), send(b"\x03"));
+        assert_eq!(k(KeyName::Char('l'), ALT, Some("@")), send(b"@"));
+        assert_eq!(k(KeyName::Char('b'), ALT, None), send(b"\x1bb"), "Option is Meta when it types nothing");
     }
 
     #[test]

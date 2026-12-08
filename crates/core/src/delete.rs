@@ -88,7 +88,20 @@ impl Bin for RecycleBin {
         trash::delete(path).map_err(|e| io::Error::other(format!("it was not moved to the Trash ({e})")))
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    /// The macOS Trash, through NSFileManager: no Finder scripting, so no permission to ask
+    /// for and no sound (the Finder's "Put Back" may not be offered for it).
+    #[cfg(target_os = "macos")]
+    fn recycle(&self, path: &Path) -> io::Result<()> {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        if !path.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
+        }
+        let mut trash = trash::TrashContext::default();
+        trash.set_delete_method(DeleteMethod::NsFileManager);
+        trash.delete(path).map_err(|e| io::Error::other(format!("it was not moved to the Trash ({e})")))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     fn recycle(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "there is no Recycle Bin here"))
     }

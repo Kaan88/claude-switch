@@ -91,13 +91,15 @@ pub(super) use unix::end_job_tree;
 #[cfg(unix)]
 pub use unix::lookup;
 
-/// Linux: `/proc` in the place of ToolHelp, and pidfds in the place of process handles: a pidfd
-/// keeps the pid it was opened on from being given out again until its process is reaped.
+/// Unix: `procfs` in the place of ToolHelp. Linux holds a process by a pidfd, which keeps the pid
+/// it was opened on from being given out again until its process is reaped; macOS by its pid and
+/// start time.
 #[cfg(unix)]
 mod unix {
     use super::{Job, Lookup, Refused, is_jobs};
     use crate::procfs;
     use std::io;
+    #[cfg(target_os = "linux")]
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::time::{Duration, Instant};
 
@@ -111,11 +113,13 @@ mod unix {
     }
 
     /// A process held by a pidfd.
+    #[cfg(target_os = "linux")]
     struct Held {
         pid: u32,
         fd: OwnedFd,
     }
 
+    #[cfg(target_os = "linux")]
     impl Held {
         /// Opens `pid` and reads it; `NotFound` when it is gone or has ended. The stat is
         /// the held process's own: it was read while the pidfd kept the pid from changing hands.
@@ -148,7 +152,45 @@ mod unix {
         fn holds(&self) -> bool {
             self.signal(0).is_ok()
         }
+    }
 
+    /// macOS has no pidfds: a process is held by its pid and its start time (to the
+    /// microsecond), and each signal goes only after the pid is read again and still names a
+    /// process that started then. A stopped parent reaps nothing, so a held child that ends
+    /// stays a zombie under it and its pid cannot change hands while the tree is ended.
+    #[cfg(target_os = "macos")]
+    struct Held {
+        pid: u32,
+        start: u64,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Held {
+        /// Reads `pid`; `NotFound` when it is gone or has ended.
+        fn open(pid: u32) -> io::Result<(Held, procfs::Stat)> {
+            let stat = procfs::stat(pid)?;
+            if stat.ended() || stat.start_ticks == 0 {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok((Held { pid, start: stat.start_ticks }, stat))
+        }
+
+        fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+            if !self.holds() {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            let raw = libc::pid_t::try_from(self.pid).map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+            // SAFETY: a plain system call on a pid read just above.
+            if unsafe { libc::kill(raw, signal) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        }
+
+        /// The pid still names the process that was opened.
+        fn holds(&self) -> bool {
+            procfs::stat(self.pid).is_ok_and(|s| s.start_ticks == self.start)
+        }
+    }
+
+    impl Held {
         /// Not yet stopped, and not ended.
         fn running(&self) -> bool {
             procfs::stat(self.pid).is_ok_and(|s| !matches!(s.state, 'T' | 't') && !s.ended())

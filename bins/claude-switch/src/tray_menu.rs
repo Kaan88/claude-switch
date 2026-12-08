@@ -47,14 +47,14 @@ pub fn entries(tabs: impl IntoIterator<Item = (u64, String)>) -> Vec<(Choice, St
 }
 
 /// Ids at and above this are tabs; below it the app's own items.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 const TAB_BASE: u32 = 16;
 
 /// The id an item has in the Linux menu: it names the item, not its row, so the app reads a
 /// choice by what it is. (The panel itself sees the toolkit's row numbers, which a change of the
 /// menu renumbers; `tray_linux.rs` keeps the app's own items in rows that do not move.) `None`
 /// for a tab whose id does not fit.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub fn id(choice: Choice) -> Option<u32> {
     match choice {
         Choice::NewSession => Some(1),
@@ -65,7 +65,7 @@ pub fn id(choice: Choice) -> Option<u32> {
 }
 
 /// The item an id of [`id`] stands for.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub fn choice(id: u32) -> Option<Choice> {
     match id {
         1 => Some(Choice::NewSession),

@@ -105,3 +105,36 @@ jobs:
             dist/claude-switch-x86_64.AppImage
             dist/THIRD-PARTY-NOTICES
           if-no-files-found: error
+
+  macos:
+    # The macOS port (docs/MACOS-PORT.md): the whole workspace's tests on Apple silicon, and the
+    # zipped .app bundle built by tools/package-macos.sh, which also runs the bundled program's
+    # --help. PowerShell is on the runner for the notices audit.
+    runs-on: macos-latest
+    env:
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run tests
+        # A disposable home, so that no test can reach a real profile. Rustup and Cargo keep
+        # their own homes, or the toolchain is lost with HOME.
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          cargo test --workspace --locked -- --test-threads=3
+      - name: Build the app bundle
+        run: tools/package-macos.sh --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: claude-switch-macos
+          path: |
+            dist/claude-switch-macos-aarch64.zip
+            dist/THIRD-PARTY-NOTICES
+          if-no-files-found: error

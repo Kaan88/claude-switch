@@ -506,12 +506,13 @@ pub fn shell(cwd: &Path) -> Launch {
     }
 }
 
-/// `$SHELL` when it is an absolute path, else `bash` (found on the `PATH` by the runner).
+/// `$SHELL` when it is an absolute path, else the system's own shell: `zsh` on macOS (its
+/// login shell since 10.15), `bash` elsewhere (found on the `PATH` by the runner).
 #[cfg(not(windows))]
 fn unix_shell(value: Option<std::ffi::OsString>) -> PathBuf {
     match value.map(PathBuf::from) {
         Some(shell) if shell.is_absolute() => shell,
-        _ => PathBuf::from("bash"),
+        _ => PathBuf::from(if cfg!(target_os = "macos") { "zsh" } else { "bash" }),
     }
 }
 

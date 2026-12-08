@@ -1,9 +1,10 @@
 # Generate the notices for the locked executable of one target (PowerShell 7): the Windows
-# executable by default, the Linux one (packed by package-appimage.sh) with -Target.
+# executable by default, the Linux one (packed by package-appimage.sh) or a macOS one (packed by
+# package-macos.sh) with -Target.
 [CmdletBinding()]
 param(
     [string] $Out = (Join-Path $PSScriptRoot '../THIRD-PARTY-NOTICES'),
-    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu')]
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-apple-darwin')]
     [string] $Target = 'x86_64-pc-windows-msvc',
     [switch] $Offline
 )
@@ -185,7 +186,7 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
     }
 }
 
-$fonts = if ($target -clike '*-windows-*') { 'Windows' } else { 'system (Fontconfig)' }
+$fonts = if ($target -clike '*-windows-*') { 'Windows' } elseif ($target -clike '*-apple-*') { 'macOS' } else { 'system (Fontconfig)' }
 $lines.AddRange([string[]]@(
     ''
     'Bundled assets'

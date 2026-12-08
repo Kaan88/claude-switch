@@ -6,6 +6,7 @@ $null = [IO.Directory]::CreateDirectory($scratch)
 $exe = Join-Path $scratch 'claude-switch.exe'
 $out = Join-Path $scratch 'claude-switch-update.txt'
 $image = Join-Path $scratch 'claude-switch-x86_64.AppImage'
+$mac = Join-Path $scratch 'claude-switch-macos-aarch64.zip'
 $writer = Join-Path $PSScriptRoot 'write-switch-update.ps1'
 
 try {
@@ -32,6 +33,19 @@ try {
     $actual = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($out))
     if ($actual -cne $expected) { throw 'Unexpected manifest with the AppImage.' }
 
+    # With a macOS zip, its entry follows the Linux one.
+    [IO.File]::WriteAllText($mac, 'abc')
+    & $writer -Version '0.2.0' -Exe $exe -Out $out -AppImage $image -MacArm64 $mac
+    $macos = @(
+        'macos-aarch64.asset: claude-switch-macos-aarch64.zip'
+        'macos-aarch64.url: https://github.com/Kaan88/claude-switch/releases/download/v0.2.0/claude-switch-macos-aarch64.zip'
+        'macos-aarch64.sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+        'macos-aarch64.size: 3'
+    )
+    $expected = (($fixture + $linux + $macos) -join "`n") + "`n"
+    $actual = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($out))
+    if ($actual -cne $expected) { throw 'Unexpected manifest with the macOS zip.' }
+
     foreach ($version in '1.2', '01.2.3', '1.2.3-rc.01', '1.2.3+meta') {
         $refused = $false
         try {
@@ -49,8 +63,8 @@ try {
         $refused = $_.Exception.Message -like '*nonempty file*'
     }
     if (-not $refused) { throw 'Expected the writer to refuse an empty app.' }
-    Write-Host '8 update manifest writer cases passed.'
+    Write-Host '9 update manifest writer cases passed.'
 } finally {
-    Remove-Item -LiteralPath $exe, $out, $image -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $exe, $out, $image, $mac -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $scratch
 }

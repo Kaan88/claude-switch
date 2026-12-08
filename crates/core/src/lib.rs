@@ -77,10 +77,18 @@ impl Roots {
     }
     /// The real folders of the current user: `$HOME`, and `$XDG_CONFIG_HOME` (else `~/.config`) in
     /// the place of `%APPDATA%`. `None` when `$HOME` is unset or empty.
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     pub fn from_env() -> Option<Roots> {
         let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
         Some(Roots { appdata: xdg_config(&home, std::env::var_os("XDG_CONFIG_HOME")), home })
+    }
+    /// The real folders of the current user: `$HOME`, and `~/Library/Application Support` in the
+    /// place of `%APPDATA%` (where Claude Desktop keeps its `Claude` folder). `None` when `$HOME`
+    /// is unset or empty.
+    #[cfg(target_os = "macos")]
+    pub fn from_env() -> Option<Roots> {
+        let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
+        Some(Roots { appdata: home.join("Library").join("Application Support"), home })
     }
     /// The first account's CLI folder: `<home>/.claude`.
     pub fn primary_cli_dir(&self) -> PathBuf {
@@ -106,7 +114,7 @@ impl Roots {
 
 /// `$XDG_CONFIG_HOME` when it is an absolute path (the XDG spec ignores a relative one), else
 /// `<home>/.config`.
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn xdg_config(home: &std::path::Path, value: Option<std::ffi::OsString>) -> PathBuf {
     match value.map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir,

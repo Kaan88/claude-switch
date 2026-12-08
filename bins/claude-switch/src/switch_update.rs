@@ -18,11 +18,17 @@ const FILE: &str = "claude-switch-update.txt";
 #[cfg(any(windows, all(test, target_arch = "x86_64")))]
 const EXE: &str = "claude-switch.exe";
 /// The release asset this platform updates from: the executable on Windows, on Linux the AppImage
-/// `tools/package-appimage.sh` packs (the toolkit replaces the running `$APPIMAGE` with it).
-#[cfg(not(target_os = "linux"))]
+/// `tools/package-appimage.sh` packs (the toolkit replaces the running `$APPIMAGE` with it), on
+/// macOS the zip of the `.app` bundle `tools/package-macos.sh` packs, one per processor (the
+/// toolkit unpacks it and swaps the running bundle).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const ASSET: &str = "claude-switch.exe";
 #[cfg(target_os = "linux")]
 const ASSET: &str = "claude-switch-x86_64.AppImage";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ASSET: &str = "claude-switch-macos-aarch64.zip";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const ASSET: &str = "claude-switch-macos-x86_64.zip";
 const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -123,9 +129,15 @@ impl Installation {
             if mdshared_app::appimage::path().is_some() {
                 return Err(NOT_IN_PLACE.into());
             }
+            // A bundle opened where it was downloaded, from its disk image, or in a folder this
+            // account cannot write to says what to do instead.
+            #[cfg(target_os = "macos")]
+            if let Some(blocker) = mdshared_app::bundle::running_blocker() {
+                return Err(bundle_not_in_place(blocker));
+            }
             return Ok(None);
         };
-        if !cfg!(any(windows, target_os = "linux")) {
+        if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             return Ok(None);
         }
         Self::of(files).map(Some)
@@ -157,6 +169,18 @@ const INSTALLER: &str = "Run the Claude Switch installer to update this installa
 #[cfg(target_os = "linux")]
 const NOT_IN_PLACE: &str =
     "This AppImage cannot update itself: keep it in a folder you can write to and start it from there.";
+
+/// Why a macOS bundle cannot update where it is (`Installation::identify`).
+#[cfg(target_os = "macos")]
+fn bundle_not_in_place(blocker: mdshared_app::bundle::Blocker) -> String {
+    use mdshared_app::bundle::Blocker;
+    match blocker {
+        Blocker::Translocated | Blocker::ReadOnlyVolume => {
+            "Claude Switch can update itself once it is moved to the Applications folder and opened from there.".into()
+        }
+        _ => "Claude Switch cannot update itself: the folder it is in cannot be written to.".into(),
+    }
+}
 
 /// The words for a refused or failed install. `CHANGED` and `BUSY` are not failures of the version.
 fn install_error(error: InstallError) -> String {
