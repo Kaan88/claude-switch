@@ -206,6 +206,15 @@ fn footer_row(screen: &Screen, rows: &[String]) -> Option<usize> {
             footer
         }
     };
+    // A footer wrapped onto two or three rows starts at its first (each row but the last ends
+    // with its `·` separator).
+    let mut footer = footer;
+    for _ in 0..2 {
+        match footer.checked_sub(1) {
+            Some(prev) if rows[prev].ends_with('·') && menu_footer(&rows[prev]) => footer = prev,
+            _ => break,
+        }
+    }
     Some(select_footer(rows, footer).unwrap_or(footer))
 }
 
@@ -771,8 +780,9 @@ fn ask_form_tabs(screen: &Screen, row: usize, raw: &str, questions: Vec<(String,
     let marked =
         |at: usize| cells.get(at).is_some_and(|c| c.bg != normal.bg || c.attrs.contains(mdshared_term::Attrs::INVERSE));
     let labels = questions.iter().map(|q| q.0.as_str()).chain(["Submit"]);
-    // Each label is found after the one before it, past the leading "Ask".
-    let mut from = ASK.len();
+    // Each label is found after the one before it, past the leading "Ask" (after the row's indent).
+    let ask: Vec<char> = ASK.chars().collect();
+    let mut from = (0..chars.len()).find(|&at| chars[at..].starts_with(&ask)).map_or(0, |at| at + ask.len());
     let mut selected = Vec::new();
     for (i, label) in labels.enumerate() {
         let want: Vec<char> = label.chars().collect();
@@ -803,7 +813,8 @@ fn form_header(screen: &Screen, footer: usize) -> Option<(usize, FormTabs)> {
 fn form_page_waits(screen: &Screen) -> bool {
     live_footer(screen).is_some_and(|footer| {
         let hint = screen.row_text(footer).to_ascii_lowercase();
-        (hint.contains("enter to select") || ask_footer(&hint)) && form_header(screen, footer).is_some()
+        let rows: Vec<String> = (0..screen.rows()).map(|row| clean(&screen.row_text(row)).1).collect();
+        (hint.contains("enter to select") || ask_footer_at(&rows, footer)) && form_header(screen, footer).is_some()
     })
 }
 
@@ -859,6 +870,32 @@ pub(super) fn ask_tabs(text: &str) -> Option<Vec<(String, bool)>> {
 fn ask_footer(text: &str) -> bool {
     let text = text.trim().to_lowercase();
     text.starts_with("↑/↓ to navigate") && text.ends_with("esc to cancel")
+}
+
+/// `ask_footer` at row `at`, also when a narrow pane wrapped it onto up to three rows (each but
+/// the last then ends with its `·` separator) and `at` is any of them.
+fn ask_footer_at(rows: &[String], at: usize) -> bool {
+    const MAX_ROWS: usize = 3;
+    let continued = |row: usize| rows.get(row).is_some_and(|text| text.trim_end().ends_with('·'));
+    let mut start = at;
+    while start + MAX_ROWS > at + 1 && start > 0 && continued(start - 1) {
+        start -= 1;
+    }
+    let mut text = String::new();
+    for row in rows.iter().skip(start).take(MAX_ROWS) {
+        let row = row.trim();
+        if row.is_empty() {
+            break;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(row);
+        if !row.ends_with('·') {
+            break;
+        }
+    }
+    ask_footer(&text)
 }
 
 /// The numbered menu with the rows the arrow keys also stop on: a multi-select question's
@@ -1027,7 +1064,7 @@ fn form_panel(screen: &Screen) -> Option<Panel> {
     select_footer(&menu.lines, menu.footer)
         .is_some()
         .then_some(())
-        .or_else(|| ask_footer(&menu.lines[menu.footer]).then_some(()))?;
+        .or_else(|| ask_footer_at(&menu.lines, menu.footer).then_some(()))?;
     let text = &menu.lines[bar + 1..first];
     (!text.iter().any(|row| rule(row))).then_some(())?;
     let title = collapse(&text.join(" "));
@@ -2190,7 +2227,7 @@ fn ask_review(screen: &Screen) -> Option<ReviewShown> {
     let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
     let texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
     let footer = footer_row(screen, &texts)?;
-    ask_footer(&texts[footer]).then_some(())?;
+    ask_footer_at(&texts, footer).then_some(())?;
     // A blank row comes between "Cancel" and the footer.
     let last = (0..footer).rev().find(|&row| !texts[row].is_empty())?;
     let first = last.checked_sub(1)?;
@@ -2199,6 +2236,8 @@ fn ask_review(screen: &Screen) -> Option<ReviewShown> {
     let raw = |row: usize| screen.row_text(row).trim().to_owned();
     let bar = (first.saturating_sub(MENU_ROWS)..first).rev().find(|&row| ask_tabs(&raw(row)).is_some())?;
     let headers = ask_tabs(&raw(bar))?;
+    // The review comes once every question is answered: each tab has its tick.
+    headers.iter().all(|(_, answered)| *answered).then_some(())?;
     let mut answers: Vec<(String, String)> = Vec::new();
     for (highlighted, text) in &rows[bar + 1..first] {
         if *highlighted {
