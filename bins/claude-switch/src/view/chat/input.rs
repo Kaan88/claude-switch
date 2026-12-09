@@ -657,6 +657,10 @@ impl AppState {
         if !self.chat_takes_input() {
             return false;
         }
+        // Before the message box, which takes every key it is given (Ctrl+Shift+F once did nothing).
+        if self.chat_find_key(k) {
+            return true;
+        }
         // Keys typed for a shell Claude Code took the drawer from go nowhere, Enter above all.
         if self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).is_some_and(|pane| pane.chat.hold_shell_key()) {
             return true;
@@ -737,6 +741,18 @@ impl AppState {
         if changed {
             self.chat_editor_changed();
         }
+        true
+    }
+
+    /// Ctrl+Shift+F (Command+F on a Mac) while the conversation has the keyboard: search in the
+    /// conversation. While the drawer has it the key goes on to the drawer's terminal, whose bar
+    /// opens instead.
+    pub(crate) fn chat_find_key(&mut self, k: &KeyPress) -> bool {
+        let Some(name) = k.name.as_ref() else { return false };
+        if !crate::termkeys::is_find(name, k.mods) || !self.chat_active() || !self.chat_takes_input() {
+            return false;
+        }
+        self.open_find();
         true
     }
 

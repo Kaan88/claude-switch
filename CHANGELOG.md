@@ -3,6 +3,9 @@
 ## Unreleased
 
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
+- Ctrl+Shift+F (Command+F on a Mac) opens Chat's search again while you type in the message box.
+- A whole Windows path in Chat, such as `C:\Users\you\Desktop\folder\file.zip`, is now a link: a click shows the file selected in its folder. A file outside the session's folder is only shown there, never opened. Archives and programs in the session folder are shown in their folder too.
+- The session list's scrollbar, and the folder list's in New session, widen when the mouse is over them, not only while dragged.
 
 ## 0.1.20 (2026-12-09)
 

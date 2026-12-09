@@ -219,13 +219,13 @@ mod tests {
         let [(got, _, files)] = replaced(vec![(id, write)], &session).try_into().ok().unwrap();
         assert_eq!(got, id);
         assert!(files.contains_key(&path), "its own path, outside the folder, can be opened");
-        // The conversation's links are not granted that path.
+        // The conversation's links are not granted that path: it is only shown in its folder.
         let mut refs = FileRefs::default();
         let link = ItemId { offset: 9, block: 0 };
         let answer =
             Item { kind: ItemKind::Assistant { thought: false, markdown: format!("See `{path}`.") }, timestamp: None };
         refs.update(true, &[(link, answer)], &session, |_| Vec::new());
-        assert!(refs.get(link).is_none_or(|files| files.is_empty()));
+        assert!(refs.get(link).is_none_or(|files| files.values().all(|f| f.reveal_only())));
     }
 
     #[test]
@@ -260,7 +260,9 @@ mod tests {
         };
         refs.update(true, &[(id, report)], &narrower, |_| result.saved_paths().map(str::to_owned).collect());
         let files = refs.get(id).unwrap();
-        assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), ["inside.txt"]);
+        assert!(files.get("inside.txt").is_some_and(|f| !f.reveal_only()));
+        // The label's outside path is at most shown in its folder.
+        assert!(files.iter().all(|(k, f)| k == "inside.txt" || k == outside && f.reveal_only()), "{files:?}");
     }
 
     #[test]
@@ -314,16 +316,19 @@ mod tests {
         };
         let mut refs = FileRefs::default();
         let no_extra = |_| Vec::new();
-        assert!(
-            refs.update(true, &[(id(1), prose.clone()), (id(2), tool("Read", ToolState::Ok))], &cwd, no_extra)
-                .is_empty()
-        );
-        assert!(refs.update(false, &[(id(3), tool("Write", ToolState::Failed))], &cwd, no_extra).is_empty());
+        // Existing files the session never wrote are only shown in their folder.
+        let first = refs.update(true, &[(id(1), prose.clone()), (id(2), tool("Read", ToolState::Ok))], &cwd, no_extra);
+        assert!(first.iter().any(|(at, r)| *at == id(1) && r.contains_key(other)), "{first:?}");
+        assert!(first.iter().all(|(_, r)| r.values().all(|f| f.reveal_only())), "{first:?}");
+        let failed = refs.update(false, &[(id(3), tool("Write", ToolState::Failed))], &cwd, no_extra);
+        assert!(failed.iter().all(|(_, r)| r.values().all(|f| f.reveal_only())), "a failed write grants nothing");
         let granted = refs.update(false, &[(id(3), tool("Write", ToolState::Ok))], &cwd, no_extra);
         assert_eq!(granted.len(), 3, "the tool and already loaded rows all see the grant");
-        assert!(granted.iter().all(|(_, r)| r.keys().map(String::as_str).eq([name])));
+        assert!(granted.iter().all(|(_, r)| r.get(name).is_some_and(|f| !f.reveal_only())
+            && r.iter().all(|(k, f)| k == name || k == other && f.reveal_only())));
         assert_eq!(refs.update(false, &[(id(3), tool("Write", ToolState::Failed))], &cwd, no_extra).len(), 3);
-        assert!(refs.update(true, &[(id(1), prose)], &cwd, no_extra).is_empty());
+        let again = refs.update(true, &[(id(1), prose)], &cwd, no_extra);
+        assert!(again.iter().all(|(_, r)| r.values().all(|f| f.reveal_only())), "{again:?}");
     }
 
     #[test]

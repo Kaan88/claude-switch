@@ -144,3 +144,46 @@ fn a_hidden_bar_is_neither_marked_nor_searched_and_the_right_press_stays_on_the_
     assert_eq!(count_of(&app), before, "not searched while hidden");
     assert!(!app.hits.iter().any(|(_, t)| matches!(t, crate::state::Target::Find(_))) || !app.chat_find_mode());
 }
+
+#[test]
+fn ctrl_shift_f_in_the_message_box_opens_the_conversations_bar_not_an_edit() {
+    use mdshared_ui::host::KeyPress;
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let (mut app, _) = chat_window(true, &demo);
+    app.window_focused = true;
+    let mut anim = Animator::new();
+    frame_at(&mut app, &mut anim, Instant::now(), SIZE);
+    let press = |name: KeyName, mods: Mods, text: Option<&str>| KeyPress {
+        name: Some(name),
+        mods,
+        text: text.map(str::to_string),
+        repeat: false,
+    };
+    let mac = mdshared_ui::keys::MAC;
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+    let chat_find = |app: &AppState| app.tabs.shown().unwrap().pane.as_ref().unwrap().ui.find().is_some();
+    // Keys that are not the shortcut stay with the message box.
+    let mut others = vec![
+        (KeyName::Char('f'), Mods::default()),
+        (KeyName::Char('f'), Mods { ctrl: true, shift: true, alt: true, ..Mods::default() }),
+        (KeyName::Char('g'), ctrl_shift),
+    ];
+    if !mac {
+        others.push((KeyName::Char('f'), ctrl));
+    }
+    for (name, mods) in others {
+        assert!(!app.chat_find_key(&press(name.clone(), mods, None)), "{name:?} {mods:?}");
+    }
+    assert!(!chat_find(&app));
+    // The shortcut (Command+F on a Mac) opens the conversation's bar with the keyboard.
+    let mods = if mac { ctrl } else { ctrl_shift };
+    assert!(app.chat_find_key(&press(KeyName::Char('f'), mods, Some("\u{6}"))));
+    assert!(chat_find(&app) && app.find_focused());
+    assert!(app.tabs.shown().unwrap().pane.as_ref().unwrap().chat.editor.text.is_empty(), "nothing typed");
+    app.close_find();
+    // While the drawer has the keyboard the key goes on, to the drawer's terminal.
+    app.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat.show_terminal();
+    assert!(!app.chat_find_key(&press(KeyName::Char('f'), mods, None)));
+    assert!(!chat_find(&app));
+}
