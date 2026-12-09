@@ -101,9 +101,17 @@ impl AppState {
                 }
             }
             Err(failed) => {
-                let (error, (config, damaged)) = *failed;
+                let (error, (file, damaged)) = *failed;
                 self.config_damaged = damaged;
-                self.config_baseline = config.clone();
+                // A change made while the save ran is kept, on top of the file's settings, and
+                // saved with the next change; the failed save's own change shows as not saved.
+                // Not saved again at once, so a disk that keeps refusing does not loop.
+                let config = if !damaged && self.config != *sent {
+                    self.source.carry_config_edits(&file, sent, &self.config)
+                } else {
+                    file.clone()
+                };
+                self.config_baseline = file;
                 self.config = config;
                 self.cc_follow_base();
                 if !self.config.show_usage {

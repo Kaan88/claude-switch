@@ -412,6 +412,21 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
     Ok(parse(roots, merged, false))
 }
 
+/// After a failed save: the settings as the file has them, with this window's edits made since
+/// `sent` (what that save was handed) carried over, field by field. The failed save's own change
+/// is not carried: it shows as not saved, as before. The carried edits are saved with the next.
+pub fn carry_edits(roots: &Roots, file: &Config, sent: &Config, now: &Config) -> Config {
+    let before = config_value(sent);
+    let after = config_value(now);
+    let mut merged = config_value(file);
+    for (key, value) in after.as_object().expect("settings object") {
+        if before[key] != *value {
+            merged[key] = value.clone();
+        }
+    }
+    parse(roots, merged, false)
+}
+
 /// Writes the `helpers` record migrated from an older file into it the first time the file is
 /// written, so the migration runs once: later changes (a consent forgotten, a model from another
 /// provider, the file existing at all) never change the user's answers.
@@ -548,6 +563,23 @@ mod tests {
     use super::*;
     use crate::util::read_json;
     use crate::util::testing::{TempDir, config_with, put};
+
+    #[test]
+    fn a_failed_save_keeps_the_edits_made_while_it_ran_but_not_its_own() {
+        let t = TempDir::new("carry-edits");
+        let roots = t.roots();
+        let file = load(&roots);
+        // The save was handed `sent` (one change); while it ran, another setting changed.
+        let mut sent = file.clone();
+        sent.show_archived = !file.show_archived;
+        let mut now = sent.clone();
+        now.embedded_terminal = !file.embedded_terminal;
+        let kept = carry_edits(&roots, &file, &sent, &now);
+        assert_eq!(kept.embedded_terminal, now.embedded_terminal, "the later edit is kept");
+        assert_eq!(kept.show_archived, file.show_archived, "the failed change shows as not saved");
+        // Nothing changed meanwhile: the file's settings.
+        assert_eq!(carry_edits(&roots, &file, &sent, &sent), file);
+    }
 
     #[test]
     fn handover_agent_loads_valid_names_only_and_is_saved_without_republishing_other_preferences() {

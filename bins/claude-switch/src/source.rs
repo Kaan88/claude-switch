@@ -87,6 +87,15 @@ impl Source {
         }
     }
 
+    /// The file's settings with the edits made since a failed save carried over
+    /// ([`config::carry_edits`]).
+    pub fn carry_config_edits(&self, file: &Config, sent: &Config, now: &Config) -> Config {
+        match self {
+            Source::Real(roots) => config::carry_edits(roots, file, sent, now),
+            Source::Demo => now.clone(),
+        }
+    }
+
     /// Sessions, running sessions and the accounts' login states. Runs on a worker thread.
     pub fn scan(&self, c: &Config, cache: &mut ScanCache) -> Scan {
         match self {

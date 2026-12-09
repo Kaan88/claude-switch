@@ -830,9 +830,10 @@ impl AppState {
                 self.restore.processes = Some(process::Snapshot::now());
             }
             let mut pids = vec![own];
-            if process::WRAPS
-                && let Some(snapshot) = &self.restore.processes
-            {
+            if process::WRAPS {
+                // Without a list read whole the shim's child cannot be told, and the tab's id would
+                // stand unchecked (`identify_tabs` leaves such a tab alone): refuse instead.
+                let snapshot = self.restore.processes.as_ref().filter(|s| s.processes.read())?;
                 pids.extend(snapshot.processes.children(own));
             }
             let (found, complete) = claude_switch_core::running::scan_pids_now(roots, &self.config, &pids);

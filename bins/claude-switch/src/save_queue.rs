@@ -11,8 +11,8 @@
 //!
 //! A job that panics loses its result ([`Poll::Lost`]) but not the thread: the next job runs.
 
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Mutex, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -43,18 +43,20 @@ impl<T> Ticket<T> {
 }
 
 fn sender() -> Option<Sender<Job>> {
-    static QUEUE: OnceLock<Mutex<Option<Sender<Job>>>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
+    // A thread that could not be started is tried again at the next save: until then that save
+    // runs on the caller, so nothing is lost.
+    static QUEUE: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+    let mut queue = QUEUE.lock().ok()?;
+    if queue.is_none() {
         let (tx, rx) = mpsc::channel::<Job>();
         let spawned = std::thread::Builder::new().name("saves".into()).spawn(move || {
             for job in rx {
-                // A panic ends this job only; its ticket reads as lost.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                job();
             }
         });
-        Mutex::new(spawned.ok().map(|_| tx))
-    });
-    queue.lock().ok()?.clone()
+        *queue = spawned.ok().map(|_| tx);
+    }
+    queue.clone()
 }
 
 /// Hands `job` to the writer thread and returns at once; `wake` is called after it ended. With no
@@ -65,8 +67,13 @@ pub fn submit<T: Send + 'static>(
 ) -> Ticket<T> {
     let (tx, rx) = mpsc::channel();
     let run = move || {
-        let _ = tx.send(job());
-        wake();
+        // A panic ends this job only: its ticket reads as lost (the sender is dropped unsent),
+        // and the window is woken all the same to see that.
+        if let Ok(done) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            let _ = tx.send(done);
+        }
+        drop(tx);
+        _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&wake));
     };
     match threaded().then(sender).flatten() {
         Some(queue) => {
@@ -146,7 +153,11 @@ mod tests {
     #[test]
     fn a_panicking_job_is_lost_and_the_next_still_runs() {
         set_threaded(true);
-        let lost = submit(|| {}, || -> u8 { panic!("job panics") });
+        let lost_woke = Arc::new(AtomicBool::new(false));
+        let lost = {
+            let lost_woke = lost_woke.clone();
+            submit(move || lost_woke.store(true, Ordering::SeqCst), || -> u8 { panic!("job panics") })
+        };
         let woke = Arc::new(AtomicBool::new(false));
         let next = {
             let woke = woke.clone();
@@ -154,6 +165,8 @@ mod tests {
         };
         assert_eq!(next.wait(), Some(7));
         assert!(lost.wait().is_none());
+        // The panicking job woke its window too, so it sees the loss.
+        assert!(lost_woke.load(Ordering::SeqCst));
         // The wake comes after the result, before the next job.
         flush();
         assert!(woke.load(Ordering::SeqCst));
