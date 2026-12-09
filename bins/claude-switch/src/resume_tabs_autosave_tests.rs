@@ -1650,10 +1650,11 @@ fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
     let empty = crate::resume_tabs::process::Processes::default();
     let line = super::super::identity_line(t, 31908, &running, Some(&empty));
     for part in ["tab=Sfera", "pid=31908 (gone)", "running=false", "account=kweb", "[pid=31908 account=kweb", A] {
-        assert!(line.contains(part), "{part} in {line}");
+        // Only the part: the line holds an account name, which CodeQL will not see logged.
+        assert!(line.contains(part), "{part} missing from the identity line");
     }
     let line = super::super::identity_line(t, 31908, &running, None);
-    assert!(line.contains("pid=31908 (process list not read yet)"), "{line}");
+    assert!(line.contains("pid=31908 (process list not read yet)"), "no list read: not said");
 }
 
 #[test]
