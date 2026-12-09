@@ -34,6 +34,8 @@ const MOVED_ROWS: usize = 24;
 const REWIND_TITLE: &str = "Rewind";
 const REWIND_LIST: &str = "Restore the code and/or conversation to the point before…";
 const REWIND_LIST_FOOTER: &str = "Enter to continue · Esc to cancel";
+/// The same footer from Claude Code 2.1.340 on, with the arrows' hint first.
+const REWIND_LIST_ARROWS: &str = "↑/↓ to navigate · ";
 const REWIND_CURRENT: &str = "(current)";
 const REWIND_ACTIONS: &str = "Restore to the point before you sent this message:";
 /// The hints under the input box about the agent list: its entry in the input's hint row, and
@@ -109,9 +111,21 @@ pub(super) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The hint Claude Code 2.1.340 draws at the right end of a permission prompt's title row
+/// ("Bash command · from the general-purpose agent      ctrl+x r to report unwanted prompt").
+const REPORT_HINT: &str = "ctrl+x r to report unwanted prompt";
+
+/// A row without the report hint at its right end: what is left, when wide space parts them.
+pub(super) fn without_report_hint(row: &str) -> &str {
+    match row.trim_end().strip_suffix(REPORT_HINT) {
+        Some(rest) if rest.ends_with("  ") && !rest.trim().is_empty() => rest.trim_end(),
+        _ => row,
+    }
+}
+
 /// A row without its box edges and highlight mark; whether it was highlighted.
 pub(super) fn clean(row: &str) -> (bool, String) {
-    let row = row.trim().trim_matches(border).trim();
+    let row = without_report_hint(row.trim().trim_matches(border).trim());
     let highlighted = row.starts_with(['❯', '>']);
     (highlighted, collapse(row.trim_start_matches(['❯', '>'])))
 }
@@ -485,10 +499,19 @@ pub(super) fn permission_body(screen: &Screen, prompt: &Permission) -> Option<st
     (collapse(&screen.row_text(question)) == prompt.question).then_some(top + 1..question)
 }
 
+/// The two-choice Read prompt's footer, lower case: "esc to cancel · tab to amend" (up to 2.1.336),
+/// or 2.1.340's "tab to amend · … · esc to cancel" with hints of its own between ("ctrl+x r to report
+/// unwanted prompt").
+fn read_prompt_footer(footer: &str) -> bool {
+    let hints: Vec<&str> = footer.split('·').map(str::trim).collect();
+    hints == ["esc to cancel", "tab to amend"]
+        || hints.len() >= 2 && hints.first() == Some(&"tab to amend") && hints.last() == Some(&"esc to cancel")
+}
+
 fn two_choice_read_body(screen: &Screen, prompt: &Permission, first: usize) -> Option<std::ops::Range<usize>> {
     if prompt.question != "Do you want to proceed?"
         || !prompt.menu.entries.iter().map(|entry| entry.text.as_str()).eq(["Yes", "No"])
-        || prompt.menu.footer_text() != "esc to cancel · tab to amend"
+        || !read_prompt_footer(&prompt.menu.footer_text())
     {
         return None;
     }
@@ -505,7 +528,7 @@ fn two_choice_read_body(screen: &Screen, prompt: &Permission, first: usize) -> O
 
 pub(super) fn permission_row(screen: &Screen, row: usize) -> Option<String> {
     let text = screen.row_text(row);
-    let text = text.trim_end();
+    let text = without_report_hint(text.trim_end()).trim_end();
     (!text.is_empty()).then(|| text.strip_prefix(' ').unwrap_or(text).to_owned())
 }
 
@@ -1046,6 +1069,20 @@ const BLOCKED_TAB: &str = "Recently blocked";
 const BLOCKED_NOTE: &str = "Commands auto mode recently blocked. Approving adds no rule.";
 /// The row under an entry list with marks: "Esc will approve 1 blocked call".
 const BLOCKED_PENDING: &str = "Esc will ";
+/// The same row as Claude Code 2.1.340 words it: "Esc to approve 1 blocked call".
+const BLOCKED_PENDING_TO: &str = "Esc to ";
+
+/// The row under the marked calls, in the words up to 2.1.336 whichever words it shows in: "Esc
+/// will approve 1 blocked call". 2.1.340's "Esc to approve 1 blocked call" is told from the footer's
+/// "Esc to approve 1 blocked" by the word after "blocked".
+fn blocked_pending(text: &str) -> Option<String> {
+    if text.starts_with(BLOCKED_PENDING) {
+        return Some(text.to_owned());
+    }
+    let rest = text.strip_prefix(BLOCKED_PENDING_TO)?;
+    (rest.contains(" blocked call")).then(|| format!("{BLOCKED_PENDING}{rest}"))
+}
+
 /// How a blocked call's row starts: not marked, or marked to be approved or retried.
 const BLOCKED_MARKS: [char; 2] = ['✘', '✔'];
 /// What a row marked for a retry says after the call's description.
@@ -1593,8 +1630,8 @@ pub(super) fn blocked(screen: &Screen) -> Option<Blocked> {
             };
             entries.push(Entry { row: next, highlighted: *highlighted, text: rest.to_owned() });
             marks.push(mark);
-        } else if text.starts_with(BLOCKED_PENDING) && pending.is_none() && !highlighted {
-            pending = Some(text.clone());
+        } else if let Some(will) = blocked_pending(text).filter(|_| pending.is_none() && !highlighted) {
+            pending = Some(will);
         } else {
             break;
         }
@@ -1877,7 +1914,9 @@ pub(super) fn rewind_list(screen: &Screen) -> Option<RewindList> {
     // Blank rows part the entries; they carry nothing.
     let rows: Vec<(bool, String)> =
         (start..screen.rows()).map(|r| clean(&screen.row_text(r))).filter(|(_, text)| !text.is_empty()).collect();
-    let footer = rows.iter().position(|(_, text)| text == REWIND_LIST_FOOTER)?;
+    let footer = rows
+        .iter()
+        .position(|(_, text)| text.strip_prefix(REWIND_LIST_ARROWS).unwrap_or(text) == REWIND_LIST_FOOTER)?;
     // Nothing under the footer.
     if footer + 1 != rows.len() {
         return None;

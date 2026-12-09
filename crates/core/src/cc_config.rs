@@ -391,6 +391,8 @@ pub const WHEN: &[(&str, &str)] = &[
     // the fullscreen renderer (`tui`)
     ("copyOnSelect", "In fullscreen mode."),
     ("autoScrollEnabled", "In fullscreen mode."),
+    // tengu_juniper_relay, first-party accounts only (not seen by the 2.1.340 check)
+    ("feedbackDrafts", "If Claude Code enables it."),
     // tengu_propose_goal
     ("modelProposedGoals", "If enabled."),
     // an IDE connected (Auto-connect to IDE, or /ide)

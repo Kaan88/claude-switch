@@ -5,11 +5,13 @@
 # the snapshots of the first run before trusting them. Two model requests.
 #: args --permission-mode default
 #: seconds 30
+# The first wait is for the free-text row, "Type something." up to 2.1.336 and "Type something
+# else" in 2.1.340, which has no "Chat about this".
 start
 send Use the AskUserQuestion tool now (no other tools) with one question: header "Layout", question "Which layout do you prefer?", multiSelect false, and three options. Option "Boxed" with a preview of three lines that draws a small box around the word Map with the characters + - and |. Option "Tree" with a preview of three lines: cache/ then two indented lines 12/ and 13/. Option "Plain" with no preview.
 sleep 800
 send \r
-wait Chat about this 90000
+wait Type something 90000
 sleep 1500
 snap asked
 tscopy asked_transcript
@@ -20,7 +22,8 @@ send \e[B
 sleep 800
 snap third
 # One Down past the last option: Chat walks to "Chat about this" (no number, under the rule)
-# this way. Only looked at, never chosen: Up again before Enter.
+# this way, up to 2.1.336; 2.1.340 has no such row. Only looked at, never chosen: Up again before
+# Enter.
 send \e[B
 sleep 800
 snap chat_about

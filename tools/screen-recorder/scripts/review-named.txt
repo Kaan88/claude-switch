@@ -2,11 +2,13 @@
 # rule under "2. Cancel", which the review was not read over. One model request.
 #: args --permission-mode default --name=compat-review
 #: seconds 25
+# The first wait is for the free-text row, "Type something." up to 2.1.336 and "Type something
+# else" in 2.1.340, which has no "Chat about this".
 start
 send Use the AskUserQuestion tool now (no other tools) with two questions at once: header "Size" question "Which size?" options Small, Large; header "Speed" question "Which speed?" options Slow, Fast. multiSelect false.
 sleep 800
 send \r
-wait Chat about this 90000
+wait Type something 90000
 sleep 1500
 send \r
 sleep 1500

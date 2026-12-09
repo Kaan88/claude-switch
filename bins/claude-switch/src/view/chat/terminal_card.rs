@@ -30,8 +30,10 @@ use crate::state::Target;
 use crate::view::chat::input::Control;
 use crate::view::ui::grid::{FONT_SIZE, Grid, Look};
 
-/// The most terminal rows the card shows.
-pub(super) const MAX_ROWS: usize = 14;
+/// The most terminal rows the card shows: enough for a running Bash call with its five output rows,
+/// the "(ctrl+b to run in background)" row Claude Code 2.1.340 added under them, the working line
+/// and the input box with its status row.
+pub(super) const MAX_ROWS: usize = 16;
 /// The smallest text the rows are set in to fit the card's width.
 const MIN_FONT: f32 = 9.0;
 /// The card's padding, its title row, and the space around the screen's rows.

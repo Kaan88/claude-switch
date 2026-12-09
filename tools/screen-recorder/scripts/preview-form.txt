@@ -4,11 +4,13 @@
 # to read; look at the snapshots of the first run before trusting them. Two model requests.
 #: args --permission-mode default
 #: seconds 40
+# The first wait is for the free-text row, "Type something." up to 2.1.336 and "Type something
+# else" in 2.1.340, which has no "Chat about this".
 start
 send Use the AskUserQuestion tool now (no other tools) with three questions at once. First: header "Layout", question "Which layout do you prefer?", multiSelect false, options "Boxed" with a preview of three lines drawing a small box around the word Map with + - and |, and "Tree" with a preview of three lines: cache/ then indented 12/ and 13/. Second: header "Extras", question "Which extras should it keep?", multiSelect true, options Logs, Metrics, Traces. Third: header "Name", question "How long a name?", multiSelect false, options Short, Long.
 sleep 800
 send \r
-wait Chat about this 90000
+wait Type something 90000
 sleep 1500
 snap page1
 tscopy waiting_transcript

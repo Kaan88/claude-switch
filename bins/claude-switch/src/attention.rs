@@ -117,6 +117,13 @@ pub(crate) const OUTSIDE_READ_CHOICES: [&str; 4] = [
     "Yes, but ask again next time",
 ];
 
+/// A permission prompt's footer: "Esc to cancel" among its `·`-separated hints, first ("Esc to
+/// cancel · Tab to amend", up to 2.1.336) or last ("Tab to amend · ctrl+x r to report unwanted
+/// prompt · Esc to cancel", 2.1.340).
+pub(crate) fn prompt_footer(text: &str) -> bool {
+    text.trim_start().starts_with("Esc to cancel") || text.split('·').any(|hint| hint.trim() == "Esc to cancel")
+}
+
 pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
     // The footer is the last row with text on the screen; a rule or two under it (left by a
     // redraw) are passed over. A prompt takes the input box's place, so nothing is under its
@@ -130,7 +137,7 @@ pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
         (!text.trim().is_empty() && !rule(&text)).then_some((row, text))
     });
     let Some((footer, text)) = bottom else { return false };
-    if !text.trim_start().starts_with("Esc to cancel") {
+    if !prompt_footer(&text) {
         return false;
     }
     // A prompt takes the input box's place: with the box on screen, the rows are the user's own

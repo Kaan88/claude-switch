@@ -14,7 +14,8 @@ shows = Switch models when a message is flagged
 shows = Show tips
 
 [cfg-feedbackdrafts]
-shows = Claude-drafted feedback
+# Listed only in some contexts (If Claude Code enables it): missing is fine.
+shows-any = Claude-drafted feedback | No settings match
 
 [cfg-prefersreducedmotion]
 shows = Reduce motion

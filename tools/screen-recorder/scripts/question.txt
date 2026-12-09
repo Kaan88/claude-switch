@@ -1,11 +1,13 @@
 # One question, the walk to its "Type something" row and a typed answer. Two model requests.
 #: args --permission-mode default
 #: seconds 20
+# The first wait is for the free-text row, "Type something." up to 2.1.336 and "Type something
+# else" in 2.1.340, which has no "Chat about this".
 start
 send Use the AskUserQuestion tool now (no other tools) with one question: header "Colour", question "Which colour do you prefer?", options Red (warm), Green (calm), Blue (cool). multiSelect false.
 sleep 800
 send \r
-wait Chat about this 90000
+wait Type something 90000
 sleep 1500
 snap asked
 send \e[B
