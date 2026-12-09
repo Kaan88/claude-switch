@@ -179,7 +179,6 @@ const LINES_INTERRUPTED: &str = "Message not submitted. Check the terminal for t
 // agent's note, a cleared goal's notice.
 const GOAL_WITHDRAWING: &str = "Switch's message not sent. Waiting to take it off Claude Code's input.";
 const GOAL_LEFT: &str = "Switch's message not sent. Check the terminal for text left on its input line.";
-const GOAL_WITHDRAWN: &str = "Switch's message not sent. Claude Code's input is clear.";
 const ENTER_ONLY: &str = "Input is already in the CLI. Use Press Enter to submit without pasting again.";
 const ENTER_WAIT: &str = "Claude Code has not confirmed the pasted text. Nothing was sent; Press Enter will not paste it again. Check the terminal.";
 const NO_PASTE: &str =
@@ -1962,12 +1961,17 @@ fn follow_owned(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
             chat.staging.result = Some(result);
         }
         if goal {
-            let recovered = retry_on_clean && result == CommandResult::Withdrawn;
-            chat.staging.goal_outcome = Some(if recovered { GoalOutcome::Recovered } else { GoalOutcome::Failed });
-            if recovered {
+            // Taken off a clear input, the reminder simply goes again: only one that may be left on
+            // the input stops the goal and says so.
+            chat.staging.goal_outcome = Some(match result {
+                CommandResult::Withdrawn if retry_on_clean => GoalOutcome::Recovered,
+                CommandResult::Withdrawn => GoalOutcome::Withdrawn,
+                _ => GoalOutcome::Failed,
+            });
+            if result == CommandResult::Withdrawn {
                 chat.error = None;
             } else {
-                chat.refused(if result == CommandResult::Withdrawn { GOAL_WITHDRAWN } else { GOAL_LEFT }, None);
+                chat.refused(GOAL_LEFT, None);
             }
         } else if !rename && result != CommandResult::Taken {
             // Nothing of it runs: the command's tracking would wait for an input that never
