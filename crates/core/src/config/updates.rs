@@ -19,6 +19,7 @@ pub struct UpdatePrefs {
     /// Check for and prepare a Claude Switch update at launch.
     pub app: bool,
     /// Install, at the start, the newest Claude Code the check passed (on by default, owner).
+    /// Off: the installed version runs, an unchecked one said once, never blocked.
     pub claude_code: bool,
     /// An HTTPS base address without credentials, or a folder for the Claude Code list.
     pub base: String,

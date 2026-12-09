@@ -912,7 +912,10 @@ taken the message up its sidecar's `finished` (never cleared) and its old final 
 either, so it is Running until its next notification. Before its file grows it still reads
 Finished, from those (a message that never reached it changes nothing). A message by name reaches
 the agent that holds the name then: the newest launched with it before the message, so an
-earlier agent of the same name is neither revived nor un-stopped by it.
+earlier agent of the same name is neither revived nor un-stopped by it. The same holds for the
+end another agent's file gives an agent it launched (an agent's agent): a SendMessage in that
+file to the agent, by its id or the name that file launched it with, after the notice, takes the
+end back (`Sidechain::sent`), so the agent's own file decides again whether it runs or waits.
 A wait takes the
 place of the result, sidecar and own-transcript ends and shows no end (`Subagent::waiting`). Without
 a notice, the agent's own `agent-<id>.jsonl` is read with the session's launch rules (a shell's
@@ -1068,7 +1071,12 @@ named by a successful Write/Edit in the currently loaded transcript. A bare file
 that is also the name of such a written file outside the folder means the newest of those writes;
 the session folder's file of that name, when there is one, is offered beside it in the viewer
 ("Also in <folder>"). This grants nothing new: only already written paths are candidates. Parent hops (`..`), device
-and network paths, redirects (including junctions), and nonexistent files are not actionable. Bash command text
+and network paths, redirects (including junctions), and nonexistent files are not actionable. On
+Windows only, a whole absolute path to an existing file outside those is a link that only shows
+the file selected in its folder (Explorer's `/select,"<path>"`, the path quoted whole so a comma in
+its name holds): it is never read or opened, from the conversation or the Outputs list
+(`NamedFile::reveal_only`). Linux and macOS have no such helper, so there it is no link (release
+review, 2026-12-09). Bash command text
 and output do not infer file links. Successful Write/Edit paths to existing Markdown files get one
 button per file at the end of the loaded turn. Click a path or button to preview up to 1 MiB of
 UTF-8 Markdown on the right in wide Chat or in place of the reading body when narrow. A divider
@@ -2193,8 +2201,9 @@ is never read as the answer to the reminder before it, it wakes a waiting goal, 
 the next reminder go. One that is recorded as a plain message (seen from the desktop app only)
 still reads as a message of the user's (see "A message of the user's" below). A goal remembers
 its verified reminder end while a draft or another gate holds it. If the end fell out of recent
-history before it could be verified, the goal pauses with that explanation rather than assuming
-the reminder was interrupted. A goal set at an idle prompt reminds at once; set while a turn
+history before it could be verified, the reminder is sent again rather than assuming it was
+interrupted, never within a minute (`RECORD_WAIT`) of the last one sent (release review,
+2026-12-09: a long burst of records could otherwise send several in seconds). A goal set at an idle prompt reminds at once; set while a turn
 runs, after that turn; in a new chat with nothing in it, the reminder is the first message.
 
 **What holds a reminder back** (the goal's line says which): a dialog over the window or a
@@ -2352,9 +2361,12 @@ status and the reminder is sent again, and a WAITING goal wakes on anything reco
 end.
 
 If there's no eligible turn end on record, before or after the first reminder, Switch shows a
-hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. It pauses
-after a minute of that idle state (for example, after Esc or a swallowed Enter), not while a turn
-is visibly running. One case sends again instead: Claude Code took the reminder as a queued
+hold note while the CLI input is visibly at rest and nothing of Chat's is on its way. An Esc in
+the terminal that cut the turn off (Claude Code's `[Request interrupted by user]`, recorded after
+the reminder or the user's last Enter) is the user taking over: the goal pauses as Pause does
+(`Paused::User`), at once, and nothing is sent again (release review, 2026-12-09). A reminder
+lost without one (a swallowed Enter) is sent again after a minute of that idle state, not while a
+turn is visibly running. One case sends again instead: Claude Code took the reminder as a queued
 message (a `queued_command` record) into a turn something else started, such as a task
 notification's, and that turn has ended. The reminder then started no turn of its own, so after
 the same minute it is sent once more; that turn gives no status, since the reminder did not start
@@ -2403,7 +2415,11 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   while after the turn's last record before it writes anything. Until then the goal sends
   nothing and its line says what keeps the screen from settling (a bell, a session that could not
   be verified, a full-screen view, a send on its way, a turn still showing as running). If it has
-  not settled after a minute, the goal pauses with that reason instead of waiting for ever. A tab
+  not settled after a minute, the status is taken all the same, from the records read then, rather
+  than waiting for ever (owner, 2026-12-08). MET waits five minutes (`MET_SETTLE_WAIT`): a Stop
+  hook running a test suite may still send Claude back, and a met goal is forgotten. The status
+  is read afresh at each look, so it is taken only if it still stands then (release review,
+  2026-12-09). A tab
   that shows the terminal instead of Chat lets a turn end's bell go as Chat does (when the input
   is idle, or with the next record), so its goal can still settle. A turn read past a delivery
   needs no rest: the delivery's own turn shows the reminder's turn, hooks included, was over.
@@ -2524,8 +2540,11 @@ input. A goal on a terminal whose Claude Code process exited pauses.
 
   If the check's own turn also ends WAITING, a fresh duration supplies the delay plus five
   minutes. Otherwise the previous delay doubles. These repeat delays are capped at two hours.
-  After six consecutive checks answered WAITING the goal pauses with “Goal paused: still waiting
-  after 6 nudges”. Resume starts the counters again. An ordinary reminder answered WAITING and
+  The goal never pauses on WAITING (owner, 2026-12-08: hold instead of pause), but after six
+  consecutive checks answered WAITING the checks back off whatever Claude estimates: each delay
+  is at least double the one before (still capped at two hours), so a goal Claude keeps saying it
+  waits on is looked at no more than every two hours (release review, 2026-12-09). Resume starts
+  the counters again. An ordinary reminder answered WAITING and
   each timed check count toward the total reminder cap and leave the streak alone.
   A new non-Switch turn, a user message, another
   status, an edit, pause, clear or handover ends this sequence.
@@ -3343,8 +3362,8 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
    version and what this start's check came to.
 
 Not in the demo, not in a second window (the first one checks; its tabs would hold the file
-anyway), and not with the setting off. Settings › Claude Code › Updates: "Update to the newest
-checked version" (on by default) and the address, one base for both files (default
+anyway), and not with the setting off (below). Settings › Claude Code › Updates: "Update Claude
+Code to the newest tested version" (on by default) and the address, one base for both files (default
 `https://github.com/Kaan88/claude-switch/releases/latest/download`; an `https` address without
 user, query or fragment, or a full folder path); the address is kept as typed and saved only by
 Save, so typing does no work, and it is read at the next start. Plain `http` is refused (the
@@ -3352,6 +3371,32 @@ toolkit's download is https only): a Forgejo without TLS can be mirrored to a fo
 owner's Forgejo mirror (`tools/forgejo-mirror/`) is entered as its raw branch address,
 `https://git.kweb.ovh/<owner>/claude-switch-updates/raw/branch/main/`; a trailing slash is dropped
 and the file is read beside it.
+
+### With the start-up update off: the installed version (decided 2026-12-09)
+
+The owner may run a Claude Code of their own instead of only passed versions: a newer one waited
+days (2.1.337 to 2.1.339) on a check that failed for reasons of its own. With the start-up update
+off (`updates.claudeCode` false; help: "Your installed version; an unchecked one is warned about,
+never blocked."), nothing is installed and nothing waits: the tabs, Reopen and New session go at
+once. Switch runs whatever `claude` is installed (never a downgrade: it installs nothing at all).
+The same lookup still runs, on a job in the background and only reading (`lookup::Ask::install`
+false: a remembered list is not asked again for an install, and no running Claude Code is looked
+for), so the installed version, the passed versions, the tabs' tips and Settings stay known; a
+failure of it is said only in Settings' row. When the installed version, or the version a tab
+runs, is not one the check passed (or was withdrawn), older ones included, one notice says that
+Switch's screens were not checked against it and that nothing is blocked, **once per version**:
+the versions said are remembered in `claude-code-ok.json` (`uncheckedSaid`), so neither another
+start nor another window says it again. Nothing is said while no list is known (never read, the
+address not answering): whether it passed is not known then. It is not said while the start's
+lookup still runs (the lookup rewrites that file; its end says it). JSON mode is not refused for
+an unchecked or withdrawn version (only one that reports no version); this follows the switch at
+once, also when another window's save brings it in. The tabs' "newer than the checked" warning
+of the update's mode is replaced by this notice.
+
+Rejected: a choice of two ("Passed versions only" or "Keep the installed version") in place of
+the switch: the owner kept the switch, as it says the same. Rejected: a pinned version to hold (Switch would have to install or protect it; keeping what is
+installed and switching Claude Code's own updater off, below, does the same without Switch
+changing the program).
 
 ### The version each tab runs, and Claude Code's own updater
 

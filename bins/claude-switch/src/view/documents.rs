@@ -13,6 +13,10 @@ pub(super) enum Document {
 }
 
 pub(super) fn read(file: &NamedFile) -> io::Result<Document> {
+    if file.reveal_only() {
+        // Outside the session and not its own: only shown in its folder, never read.
+        return Err(io::Error::other("This file is only shown in its folder."));
+    }
     if file.markdown() {
         return file.read_markdown().map(Document::Markdown);
     }
@@ -99,5 +103,15 @@ mod tests {
         assert_eq!(lines[7], "line 11 <b>literal</b>");
         assert!(matches!(read(&file).unwrap(), Document::Text(s) if s == text));
         assert!(logs.named("shell", "../unrelated.output", None).is_none());
+    }
+
+    /// Review of 0.1.21: a whole path outside the session named in a tool result ("Saved to:")
+    /// reached the viewer through the Outputs list and was read as text.
+    #[test]
+    fn a_file_only_shown_in_its_folder_is_never_read() {
+        let dir = crate::testing::Scratch::created("cs-documents-reveal");
+        let path = dir.join("secret.txt");
+        std::fs::write(&path, "not for the viewer").unwrap();
+        assert!(read(&NamedFile::shown_only(path)).is_err());
     }
 }

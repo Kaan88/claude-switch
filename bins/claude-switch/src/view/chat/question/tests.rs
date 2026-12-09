@@ -3499,3 +3499,74 @@ fn the_card_offers_chat_about_this_only_while_the_terminal_does() {
     assert!(offered(ASK_SINGLE), "up to Claude Code 2.1.339");
     assert!(!offered(ASK340), "2.1.340 has no such row");
 }
+
+#[test]
+fn a_question_whose_footer_ends_with_esc_to_cancel_is_not_a_permission_prompt() {
+    let is_prompt = |text: &str| {
+        let mut screen = Screen::new(90, 14, 0);
+        screen.feed(text.as_bytes());
+        crate::attention::screen_permission_prompt(&screen)
+    };
+    // 2.1.340: a yes/no question with "No, stop here" typed into "Type something else".
+    assert!(!is_prompt(
+        "Would you like to continue now?\r\n❯ 1. Yes\r\n     A warm, energetic colour.\r\n  2. No, stop here\r\n\r\n\
+         ↑/↓ to navigate · Enter to submit · Esc to cancel"
+    ));
+    // 2.1.332 to 2.1.339: a "Do you want to" question with previews and "Chat about this".
+    assert!(!is_prompt(
+        "Do you want to keep it?\r\n❯ 1. Yes\r\n  2. Tree\r\n  3. No\r\n\r\n  Chat about this\r\n\r\n\
+         Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel"
+    ));
+    // The prompts themselves, before and from 2.1.340.
+    assert!(is_prompt("Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n\r\nEsc to cancel · Tab to amend"));
+    assert!(is_prompt(
+        "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n\r\nTab to amend · ctrl+x r to report unwanted prompt · Esc to cancel"
+    ));
+}
+
+/// A 2.1.340 fixture as a narrow pane draws it: the footer wrapped after its second `·`.
+fn footer_wrapped(fixture: &str) -> String {
+    let mut lines: Vec<String> = fixture.lines().map(str::to_owned).collect();
+    let at = lines.iter().position(|line| line.contains("navigate")).expect("the footer");
+    let cut = lines[at].match_indices('·').nth(1).map(|(i, dot)| i + dot.len()).expect("two separators");
+    let rest = format!("  {}", lines[at][cut..].trim_start());
+    lines[at].truncate(cut);
+    lines.insert(at + 1, rest);
+    // The screen keeps its size: a blank row under the footer gives way.
+    let blank = (at + 2..lines.len()).find(|&i| lines[i].trim().is_empty()).expect("a blank row under it");
+    lines.remove(blank);
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn claude_code_2_1_340s_form_and_review_read_with_their_footer_wrapped() {
+    use screens::recorded::{ASK340_FORM, ASK340_FORM_REVIEW, recorded};
+    let qs = vec![fruits(), size()];
+    let first = recorded(&footer_wrapped(ASK340_FORM));
+    assert!(screens::form_waits(&first));
+    let form = screens::panel(&first).and_then(|p| p.form).expect("the form's first page");
+    assert_eq!(form.current, Some(0));
+    assert_eq!(form_question(&first, &qs, 0).expect("the first question").other, Some(3));
+    let review = recorded(&footer_wrapped(ASK340_FORM_REVIEW));
+    assert!(screens::form_waits(&review));
+    assert!(screens::review(&review).is_some(), "the review reads");
+}
+
+#[test]
+fn on_a_2_1_340_form_typed_text_starting_with_chat_about_this_is_the_typed_answer() {
+    use screens::recorded::{ASK340_FORM_SECOND, recorded};
+    let qs = vec![fruits(), size()];
+    let typed = recorded(&ASK340_FORM_SECOND.replace("3. Type something else", "3. Chat about this later"));
+    let shown = form_question(&typed, &qs, 1).expect("the second question");
+    assert_eq!((shown.other, shown.chat), (Some(2), None));
+    assert_eq!(shown.typed, "Chat about this later");
+}
+
+#[test]
+fn a_2_1_340_review_with_a_tab_left_unticked_is_not_read() {
+    use screens::recorded::{ASK340_FORM_REVIEW, recorded};
+    assert!(screens::review(&recorded(ASK340_FORM_REVIEW)).is_some());
+    let unticked = ASK340_FORM_REVIEW.replacen("Size ✔", "Size  ", 1);
+    assert_ne!(unticked, ASK340_FORM_REVIEW);
+    assert!(screens::review(&recorded(&unticked)).is_none());
+}

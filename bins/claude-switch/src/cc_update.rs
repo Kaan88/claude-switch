@@ -11,6 +11,11 @@
 //! them on the installed version and says why once. Switch never puts a program in place by
 //! itself: a missing one is offered back (a notice's button), a broken one is only said.
 //! Switch checks its own version first (`switch_update`).
+//!
+//! With the start-up update off (Settings › Claude Code › Updates) nothing is installed and
+//! nothing waits: the same lookup runs in the background, only to know the installed version and
+//! the passed ones, and a version the check has not passed is said once (remembered between
+//! starts); nothing is blocked.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -170,6 +175,8 @@ pub struct CcUpdate {
     /// The missing program that may be put back (the notice's button), and the put-back running.
     missing: Option<lookup::Missing>,
     putting_back: Option<Job<Result<Version, String>>>,
+    /// The start-up update off: the lookup that only reads, holding nothing back.
+    kept: Option<Job<lookup::Answer>>,
 }
 
 impl CcUpdate {
@@ -201,8 +208,9 @@ impl CcUpdate {
         self.checked.passed.iter().max()
     }
 
-    /// The initialize reply names the process this tab actually started.
-    pub(crate) fn json_refusal(&self, reported: Option<&str>) -> Option<String> {
+    /// The initialize reply names the process this tab actually started. `keep`: the start-up
+    /// update is off in the settings as they are now (`!config.updates.claude_code`).
+    pub(crate) fn json_refusal(&self, reported: Option<&str>, keep: bool) -> Option<String> {
         let reopen = "Choose “Through the terminal” in Settings › Chat and reopen the session.";
         let Some((word, version)) = reported
             .and_then(|s| s.split_whitespace().next())
@@ -210,6 +218,11 @@ impl CcUpdate {
         else {
             return Some(format!("Claude Code did not report a valid version for JSON mode. {reopen}"));
         };
+        // The start-up update off: by the owner's wish nothing is refused; a version the check
+        // has not passed (or withdrew) is said once instead (`cc_say_unchecked`).
+        if keep {
+            return None;
+        }
         let withdrawn = || Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"));
         if self.checked.withdrawn.contains(&version) {
             return withdrawn();
@@ -241,6 +254,12 @@ impl CcUpdate {
 }
 
 impl AppState {
+    /// [`CcUpdate::json_refusal`] with the start-up update setting as it is now.
+    #[cfg(test)]
+    pub(crate) fn cc_json_refusal(&self, reported: Option<&str>) -> Option<String> {
+        self.cc_update.json_refusal(reported, !self.config.updates.claude_code)
+    }
+
     pub(crate) fn updates_hold_start(&self) -> bool {
         self.switch_update.holds_start() || self.cc_update.holds()
     }
@@ -275,14 +294,15 @@ impl AppState {
         self.cc_update.remembered_path = path;
     }
 
-    /// Starts the lookup, at the window's start. Not in the demo, a second window, or with the
-    /// setting off.
+    /// Starts the lookup, at the window's start. Not in the demo or a second window. With the
+    /// start-up update off it only reads, in the background: nothing waits for it.
     pub fn start_cc_update(&mut self, now: Instant) {
         self.cc_read_checked();
-        if !self.config.updates.claude_code || self.restore.second_window {
+        if self.restore.second_window {
             return;
         }
         let Some(seams) = self.cc_seams() else { return };
+        let install = self.config.updates.claude_code;
         let cancel = Arc::new(AtomicBool::new(false));
         let ask = lookup::Ask {
             base: self.config.updates.base.clone(),
@@ -296,11 +316,20 @@ impl AppState {
             limit: LOOKUP_LIMIT,
             version_limit: seams.version_limit,
             cancel: cancel.clone(),
+            install,
         };
         // Once the list is known: the version, and the address asked again before an install.
         let guard = seams.version_limit + LOOKUP_LIMIT + Duration::from_secs(1);
         let wake = self.wake_fn();
         let job = Job::start(wake, move |_, progress| lookup::run(&ask, || progress.report(1, 1)));
+        if !install {
+            // Read only, nothing held: the tabs open on the installed version at once.
+            match job {
+                Ok(job) => self.cc_update.kept = Some(job),
+                Err(e) => self.cc_update.outcome = Some(format!("Not looked up: the lookup could not start ({e}).")),
+            }
+            return;
+        }
         match job {
             Ok(job) => self.cc_update.phase = Phase::Looking { job, started: now, listed: false, guard, cancel },
             Err(e) => self.cc_told(format!("the lookup could not start ({e})")),
@@ -324,6 +353,11 @@ impl AppState {
         if let Some(result) = self.cc_update.putting_back.as_ref().and_then(Job::take) {
             self.cc_update.putting_back = None;
             self.cc_put_back_done(result);
+            return true;
+        }
+        if let Some(answer) = self.cc_update.kept.as_ref().and_then(Job::take) {
+            self.cc_update.kept = None;
+            self.cc_kept(answer);
             return true;
         }
         match &self.cc_update.phase {
@@ -430,7 +464,7 @@ impl AppState {
             return self.cc_release(now);
         }
         if self.config.updates.base == answer.base {
-            self.cc_update.checked = answer.known;
+            self.cc_update.checked = answer.known.clone();
             self.cc_update.checked_base = answer.base.clone();
         }
         self.cc_update.checked_ms = answer.checked_ms;
@@ -439,27 +473,7 @@ impl AppState {
         self.cc_update.program = answer.program.clone();
         self.cc_update.stamp = answer.stamp.clone();
         // What concerns the program itself is said whatever the list came to.
-        let mut said = false;
-        if let Some(missing) = answer.missing {
-            self.cc_missing(missing);
-            said = true;
-        }
-        if let Some((why, tell)) = &answer.unreadable {
-            if *tell {
-                self.cc_notice(
-                    Notice::Warn,
-                    "Claude Code does not answer",
-                    format!(
-                        "Claude Code's version could not be read ({why}); nothing was changed. If Claude Code \
-                         does not start, reinstall it: {}, run {}. This is said once.",
-                        install::IN_SHELL,
-                        install::REINSTALL
-                    ),
-                );
-            }
-            self.cc_update.outcome = Some("Not updated: its version could not be read.".to_owned());
-            said = true;
-        }
+        let said = self.cc_program_notices(&answer);
         let installed = match answer.installed {
             Ok(v) => v,
             Err(_) if said => return self.cc_release(now),
@@ -501,6 +515,69 @@ impl AppState {
             return self.cc_busy(&version, &installed, &answer.busy, now);
         }
         self.cc_install(version, installed, answer.base, now);
+    }
+
+    /// What concerns the program itself, whatever the list came to: missing, or its version not
+    /// read. True when one was found (said now, or before).
+    fn cc_program_notices(&mut self, answer: &lookup::Answer) -> bool {
+        let mut said = false;
+        if let Some(missing) = &answer.missing {
+            self.cc_missing(missing.clone());
+            said = true;
+        }
+        if let Some((why, tell)) = &answer.unreadable {
+            if *tell {
+                self.cc_notice(
+                    Notice::Warn,
+                    "Claude Code does not answer",
+                    format!(
+                        "Claude Code's version could not be read ({why}); nothing was changed. If Claude Code \
+                         does not start, reinstall it: {}, run {}. This is said once.",
+                        install::IN_SHELL,
+                        install::REINSTALL
+                    ),
+                );
+            }
+            self.cc_update.outcome = Some("Not updated: its version could not be read.".to_owned());
+            said = true;
+        }
+        said
+    }
+
+    /// The read-only lookup (the start-up update off) ended: what it found is kept for
+    /// Settings, the tabs' tips and JSON mode, and a version the check has not passed is said
+    /// once. Nothing is installed, and a failure to read the list is said in Settings only.
+    fn cc_kept(&mut self, answer: lookup::Answer) {
+        if self.config.updates.base == answer.base {
+            self.cc_update.checked = answer.known.clone();
+            self.cc_update.checked_base = answer.base.clone();
+        }
+        self.cc_update.checked_ms = answer.checked_ms;
+        self.cc_update.looked_up = answer.looked_up;
+        self.cc_update.installed = answer.installed.as_ref().ok().cloned();
+        self.cc_update.program = answer.program.clone();
+        self.cc_update.stamp = answer.stamp.clone();
+        if self.cc_program_notices(&answer) {
+            return;
+        }
+        match &answer.installed {
+            Ok(v) => {
+                let passed = self.cc_update.checked.passed.contains(v);
+                self.cc_update.outcome = Some(match &answer.passed {
+                    _ if passed => format!("Kept {v}, a version the check passed; not updated at the start."),
+                    Ok(_) => format!("Kept {v}, not checked with this Switch; not updated at the start."),
+                    Err(why) => format!("Kept {v}, not updated at the start; the checked versions: {why}."),
+                });
+                let v = v.clone();
+                self.cc_say_unchecked(&v);
+            }
+            Err(why) if why == lookup::NOT_FOUND => {
+                self.cc_update.outcome = Some("Claude Code was not found.".to_owned());
+                self.cc_not_found_notice();
+            }
+            Err(_) => self.cc_update.outcome = Some("Its version could not be read.".to_owned()),
+        }
+        self.cc_warn_newer();
     }
 
     /// The native program is missing: said with what can be put back (a button), or only how to
@@ -684,6 +761,11 @@ impl AppState {
     fn cc_not_found(&mut self, now: Instant) {
         self.cc_update.phase = Phase::Idle;
         self.cc_update.outcome = Some("Claude Code was not found.".to_owned());
+        self.cc_not_found_notice();
+        self.cc_release(now);
+    }
+
+    fn cc_not_found_notice(&mut self) {
         self.cc_notice_with(
             Notice::Warn,
             "Claude Code was not found",
@@ -697,7 +779,6 @@ impl AppState {
             },
             Some((COPY_INSTALL, "Copy the install line".to_owned())),
         );
-        self.cc_release(now);
     }
 
     /// The Copy button of the "not found" notice.

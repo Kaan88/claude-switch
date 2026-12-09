@@ -8,8 +8,11 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use super::{delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id, waiting_notice};
-use crate::transcript::{LineKind, blocks, chat, flag, incoming, message_line_with_meta, tool_use};
+use super::{
+    agent_end_status, delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id,
+    waiting_notice,
+};
+use crate::transcript::{AgentEnd, LineKind, blocks, chat, flag, incoming, message_line_with_meta, tool_use};
 
 /// The most calls and launches kept: an agent's own file can be long.
 const KEEP: usize = 512;
@@ -18,6 +21,8 @@ enum Call {
     /// A call that may start background work; whether it asked to run there.
     Launch {
         asked: bool,
+        /// The name an agent was launched with, which a SendMessage may address it by.
+        name: Option<String>,
     },
     Monitor,
     Stop(String),
@@ -27,6 +32,12 @@ enum Call {
 pub(in crate::transcript) struct Sidechain {
     calls: HashMap<String, Call>,
     open: BTreeSet<String>,
+    /// What the newest notice in this file says of each task it names: an end, or `None` for
+    /// "is waiting on its own background work". An agent that launched another gets that one's
+    /// notices here, not in the session (an agent's end can be read nowhere else).
+    notes: HashMap<String, Option<AgentEnd>>,
+    /// The agents this file launched by name, to their ids.
+    names: HashMap<String, String>,
 }
 
 impl Sidechain {
@@ -35,12 +46,45 @@ impl Sidechain {
         !self.open.is_empty()
     }
 
+    /// Every task this file's newest notice says ended.
+    pub(in crate::transcript) fn agent_ends(&self) -> impl Iterator<Item = (&str, AgentEnd)> {
+        self.notes.iter().filter_map(|(id, end)| Some((id.as_str(), (*end)?)))
+    }
+
+    fn note(&mut self, id: &str, end: Option<AgentEnd>) {
+        if !valid_id(id) {
+            return;
+        }
+        if self.notes.len() >= KEEP && !self.notes.contains_key(id) {
+            self.notes.clear();
+        }
+        self.notes.insert(id.into(), end);
+    }
+
+    /// A SendMessage to an agent, by its id or the name this file launched it with: an end the
+    /// file noted for it no longer holds, as the session's own notices do not after one (the
+    /// message revives it). Its own file says whether it runs or waits until its next notice.
+    fn sent(&mut self, to: &str) {
+        let id = self.names.get(to).cloned().unwrap_or_else(|| to.to_owned());
+        if self.notes.get(&id).is_some_and(Option::is_some) {
+            self.notes.remove(&id);
+        }
+    }
+
     pub(in crate::transcript) fn line(&mut self, bytes: &[u8]) {
         let Some((kind, value)) = message_line_with_meta(bytes) else { return };
         if self.notifications(kind, &value) {
             return;
         }
         if kind == LineKind::System && value["subtype"] == "task_notification" {
+            let task = value["task_id"].as_str().or(value["taskId"].as_str());
+            if let Some(id) = task {
+                if waiting_notice(value["summary"].as_str(), value["note"].as_str()) {
+                    self.note(id, None);
+                } else if let Some(end) = value["status"].as_str().and_then(agent_end_status) {
+                    self.note(id, Some(end));
+                }
+            }
             if !waiting_notice(value["summary"].as_str(), value["note"].as_str())
                 && value["status"].as_str().and_then(|s| status(s, None)).is_some()
                 && let Some(id) = value["task_id"].as_str().or(value["taskId"].as_str())
@@ -57,11 +101,16 @@ impl Sidechain {
             LineKind::Assistant => {
                 for (id, name, input) in blocks(content).filter_map(tool_use) {
                     let call = match name {
-                        "Bash" | "PowerShell" | "Agent" | "Task" => {
-                            Call::Launch { asked: input["run_in_background"] == true }
+                        "Bash" | "PowerShell" | "Agent" | "Task" => Call::Launch {
+                            asked: input["run_in_background"] == true,
+                            name: input["name"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned),
+                        },
+                        "SendMessage" => {
+                            self.sent(input["to"].as_str().or(input["recipient"].as_str()).unwrap_or_default());
+                            continue;
                         }
                         "Monitor" => Call::Monitor,
-                        "Workflow" => Call::Launch { asked: true },
+                        "Workflow" => Call::Launch { asked: true, name: None },
                         "TaskStop" | "KillShell" => {
                             match input["task_id"].as_str().or(input["shell_id"].as_str()).filter(|id| valid_id(id)) {
                                 Some(task) => Call::Stop(task.into()),
@@ -120,7 +169,15 @@ impl Sidechain {
     fn notified(&mut self, payload: &str) {
         let head = delivery_header(payload);
         if waiting_notice(incoming::field(head, "summary"), incoming::field(head, "note")) {
+            if let Some(id) = incoming::field(head, "task-id") {
+                self.note(id, None);
+            }
             return;
+        }
+        if let Some((id, end)) =
+            incoming::field(head, "task-id").zip(incoming::field(head, "status").and_then(agent_end_status))
+        {
+            self.note(id, Some(end));
         }
         if let Some((id, _)) =
             incoming::field(head, "task-id").zip(incoming::field(head, "status").and_then(|s| status(s, None)))
@@ -137,7 +194,7 @@ impl Sidechain {
             Call::Monitor => {
                 chat::result_text(content).find_map(|text| monitor_start(text, structured)).map(|(id, _)| id.to_owned())
             }
-            Call::Launch { asked } => {
+            Call::Launch { asked, .. } => {
                 start(content, structured).filter(|start| start.sure || *asked).map(|start| start.id).or_else(|| {
                     if structured["status"] != "async_launched" {
                         return None;
@@ -158,6 +215,12 @@ impl Sidechain {
             }
         };
         if let Some(id) = launched.filter(|id| valid_id(id)) {
+            if let Call::Launch { name: Some(name), .. } = call {
+                if self.names.len() >= KEEP {
+                    self.names.clear();
+                }
+                self.names.insert(name.clone(), id.clone());
+            }
             if self.open.len() >= KEEP {
                 self.open.clear();
             }
@@ -254,6 +317,32 @@ mod tests {
             "message":{"content":[{"type":"tool_result","tool_use_id":"k","content":"Successfully stopped task: sh1"}]}}),
         );
         assert_eq!(side.open.iter().map(String::as_str).collect::<Vec<_>>(), ["ag1", "wf1"]);
+    }
+
+    /// A SendMessage after an agent's end notice revives it: the end no longer holds, by id or by
+    /// the name it was launched with, until a newer notice ends it again.
+    #[test]
+    fn a_send_message_after_an_agents_end_takes_the_end_back() {
+        let ended = |id: &str| {
+            json!({"type":"user","message":{"content":format!(
+                "<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>")}})
+        };
+        let ends = |side: &Sidechain| side.agent_ends().map(|(id, _)| id.to_owned()).collect::<Vec<_>>();
+        let mut side = Sidechain::default();
+        feed(&mut side, call("a", "Agent", json!({"run_in_background":true,"name":"helper"})));
+        feed(
+            &mut side,
+            json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":"ag1"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"launched"}]}}),
+        );
+        feed(&mut side, ended("ag1"));
+        feed(&mut side, ended("ag2"));
+        assert_eq!(ends(&side).len(), 2);
+        feed(&mut side, call("s1", "SendMessage", json!({"to":"helper","message":"one more"})));
+        feed(&mut side, call("s2", "SendMessage", json!({"to":"ag2","message":"and you"})));
+        assert!(ends(&side).is_empty(), "both revived");
+        feed(&mut side, ended("ag1"));
+        assert_eq!(ends(&side), ["ag1"], "a newer notice ends it again");
     }
 
     #[test]

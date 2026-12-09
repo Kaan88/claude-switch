@@ -169,9 +169,13 @@ impl List {
         self.with_bar(|bar, vp, bars| bar.press(vp, bars, x, y, now).over)
     }
 
-    /// The pointer moved; true while the bar holds a press (the thumb follows the pointer).
+    /// The pointer moved; true while the bar holds a press (the thumb follows the pointer), or
+    /// when the pointer came onto the bar or left it (it widens while hovered).
     pub fn scroll_drag(&mut self, x: f32, y: f32) -> bool {
-        self.with_bar(|bar, vp, bars| bar.pointer_move(vp, bars, x, y).over && bar.held().is_some())
+        self.with_bar(|bar, vp, bars| {
+            let out = bar.pointer_move(vp, bars, x, y);
+            out.over && bar.held().is_some() || out.changed
+        })
     }
 
     /// The button went up; true when the bar held the press.
@@ -246,7 +250,7 @@ impl List {
         }
         p.restore(old);
         if let Some((track, thumb)) = self.track {
-            draw_scrollbar(p, &pal, track, thumb, self.bar.dragging().is_some());
+            draw_scrollbar(p, &pal, track, thumb, self.bar.active().0);
         }
     }
 }

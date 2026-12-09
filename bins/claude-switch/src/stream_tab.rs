@@ -771,8 +771,14 @@ impl AppState {
             && tab.memory.asleep().is_none()
             && tab.stream.as_ref().is_some_and(|st| st.link.has_news())
         {
-            let result =
-                crate::view::chat::stream::drain(tab, now, shown, shown && self.window_focused, &self.cc_update);
+            let result = crate::view::chat::stream::drain(
+                tab,
+                now,
+                shown,
+                shown && self.window_focused,
+                &self.cc_update,
+                !self.config.updates.claude_code,
+            );
             if result.record_rename(&mut self.marks) {
                 self.save_handover_rename();
             }
@@ -1076,7 +1082,14 @@ impl AppState {
             }
             st.next_check = Some(now + Duration::from_secs(1));
             let shown = Some(tab.id) == active;
-            let result = crate::view::chat::stream::drain(tab, now, shown, attended && shown, &self.cc_update);
+            let result = crate::view::chat::stream::drain(
+                tab,
+                now,
+                shown,
+                attended && shown,
+                &self.cc_update,
+                !self.config.updates.claude_code,
+            );
             // A switch waiting for background work after the turn: its end comes as news, so
             // the transcript is looked at less often (review, 2026-12-04).
             if let Some(st) = tab.stream.as_mut().filter(|st| st.switch_when_idle && st.session.at_rest()) {

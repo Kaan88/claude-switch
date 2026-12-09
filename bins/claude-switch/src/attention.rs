@@ -117,11 +117,14 @@ pub(crate) const OUTSIDE_READ_CHOICES: [&str; 4] = [
     "Yes, but ask again next time",
 ];
 
-/// A permission prompt's footer: "Esc to cancel" among its `·`-separated hints, first ("Esc to
-/// cancel · Tab to amend", up to 2.1.336) or last ("Tab to amend · ctrl+x r to report unwanted
-/// prompt · Esc to cancel", 2.1.340).
+/// A permission prompt's footer: "Esc to cancel" first ("Esc to cancel · Tab to amend", up to
+/// 2.1.336), or "Tab to amend" first and "Esc to cancel" last ("Tab to amend · ctrl+x r to report
+/// unwanted prompt · Esc to cancel", 2.1.340). Only "Esc to cancel" last is not enough: a
+/// question's footer ends with it too ("Enter to select · ↑/↓ to navigate · Esc to cancel").
 pub(crate) fn prompt_footer(text: &str) -> bool {
-    text.trim_start().starts_with("Esc to cancel") || text.split('·').any(|hint| hint.trim() == "Esc to cancel")
+    let hints: Vec<&str> = text.split('·').map(str::trim).collect();
+    hints.first().is_some_and(|first| first.starts_with("Esc to cancel"))
+        || hints.len() >= 2 && hints[0] == "Tab to amend" && hints.last() == Some(&"Esc to cancel")
 }
 
 pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {

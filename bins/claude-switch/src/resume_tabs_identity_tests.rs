@@ -33,6 +33,7 @@ fn sleeping_tab(app: &mut AppState, cli: &Path, cwd: &Path) -> (u64, u32) {
         cwd: cwd.to_owned(),
         started: std::time::UNIX_EPOCH,
         verified: Default::default(),
+        beside: None,
     };
     let pane = app.new_session_pane(source, cwd.to_owned());
     let t = app.tabs.get_mut(tab).unwrap();

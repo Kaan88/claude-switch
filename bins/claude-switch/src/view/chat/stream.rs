@@ -161,7 +161,15 @@ impl Drained {
 }
 
 /// What a stream tab's process wrote since the last call, and what it means for Chat.
-pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, updates: &CcUpdate) -> Drained {
+/// `keep`: the start-up update is off in the settings as they are now (JSON mode is not refused).
+pub(crate) fn drain(
+    tab: &mut Tab,
+    now: Instant,
+    shown: bool,
+    attended: bool,
+    updates: &CcUpdate,
+    keep: bool,
+) -> Drained {
     let Tab { stream, pane, attention, term, session, resume_id, program_title, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return Drained::default() };
     pane.chat.commands.json_tab();
@@ -197,7 +205,7 @@ pub(crate) fn drain(tab: &mut Tab, now: Instant, shown: bool, attended: bool, up
         changed = true;
         match event {
             Event::Ready { version } => {
-                pane.chat.json_refusal = updates.json_refusal(version.as_deref());
+                pane.chat.json_refusal = updates.json_refusal(version.as_deref(), keep);
                 if pane.chat.json_refusal.is_some() {
                     // Nothing typed while starting goes to an unrecorded version: back in the box.
                     let held = st.session.take_held();

@@ -1,5 +1,6 @@
-//! The session list's scrollbar under the mouse: the thumb is held where it was taken, the track
-//! pages once and again while held (toolkit `scroll::BarPointer`, as the folder list's).
+//! The session list's scrollbar under the mouse: it widens while the pointer is over it, the thumb
+//! is held where it was taken, the track pages once and again while held (toolkit
+//! `scroll::BarPointer`, as the folder list's).
 
 use mdshared_ui::scroll::{BarPointer, Bars};
 use mdshared_ui::viewport::Viewport;
@@ -31,6 +32,24 @@ impl AppState {
         self.list_bar.held()?;
         let _ = self.with_list_bar(|bar, vp, bars| bar.pointer_move(vp, bars, x, y));
         Some(true)
+    }
+
+    /// The pointer moved with nothing held: the bar widens while the pointer is over it, as the
+    /// other scrollbars do. `front` is false while something is over the list (a dialog, a menu):
+    /// the bar is then not hovered. True when that changed (draw again).
+    pub(crate) fn list_bar_hover(&mut self, x: f32, y: f32, front: bool) -> bool {
+        if self.list_bar.held().is_some() {
+            return false;
+        }
+        if !front {
+            return self.list_bar.leave();
+        }
+        self.with_list_bar(|bar, vp, bars| bar.pointer_move(vp, bars, x, y).changed)
+    }
+
+    /// Whether to draw the bar wide: hovered or held.
+    pub(crate) fn list_bar_active(&self) -> bool {
+        self.list_bar.active().0
     }
 
     /// The button went up; true when the bar held the press.
@@ -76,5 +95,33 @@ mod tests {
         assert!(st.list_bar_press(x, track.bottom() - 1.0, Instant::now()));
         assert!(st.sections.scroll > 0.0);
         assert!(!st.list_bar_press(track.x - 20.0, 10.0, Instant::now()));
+    }
+
+    #[test]
+    fn the_bar_widens_while_the_pointer_is_over_it_not_only_while_pressed() {
+        let mut st = app();
+        let (track, thumb) = st.list_scroll_track.unwrap();
+        assert!(!st.list_bar_active());
+        // Onto the thumb, then the track: wide, drawn again once.
+        assert!(st.list_bar_hover(track.cx(), thumb.cy(), true));
+        assert!(st.list_bar_active());
+        assert!(!st.list_bar_hover(track.cx(), track.bottom() - 1.0, true), "still on the bar");
+        assert!(st.list_bar_active());
+        assert_eq!(st.sections.scroll, 0.0, "hovering scrolls nothing");
+        // Off the bar, onto the rows: thin again.
+        assert!(st.list_bar_hover(track.x - 20.0, thumb.cy(), true));
+        assert!(!st.list_bar_active());
+        // A dialog or menu over the list takes the hover away.
+        assert!(st.list_bar_hover(track.cx(), thumb.cy(), true));
+        assert!(st.list_bar_hover(track.cx(), thumb.cy(), false));
+        assert!(!st.list_bar_active());
+        // While the thumb is held the drag decides; the window losing the pointer ends the hover.
+        assert!(st.list_bar_hover(track.cx(), thumb.cy(), true));
+        assert!(st.list_bar_press(track.cx(), thumb.cy(), Instant::now()));
+        assert!(!st.list_bar_hover(track.x - 20.0, thumb.cy(), true));
+        assert!(st.list_bar_active(), "held");
+        assert!(st.list_bar_release(track.x - 20.0, thumb.cy()));
+        st.list_bar_hover(track.cx(), thumb.cy(), true);
+        assert!(st.list_bar.leave() && !st.list_bar_active());
     }
 }

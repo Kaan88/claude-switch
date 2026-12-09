@@ -1,5 +1,6 @@
 //! Settings › Claude Code › Updates: Claude Code updated at Switch's start to checked versions
-//! (`crate::cc_update`), and the one base address it is looked up at.
+//! (`crate::cc_update`), or with that off the installed one as it is, and the one base address it
+//! is looked up at.
 use super::{AppState, Dialog, Row};
 use claude_switch_core::config::{DEFAULT_UPDATE_BASE, check_base};
 use claude_switch_core::settings_sync::updater;
@@ -51,7 +52,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     rows.extend([
         Row::header("Claude Code at startup"),
         Row::toggle(SET_AT_START, "Update Claude Code to the newest tested version", st.config.updates.claude_code)
-            .help("Tested with this Switch version. Done before the tabs open; never a downgrade."),
+            .help(if st.config.updates.claude_code {
+                "Tested with this Switch version. Done before the tabs open; never a downgrade."
+            } else {
+                "Your installed version; an unchecked one is warned about, never blocked."
+            }),
         found,
         Row::header("Where updates are looked up"),
         Row::text(SET_BASE, "Address", base)
@@ -72,7 +77,12 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let off = state.as_ref().is_some_and(|s| s.all_off());
     rows.push(Row::toggle(SET_UPDATER_OFF, "Claude Code updates off", off).help(help));
     let tabs = st.cc_tab_versions_line().unwrap_or_else(|| "No Claude tab read yet".to_owned());
-    rows.push(Row::choice(TABS, "Open tabs run", &[tabs.as_str()], 0).help("A newer one than checked is said once."));
+    let said = if st.config.updates.claude_code {
+        "A newer one than checked is said once."
+    } else {
+        "One not checked is said once."
+    };
+    rows.push(Row::choice(TABS, "Open tabs run", &[tabs.as_str()], 0).help(said));
     rows
 }
 
@@ -122,6 +132,8 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (CHECK_APP, None) => st.switch_update_action(std::time::Instant::now()),
         (SET_AT_START, Some(Value::Bool(on))) => {
             st.config.updates.claude_code = on;
+            // JSON mode follows at once; the start-up update from the next start.
+            st.cc_follow_base();
             st.save_config();
         }
         (SET_UPDATER_OFF, Some(Value::Bool(off))) => set_updater(st, off),
@@ -181,6 +193,10 @@ mod tests {
         assert_eq!(st.config.updates.base, DEFAULT_UPDATE_BASE);
         apply(&mut st, SET_AT_START, Some(Value::Bool(false)));
         assert!(!st.config.updates.claude_code);
+        assert!(st.cc_json_refusal(Some("0.0.1")).is_none(), "JSON mode follows the switch at once");
+        apply(&mut st, SET_AT_START, Some(Value::Bool(true)));
+        assert!(st.config.updates.claude_code && st.cc_json_refusal(Some("0.0.1")).is_some());
+        apply(&mut st, SET_AT_START, Some(Value::Bool(false)));
         assert!(st.config.updates.app);
         apply(&mut st, SET_APP_AT_START, Some(Value::Bool(false)));
         assert!(!st.config.updates.app);

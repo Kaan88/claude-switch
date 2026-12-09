@@ -24,7 +24,7 @@ Works as is (crates/core): session scan, transcript parsing, search, grouping, n
 | Single instance | (none) | Nothing of its own: Switch never used `single_mutex`; several windows are allowed on Windows too, and the handover pipe picks the window that restores tabs. Until the Unix pipe (P1, `claude/linux-p1-handover-pipe-6b50a1`) is merged, every Linux window takes that part, so two windows both reopen the saved tabs | — |
 | Mica/Acrylic | windowlook/ | Plain: the toolkit draws no backdrop off Windows, and Settings hides the Backdrop and terminal opacity rows; KDE blur is the toolkit's ROADMAP row CS21 (branch `docs/roadmap-kde-blur`, after W1b) | S |
 | Preview | view/preview.rs | Nothing to port: the Markdown preview is drawn by `mdview-render`, no WebView2 (`mdview-preview` only gives a size constant) | — |
-| Installer, self-update | installer/*.iss, switch_update.rs | AUR PKGBUILD or AppImage; updater off | M |
+| Installer, self-update | installer/*.iss, switch_update.rs | AppImage (`tools/package-appimage.sh`), which updates itself through the toolkit (`mdshared_app::updater`, `appimage`): the running `$APPIMAGE` is replaced with the release's `claude-switch-x86_64.AppImage`; an AppImage in a folder this account cannot write to, or one the toolkit cannot verify, says why instead, and a bare binary is not updated. Not yet tried from one real release to the next (TODO) | M |
 | Claude Desktop | launch/desktop.rs | off (no official Linux build) | S |
 | Release scripts | tools/*.ps1 | bash | M |
 

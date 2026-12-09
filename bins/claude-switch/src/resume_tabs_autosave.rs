@@ -288,6 +288,8 @@ impl AppState {
             let roots = roots.clone();
             let _ = std::thread::Builder::new().name("temp-sweep".into()).spawn(move || {
                 claude_switch_core::sweep_app_temp(&roots, claude_switch_core::STALE_TEMP);
+                // A folder made by an earlier version took the umask's mode: the owner's alone.
+                claude_switch_core::private_app_folder(&roots);
                 // Old `.claude.json` backups were kept whole (review F38): scrub them once.
                 claude_switch_core::cc_config::scrub_old_backups(&roots);
             });

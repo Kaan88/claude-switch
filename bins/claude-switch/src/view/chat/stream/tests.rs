@@ -31,7 +31,8 @@ fn drain(app: &mut AppState) {
 }
 
 fn drain_at(app: &mut AppState, now: Instant) {
-    let _ = super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
+    let _ =
+        super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update, !app.config.updates.claude_code);
 }
 
 /// The id of the initialize request the session wrote.
@@ -404,7 +405,7 @@ fn a_waiting_json_tab_sends_one_timed_check() {
     app.goal_tick(now + Duration::from_secs(61), true);
     assert!(says(&fake).is_empty());
     let goal = app.tabs.get(id).unwrap().goal.as_ref().unwrap();
-    assert_eq!((goal.nudges, goal.total), (0, 2));
+    assert_eq!((goal.nudges, goal.total), (0, 1));
 }
 
 #[test]

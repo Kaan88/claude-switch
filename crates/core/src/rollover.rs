@@ -156,9 +156,9 @@ pub const NOTE_HEADING: &str = "## The previous session's own handover note (unv
 pub const CLOSING: &str = "This is an automatic handover: the same work goes on in a fresh session. Check the state first \
      (git status, re-read the files the note names), then continue with the note's next step.";
 
-const JOBS: &str = "List each running background job, its purpose and its task or job ID. For MCP workers jobs, \
-    tell the next session it can fetch the result with the workers result tool by job ID. \
-    Once you have given the note, a later job report does not need another copy.";
+const JOBS: &str = "List each running background job, its purpose and its task or job ID. For each MCP workers \
+    job still running, next to its job ID tell the next session it can fetch its result with `result` and steer it \
+    with `message`. Once you have given the note, a later job report does not need another copy.";
 
 fn readiness(new_tab: bool) -> &'static str {
     if new_tab {
@@ -645,7 +645,10 @@ mod tests {
             assert_eq!(reply["reason"], ask(50, new_tab));
             for text in [rule(new_tab), ask(50, new_tab)] {
                 assert!(text.contains("each running background job, its purpose and its task or job ID"));
-                assert!(text.contains("workers result tool by job ID"));
+                assert!(
+                    text.contains("job ID tell the next session it can fetch its result with `result` and steer it")
+                );
+                assert!(text.contains("steer it with `message`"));
                 assert_eq!(text.contains("even if they are still running"), !new_tab);
                 assert_eq!(text.contains("Wait until background work you started has finished"), new_tab);
             }

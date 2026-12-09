@@ -970,14 +970,16 @@ fn form_question(screen: &Screen, questions: &[Question], at: usize) -> Option<F
     // Up to Claude Code 2.1.339 "Chat about this" is the last entry; a single choice whose options
     // have previews then has no "Type something" row, and "Chat about this" follows the options.
     // From 2.1.340 there is no "Chat about this", and "Type something else" always follows.
-    let has_chat = menu.entries.last().is_some_and(|e| e.text.starts_with(screens::CHAT_ABOUT));
-    let bare = has_chat && !multi && menu.entries.len() == n + 1;
-    (menu.entries.len() == n + 1 + usize::from(has_chat) || bare).then_some(())?;
+    // Only the 2.1.340 tab row ("Ask Fruits ✔ Size Submit") goes without "Chat about this": under
+    // it a last row starting with those words is text typed into "Type something else".
     let above = menu.above_box(FORM_ROWS);
     let (tabs, asks) = above.split_first()?;
+    let ask_tabs = screens::ask_tab_row(tabs);
+    let has_chat = !ask_tabs && menu.entries.last().is_some_and(|e| e.text.starts_with(screens::CHAT_ABOUT));
+    let bare = has_chat && !multi && menu.entries.len() == n + 1 && menu.entries[n].text == screens::CHAT_ABOUT;
+    (menu.entries.len() == n + 1 + usize::from(has_chat) || bare).then_some(())?;
     (screens::tab_bar(tabs) && squash(&asks.join(" ")) == squash(&question.question)).then_some(())?;
-    // Only the 2.1.340 tab row ("Ask Fruits ✔ Size Submit") goes without "Chat about this".
-    (has_chat || screens::ask_tab_row(tabs)).then_some(())?;
+    (has_chat || ask_tabs).then_some(())?;
     let tabs = squash(tabs);
     let mut from = 0;
     for header in questions.iter().map(|q| squash(&q.header)).filter(|h| !h.is_empty()) {

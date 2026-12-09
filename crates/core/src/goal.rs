@@ -24,16 +24,19 @@ pub const DEFAULT_NUDGES: u8 = 5;
 pub const MAX_NUDGES: u8 = 50;
 /// How long the CLI's input may rest idle with no turn end on record before the goal pauses.
 pub const RECORD_WAIT: Duration = Duration::from_secs(60);
+/// How long a MET status waits for the screen to settle before it is taken all the same: a Stop
+/// hook that runs longer than [`RECORD_WAIT`] (a test suite) may still send Claude back to work.
+/// BLOCKED and WAITING are taken after [`RECORD_WAIT`].
+pub const MET_SETTLE_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Reminders in all since the goal was set or resumed, as a multiple of the limit in a row: a
 /// handover starts the count in a row again, so without this a goal that is never met would be
 /// handed on for ever.
 pub const TOTAL_FACTOR: u16 = 3;
-/// Background nudges answered WAITING while the work they named still ran, given back to the
-/// count in all as well as to the count in a row (owner, 2026-12-04: a goal of long worker runs
-/// paused at "15 in all" though every nudge was answered). Past this many the count in all goes
-/// on again, so a goal whose work never ends still pauses: with nudges at least 20 minutes apart
-/// this is hours of waiting.
-pub const HELD_NUDGES: u16 = 24;
+/// A reminder taken back off a clear input (a card, an agent's view or new work came between its
+/// paste and its Enter) goes again after this long; after [`WITHDRAWN_MAX`] in a row with none
+/// entered the goal pauses, as the reminder cannot be sent.
+pub const WITHDRAWN_WAIT: Duration = Duration::from_secs(15);
+pub const WITHDRAWN_MAX: u8 = 5;
 
 const NUDGE_HEAD: &str = "Continue toward the goal: ";
 /// The status protocol, as the reminder and the handover's goal section state it. One line: the
@@ -247,18 +250,11 @@ pub enum Paused {
     Exited,
     /// A reminder was typed but could not be entered.
     Failed,
-    /// No eligible turn end was recorded while the input rested idle.
-    Lost,
-    /// The reminder's turn fell out of the bounded transcript history before it was verified.
-    History,
     /// A Stop hook stopped Claude (`continue: false`), with its stop reason: the hook ended the
     /// work, so no reminder sends Claude back to it.
     HookStopped(String),
-    /// A turn ended with a status, but the screen never settled so it could be taken; with why.
-    Unsettled(&'static str),
     /// The limit of reminders in all, across handovers, was reached.
     Total,
-    StillWaiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -344,13 +340,15 @@ pub struct Goal {
     mcp_from: u64,
     /// Since when the input has rested idle without an eligible turn end.
     lost: Option<Instant>,
-    /// Since when a status has waited for the screen to settle.
-    unsettled: Option<Instant>,
-    /// The last reminder was absorbed by Claude Code as a queued message into another turn and
-    /// sent again once instead of pausing as lost; cleared when a reminder's own turn is seen.
-    requeued: bool,
-    /// Background nudges given back to `total` (see [`HELD_NUDGES`]).
-    held: u16,
+    /// Since when the status of the turn that ended at this offset has waited for the screen to
+    /// settle. A wait for another turn's status starts afresh.
+    unsettled: Option<(u64, Instant)>,
+    /// When a reminder was last asked for: one whose turn fell out of the history kept goes again
+    /// no sooner than [`RECORD_WAIT`] after it.
+    last_send: Option<Instant>,
+    /// Reminders taken back off a clear input in a row, and when the next may go.
+    withdrawn: u8,
+    retry_at: Option<Instant>,
     /// The transcript generation `floor`, `sent` and the other offsets were measured in; `None`
     /// until the first look. A rewritten transcript (a new generation) makes them meaningless.
     generation: Option<u64>,
@@ -392,6 +390,9 @@ pub struct Facts<'a> {
     /// A Stop hook stopped Claude at the end of the turn read now (after the goal's start): its
     /// stop reason.
     pub hook_stop: Option<String>,
+    /// Claude Code recorded the user's Esc ("[Request interrupted by user]") in the turn read
+    /// now, after the goal's last reminder (or its start): the user took the turn over.
+    pub interrupted: bool,
     /// The newest prompt of the main session at or past [`Goal::judged_from`] that the user sent
     /// (not a reminder, not a slash command).
     pub user_prompt: Option<u64>,
@@ -422,9 +423,6 @@ pub struct Facts<'a> {
     /// reminder's offset (it must be [`nudge_prompt`](Self::nudge_prompt)), its turn's end, and
     /// that turn's status, read from its final text under the same rules as `signal`.
     pub earlier_signal: Option<(u64, u64, Signal)>,
-    /// The newest reminder for this goal's current text that Claude Code recorded as a queued
-    /// message (handed to a running turn, so it started none of its own).
-    pub queued_nudge: Option<u64>,
     pub reminder_end: Option<u64>,
     pub reminder_history_unknown: bool,
     /// A background shell of the session is still running.
@@ -463,6 +461,9 @@ const WAIT_BACKGROUND: &str = "waiting for background work to report";
 const WAIT_MCP: &str = "waiting for background tasks to report";
 const WAIT_RECORD: &str = "waiting for a turn end on record";
 const WAIT_SETTLE: &str = "waiting for the turn to settle";
+const WAIT_UNREAD: &str = "waiting for the latest transcript records";
+const WAIT_RETRY: &str = "the reminder was taken back; sending it again shortly";
+const WAIT_HANDOVER_MESSAGE: &str = "waiting for the handover's first message";
 
 impl Goal {
     /// A goal set now, where the transcript ends at `end`. MCP tasks recorded at or past
@@ -491,8 +492,9 @@ impl Goal {
             mcp_from: mcp_from.min(end),
             lost: None,
             unsettled: None,
-            requeued: false,
-            held: 0,
+            last_send: None,
+            withdrawn: 0,
+            retry_at: None,
             generation: None,
         })
     }
@@ -536,8 +538,9 @@ impl Goal {
             mcp_from: 0,
             lost: None,
             unsettled: None,
-            requeued: false,
-            held: self.held,
+            last_send: None,
+            withdrawn: 0,
+            retry_at: None,
             generation: None,
         })
     }
@@ -607,14 +610,14 @@ impl Goal {
         self.status = Status::Active;
         self.nudges = 0;
         self.total = 0;
-        self.held = 0;
+        self.withdrawn = 0;
+        self.retry_at = None;
         self.hold = None;
         self.floor = Some(end);
         self.sent = None;
         self.reply = None;
         self.lost = None;
         self.unsettled = None;
-        self.requeued = false;
     }
 
     /// The offsets this goal holds (where it was set, edited or resumed) were measured in the
@@ -660,15 +663,17 @@ impl Goal {
         let background = self.background_due.take().is_some();
         if background {
             // A background nudge (`check_prompt` holds its words), also one that goes while
-            // Claude said WAITING: it counts in the streak, and the next one for the same work
-            // waits twice as long.
+            // Claude said WAITING: the next one for the same work waits twice as long. It counts
+            // in neither limit: work that still runs is no reminder nobody heeded (owner,
+            // 2026-12-09: goals paused while agents and shells were still at work).
             self.status = Status::Active;
             self.waiting = None;
-            self.nudges = self.nudges.saturating_add(1);
             if let Some(backoff) = &mut self.backoff {
                 backoff.nudged();
             }
         } else if matches!(self.status, Status::Waiting(_)) {
+            // A timed check on what Claude said it waits for: as a background nudge, in neither
+            // limit; its own back-off spaces them.
             self.floor = Some(end);
             self.status = Status::Active;
             if let Some(waiting) = &mut self.waiting {
@@ -679,9 +684,11 @@ impl Goal {
             self.check_prompt = None;
             self.check_background = false;
             self.nudges = self.nudges.saturating_add(1);
+            self.total = self.total.saturating_add(1);
             self.backoff = None;
         }
-        self.total = self.total.saturating_add(1);
+        self.withdrawn = 0;
+        self.retry_at = None;
         self.exposed = true;
         self.told = true;
         self.sent = Some(end);
@@ -696,6 +703,22 @@ impl Goal {
         self.waiting = None;
         self.status = Status::Paused(Paused::Failed);
         self.hold = None;
+    }
+
+    /// The reminder was typed and taken back off a clear input before its Enter (a question, a
+    /// permission prompt, an agent's view or new background work came in between): nothing went,
+    /// so the goal goes on and sends it again after [`WITHDRAWN_WAIT`], once the gate allows.
+    /// Only after [`WITHDRAWN_MAX`] in a row does it pause as [`Paused::Failed`].
+    pub fn withdrawn(&mut self, now: Instant) {
+        if !self.active() {
+            return;
+        }
+        self.withdrawn = self.withdrawn.saturating_add(1);
+        if self.withdrawn >= WITHDRAWN_MAX {
+            self.failed();
+        } else {
+            self.retry_at = Some(now + WITHDRAWN_WAIT);
+        }
     }
 
     /// The exact reminder that can own a turn. A timed check names the wait and its two local times.
@@ -814,19 +837,8 @@ impl Goal {
             Status::Paused(Paused::Restored) => Some("not resumed since this session was opened".into()),
             Status::Paused(Paused::Exited) => Some("Claude Code exited".into()),
             Status::Paused(Paused::Failed) => Some("the reminder could not be sent".into()),
-            Status::Paused(Paused::Lost) if self.sent.is_some() => {
-                Some("the last reminder started no turn that ended".into())
-            }
-            Status::Paused(Paused::Lost) => Some("the last turn has no end on record".into()),
-            Status::Paused(Paused::History) => {
-                Some("the last reminder's turn could not be verified in recent history".into())
-            }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
-            Status::Paused(Paused::StillWaiting) => Some(format!("still waiting after {} reminders", waiting::LIMIT)),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
-            Status::Paused(Paused::Unsettled(why)) => {
-                Some(format!("the turn's status could not be read, the screen did not settle: {why}"))
-            }
         }
     }
 
@@ -835,7 +847,14 @@ impl Goal {
     /// then what holds a send back.
     pub fn step(&mut self, facts: &Facts<'_>, now: Instant) -> Step {
         let before = (self.status.clone(), self.hold, self.nudges, self.waiting_held());
-        let step = self.decide(facts, now);
+        let mut step = self.decide(facts, now);
+        if step == Step::Send && self.retry_at.is_some_and(|at| now < at) {
+            self.hold = Some(WAIT_RETRY);
+            step = Step::Wait;
+        }
+        if step == Step::Send {
+            self.last_send = Some(now);
+        }
         if !self.active() {
             self.waiting = None;
         }
@@ -856,12 +875,13 @@ impl Goal {
         match f.session {
             Some(session) if !session.eq_ignore_ascii_case(&self.session) => return Step::Gone,
             Some(_) if f.unread && self.active() => {
-                let why = "waiting for the latest transcript records";
-                self.hold = Some(why);
-                if now.saturating_duration_since(*self.unsettled.get_or_insert(now)) >= RECORD_WAIT {
-                    self.status = Status::Paused(Paused::Unsettled(why));
-                    self.hold = None;
-                }
+                // The records read so far may lack the turn's last word: hold, for as long as it
+                // takes. A large transcript is read in slices, and one a running turn or
+                // background shell keeps writing to is behind its file at many looks; neither is
+                // a reason to pause (owner, 2026-12-09: "1 shell running · Goal paused"). No
+                // other wait runs on meanwhile: the records read next decide afresh.
+                self.hold = Some(WAIT_UNREAD);
+                self.lost = None;
                 return Step::Wait;
             }
             Some(_) if f.loaded => {}
@@ -913,7 +933,6 @@ impl Goal {
             && prompt < end
         {
             self.reply = Some((f.generation, prompt, end));
-            self.requeued = false;
         }
         // The reminder's own turn ended with a status, but a delivery started another turn before
         // it was read: the same rules as for a turn that ended last (the reminder for this text,
@@ -949,11 +968,6 @@ impl Goal {
                         && f.idle
                         && f.hook_stop.is_none()
                     {
-                        if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
-                            self.status = Status::Paused(Paused::Total);
-                            self.hold = None;
-                            return Step::Wait;
-                        }
                         if let Some(hold) = f.hold {
                             self.hold = Some(hold);
                             return Step::Wait;
@@ -970,10 +984,6 @@ impl Goal {
                     waiting.held = f.hold.or(f.hook_stop.as_ref().map(|_| HELD_BY_HOOK)).filter(|_| due);
                 }
                 if due && f.hold.is_none() && f.hook_stop.is_none() {
-                    if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
-                        self.status = Status::Paused(Paused::Total);
-                        return Step::Wait;
-                    }
                     return Step::Send;
                 }
                 return Step::Wait;
@@ -997,48 +1007,45 @@ impl Goal {
             (None, None) if f.empty && self.floor.is_some() => Some(0),
             (None, _) => None,
         };
-        let Some(end) = ended else {
-            if self.floor.is_none() && !f.handover_started {
-                self.hold = Some("waiting for the handover's first message");
-                if f.idle {
-                    if now.saturating_duration_since(*self.lost.get_or_insert(now)) >= RECORD_WAIT {
-                        self.status = Status::Paused(Paused::Lost);
-                        self.hold = None;
-                    }
-                } else {
+        let end = match ended {
+            Some(end) => end,
+            None => {
+                // Missing or interrupted turn, before or after the first reminder, or the
+                // handover's first message not on record yet.
+                self.unsettled = None;
+                if f.interrupted {
+                    // The user pressed Esc in the terminal and cut the turn off: as Chat's Stop,
+                    // the user takes over and the goal pauses (DESIGN.md). Only a reminder lost
+                    // without an Esc goes again below.
+                    self.pause();
                     self.lost = None;
-                }
-                return Step::Wait;
-            }
-            // Missing or interrupted turn, before or after the first reminder.
-            if f.idle {
-                if self.sent.is_some() && f.reminder_history_unknown {
-                    self.status = Status::Paused(Paused::History);
                     return Step::Wait;
                 }
-                self.hold = Some(WAIT_RECORD);
-                let since = *self.lost.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RECORD_WAIT {
-                    // Claude Code took the reminder as a queued message into a turn something
-                    // else started, and that turn is over: it is sent again, once in a row, rather
-                    // than pausing. That turn gives no status (its prompt is not the reminder).
-                    let absorbed = self.sent.zip(f.queued_nudge).zip(f.ended).is_some_and(|((sent, queued), end)| {
-                        sent <= queued && queued < end && self.answers_from().is_some_and(|from| queued >= from)
-                    });
-                    if absorbed && !self.requeued {
-                        self.requeued = true;
-                        self.sent = None;
-                        self.lost = None;
-                        self.hold = None;
-                        return Step::Wait;
-                    }
-                    self.status = Status::Paused(Paused::Lost);
-                    self.hold = None;
+                let handover = self.floor.is_none() && !f.handover_started;
+                if !f.idle {
+                    // A turn runs: nothing to say.
+                    self.hold = handover.then_some(WAIT_HANDOVER_MESSAGE);
+                    self.lost = None;
+                    return Step::Wait;
                 }
-            } else {
-                self.lost = None;
+                self.hold = Some(if handover { WAIT_HANDOVER_MESSAGE } else { WAIT_RECORD });
+                // The input has rested idle a while with no turn end on record (the reminder was
+                // lost, Claude Code took it into a turn something else started, or its turn fell
+                // out of the history kept): no reason to stop the goal. It goes on as after a
+                // turn that ended without a status: the reminder goes again, in the count in a
+                // row, so the limit still bounds it. Through 0.1.20 this paused the goal. A turn out
+                // of the history kept needs no rest, but never goes within [`RECORD_WAIT`] of the
+                // last send: until the new reminder is on record the history still looks unknown.
+                let history = self.sent.is_some()
+                    && f.reminder_history_unknown
+                    && self.last_send.is_none_or(|at| now.saturating_duration_since(at) >= RECORD_WAIT);
+                let since = *self.lost.get_or_insert(now);
+                if !history && now.saturating_duration_since(since) < RECORD_WAIT {
+                    return Step::Wait;
+                }
+                self.sent = None;
+                f.transcript_end
             }
-            return Step::Wait;
         };
         self.lost = None;
         // The handover's first turn knows the status line (the handover told it); after that, only
@@ -1060,17 +1067,21 @@ impl Goal {
         if f.signal.is_some() && (own || handover_turn) && !f.settled {
             // A status from a turn that just ended: taken only once the screen has rested, so a
             // Stop hook still running (before it wrote anything) can go on first. The records
-            // are read again then. Not for ever: after a while the goal pauses and says why.
-            let why = f.unsettled.unwrap_or(WAIT_SETTLE);
-            let since = *self.unsettled.get_or_insert(now);
-            if now.saturating_duration_since(since) >= RECORD_WAIT {
-                self.status = Status::Paused(Paused::Unsettled(why));
-                self.hold = None;
-                self.unsettled = None;
-            } else {
-                self.hold = Some(why);
+            // are read again then. Not for ever: after a while it is taken all the same (owner,
+            // 2026-12-08: a goal answered MET paused instead, and none ever ended). MET waits
+            // longer: a Stop hook running a test suite may still send Claude back, and a met goal
+            // is forgotten. The status is read afresh at each look, so it is taken only if it
+            // still stands then.
+            let since = match self.unsettled {
+                Some((at, since)) if at == end => since,
+                _ => now,
+            };
+            self.unsettled = Some((end, since));
+            let wait = if f.signal == Some(Signal::Met) { MET_SETTLE_WAIT } else { RECORD_WAIT };
+            if now.saturating_duration_since(since) < wait {
+                self.hold = Some(f.unsettled.unwrap_or(WAIT_SETTLE));
+                return Step::Wait;
             }
-            return Step::Wait;
         }
         self.unsettled = None;
         if self.floor.is_none() {
@@ -1084,13 +1095,18 @@ impl Goal {
         }
         // An ended turn without WAITING starts the next wait afresh.
         self.waiting = None;
-        if self.nudges >= f.limit.max(1) {
-            self.status = Status::Paused(Paused::Limit);
-            return Step::Wait;
-        }
-        if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
-            self.status = Status::Paused(Paused::Total);
-            return Step::Wait;
+        let work = Self::work(f, &mcp);
+        // The limits bound ordinary reminders nobody answered; while work runs the goal holds for
+        // it instead (owner, 2026-12-09: goals paused while agents were still at work).
+        if work.is_empty() {
+            if self.nudges >= f.limit.max(1) {
+                self.status = Status::Paused(Paused::Limit);
+                return Step::Wait;
+            }
+            if self.total >= u16::from(f.limit.max(1)) * TOTAL_FACTOR {
+                self.status = Status::Paused(Paused::Total);
+                return Step::Wait;
+            }
         }
         // The first message tells the session the goal: it goes at this turn end whatever runs in
         // the background (a turn's work, a task notification's turn, shells, agents, MCP tasks and
@@ -1108,7 +1124,6 @@ impl Goal {
             }
             return Step::Send;
         }
-        let work = Self::work(f, &mcp);
         if !work.is_empty() {
             // Background work holds the reminder; after a while one nudge goes, and the next for
             // the same work after twice the wait (owner, 2026-12-03: pausing on long background
@@ -1200,41 +1215,21 @@ impl Goal {
             }
             Signal::Waiting(reason) => {
                 let previous = self.waiting.take();
-                let mcp: BTreeSet<(&str, u64)> =
-                    f.mcp.iter().copied().filter(|(id, at)| self.holds_mcp(id, *at)).collect();
-                let live = !Self::work(f, &mcp).is_empty();
-                // An ordinary reminder or a background nudge answered WAITING leaves the streak
-                // alone; a timed check never counted in it.
-                if self.sent.take().is_some()
-                    && reminder_answer
-                    && (self.check_prompt.is_none() || self.check_background)
-                {
+                // An ordinary reminder answered WAITING leaves the streak alone; background nudges
+                // and timed checks never counted in it.
+                if self.sent.take().is_some() && reminder_answer && self.check_prompt.is_none() {
                     self.nudges = self.nudges.saturating_sub(1);
-                    // A nudge about work that still runs, answered by waiting for it, is no
-                    // reminder nobody heeded: it leaves the count in all alone too, up to a limit.
-                    if self.check_background && live && self.held < HELD_NUDGES {
-                        self.held += 1;
-                        self.total = self.total.saturating_sub(1);
-                    }
                 }
                 // The reminder has its answer. Only records after it can wake this wait.
                 self.floor = Some(end.saturating_add(1).max(self.floor.unwrap_or(0)));
                 if f.wake.max(f.user_prompt).is_some_and(|at| at > end) {
                     Status::Active
                 } else {
-                    let mut waiting = Waiting::new(reason, f.wall, f.signal_time, previous);
-                    if live {
-                        // Waiting for work that still runs is no stall: the goal waits for its
-                        // report (the nudges about it go on by their back-off and stay within
-                        // the count in all) instead of pausing after the timed checks.
-                        waiting.count = waiting.count.min(waiting::LIMIT - 1);
-                    }
-                    if waiting.count >= waiting::LIMIT {
-                        Status::Paused(Paused::StillWaiting)
-                    } else {
-                        self.waiting = Some(waiting);
-                        Status::Waiting(end)
-                    }
+                    // Waiting is no stall, however many timed checks it takes: they go on by their
+                    // back-off (at most two hours apart) until something wakes the goal. Through
+                    // 0.1.20 the goal paused after six.
+                    self.waiting = Some(Waiting::new(reason, f.wall, f.signal_time, previous));
+                    Status::Waiting(end)
                 }
             }
         }
@@ -1565,8 +1560,9 @@ mod tests {
         f.handover_started = true;
         assert_eq!(carried.step(&f, now + RECORD_WAIT / 2), Step::Changed);
         assert_eq!(carried.hold, Some(WAIT_RECORD));
-        carried.step(&f, now + RECORD_WAIT * 3);
-        assert_eq!(carried.status, Status::Paused(Paused::Lost));
+        // Its turn never ends on record: the goal goes on with its reminder rather than pausing.
+        assert_eq!(carried.step(&f, now + RECORD_WAIT * 3), Step::Send);
+        assert_eq!(carried.status, Status::Active);
     }
 
     #[test]
@@ -1904,8 +1900,8 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.status, Status::Active);
         assert_eq!(g.step(&f, now), Step::Send);
-        // Other pauses are not answered by a message: Pause, the limit, a lost turn.
-        for paused in [Paused::User, Paused::Limit, Paused::Lost] {
+        // Other pauses are not answered by a message: Pause, the limit, a reminder that failed.
+        for paused in [Paused::User, Paused::Limit, Paused::Failed] {
             let (mut g, mut f) = (goal(), facts());
             g.status = Status::Paused(paused.clone());
             f.user_prompt = Some(320);
@@ -1988,7 +1984,7 @@ mod tests {
             assert_eq!(g.status, Status::Active, "never paused");
             now += minute * gap;
             nudge_round(&mut g, &mut f, end, now);
-            assert_eq!(g.nudges, i as u8 + 1);
+            assert_eq!((g.nudges, g.total), (0, 0), "nudge {i}: in neither limit");
             // Its turn took a minute; the next gap counts from its end.
             now += minute;
             assert_eq!(g.step(&f, now), Step::Changed);
@@ -2022,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn background_nudges_cover_agents_shells_and_the_process_check_and_the_limits_still_apply() {
+    fn background_nudges_cover_agents_shells_and_the_process_check_and_never_pause() {
         let now = Instant::now();
         for (agents, shells, process, what) in [
             (true, false, false, "a subagent is still running"),
@@ -2041,26 +2037,28 @@ mod tests {
             let text = g.prepare_reminder(30, f.wall, |_| String::new());
             assert!(text.contains(&format!("20 minutes for background work: {what}. Check on it")), "{text}");
         }
-        // The limit in a row: unanswered nudges count as reminders do.
+        // Unanswered nudges while an agent runs are in neither limit (owner, 2026-12-09: goals
+        // paused while agents were still at work), and limits reached before do not stop them:
+        // the goal holds for the work.
         let (mut g, mut f) = (goal(), facts());
         f.limit = 2;
         f.ended = Some(150);
         f.agents = true;
-        g.step(&f, now);
-        let mut at = now + BACKGROUND_NUDGE_FIRST;
-        nudge_round(&mut g, &mut f, 200, at);
-        g.step(&f, at);
-        at += BACKGROUND_NUDGE_FIRST * 2;
-        nudge_round(&mut g, &mut f, 300, at);
-        assert_eq!(g.step(&f, at), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Limit));
-        // The limit in all.
-        let (mut g, mut f) = (goal(), facts());
-        f.ended = Some(150);
-        f.agents = true;
+        g.nudges = 2;
         g.total = 15;
-        assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Total));
+        g.step(&f, now);
+        let mut at = now;
+        for (round, end) in (200..1000).step_by(100).enumerate() {
+            at += BACKGROUND_NUDGE_MAX;
+            nudge_round(&mut g, &mut f, end, at);
+            g.step(&f, at);
+            assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 2, 15), "round {round}");
+        }
+        // The work ends: the limit reached applies at the next turn end.
+        f.agents = false;
+        f.ended = Some(2000);
+        g.step(&f, at);
+        assert_eq!(g.status, Status::Paused(Paused::Limit));
     }
 
     #[test]
@@ -2074,7 +2072,7 @@ mod tests {
         let t1 = now + BACKGROUND_NUDGE_FIRST;
         nudge_round(&mut g, &mut f, 200, t1);
         f.idle = true;
-        assert_eq!(g.nudges, 1);
+        assert_eq!(g.nudges, 0, "a background nudge is in neither limit");
         f.signal = Some(Signal::Waiting("the job".into()));
         assert_eq!(g.step(&f, t1 + minute), Step::Changed);
         assert_eq!((g.status.clone(), g.nudges), (Status::Waiting(200), 0));
@@ -2099,7 +2097,7 @@ mod tests {
         );
         assert!(g.matches_reminder(&text));
         g.sent(290, 0);
-        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 1, 1), "the answered nudge was given back");
+        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 0, 0), "in neither limit");
         // Its turn ends WAITING again: the next gap is 80 minutes.
         f.nudge_prompt = Some(291);
         f.ended = Some(300);
@@ -2189,8 +2187,10 @@ mod tests {
         assert_eq!(g.step(&f, now + BACKGROUND_NUDGE_FIRST), Step::Send);
     }
 
+    /// Through 0.1.20 a reminder with no turn end on record paused the goal as lost after a
+    /// minute's idle input: it is now sent again (in the count in a row).
     #[test]
-    fn a_reminder_with_no_turn_end_on_record_pauses_after_the_input_rested_idle_for_a_minute() {
+    fn a_reminder_with_no_turn_end_on_record_is_sent_again_after_the_input_rested_idle_for_a_minute() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
@@ -2207,15 +2207,41 @@ mod tests {
         f.idle = true;
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
         assert_eq!(g.step(&f, now + RECORD_WAIT * 2 - Duration::from_secs(1)), Step::Wait);
-        assert_eq!(g.step(&f, now + RECORD_WAIT * 2), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Lost));
-        // Recorded but cut off with no end (Esc in the terminal) is the same.
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 2), Step::Send);
+        assert_eq!((g.status.clone(), g.nudges), (Status::Active, 1));
+        g.sent(151, 0);
+        assert_eq!(g.nudges, 2, "the limit in a row still bounds it");
+        // Recorded but cut off with no end and no Esc on record (Claude Code took it into a
+        // turn something else started) is the same.
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.idle = true;
         g.step(&f, now);
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Lost));
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
+        assert!(g.active());
+    }
+
+    /// Esc in the terminal that cuts the reminder's turn off is the user taking over, as Chat's
+    /// Stop (DESIGN.md): the goal pauses and sends nothing (review of 0.1.21: it typed the
+    /// reminder again a minute later).
+    #[test]
+    fn esc_in_the_terminal_pauses_the_goal_instead_of_sending_again() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.idle = true;
+        f.interrupted = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::User));
+        for minutes in 1..10 {
+            assert_eq!(g.step(&f, now + RECORD_WAIT * minutes), Step::Wait);
+        }
+        // A turn still running when the Esc is recorded pauses too, once the turn shows as cut.
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.interrupted = true;
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Paused(Paused::User));
     }
 
     #[test]
@@ -2226,9 +2252,8 @@ mod tests {
         f.idle = true;
         assert_eq!(g.step(&f, now + RECORD_WAIT * 20), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_RECORD));
-        assert_eq!(g.step(&f, now + RECORD_WAIT * 21), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Lost));
-        assert_eq!(g.state_note().as_deref(), Some("the last turn has no end on record"));
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 21), Step::Send);
+        assert!(g.active());
         assert_eq!(g.total, 0);
     }
 
@@ -2327,7 +2352,7 @@ mod tests {
         assert!(is_nudge(&text) && g.matches_reminder(&text));
         assert!(!g.matches_reminder(&text.replace("05:09", "05:08")));
         g.sent(201, 0);
-        assert_eq!((g.nudges, g.total), (0, 2));
+        assert_eq!((g.nudges, g.total), (0, 1), "a timed check is in neither limit");
     }
 
     #[test]
@@ -2384,18 +2409,21 @@ mod tests {
         }
     }
 
+    /// Through 0.1.20 the goal paused after six timed checks ("still waiting"); waiting is no stall,
+    /// and the checks go on, at most two hours apart.
     #[test]
-    fn repeated_checks_use_the_new_estimate_or_double_then_pause_after_six() {
+    fn repeated_checks_use_the_new_estimate_or_double_and_never_pause() {
         let mut now = Instant::now();
         let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI");
-        for (index, delay) in [30, 60, 25, 50, 100, 120].into_iter().enumerate() {
+        for (index, delay) in [30, 60, 25, 50, 100, 120, 120, 120, 120, 120].into_iter().enumerate() {
             now += Duration::from_secs(delay * 60);
             assert_eq!(
                 g.step(at(&mut f, start, now - Duration::from_secs(1)), now - Duration::from_secs(1)),
-                Step::Wait
+                Step::Wait,
+                "check {index}"
             );
-            assert_eq!(g.step(at(&mut f, start, now), now), Step::Send);
+            assert_eq!(g.step(at(&mut f, start, now), now), Step::Send, "check {index}");
             g.prepare_reminder(30, f.wall, |s| s.to_string());
             let prompt = f.ended.unwrap() + 1;
             g.sent(prompt, 0);
@@ -2403,13 +2431,8 @@ mod tests {
             f.ended = Some(prompt + 1);
             f.signal = Some(Signal::Waiting(if index == 1 { "20 minutes" } else { "CI" }.into()));
             assert_eq!(g.step(at(&mut f, start, now), now), Step::Changed);
-            assert_eq!((g.nudges, g.total), (0, index as u16 + 2));
+            assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(prompt + 1), 0, 1));
         }
-        assert_eq!(g.status, Status::Paused(Paused::StillWaiting));
-        assert_eq!(g.state_note().as_deref(), Some("still waiting after 6 reminders"));
-        g.resume(400, None);
-        assert_eq!(g.status, Status::Active);
-        assert_eq!((g.nudges, g.total), (0, 0));
     }
 
     #[test]
@@ -2445,27 +2468,24 @@ mod tests {
         assert!(g.pause() && g.waiting.is_none());
     }
 
-    /// Owner, 2026-12-04: while workers ran for hours the goal nudged, Claude answered WAITING
-    /// each time, and the goal paused ("15 in all") though nothing was left unheeded. Nudges about
-    /// work that still runs, answered WAITING, no longer use up the count in all, up to
-    /// [`HELD_NUDGES`]; after that the count goes on and the goal still pauses.
+    /// Owner, 2026-12-04 and 2026-12-09: while workers ran for hours the goal nudged, Claude
+    /// answered WAITING each time, and the goal paused ("15 in all") though nothing was left
+    /// unheeded. Nudges about work that still runs count in neither limit: the goal goes on for
+    /// as long as the work runs.
     #[test]
-    fn nudges_about_live_work_answered_waiting_wait_for_it_and_a_firm_limit_still_pauses() {
+    fn nudges_about_live_work_answered_waiting_never_pause_the_goal() {
         let mut now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
+        f.limit = 1;
         f.ended = Some(150);
         f.idle = true;
         f.mcp = &[("kjob", 120)];
         g.step(&f, now);
-        let mut paused_at = None;
         for round in 1..=60u64 {
             now += BACKGROUND_NUDGE_MAX;
             f.signal = None;
             let end = 200 + round * 100;
-            if g.step(&f, now) != Step::Send {
-                paused_at = Some(round);
-                break;
-            }
+            assert_eq!(g.step(&f, now), Step::Send, "round {round}: {:?}", g.status);
             let text = g.prepare_reminder(30, f.wall, |_| String::new());
             assert!(g.background_due() && g.matches_reminder(&text));
             g.sent(end - 9, 0);
@@ -2474,31 +2494,42 @@ mod tests {
             f.ended = Some(end);
             f.signal = Some(Signal::Waiting("the worker".into()));
             g.step(&f, now);
-            assert_eq!((g.status.clone(), g.nudges), (Status::Waiting(end), 0), "round {round}");
+            assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(end), 0, 0), "round {round}");
             // The next look after its turn starts the next gap (at most two hours).
             f.signal = None;
             g.step(&f, now);
         }
-        let limit = u64::from(f.limit) * u64::from(TOTAL_FACTOR);
-        // The rounds given back, then the count in all to its limit; the next round pauses.
-        assert_eq!(paused_at, Some(u64::from(HELD_NUDGES) + limit + 1), "{:?}", g.status);
-        assert_eq!(g.status, Status::Paused(Paused::Total));
-        // Resume starts both counts again.
-        g.resume(10_000, None);
-        assert_eq!((g.total, g.held), (0, 0));
+    }
+
+    /// The same nudges about running shells or agents, answered without a status: still in
+    /// neither limit, so the goal holds for the work however long it runs.
+    #[test]
+    fn nudges_about_running_shells_and_agents_without_a_status_never_pause_the_goal() {
+        let mut now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.limit = 1;
+        f.ended = Some(150);
+        f.idle = true;
+        f.background = true;
+        f.agents = true;
+        f.work_hold = Some("a background shell runs");
+        g.step(&f, now);
+        for round in 1..=40u64 {
+            now += BACKGROUND_NUDGE_MAX;
+            let end = 200 + round * 100;
+            assert_eq!(g.step(&f, now), Step::Send, "round {round}: {:?}", g.status);
+            g.prepare_reminder(30, f.wall, |_| String::new());
+            g.sent(end - 9, 0);
+            f.nudge_prompt = Some(end - 9);
+            f.reminder_answer = true;
+            f.ended = Some(end);
+            assert!(matches!(g.step(&f, now), Step::Wait | Step::Changed));
+            assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Active, 0, 0), "round {round}");
+        }
     }
 
     #[test]
-    fn the_nudges_given_back_carry_over_a_handover() {
-        let mut g = goal();
-        g.held = 20;
-        g.total = 3;
-        let carried = g.carried(T, None).unwrap();
-        assert_eq!((carried.held, carried.total), (20, 3), "a handover grants no new free nudges");
-    }
-
-    #[test]
-    fn a_nudge_answered_waiting_after_the_work_reported_counts_in_all() {
+    fn a_nudge_answered_waiting_after_the_work_reported_counts_in_neither_limit() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
         f.ended = Some(150);
@@ -2509,7 +2540,7 @@ mod tests {
         f.mcp = &[];
         f.signal = Some(Signal::Waiting("someone".into()));
         g.step(&f, now + BACKGROUND_NUDGE_FIRST);
-        assert_eq!((g.status.clone(), g.nudges, g.total, g.held), (Status::Waiting(200), 0, 1, 0));
+        assert_eq!((g.status.clone(), g.nudges, g.total), (Status::Waiting(200), 0, 0));
     }
 
     #[test]
@@ -2530,7 +2561,6 @@ mod tests {
             f.mcp = &[("kci", 150)];
             assert_eq!(g.step(at(&mut f, start, now), now), Step::Changed);
             assert_eq!(g.status, Status::Waiting(prompt + 1), "check {index}");
-            assert!(g.waiting.as_ref().is_some_and(|w| w.count < waiting::LIMIT));
             // It reported: the timed checks go on.
             f.mcp = &[];
             f.signal = None;
@@ -2557,7 +2587,7 @@ mod tests {
     }
 
     #[test]
-    fn the_total_limit_can_stop_waiting_checks_before_the_sixth() {
+    fn the_total_limit_never_stops_waiting_checks() {
         let now = Instant::now();
         let start = now;
         let (mut g, mut f) = waiting_goal(now, "CI");
@@ -2565,9 +2595,9 @@ mod tests {
         g.total = TOTAL_FACTOR;
         assert_eq!(
             g.step(at(&mut f, start, now + Duration::from_secs(1800)), now + Duration::from_secs(1800)),
-            Step::Changed
+            Step::Send
         );
-        assert_eq!(g.status, Status::Paused(Paused::Total));
+        assert_eq!(g.status, Status::Waiting(200));
     }
 
     #[test]
@@ -2819,22 +2849,39 @@ mod tests {
         assert_eq!(carried.status, Status::Met);
     }
 
+    /// Owner, 2026-12-08: a goal answered MET paused instead of ending, and none ever ended. A
+    /// status whose screen never settles (the bell, an unreadable screen) is held a minute (MET
+    /// five: a Stop hook running tests may still send Claude back), then taken all the same: MET
+    /// ends the goal, BLOCKED stops it for the user, WAITING sleeps.
     #[test]
-    fn a_status_that_never_settles_pauses_with_the_reason_that_applies() {
+    fn a_status_that_never_settles_is_taken_after_the_wait() {
         let now = Instant::now();
-        let (mut g, mut f) = (goal(), facts());
-        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
-        f.ended = Some(300);
-        f.signal = Some(Signal::Met);
-        f.reminder_answer = true;
-        f.settled = false;
-        f.unsettled = Some("the terminal rang its bell; check the terminal");
-        g.step(&f, now);
-        assert_eq!(g.hold, Some("the terminal rang its bell; check the terminal"));
-        assert_eq!(g.step(&f, now + RECORD_WAIT - Duration::from_secs(1)), Step::Wait);
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
-        assert_eq!(g.status, Status::Paused(Paused::Unsettled("the terminal rang its bell; check the terminal")));
-        // Settling in between starts the bound again.
+        let why = "the terminal rang its bell; check the terminal";
+        for (signal, status) in [
+            (Signal::Met, Status::Met),
+            (Signal::Blocked("the key".into()), Status::Paused(Paused::Blocked("the key".into()))),
+            (Signal::Waiting("CI".into()), Status::Waiting(300)),
+        ] {
+            let (mut g, mut f) = (goal(), facts());
+            assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+            f.ended = Some(300);
+            f.signal = Some(signal);
+            f.reminder_answer = true;
+            f.idle = true;
+            f.settled = false;
+            f.unsettled = Some(why);
+            let wait = if status == Status::Met { MET_SETTLE_WAIT } else { RECORD_WAIT };
+            g.step(&f, now);
+            assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(why)));
+            assert_eq!(g.step(&f, now + RECORD_WAIT - Duration::from_secs(1)), Step::Wait);
+            if status == Status::Met {
+                assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Wait, "MET is not taken after a minute");
+            }
+            assert_eq!(g.step(&f, now + wait - Duration::from_secs(1)), Step::Wait);
+            assert_eq!(g.step(&f, now + wait), Step::Changed);
+            assert_eq!(g.status, status);
+        }
+        // Settling in between starts the wait again.
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.ended = Some(300);
@@ -2853,6 +2900,80 @@ mod tests {
         f.settled = false;
         g.step(&f, now + RECORD_WAIT);
         assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(WAIT_SETTLE)));
+        g.step(&f, now + RECORD_WAIT * 2);
+        assert_eq!(g.status, Status::Active);
+        g.step(&f, now + RECORD_WAIT + MET_SETTLE_WAIT);
+        assert_eq!(g.status, Status::Met);
+    }
+
+    /// Owner, 2026-12-09 ("1 shell running · Goal paused"): a transcript read behind its file
+    /// (a large one read in slices, or one a running turn or background shell keeps writing to)
+    /// holds the goal for as long as it takes, and an old look that was behind never pauses a
+    /// later one. The turn's MET, read once the records catch up, ends the goal.
+    #[test]
+    fn a_transcript_read_behind_its_file_holds_the_goal_and_never_pauses_it() {
+        let mut now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.background = true;
+        // A long turn with a shell running: behind at some looks, caught up at others.
+        for minute in 0..180u64 {
+            now += Duration::from_secs(60);
+            f.unread = minute % 3 == 0;
+            g.step(&f, now);
+            assert_eq!(g.status, Status::Active, "minute {minute}");
+            assert_eq!(g.hold, f.unread.then_some(WAIT_UNREAD), "minute {minute}");
+        }
+        // Behind for an hour on end (a slow read of a large file): still held.
+        f.unread = true;
+        for minute in 0..60u64 {
+            g.step(&f, now + Duration::from_secs(60 * minute));
+            assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(WAIT_UNREAD)));
+        }
+        now += Duration::from_secs(3600);
+        // The turn ends with MET while the screen cannot be read and the records are behind.
+        f.ended = Some(300);
+        f.signal = Some(Signal::Met);
+        f.reminder_answer = true;
+        f.idle = true;
+        f.settled = false;
+        f.unsettled = Some("the screen could not be read");
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Active);
+        // The records catch up; a blip behind again changes nothing.
+        f.unread = false;
+        g.step(&f, now + Duration::from_secs(5));
+        f.unread = true;
+        g.step(&f, now + RECORD_WAIT);
+        assert_eq!(g.status, Status::Active);
+        f.unread = false;
+        g.step(&f, now + Duration::from_secs(5) + MET_SETTLE_WAIT);
+        assert_eq!(g.status, Status::Met);
+    }
+
+    /// An earlier wait on an unsettled screen does not carry over to a later turn: each turn's
+    /// status gets its own wait, so a stale timer never takes (or drops) a status at once.
+    #[test]
+    fn the_settle_wait_is_per_turn() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.limit = 50;
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.ended = Some(300);
+        f.reminder_answer = true;
+        f.signal = Some(Signal::Met);
+        f.settled = false;
+        g.step(&f, now);
+        // A Stop hook sent Claude back: a new turn runs, then ends with MET much later.
+        f.signal = None;
+        f.ended = None;
+        g.step(&f, now + Duration::from_secs(10));
+        f.ended = Some(500);
+        f.signal = Some(Signal::Met);
+        g.step(&f, now + RECORD_WAIT * 30);
+        assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(WAIT_SETTLE)), "a wait of its own");
+        g.step(&f, now + RECORD_WAIT * 30 + MET_SETTLE_WAIT);
+        assert_eq!(g.status, Status::Met);
     }
 
     #[test]
@@ -2936,70 +3057,107 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Send);
     }
 
+    /// A reminder Claude Code only queued into another turn (a notification's), or one lost:
+    /// no turn of its own ends. After a minute's idle input it is sent again, every time, and that
+    /// other turn's MET is not taken (the reminder did not start it). Through 0.1.20 the second
+    /// time paused the goal as lost; the limit in a row still bounds it.
     #[test]
-    fn a_reminder_claude_code_only_queued_into_another_turn_is_sent_again_once() {
+    fn a_reminder_with_no_turn_of_its_own_is_sent_again_within_the_limit() {
         let now = Instant::now();
         let (mut g, mut f) = (goal(), facts());
+        f.limit = 3;
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
-        // A notification's turn took the reminder as a queued message at 151 and ended at 300;
-        // no reminder of its own is recorded.
         f.nudge_prompt = None;
-        f.queued_nudge = Some(151);
         f.ended = Some(300);
         f.signal = Some(Signal::Met);
         f.idle = true;
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.hold, Some(WAIT_RECORD));
-        // After the minute's wait it is sent again rather than pausing, and that turn's MET is
-        // not taken (the reminder did not start it).
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
-        assert!(g.active());
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
+        assert!(g.active());
         g.sent(301, 0);
         assert_eq!((g.nudges, g.status.clone()), (2, Status::Active));
-        // Absorbed again, in a row: now it pauses as lost.
-        f.queued_nudge = Some(301);
         f.ended = Some(400);
         g.step(&f, now + RECORD_WAIT);
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 2), Step::Send);
+        g.sent(401, 0);
+        f.ended = Some(500);
         g.step(&f, now + RECORD_WAIT * 2);
-        assert_eq!(g.status, Status::Paused(Paused::Lost));
-        // Not when the queued reminder is older than the last one sent, or no turn ended after it.
-        for (queued, ended) in [(140, Some(300)), (151, Some(151)), (151, None)] {
-            let (mut g, mut f) = (goal(), facts());
-            assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
-            f.nudge_prompt = None;
-            f.queued_nudge = Some(queued);
-            f.ended = ended;
-            f.idle = true;
-            g.step(&f, now);
-            g.step(&f, now + RECORD_WAIT);
-            assert_eq!(g.status, Status::Paused(Paused::Lost), "{queued} {ended:?}");
-        }
-        // A reminder's own turn seen in between allows it once more.
+        g.step(&f, now + RECORD_WAIT * 3);
+        assert_eq!(g.status, Status::Paused(Paused::Limit));
+        // While a turn runs it only holds.
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.nudge_prompt = None;
-        f.queued_nudge = Some(151);
+        f.ended = Some(300);
+        f.idle = false;
+        for minutes in 0..120 {
+            g.step(&f, now + Duration::from_secs(60 * minutes));
+            assert!(g.active() && g.hold.is_none());
+        }
+    }
+
+    /// The last reminder's turn fell out of the history kept: sent again without the rest, not
+    /// paused, but no sooner than a minute after the last send.
+    #[test]
+    fn a_reminder_whose_turn_is_not_in_the_history_kept_is_sent_again() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.nudge_prompt = None;
         f.ended = Some(300);
         f.idle = true;
-        g.step(&f, now);
-        g.step(&f, now + RECORD_WAIT);
+        f.reminder_history_unknown = true;
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
+        assert!(g.active());
+        // Until the new reminder is on record the history still looks unknown: never sent again
+        // within a minute of the last send (review of 0.1.21: four sends in four seconds).
         g.sent(301, 0);
-        f.queued_nudge = None;
-        f.nudge_prompt = Some(302);
-        f.reminder_end = Some(350);
-        f.ended = Some(350);
-        f.reminder_answer = true;
-        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
-        g.sent(351, 0);
-        f.nudge_prompt = None;
-        f.reminder_answer = false;
-        f.queued_nudge = Some(352);
-        f.ended = Some(400);
-        g.step(&f, now + RECORD_WAIT);
-        g.step(&f, now + RECORD_WAIT * 2);
-        assert!(g.active(), "sent again: the turn before was the reminder's own");
+        for secs in [1, 4, 30, 59] {
+            assert_ne!(g.step(&f, now + RECORD_WAIT + Duration::from_secs(secs)), Step::Send, "{secs} s");
+        }
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 2), Step::Send);
+        assert_eq!(g.nudges, 2);
+    }
+
+    /// A reminder taken back off a clear input (a question, a permission prompt, an agent's view
+    /// or new background work came between its paste and its Enter) went nowhere: the goal goes on
+    /// and sends it again after a short wait. Through 0.1.20 that paused it as failed at once; only
+    /// [`WITHDRAWN_MAX`] in a row still do.
+    #[test]
+    fn a_reminder_taken_back_before_its_enter_is_sent_again_shortly() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.idle = true;
+        let mut at = now;
+        for attempt in 1..WITHDRAWN_MAX {
+            assert_eq!(g.step(&f, at), Step::Send, "attempt {attempt}");
+            g.withdrawn(at);
+            assert!(g.active());
+            assert_eq!(g.step(&f, at + WITHDRAWN_WAIT - Duration::from_secs(1)), Step::Changed);
+            assert_eq!(g.hold, Some(WAIT_RETRY));
+            at += WITHDRAWN_WAIT;
+        }
+        assert_eq!(g.step(&f, at), Step::Send);
+        g.withdrawn(at);
+        assert_eq!(g.status, Status::Paused(Paused::Failed));
+        // One that went starts the count again.
+        let (mut g, mut f) = (goal(), facts());
+        f.ended = Some(150);
+        f.idle = true;
+        for _ in 1..WITHDRAWN_MAX {
+            g.withdrawn(now);
+        }
+        assert_eq!(g.step(&f, now + WITHDRAWN_WAIT), Step::Send);
+        g.sent(151, 0);
+        g.withdrawn(now + WITHDRAWN_WAIT);
+        assert!(g.active());
+        // A paused goal takes nothing back.
+        let mut g = goal();
+        assert!(g.pause());
+        g.withdrawn(now);
+        assert_eq!(g.status, Status::Paused(Paused::User));
     }
 
     #[test]

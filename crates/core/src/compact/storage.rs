@@ -198,12 +198,17 @@ fn directory(roots: &Roots, create: bool) -> io::Result<PathBuf> {
     let parent = roots.config_file().parent().expect("config parent").to_owned();
     let dir = parent.join("handover");
     if create {
-        fs::create_dir_all(&parent)?;
+        // The folders made here are the owner's alone on Unix, as `util::private_dir` makes them.
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&parent)?;
         let meta = fs::symlink_metadata(&parent)?;
         if !meta.is_dir() || reparse(&meta) {
             return Err(io::Error::other("The app data folder is not an ordinary directory"));
         }
-        match fs::create_dir(&dir) {
+        match crate::util::private_dir(&dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
@@ -281,7 +286,7 @@ fn save_revision(roots: &Roots, id: &str, text: &str, unopened: bool) -> io::Res
         if unopened {
             write_mark(&path)?;
         }
-        export(&path, text)?;
+        crate::util::write_new_private(&path, text.as_bytes()).map_err(io::Error::other)?;
         crate::util::settle(&path);
         #[cfg(test)]
         if CHECK_PUBLISHED.with(|check| check.get()) {

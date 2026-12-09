@@ -129,8 +129,11 @@ fn safe_document(raw: &str) -> Document {
 /// `any` every kind of file (the caller keeps those that exist). A sent message links any file
 /// its row names, as the plain bubble underlines them.
 fn markdown_paths(doc: &Document, any: bool) -> Vec<(Range<usize>, String)> {
-    // An answer links Markdown files and folders (owner, 2026-12-04), when they exist.
-    let named = |name: &str| links::is_markdown(std::path::Path::new(name)) || links::folder_shaped(name);
+    // An answer links Markdown files and folders (owner, 2026-12-04), and any file named by its
+    // whole path (owner, 2026-12-07), when they exist.
+    let named = |name: &str| {
+        links::is_markdown(std::path::Path::new(name)) || links::folder_shaped(name) || links::absolute_shaped(name)
+    };
     let mut excluded: Vec<_> = doc
         .spans
         .iter()

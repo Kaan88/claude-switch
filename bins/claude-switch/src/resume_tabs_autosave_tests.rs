@@ -1560,6 +1560,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
         cwd: cwd.clone(),
         started: std::time::UNIX_EPOCH,
         verified: Default::default(),
+        beside: None,
     };
     let pane = app.new_session_pane(source, cwd.clone());
     let t = app.tabs.get_mut(tab).unwrap();

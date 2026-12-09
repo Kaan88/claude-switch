@@ -1857,6 +1857,26 @@ Continue.",
         assert!(r.st.toasts.find(|t| t.contains("ask again later")).is_some());
     }
 
+    /// Owner, 2026-12-07: an automatic handover that stopped after `/clear` started again in each
+    /// reopened tab of the session, leaving another empty session each time. The window keeps it:
+    /// stopped after `/clear` asks from then on, in any tab; one stopped before `/clear` does not.
+    #[test]
+    fn an_automatic_handover_stopped_after_clear_is_remembered_by_the_window() {
+        let now = Instant::now();
+        let stopped = |stage: Stage, reason: &str| {
+            let mut r = Real::new("auto-stopped-clear");
+            cleared(&mut r, stage, now);
+            let file = r.tab().pane.as_ref().unwrap().verified_transcript().unwrap().to_owned();
+            let stamp = crate::auto_handover::stamp(&file).unwrap();
+            r.tab().in_place.as_mut().unwrap().auto_basis = Some((file, stamp));
+            let id = r.id;
+            r.st.in_place_failed(id, reason);
+            r.st.compact.auto.stopped_after_clear.clone()
+        };
+        assert_eq!(stopped(Stage::Follow, FOLLOW_NOT_SHOWN), [OLD.to_owned()]);
+        assert!(stopped(Stage::Clear, "the tab's program ended").is_empty(), "never cleared");
+    }
+
     /// Try again is refused once the session went on after the handover stopped (review L2).
     #[test]
     fn try_again_is_refused_when_the_transcript_changed_since_the_stop() {

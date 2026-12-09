@@ -435,6 +435,10 @@ impl Ui {
             Destination::Web(url, _) if links::url(&url) => {
                 platform::open_url(&url);
             }
+            // Outside the session and not its own: shown in its folder, as its link would be.
+            Destination::File(file) if file.reveal_only() => {
+                file.open(true);
+            }
             Destination::File(file) => self.open_markdown(file, m),
             Destination::Picture(id, index) => self.overlay = Some(Overlay::open(m, id, index)),
             _ => {}
@@ -549,6 +553,21 @@ mod tests {
     use super::*;
     use mdshared_text::bitmap::Bitmap;
     use mdshared_ui::gfx::Gfx;
+
+    /// Review of 0.1.21: an Outputs entry for a whole path outside the session that it did not
+    /// write ("Saved to: …") opened in the viewer, which read it. It is only shown in its folder.
+    #[test]
+    fn an_output_only_shown_in_its_folder_never_opens_in_the_viewer() {
+        use crate::view::model::Source;
+        let demo = crate::demo::Transcript::new_empty().unwrap();
+        let mut model = Model::new(Source::File(demo.path().into()), demo.cwd().into(), || {});
+        let dir = crate::testing::Scratch::created("cs-output-reveal");
+        let path = dir.join("notes.md");
+        std::fs::write(&path, "# Not for the viewer").unwrap();
+        let mut ui = Ui::default();
+        ui.open_output(Destination::File(links::NamedFile::shown_only(path)), &mut model);
+        assert!(ui.markdown.is_none());
+    }
 
     #[test]
     fn both_tab_strips_highlight_running_and_waiting_agents_until_the_last_one_ends() {
