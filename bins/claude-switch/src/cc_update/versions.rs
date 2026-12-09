@@ -1,7 +1,9 @@
 //! The Claude Code version each tab runs: Claude Code writes it into its record of the running
 //! session (`<config folder>/sessions/<pid>.json`, `"version"`), read once per process. A tab that
 //! runs a version newer than the newest one the compatibility check passed (Claude Code updated
-//! itself, or was updated by hand) is said once per version: Chat may misread its screens.
+//! itself, or was updated by hand) is said once per version: Chat may misread its screens. With
+//! the start-up update off, any version the check has not passed is said instead, once per
+//! version across starts (remembered in `claude-code-ok.json`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -60,8 +62,18 @@ impl AppState {
         self.cc_warn_newer();
     }
 
-    /// Says once per version that a tab runs one newer than the newest checked version.
+    /// Says once per version that a tab runs one newer than the newest checked version (with the
+    /// start-up update off: one the check has not passed).
     pub(super) fn cc_warn_newer(&mut self) {
+        if self.cc_update.keep {
+            let mut tabs: Vec<Version> = self.tabs.list.iter().filter_map(|tab| self.cc_tab_version(tab)).collect();
+            tabs.sort();
+            tabs.dedup();
+            for v in tabs {
+                self.cc_say_unchecked(&v);
+            }
+            return;
+        }
         let Some(newest) = self.cc_update.newest().cloned() else { return };
         let tabs: Vec<Version> = self
             .tabs
@@ -81,6 +93,46 @@ impl AppState {
                  updates off."
             ),
         );
+    }
+
+    /// With the start-up update off: says once per version, across starts and windows, that
+    /// `version` has not passed the compatibility check, so Switch's screens were not checked
+    /// against it. Nothing is blocked. Not while the start's lookup still reads (it rewrites the
+    /// remembered file; its end says it), nor while no list is known (whether it passed is not
+    /// known then). True when it was said now.
+    pub(crate) fn cc_say_unchecked(&mut self, version: &Version) -> bool {
+        let cc = &self.cc_update;
+        let known = !cc.checked.passed.is_empty() || !cc.checked.withdrawn.is_empty();
+        if !cc.keep || cc.kept.is_some() || !known || cc.checked.passed.contains(version) {
+            return false;
+        }
+        if cc.seen.warned.contains(version) {
+            return false;
+        }
+        self.cc_update.seen.warned.push(version.clone());
+        if let Some(path) = self.cc_update.remembered_path.clone() {
+            let mut remembered = super::list::Remembered::read(&path).unwrap_or_default();
+            if remembered.unchecked_said.contains(version) {
+                return false;
+            }
+            remembered.unchecked_said.push(version.clone());
+            let _ = remembered.write(&path);
+        }
+        let why = if self.cc_update.checked.withdrawn.contains(version) {
+            "was withdrawn from the versions the compatibility check passed"
+        } else {
+            "has not passed the compatibility check"
+        };
+        self.cc_notice(
+            super::Notice::Warn,
+            "Claude Code not checked with Switch",
+            format!(
+                "Claude Code {version} {why}, so Switch's screens were not checked against it: Chat may misread \
+                 them. Nothing is blocked: the update to the newest tested version is off in Settings › \
+                 Claude Code › Updates. This is said once for this version."
+            ),
+        );
+        true
     }
 
     /// The version a tab's process runs, when read.

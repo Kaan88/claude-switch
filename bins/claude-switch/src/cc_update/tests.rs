@@ -177,6 +177,7 @@ fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch,
         limit: LOOKUP_LIMIT,
         version_limit: lookup::VERSION_LIMIT,
         cancel: Default::default(),
+        install: true,
     }
 }
 
@@ -571,16 +572,102 @@ fn skip_this_time_ends_the_installer_and_opens_the_tabs_on_the_installed_version
     assert!(app.dialog.is_none() && !app.tabs.list.is_empty());
 }
 
+/// Waits for the read-only lookup (the start-up update off) to end and be taken in.
+fn until_kept(app: &mut AppState) {
+    wait(|| {
+        app.take_cc_update(Instant::now());
+        app.cc_update.kept.is_none().then_some(())
+    })
+}
+
+/// The start-up update off: it does not run (even with a newer passed version, and never a
+/// downgrade of a newer installed one), nothing waits for the lookup, and the tabs open on the
+/// installed version at once.
 #[test]
-fn with_the_setting_off_nothing_is_looked_up_and_nothing_waits() {
-    let dir = Scratch::created("cs-cc-off");
-    let program = stand_in(&dir, "2.1.333");
-    let mut app = window(seams(&dir, Some(program), Vec::new()));
+fn with_the_start_up_update_off_nothing_is_installed_or_held() {
+    for (installed, label) in [("2.1.333", "older"), ("2.1.340", "newer")] {
+        let dir = Scratch::created(&format!("cs-cc-keep-{label}"));
+        let program = stand_in(&dir, installed);
+        let mut app = window(seams(&dir, Some(program), vec!["process 42".into()]));
+        app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
+        app.config.updates.claude_code = false;
+        app.start_cc_update(Instant::now());
+        assert!(!app.cc_update.holds() && !app.updates_hold_start(), "nothing waits");
+        assert!(app.restore_tabs_if_always(Instant::now()), "the tabs open at once");
+        until_kept(&mut app);
+        assert_eq!(calls(&dir), ["--version"], "read, never installed");
+        assert!(!matches!(app.dialog, Some(Dialog::CcUpdate)));
+        assert_eq!(app.cc_update.installed, Some(v(installed)));
+        assert_eq!(app.cc_update.newest(), Some(&v("2.1.335")), "the passed versions are still known");
+        assert!(app.cc_update.keep);
+    }
+}
+
+/// A kept version the check has not passed is said once, across starts (remembered beside the
+/// settings) and whether a tab or the start's lookup finds it; a passed one is not said; JSON mode
+/// is not refused for it.
+#[test]
+fn a_kept_version_the_check_has_not_passed_is_said_once_per_version() {
+    let dir = Scratch::created("cs-cc-keep-said");
+    let program = stand_in(&dir, "2.1.340");
+    let base = served(&dir, &["2.1.333", "2.1.335"]);
+    let start = |dir: &Path| {
+        let mut app = window(seams(dir, Some(program.clone()), Vec::new()));
+        app.config.updates.base.clone_from(&base);
+        app.config.updates.claude_code = false;
+        app.start_cc_update(Instant::now());
+        until_kept(&mut app);
+        app
+    };
+    let mut app = start(&dir);
+    let said = format!("{:?}", app.info.as_ref().expect("said"));
+    assert!(said.contains("Claude Code 2.1.340 has not passed the compatibility check"), "{said}");
+    assert!(said.contains("Nothing is blocked"), "{said}");
+    assert!(app.cc_update.json_refusal(Some("2.1.340")).is_none(), "JSON mode is not refused");
+    assert!(app.cc_update.json_refusal(None).is_some(), "a version must still be reported");
+    // A tab on it later in this run: not said again.
+    app.info = None;
+    assert!(!app.cc_say_unchecked(&v("2.1.340")));
+    assert!(app.info.is_none());
+    // A passed version is never said; another unchecked one is, once.
+    assert!(!app.cc_say_unchecked(&v("2.1.335")));
+    assert!(app.cc_say_unchecked(&v("2.1.341")));
+    assert!(!app.cc_say_unchecked(&v("2.1.341")));
+
+    // The next start (a new window): nothing is said for either.
+    let again = start(&dir);
+    assert!(again.info.is_none(), "said once per version, not once per start");
+    let mut again = again;
+    assert!(!again.cc_say_unchecked(&v("2.1.341")));
+
+    // With passed versions only, the kept notice is not said at all.
+    let other = Scratch::created("cs-cc-keep-passed");
+    let mut passed = window(seams(&other, None, Vec::new()));
+    passed.config.updates.base = served(&other, &["2.1.335"]);
+    passed.start_cc_update(Instant::now());
+    until_released(&mut passed);
+    assert!(!passed.cc_update.keep && !passed.cc_say_unchecked(&v("2.1.340")));
+}
+
+/// No list known (never looked up, the address does not answer): whether the version passed is
+/// not known, so nothing is said, and the next start with a list says it.
+#[test]
+fn a_kept_version_is_not_said_while_no_list_is_known() {
+    let dir = Scratch::created("cs-cc-keep-unknown");
+    let program = stand_in(&dir, "2.1.340");
+    let mut app = window(seams(&dir, Some(program.clone()), Vec::new()));
+    app.config.updates.base = dir.join("no-such-mirror").display().to_string();
     app.config.updates.claude_code = false;
     app.start_cc_update(Instant::now());
-    assert!(!app.cc_update.holds());
-    assert!(app.restore_tabs_if_always(Instant::now()));
-    assert!(calls(&dir).is_empty());
+    until_kept(&mut app);
+    assert!(app.info.is_none(), "a failed lookup is said in Settings only");
+    assert!(app.cc_update.outcome.as_deref().is_some_and(|o| o.starts_with("Kept 2.1.340")));
+    let mut app = window(seams(&dir, Some(program), Vec::new()));
+    app.config.updates.base = served(&dir, &["2.1.335"]);
+    app.config.updates.claude_code = false;
+    app.start_cc_update(Instant::now());
+    until_kept(&mut app);
+    assert!(format!("{:?}", app.info).contains("Claude Code 2.1.340 has not passed"));
 }
 
 #[test]
@@ -1048,12 +1135,28 @@ fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off
     };
     check(&app.cc_update);
 
+    // A second window does not look anything up, but reads the remembered list.
     let mut offline = window(seams(&dir, None, Vec::new()));
-    offline.config.updates.base = base;
-    offline.config.updates.claude_code = false;
+    offline.config.updates.base.clone_from(&base);
+    offline.restore.second_window = true;
     offline.start_cc_update(Instant::now());
     check(&offline.cc_update);
     assert!(!offline.cc_update.holds());
+
+    // The start-up update off: nothing is refused but a missing version.
+    let mut kept = window(seams(&dir, None, Vec::new()));
+    kept.config.updates.base = base;
+    kept.config.updates.claude_code = false;
+    kept.restore.second_window = true;
+    kept.start_cc_update(Instant::now());
+    for version in ["2.1.334", "2.1.333", "2.1.335"] {
+        assert!(kept.cc_update.json_refusal(Some(version)).is_none(), "{version}");
+    }
+    assert!(kept.cc_update.json_refusal(None).is_some());
+    // The update on again (another window's save merged in) refuses again.
+    kept.config.updates.claude_code = true;
+    kept.cc_follow_base();
+    check(&kept.cc_update);
 }
 
 #[test]
@@ -1068,7 +1171,7 @@ ok: 2.1.334
     // A window that started before any list was remembered.
     let mut early = window(seams(&dir, None, Vec::new()));
     early.config.updates.base.clone_from(&base);
-    early.config.updates.claude_code = false;
+    early.restore.second_window = true;
     early.start_cc_update(Instant::now());
     // Another window looks the list up and remembers it.
     let program = stand_in(&dir, "2.1.334");

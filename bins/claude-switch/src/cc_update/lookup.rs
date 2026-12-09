@@ -53,6 +53,10 @@ pub struct Ask {
     pub version_limit: Duration,
     /// Set by the window when it has given up waiting: from then on nothing is written.
     pub cancel: Arc<AtomicBool>,
+    /// An install may follow (the start-up update on). False with it off: the list and the
+    /// version are only read, a remembered list is not asked again for an install, and no running
+    /// Claude Code is looked for.
+    pub install: bool,
 }
 
 /// The native program is missing: what can be put back.
@@ -149,6 +153,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         // install the address is asked again, and only what it lists now counts.
         let mut confirming = false;
         if let (None, Some(cached), Ok(v), None) = (&read, &remembered_list, &installed, &not_native)
+            && ask.install
             && list::to_install(cached, v).is_some()
             && !cancelled()
         {
@@ -186,7 +191,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         let stamp_text = stamp.as_ref().map(Stamp::key);
         let unreadable = unreadable_why.map(|why| (why, stamp_text.is_some() && remembered.unreadable != stamp_text));
         let due = match (&passed, &installed, &not_native) {
-            (Ok(passed), Ok(v), None) => list::to_install(passed, v).is_some(),
+            (Ok(passed), Ok(v), None) if ask.install => list::to_install(passed, v).is_some(),
             _ => false,
         };
         let busy = if due && !cancelled() { (ask.running)() } else { Vec::new() };

@@ -2,6 +2,7 @@
 
 ## 0.1.21 (2026-12-09)
 
+- **Use your own Claude Code version.** With "Update Claude Code to the newest tested version" off (Settings › Claude Code › Updates), Switch uses whatever `claude` is installed and blocks nothing, JSON mode included: when that version, or one a tab runs, has not passed the compatibility check, it says once for that version (across starts and windows) that its screens were not checked against it. The list of passed versions is still read in the background, so Settings and the tabs' tips stay current.
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
 - Claude Code 2.1.340 no longer shows option previews (it asks Claude to put them in the descriptions or the reply), so a question from it never has a preview box beside the options.
 - **In-place handovers work when Claude Code runs in a subfolder of the session's project.** Such a tab now follows Claude Code to its new session after `/clear`, and the handover note is sent there. Before, the handover stopped on an empty session. An automatic handover that stopped after `/clear` asks next time, also in a reopened tab, instead of starting again at once.
