@@ -220,14 +220,25 @@ fn kill(pid: &str) {
 /// The name of a running process (`fake-claude`), or empty.
 #[cfg(not(windows))]
 fn image(pid: u32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim_end().to_owned()).unwrap_or_default()
+    // `ps`, not /proc: macOS has none. Its comm is the program's path there, a name on Linux.
+    let comm = ps(pid, "comm=");
+    comm.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+#[cfg(not(windows))]
+fn ps(pid: u32, field: &str) -> String {
+    std::process::Command::new("ps")
+        .args(["-o", field, "-p", &pid.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
 }
 
 /// Running and not a zombie (an ended process its parent has not reaped yet).
 #[cfg(not(windows))]
 fn alive(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
-    stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next()).is_some_and(|state| state != "Z")
+    let state = ps(pid, "stat=");
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// The image name of a running process (`node.exe`), or empty.
