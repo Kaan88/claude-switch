@@ -123,6 +123,10 @@ impl Waiting {
         let said = said.unwrap_or(wall).min(wall);
         let (count, last_delay) = previous.map_or((0, None), |w| (w.count, w.staged_delay));
         let fixed_delay = match last_delay {
+            // After [`LIMIT`] checks Claude's own estimate no longer sets the pace: each check
+            // waits at least twice as long as the one before, up to two hours apart (review of
+            // 0.1.21: "about 1 minute" every time made a check every six minutes for ever).
+            Some(delay) if count >= LIMIT => Some(hint.unwrap_or_default().max(delay * 2).min(BACKOFF_CAP)),
             Some(delay) => Some(hint.unwrap_or(delay * 2).min(BACKOFF_CAP)),
             None => hint,
         };
@@ -226,6 +230,20 @@ mod tests {
         assert!(!waiting.due(1, false, 1000 + 115 * 60 - 1));
         assert!(waiting.due(1, false, 1000 + 115 * 60));
         assert_eq!(Waiting::new("CI", 1000, None, None).deadline(240), 1000 + 240 * 60);
+    }
+
+    #[test]
+    fn after_six_checks_the_checks_back_off_whatever_claude_estimates() {
+        let mut previous: Option<Waiting> = None;
+        let mut delays = Vec::new();
+        for _ in 0..12 {
+            let mut waiting = Waiting::new("CI, about 1 minute", 0, None, previous.take());
+            waiting.prepare(30, 0, |s| s.to_string());
+            delays.push(waiting.staged_delay.unwrap().as_secs() / 60);
+            waiting.count += 1;
+            previous = Some(waiting);
+        }
+        assert_eq!(delays, [6, 6, 6, 6, 6, 6, 12, 24, 48, 96, 120, 120], "then two hours apart");
     }
 
     #[test]

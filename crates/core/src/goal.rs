@@ -24,6 +24,10 @@ pub const DEFAULT_NUDGES: u8 = 5;
 pub const MAX_NUDGES: u8 = 50;
 /// How long the CLI's input may rest idle with no turn end on record before the goal pauses.
 pub const RECORD_WAIT: Duration = Duration::from_secs(60);
+/// How long a MET status waits for the screen to settle before it is taken all the same: a Stop
+/// hook that runs longer than [`RECORD_WAIT`] (a test suite) may still send Claude back to work.
+/// BLOCKED and WAITING are taken after [`RECORD_WAIT`].
+pub const MET_SETTLE_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Reminders in all since the goal was set or resumed, as a multiple of the limit in a row: a
 /// handover starts the count in a row again, so without this a goal that is never met would be
 /// handed on for ever.
@@ -346,6 +350,9 @@ pub struct Goal {
     /// Since when the status of the turn that ended at this offset has waited for the screen to
     /// settle. A wait for another turn's status starts afresh.
     unsettled: Option<(u64, Instant)>,
+    /// When a reminder was last asked for: one whose turn fell out of the history kept goes again
+    /// no sooner than [`RECORD_WAIT`] after it.
+    last_send: Option<Instant>,
     /// Reminders taken back off a clear input in a row, and when the next may go.
     withdrawn: u8,
     retry_at: Option<Instant>,
@@ -390,6 +397,9 @@ pub struct Facts<'a> {
     /// A Stop hook stopped Claude at the end of the turn read now (after the goal's start): its
     /// stop reason.
     pub hook_stop: Option<String>,
+    /// Claude Code recorded the user's Esc ("[Request interrupted by user]") in the turn read
+    /// now, after the goal's last reminder (or its start): the user took the turn over.
+    pub interrupted: bool,
     /// The newest prompt of the main session at or past [`Goal::judged_from`] that the user sent
     /// (not a reminder, not a slash command).
     pub user_prompt: Option<u64>,
@@ -489,6 +499,7 @@ impl Goal {
             mcp_from: mcp_from.min(end),
             lost: None,
             unsettled: None,
+            last_send: None,
             withdrawn: 0,
             retry_at: None,
             generation: None,
@@ -534,6 +545,7 @@ impl Goal {
             mcp_from: 0,
             lost: None,
             unsettled: None,
+            last_send: None,
             withdrawn: 0,
             retry_at: None,
             generation: None,
@@ -858,6 +870,9 @@ impl Goal {
             self.hold = Some(WAIT_RETRY);
             step = Step::Wait;
         }
+        if step == Step::Send {
+            self.last_send = Some(now);
+        }
         if !self.active() {
             self.waiting = None;
         }
@@ -1016,6 +1031,14 @@ impl Goal {
                 // Missing or interrupted turn, before or after the first reminder, or the
                 // handover's first message not on record yet.
                 self.unsettled = None;
+                if f.interrupted {
+                    // The user pressed Esc in the terminal and cut the turn off: as Chat's Stop,
+                    // the user takes over and the goal pauses (DESIGN.md). Only a reminder lost
+                    // without an Esc goes again below.
+                    self.pause();
+                    self.lost = None;
+                    return Step::Wait;
+                }
                 let handover = self.floor.is_none() && !f.handover_started;
                 if !f.idle {
                     // A turn runs: nothing to say.
@@ -1028,8 +1051,12 @@ impl Goal {
                 // lost, Claude Code took it into a turn something else started, or its turn fell
                 // out of the history kept): no reason to stop the goal. It goes on as after a
                 // turn that ended without a status: the reminder goes again, in the count in a
-                // row, so the limit still bounds it. Through 0.1.20 this paused the goal.
-                let history = self.sent.is_some() && f.reminder_history_unknown;
+                // row, so the limit still bounds it. Through 0.1.20 this paused the goal. A turn out
+                // of the history kept needs no rest, but never goes within [`RECORD_WAIT`] of the
+                // last send: until the new reminder is on record the history still looks unknown.
+                let history = self.sent.is_some()
+                    && f.reminder_history_unknown
+                    && self.last_send.is_none_or(|at| now.saturating_duration_since(at) >= RECORD_WAIT);
                 let since = *self.lost.get_or_insert(now);
                 if !history && now.saturating_duration_since(since) < RECORD_WAIT {
                     return Step::Wait;
@@ -1058,16 +1085,18 @@ impl Goal {
         if f.signal.is_some() && (own || handover_turn) && !f.settled {
             // A status from a turn that just ended: taken only once the screen has rested, so a
             // Stop hook still running (before it wrote anything) can go on first. The records
-            // are read again then. Not for ever: after a while it is taken all the same, MET
-            // above all (owner, 2026-12-08: a goal answered MET paused instead, and none ever
-            // ended). A Stop hook that sent Claude back would have started another turn by now,
-            // and one that stopped it says so in the records.
+            // are read again then. Not for ever: after a while it is taken all the same (owner,
+            // 2026-12-08: a goal answered MET paused instead, and none ever ended). MET waits
+            // longer: a Stop hook running a test suite may still send Claude back, and a met goal
+            // is forgotten. The status is read afresh at each look, so it is taken only if it
+            // still stands then.
             let since = match self.unsettled {
                 Some((at, since)) if at == end => since,
                 _ => now,
             };
             self.unsettled = Some((end, since));
-            if now.saturating_duration_since(since) < RECORD_WAIT {
+            let wait = if f.signal == Some(Signal::Met) { MET_SETTLE_WAIT } else { RECORD_WAIT };
+            if now.saturating_duration_since(since) < wait {
                 self.hold = Some(f.unsettled.unwrap_or(WAIT_SETTLE));
                 return Step::Wait;
             }
@@ -2200,13 +2229,37 @@ mod tests {
         assert_eq!((g.status.clone(), g.nudges), (Status::Active, 1));
         g.sent(151, 0);
         assert_eq!(g.nudges, 2, "the limit in a row still bounds it");
-        // Recorded but cut off with no end (Esc in the terminal) is the same.
+        // Recorded but cut off with no end and no Esc on record (Claude Code took it into a
+        // turn something else started) is the same.
         let (mut g, mut f) = (goal(), facts());
         assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
         f.idle = true;
         g.step(&f, now);
         assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
         assert!(g.active());
+    }
+
+    /// Esc in the terminal that cuts the reminder's turn off is the user taking over, as Chat's
+    /// Stop (DESIGN.md): the goal pauses and sends nothing (review of 0.1.21: it typed the
+    /// reminder again a minute later).
+    #[test]
+    fn esc_in_the_terminal_pauses_the_goal_instead_of_sending_again() {
+        let now = Instant::now();
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.idle = true;
+        f.interrupted = true;
+        assert_eq!(g.step(&f, now), Step::Changed);
+        assert_eq!(g.status, Status::Paused(Paused::User));
+        for minutes in 1..10 {
+            assert_eq!(g.step(&f, now + RECORD_WAIT * minutes), Step::Wait);
+        }
+        // A turn still running when the Esc is recorded pauses too, once the turn shows as cut.
+        let (mut g, mut f) = (goal(), facts());
+        assert_eq!(round(&mut g, &mut f, 150, now), Step::Send);
+        f.interrupted = true;
+        g.step(&f, now);
+        assert_eq!(g.status, Status::Paused(Paused::User));
     }
 
     #[test]
@@ -2815,8 +2868,9 @@ mod tests {
     }
 
     /// Owner, 2026-12-08: a goal answered MET paused instead of ending, and none ever ended. A
-    /// status whose screen never settles (the bell, an unreadable screen) is held a minute, then
-    /// taken all the same: MET ends the goal, BLOCKED stops it for the user, WAITING sleeps.
+    /// status whose screen never settles (the bell, an unreadable screen) is held a minute (MET
+    /// five: a Stop hook running tests may still send Claude back), then taken all the same: MET
+    /// ends the goal, BLOCKED stops it for the user, WAITING sleeps.
     #[test]
     fn a_status_that_never_settles_is_taken_after_the_wait() {
         let now = Instant::now();
@@ -2834,10 +2888,15 @@ mod tests {
             f.idle = true;
             f.settled = false;
             f.unsettled = Some(why);
+            let wait = if status == Status::Met { MET_SETTLE_WAIT } else { RECORD_WAIT };
             g.step(&f, now);
             assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(why)));
             assert_eq!(g.step(&f, now + RECORD_WAIT - Duration::from_secs(1)), Step::Wait);
-            assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Changed);
+            if status == Status::Met {
+                assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Wait, "MET is not taken after a minute");
+            }
+            assert_eq!(g.step(&f, now + wait - Duration::from_secs(1)), Step::Wait);
+            assert_eq!(g.step(&f, now + wait), Step::Changed);
             assert_eq!(g.status, status);
         }
         // Settling in between starts the wait again.
@@ -2860,6 +2919,8 @@ mod tests {
         g.step(&f, now + RECORD_WAIT);
         assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(WAIT_SETTLE)));
         g.step(&f, now + RECORD_WAIT * 2);
+        assert_eq!(g.status, Status::Active);
+        g.step(&f, now + RECORD_WAIT + MET_SETTLE_WAIT);
         assert_eq!(g.status, Status::Met);
     }
 
@@ -2904,7 +2965,7 @@ mod tests {
         g.step(&f, now + RECORD_WAIT);
         assert_eq!(g.status, Status::Active);
         f.unread = false;
-        g.step(&f, now + RECORD_WAIT * 2);
+        g.step(&f, now + Duration::from_secs(5) + MET_SETTLE_WAIT);
         assert_eq!(g.status, Status::Met);
     }
 
@@ -2929,7 +2990,7 @@ mod tests {
         f.signal = Some(Signal::Met);
         g.step(&f, now + RECORD_WAIT * 30);
         assert_eq!((g.status.clone(), g.hold), (Status::Active, Some(WAIT_SETTLE)), "a wait of its own");
-        g.step(&f, now + RECORD_WAIT * 31);
+        g.step(&f, now + RECORD_WAIT * 30 + MET_SETTLE_WAIT);
         assert_eq!(g.status, Status::Met);
     }
 
@@ -3054,7 +3115,8 @@ mod tests {
         }
     }
 
-    /// The last reminder's turn fell out of the history kept: sent again at once, not paused.
+    /// The last reminder's turn fell out of the history kept: sent again without the rest, not
+    /// paused, but no sooner than a minute after the last send.
     #[test]
     fn a_reminder_whose_turn_is_not_in_the_history_kept_is_sent_again() {
         let now = Instant::now();
@@ -3064,8 +3126,16 @@ mod tests {
         f.ended = Some(300);
         f.idle = true;
         f.reminder_history_unknown = true;
-        assert_eq!(g.step(&f, now), Step::Send);
+        assert_eq!(g.step(&f, now + RECORD_WAIT), Step::Send);
         assert!(g.active());
+        // Until the new reminder is on record the history still looks unknown: never sent again
+        // within a minute of the last send (review of 0.1.21: four sends in four seconds).
+        g.sent(301, 0);
+        for secs in [1, 4, 30, 59] {
+            assert_ne!(g.step(&f, now + RECORD_WAIT + Duration::from_secs(secs)), Step::Send, "{secs} s");
+        }
+        assert_eq!(g.step(&f, now + RECORD_WAIT * 2), Step::Send);
+        assert_eq!(g.nudges, 2);
     }
 
     /// A reminder taken back off a clear input (a question, a permission prompt, an agent's view

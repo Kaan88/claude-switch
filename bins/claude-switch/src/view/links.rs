@@ -112,9 +112,15 @@ impl NamedFile {
         !self.reveal_only && has_document_type(&self.path)
     }
 
-    #[cfg(test)]
+    /// Only shown in its folder: never opened, previewed or read.
     pub fn reveal_only(&self) -> bool {
         self.reveal_only
+    }
+
+    /// A file only shown in its folder, for tests elsewhere in the view.
+    #[cfg(test)]
+    pub fn shown_only(path: PathBuf) -> Self {
+        NamedFile { path, view_only: false, other: None, folder: false, reveal_only: true }
     }
 
     fn external_path(&self) -> Option<&Path> {
@@ -147,16 +153,29 @@ pub fn markdown_destination(s: &str) -> Option<String> {
     (local(&path) && is_markdown(Path::new(&path))).then_some(path)
 }
 
+/// As [`resolve_recent`], as on a system that can show a file in its folder.
 #[cfg(test)]
 pub fn resolve(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>) -> Option<NamedFile> {
-    resolve_recent(s, cwd, touched, &[])
+    resolve_in(s, cwd, touched, &[], true)
 }
 
 /// As [`resolve`], with the transcript's own outside writes newest first: a bare file name
 /// (no folder) that is also the name of one of them means that file, the newest, and the
 /// session folder's file of the same name, if there is one, is kept as the other candidate. A
 /// relative path with a folder in it still means the session folder's file only.
+/// A file outside the session that could only be shown in its folder is no link where Switch
+/// cannot show one there ([`crate::run::REVEALS`]: Windows only): a click would do nothing.
 pub fn resolve_recent(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>, recent: &[PathBuf]) -> Option<NamedFile> {
+    resolve_in(s, cwd, touched, recent, crate::run::REVEALS)
+}
+
+fn resolve_in(
+    s: &str,
+    cwd: &Path,
+    touched: &BTreeSet<PathBuf>,
+    recent: &[PathBuf],
+    reveals: bool,
+) -> Option<NamedFile> {
     let normalized = transcript_path(s, cwd)?;
     // A folder anywhere on a local fixed volume: opening it in Explorer starts nothing.
     if folder_shaped(s)
@@ -171,7 +190,8 @@ pub fn resolve_recent(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>, recent: 
         // `C:\Users\…\Desktop\…\x.zip` was no link): shown in its folder, which starts nothing,
         // as a folder link there would be. Never through a parent hop.
         let hops = s.split(['/', '\\']).any(|part| part == "..");
-        return (absolute_shaped(s) && !hops && open_local_file(&normalized, false).is_some()).then_some(NamedFile {
+        let shown = reveals && absolute_shaped(s) && !hops;
+        return (shown && open_local_file(&normalized, false).is_some()).then_some(NamedFile {
             path: normalized,
             view_only: false,
             other: None,
@@ -659,6 +679,23 @@ mod tests {
         assert_eq!(absolute_shaped(zip), cfg!(windows));
         assert_eq!(absolute_shaped(&format!(r"\\?\{zip}")), cfg!(windows));
         assert_eq!(absolute_shaped("/home/x/a.zip"), !cfg!(windows));
+    }
+
+    /// Review of 0.1.21: off Windows Switch cannot show a file in its folder, so a whole path
+    /// outside the session that could only be shown there is no link (it did nothing).
+    #[test]
+    fn a_file_only_shown_in_its_folder_is_a_link_only_where_it_can_be_shown() {
+        let outside = crate::testing::Scratch::created("cs-reveal-where");
+        let cwd = crate::testing::Scratch::created("cs-reveal-where-cwd");
+        let zip = outside.join("a.zip");
+        std::fs::write(&zip, "PK").unwrap();
+        let name = zip.to_str().unwrap();
+        let file = resolve_recent(name, &cwd, &BTreeSet::new(), &[]);
+        assert_eq!(file.is_some(), crate::run::REVEALS, "{file:?}");
+        assert!(resolve_in(name, &cwd, &BTreeSet::new(), &[], false).is_none());
+        // What the session itself wrote there still opens as before.
+        let touched = BTreeSet::from([zip.clone()]);
+        assert!(resolve_in(name, &cwd, &touched, &[], false).is_some_and(|f| !f.reveal_only));
     }
 
     #[test]

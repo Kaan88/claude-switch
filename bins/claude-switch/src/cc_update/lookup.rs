@@ -207,6 +207,15 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         let tell_not_native = shown.is_some() && remembered.not_native != shown;
         next.not_native = shown;
         let cancelled = cancelled();
+        // Another window may have said a version was not checked since this lookup read the
+        // file: read that list again right before writing, and keep what it added.
+        if !cancelled && let Some(now) = ask.remembered.as_deref().and_then(Remembered::read) {
+            for version in now.unchecked_said {
+                if !next.unchecked_said.contains(&version) {
+                    next.unchecked_said.push(version);
+                }
+            }
+        }
         if !cancelled
             && next != remembered
             && let Some(file) = &ask.remembered

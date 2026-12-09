@@ -318,7 +318,9 @@ mod tests {
         let no_extra = |_| Vec::new();
         // Existing files the session never wrote are only shown in their folder.
         let first = refs.update(true, &[(id(1), prose.clone()), (id(2), tool("Read", ToolState::Ok))], &cwd, no_extra);
-        assert!(first.iter().any(|(at, r)| *at == id(1) && r.contains_key(other)), "{first:?}");
+        // Off Windows they are no link at all: nothing could show them there.
+        let other_linked = first.iter().any(|(at, r)| *at == id(1) && r.contains_key(other));
+        assert_eq!(other_linked, crate::run::REVEALS, "{first:?}");
         assert!(first.iter().all(|(_, r)| r.values().all(|f| f.reveal_only())), "{first:?}");
         let failed = refs.update(false, &[(id(3), tool("Write", ToolState::Failed))], &cwd, no_extra);
         assert!(failed.iter().all(|(_, r)| r.values().all(|f| f.reveal_only())), "a failed write grants nothing");

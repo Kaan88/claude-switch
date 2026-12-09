@@ -1986,6 +1986,26 @@ fn a_thought_shown_as_an_update_is_never_the_turns_status() {
     }
 }
 
+/// Esc in the terminal cutting the reminder's turn off is the user taking over: the goal pauses
+/// and types nothing (review of 0.1.21: the reminder went again a minute later).
+#[test]
+fn esc_in_the_terminal_during_the_reminders_turn_pauses_the_goal() {
+    let mut f = live();
+    set(&mut f);
+    reminded(&mut f);
+    prompt(&mut f, 100, &goal::nudge(GOAL));
+    tool(&mut f, 130);
+    let kind = NoticeKind::Interrupted;
+    record(&mut f, 140, ItemKind::Notice { kind, text: "Request interrupted by user".into() });
+    idle(&mut f);
+    tick(&mut f, SECOND);
+    for _ in 0..3 {
+        tick(&mut f, goal::RECORD_WAIT);
+    }
+    assert_eq!(goal(&mut f).status, Status::Paused(Paused::User));
+    assert!(!f.writes().iter().any(|w| w.starts_with(b"\x1b[200~")), "no reminder typed");
+}
+
 #[test]
 fn a_status_before_a_stop_hook_continued_the_turn_is_not_read_after_a_notification() {
     // The reminder's turn ended with MET, a blocking Stop hook continued it, tools ran, Esc, and
@@ -2743,7 +2763,8 @@ fn a_stop_hooks_feedback_after_the_status_refuses_it_on_the_earlier_path_and_com
 #[test]
 fn a_status_that_never_settles_is_taken_after_the_wait() {
     // Owner, 2026-12-08: MET must end the goal even when the screen cannot be read. Held a minute
-    // with the reason, then taken (through 0.1.20 the goal paused instead).
+    // with the reason (MET five: a Stop hook may still send Claude back), then taken (through
+    // 0.1.20 the goal paused instead).
     for (reply, status) in [
         ("GOAL STATUS: MET", Status::Met),
         ("GOAL STATUS: BLOCKED - no key", Status::Paused(Paused::Blocked("no key".into()))),
@@ -2759,6 +2780,10 @@ fn a_status_that_never_settles_is_taken_after_the_wait() {
         assert_eq!((goal(&mut f).status, goal(&mut f).hold), (Status::Active, Some(why)));
         for _ in 0..4 {
             tick(&mut f, goal::RECORD_WAIT / 2);
+        }
+        if status == Status::Met {
+            assert_eq!(goal(&mut f).status, Status::Active, "MET waits longer");
+            tick(&mut f, goal::MET_SETTLE_WAIT);
         }
         assert_eq!(goal(&mut f).status, status);
         assert!(f.writes().is_empty());

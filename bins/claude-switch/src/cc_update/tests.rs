@@ -181,6 +181,27 @@ fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch,
     }
 }
 
+/// Review of 0.1.21: a second window said "not checked" for a version while the first window's
+/// lookup ran; the lookup's write of the file it read at its start dropped that, and the same
+/// version was said again at the next start.
+#[test]
+fn the_lookup_keeps_a_version_another_window_said_while_it_ran() {
+    let dir = Scratch::created("cs-cc-lookup-merge");
+    let program = stand_in(&dir, "2.1.335");
+    let base = served(&dir, &["2.1.333"]);
+    let file = dir.join("claude-code-ok.json");
+    let mut ask = ask(&dir, base, Some(program), no_fetch(), 10_000);
+    ask.install = false;
+    lookup::run(&ask, || {
+        let mut other = list::Remembered::read(&file).unwrap_or_default();
+        other.unchecked_said.push(v("2.1.340"));
+        other.write(&file).unwrap();
+    });
+    let kept = list::Remembered::read(&file).unwrap();
+    assert_eq!(kept.unchecked_said, [v("2.1.340")]);
+    assert_eq!(kept.passed, [v("2.1.333")], "the lookup's own answer is written too");
+}
+
 #[test]
 fn the_lookup_reads_the_list_and_the_version_and_remembers_both_for_the_next_start() {
     let dir = Scratch::created("cs-cc-lookup");

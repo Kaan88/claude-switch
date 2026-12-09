@@ -368,9 +368,27 @@ pub fn open_folder(folder: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether [`reveal`] can show a file in its folder here (Explorer: Windows only).
+pub const REVEALS: bool = cfg!(windows);
+
+/// Explorer's `/select,` with `path` quoted as one argument: Explorer splits its command line at
+/// commas, so an unquoted `C:\out\a,b.zip` selected nothing. A path with a quote is refused (links
+/// never hold one).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_arg(path: &Path) -> io::Result<OsString> {
+    if path.as_os_str().to_string_lossy().contains('"') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut arg = OsString::from("/select,\"");
+    arg.push(path.as_os_str());
+    arg.push("\"");
+    Ok(arg)
+}
+
 pub fn reveal(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt as _;
         let mut folder = [0u16; 260];
         // SAFETY: the supplied buffer matches the capacity passed to GetWindowsDirectoryW.
         let n = unsafe {
@@ -393,7 +411,8 @@ pub fn reveal(path: &Path) -> io::Result<()> {
             place: Place::Detached,
             label: String::new(),
         };
-        command_for(&launch, &native_program(&launch.program)?).arg("/select,").arg(path).spawn().map(drop)
+        // One raw argument, quoted here: `Command` quotes only an argument with a space.
+        command_for(&launch, &native_program(&launch.program)?).raw_arg(select_arg(path)?).spawn().map(drop)
     }
     #[cfg(not(windows))]
     {
@@ -452,6 +471,13 @@ pub fn resolve(program: &Path, path: &OsString, pathext: &OsString) -> Option<Pa
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn explorer_gets_the_path_to_select_quoted_whole_even_with_a_comma() {
+        let arg = select_arg(Path::new(r"C:\out\a,b.zip")).unwrap();
+        assert_eq!(arg, r#"/select,"C:\out\a,b.zip""#);
+        assert!(select_arg(Path::new(r#"C:\out\a".zip"#)).is_err());
+    }
 
     #[test]
     fn a_folder_opens_as_a_folder_never_as_a_sibling_program() {

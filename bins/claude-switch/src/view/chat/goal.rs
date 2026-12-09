@@ -402,6 +402,7 @@ struct Read {
     handover_turn: bool,
     earlier_signal: Option<(u64, u64, Signal)>,
     hook_stop: Option<String>,
+    interrupted: bool,
     reminder_end: Option<u64>,
     reminder_history_unknown: bool,
 }
@@ -669,6 +670,12 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
             let (id, item) = items.iter().rev().find(|(_, item)| !after_end(&item.kind))?;
             stopped(item).filter(|_| id.offset >= goal.answers_from().unwrap_or(0))
         });
+    // Claude Code's record of an Esc in the turn read now, after the goal's last reminder went (or
+    // where it starts): the user cut the turn off in the terminal and takes over.
+    let esc_from = boundary.map_or(0, |at| at.saturating_add(1)).max(goal.last_enter().max(goal.answers_from()).unwrap_or(0));
+    let interrupted = items
+        .range(ItemId { offset: esc_from, block: 0 }..)
+        .any(|(_, item)| matches!(item.kind, ItemKind::Notice { kind: NoticeKind::Interrupted, .. }));
     let empty = info.latest.is_none() && boundary.is_none() && items.is_empty() && !pane.chat.first_sent;
     let reminder_end = prior_end.or(rest_end).or_else(|| ended.filter(|_| reminder_answer));
     let waiting_end = match (&earlier_signal, &signal) {
@@ -691,6 +698,7 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         handover_turn,
         earlier_signal,
         hook_stop,
+        interrupted,
         reminder_end,
         reminder_history_unknown,
     }
@@ -1297,6 +1305,7 @@ impl AppState {
             facts.handover_turn = read.handover_turn;
             facts.earlier_signal = read.earlier_signal;
             facts.hook_stop = read.hook_stop;
+            facts.interrupted = read.interrupted;
             facts.reminder_end = read.reminder_end;
             facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
