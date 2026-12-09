@@ -404,7 +404,7 @@ fn a_waiting_json_tab_sends_one_timed_check() {
     app.goal_tick(now + Duration::from_secs(61), true);
     assert!(says(&fake).is_empty());
     let goal = app.tabs.get(id).unwrap().goal.as_ref().unwrap();
-    assert_eq!((goal.nudges, goal.total), (0, 2));
+    assert_eq!((goal.nudges, goal.total), (0, 1));
 }
 
 #[test]

@@ -401,7 +401,6 @@ struct Read {
     reminder_answer: bool,
     handover_turn: bool,
     earlier_signal: Option<(u64, u64, Signal)>,
-    queued_nudge: Option<u64>,
     hook_stop: Option<String>,
     reminder_end: Option<u64>,
     reminder_history_unknown: bool,
@@ -420,15 +419,13 @@ fn local_command(kind: &ItemKind) -> bool {
 fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
     let info = &pane.model.chat;
     let items = &pane.model.items;
-    let (mut user_prompt, mut nudge_prompt, mut queued_nudge) = (None, None, None);
+    let (mut user_prompt, mut nudge_prompt) = (None, None);
     if let Some(from) = goal.judged_from() {
         for (id, item) in items.range(ItemId { offset: from, block: 0 }..).rev() {
             let ItemKind::Prompt { text, synthetic: false, queued, .. } = &item.kind else { continue };
             if goal.matches_reminder(text) {
                 // A queued reminder was handed to a turn something else started: it started none.
-                if *queued {
-                    queued_nudge.get_or_insert(id.offset);
-                } else {
+                if !*queued {
                     // One Enter can own only one starting prompt. If there are two since
                     // that Enter, the later copy is another message, even if byte-identical.
                     if goal.last_enter().is_some_and(|start| start <= id.offset)
@@ -693,7 +690,6 @@ fn read(pane: &crate::view::Pane, goal: &Goal) -> Read {
         reminder_answer,
         handover_turn,
         earlier_signal,
-        queued_nudge,
         hook_stop,
         reminder_end,
         reminder_history_unknown,
@@ -1227,7 +1223,10 @@ impl AppState {
         // A reminder is on the CLI's input and the gate waits to see it there before Enter.
         if let Some((end, generation)) = tab.goal_sending {
             let chat = &mut pane.chat;
-            if chat.goal_echo_pending() || chat.goal_retry_pending() {
+            // Its echo is awaited, or it is being taken back off the input (a question, a
+            // permission prompt or an agent's view came in between): its outcome decides, for as
+            // long as that takes. Through 0.1.20 a withdrawal still on its way paused the goal.
+            if chat.goal_echo_pending() || chat.goal_withdrawing() {
                 return Step::Wait;
             }
             tab.goal_sending = None;
@@ -1239,6 +1238,8 @@ impl AppState {
                 // A delivery won the input. The unsent reminder does not count, and the normal
                 // turn and gate checks decide when to stage it again.
                 Some(GoalOutcome::Recovered) => {}
+                // Taken off a clear input: it goes again a little later.
+                Some(GoalOutcome::Withdrawn) => goal.withdrawn(now),
                 // Not entered, or nothing says it was (a withdrawal still on its way): never
                 // counted from what the box happens to show.
                 Some(GoalOutcome::Failed) | None => {
@@ -1295,13 +1296,14 @@ impl AppState {
             facts.reminder_answer = read.reminder_answer;
             facts.handover_turn = read.handover_turn;
             facts.earlier_signal = read.earlier_signal;
-            facts.queued_nudge = read.queued_nudge;
             facts.hook_stop = read.hook_stop;
             facts.reminder_end = read.reminder_end;
             facts.reminder_history_unknown = read.reminder_history_unknown;
             let may_write = window_allows_writes && (!shown || !pane.chat.drawer_focus);
             facts.idle = goal.active() && may_write && rests(tab, now);
-            if goal.active() && (read.ended.is_some() || read.empty) {
+            // Also at an idle input with no turn end on record: the goal goes on from there
+            // after a while, and then the gate's holds and the background work decide as ever.
+            if goal.active() && (read.ended.is_some() || read.empty || facts.idle) {
                 facts.agents = agents_running(pane);
                 facts.background = live_shells(pane).next().is_some();
                 facts.work_hold = work_hold(tab);

@@ -127,6 +127,10 @@ pub(in crate::view::chat) enum GoalOutcome {
     /// Not entered: a delivery won the input and the reminder was taken off it again. It does not
     /// count, and the goal tries again when the gate allows.
     Recovered,
+    /// Not entered: something came between its paste and its Enter (a question, a permission
+    /// prompt, an agent's view, new background work) and it was taken off a clear input. It does
+    /// not count; the goal sends it again a little later (`Goal::withdrawn`).
+    Withdrawn,
     /// Not entered, and maybe left on the input, or no longer followed.
     Failed,
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Goals end when Claude says the goal is met, and keep going until then.** A `GOAL STATUS: MET` answer ends the goal even when the terminal's screen cannot be read. A goal no longer pauses while a turn, a background shell, an agent or a long transcript is still being written, while Claude waits for something, when a reminder's turn cannot be found, or when a question or permission prompt took the reminder back before it was entered: it waits, or sends the reminder again. Reminders about work that still runs, and checks on what Claude said it waits for, no longer count toward the reminder limit.
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
 
 ## 0.1.20 (2026-12-09)
