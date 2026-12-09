@@ -643,7 +643,9 @@ fn start_with_open_in_json_mode_where_it_cannot_run_says_why() {
     let scratch = crate::testing::Scratch::created("cs-new-json-refused");
     let mut st = real_dialog(&scratch);
     st.config.embedded_terminal = false;
-    assert_eq!(st.json_once_refused().map(|why| why.contains("Open CLI sessions in a tab")), Some(true));
+    // Off Windows CLI sessions always open in tabs: the setting is not offered and not read.
+    let refused = st.json_once_refused().map(|why| why.contains("Open CLI sessions in a tab"));
+    assert_eq!(refused, cfg!(windows).then_some(true));
     st.config.embedded_terminal = true;
     st.marks_read_only = true;
     assert_eq!(st.json_once_refused(), Some(crate::stream_tab::MARKS_READ_ONLY));

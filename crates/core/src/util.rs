@@ -623,6 +623,23 @@ mod tests {
         assert_eq!(std::fs::read(&tmp).unwrap(), b"keep");
     }
 
+    /// A dotfile manager's linked `~/.config` (or `$XDG_CONFIG_HOME`) is the profile folder
+    /// itself: the app's files are written in the folder it leads to. The no-link rule applies
+    /// below it, to the app's own folders.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_folder_holds_the_apps_files() {
+        let t = TempDir::new("linked-config");
+        let real = t.0.join("dotfiles").join("config");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.0.join(".config");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let roots = crate::Roots { home: t.0.clone(), appdata: link };
+        write_atomic(&roots.config_file(), b"{}").unwrap();
+        crate::util::write_json(&roots.config_file().with_file_name("marks.json"), &serde_json::json!([])).unwrap();
+        assert_eq!(names(&real.join("claude-switch")), ["config.json", "marks.json"]);
+    }
+
     #[test]
     fn the_sweep_removes_only_stale_temporary_files_of_this_apps_own_naming() {
         let t = TempDir::new("temp-sweep");

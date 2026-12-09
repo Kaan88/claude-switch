@@ -32,6 +32,7 @@ impl App for AppState {
         self.start_compact();
         self.serve_handovers();
         self.setup_notifications(cx);
+        self.install_menu_bar();
         self.autosave_start(now);
         self.timers(cx);
     }
@@ -546,6 +547,13 @@ impl AppState {
                 if !self.exit_if_requested(cx) {
                     self.timers(cx);
                 }
+            }
+            Msg::MenuBar(command) => {
+                self.menu_bar_command(cx, command);
+                if !self.exit_if_requested(cx) {
+                    self.timers(cx);
+                }
+                cx.request_redraw_all();
             }
             Msg::SessionView => self.session_ready(cx),
             Msg::ChatClipboard => {

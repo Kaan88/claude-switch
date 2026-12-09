@@ -61,10 +61,20 @@ pub fn child_removals(launch: &Launch) -> impl Iterator<Item = OsString> + '_ {
         .chain(std::env::vars_os().map(|(name, _)| name).filter(|name| scrub_name(name)))
 }
 
+/// What the AppImage's runtime exports to Switch, and only to Switch. Passed on, they would
+/// change what the children do: zsh runs every command with an exported `ARGV0` as its name (so
+/// `unxz` compresses, multi-call coreutils refuse, Python takes the AppImage for itself), and a
+/// program that looks for `APPDIR` or `APPIMAGE` would take Switch's for its own. Switch's own
+/// environment keeps them (the updater reads `APPDIR`).
+const APPIMAGE_VARS: [&str; 4] = ["APPIMAGE", "APPDIR", "ARGV0", "OWD"];
+
 fn scrub_name(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
     let starts = |prefix: &[u8]| name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
-    starts(b"ANTHROPIC_") || starts(b"CLAUDE_") || name.eq_ignore_ascii_case(b"CLAUDECODE")
+    starts(b"ANTHROPIC_")
+        || starts(b"CLAUDE_")
+        || name.eq_ignore_ascii_case(b"CLAUDECODE")
+        || cfg!(target_os = "linux") && APPIMAGE_VARS.iter().any(|var| name == var.as_bytes())
 }
 
 /// How long after a launch the same session is not opened again: it may not be in `running` yet.

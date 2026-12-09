@@ -69,6 +69,11 @@ impl Tray {
         self.added
     }
 
+    /// The icon is put in the tray before this answers: never waiting for it.
+    pub fn pending(&self) -> bool {
+        false
+    }
+
     fn needs_sync(&self, tip: &str, force: bool) -> bool {
         force || self.requested_tip.as_deref() != Some(tip)
     }

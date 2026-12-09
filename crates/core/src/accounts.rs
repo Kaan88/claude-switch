@@ -30,7 +30,7 @@ pub fn claude_json(roots: &Roots, account: &Account) -> PathBuf {
 pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path) -> Option<bool> {
     let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
     let projects = json.get("projects")?.as_object()?;
-    let key = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let key = crate::config::path_key;
     let trusted: Vec<String> = projects
         .iter()
         .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
@@ -327,10 +327,12 @@ mod tests {
             native("C:/other"): {"hasTrustDialogAccepted": false},
         }});
         put(&roots.home.join(".claude.json"), &projects.to_string());
-        assert_eq!(at(r"C:\work\repo"), Some(true));
-        assert_eq!(at(r"C:\work\repo\sub"), Some(true));
+        assert_eq!(at(r"C:\Work\repo"), Some(true));
+        assert_eq!(at(r"C:\Work\repo\sub"), Some(true));
         assert_eq!(at(r"C:\other"), Some(false));
-        assert_eq!(at(r"C:\work"), Some(false));
+        assert_eq!(at(r"C:\Work"), Some(false));
+        // Another spelling's case is the same folder on Windows and macOS, another one on Linux.
+        assert_eq!(at(r"C:\work\repo"), Some(!cfg!(target_os = "linux")));
     }
 
     #[test]

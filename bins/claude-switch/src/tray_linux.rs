@@ -25,8 +25,9 @@
 //! app when the answer comes. The toolkit registers the icon again by itself (a watcher that comes
 //! up after the app at login, a panel that restarts), so [`Tray::enabled`] turns true or false
 //! later with a wake, and the app shows a window hidden to a tray that went away
-//! (`sync_tray`). A notice sent while the server's answer is not known yet is lost if the server
-//! turns out to be missing; every notice after that falls back (`availability`).
+//! (`sync_tray`). A notice counts as shown only while the server is known to be there: sent
+//! before its first answer, it also falls back, and with no server one is sent again only once
+//! every [`RETRY`] ([`Tray::send_notice`]).
 //!
 //! Not yet (toolkit roadmap W10): the XDG activation token the panel and the notification server
 //! hand over is not passed on, which is what bringing the window forward on Wayland needs.
@@ -77,6 +78,8 @@ pub struct Tray {
     failed_at: Option<Instant>,
     /// When making the notifier last failed.
     notifier_failed_at: Option<Instant>,
+    /// When a notice was last sent.
+    sent_at: Option<Instant>,
     /// The notices shown and what a click on each shows, oldest first.
     notices: VecDeque<(notify::Id, Option<u64>)>,
     /// The usage notice shown, which the app may take back.
@@ -110,10 +113,26 @@ impl Tray {
         self.icon.as_ref().is_some_and(|icon| icon.presence() == sni::Presence::Shown)
     }
 
-    /// The notifier, unless the server is known to be missing: a notice is then not sent, so
-    /// the app falls back at once.
-    fn notifier_to_show(&mut self) -> Option<&mut Notifier> {
-        self.reach_notifier().filter(|n| n.availability() != notify::Availability::Unavailable)
+    /// Whether the icon is still waiting for the watcher's first answer: closing to the tray
+    /// then minimizes instead of quitting.
+    pub fn pending(&self) -> bool {
+        self.icon.as_ref().is_some_and(|icon| icon.presence() == sni::Presence::Unknown)
+    }
+
+    /// Sends `notification`: its id, and whether it is known to be shown (the server answered
+    /// the last call). The toolkit asks the server again only when a notice is sent, so with no
+    /// server known one is still sent once every [`RETRY`] (a server that starts after the app);
+    /// until then none is. Not known to be shown, the app falls back as well (a toast).
+    fn send_notice(&mut self, notification: &Notification) -> Option<(notify::Id, bool)> {
+        let last = self.sent_at;
+        let notifier = self.reach_notifier()?;
+        let availability = notifier.availability();
+        if availability == notify::Availability::Unavailable && last.is_some_and(|at| at.elapsed() < RETRY) {
+            return None;
+        }
+        let id = crate::keytrace::time("notify_show", || notifier.show(notification)).ok()?;
+        self.sent_at = Some(Instant::now());
+        Some((id, availability == notify::Availability::Available))
     }
 
     /// `force` changes nothing here: the menu is the panel's and the tooltip is sent on change, and
@@ -136,7 +155,8 @@ impl Tray {
             let wake = send.clone();
             let identity = sni::Identity { name: NAME, id: APP_ID };
             let made = crate::keytrace::time("tray_new", || {
-                glyph(TRAY_SIZE).and_then(|icon| sni::Tray::new_background(&identity, &icon, move || wake(Event::Pending)).ok())
+                glyph(TRAY_SIZE)
+                    .and_then(|icon| sni::Tray::new_background(&identity, &icon, move || wake(Event::Pending)).ok())
             });
             match made {
                 Some(mut icon) => {
@@ -214,26 +234,24 @@ impl Tray {
 
     pub fn explorer_restarted(&mut self) {}
 
-    /// Shows a notice; a click on it shows `tab`. False when there is no notification server (or
-    /// none known: the first notice before the server answered is sent, and true).
+    /// Shows a notice; a click on it shows `tab`. False unless the notification server is known
+    /// to be there (also when it was sent to a server not known yet), so the app falls back.
     pub fn notice(&mut self, title: &str, text: &str, tab: Option<u64>) -> bool {
-        let Some(notifier) = self.notifier_to_show() else { return false };
         let notification = Notification { silent: true, ..Notification::new(title, text) };
-        let Ok(id) = crate::keytrace::time("notify_show", || notifier.show(&notification)) else { return false };
+        let Some((id, shown)) = self.send_notice(&notification) else { return false };
         self.remember(id, tab);
-        true
+        shown
     }
 
     /// A usage warning: a newer one replaces the one shown, and `discard_usage_notices` takes it back.
     pub fn usage_notice(&mut self, title: &str, text: &str) -> bool {
-        let Some(notifier) = self.notifier_to_show() else { return false };
         let notification = Notification { silent: true, tag: Some("usage".into()), ..Notification::new(title, text) };
-        let Ok(id) = crate::keytrace::time("notify_show", || notifier.show(&notification)) else { return false };
+        let Some((id, shown)) = self.send_notice(&notification) else { return false };
         if let Some(old) = self.usage.replace(id) {
             self.forget_quietly(old);
         }
         self.remember(id, None);
-        true
+        shown
     }
 
     fn forget_quietly(&mut self, id: notify::Id) {
@@ -486,6 +504,30 @@ mod tests {
         // Turned off, the icon's failure is forgotten, so turning it on tries at once.
         tray.sync(false, String::new(), false);
         assert_eq!(tray.failed_at, None);
+    }
+
+    /// With no notification server, a notice falls back and is not sent again before [`RETRY`]:
+    /// the toolkit asks the server again only when one is sent. Where a server answers (a
+    /// desktop session), there is nothing to check.
+    #[test]
+    fn with_no_server_a_notice_falls_back_and_one_is_sent_again_after_a_while() {
+        let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
+        let Ok(notifier) = Notifier::new_background(&identity, || {}) else { return };
+        let until = Instant::now() + Duration::from_secs(12);
+        while notifier.availability() == notify::Availability::Unknown && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if notifier.availability() != notify::Availability::Unavailable {
+            return;
+        }
+        let mut tray = Tray { send: Some(Arc::new(|_| {})), notifier: Some(notifier), ..Tray::default() };
+        assert!(!tray.notice("t", "x", Some(1)), "falls back");
+        let sent = tray.sent_at.expect("the first is sent: the server may have come");
+        assert!(!tray.usage_notice("Usage", "x"));
+        assert_eq!(tray.sent_at, Some(sent), "not sent again so soon");
+        tray.sent_at = Some(sent - RETRY);
+        assert!(!tray.notice("t", "x", None));
+        assert!(tray.sent_at.is_some_and(|at| at > sent), "sent again after a while");
     }
 
     #[test]

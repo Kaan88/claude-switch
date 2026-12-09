@@ -50,6 +50,8 @@ pub enum Msg {
     ArchiveReportSaved(crate::archive_report::ReportResult),
     ThemeFile(Result<Option<Box<claude_switch_core::config::theme::NamedTheme>>, String>),
     Tray(crate::tray::Event),
+    /// macOS: Quit (Command+Q, the Dock's Quit, logging out), Settings or About in the menu bar.
+    MenuBar(mdshared_ui::menu_bar::AppCommand),
     /// Another process of this user asked to open a handover tab (`handover_pipe`).
     /// The ticket says whether the pipe thread gave up on it first (then it is not acted on).
     Handover(

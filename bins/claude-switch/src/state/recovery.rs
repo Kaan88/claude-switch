@@ -26,8 +26,8 @@ impl AppState {
 
     /// Saves the settings on the writer thread (`save_queue`): the result (the settings as saved,
     /// with another window's changes merged in, or a refusal) is applied at the wake its end
-    /// sends ([`Self::collect_config`]). A change made meanwhile is saved right after, from the
-    /// same baseline, so the merge takes in what the first save wrote.
+    /// sends ([`Self::collect_config`]). A change made meanwhile is saved right after, from what
+    /// the first save wrote, with the changes made since it was sent on top.
     pub fn save_config(&mut self) {
         if self.config_damaged {
             return;
@@ -74,12 +74,6 @@ impl AppState {
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let done = match done {
-            // Changed here meanwhile: saved again from the same baseline, which also takes in what
-            // this save wrote; its result is the one applied.
-            Some(Ok(_)) if self.config != *sent => {
-                self.save_config();
-                return;
-            }
             Some(done) => done,
             None => Err(Box::new((
                 claude_switch_core::Refusal::Io("The save ended without a result.".into()),
@@ -87,17 +81,28 @@ impl AppState {
             ))),
         };
         match done {
-            Ok(config) => {
+            Ok(saved) => {
+                // Changed here meanwhile: what was saved is the new baseline, and the edits made
+                // since this save was sent go on top of it and are saved in turn. Saved again from
+                // the old baseline, the merge would read this save as another window's change: a
+                // setting turned back would stay as this save left it, and a second new value
+                // would be refused.
+                let edited = self.config != *sent;
+                let config =
+                    if edited { self.source.carry_config_edits(&saved, sent, &self.config) } else { saved.clone() };
                 let workers_changed =
                     config.workers != self.config_baseline.workers || config.accounts != self.config_baseline.accounts;
                 if !config.show_usage {
                     self.disable_usage();
                 }
-                self.config_baseline = config.clone();
+                self.config_baseline = saved;
                 self.config = config;
                 self.cc_follow_base();
                 if workers_changed {
                     self.sync_worker_accounts();
+                }
+                if edited {
+                    self.save_config();
                 }
             }
             Err(failed) => {

@@ -18,6 +18,10 @@ impl Tray {
         false
     }
 
+    pub fn pending(&self) -> bool {
+        false
+    }
+
     pub fn sync(&mut self, _enabled: bool, _tip: String, _force: bool) {}
 
     pub fn explorer_restarted(&mut self) {}

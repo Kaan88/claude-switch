@@ -35,7 +35,7 @@ Seven branches, each reviewed by Opus before merging, are merged into `feat/linu
 - **P3:** `tools/package-appimage.sh`; CI's linux job runs every test and uploads the AppImage; self-update through the toolkit's AppImage updater.
 - **First Wayland run:** starts clean, screens right at 100–200 %; welcome screen, demo home and three xkb key bugs fixed. Screens: `CS_PLATFORM_SHOTS=<dir> cargo test -p claude-switch -- --ignored platform_screenshots`.
 
-**Owner's call:** the LGPL-2.1+ file in winit's KDE blur/shadow code (let through by name in the notices); the AppImage's glibc floor (build on an older system for a public release).
+**Owner's call:** the LGPL-2.1+ file in winit's KDE blur/shadow code (let through by name in the notices); the AppImage's glibc floor: 2.35 for now (the release builds on `ubuntu-22.04` and `package-appimage.sh` fails above `GLIBC_FLOOR`; `hypot` is what needs 2.35), lower only by building in an older container.
 
 **Open:**
 - `release.yml` builds the AppImage (job `linux`) and adds the Linux update entry (job `manifest`); not run on a tag yet.

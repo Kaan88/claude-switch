@@ -63,10 +63,19 @@ pub struct ChatPrefs {
     pub continue_after_limit: bool,
 }
 
-/// How a folder is kept in [`ChatPrefs::trusted_folders`]: `/` separators, no trailing one,
-/// lower case (Windows paths do not differ by case).
+/// How a folder is kept in [`ChatPrefs::trusted_folders`]: no trailing `/`; on Windows `/`
+/// separators and lower case, on macOS lower case (paths do not differ by case there, by
+/// default). On Linux as spelled: `/src/Tool` and `/src/tool` are two folders, and trust decides
+/// whether a folder's hooks run.
 pub fn folder_key(folder: &std::path::Path) -> String {
-    folder.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase()
+    path_key(&folder.to_string_lossy())
+}
+
+/// [`folder_key`] for a path as text (the keys of Claude Code's `.claude.json`).
+pub fn path_key(path: &str) -> String {
+    let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() };
+    let path = path.trim_end_matches('/');
+    if cfg!(target_os = "linux") { path.to_owned() } else { path.to_lowercase() }
 }
 
 /// At most this many trusted folders are kept (the oldest go first).
@@ -366,10 +375,18 @@ mod tests {
         assert!(p.json().get("trustedFolders").is_none(), "none: not written");
         let path = |s: &str| std::path::PathBuf::from(crate::util::testing::native(s));
         assert!(p.trust(&path(r"C:\Work\Repo\")));
-        assert!(!p.trust(&path("c:/work/repo")), "the same folder");
-        assert!(p.trusts(&path(r"C:\work\repo\sub")));
+        assert!(!p.trust(&path("C:/Work/Repo")), "the same folder");
+        // Folder names differ in case only where the file system tells them apart: Linux.
+        let linux = cfg!(target_os = "linux");
+        assert_eq!(p.trust(&path("c:/work/repo")), linux, "another case: another folder on Linux only");
+        assert!(p.trusts(&path(r"C:\Work\Repo\sub")));
+        assert_eq!(p.trusts(&path(r"C:\WORK\REPO\sub")), !linux);
         assert!(!p.trusts(&path(r"C:\work")));
-        assert_eq!(p.trusted_folders, [crate::util::testing::native("c:/work/repo")]);
+        let mut kept = vec![crate::util::testing::native(if linux { "C:/Work/Repo" } else { "c:/work/repo" })];
+        if linux {
+            kept.push(crate::util::testing::native("c:/work/repo"));
+        }
+        assert_eq!(p.trusted_folders, kept);
         assert_eq!(ChatPrefs::read(&p.json()), p);
         assert!(ChatPrefs::read(&json!({"trustedFolders": [3, ""]})).trusted_folders.is_empty());
     }

@@ -226,6 +226,30 @@ pub(crate) fn tab_name(st: &AppState, tab: &Tab) -> String {
 }
 
 impl AppState {
+    /// macOS: the toolkit's menu bar in place of winit's, whose Quit ends the process inside
+    /// AppKit (no question about running tabs, no flush of the saves, no clean exit). Its Quit,
+    /// the Dock's and logging out take the tray menu's Quit path. Elsewhere this does nothing.
+    pub fn install_menu_bar(&self) {
+        let proxy = self.proxy.clone();
+        mdshared_ui::menu_bar::install("Claude Switch", move |command| {
+            if let Some(p) = &proxy
+                && let Ok(p) = p.lock()
+            {
+                p.send(Msg::MenuBar(command));
+            }
+        });
+    }
+
+    pub fn menu_bar_command(&mut self, cx: &mut Cx<'_, Msg>, command: mdshared_ui::menu_bar::AppCommand) {
+        use mdshared_ui::menu_bar::AppCommand;
+        match command {
+            AppCommand::Quit => self.tray_chose(cx, Choice::Quit),
+            AppCommand::Settings if self.dialog.is_none() => self.command(cx.now(), crate::actions::SETTINGS, None),
+            AppCommand::About if self.dialog.is_none() => self.command(cx.now(), crate::actions::ABOUT, None),
+            AppCommand::Settings | AppCommand::About => {}
+        }
+    }
+
     pub fn setup_notifications(&mut self, cx: &mut Cx<'_, Msg>) {
         let proxy = self.proxy.clone();
         self.notifications.tray.attach(cx.window(), move |event| {
@@ -286,6 +310,10 @@ impl AppState {
             // nothing but the tray would bring a hidden one back.
             self.notifications.hidden = tray::hide(cx.window());
             self.term_focus(false);
+        } else if self.config.notifications.close_to_tray && self.notifications.tray.pending() {
+            // The panel has not answered yet (a slow desktop, just after start): the window goes
+            // down instead of the app ending, and the icon shows it again once it is there.
+            cx.window().set_minimized(true);
         } else if self.ask_quit() {
             self.quit = true;
         }
