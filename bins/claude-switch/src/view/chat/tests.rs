@@ -132,6 +132,7 @@ fn direct_input_watermark_uses_cached_discovery_path_without_rereading_head() {
         cwd: root.clone(),
         started: std::time::UNIX_EPOCH,
         verified: Default::default(),
+        beside: None,
     };
     let app = AppState::new(Source::Demo, None, Default::default());
     let mut pane = app.new_session_pane(source, root.clone());
@@ -145,6 +146,70 @@ fn direct_input_watermark_uses_cached_discovery_path_without_rereading_head() {
     pane.note_terminal_input();
     assert_eq!(pane.chat.input_floor, Some(u64::MAX));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The owner's "turkish english sfera" (2026-12-07): the session's transcript is in the project
+/// folder of `Sfera`, while the tab, and so Claude Code, runs in `Sfera\1031774`, the folder its
+/// records last name. After `/clear` Claude Code writes the new session in the project folder of
+/// the folder it runs in. The pane refused to follow it (the old transcript's folder is not the
+/// tab's folder's), so the tab stayed "could not be verified" and three in-place handovers stopped
+/// with an empty session. It follows now, finds the new transcript there or, as well, beside the
+/// old one, and never in a third project folder.
+#[test]
+fn a_clear_is_followed_when_the_tab_runs_in_a_subfolder_of_the_sessions_project() {
+    use crate::{source::Source, state::AppState};
+    const OLD: &str = "4636d0f5-0000-4000-8000-000000000001";
+    const NEW: &str = "a22bed69-0000-4000-8000-000000000002";
+    const BESIDE: &str = "2e251efa-0000-4000-8000-000000000003";
+    let scratch = crate::testing::Scratch::new("cs-follow-subfolder");
+    let config = scratch.to_path_buf();
+    let top = config.join("Sfera");
+    let sub = top.join("1031774");
+    std::fs::create_dir_all(&sub).unwrap();
+    let record = |cwd: &std::path::Path, id: &str, text: &str| {
+        let v = serde_json::json!({"type": "user", "cwd": cwd.to_string_lossy(), "sessionId": id,
+            "message": {"role": "user", "content": text}});
+        format!("{v}\n")
+    };
+    let old = crate::view::handover_transcript(&config, &top, OLD);
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, record(&sub, OLD, "work")).unwrap();
+    let app = AppState::new(Source::Demo, None, Default::default());
+    let mut pane = app.new_session_pane(model::Source::File(old.clone()), sub.clone());
+    pane.update_identity(Some(OLD), false);
+    assert_eq!(pane.verified_transcript(), Some(old.as_path()));
+
+    pane.update_identity(Some(NEW), true);
+    assert_eq!(pane.pinned_id(), Some(NEW), "the tab follows /clear");
+    assert!(!pane.chat.identity_unverified && pane.chat.awaiting_transcript, "until Claude Code writes it");
+    assert!(pane.continued.as_ref().is_some_and(|(new, old)| new == NEW && old == OLD));
+    let new = crate::view::handover_transcript(&config, &sub, NEW);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&new, record(&sub, NEW, "<command-name>/clear</command-name>")).unwrap();
+    pane.update_identity(Some(NEW), true);
+    assert_eq!(pane.verified_transcript(), Some(new.as_path()), "the tab's folder's project");
+    assert!(!pane.chat.identity_unverified && !pane.chat.awaiting_transcript);
+
+    // A second /clear whose transcript is written beside the session's first one.
+    pane.update_identity(Some(BESIDE), true);
+    assert!(pane.chat.awaiting_transcript);
+    let beside = crate::view::handover_transcript(&config, &top, BESIDE);
+    std::fs::write(&beside, record(&top, BESIDE, "<command-name>/clear</command-name>")).unwrap();
+    pane.update_identity(Some(BESIDE), true);
+    assert_eq!(pane.verified_transcript(), Some(beside.as_path()), "beside the session it came from");
+
+    // Not in some third project folder: that is no transcript of this tab's.
+    std::fs::remove_file(&new).unwrap();
+    let mut elsewhere = app.new_session_pane(model::Source::File(old.clone()), sub.clone());
+    elsewhere.update_identity(Some(OLD), false);
+    elsewhere.update_identity(Some(NEW), true);
+    let other = config.join("Other");
+    let third = crate::view::handover_transcript(&config, &other, NEW);
+    std::fs::create_dir_all(third.parent().unwrap()).unwrap();
+    std::fs::write(&third, record(&other, NEW, "x")).unwrap();
+    elsewhere.update_identity(Some(NEW), true);
+    assert!(elsewhere.verified_transcript().is_none() && elsewhere.chat.awaiting_transcript);
+    std::fs::remove_dir_all(config).unwrap();
 }
 
 #[test]

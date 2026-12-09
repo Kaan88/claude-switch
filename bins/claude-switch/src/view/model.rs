@@ -34,7 +34,15 @@ pub enum Source {
     File(PathBuf),
     Predicted(PathBuf),
     Demo(PathBuf),
-    Discover { config: PathBuf, cwd: PathBuf, started: SystemTime, verified: Arc<std::sync::OnceLock<String>> },
+    /// `beside`: the project folder of the transcript this pane followed from, when it is not
+    /// `cwd`'s, looked in as well (`Source::follow`).
+    Discover {
+        config: PathBuf,
+        cwd: PathBuf,
+        started: SystemTime,
+        verified: Arc<std::sync::OnceLock<String>>,
+        beside: Option<PathBuf>,
+    },
 }
 
 /// What a session ID's transcript looks like on disk for a [`Source::Discover`] pane.
@@ -51,24 +59,46 @@ pub(super) enum Probe {
 impl Source {
     /// A pane that follows `id` for the same process: an existing transcript of any age (`/resume`)
     /// or one the CLI has yet to write (`/clear`). `None` when this source has no project folder.
+    ///
+    /// Claude Code writes a new session's transcript in the project folder of the folder it runs
+    /// in (`cwd`, the tab's). A resumed session's own transcript may be in another one: the
+    /// session's records name the folder Claude last worked in, a subfolder of the one it was
+    /// started in, and the tab was started there (owner, 2026-12-07: "turkish english sfera" in
+    /// `Documents\Sfera`, the tab in `Documents\Sfera\1031774`; refusing to follow left three
+    /// in-place handovers on an empty session). Both folders are looked in.
     pub(super) fn follow(&self, cwd: &Path, id: &str) -> Option<Self> {
-        let config = match self {
-            Self::Discover { config, .. } => config.clone(),
+        let (config, beside) = match self {
+            Self::Discover { config, beside, .. } => (config.clone(), beside.clone()),
             Self::File(path) | Self::Predicted(path) => {
                 let dir = path.parent()?;
-                let config = dir.parent()?.parent()?.to_owned();
-                (project(&config, cwd) == dir).then_some(config)?
+                let projects = dir.parent()?;
+                if projects.file_name().is_none_or(|name| name != "projects") {
+                    return None;
+                }
+                let config = projects.parent()?.to_owned();
+                let beside = (project(&config, cwd) != dir).then(|| dir.to_owned());
+                (config, beside)
             }
             Self::Demo(_) => return None,
         };
         let verified = Arc::new(std::sync::OnceLock::new());
         verified.set(id.to_owned()).ok()?;
-        Some(Self::Discover { config, cwd: cwd.to_owned(), started: SystemTime::UNIX_EPOCH, verified })
+        Some(Self::Discover { config, cwd: cwd.to_owned(), started: SystemTime::UNIX_EPOCH, verified, beside })
     }
 
     pub(super) fn probe(&self, id: &str) -> Probe {
         match self {
-            Self::Discover { config, cwd, started, .. } => probe(&project(config, cwd), cwd, *started, id),
+            Self::Discover { config, cwd, started, beside, .. } => {
+                match (probe(&project(config, cwd), cwd, *started, id), beside) {
+                    // Not in the tab's folder's project: the one followed from may have it.
+                    (Probe::Missing(path), Some(dir)) => match discover_beside(dir, *started, id) {
+                        Ok(Some(found)) => Probe::Found(found),
+                        Ok(None) => Probe::Missing(path),
+                        Err(_) => Probe::Rejected,
+                    },
+                    (probe, _) => probe,
+                }
+            }
             Self::Predicted(path) => match fs::metadata(path) {
                 Ok(meta) if meta.is_file() => Probe::Found(path.clone()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Probe::Missing(path.clone()),
@@ -89,10 +119,38 @@ impl Source {
     pub fn find_file(&self) -> Option<PathBuf> {
         match self {
             Self::File(path) | Self::Predicted(path) | Self::Demo(path) => Some(path.clone()),
-            Self::Discover { config, cwd, started, verified } => {
-                discover(&project(config, cwd), cwd, *started, verified.get()?).ok().flatten()
-            }
+            Self::Discover { verified, .. } => self.locate(verified.get()?).ok().flatten(),
         }
+    }
+}
+
+impl Source {
+    /// A [`Source::Discover`]'s transcript of `id`: in the project folder of its `cwd`, else in
+    /// the one it followed from (`beside`). `Ok(None)` while there is none yet.
+    fn locate(&self, id: &str) -> io::Result<Option<PathBuf>> {
+        let Self::Discover { config, cwd, started, beside, .. } = self else { return Ok(None) };
+        if let Some(path) = discover(&project(config, cwd), cwd, *started, id)? {
+            return Ok(Some(path));
+        }
+        match beside {
+            Some(dir) => discover_beside(dir, *started, id),
+            None => Ok(None),
+        }
+    }
+}
+
+/// `id`'s transcript in `dir`, the project folder of a transcript the pane followed from. Its
+/// recorded folder is not compared with the tab's: that is the folder it was written for, and
+/// `id` is the one the tab's own process named.
+fn discover_beside(dir: &Path, started: SystemTime, id: &str) -> io::Result<Option<PathBuf>> {
+    if claude_switch_core::launch::validate_session_id(id).is_err() {
+        return Ok(None);
+    }
+    let path = dir.join(format!("{id}.jsonl"));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => Ok((meta.is_file() && meta.created()? >= started).then_some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -970,11 +1028,11 @@ impl Worker {
             }
             let path = match &self.source {
                 Source::File(path) | Source::Predicted(path) | Source::Demo(path) => path.clone(),
-                Source::Discover { config, cwd, started, verified } => {
+                Source::Discover { verified, .. } => {
                     let id = verified.get().ok_or_else(|| {
                         io::Error::other("Transcript not attached: session identity is unverified or ambiguous.")
                     })?;
-                    let Some(path) = discover(&project(config, cwd), cwd, *started, id)? else {
+                    let Some(path) = self.source.locate(id)? else {
                         return Ok(self.awaiting_transcript());
                     };
                     path

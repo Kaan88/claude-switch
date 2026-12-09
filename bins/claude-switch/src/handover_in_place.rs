@@ -714,6 +714,10 @@ impl AppState {
         // the tab shows that session, or once it does (`Offer`). That Send finishes it as the
         // handover (owner, 2026-12-01: no empty window after a handover).
         let may_have_cleared = job.seen.clear_entered || crate::view::chat::clear_may_have_run(given);
+        let stopped = &mut self.compact.auto.stopped_after_clear;
+        if automatic && may_have_cleared && !stopped.iter().any(|s| s.eq_ignore_ascii_case(&job.from_session)) {
+            stopped.push(job.from_session.clone());
+        }
         // The card's Open handover and Try again: the kept file, and a new start of it only while
         // the session was never cleared (nothing typed after a /clear can be sent twice so).
         card.saved = (!job.saved.as_os_str().is_empty()).then(|| job.saved.clone());
@@ -747,7 +751,7 @@ impl AppState {
                     " The handover is in the message box: press Send to continue from it, as the handover.",
                 ),
                 Offered::Later => text.push_str(
-                    " If the tab goes on to the new, empty session that /clear started, the handover waits in its message box for one Send.",
+                    " If the tab goes on to the new, empty session that /clear started, the handover waits in its message box for one Send. The original session is unchanged: reopen it from the session list to go back to it.",
                 ),
                 Offered::No => {}
             }
@@ -815,11 +819,16 @@ impl AppState {
     ) -> ContinuationMarks {
         let account = self.tabs.get(tab).and_then(|t| t.account.clone());
         let cwd = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).map(|j| j.cwd.clone());
-        let file = account
-            .as_deref()
-            .and_then(|a| claude_switch_core::account(&self.config, a).ok())
-            .zip(cwd)
-            .map(|(a, cwd)| crate::view::handover_transcript(&a.cli_dir, &cwd, new));
+        // Where the tab found or awaits it: the session's records may name another folder than
+        // the one Claude Code runs in, whose project folder it writes to (owner, 2026-12-07).
+        let found = self.tabs.get(tab).and_then(|t| t.pane.as_ref()?.transcript_of(new));
+        let file = found.or_else(|| {
+            account
+                .as_deref()
+                .and_then(|a| claude_switch_core::account(&self.config, a).ok())
+                .zip(cwd)
+                .map(|(a, cwd)| crate::view::handover_transcript(&a.cli_dir, &cwd, new))
+        });
         // The pin is judged as saved, not as this window last saw it: another window may have
         // pinned or unpinned the old session since. A file that cannot be read is reported by
         // the save below as well.
