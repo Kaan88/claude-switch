@@ -12,7 +12,7 @@
 //! itself: a missing one is offered back (a notice's button), a broken one is only said.
 //! Switch checks its own version first (`switch_update`).
 //!
-//! With "Keep the installed version" (Settings › Claude Code › Updates) nothing is installed and
+//! With the start-up update off (Settings › Claude Code › Updates) nothing is installed and
 //! nothing waits: the same lookup runs in the background, only to know the installed version and
 //! the passed ones, and a version the check has not passed is said once (remembered between
 //! starts); nothing is blocked.
@@ -175,10 +175,10 @@ pub struct CcUpdate {
     /// The missing program that may be put back (the notice's button), and the put-back running.
     missing: Option<lookup::Missing>,
     putting_back: Option<Job<Result<Version, String>>>,
-    /// "Keep the installed version": the lookup that only reads, holding nothing back.
+    /// The start-up update off: the lookup that only reads, holding nothing back.
     kept: Option<Job<lookup::Answer>>,
-    /// "Keep the installed version" is chosen (followed from the settings): a version the check
-    /// has not passed is said once and JSON mode is not refused for it.
+    /// The start-up update is off (followed from the settings): a version the check has not
+    /// passed is said once and JSON mode is not refused for it.
     pub(crate) keep: bool,
 }
 
@@ -220,8 +220,8 @@ impl CcUpdate {
         else {
             return Some(format!("Claude Code did not report a valid version for JSON mode. {reopen}"));
         };
-        // "Keep the installed version": by the owner's choice nothing is refused; a version the
-        // check has not passed (or withdrew) is said once instead (`cc_say_unchecked`).
+        // The start-up update off: by the owner's wish nothing is refused; a version the check
+        // has not passed (or withdrew) is said once instead (`cc_say_unchecked`).
         if self.keep {
             return None;
         }
@@ -288,18 +288,18 @@ impl AppState {
         };
         self.cc_update.checked_base = base;
         self.cc_update.remembered_path = path;
-        self.cc_update.keep = !self.config.updates.passed_only();
+        self.cc_update.keep = !self.config.updates.claude_code;
     }
 
-    /// Starts the lookup, at the window's start. Not in the demo or a second window. With "Keep
-    /// the installed version" it only reads, in the background: nothing waits for it.
+    /// Starts the lookup, at the window's start. Not in the demo or a second window. With the
+    /// start-up update off it only reads, in the background: nothing waits for it.
     pub fn start_cc_update(&mut self, now: Instant) {
         self.cc_read_checked();
         if self.restore.second_window {
             return;
         }
         let Some(seams) = self.cc_seams() else { return };
-        let install = self.config.updates.passed_only();
+        let install = self.config.updates.claude_code;
         let cancel = Arc::new(AtomicBool::new(false));
         let ask = lookup::Ask {
             base: self.config.updates.base.clone(),
@@ -541,7 +541,7 @@ impl AppState {
         said
     }
 
-    /// The read-only lookup of "Keep the installed version" ended: what it found is kept for
+    /// The read-only lookup (the start-up update off) ended: what it found is kept for
     /// Settings, the tabs' tips and JSON mode, and a version the check has not passed is said
     /// once. Nothing is installed, and a failure to read the list is said in Settings only.
     fn cc_kept(&mut self, answer: lookup::Answer) {
@@ -675,7 +675,7 @@ impl AppState {
     }
 
     fn cc_install(&mut self, version: Version, from: Version, base: String, now: Instant) {
-        if !self.config.updates.passed_only() || self.config.updates.base != base {
+        if !self.config.updates.claude_code || self.config.updates.base != base {
             self.cc_update.outcome = Some("Not updated: the update settings changed.".into());
             return self.cc_release(now);
         }
@@ -894,7 +894,7 @@ impl AppState {
                 ))
             }
             Phase::Ready { version, base, .. }
-                if self.config.updates.passed_only() && self.config.updates.base == *base =>
+                if self.config.updates.claude_code && self.config.updates.base == *base =>
             {
                 Some(format!("Claude Code {version} passed the check and is installed once this dialog closes."))
             }

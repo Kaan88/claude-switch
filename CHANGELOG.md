@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Use your own Claude Code version.** Settings › Claude Code › Updates now asks which Claude Code version runs: "Passed versions only" (as before, the default) or "Keep the installed version". Kept, Switch does not update Claude Code at its start and uses whatever `claude` is installed; when that version has not passed the compatibility check, it says once for that version that its screens were not checked against it, and blocks nothing (JSON mode included). The old "Update Claude Code to the newest tested version" switch becomes this choice: off reads as "Keep the installed version".
+- **Use your own Claude Code version.** With "Update Claude Code to the newest tested version" off (Settings › Claude Code › Updates), Switch uses whatever `claude` is installed and blocks nothing, JSON mode included: when that version, or one a tab runs, has not passed the compatibility check, it says once for that version (across starts and windows) that its screens were not checked against it. The list of passed versions is still read in the background, so Settings and the tabs' tips stay current.
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
 
 ## 0.1.20 (2026-12-09)

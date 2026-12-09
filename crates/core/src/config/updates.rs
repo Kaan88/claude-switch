@@ -1,15 +1,10 @@
-//! Settings › Claude Code › Updates: which Claude Code version Switch runs (the newest the
-//! compatibility check passed, installed at its start, or whatever is installed), and the one base
-//! address it reads the passed versions from (docs/DESIGN.md, "Claude Code updates at the start").
+//! Settings › Claude Code › Updates: whether Switch updates Claude Code at its start to versions
+//! the compatibility check passed, and the one base address it reads them from (docs/DESIGN.md,
+//! "Claude Code updates at the start").
 //!
 //! ```json
-//! "updates": {"app": true, "claudeCodeVersion": "passed", "claudeCode": true, "base": "https://github.com/Kaan88/claude-switch/releases/latest/download"}
+//! "updates": {"app": true, "claudeCode": true, "base": "https://github.com/Kaan88/claude-switch/releases/latest/download"}
 //! ```
-//!
-//! `claudeCodeVersion` is `"passed"` or `"installed"`. Before it, an on/off `claudeCode` said
-//! whether the start-up update ran; a file without the new key is read from it (off: keep the
-//! installed version), and it is still written beside it (`true` for passed), so an older Switch
-//! reading the same file does what this one does.
 
 use serde_json::{Value, json};
 
@@ -19,44 +14,20 @@ pub const DEFAULT_UPDATE_BASE: &str = "https://github.com/Kaan88/claude-switch/r
 /// The longest base address kept.
 const MAX_BASE: usize = 1024;
 
-/// Which Claude Code version Switch runs (Settings › Claude Code › Updates).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CcVersion {
-    /// Install, at the start, the newest Claude Code the check passed (the default, owner).
-    #[default]
-    Passed,
-    /// No update at the start: whatever `claude` is installed runs; a version the check has not
-    /// passed is said once, and nothing is blocked (owner, 2026-12-09).
-    Installed,
-}
-
-impl CcVersion {
-    fn key(self) -> &'static str {
-        match self {
-            CcVersion::Passed => "passed",
-            CcVersion::Installed => "installed",
-        }
-    }
-
-    fn from_key(s: &str) -> Option<CcVersion> {
-        [CcVersion::Passed, CcVersion::Installed].into_iter().find(|v| v.key() == s)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdatePrefs {
     /// Check for and prepare a Claude Switch update at launch.
     pub app: bool,
-    /// Which Claude Code version runs: the newest passed one, installed at the start, or the
-    /// installed one as it is.
-    pub claude_code: CcVersion,
+    /// Install, at the start, the newest Claude Code the check passed (on by default, owner).
+    /// Off: the installed version runs, an unchecked one said once, never blocked.
+    pub claude_code: bool,
     /// An HTTPS base address without credentials, or a folder for the Claude Code list.
     pub base: String,
 }
 
 impl Default for UpdatePrefs {
     fn default() -> Self {
-        UpdatePrefs { app: true, claude_code: CcVersion::Passed, base: DEFAULT_UPDATE_BASE.into() }
+        UpdatePrefs { app: true, claude_code: true, base: DEFAULT_UPDATE_BASE.into() }
     }
 }
 
@@ -65,34 +36,13 @@ impl UpdatePrefs {
         let d = Self::default();
         UpdatePrefs {
             app: v.get("app").and_then(Value::as_bool).unwrap_or(d.app),
-            // The choice, else the on/off switch it replaced (off: the installed version).
-            claude_code: v
-                .get("claudeCodeVersion")
-                .and_then(Value::as_str)
-                .and_then(CcVersion::from_key)
-                .or_else(|| {
-                    v.get("claudeCode")
-                        .and_then(Value::as_bool)
-                        .map(|on| if on { CcVersion::Passed } else { CcVersion::Installed })
-                })
-                .unwrap_or(d.claude_code),
+            claude_code: v.get("claudeCode").and_then(Value::as_bool).unwrap_or(d.claude_code),
             base: v.get("base").and_then(Value::as_str).and_then(|s| check_base(s).ok()).unwrap_or(d.base),
         }
     }
 
     pub(crate) fn json(&self) -> Value {
-        json!({
-            "app": self.app,
-            "claudeCodeVersion": self.claude_code.key(),
-            // For an older Switch reading the same file: its switch, on only for passed versions.
-            "claudeCode": self.claude_code == CcVersion::Passed,
-            "base": self.base,
-        })
-    }
-
-    /// The start-up update runs (passed versions only).
-    pub fn passed_only(&self) -> bool {
-        self.claude_code == CcVersion::Passed
+        json!({"app": self.app, "claudeCode": self.claude_code, "base": self.base})
     }
 }
 
@@ -193,35 +143,9 @@ mod tests {
     #[test]
     fn the_settings_read_their_defaults_and_refuse_a_bad_base() {
         assert_eq!(UpdatePrefs::read(&Value::Null), UpdatePrefs::default());
-        let read = UpdatePrefs::read(&json!({"claudeCodeVersion": "installed", "base": "http://plain.example"}));
-        assert_eq!(
-            read,
-            UpdatePrefs { app: true, claude_code: CcVersion::Installed, base: DEFAULT_UPDATE_BASE.into() }
-        );
-        for version in [CcVersion::Passed, CcVersion::Installed] {
-            let kept = UpdatePrefs { app: false, claude_code: version, base: "https://mirror.example/cs".into() };
-            assert_eq!(UpdatePrefs::read(&kept.json()), kept);
-        }
-    }
-
-    /// The on/off switch of before is read into the choice, and still written beside it, so an
-    /// older Switch reading the same file does the same.
-    #[test]
-    fn the_old_on_off_switch_is_read_into_the_choice_and_still_written_for_older_switches() {
-        let off = UpdatePrefs::read(&json!({"claudeCode": false}));
-        assert_eq!(off.claude_code, CcVersion::Installed, "off: no update, the installed version runs");
-        assert!(!off.passed_only());
-        assert_eq!(UpdatePrefs::read(&json!({"claudeCode": true})).claude_code, CcVersion::Passed);
-        assert_eq!(UpdatePrefs::read(&json!({})).claude_code, CcVersion::Passed, "the default");
-        // The choice wins over the old key; an unknown choice falls back to the old key.
-        let both = json!({"claudeCodeVersion": "passed", "claudeCode": false});
-        assert_eq!(UpdatePrefs::read(&both).claude_code, CcVersion::Passed);
-        let unknown = json!({"claudeCodeVersion": "pinned", "claudeCode": false});
-        assert_eq!(UpdatePrefs::read(&unknown).claude_code, CcVersion::Installed);
-        // Saved: the choice and the old switch, which an older Switch reads alone.
-        let saved = UpdatePrefs { claude_code: CcVersion::Installed, ..Default::default() }.json();
-        let pair = |s: &Value| (s["claudeCodeVersion"].as_str().map(str::to_owned), s["claudeCode"].as_bool());
-        assert_eq!(pair(&saved), (Some("installed".to_owned()), Some(false)));
-        assert_eq!(pair(&UpdatePrefs::default().json()), (Some("passed".to_owned()), Some(true)));
+        let read = UpdatePrefs::read(&json!({"claudeCode": false, "base": "http://plain.example"}));
+        assert_eq!(read, UpdatePrefs { app: true, claude_code: false, base: DEFAULT_UPDATE_BASE.into() });
+        let kept = UpdatePrefs { app: false, claude_code: true, base: "https://mirror.example/cs".into() };
+        assert_eq!(UpdatePrefs::read(&kept.json()), kept);
     }
 }

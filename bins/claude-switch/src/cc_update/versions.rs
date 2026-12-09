@@ -2,7 +2,7 @@
 //! session (`<config folder>/sessions/<pid>.json`, `"version"`), read once per process. A tab that
 //! runs a version newer than the newest one the compatibility check passed (Claude Code updated
 //! itself, or was updated by hand) is said once per version: Chat may misread its screens. With
-//! "Keep the installed version", any version the check has not passed is said instead, once per
+//! the start-up update off, any version the check has not passed is said instead, once per
 //! version across starts (remembered in `claude-code-ok.json`).
 
 use std::collections::HashMap;
@@ -62,8 +62,8 @@ impl AppState {
         self.cc_warn_newer();
     }
 
-    /// Says once per version that a tab runs one newer than the newest checked version (with
-    /// "Keep the installed version": one the check has not passed).
+    /// Says once per version that a tab runs one newer than the newest checked version (with the
+    /// start-up update off: one the check has not passed).
     pub(super) fn cc_warn_newer(&mut self) {
         if self.cc_update.keep {
             let mut tabs: Vec<Version> = self.tabs.list.iter().filter_map(|tab| self.cc_tab_version(tab)).collect();
@@ -95,7 +95,7 @@ impl AppState {
         );
     }
 
-    /// With "Keep the installed version": says once per version, across starts and windows, that
+    /// With the start-up update off: says once per version, across starts and windows, that
     /// `version` has not passed the compatibility check, so Switch's screens were not checked
     /// against it. Nothing is blocked. Not while the start's lookup still reads (it rewrites the
     /// remembered file; its end says it), nor while no list is known (whether it passed is not
@@ -128,8 +128,8 @@ impl AppState {
             "Claude Code not checked with Switch",
             format!(
                 "Claude Code {version} {why}, so Switch's screens were not checked against it: Chat may misread \
-                 them. Nothing is blocked; Settings › Claude Code › Updates keeps the installed version by \
-                 your choice. This is said once for this version."
+                 them. Nothing is blocked: the update to the newest tested version is off in Settings › \
+                 Claude Code › Updates. This is said once for this version."
             ),
         );
         true

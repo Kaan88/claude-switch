@@ -134,7 +134,7 @@ pub struct Remembered {
     pub not_native: Option<String>,
     /// The program whose version could not be read ([`Stamp::key`]), once it was said.
     pub unreadable: Option<String>,
-    /// With "Keep the installed version": the versions the check had not passed, once each was
+    /// With the start-up update off: the versions the check had not passed, once each was
     /// said (that Switch's screens were not checked against it).
     pub unchecked_said: Vec<Version>,
 }

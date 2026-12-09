@@ -3271,7 +3271,7 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
    again, so most starts do not wait at all. A remembered list never leads to an install by
    itself: the installer asks the address again just before starting, even if the lookup read it
    moments ago. If the list cannot be read or the version no longer counts, the tabs open on the
-   installed version. A lookup that waited for a dialog is discarded if "Keep the installed version" is now chosen or
+   installed version. A lookup that waited for a dialog is discarded if updates are now off or
    the configured address differs from the one that answered.
 3. Until the lookup ends, the tabs wait: `restore_tabs_if_always` does nothing, and Reopen and New
    session (`begin_tab_restore`, `ask_new_session`, so the button, Ctrl+N, the palette and a
@@ -3343,8 +3343,8 @@ while `claude-switch.exe` is the new one, and Claude Code runs the installed fil
    version and what this start's check came to.
 
 Not in the demo, not in a second window (the first one checks; its tabs would hold the file
-anyway), and not with "Keep the installed version" (below). Settings › Claude Code › Updates:
-"Claude Code version" (below) and the address, one base for both files (default
+anyway), and not with the setting off (below). Settings › Claude Code › Updates: "Update Claude
+Code to the newest tested version" (on by default) and the address, one base for both files (default
 `https://github.com/Kaan88/claude-switch/releases/latest/download`; an `https` address without
 user, query or fragment, or a full folder path); the address is kept as typed and saved only by
 Save, so typing does no work, and it is read at the next start. Plain `http` is refused (the
@@ -3353,35 +3353,29 @@ owner's Forgejo mirror (`tools/forgejo-mirror/`) is entered as its raw branch ad
 `https://git.kweb.ovh/<owner>/claude-switch-updates/raw/branch/main/`; a trailing slash is dropped
 and the file is read beside it.
 
-### Keeping the installed version (decided 2026-12-09)
+### With the start-up update off: the installed version (decided 2026-12-09)
 
 The owner may run a Claude Code of their own instead of only passed versions: a newer one waited
-days (2.1.337 to 2.1.339) on a check that failed for reasons of its own. Settings › Claude Code ›
-Updates, "Claude Code version", is a choice of two:
+days (2.1.337 to 2.1.339) on a check that failed for reasons of its own. With the start-up update
+off (`updates.claudeCode` false; help: "Your installed version; an unchecked one is warned about,
+never blocked."), nothing is installed and nothing waits: the tabs, Reopen and New session go at
+once. Switch runs whatever `claude` is installed (never a downgrade: it installs nothing at all).
+The same lookup still runs, on a job in the background and only reading (`lookup::Ask::install`
+false: a remembered list is not asked again for an install, and no running Claude Code is looked
+for), so the installed version, the passed versions, the tabs' tips and Settings stay known; a
+failure of it is said only in Settings' row. When the installed version, or the version a tab
+runs, is not one the check passed (or was withdrawn), older ones included, one notice says that
+Switch's screens were not checked against it and that nothing is blocked, **once per version**:
+the versions said are remembered in `claude-code-ok.json` (`uncheckedSaid`), so neither another
+start nor another window says it again. Nothing is said while no list is known (never read, the
+address not answering): whether it passed is not known then. It is not said while the start's
+lookup still runs (the lookup rewrites that file; its end says it). JSON mode is not refused for
+an unchecked or withdrawn version (only one that reports no version); this follows the switch at
+once, also when another window's save brings it in. The tabs' "newer than the checked" warning
+of the update's mode is replaced by this notice.
 
-- **Passed versions only** (the default): the start-up update above.
-- **Keep the installed version**: the start-up update does not run, nothing is installed, and
-  nothing waits: the tabs, Reopen and New session go at once. Switch runs whatever `claude` is
-  installed (never a downgrade: it installs nothing at all). The same lookup still runs, on a job
-  in the background and only reading (`lookup::Ask::install` false: a remembered list is not asked
-  again for an install, and no running Claude Code is looked for), so the installed version, the
-  passed versions, the tabs' tips and Settings stay known; a failure of it is said only in
-  Settings' row. When the installed version, or the version a tab runs, is not one the check
-  passed (or was withdrawn), one notice says that Switch's screens were not checked against it
-  and that nothing is blocked, **once per version**: the versions said are remembered in
-  `claude-code-ok.json` (`uncheckedSaid`), so neither another start nor another window says it
-  again. Nothing is said while no list is known (never read, the address not answering): whether
-  it passed is not known then. It is not said while the start's lookup still runs (the lookup
-  rewrites that file; its end says it). JSON mode is not refused for an unchecked or withdrawn
-  version (only one that reports no version); this follows the setting at once, also when
-  another window's save brings it in. The tabs' "newer than the checked" warning of passed-only
-  mode is replaced by this notice.
-
-The setting was an on/off switch before (`updates.claudeCode`). It is saved as
-`updates.claudeCodeVersion` (`"passed"` or `"installed"`); a settings file without it is read
-from the old switch (off: keep the installed version), and the old key is still written beside it
-(true only for passed versions), so an older Switch reading the same file does the same.
-Rejected: a pinned version to hold (Switch would have to install or protect it; keeping what is
+Rejected: a choice of two ("Passed versions only" or "Keep the installed version") in place of
+the switch: the owner kept the switch, as it says the same. Rejected: a pinned version to hold (Switch would have to install or protect it; keeping what is
 installed and switching Claude Code's own updater off, below, does the same without Switch
 changing the program).
 

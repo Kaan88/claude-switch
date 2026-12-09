@@ -12,7 +12,6 @@ use super::*;
 use crate::source::Source;
 use crate::testing::Scratch;
 use crate::winfile::{RestoreTabs, WindowFile};
-use claude_switch_core::config::CcVersion;
 
 fn v(s: &str) -> Version {
     Version::parse(s).unwrap()
@@ -423,7 +422,7 @@ fn changing_the_update_setting_or_address_discards_the_install_waiting_for_a_dia
             // Even if the new address lists the same version, the old answer is discarded.
             app.config.updates.base = served(&dir.join("other"), &["2.1.335"]);
         } else {
-            app.config.updates.claude_code = CcVersion::Installed;
+            app.config.updates.claude_code = false;
         }
         assert_eq!(app.cc_update_bar_text(Instant::now()).as_deref(), Some("Your tabs open after this dialog closes."));
         app.ask_new_session();
@@ -573,7 +572,7 @@ fn skip_this_time_ends_the_installer_and_opens_the_tabs_on_the_installed_version
     assert!(app.dialog.is_none() && !app.tabs.list.is_empty());
 }
 
-/// Waits for the read-only lookup of "Keep the installed version" to end and be taken in.
+/// Waits for the read-only lookup (the start-up update off) to end and be taken in.
 fn until_kept(app: &mut AppState) {
     wait(|| {
         app.take_cc_update(Instant::now());
@@ -581,17 +580,17 @@ fn until_kept(app: &mut AppState) {
     })
 }
 
-/// "Keep the installed version": the start-up update does not run (even with a newer passed
-/// version, and never a downgrade of a newer installed one), nothing waits for the lookup, and the
-/// tabs open on the installed version at once.
+/// The start-up update off: it does not run (even with a newer passed version, and never a
+/// downgrade of a newer installed one), nothing waits for the lookup, and the tabs open on the
+/// installed version at once.
 #[test]
-fn keeping_the_installed_version_skips_the_update_and_holds_nothing() {
+fn with_the_start_up_update_off_nothing_is_installed_or_held() {
     for (installed, label) in [("2.1.333", "older"), ("2.1.340", "newer")] {
         let dir = Scratch::created(&format!("cs-cc-keep-{label}"));
         let program = stand_in(&dir, installed);
         let mut app = window(seams(&dir, Some(program), vec!["process 42".into()]));
         app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
-        app.config.updates.claude_code = CcVersion::Installed;
+        app.config.updates.claude_code = false;
         app.start_cc_update(Instant::now());
         assert!(!app.cc_update.holds() && !app.updates_hold_start(), "nothing waits");
         assert!(app.restore_tabs_if_always(Instant::now()), "the tabs open at once");
@@ -615,7 +614,7 @@ fn a_kept_version_the_check_has_not_passed_is_said_once_per_version() {
     let start = |dir: &Path| {
         let mut app = window(seams(dir, Some(program.clone()), Vec::new()));
         app.config.updates.base.clone_from(&base);
-        app.config.updates.claude_code = CcVersion::Installed;
+        app.config.updates.claude_code = false;
         app.start_cc_update(Instant::now());
         until_kept(&mut app);
         app
@@ -658,14 +657,14 @@ fn a_kept_version_is_not_said_while_no_list_is_known() {
     let program = stand_in(&dir, "2.1.340");
     let mut app = window(seams(&dir, Some(program.clone()), Vec::new()));
     app.config.updates.base = dir.join("no-such-mirror").display().to_string();
-    app.config.updates.claude_code = CcVersion::Installed;
+    app.config.updates.claude_code = false;
     app.start_cc_update(Instant::now());
     until_kept(&mut app);
     assert!(app.info.is_none(), "a failed lookup is said in Settings only");
     assert!(app.cc_update.outcome.as_deref().is_some_and(|o| o.starts_with("Kept 2.1.340")));
     let mut app = window(seams(&dir, Some(program), Vec::new()));
     app.config.updates.base = served(&dir, &["2.1.335"]);
-    app.config.updates.claude_code = CcVersion::Installed;
+    app.config.updates.claude_code = false;
     app.start_cc_update(Instant::now());
     until_kept(&mut app);
     assert!(format!("{:?}", app.info).contains("Claude Code 2.1.340 has not passed"));
@@ -1122,7 +1121,7 @@ fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off
     let program = stand_in(&dir, "2.1.334");
     let mut app = window(seams(&dir, Some(program), Vec::new()));
     app.config.updates.base.clone_from(&base);
-    app.config.updates.claude_code = CcVersion::Passed;
+    app.config.updates.claude_code = true;
     // Use a non-native program so the check reads the list without installing anything.
     app.cc_update.seams.as_mut().unwrap().native = Some(dir.join("native.exe"));
     app.start_cc_update(Instant::now());
@@ -1144,18 +1143,18 @@ fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off
     check(&offline.cc_update);
     assert!(!offline.cc_update.holds());
 
-    // "Keep the installed version": nothing is refused but a missing version.
+    // The start-up update off: nothing is refused but a missing version.
     let mut kept = window(seams(&dir, None, Vec::new()));
     kept.config.updates.base = base;
-    kept.config.updates.claude_code = CcVersion::Installed;
+    kept.config.updates.claude_code = false;
     kept.restore.second_window = true;
     kept.start_cc_update(Instant::now());
     for version in ["2.1.334", "2.1.333", "2.1.335"] {
         assert!(kept.cc_update.json_refusal(Some(version)).is_none(), "{version}");
     }
     assert!(kept.cc_update.json_refusal(None).is_some());
-    // Choosing passed versions again (another window's save merged in) refuses again.
-    kept.config.updates.claude_code = CcVersion::Passed;
+    // The update on again (another window's save merged in) refuses again.
+    kept.config.updates.claude_code = true;
     kept.cc_follow_base();
     check(&kept.cc_update);
 }
@@ -1178,7 +1177,7 @@ ok: 2.1.334
     let program = stand_in(&dir, "2.1.334");
     let mut app = window(seams(&dir, Some(program), Vec::new()));
     app.config.updates.base.clone_from(&base);
-    app.config.updates.claude_code = CcVersion::Passed;
+    app.config.updates.claude_code = true;
     app.cc_update.seams.as_mut().unwrap().native = Some(dir.join("native.exe"));
     app.start_cc_update(Instant::now());
     until_released(&mut app);

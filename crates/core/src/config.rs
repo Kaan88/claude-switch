@@ -40,7 +40,7 @@ pub use notifications::{
     prune_warning_windows, same_warning_window, warning_threshold,
 };
 pub use terminal::*;
-pub use updates::{CcVersion, DEFAULT_UPDATE_BASE, UpdatePrefs, check_base, file_at, is_address};
+pub use updates::{DEFAULT_UPDATE_BASE, UpdatePrefs, check_base, file_at, is_address};
 
 use crate::accounts::COLORS;
 use crate::util::{io_refusal, lock_beside, str_field, write_json};

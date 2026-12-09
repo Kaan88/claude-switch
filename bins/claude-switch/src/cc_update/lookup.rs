@@ -53,9 +53,9 @@ pub struct Ask {
     pub version_limit: Duration,
     /// Set by the window when it has given up waiting: from then on nothing is written.
     pub cancel: Arc<AtomicBool>,
-    /// An install may follow ("Passed versions only"). False with "Keep the installed version":
-    /// the list and the version are only read, a remembered list is not asked again for an
-    /// install, and no running Claude Code is looked for.
+    /// An install may follow (the start-up update on). False with it off: the list and the
+    /// version are only read, a remembered list is not asked again for an install, and no running
+    /// Claude Code is looked for.
     pub install: bool,
 }
 
