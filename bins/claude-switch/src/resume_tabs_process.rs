@@ -91,6 +91,10 @@ struct Process {
     image: String,
     /// When it started (100 ns since 1601), when the list says (Linux reads it with the rest).
     born: Option<u64>,
+    /// Unix: its start as the system counts it (`procfs::Stat::start_ticks`), which a step of
+    /// the wall clock does not move.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    start: Option<u64>,
 }
 
 #[cfg(test)]
@@ -105,8 +109,10 @@ thread_local! {
 impl Snapshot {
     /// Tests: a list of `(pid, parent, image)` as read at `taken`.
     pub(crate) fn of(list: &[(u32, u32, &str)], taken: std::time::Instant) -> Self {
-        let processes =
-            list.iter().map(|&(pid, parent, image)| Process { pid, parent, image: image.into(), born: None }).collect();
+        let processes = list
+            .iter()
+            .map(|&(pid, parent, image)| Process { pid, parent, image: image.into(), born: None, start: None })
+            .collect();
         Self { processes: Processes(processes), taken, taken_ms: claude_switch_core::usage::now_ms() as i64 }
     }
 }
@@ -131,10 +137,23 @@ impl Processes {
     /// The process is still there, is a Claude Code (or the npm shim's cmd that wraps one), and
     /// was started near `expected` (100 ns since 1601, as `born` gives it): an id Windows has
     /// given to a newer process is not it. A start time that cannot be read is not held against it.
+    /// On Unix a process found to fit the tab once keeps fitting it (`procfs::Accepted`): Linux
+    /// reads start times in wall-clock time, so a step of the clock moves them all.
     pub fn claude_alive(&self, pid: u32, expected: u64, born: impl Fn(u32) -> Option<u64>) -> bool {
-        let claude =
-            self.0.iter().any(|p| p.pid == pid && (is_one_of(&p.image, CLAUDES) || is_one_of(&p.image, WRAPPERS)));
-        claude && born(pid).is_none_or(|at| at.abs_diff(expected) <= START_SLACK)
+        let Some(found) =
+            self.0.iter().find(|p| p.pid == pid && (is_one_of(&p.image, CLAUDES) || is_one_of(&p.image, WRAPPERS)))
+        else {
+            return false;
+        };
+        let fits = || born(pid).map(|at| at.abs_diff(expected) <= START_SLACK);
+        #[cfg(unix)]
+        if let Some(start) = found.start {
+            static ACCEPTED: std::sync::LazyLock<claude_switch_core::procfs::Accepted<(u32, u64)>> =
+                std::sync::LazyLock::new(Default::default);
+            return ACCEPTED.check((pid, expected), (pid, start), fits) != Some(false);
+        }
+        let _ = found;
+        fits() != Some(false)
     }
 
     /// When `pid` started (100 ns since 1601): as the list read it where it holds start times
@@ -196,7 +215,7 @@ impl Processes {
                 .filter(|s| !s.ended())
                 .map(|s| {
                     let born = procfs::started_ms(&s).map(|ms| filetime(i64::try_from(ms).unwrap_or(i64::MAX)));
-                    Process { pid: s.pid, parent: s.parent, image: s.name, born }
+                    Process { pid: s.pid, parent: s.parent, image: s.name, born, start: Some(s.start_ticks) }
                 })
                 .collect(),
         )
@@ -244,6 +263,7 @@ impl Processes {
                 parent: p.th32ParentProcessID,
                 image: String::from_utf16_lossy(&p.szExeFile[..end]),
                 born: None,
+                start: None,
             });
             // SAFETY: the snapshot is still open and p remains initialized and writable.
             ok = unsafe { Process32NextW(snapshot, &mut p) };
@@ -261,7 +281,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_the_immediate_claude_or_node_child_of_the_shim_can_match() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None, start: None };
         let all =
             Processes(vec![p(10, 1, "cmd.exe"), p(11, 10, "node.exe"), p(12, 11, "claude.exe"), p(13, 10, "foo.exe")]);
         assert!(all.wraps(10, 11));
@@ -273,7 +293,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_lost_terminals_process_counts_only_while_it_is_a_claude_code() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None, start: None };
         let all = Processes(vec![p(10, 1, "claude.exe"), p(11, 1, "CMD.EXE"), p(12, 1, "notepad.exe")]);
         let tab = filetime(1_764_000_000_000);
         let unknown = |_| None;
@@ -288,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_tree_holds_every_descendant_and_nothing_older_than_its_parent() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None, start: None };
         let all = Processes(vec![
             p(1, 0, "explorer.exe"),
             p(10, 1, "cmd.exe"),
@@ -318,7 +338,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn on_linux_claude_code_is_the_tabs_own_process_with_no_shim() {
-        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None };
+        let p = |pid, parent, image: &str| Process { pid, parent, image: image.into(), born: None, start: None };
         let all = Processes(vec![p(10, 1, "claude"), p(11, 1, "node"), p(12, 1, "bash"), p(13, 12, "claude")]);
         let tab = filetime(1_764_000_000_000);
         let unknown = |_| None;
@@ -326,6 +346,22 @@ mod tests {
         assert!(!all.claude_alive(12, tab, unknown), "a shell is not a Claude Code");
         assert!(!all.wraps(12, 13), "nor does it wrap one");
         assert!(!all.claude_alive(10, tab, |_| Some(tab + 3600 * 10_000_000)), "a newer claude given the id");
+    }
+
+    /// Linux reads start times in wall-clock time: after NTP steps the clock, the tab's own
+    /// Claude Code reads as started an hour off. It is the same process (same start ticks).
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_terminals_claude_code_that_fit_once_keeps_fitting_after_a_clock_step() {
+        let p = |pid, start| Process { pid, parent: 1, image: "claude".into(), born: None, start: Some(start) };
+        let tab = filetime(1_764_000_123_456);
+        let stepped = |_| Some(tab + 3600 * 10_000_000);
+        let before = Processes(vec![p(40, 777)]);
+        assert!(!before.claude_alive(40, tab, stepped), "never seen to fit: the time decides");
+        assert!(before.claude_alive(40, tab, |_| Some(tab + 10_000_000)));
+        assert!(before.claude_alive(40, tab, stepped), "the same process, after the step");
+        let reused = Processes(vec![p(40, 999)]);
+        assert!(!reused.claude_alive(40, tab, stepped), "a newer claude given the id");
     }
 
     #[cfg(unix)]

@@ -57,8 +57,8 @@ pub use util::lock_beside as lock_app_file;
 pub use util::write_atomic as write_app_file;
 pub use util::write_recovery_file;
 pub use util::{
-    APP_FILE_LIMIT, STALE_TEMP, hold_lock, lock_held, read_bounded, remove_free_lock, replace_if_unchanged,
-    sweep_app_temp, system_link,
+    APP_FILE_LIMIT, STALE_TEMP, hold_lock, lock_held, private_app_folder, read_bounded, remove_free_lock,
+    replace_if_unchanged, sweep_app_temp, system_link,
 };
 
 /// Where the files of this computer are, so that tests can point everything at a temporary folder.
@@ -81,7 +81,7 @@ impl Roots {
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn from_env() -> Option<Roots> {
         let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
-        Some(Roots { appdata: xdg_config(&home, std::env::var_os("XDG_CONFIG_HOME")), home })
+        Some(Roots::from_home(&home, std::env::var_os("XDG_CONFIG_HOME")))
     }
     /// The real folders of the current user: `$HOME`, and `~/Library/Application Support` in the
     /// place of `%APPDATA%` (where Claude Desktop keeps its `Claude` folder). `None` when `$HOME`
@@ -89,7 +89,24 @@ impl Roots {
     #[cfg(target_os = "macos")]
     pub fn from_env() -> Option<Roots> {
         let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
-        Some(Roots { appdata: home.join("Library").join("Application Support"), home })
+        Some(Roots::from_home(&home, None))
+    }
+    /// The folders under the home folder `home`, with its links resolved once, here: a home
+    /// that is itself a link (to another disk, say) is where the user's files are, and the
+    /// app's writes refuse a link in the folders above a file (`util::check_parent`), which
+    /// would refuse everything under `~/.claude`. Links below the home are still refused.
+    /// `xdg` is `$XDG_CONFIG_HOME` (Linux; macOS has none).
+    #[cfg(unix)]
+    pub(crate) fn from_home(home: &std::path::Path, xdg: Option<std::ffi::OsString>) -> Roots {
+        let home = crate::util::resolve_profile(home);
+        #[cfg(target_os = "macos")]
+        let appdata = {
+            _ = xdg;
+            home.join("Library").join("Application Support")
+        };
+        #[cfg(not(target_os = "macos"))]
+        let appdata = xdg_config(&home, xdg);
+        Roots { appdata, home }
     }
     /// The first account's CLI folder: `<home>/.claude`.
     pub fn primary_cli_dir(&self) -> PathBuf {

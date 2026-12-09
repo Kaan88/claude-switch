@@ -3,6 +3,10 @@
 ## Unreleased
 
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
+- On Linux, a session no longer reads as not running after the system clock is set forward (an NTP time sync), and a lost terminal's Claude Code is still found.
+- On Linux and macOS, Switch's own folder is readable by you alone, and so are saved tabs, marks and handover notes, whatever the system's default.
+- On Linux and macOS, a home folder that is itself a link (to another disk, say) works: Claude Code's files under `~/.claude` are written instead of refused.
+- The rollover note names, next to each running workers job, how the next session fetches its result (`result`) and steers it (`message`).
 
 ## 0.1.20 (2026-12-09)
 
