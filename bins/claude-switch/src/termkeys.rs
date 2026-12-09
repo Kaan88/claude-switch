@@ -99,6 +99,11 @@ pub fn shortcut(name: &KeyName, mods: Mods) -> Option<u32> {
     })
 }
 
+/// Ctrl+Shift+F (Command+F on a Mac): the find bar of what has the keyboard, as in a terminal tab.
+pub fn is_find(name: &KeyName, mods: Mods) -> bool {
+    key(Some(name), mods, None, &Modes::default(), false, Keyboard::Classic) == KeyAction::Find
+}
+
 /// The terminal's key for the toolkit's.
 pub fn term_key(name: &KeyName) -> Key {
     match *name {

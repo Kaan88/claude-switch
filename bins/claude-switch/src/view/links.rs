@@ -23,6 +23,9 @@ pub struct NamedFile {
     /// A folder (an absolute path, or one in the session folder, that names an existing local
     /// folder): it opens in Explorer, and nothing reads or starts it.
     folder: bool,
+    /// A file named by its whole path outside the session folder, that the session did not
+    /// write: shown selected in its folder, never opened, previewed or read (it may be a program).
+    reveal_only: bool,
 }
 
 pub const MAX_MARKDOWN: u64 = 1024 * 1024;
@@ -35,15 +38,22 @@ impl NamedFile {
     /// The other file a bare name could mean, when there were two.
     pub fn other(&self) -> Option<NamedFile> {
         let path = self.other.clone()?;
-        Some(NamedFile { other: Some(self.path.clone()), path, view_only: self.view_only, folder: false })
+        Some(NamedFile {
+            other: Some(self.path.clone()),
+            path,
+            view_only: self.view_only,
+            folder: false,
+            reveal_only: false,
+        })
     }
 
     pub fn markdown(&self) -> bool {
-        !self.folder && is_markdown(&self.path)
+        !self.folder && !self.reveal_only && is_markdown(&self.path)
     }
 
     pub fn picture(&self) -> bool {
         !self.folder
+            && !self.reveal_only
             && self.path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
                 ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff"]
                     .iter()
@@ -52,13 +62,7 @@ impl NamedFile {
     }
 
     pub fn supports_default_app(&self) -> bool {
-        !self.view_only
-            && !self.folder
-            && self
-                .path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|extension| DOCUMENT_TYPES.iter().any(|allowed| extension.eq_ignore_ascii_case(allowed)))
+        !self.view_only && !self.folder && !self.reveal_only && has_document_type(&self.path)
     }
 
     pub fn available(&self) -> bool {
@@ -87,7 +91,8 @@ impl NamedFile {
     }
 
     /// Opens the file in its app, or `reveal`s it in Explorer. A folder opens in Explorer (with
-    /// `reveal`, Explorer shows it in the folder that holds it), as a file link does.
+    /// `reveal`, Explorer shows it in the folder that holds it), as a file link does. A file that
+    /// is not opened by its type (an archive, a program) or that is only shown is revealed.
     pub fn open(&self, reveal: bool) -> bool {
         let Some(path) = self.external_path() else { return false };
         if self.folder {
@@ -95,12 +100,32 @@ impl NamedFile {
             return if reveal { crate::run::reveal(&folder) } else { crate::run::open_folder(&folder) }.is_ok();
         }
         let Some(_checked) = open_local_file(path, false) else { return false };
-        if reveal { crate::run::reveal(path).is_ok() } else { platform::open_file(path, DOCUMENT_TYPES) }
+        if reveal || !self.opens_in_its_app() {
+            crate::run::reveal(path).is_ok()
+        } else {
+            platform::open_file(path, DOCUMENT_TYPES)
+        }
+    }
+
+    /// A click opens it in its app rather than showing it in its folder.
+    fn opens_in_its_app(&self) -> bool {
+        !self.reveal_only && has_document_type(&self.path)
+    }
+
+    #[cfg(test)]
+    pub fn reveal_only(&self) -> bool {
+        self.reveal_only
     }
 
     fn external_path(&self) -> Option<&Path> {
         (!self.view_only).then_some(self.path())
     }
+}
+
+fn has_document_type(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|extension| DOCUMENT_TYPES.iter().any(|allowed| extension.eq_ignore_ascii_case(allowed)))
 }
 
 pub fn is_markdown(path: &Path) -> bool {
@@ -139,10 +164,20 @@ pub fn resolve_recent(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>, recent: 
         && (Path::new(verbatim_free(s)).is_absolute() || inside(&normalized, cwd))
         && let Some(path) = local_folder(&normalized)
     {
-        return Some(NamedFile { path, view_only: false, other: None, folder: true });
+        return Some(NamedFile { path, view_only: false, other: None, folder: true, reveal_only: false });
     }
     if !inside(&normalized, cwd) && !touched.contains(&normalized) {
-        return None;
+        // A file anywhere on a local fixed volume, named by its whole path (owner, 2026-12-07:
+        // `C:\Users\…\Desktop\…\x.zip` was no link): shown in its folder, which starts nothing,
+        // as a folder link there would be. Never through a parent hop.
+        let hops = s.split(['/', '\\']).any(|part| part == "..");
+        return (absolute_shaped(s) && !hops && open_local_file(&normalized, false).is_some()).then_some(NamedFile {
+            path: normalized,
+            view_only: false,
+            other: None,
+            folder: false,
+            reveal_only: true,
+        });
     }
     let here = open_local_file(&normalized, false).map(|_| normalized.clone());
     let bare = !s.contains(['/', '\\']) && !Path::new(s).is_absolute();
@@ -157,8 +192,12 @@ pub fn resolve_recent(s: &str, cwd: &Path, touched: &BTreeSet<PathBuf>, recent: 
         })
         .flatten();
     match (elsewhere, here) {
-        (Some(path), other) => Some(NamedFile { path: path.clone(), view_only: false, other, folder: false }),
-        (None, Some(path)) => Some(NamedFile { path, view_only: false, other: None, folder: false }),
+        (Some(path), other) => {
+            Some(NamedFile { path: path.clone(), view_only: false, other, folder: false, reveal_only: false })
+        }
+        (None, Some(path)) => {
+            Some(NamedFile { path, view_only: false, other: None, folder: false, reveal_only: false })
+        }
         (None, None) => None,
     }
 }
@@ -183,6 +222,12 @@ pub fn folder_shaped(s: &str) -> bool {
     local(s)
         && (bare.ends_with(['\\', '/'])
             || Path::new(bare).is_absolute() && Path::new(bare).extension().is_none() && bare.contains(['\\', '/']))
+}
+
+/// A name written as a whole path: from a drive (`C:\…`, `\\?\C:\…`), or from the root where
+/// that is absolute (`/home/…` off Windows). Never a network path ([`local`]).
+pub fn absolute_shaped(s: &str) -> bool {
+    local(s) && Path::new(verbatim_free(s)).is_absolute()
 }
 
 /// File names compare as Windows compares them: without case.
@@ -447,7 +492,8 @@ mod tests {
         let resolve = |name: &str| resolve(name, &cwd, &BTreeSet::new());
         assert!(resolve("notes.md").is_some());
         assert!(resolve(inside.to_str().unwrap()).is_some());
-        assert!(resolve(outside.to_str().unwrap()).is_none());
+        // Outside, only shown in its folder: never opened, previewed or read.
+        assert!(resolve(outside.to_str().unwrap()).is_some_and(|f| f.reveal_only));
         assert!(resolve("../project-other/notes.md").is_none());
         assert!(resolve(cwd.join("../project-other/notes.md").to_str().unwrap()).is_none());
         assert!(resolve("./notes.md").is_some());
@@ -504,7 +550,9 @@ mod tests {
         none(r"\\server\share\folder\".into());
         none(r"//server/share/folder/".into());
         none(r"\\?\UNC\server\share\folder\".into());
-        none(format!("{base}{sep}build.cmd"));
+        // A script outside the session is at most shown in its folder, never started.
+        let script = resolve(&format!("{base}{sep}build.cmd"), &cwd, &BTreeSet::new()).unwrap();
+        assert!(script.reveal_only && !script.supports_default_app() && !script.opens_in_its_app());
         // The folder beside a script of its name is the folder, never the script.
         let folder = resolve(&format!("{base}{sep}build{sep}"), &cwd, &BTreeSet::new()).unwrap();
         assert!(folder.folder && folder.path().ends_with("build") && folder.path().is_dir());
@@ -530,9 +578,11 @@ mod tests {
         }
         // `\` is part of a name here: `out\` is not the folder `out`.
         assert!(resolve(&format!("{text}\\"), &cwd, &BTreeSet::new()).is_none());
-        // Only what exists, and a file outside the session folder is still not linked.
+        // Only what exists, and a file outside the session folder is only shown in its folder.
         assert!(resolve(&format!("{text}-gone/"), &cwd, &BTreeSet::new()).is_none());
-        assert!(resolve(outside.join("notes.txt").to_str().unwrap(), &cwd, &BTreeSet::new()).is_none());
+        assert!(
+            resolve(outside.join("notes.txt").to_str().unwrap(), &cwd, &BTreeSet::new()).is_some_and(|f| f.reveal_only)
+        );
         // A relative name is a folder only when written as one and in the session folder.
         std::fs::create_dir(cwd.join("out")).unwrap();
         assert!(resolve("out/", &cwd, &BTreeSet::new()).is_some_and(|f| f.folder));
@@ -562,9 +612,11 @@ mod tests {
             assert_eq!(file.path(), folder.as_path());
         }
         assert_eq!(detect(&format!(r"in \\?\{text}\ now")).len(), 1, "a verbatim path is a link");
-        // Only what exists, and a file outside the session folder is still not linked.
+        // Only what exists, and a file outside the session folder is only shown in its folder.
         assert!(resolve(&format!("{text}-gone\\"), &cwd, &BTreeSet::new()).is_none());
-        assert!(resolve(outside.join("notes.txt").to_str().unwrap(), &cwd, &BTreeSet::new()).is_none());
+        assert!(
+            resolve(outside.join("notes.txt").to_str().unwrap(), &cwd, &BTreeSet::new()).is_some_and(|f| f.reveal_only)
+        );
         // A relative name is a folder only when written as one and in the session folder.
         std::fs::create_dir(cwd.join("out")).unwrap();
         assert!(resolve("out\\", &cwd, &BTreeSet::new()).is_some_and(|f| f.folder));
@@ -572,5 +624,74 @@ mod tests {
         // An answer names it too (Markdown escapes the closing quote's backslash).
         let names = crate::view::preview::markdown_names(&format!("Open \"{text}\\\" or `{text}\\`."));
         assert!(names.iter().any(|n| n.trim_end_matches('\\') == text), "{names:?}");
+    }
+
+    #[test]
+    fn a_whole_windows_path_in_prose_is_found_up_to_its_end_and_no_further() {
+        // Owner, 2026-12-07: this path in Chat was no link.
+        let zip = r"C:\Users\kaank\Desktop\koassistant\koassistant.koplugin-main-7cab865f.zip";
+        let found = |s: &str| detect(s).into_iter().map(|(r, n)| (s[r].to_owned(), n)).collect::<Vec<_>>();
+        for (written, end) in [
+            (format!("Saved to {zip}."), ""),
+            (format!("Saved to {zip}, then"), ""),
+            (format!("Saved to {zip}; then"), ""),
+            (format!("Saved to {zip}: done"), ""),
+            (format!("Saved to {zip}!"), ""),
+            (format!("(saved to {zip})"), ""),
+            (format!("[{zip}]"), ""),
+            (format!("Saved to \"{zip}\"."), ""),
+            (format!("Saved to '{zip}'."), ""),
+        ] {
+            let names = found(&written);
+            assert_eq!(names, [(format!("{zip}{end}"), format!("{zip}{end}"))], "{written}");
+        }
+        // A space ends a plain path; quoted, the spaces are in it.
+        assert_eq!(found(r"Saved to C:\My files\a.zip now")[0].1, r"C:\My");
+        assert_eq!(found(r#"Saved to "C:\My files\a.zip" now"#)[0].1, r"C:\My files\a.zip");
+        // Web addresses stay whole and are not paths; network paths are no links.
+        let web = found(&format!("See https://example.test/a.zip and {zip}"));
+        assert_eq!(web.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["https://example.test/a.zip", zip]);
+        assert!(!absolute_shaped("https://example.test/a.zip"));
+        for unc in [r"\\server\share\a.zip", r"\\?\UNC\server\share\a.zip", "//server/share/a.zip"] {
+            assert!(!target(unc) && !absolute_shaped(unc), "{unc}");
+        }
+        assert!(!absolute_shaped("a.zip") && !absolute_shaped(r"sub\a.zip") && !absolute_shaped("sub/a.zip"));
+        assert_eq!(absolute_shaped(zip), cfg!(windows));
+        assert_eq!(absolute_shaped(&format!(r"\\?\{zip}")), cfg!(windows));
+        assert_eq!(absolute_shaped("/home/x/a.zip"), !cfg!(windows));
+    }
+
+    #[test]
+    fn a_file_named_by_its_whole_path_outside_the_session_is_shown_in_its_folder_only() {
+        let outside = crate::testing::Scratch::created("cs-outside-file");
+        let cwd = crate::testing::Scratch::created("cs-outside-cwd");
+        let zip = outside.join("b-7cab865f.zip");
+        let notes = outside.join("notes.md");
+        std::fs::write(&zip, "PK").unwrap();
+        std::fs::write(&notes, "# Outside").unwrap();
+        let resolve = |name: &str| resolve(name, &cwd, &BTreeSet::new());
+        for path in [&zip, &notes] {
+            let file = resolve(path.to_str().unwrap()).unwrap_or_else(|| panic!("{path:?}"));
+            assert!(file.reveal_only && file.available() && !file.folder, "{file:?}");
+            assert_eq!(file.path(), path.as_path());
+            // Nothing outside the session is previewed, read or started: a click shows it.
+            assert!(!file.markdown() && !file.picture() && !file.supports_default_app() && !file.opens_in_its_app());
+            assert!(file.read_markdown().is_err());
+        }
+        // Only a whole path that exists; a bare or relative name stays with the session folder.
+        assert!(resolve(outside.join("gone.zip").to_str().unwrap()).is_none());
+        assert!(resolve("b-7cab865f.zip").is_none());
+        // In the session folder it is the session's file as before; one not opened by its type
+        // (an archive) is shown in its folder too.
+        std::fs::write(cwd.join("c.zip"), "PK").unwrap();
+        let inside = resolve(cwd.join("c.zip").to_str().unwrap()).unwrap();
+        assert!(!inside.reveal_only && !inside.opens_in_its_app());
+        std::fs::write(cwd.join("c.md"), "# In").unwrap();
+        assert!(resolve("c.md").is_some_and(|f| !f.reveal_only && f.markdown() && f.opens_in_its_app()));
+        // An answer names such a path, in prose or as code, and not a bare name of that type.
+        let text = zip.to_str().unwrap();
+        let names = crate::view::preview::markdown_names(&format!("Saved to {text}. Also `{text}` and b.zip."));
+        assert_eq!(names.iter().filter(|n| *n == text).count(), 2, "{names:?}");
+        assert!(!names.iter().any(|n| n == "b.zip"), "{names:?}");
     }
 }

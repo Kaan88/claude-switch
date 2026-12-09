@@ -267,7 +267,12 @@ fn the_wheel_and_the_scrollbar_scroll_and_only_rows_in_view_take_a_click() {
     assert!(st.folder_scroll_drag(thumb.cx(), track.bottom() + 50.0));
     assert_eq!(picker(&st).list.scroll(), max);
     assert!(st.folder_scroll_release(thumb.cx(), track.bottom() + 50.0));
-    assert!(!st.folder_scroll_drag(thumb.cx(), track.y), "released");
+    assert!(!st.folder_scroll_drag(track.x - 20.0, track.y), "released");
+    // The bar widens while the pointer is over it, and narrows when it leaves.
+    assert!(st.folder_scroll_drag(thumb.cx(), track.y), "onto the bar: drawn again");
+    assert_eq!(picker(&st).list.scroll(), max, "hovering moves nothing");
+    assert!(!st.folder_scroll_drag(thumb.cx(), track.y + 4.0), "still on it");
+    assert!(st.folder_scroll_drag(track.x - 20.0, track.y), "off the bar: drawn again");
 
     // A press on the track pages once, then again every 50 ms after 200 ms while held.
     let view = ROWS as f32 * ROW_H;

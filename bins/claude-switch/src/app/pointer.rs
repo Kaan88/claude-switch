@@ -95,8 +95,9 @@ impl AppState {
             return changed | self.refresh_pointer(cx);
         }
         let moved = self.move_in_layer(cx, x, y);
+        let list_bar = self.list_bar_hover(x, y, self.pointer_layer() == Layer::Base);
         let usage = self.usage_hover(cx.now(), self.hover_target(self.pointer_layer()));
-        moved | usage | self.refresh_pointer(cx)
+        moved | list_bar | usage | self.refresh_pointer(cx)
     }
 
     fn move_in_layer(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {

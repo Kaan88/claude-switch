@@ -11,6 +11,9 @@
 - On Linux and macOS, Switch's own folder is readable by you alone, and so are saved tabs, marks and handover notes, whatever the system's default.
 - On Linux and macOS, a home folder that is itself a link (to another disk, say) works: Claude Code's files under `~/.claude` are written instead of refused.
 - The rollover note names, next to each running workers job, how the next session fetches its result (`result`) and steers it (`message`).
+- Ctrl+Shift+F (Command+F on a Mac) opens Chat's search again while you type in the message box.
+- A whole Windows path in Chat, such as `C:\Users\you\Desktop\folder\file.zip`, is now a link: a click shows the file selected in its folder. A file outside the session's folder is only shown there, never opened. Archives and programs in the session folder are shown in their folder too.
+- The session list's scrollbar, and the folder list's in New session, widen when the mouse is over them, not only while dragged.
 
 ## 0.1.20 (2026-12-09)
 

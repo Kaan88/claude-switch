@@ -161,6 +161,7 @@ impl AppState {
             }
             Event::PointerLeave => {
                 self.tabs.drag = None;
+                self.list_bar.leave();
                 self.usage_hover(cx.now(), None);
                 self.session_pointer_left();
                 self.refresh_pointer(cx);
