@@ -680,6 +680,7 @@ mod tests {
             true,
             true,
             &app.cc_update,
+            false,
         );
         fake.take_sent();
     }
@@ -747,6 +748,7 @@ mod tests {
             true,
             true,
             &app.cc_update,
+            false,
         );
         assert!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question.prompt.is_none(), "the card goes");
     }
@@ -956,6 +958,7 @@ mod tests {
             true,
             true,
             &app.cc_update,
+            false,
         );
         fake.take_sent();
         assert_eq!(card(&app, tab).answerable, Some(super::super::REQUEST_ITEM.offset), "from the request meanwhile");
@@ -972,6 +975,7 @@ mod tests {
             true,
             true,
             &app.cc_update,
+            false,
         );
         assert!(card(&app, tab).answerable.is_some() && card(&app, tab).prompt.is_none());
         paint(&mut app, tab);
@@ -1165,6 +1169,7 @@ mod tests {
             true,
             true,
             &app.cc_update,
+            false,
         );
         fake.take_sent();
         assert!(card(&app, tab).answerable.is_some(), "the same card, for r2");

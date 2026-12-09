@@ -287,7 +287,7 @@ pub fn system_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Unix: the mode of a folder the app makes, and of its private files (handover notes, saved
+/// Unix: the mode of the app's own folders, and of its private files (handover notes, saved
 /// tabs, marks): the owner's alone, whatever the umask lets others read.
 #[cfg(unix)]
 const PRIVATE_DIR: u32 = 0o700;
@@ -335,6 +335,13 @@ pub fn private_app_folder(roots: &crate::Roots) {
     let _ = roots;
 }
 
+/// This app's own folder (`<appdata>/claude-switch`, [`crate::Roots::config_file`]'s), which
+/// [`check_parent`] makes the owner's alone; the folders inside it are covered by it. Any other
+/// folder it makes (under `~/.claude`, in a project) takes the umask's mode, as the user's own.
+fn app_folder(dir: &Path) -> bool {
+    dir.file_name() == Some(std::ffi::OsStr::new("claude-switch"))
+}
+
 pub(crate) fn ensure_parent(path: &Path) -> Result<(), Refusal> {
     check_parent(path, true)
 }
@@ -347,7 +354,8 @@ pub(crate) fn check_parent(path: &Path, create: bool) -> Result<(), Refusal> {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match private_dir(dir) {
+                let made = if app_folder(dir) { private_dir(dir) } else { std::fs::create_dir(dir) };
+                match made {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(io_refusal("create the folder", dir, &e)),
@@ -766,6 +774,25 @@ mod tests {
         private_app_folder(&roots);
         assert_eq!(mode(&app), 0o700);
         private_app_folder(&TempDir::new("modes-none").roots());
+    }
+
+    /// Only the app's own folder is made the owner's alone: a folder it makes under `~/.claude`
+    /// or in a project takes the umask's mode, as one the user made would.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_made_outside_the_apps_own_keeps_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let t = TempDir::new("modes-umask");
+        let plain = t.0.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let roots = t.roots();
+        let rules = roots.primary_cli_dir().join("rules");
+        write_atomic(&rules.join("a.md"), b"x").unwrap();
+        assert_eq!(mode(&rules), mode(&plain), "a folder under ~/.claude");
+        assert_eq!(mode(&roots.primary_cli_dir()), mode(&plain));
+        write_json(&roots.config_file(), &serde_json::json!({})).unwrap();
+        assert_eq!(mode(roots.config_file().parent().unwrap()), 0o700, "the app's own");
     }
 
     #[test]

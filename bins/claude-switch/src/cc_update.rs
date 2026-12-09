@@ -177,9 +177,6 @@ pub struct CcUpdate {
     putting_back: Option<Job<Result<Version, String>>>,
     /// The start-up update off: the lookup that only reads, holding nothing back.
     kept: Option<Job<lookup::Answer>>,
-    /// The start-up update is off (followed from the settings): a version the check has not
-    /// passed is said once and JSON mode is not refused for it.
-    pub(crate) keep: bool,
 }
 
 impl CcUpdate {
@@ -211,8 +208,9 @@ impl CcUpdate {
         self.checked.passed.iter().max()
     }
 
-    /// The initialize reply names the process this tab actually started.
-    pub(crate) fn json_refusal(&self, reported: Option<&str>) -> Option<String> {
+    /// The initialize reply names the process this tab actually started. `keep`: the start-up
+    /// update is off in the settings as they are now (`!config.updates.claude_code`).
+    pub(crate) fn json_refusal(&self, reported: Option<&str>, keep: bool) -> Option<String> {
         let reopen = "Choose “Through the terminal” in Settings › Chat and reopen the session.";
         let Some((word, version)) = reported
             .and_then(|s| s.split_whitespace().next())
@@ -222,7 +220,7 @@ impl CcUpdate {
         };
         // The start-up update off: by the owner's wish nothing is refused; a version the check
         // has not passed (or withdrew) is said once instead (`cc_say_unchecked`).
-        if self.keep {
+        if keep {
             return None;
         }
         let withdrawn = || Some(format!("Claude Code {version} was withdrawn from the checked list. {reopen}"));
@@ -256,6 +254,12 @@ impl CcUpdate {
 }
 
 impl AppState {
+    /// [`CcUpdate::json_refusal`] with the start-up update setting as it is now.
+    #[cfg(test)]
+    pub(crate) fn cc_json_refusal(&self, reported: Option<&str>) -> Option<String> {
+        self.cc_update.json_refusal(reported, !self.config.updates.claude_code)
+    }
+
     pub(crate) fn updates_hold_start(&self) -> bool {
         self.switch_update.holds_start() || self.cc_update.holds()
     }
@@ -288,7 +292,6 @@ impl AppState {
         };
         self.cc_update.checked_base = base;
         self.cc_update.remembered_path = path;
-        self.cc_update.keep = !self.config.updates.claude_code;
     }
 
     /// Starts the lookup, at the window's start. Not in the demo or a second window. With the

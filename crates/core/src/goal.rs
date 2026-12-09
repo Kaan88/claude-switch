@@ -250,18 +250,11 @@ pub enum Paused {
     Exited,
     /// A reminder was typed but could not be entered.
     Failed,
-    /// No eligible turn end was recorded while the input rested idle.
-    Lost,
-    /// The reminder's turn fell out of the bounded transcript history before it was verified.
-    History,
     /// A Stop hook stopped Claude (`continue: false`), with its stop reason: the hook ended the
     /// work, so no reminder sends Claude back to it.
     HookStopped(String),
-    /// A turn ended with a status, but the screen never settled so it could be taken; with why.
-    Unsettled(&'static str),
     /// The limit of reminders in all, across handovers, was reached.
     Total,
-    StillWaiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -844,19 +837,8 @@ impl Goal {
             Status::Paused(Paused::Restored) => Some("not resumed since this session was opened".into()),
             Status::Paused(Paused::Exited) => Some("Claude Code exited".into()),
             Status::Paused(Paused::Failed) => Some("the reminder could not be sent".into()),
-            Status::Paused(Paused::Lost) if self.sent.is_some() => {
-                Some("the last reminder started no turn that ended".into())
-            }
-            Status::Paused(Paused::Lost) => Some("the last turn has no end on record".into()),
-            Status::Paused(Paused::History) => {
-                Some("the last reminder's turn could not be verified in recent history".into())
-            }
             Status::Paused(Paused::Total) => Some("the limit of reminders across handovers was reached".into()),
-            Status::Paused(Paused::StillWaiting) => Some(format!("still waiting after {} reminders", waiting::LIMIT)),
             Status::Paused(Paused::HookStopped(why)) => Some(format!("a Stop hook stopped Claude: {why}")),
-            Status::Paused(Paused::Unsettled(why)) => {
-                Some(format!("the turn's status could not be read, the screen did not settle: {why}"))
-            }
         }
     }
 
@@ -1918,8 +1900,8 @@ mod tests {
         assert_eq!(g.step(&f, now), Step::Changed);
         assert_eq!(g.status, Status::Active);
         assert_eq!(g.step(&f, now), Step::Send);
-        // Other pauses are not answered by a message: Pause, the limit, a lost turn.
-        for paused in [Paused::User, Paused::Limit, Paused::Lost] {
+        // Other pauses are not answered by a message: Pause, the limit, a reminder that failed.
+        for paused in [Paused::User, Paused::Limit, Paused::Failed] {
             let (mut g, mut f) = (goal(), facts());
             g.status = Status::Paused(paused.clone());
             f.user_prompt = Some(320);

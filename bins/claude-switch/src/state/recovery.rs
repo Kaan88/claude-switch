@@ -17,13 +17,12 @@ impl AppState {
         }
     }
 
-    /// The checked list follows the configured update address (read again when it changed), and
-    /// JSON mode whether the start-up update is on.
+    /// The checked list follows the configured update address (read again when it changed).
+    /// Whether the start-up update is on is read from the settings where it is used.
     pub(crate) fn cc_follow_base(&mut self) {
         if self.cc_update.checked_base() != self.config.updates.base {
             self.cc_read_checked();
         }
-        self.cc_update.keep = !self.config.updates.claude_code;
     }
 
     /// Saves the settings on the writer thread (`save_queue`): the result (the settings as saved,

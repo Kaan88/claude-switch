@@ -65,7 +65,7 @@ impl AppState {
     /// Says once per version that a tab runs one newer than the newest checked version (with the
     /// start-up update off: one the check has not passed).
     pub(super) fn cc_warn_newer(&mut self) {
-        if self.cc_update.keep {
+        if !self.config.updates.claude_code {
             let mut tabs: Vec<Version> = self.tabs.list.iter().filter_map(|tab| self.cc_tab_version(tab)).collect();
             tabs.sort();
             tabs.dedup();
@@ -103,7 +103,7 @@ impl AppState {
     pub(crate) fn cc_say_unchecked(&mut self, version: &Version) -> bool {
         let cc = &self.cc_update;
         let known = !cc.checked.passed.is_empty() || !cc.checked.withdrawn.is_empty();
-        if !cc.keep || cc.kept.is_some() || !known || cc.checked.passed.contains(version) {
+        if self.config.updates.claude_code || cc.kept.is_some() || !known || cc.checked.passed.contains(version) {
             return false;
         }
         if cc.seen.warned.contains(version) {

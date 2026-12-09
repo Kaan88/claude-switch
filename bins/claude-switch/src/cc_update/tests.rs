@@ -429,7 +429,7 @@ fn the_install_after_a_dialog_refuses_a_withdrawn_version_or_an_unreadable_list(
         if label == "withdrawn" {
             let remembered = list::Remembered::read(&dir.join("claude-code-ok.json")).unwrap();
             assert_eq!(remembered.withdrawn, [v("2.1.335")]);
-            assert!(app.cc_update.json_refusal(Some("2.1.335")).unwrap().contains("withdrawn"));
+            assert!(app.cc_json_refusal(Some("2.1.335")).unwrap().contains("withdrawn"));
         }
     }
 }
@@ -620,7 +620,6 @@ fn with_the_start_up_update_off_nothing_is_installed_or_held() {
         assert!(!matches!(app.dialog, Some(Dialog::CcUpdate)));
         assert_eq!(app.cc_update.installed, Some(v(installed)));
         assert_eq!(app.cc_update.newest(), Some(&v("2.1.335")), "the passed versions are still known");
-        assert!(app.cc_update.keep);
     }
 }
 
@@ -644,8 +643,8 @@ fn a_kept_version_the_check_has_not_passed_is_said_once_per_version() {
     let said = format!("{:?}", app.info.as_ref().expect("said"));
     assert!(said.contains("Claude Code 2.1.340 has not passed the compatibility check"), "{said}");
     assert!(said.contains("Nothing is blocked"), "{said}");
-    assert!(app.cc_update.json_refusal(Some("2.1.340")).is_none(), "JSON mode is not refused");
-    assert!(app.cc_update.json_refusal(None).is_some(), "a version must still be reported");
+    assert!(app.cc_json_refusal(Some("2.1.340")).is_none(), "JSON mode is not refused");
+    assert!(app.cc_json_refusal(None).is_some(), "a version must still be reported");
     // A tab on it later in this run: not said again.
     app.info = None;
     assert!(!app.cc_say_unchecked(&v("2.1.340")));
@@ -667,7 +666,7 @@ fn a_kept_version_the_check_has_not_passed_is_said_once_per_version() {
     passed.config.updates.base = served(&other, &["2.1.335"]);
     passed.start_cc_update(Instant::now());
     until_released(&mut passed);
-    assert!(!passed.cc_update.keep && !passed.cc_say_unchecked(&v("2.1.340")));
+    assert!(passed.config.updates.claude_code && !passed.cc_say_unchecked(&v("2.1.340")));
 }
 
 /// No list known (never looked up, the address does not answer): whether the version passed is
@@ -1147,21 +1146,21 @@ fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off
     app.cc_update.seams.as_mut().unwrap().native = Some(dir.join("native.exe"));
     app.start_cc_update(Instant::now());
     until_released(&mut app);
-    let check = |updates: &CcUpdate| {
-        assert!(updates.json_refusal(Some("2.1.334")).is_none());
-        assert!(updates.json_refusal(Some("2.1.335-beta.1")).is_none());
-        assert!(updates.json_refusal(Some("2.1.333")).unwrap().contains("withdrawn"));
-        assert!(updates.json_refusal(Some("2.1.335")).unwrap().contains("not been checked"));
-        assert!(updates.json_refusal(None).is_some());
+    let check = |app: &AppState| {
+        assert!(app.cc_json_refusal(Some("2.1.334")).is_none());
+        assert!(app.cc_json_refusal(Some("2.1.335-beta.1")).is_none());
+        assert!(app.cc_json_refusal(Some("2.1.333")).unwrap().contains("withdrawn"));
+        assert!(app.cc_json_refusal(Some("2.1.335")).unwrap().contains("not been checked"));
+        assert!(app.cc_json_refusal(None).is_some());
     };
-    check(&app.cc_update);
+    check(&app);
 
     // A second window does not look anything up, but reads the remembered list.
     let mut offline = window(seams(&dir, None, Vec::new()));
     offline.config.updates.base.clone_from(&base);
     offline.restore.second_window = true;
     offline.start_cc_update(Instant::now());
-    check(&offline.cc_update);
+    check(&offline);
     assert!(!offline.cc_update.holds());
 
     // The start-up update off: nothing is refused but a missing version.
@@ -1171,13 +1170,13 @@ fn json_uses_the_published_list_and_remembered_withdrawals_even_with_updates_off
     kept.restore.second_window = true;
     kept.start_cc_update(Instant::now());
     for version in ["2.1.334", "2.1.333", "2.1.335"] {
-        assert!(kept.cc_update.json_refusal(Some(version)).is_none(), "{version}");
+        assert!(kept.cc_json_refusal(Some(version)).is_none(), "{version}");
     }
-    assert!(kept.cc_update.json_refusal(None).is_some());
-    // The update on again (another window's save merged in) refuses again.
+    assert!(kept.cc_json_refusal(None).is_some());
+    // The update on again (another window's save merged in) refuses again, at once: what is
+    // refused follows the settings as they are, not a copy taken when they last changed.
     kept.config.updates.claude_code = true;
-    kept.cc_follow_base();
-    check(&kept.cc_update);
+    check(&kept);
 }
 
 #[test]
@@ -1202,21 +1201,21 @@ ok: 2.1.334
     app.cc_update.seams.as_mut().unwrap().native = Some(dir.join("native.exe"));
     app.start_cc_update(Instant::now());
     until_released(&mut app);
-    assert!(early.cc_update.json_refusal(Some("2.1.334")).is_none(), "read again before refusing");
+    assert!(early.cc_json_refusal(Some("2.1.334")).is_none(), "read again before refusing");
 
     // A withdrawal this window knows is final, whatever the file says.
     let known = std::mem::take(&mut early.cc_update.checked);
     early.cc_update.checked.withdrawn.push(v("2.1.334"));
-    assert!(early.cc_update.json_refusal(Some("2.1.334")).unwrap().contains("withdrawn"));
+    assert!(early.cc_json_refusal(Some("2.1.334")).unwrap().contains("withdrawn"));
     early.cc_update.checked = known;
 
     // The address changes (here as another window's save merged in): the old list no longer counts.
     app.config.updates.base = "https://other.example/cs".into();
     app.cc_follow_base();
-    assert!(app.cc_update.json_refusal(Some("2.1.334")).unwrap().contains("not been checked"));
+    assert!(app.cc_json_refusal(Some("2.1.334")).unwrap().contains("not been checked"));
     app.config.updates.base = base;
     app.cc_follow_base();
-    assert!(app.cc_update.json_refusal(Some("2.1.334")).is_none());
+    assert!(app.cc_json_refusal(Some("2.1.334")).is_none());
 }
 
 #[test]

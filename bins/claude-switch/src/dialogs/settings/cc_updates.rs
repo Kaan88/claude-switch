@@ -193,9 +193,9 @@ mod tests {
         assert_eq!(st.config.updates.base, DEFAULT_UPDATE_BASE);
         apply(&mut st, SET_AT_START, Some(Value::Bool(false)));
         assert!(!st.config.updates.claude_code);
-        assert!(st.cc_update.keep, "JSON mode follows the switch at once");
+        assert!(st.cc_json_refusal(Some("0.0.1")).is_none(), "JSON mode follows the switch at once");
         apply(&mut st, SET_AT_START, Some(Value::Bool(true)));
-        assert!(st.config.updates.claude_code && !st.cc_update.keep);
+        assert!(st.config.updates.claude_code && st.cc_json_refusal(Some("0.0.1")).is_some());
         apply(&mut st, SET_AT_START, Some(Value::Bool(false)));
         assert!(st.config.updates.app);
         apply(&mut st, SET_APP_AT_START, Some(Value::Bool(false)));

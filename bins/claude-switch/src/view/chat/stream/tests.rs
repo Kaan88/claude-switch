@@ -31,7 +31,8 @@ fn drain(app: &mut AppState) {
 }
 
 fn drain_at(app: &mut AppState, now: Instant) {
-    let _ = super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update);
+    let _ =
+        super::drain(app.tabs.shown_mut().unwrap(), now, true, true, &app.cc_update, !app.config.updates.claude_code);
 }
 
 /// The id of the initialize request the session wrote.
