@@ -388,6 +388,10 @@ pub(crate) fn covers(file: &std::path::Path, sampled: Stamp) -> bool {
 /// (`Unsettled`): that one is a change for now only, so a caller that would stop for good on it
 /// (or drop a paid summary) looks again a moment later instead.
 pub(crate) fn coverage(file: &std::path::Path, sampled: Stamp) -> Cover {
+    crate::keytrace::time("coverage", || coverage_untimed(file, sampled))
+}
+
+fn coverage_untimed(file: &std::path::Path, sampled: Stamp) -> Cover {
     let Some(now) = stamp(file) else { return Cover::Changed };
     let mut again = || {
         std::thread::sleep(PARTIAL_PAUSE);

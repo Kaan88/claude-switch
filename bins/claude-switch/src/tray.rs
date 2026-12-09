@@ -69,6 +69,11 @@ impl Tray {
         self.added
     }
 
+    /// The icon is put in the tray before this answers: never waiting for it.
+    pub fn pending(&self) -> bool {
+        false
+    }
+
     fn needs_sync(&self, tip: &str, force: bool) -> bool {
         force || self.requested_tip.as_deref() != Some(tip)
     }
@@ -372,6 +377,11 @@ pub fn flash(window: &Window) {
         // SAFETY: hwnd is the live app window and data lives through the call.
         unsafe { FlashWindowEx(&data) };
     }
+}
+
+/// Whether [`flash`] shows anything: the taskbar button always flashes on Windows.
+pub fn flash_signals(_window: &Window) -> bool {
+    true
 }
 
 /// Takes the window off the screen for close to tray; true when it is hidden.

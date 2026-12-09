@@ -12,6 +12,7 @@ use crate::state::{AppState, Msg, POLL};
 use crate::tabs::{NewTab, Tab};
 use crate::tray::{self, Event, Tray};
 use crate::tray_menu::{self, Choice};
+use crate::usage_warnings::Topic;
 
 pub struct TabAttention {
     pub marked: bool,
@@ -225,6 +226,30 @@ pub(crate) fn tab_name(st: &AppState, tab: &Tab) -> String {
 }
 
 impl AppState {
+    /// macOS: the toolkit's menu bar in place of winit's, whose Quit ends the process inside
+    /// AppKit (no question about running tabs, no flush of the saves, no clean exit). Its Quit,
+    /// the Dock's and logging out take the tray menu's Quit path. Elsewhere this does nothing.
+    pub fn install_menu_bar(&self) {
+        let proxy = self.proxy.clone();
+        mdshared_ui::menu_bar::install("Claude Switch", move |command| {
+            if let Some(p) = &proxy
+                && let Ok(p) = p.lock()
+            {
+                p.send(Msg::MenuBar(command));
+            }
+        });
+    }
+
+    pub fn menu_bar_command(&mut self, cx: &mut Cx<'_, Msg>, command: mdshared_ui::menu_bar::AppCommand) {
+        use mdshared_ui::menu_bar::AppCommand;
+        match command {
+            AppCommand::Quit => self.tray_chose(cx, Choice::Quit),
+            AppCommand::Settings if self.dialog.is_none() => self.command(cx.now(), crate::actions::SETTINGS, None),
+            AppCommand::About if self.dialog.is_none() => self.command(cx.now(), crate::actions::ABOUT, None),
+            AppCommand::Settings | AppCommand::About => {}
+        }
+    }
+
     pub fn setup_notifications(&mut self, cx: &mut Cx<'_, Msg>) {
         let proxy = self.proxy.clone();
         self.notifications.tray.attach(cx.window(), move |event| {
@@ -285,6 +310,10 @@ impl AppState {
             // nothing but the tray would bring a hidden one back.
             self.notifications.hidden = tray::hide(cx.window());
             self.term_focus(false);
+        } else if self.config.notifications.close_to_tray && self.notifications.tray.pending() {
+            // The panel has not answered yet (a slow desktop, just after start): the window goes
+            // down instead of the app ending, and the icon shows it again once it is there.
+            cx.window().set_minimized(true);
         } else if self.ask_quit() {
             self.quit = true;
         }
@@ -308,8 +337,44 @@ impl AppState {
             // What lets it go on: the tab need not be in front for that, unless only its box can.
             let why = why.map_or("", crate::handover_in_place::Held::remedy);
             let text = format!("A handover is waiting. {why}");
-            self.notifications.tray.notice(&title, text.trim_end(), Some(id));
-            tray::flash(cx.window());
+            // Where the notice cannot be shown and the taskbar cannot flash (Wayland), an in-app
+            // toast says it once the window is in front.
+            self.signal_attention(cx, &title, text.trim_end(), Some(id), true);
+        }
+    }
+
+    /// Signals that something wants the user without taking the focus: a tray notice saying
+    /// `title` and `text` when `want_notice` (a click on it shows `tab`), then a taskbar flash.
+    /// Where the notice was wanted but could not be shown (no notification server) and the flash
+    /// shows nothing (Wayland), nothing would reach the user: an in-app toast says it instead, now
+    /// if the window is in front, or once it comes in front (once per tab and text, and not for a
+    /// tab closed or looked at by then). True when it was toasted now.
+    pub(crate) fn signal_attention(
+        &mut self,
+        cx: &mut Cx<'_, Msg>,
+        title: &str,
+        text: &str,
+        tab: Option<u64>,
+        want_notice: bool,
+    ) -> bool {
+        let shown = want_notice && self.notifications.tray.notice(title, text, tab);
+        let window = cx.window();
+        let can_flash = tray::flash_signals(window);
+        let in_front = cx.focused() && !self.notifications.hidden && window.is_minimized() != Some(true);
+        tray::flash(window);
+        let toast = format!("{title}: {text}");
+        match unseen_fallback(want_notice && !shown, can_flash, in_front) {
+            Fallback::Nothing => false,
+            Fallback::ToastNow => {
+                self.toast(toast, cx.now());
+                cx.request_redraw_all();
+                true
+            }
+            Fallback::ToastLater => {
+                let topic = tab.map_or(Topic::Other, Topic::Tab);
+                self.usage_warnings.deferred.push(topic, toast);
+                false
+            }
         }
     }
 
@@ -383,7 +448,7 @@ impl AppState {
 
     pub fn attention_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         self.sync_tray(cx, false);
-        self.usage_warning_present(cx);
+        self.deferred_toasts_present(cx);
         let mode = self.config.notifications.attention;
         let now = cx.now();
         let present = cx.focused() && !self.notifications.hidden && cx.window().is_minimized() != Some(true);
@@ -503,9 +568,10 @@ impl AppState {
             // The app's own name is the notice's label: the title names the session.
             let title = tab_name(self, tab);
             let text = format!("{title} is waiting for you");
-            self.notifications.tray.notice(&title, "Waiting for you", Some(id));
-            tray::flash(cx.window());
-            if self.notifications.demo {
+            // Where the notice cannot be shown and the taskbar cannot flash (Wayland), an in-app
+            // toast says it once the window is in front, unless the tab was closed or shown by then.
+            let toasted = self.signal_attention(cx, &title, "Waiting for you", Some(id), true);
+            if self.notifications.demo && !toasted {
                 self.toast(text, now);
             }
         }
@@ -519,6 +585,27 @@ impl AppState {
         if let Some(at) = self.notifications.tray.stuck_wake() {
             cx.wake_at(at.max(now));
         }
+    }
+}
+
+/// What says an attention signal in the app when nothing outside it can.
+#[derive(Debug, PartialEq, Eq)]
+enum Fallback {
+    /// The notice was shown, was not wanted, or the taskbar flash says it.
+    Nothing,
+    ToastNow,
+    /// A toast once the window comes in front.
+    ToastLater,
+}
+
+/// The fallback for a signal whose wanted notice was `unshown`, where the taskbar flash shows
+/// (`can_flash`, false on Wayland) or not, and the window is `in_front` or not. On every platform
+/// where the flash shows, a failed notice still has it, as before.
+fn unseen_fallback(unshown: bool, can_flash: bool, in_front: bool) -> Fallback {
+    match (unshown && !can_flash, in_front) {
+        (false, _) => Fallback::Nothing,
+        (true, true) => Fallback::ToastNow,
+        (true, false) => Fallback::ToastLater,
     }
 }
 
@@ -560,6 +647,66 @@ mod tests {
             st.tray_menu().iter().map(|(c, _)| *c).collect::<Vec<_>>(),
             [Choice::NewSession, Choice::OpenWindow, Choice::Quit]
         );
+    }
+
+    #[test]
+    fn a_toast_stands_in_only_for_a_notice_that_failed_where_nothing_flashes() {
+        use Fallback::*;
+        // (notice unshown, can flash, in front)
+        for (unshown, can_flash, in_front, want) in [
+            (false, false, false, Nothing),
+            (false, false, true, Nothing),
+            (false, true, false, Nothing),
+            (false, true, true, Nothing),
+            (true, true, false, Nothing),
+            (true, true, true, Nothing),
+            (true, false, true, ToastNow),
+            (true, false, false, ToastLater),
+        ] {
+            assert_eq!(unseen_fallback(unshown, can_flash, in_front), want, "{unshown} {can_flash} {in_front}");
+        }
+    }
+
+    #[test]
+    fn a_deferred_attention_toast_is_said_once_in_front_and_dropped_for_a_closed_or_shown_tab() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        let tab = |label: &str| NewTab { label: label.into(), color: [0; 3], session: None, account: None };
+        let waiting = st.tabs.open(tab("Waiting"), crate::term::Term::empty(st.grid));
+        let closed = st.tabs.open(tab("Closed"), crate::term::Term::empty(st.grid));
+        let shown = st.tabs.open(tab("Shown"), crate::term::Term::empty(st.grid));
+        let deferred = &mut st.usage_warnings.deferred;
+        for id in [waiting, waiting, closed, shown] {
+            deferred.push(Topic::Tab(id), format!("{id}: Waiting for you"));
+        }
+        deferred.push(Topic::Usage, "Main: 80% of the week used".into());
+        st.tabs.close(closed);
+        st.tabs.activate(shown);
+        // Usage warnings turned off take only theirs back.
+        st.clear_usage_notices();
+        assert!(st.toast_deferred(Instant::now()));
+        let said = |st: &AppState, text: &str| st.toasts.find(|t| t == text).is_some();
+        assert!(said(&st, &format!("{waiting}: Waiting for you")));
+        assert!(!said(&st, &format!("{closed}: Waiting for you")), "its tab is closed");
+        assert!(!said(&st, &format!("{shown}: Waiting for you")), "its tab is in front");
+        assert!(!said(&st, "Main: 80% of the week used"));
+        assert!(st.usage_warnings.deferred.is_empty());
+        assert!(!st.toast_deferred(Instant::now()), "said once");
+    }
+
+    #[test]
+    fn the_same_text_about_a_tab_is_queued_once_and_the_queue_is_bounded() {
+        let mut queue = crate::usage_warnings::Deferred::default();
+        queue.push(Topic::Tab(1), "a".into());
+        queue.push(Topic::Tab(2), "a".into());
+        queue.push(Topic::Tab(1), "b".into());
+        queue.push(Topic::Tab(1), "a".into());
+        queue.push(Topic::Other, "x".into());
+        queue.push(Topic::Other, "x".into());
+        assert_eq!(queue.take(|_| false), ["a", "b", "a", "x", "x"]);
+        for n in 0..20 {
+            queue.push(Topic::Other, n.to_string());
+        }
+        assert_eq!(queue.take(|_| false).first().map(String::as_str), Some("4"));
     }
 
     #[test]

@@ -464,6 +464,9 @@ impl AppState {
     /// Takes in what another window saved to marks.json since this window last read or wrote it
     /// (`Marks::refresh`). Nothing in the demo or while the file is read-only here.
     pub(crate) fn refresh_marks(&mut self) -> Result<(), String> {
+        // After a save still under way on the writer thread, so its result is not applied later
+        // over what is read here.
+        self.drain_marks();
         match &self.source {
             Source::Real(roots) if !self.marks_read_only => self.marks.refresh(roots).map_err(|e| e.to_string()),
             _ => Ok(()),

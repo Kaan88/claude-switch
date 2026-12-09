@@ -70,6 +70,7 @@ $reviewedGit = @(
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=4969c96aab4ba11bb81f3af6da46e666604f8cdd#4969c96aab4ba11bb81f3af6da46e666604f8cdd'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=010ac7ede770432add93bc6d1cbb19a0492f7e2a#010ac7ede770432add93bc6d1cbb19a0492f7e2a'
     'git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9'
+    'git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7'
     'git+https://github.com/Kaan88/winit?rev=89ace86e65387b44cec55730e5691e894b451722#89ace86e65387b44cec55730e5691e894b451722'
     'git+https://github.com/Kaan88/softbuffer?rev=dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9#dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9'
     'git+https://github.com/Kaan88/markdown-viewer-rs?rev=01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99#01f67b2aba1a89e0e1ccfba5f423b1b8085a6b99'
@@ -84,7 +85,7 @@ $reviewedTexts = @{
 foreach ($label in @(
     'block2 0.5.1', 'block2 0.6.2', 'dispatch2 0.3.1', 'objc-sys 0.3.5', 'objc2 0.5.3', 'objc2 0.6.5',
     'objc2-app-kit 0.2.2', 'objc2-app-kit 0.3.2', 'objc2-core-foundation 0.3.2',
-    'objc2-core-graphics 0.3.2', 'objc2-core-services 0.3.2', 'objc2-core-text 0.3.2',
+    'objc2-core-graphics 0.3.2', 'objc2-core-services 0.3.2', 'objc2-core-text 0.3.2', 'objc2-image-io 0.3.2',
     'objc2-encode 4.1.0', 'objc2-foundation 0.2.2', 'objc2-foundation 0.3.2', 'objc2-quartz-core 0.3.2'
 )) { $reviewedTexts[$label] = $objc2 }
 $packages = @(
@@ -199,8 +200,8 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 'ring/src/polyfill/once_cell/LICENSE-APACHE' { 'Apache-2.0' }
                 'ring/src/polyfill/once_cell/LICENSE-MIT' { 'MIT' }
                 # KDE's protocol descriptions; winit generates its blur and shadow code from two
-                # of them (blur.xml, shadow.xml: LGPL-2.1-or-later). Accepted for this one file
-                # only, awaiting the owner's decision (P3, 2026-12-08); not in $allowed.
+                # of them (blur.xml, shadow.xml: LGPL-2.1-or-later). Accepted by the owner for this
+                # one file only (2026-12-09, before 0.1.20); not in $allowed.
                 'wayland-protocols-plasma/plasma-wayland-protocols/COPYING.LIB' { 'LGPL-2.1-or-later' }
                 # The mascot pictures it covers (Linux only, through wl-clipboard-rs) are docs
                 # assets: no source file of petgraph 0.8.3 includes them.

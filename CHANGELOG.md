@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.20 (2026-12-09)
+
+- **Claude Switch runs on Linux and macOS.** Linux: `claude-switch-x86_64.AppImage`, for x86-64 systems with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later), on Wayland or X11. It has a tray icon and desktop notices where the desktop offers them, and updates itself like the Windows build. macOS: a disk image (and a zip) for Apple silicon, macOS 11 or newer. It has a menu bar icon, About, Settings and Quit (Command+Q) in the app menu, Command keys, pasted pictures, the Claude Code login read from the Keychain, and self-update. On both, CLI sessions always open in tabs.
+- **No click, key or tick waits on the disk.** Settings, saved tabs and marks are written in the background. A setting changed while a save is under way is saved after it instead of being lost.
+- When neither a notice nor the taskbar flash can reach you, a toast in the window says what needs you.
+- "Put back" for a missing `claude` says when `~/.local/bin/claude` is a link to a version that is gone, instead of saying nothing was changed.
+
 ## 0.1.19 (2026-12-07)
 
 - **Questions and plans in a JSON tab show at once.** When Claude asks a question or wants a plan approved, the card is drawn from Claude Code's request itself, with every option, several choices and your own text, or the plan with Approve and Keep planning. Before, the card could stay stuck on a placeholder that offered only No. JSON tabs no longer offer "Open terminal", Esc on a request declines only that request and never stops the turn or its subagents, and a subagent's permission request gets a normal Yes/No card.

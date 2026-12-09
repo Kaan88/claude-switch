@@ -79,8 +79,16 @@ exe="$target_dir/$target/release/$app"
 # Settings shows "Version X.Y.Z" (concat! of CARGO_PKG_VERSION, one string in the binary).
 grep -qaF "Version $version" "$exe" \
     || { echo "package-appimage.sh: $exe does not carry version $version." >&2; exit 1; }
-glibc="$(objdump -T "$exe" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1 || true)"
+# Weak symbols (` w ` in objdump's flags: newer calls used only when there) do not count.
+glibc="$(objdump -T "$exe" 2>/dev/null | grep 'GLIBC_' | grep -v ' w ' | grep -o 'GLIBC_[0-9.]*' \
+    | sed 's/GLIBC_//' | sort -V | tail -1 || true)"
 [ -z "$glibc" ] || echo "Highest glibc symbol version needed: $glibc"
+# GLIBC_FLOOR (the release sets it): the oldest glibc the AppImage must start on.
+if [ -n "${GLIBC_FLOOR:-}" ] && [ -n "$glibc" ] \
+    && [ "$(printf '%s\n%s\n' "$GLIBC_FLOOR" "$glibc" | sort -V | tail -1)" != "$GLIBC_FLOOR" ]; then
+    echo "package-appimage.sh: $exe needs glibc $glibc, above the floor $GLIBC_FLOOR." >&2
+    exit 1
+fi
 
 # 2. The notices, audited for the Linux dependency tree.
 mkdir -p "$out"

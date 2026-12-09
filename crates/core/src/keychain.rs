@@ -9,17 +9,65 @@
 //! Read through `/usr/bin/security`, the tool Claude Code itself writes and reads the item with,
 //! so the item's access list already allows it and macOS shows no prompt. Asking whether the item
 //! exists does not read the secret.
+//!
+//! Only the exit-status mapping ([`outcome`], [`ReadError`]) builds on every system, so its tests
+//! run everywhere.
 
+use std::fmt;
+#[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+/// `security`'s exit status for errSecItemNotFound: there is no such item.
+const ITEM_NOT_FOUND: i32 = 44;
+
+/// Why the Keychain could not be read (as opposed to holding no item).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// `/usr/bin/security` could not be started.
+    NotRun,
+    /// It ended with this exit status, other than success or "not found" (a locked Keychain,
+    /// a denied read, ...).
+    Exited(i32),
+    /// It ended without an exit status (killed by a signal).
+    Killed,
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRun => f.write_str("security could not run"),
+            Self::Exited(code) => write!(f, "security exited with {code}"),
+            Self::Killed => f.write_str("security was stopped"),
+        }
+    }
+}
+
+/// What an exit status of `security find-generic-password` means: `Ok(true)` the item was found,
+/// `Ok(false)` there is none, `Err` the Keychain could not be read. `None` is no exit status.
+pub fn outcome(code: Option<i32>) -> Result<bool, ReadError> {
+    match code {
+        Some(0) => Ok(true),
+        Some(ITEM_NOT_FOUND) => Ok(false),
+        Some(code) => Err(ReadError::Exited(code)),
+        None => Err(ReadError::Killed),
+    }
+}
+
+#[cfg(target_os = "macos")]
 const SECURITY: &str = "/usr/bin/security";
+#[cfg(target_os = "macos")]
 const SERVICE: &str = "Claude Code-credentials";
+#[cfg(target_os = "macos")]
 /// How long an answer about an item's existence is reused: the accounts list asks on every refresh.
 const FRESH: Duration = Duration::from_secs(5);
 
+#[cfg(target_os = "macos")]
 /// The Keychain service of the account whose CLI folder is `cli_dir`; `primary` is the first
 /// account's folder (`~/.claude`), whose CLI runs without `CLAUDE_CONFIG_DIR`.
 pub fn service(cli_dir: &Path, primary: &Path) -> String {
@@ -29,6 +77,7 @@ pub fn service(cli_dir: &Path, primary: &Path) -> String {
     service_of(&nfc(&cli_dir.to_string_lossy()))
 }
 
+#[cfg(target_os = "macos")]
 /// The service of a `CLAUDE_CONFIG_DIR` whose text is already NFC.
 fn service_of(config_dir: &str) -> String {
     let digest = sha256(config_dir.as_bytes());
@@ -36,48 +85,58 @@ fn service_of(config_dir: &str) -> String {
     format!("{SERVICE}-{hex}")
 }
 
-/// Whether the login Keychain holds the item (never reads its secret).
-pub fn has_login(service: &str) -> bool {
+#[cfg(target_os = "macos")]
+/// Whether the login Keychain holds the item (never reads its secret), or why that could not be
+/// told (a locked Keychain, ...). Only a known answer is reused for [`FRESH`].
+pub fn has_login(service: &str) -> Result<bool, ReadError> {
     static SEEN: Mutex<Vec<(String, Instant, bool)>> = Mutex::new(Vec::new());
     let now = Instant::now();
     if let Ok(seen) = SEEN.lock()
         && let Some((_, _, found)) = seen.iter().find(|(s, at, _)| s == service && now.duration_since(*at) < FRESH)
     {
-        return *found;
+        return Ok(*found);
     }
-    let found = Command::new(SECURITY)
+    let status = Command::new(SECURITY)
         .args(["find-generic-password", "-s", service])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
+        .map_err(|_| ReadError::NotRun)?;
+    let found = outcome(status.code())?;
     if let Ok(mut seen) = SEEN.lock() {
         seen.retain(|(s, ..)| s != service);
         seen.push((service.to_string(), now, found));
     }
-    found
+    Ok(found)
 }
 
-/// The item's secret (the credentials JSON), or `None` when there is none.
-pub fn read(service: &str) -> Option<Vec<u8>> {
+/// The item's secret (the credentials JSON), `Ok(None)` when there is no item, or why the
+/// Keychain could not be read.
+#[cfg(target_os = "macos")]
+pub fn read(service: &str) -> Result<Option<Vec<u8>>, ReadError> {
     let out = Command::new(SECURITY)
         .args(["find-generic-password", "-s", service, "-w"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+        .map_err(|_| ReadError::NotRun)?;
     let mut bytes = out.stdout;
-    if !out.status.success() {
-        bytes.fill(0);
-        return None;
+    match outcome(out.status.code()) {
+        Ok(true) => {}
+        other => {
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
+            return other.map(|_| None);
+        }
     }
     while bytes.last().is_some_and(|b| *b == b'\n') {
         bytes.pop();
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
+#[cfg(target_os = "macos")]
 fn sha256(data: &[u8]) -> [u8; 32] {
     unsafe extern "C" {
         // libSystem's CommonCrypto.
@@ -90,6 +149,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+#[cfg(target_os = "macos")]
 /// `text` in Unicode Normalization Form C, through CoreFoundation (no extra crate). Falls back to
 /// `text` as given if CoreFoundation fails, which it does not for valid UTF-8.
 fn nfc(text: &str) -> std::borrow::Cow<'_, str> {
@@ -166,6 +226,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_not_found_means_no_item_and_every_other_failure_is_an_error() {
+        assert_eq!(outcome(Some(0)), Ok(true));
+        assert_eq!(outcome(Some(44)), Ok(false));
+        assert_eq!(outcome(Some(51)), Err(ReadError::Exited(51)));
+        assert_eq!(outcome(Some(1)), Err(ReadError::Exited(1)));
+        assert_eq!(outcome(None), Err(ReadError::Killed));
+        assert_eq!(ReadError::Exited(51).to_string(), "security exited with 51");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn the_first_account_has_the_plain_service_and_others_a_hash_of_their_folder() {
         let primary = Path::new("/Users/demo/.claude");
         assert_eq!(service(primary, primary), "Claude Code-credentials");
@@ -173,6 +244,7 @@ mod tests {
         assert_eq!(service(Path::new("/Users/demo/x"), primary), "Claude Code-credentials-e29b684a");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_folder_text_is_hashed_in_nfc_like_claude_code_does() {
         let composed = "/Users/Jos\u{e9}/.claude-accounts/work/cli";

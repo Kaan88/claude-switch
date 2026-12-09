@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use claude_switch_core::keychain::ReadError;
 use claude_switch_core::usage::{Attempt, Breakdown, Error, Limit, Reading, Slot, now_ms};
 use mdshared_app::fmt::Civil;
 use mdshared_ui::gfx::{Face, Painter, Rect};
@@ -89,8 +90,8 @@ fn reset(limit: &Limit, now: u64) -> String {
 }
 
 /// What went wrong with a usage reading, in plain words and what to do.
-fn plain(err: Error) -> &'static str {
-    match err {
+fn plain(err: Error) -> std::borrow::Cow<'static, str> {
+    let text = match err {
         Error::NoFile | Error::NotLoggedIn => "Not signed in",
         Error::Expired => "Login expired. Open a session in this account to refresh it.",
         Error::Network => "Could not reach Anthropic. Check the connection and try again.",
@@ -102,6 +103,21 @@ fn plain(err: Error) -> &'static str {
         Error::Http(_) | Error::NotUnderstood => "Usage could not be read. Try again later.",
         Error::SettingsBusy => "Usage settings are busy. Try again.",
         Error::SettingsUnavailable => "Usage is off in Settings.",
+        Error::Keychain(why) => return keychain_advice(why).into(),
+    };
+    text.into()
+}
+
+/// A Keychain that could not be read, with what to do for the two causes `security` names.
+fn keychain_advice(why: ReadError) -> String {
+    match why {
+        ReadError::Exited(36) => {
+            format!("The login Keychain is locked. Unlock it and try again ({why}).")
+        }
+        ReadError::Exited(51) => {
+            format!("Access to the Claude Code login in the Keychain was denied. Allow it and try again ({why}).")
+        }
+        _ => format!("Could not read the Claude Code login from the Keychain ({why})."),
     }
 }
 
@@ -109,7 +125,7 @@ fn state(reading: Option<&Reading>, attempt: Option<&Attempt>, signed_in: Option
     let info = if attempt.is_some_and(|a| a.busy) {
         "Reading usage…".into()
     } else if let Some(err) = attempt.and_then(Attempt::error) {
-        plain(err).into()
+        plain(err).into_owned()
     } else if reading.is_some_and(|r| r.limits.is_empty()) {
         "No limits reported".into()
     } else if reading.is_none() && signed_in == Some(false) {
@@ -336,6 +352,22 @@ pub fn draw_popup(st: &mut AppState, p: &mut Painter, window: Rect, now: Instant
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_or_denied_keychain_says_what_to_do() {
+        assert_eq!(
+            plain(Error::Keychain(ReadError::Exited(36))),
+            "The login Keychain is locked. Unlock it and try again (security exited with 36)."
+        );
+        assert_eq!(
+            plain(Error::Keychain(ReadError::Exited(51))),
+            "Access to the Claude Code login in the Keychain was denied. Allow it and try again (security exited with 51)."
+        );
+        assert_eq!(
+            plain(Error::Keychain(ReadError::Killed)),
+            "Could not read the Claude Code login from the Keychain (security was stopped)."
+        );
+    }
 
     /// The hand-drawn hairline before the toolkit's progress bar took it.
     fn old_meter(p: &mut Painter, pal: &Palette, r: Rect, limit: &Limit) {

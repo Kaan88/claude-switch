@@ -156,7 +156,8 @@ const MAX_PICTURE_BYTES: usize = 96 * 1024 * 1024;
 pub(super) const MAX_DRAFT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const MAX_PICTURES: usize = 20;
 const PICTURE_SIZE: &str = "A pasted picture can use at most 96 MiB. Try copying a smaller picture.";
-const PNG_DIMENSIONS: &str = "A pasted PNG can be at most 8192 pixels on either side. Try copying a smaller picture.";
+const PICTURE_DIMENSIONS: &str =
+    "A pasted picture can be at most 8192 pixels on either side. Try copying a smaller picture.";
 pub(super) const DRAFT_SIZE: &str =
     "This draft can hold at most 256 MiB of pasted pictures. Remove a picture and try again.";
 pub(super) const DRAFT_COUNT: &str = "This draft can hold at most 20 pasted pictures. Remove a picture and try again.";

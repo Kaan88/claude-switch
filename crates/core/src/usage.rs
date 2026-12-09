@@ -19,6 +19,8 @@ pub enum Error {
     SettingsUnavailable,
     Http(u16),
     NotUnderstood,
+    /// macOS: the Keychain holds or may hold the login but could not be read (locked, denied).
+    Keychain(crate::keychain::ReadError),
 }
 
 impl fmt::Display for Error {
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             Self::SettingsUnavailable => f.write_str("usage settings unavailable or off"),
             Self::Http(status) => write!(f, "HTTP {status}"),
             Self::NotUnderstood => f.write_str("not understood"),
+            Self::Keychain(why) => write!(f, "keychain: {why}"),
         }
     }
 }
@@ -121,16 +124,39 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The CLI folder's login. On macOS Claude Code reads the Keychain first and the plaintext
-/// `.credentials.json` only when there is no Keychain item, so Switch does the same: a Keychain
-/// item, when there is one, is the login (an item that does not parse is `NotUnderstood`, never
-/// hidden behind a stale file); without one, the file decides, as on other systems.
+/// The CLI folder's login, chosen the way Claude Code's macOS store (Keychain with a plaintext
+/// fallback) does: a Keychain item that parses is the login, never hidden behind a stale file; when
+/// there is no item, the item cannot be read (locked, denied, `security` failed) or it is not JSON,
+/// `.credentials.json` is read instead, as on other systems. See [`choose`] for which error is
+/// reported when the file gives no token either.
 pub fn read_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
-    #[cfg(target_os = "macos")]
-    if let Some(found) = keychain_token(cli_dir, now) {
-        return found;
+    choose(keychain_item(cli_dir, now), || file_token(cli_dir, now))
+}
+
+/// What the Keychain holds for a CLI folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Item {
+    /// No item (and always, on other systems).
+    None,
+    /// The Keychain could not be read.
+    Unreadable(crate::keychain::ReadError),
+    /// An item that is not JSON, which Claude Code reads as no item.
+    Garbled,
+    /// An item that is JSON: its login, or why it holds none.
+    Login(Result<Token, Error>),
+}
+
+/// The token from the Keychain `item`, or else from the file. When the file gives none either, a
+/// Keychain that could not be read wins over every file error (`Keychain`): the login most likely
+/// sits in the Keychain, and unlocking it, then Refresh, is what helps; a stale or missing file
+/// would only mislead. An item that is not JSON, with no usable file, is `NotUnderstood`.
+fn choose(item: Item, file: impl FnOnce() -> Result<Token, Error>) -> Result<Token, Error> {
+    match item {
+        Item::Login(login) => login,
+        Item::None => file(),
+        Item::Unreadable(why) => file().map_err(|_| Error::Keychain(why)),
+        Item::Garbled => file().map_err(|_| Error::NotUnderstood),
     }
-    file_token(cli_dir, now)
 }
 
 fn file_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
@@ -149,16 +175,34 @@ fn file_token(cli_dir: &Path, now: u64) -> Result<Token, Error> {
     parsed
 }
 
-/// macOS: the login Claude Code keeps in the Keychain, or `None` when the folder has no item.
+/// macOS: the login Claude Code keeps in the Keychain.
 #[cfg(target_os = "macos")]
-fn keychain_token(cli_dir: &Path, now: u64) -> Option<Result<Token, Error>> {
-    let roots = crate::Roots::from_env()?;
+fn keychain_item(cli_dir: &Path, now: u64) -> Item {
+    let Some(roots) = crate::Roots::from_env() else { return Item::None };
     let service = crate::keychain::service(cli_dir, &roots.primary_cli_dir());
-    let mut bytes = crate::keychain::read(&service)?;
-    let parsed = parse_token(&bytes, now);
+    let mut bytes = match crate::keychain::read(&service) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Item::None,
+        Err(why) => return Item::Unreadable(why),
+    };
+    let item = item_of(&bytes, now);
     bytes.fill(0);
     std::hint::black_box(&bytes);
-    Some(parsed)
+    item
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_item(_: &Path, _: u64) -> Item {
+    Item::None
+}
+
+/// A Keychain secret as an [`Item`]: `Garbled` unless it is JSON.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn item_of(bytes: &[u8], now: u64) -> Item {
+    if serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err() {
+        return Item::Garbled;
+    }
+    Item::Login(parse_token(bytes, now))
 }
 
 fn parse_token(bytes: &[u8], now: u64) -> Result<Token, Error> {
@@ -481,8 +525,11 @@ impl Attempt {
             return false;
         }
         // These errors occur before HTTP submission. An explicit Refresh or a completed local
-        // sign-in may have new credentials now, so the previous attempt is not a rate limit.
-        if !auto && matches!(self.error(), Some(Error::NoFile | Error::NotLoggedIn | Error::Expired)) {
+        // sign-in (or an unlocked Keychain) may have new credentials now, so the previous attempt
+        // is not a rate limit.
+        if !auto
+            && matches!(self.error(), Some(Error::NoFile | Error::NotLoggedIn | Error::Expired | Error::Keychain(_)))
+        {
             return true;
         }
         if (auto || self.started.is_none()) && cached_age.is_some_and(|age| age < floor) {

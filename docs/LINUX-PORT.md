@@ -71,3 +71,41 @@ Old paths inside the original transcript are not rewritten: they are history, an
   - Clipboard, look and preview done on `claude/linux-p2-desktop-bd4355` (2026-12-08); single instance waits for the P1 handover pipe. Not run in a Wayland session yet: the picture paste end to end (that a pasted PNG path shows as `[Image #N]` was read from Claude Code 2.1.337's paste handler, not tried).
 - **P3 AppImage** (1 week): build in CI, the toolkit's updater.
 - **P4 import** (1 week): "Import and compact" with the path pairs above. Works on Windows too (a session copied from Linux, or from another Windows user). Built on Windows (2026-12-08): "Import sessions…" in the main menu and the palette (`bins/claude-switch/src/import_dialog.rs`, `crates/core/src/import.rs`); not yet run against Claude Code with a real copied folder.
+
+## Diagnosing a frozen window
+
+When the window freezes (KDE greys it out) under load, a trace of the window thread says what held it. Quit Switch, then start it from a terminal with the trace on, reproduce the freeze, and quit again:
+
+```sh
+CLAUDE_SWITCH_KEYTRACE="$HOME/switch-trace.tsv" ./claude-switch-x86_64.AppImage
+```
+
+(A built binary takes the same variable: `CLAUDE_SWITCH_KEYTRACE=$HOME/switch-trace.tsv target/release/claude-switch`.) The file is appended to and holds no typed text or session content, only names of pieces of work and times. Off, the trace costs one flag check per event.
+
+One tab-separated line per key, and per event, worker message, frame or present that held the window thread 2 ms or more (`bins/claude-switch/src/keytrace.rs` has the full rules):
+
+`kind  what  latency_ms  queued_ms  handler_ms  draw_ms  cpu_ms  majflt  vcsw  ivcsw  spans`
+
+- `kind`/`what`: `other wake` (the timed tick), `other msg:woke` (a worker finished), `other msg:term` (terminal output), `other raw`, `other draw` (a frame), `present frame` (pixels handed to Wayland or X11 after the draw), `key`/`echo` (typing).
+- `handler_ms`: wall time the window thread spent in it.
+- `cpu_ms`: CPU time the thread itself got in that time. `majflt`: pages it had to read back from swap or disk. `vcsw`: times it blocked by itself (a file, a lock, D-Bus). `ivcsw`: times the scheduler took the CPU from it.
+- `spans`: the named pieces inside, `name=ms`, or `name=msxN` when one ran N times; nested pieces are inside their parent (`take_jobs` holds `apply_scan` and `apply_activity`).
+
+Reading a slow line, `handler_ms` minus `cpu_ms` is time the thread was not running:
+
+- `cpu_ms` close to `handler_ms`: the work itself is slow; the largest span names it.
+- Low `cpu_ms`, `majflt` above 0: swap. The thread waited for its own memory to be read back (each fault is a disk read, often milliseconds under swap pressure).
+- Low `cpu_ms`, many `ivcsw`, no faults: CPU starvation; it was runnable but other processes had the cores.
+- Low `cpu_ms`, `vcsw` high, no faults: blocking I/O or a lock in the span named (a save, a `/proc` scan, the notification or tray bus).
+- No slow line during the freeze: the time went outside Switch's callbacks (the toolkit's event loop or the compositor); a long `present` line points at the present.
+
+Example (debug build, `--demo`, under Xvfb):
+
+```
+other	wake			19.94		18.60	0	4	0	attention_tick=0.01 auto_handover_tick=0.02 memory_tick=0.80 session_tick=19.03 timers=0.01
+other	msg:woke			20.48		20.18	0	3	0	identify_tabs=0.01 apply_scan=2.23 take_jobs=2.29 take_usage_jobs=0.01 take_claude_code_jobs=0.01 restore_tabs_if_always=0.02 auto_handover_tick=0.01 session_tick=18.10 timers=0.01
+other	draw			62.64		62.62	0	0	0	
+present	frame			6.14		6.15	0	0	0	
+```
+
+Send the whole file with the time of the freeze.

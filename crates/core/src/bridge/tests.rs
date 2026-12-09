@@ -231,7 +231,11 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
     assert_eq!(cancel(&t.0, "job_a_1", |_, _| true), Err(Refused::NotTheJobs(me)));
     // A worker with a child, and a grandchild that left the group in a session of its own.
     let ready = t.0.join("ready");
-    let script = format!("sleep 30 & setsid sleep 31 & echo x > '{}'; wait", ready.display());
+    // Perl's setsid: macOS has no setsid command.
+    let script = format!(
+        "sleep 30 & perl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"31\"' & echo x > '{}'; wait",
+        ready.display()
+    );
     let mut child = std::process::Command::new("sh").args(["-c", &script]).spawn().unwrap();
     let pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(5);

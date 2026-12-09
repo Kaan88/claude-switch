@@ -530,6 +530,10 @@ pub fn put_back(
     }
     let there_again = || format!("{} is there again; nothing was changed", native.display());
     match native.try_exists() {
+        // A link whose program is gone reads as missing, but a link cannot be put in its place.
+        Ok(false) if std::fs::symlink_metadata(native).is_ok() => {
+            return Err(format!("{} is a link to a program that is gone; reinstall Claude Code", native.display()));
+        }
         Ok(false) => {}
         Ok(true) => return Err(there_again()),
         Err(e) => return Err(format!("whether {} is there could not be told ({e})", native.display())),

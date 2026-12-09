@@ -890,6 +890,16 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
     let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &offline).unwrap_err();
     assert!(why.contains("could not be read now"), "{why}");
     assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
+    // A link left to a version file that is gone: a link cannot be put in its place, so the
+    // notice says what is wrong rather than offering a put-back that could never work.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("gone").join("2.1.300"), &native).unwrap();
+        let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts).unwrap_err();
+        assert!(why.contains("a link to a program that is gone"), "{why}");
+        assert!(std::fs::symlink_metadata(&native).unwrap().file_type().is_symlink(), "left alone");
+        std::fs::remove_file(&native).unwrap();
+    }
     // A program that comes while the copy is checked is never replaced: the kept copy, run from
     // beside the program, puts one there itself.
     program_at(

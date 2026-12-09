@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow
 use windows_sys::w;
 
 use super::{
-    Backup, DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture,
+    Backup, DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_DIMENSIONS, PICTURE_SIZE, Picture,
     RestorePoll, RestoreReport, ShowError, StartError, budget, dib, dib_size, png_dimensions, png_into_dib,
     png_thumbnail, smaller_png, valid_dimensions,
     worker::{Lane, Task},
@@ -270,7 +270,7 @@ fn preferred_picture(
     } else if too_large {
         Err(PICTURE_SIZE)
     } else if too_wide {
-        Err(PNG_DIMENSIONS)
+        Err(PICTURE_DIMENSIONS)
     } else if has_picture {
         Err("Chat couldn’t read the clipboard picture.")
     } else {

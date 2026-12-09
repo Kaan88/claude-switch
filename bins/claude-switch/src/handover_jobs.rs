@@ -395,41 +395,50 @@ impl Jobs {
 }
 
 impl AppState {
-    /// A handover finished (written or failed) while the window was not in front: its taskbar
-    /// button flashes, and when it is hidden in the notification area a notice says so. It never
-    /// takes the focus from another program.
     /// A handover another process asked for (`/switch-compact`, `compact --open`, the automatic
     /// handover's agent) or its notice. It never raises the window, which took the keyboard from
     /// whatever the user was doing, other apps included (owner, 2026-12-02): a window in front
-    /// shows it in its info bar, one behind flashes its taskbar button, and one hidden in the tray
-    /// also says it in a tray notice. Only a handover started in this window may bring it forward.
+    /// shows it in its info bar; one behind or minimized flashes its taskbar button, or says it in
+    /// a tray notice where that cannot flash (Wayland); one hidden in the tray also says it in a
+    /// tray notice. Where that notice cannot be shown (no notification server) and the taskbar
+    /// cannot flash, an in-app toast says it once the window comes in front
+    /// ([`Self::signal_attention`]). Only a handover started in this window may bring it forward.
     pub fn external_handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>, text: &str) {
-        if cx.focused() && !self.notifications.hidden {
-            return;
-        }
-        if self.notifications.hidden {
-            self.notifications.tray.notice("Handover", text, None);
-        }
-        crate::tray::flash(cx.window());
+        let Some(notice) = self.handover_signal(cx) else { return };
+        self.signal_attention(cx, "Handover", text, None, notice);
     }
 
+    /// A handover finished (written or failed) while the window was not in front: said as
+    /// [`Self::external_handover_attention`] says it, a toast on the window's return included
+    /// where neither a notice nor the flash can say it. It never takes the focus from another
+    /// program.
     pub fn handover_attention(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) {
         let Some(text) = self.compact.jobs.flash.take() else { return };
         let session = self.compact.jobs.flash_session.take();
-        if cx.focused() && !self.notifications.hidden {
-            return;
-        }
-        if self.notifications.hidden {
-            // The session's name is the title (the app's own name labels the notice already), and a
-            // click shows its tab when one is open.
-            let (title, tab) = match &session {
-                Some((title, id)) if !title.trim().is_empty() => (title.as_str(), self.tab_of_session(id)),
-                _ => ("Handover", None),
-            };
-            self.notifications.tray.notice(title, &text, tab);
-        }
-        crate::tray::flash(cx.window());
+        let Some(notice) = self.handover_signal(cx) else { return };
+        // The session's name is the title (the app's own name labels the notice already), and a
+        // click shows its tab when one is open.
+        let (title, tab) = match &session {
+            Some((title, id)) if !title.trim().is_empty() => (title.clone(), self.tab_of_session(id)),
+            _ => ("Handover".to_owned(), None),
+        };
+        self.signal_attention(cx, &title, &text, tab, notice);
     }
+
+    fn handover_signal(&self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) -> Option<bool> {
+        let window = cx.window();
+        let minimized = window.is_minimized() == Some(true);
+        tray_notice_wanted(cx.focused(), self.notifications.hidden, minimized, crate::tray::flash_signals(window))
+    }
+}
+
+/// How a handover is said: None when the window is in front (its info bar says it); otherwise
+/// whether a tray notice says it too, besides the taskbar flash. It does when the window is hidden
+/// in the tray, or when its taskbar entry cannot flash (Wayland, where the flash would be an
+/// activation that focuses the window) and the notice is the only signal.
+fn tray_notice_wanted(focused: bool, hidden: bool, minimized: bool, can_flash: bool) -> Option<bool> {
+    let in_front = focused && !hidden && !minimized;
+    (!in_front).then_some(hidden || !can_flash)
 }
 
 /// The strip's height: the handovers' rows ([`Jobs::height`]) and the line of summaries for

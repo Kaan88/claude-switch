@@ -204,6 +204,12 @@ impl BranchJob {
 
 impl AppState {
     /// Runs a command of the table (or a palette entry's id).
+    /// Whether a CLI session opens in a tab of this window. Off Windows always: there is no
+    /// console window to open it in (the setting is shown on Windows only).
+    pub(crate) fn cli_in_tabs(&self) -> bool {
+        !cfg!(windows) || self.config.embedded_terminal
+    }
+
     pub fn command(&mut self, now: Instant, id: u32, anchor: Option<Rect>) {
         // On the Workers tab the selected session is hidden: its commands (F2, Ctrl+D, the
         // palette's) do not act on it unseen.
@@ -519,7 +525,7 @@ impl AppState {
     pub(crate) fn json_once_refused(&self) -> Option<&'static str> {
         if self.source.is_demo() {
             None
-        } else if !self.config.embedded_terminal {
+        } else if !self.cli_in_tabs() {
             Some("it runs only in a tab of this window (Settings: Open CLI sessions in a tab of this window)")
         } else if self.marks_read_only {
             Some(crate::stream_tab::MARKS_READ_ONLY)
@@ -597,7 +603,7 @@ impl AppState {
                     if delete && self.source.is_demo() {
                         self.toast("Demo: the original was not deleted".into(), now);
                     } else if delete {
-                        let tab = self.config.embedded_terminal.then_some(self.tabs.active).flatten();
+                        let tab = self.cli_in_tabs().then_some(self.tabs.active).flatten();
                         self.delete_after_copy(&session, &copy_id, account, tab);
                     }
                 } else if !self.source.is_demo() {
@@ -858,8 +864,8 @@ impl AppState {
                 .map(|((cwd, app), slug)| (cwd.to_owned(), slug.to_owned(), app));
             return false; // Pending is not success; do not persist a folder preference yet.
         }
-        let in_tab = self.config.embedded_terminal && l.place == Place::Terminal;
-        let (started, history) = match self.start_launch(l, note, account, in_tab) {
+        let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
+        let (started, history) = match self.start_launch(l, note, account, in_tab, false) {
             Ok(outcome) => outcome,
             Err(r @ Refusal::Unverified(_)) => {
                 self.refused_unverified(r);
@@ -984,7 +990,7 @@ impl AppState {
         let json = json && app == App::Cli;
         match self.source.new_session(&self.config, account, app, cwd) {
             Ok(mut l) => {
-                if app == App::Cli && !self.config.embedded_terminal && !self.source.is_demo() {
+                if app == App::Cli && !self.cli_in_tabs() && !self.source.is_demo() {
                     match crate::compact_open::session_id() {
                         Ok(id) => l.args.extend(["--session-id".into(), id]),
                         Err(error) => return self.error("Not started", error),

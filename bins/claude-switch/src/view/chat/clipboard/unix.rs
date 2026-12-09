@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::{
-    DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_SIZE, PNG_DIMENSIONS, Picture, budget,
+    DRAFT_SIZE, Format, LoadingPicture, MAX_DIM, MAX_PICTURE_BYTES, PICTURE_DIMENSIONS, PICTURE_SIZE, Picture, budget,
     png_dimensions, png_thumbnail, valid_dimensions,
     worker::{Lane, Task},
 };
@@ -58,8 +58,14 @@ fn accept(bytes: &[u8], room: usize) -> Result<(), &'static str> {
         return Err(DRAFT_SIZE);
     }
     let (w, h) = png_dimensions(bytes).ok_or(UNREADABLE)?;
+    check_sides(w, h)
+}
+
+/// The side checks both halves make before anything is decoded or encoded: no side over
+/// [`MAX_DIM`], no empty side, and an area a picture may have.
+fn check_sides(w: u32, h: u32) -> Result<(), &'static str> {
     if w.max(h) > MAX_DIM {
-        return Err(PNG_DIMENSIONS);
+        return Err(PICTURE_DIMENSIONS);
     }
     if !valid_dimensions(w, h) {
         return Err(if w == 0 || h == 0 { UNREADABLE } else { PICTURE_SIZE });
@@ -147,10 +153,20 @@ mod tests {
     }
 
     #[test]
+    fn sides_over_the_limits_are_refused_before_any_decode() {
+        assert_eq!(check_sides(7680, 2160), Ok(()));
+        assert_eq!(check_sides(u32::MAX, 1), Err(PICTURE_DIMENSIONS));
+        assert_eq!(check_sides(1, MAX_DIM + 1), Err(PICTURE_DIMENSIONS));
+        assert_eq!(check_sides(8192, 8192), Err(PICTURE_SIZE));
+        assert_eq!(check_sides(0, 5), Err(UNREADABLE));
+        assert_eq!(check_sides(5, 0), Err(UNREADABLE));
+    }
+
+    #[test]
     fn a_png_is_checked_for_size_room_and_sides_as_on_windows() {
         assert_eq!(accept(&png(7680, 2160), usize::MAX), Ok(()));
         assert_eq!(accept(&png(7680, 2160), 10), Err(DRAFT_SIZE));
-        assert_eq!(accept(&png(8193, 1), usize::MAX), Err(PNG_DIMENSIONS));
+        assert_eq!(accept(&png(8193, 1), usize::MAX), Err(PICTURE_DIMENSIONS));
         assert_eq!(accept(&png(8192, 8192), usize::MAX), Err(PICTURE_SIZE));
         assert_eq!(accept(&png(0, 5), usize::MAX), Err(UNREADABLE));
         assert_eq!(accept(b"GIF89a", usize::MAX), Err(UNREADABLE));

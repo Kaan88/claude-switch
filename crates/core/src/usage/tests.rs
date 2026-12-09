@@ -278,3 +278,43 @@ fn only_explicit_demands_bypass_the_cooldown_for_local_login_misses() {
         assert!(attempt.allowed(Demand::SignIn, now, fresh_cache));
     }
 }
+
+#[test]
+fn like_claude_code_an_unreadable_or_garbled_keychain_item_falls_back_to_the_file() {
+    use crate::keychain::ReadError;
+    let login = |name: &str| {
+        let json = format!(r#"{{"claudeAiOauth":{{"accessToken":"{name}","expiresAt":100}}}}"#);
+        parse_token(json.as_bytes(), 0)
+    };
+    let bearer = |r: Result<Token, Error>| r.map(|t| t.value().to_owned());
+    let locked = || Item::Unreadable(ReadError::Exited(36));
+
+    // A Keychain item that parses is the login, even beside a file.
+    assert_eq!(bearer(choose(Item::Login(login("keychain")), || login("file"))), Ok("keychain".into()));
+    assert_eq!(choose(Item::Login(Err(Error::NotLoggedIn)), || login("file")).unwrap_err(), Error::NotLoggedIn);
+    // No item: the file decides.
+    assert_eq!(bearer(choose(Item::None, || login("file"))), Ok("file".into()));
+    assert_eq!(choose(Item::None, || Err(Error::NoFile)).unwrap_err(), Error::NoFile);
+    // A locked Keychain (an SSH session): the file's login is used.
+    assert_eq!(bearer(choose(locked(), || login("file"))), Ok("file".into()));
+    // ... and with no usable file, the Keychain problem is what is reported, whatever the file says.
+    for file in [Error::NoFile, Error::NotLoggedIn, Error::Expired, Error::NotUnderstood] {
+        assert_eq!(choose(locked(), || Err(file)).unwrap_err(), Error::Keychain(ReadError::Exited(36)));
+    }
+    // An item that is not JSON is no item, and with no usable file it is `NotUnderstood`.
+    assert!(matches!(item_of(b"not json", 0), Item::Garbled));
+    assert_eq!(bearer(choose(item_of(b"not json", 0), || login("file"))), Ok("file".into()));
+    assert_eq!(choose(item_of(b"", 0), || Err(Error::NoFile)).unwrap_err(), Error::NotUnderstood);
+    // JSON without a login is the item's answer, not a reason to read the file.
+    assert!(matches!(item_of(br#"{"other":1}"#, 0), Item::Login(Err(Error::NotLoggedIn))));
+}
+
+#[test]
+fn an_explicit_refresh_retries_a_keychain_error() {
+    let mut attempt = Attempt::default();
+    let now = Instant::now();
+    attempt.start(now);
+    attempt.finish(now, Err(Error::Keychain(crate::keychain::ReadError::Exited(36))));
+    assert!(attempt.allowed(Demand::Refresh, now, None));
+    assert!(!attempt.allowed(Demand::Automatic, now, None));
+}

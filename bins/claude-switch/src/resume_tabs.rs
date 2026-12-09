@@ -35,6 +35,9 @@ mod autosave;
 mod disk;
 #[path = "resume_tabs_draw.rs"]
 mod drawing;
+#[cfg(test)]
+#[path = "resume_tabs_identity_tests.rs"]
+mod identity_tests;
 #[path = "resume_tabs_offer.rs"]
 mod offer;
 #[path = "resume_tabs_ownership.rs"]
@@ -176,6 +179,8 @@ pub struct Restore {
     external_owners: ownership::PendingOwners,
     /// Folders whose OpenCode tab this restore already reopened with `--continue`.
     opencode_continued: HashSet<String>,
+    /// The last process list the running poll read off the window's thread (`identify_tabs`).
+    pub(crate) processes: Option<process::Snapshot>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -476,9 +481,17 @@ const IDENTITY_LOG_AFTER_MS: i64 = 60_000;
 /// What `identify_tabs` compared for a tab it could not identify: the tab's process (its parent
 /// and image), account and folder, and each running Claude Code record with its process,
 /// account, folder and app. No conversation text.
-fn identity_line(tab: &crate::tabs::Tab, pid: u32, running: &[Running], processes: &process::Processes) -> String {
-    let process =
-        processes.describe(pid).map_or_else(|| "gone".to_owned(), |(parent, image)| format!("{image} parent={parent}"));
+fn identity_line(
+    tab: &crate::tabs::Tab,
+    pid: u32,
+    running: &[Running],
+    processes: Option<&process::Processes>,
+) -> String {
+    let process = match processes.map(|p| p.describe(pid)) {
+        None => "process list not read yet".to_owned(),
+        Some(None) => "gone".to_owned(),
+        Some(Some((parent, image))) => format!("{image} parent={parent}"),
+    };
     let records: Vec<String> = running
         .iter()
         .map(|r| {
@@ -543,21 +556,35 @@ impl AppState {
     }
 
     pub fn prepare_resume(&mut self, session: &Session, account: &str, app: App) -> Result<Launch, Refusal> {
-        self.running = self.source.running(&self.config);
+        // A first look, without waiting: the deciding check is the reservation's, under its lock.
+        self.running = self.source.running_now(&self.config);
         self.index_running();
         self.rebuild_view();
         self.source.resume(&self.config, session, account, app, &self.running)
     }
 
+    /// Starts `launch`, reserving `note`'s session first. `settle`: the reservation's running check
+    /// may wait a moment for a record being written (the restore of the saved tabs, which has no
+    /// later try); otherwise it refuses as unverified at once and the caller settles it off the
+    /// window's thread (`refused_unverified`).
     pub fn start_launch(
         &mut self,
         launch: &Launch,
         note: Option<(&str, &str)>,
         account: Option<&str>,
         in_tab: bool,
+        settle: bool,
     ) -> Result<Started, Refusal> {
-        let reservation =
-            note.map(|(id, account)| self.source.reserve(&self.config, id, account)).transpose()?.flatten();
+        let reservation = note
+            .map(|(id, account)| {
+                if settle {
+                    self.source.reserve(&self.config, id, account)
+                } else {
+                    self.source.reserve_now(&self.config, id, account)
+                }
+            })
+            .transpose()?
+            .flatten();
         let started = if in_tab && !self.source.is_demo() {
             self.open_tab(launch, note.map(|(id, _)| id), account).map(Some)
         } else {
@@ -570,9 +597,16 @@ impl AppState {
         Ok((started, history))
     }
 
+    /// Which session each terminal tab's Claude Code runs, from the running records
+    /// (`self.running`) and the last process list the running poll read
+    /// (`restore.processes`): this never reads the process list itself, which on a loaded
+    /// machine with thousands of processes held the window for seconds. A decision the list it
+    /// has cannot support waits for the next one (`wants_processes`), and changes nothing
+    /// meanwhile.
     pub fn identify_tabs(&mut self) -> bool {
-        let mut processes = None;
         let mut changed = self.verify_external_owners();
+        let snapshot = self.restore.processes.as_ref();
+        let now = Instant::now();
         let mut continued = Vec::new();
         let mut lost = Vec::new();
         let mut unidentified = Vec::new();
@@ -580,26 +614,40 @@ impl AppState {
             let (Some(pty), Some(account), Some(cwd)) = (&tab.term.pty, &tab.account, &tab.cwd) else { continue };
             let own = pty.pid();
             let ended = !tab.term.running();
+            // The list this tab may be decided on. An ended tab's must have been read after its
+            // terminal ended: one read before lists the process that ran in it then. A running
+            // tab's, only for the process the npm shim wraps (Windows), must be recent and
+            // younger than the tab.
+            let list = if ended {
+                snapshot.filter(|s| tab.term.ended_at.is_some_and(|at| s.after(at)))
+            } else {
+                snapshot.filter(|s| s.fresh(tab.term.started_ms, now))
+            }
+            .map(|s| &s.processes);
             if ended {
                 // A terminal that ended while the Claude Code it started still runs (reported
                 // after 0.1.11: a new session's tab never got its id, so it was neither shown in
                 // Chat nor saved): identified all the same, at every poll until it is, and kept in
                 // the saved tabs once its session is known. Let go when the process is gone.
-                let processes = processes.get_or_insert_with(process::Processes::current);
-                if tab.pane.is_some() && !processes.read() {
-                    // The process list could not be read: nothing is let go or identified on it.
+                if tab.pane.is_some() && list.is_none() {
+                    // No process list read since it ended (or it could not be read): nothing is
+                    // let go or identified until there is.
                     continue;
                 }
                 let expected = process::filetime(tab.term.started_ms);
-                if tab.pane.is_none() || !processes.claude_alive(own, expected, process::started) {
+                if tab.pane.is_none() || !list.is_some_and(|p| p.claude_alive(own, expected, |pid| p.started(pid))) {
                     tab.end_checked = true;
                     changed |= tab.lost.take().is_some();
                     continue;
                 }
                 tab.lost.get_or_insert(own);
+            } else if process::WRAPS && list.is_none() {
+                // The shim's child cannot be told without a recent list: the tab keeps what it has.
+                continue;
             }
-            let processes = processes.get_or_insert_with(process::Processes::current);
-            let found = live_id(&self.running, account, cwd, |pid| pid == own || processes.wraps(own, pid));
+            // Unix has no shim: the tab's own process is matched alone, and no list is needed.
+            let found =
+                live_id(&self.running, account, cwd, |pid| pid == own || list.is_some_and(|p| p.wraps(own, pid)));
             changed |= apply_live_identity(tab, found);
             let known = saved_id(tab, true).is_some();
             if !known
@@ -608,7 +656,7 @@ impl AppState {
                 && (ended || claude_switch_core::usage::now_ms() as i64 - tab.term.started_ms > IDENTITY_LOG_AFTER_MS)
             {
                 tab.identity_logged = true;
-                unidentified.push(identity_line(tab, own, &self.running, processes));
+                unidentified.push(identity_line(tab, own, &self.running, snapshot.map(|s| &s.processes)));
             }
             if ended && tab.lost_told.is_none_or(|kept| !kept && known) {
                 tab.lost_told = Some(known);
@@ -746,13 +794,53 @@ impl AppState {
             offer::partition(std::mem::take(&mut self.restore.pending).into(), &mut self.restore.deferred).into();
     }
 
+    /// Whether the running poll should read the process list for [`Self::identify_tabs`]: a
+    /// terminal tab is to be decided on it (an ended one, one still to be identified, one to be
+    /// written down in `tab-identity.log`, or on Windows any running one, for the npm shim).
+    pub(crate) fn wants_processes(&self) -> bool {
+        self.tabs.list.iter().any(|tab| {
+            tab.term.pty.is_some()
+                && tab.account.is_some()
+                && tab.cwd.is_some()
+                && (tab.lost_unsettled()
+                    || tab.needs_identity()
+                    || (tab.pane.is_some() && !tab.identity_logged && saved_id(tab, true).is_none())
+                    || (process::WRAPS && tab.term.running()))
+        })
+    }
+
+    /// The session tab `tab` runs, checked now, before an action that must reach that session and
+    /// no other (typing into its terminal, renaming, compacting, handing over). `None` when it
+    /// cannot be told.
+    ///
+    /// It is checked on the window's thread, as the action that follows is: an answer from a
+    /// poll can be seconds old, and in that time Claude Code may have gone on in another session
+    /// (`/clear`, a compaction). But only the tab's own records are read (`scan_pids_now`: the
+    /// file named after its process in each CLI folder, not every account's records), they are
+    /// not waited for while being written (a record that cannot be read gives `None`, as an
+    /// incomplete scan did), and the process list is not walked (`identify_tabs`).
     pub fn recheck_tab_identity(&mut self, tab: u64) -> Option<String> {
-        if let Source::Real(roots) = &self.source {
-            let (running, complete) = claude_switch_core::running::scan_checked(roots, &self.config);
+        if let Source::Real(roots) = &self.source
+            && let Some(own) = self.tabs.get(tab)?.term.pty.as_ref().map(|pty| pty.pid())
+        {
+            // Windows' process list is one system call, not a file per process: read now, for
+            // the shim's child.
+            #[cfg(windows)]
+            {
+                self.restore.processes = Some(process::Snapshot::now());
+            }
+            let mut pids = vec![own];
+            if process::WRAPS {
+                // Without a list read whole the shim's child cannot be told, and the tab's id would
+                // stand unchecked (`identify_tabs` leaves such a tab alone): refuse instead.
+                let snapshot = self.restore.processes.as_ref().filter(|s| s.processes.read())?;
+                pids.extend(snapshot.processes.children(own));
+            }
+            let (found, complete) = claude_switch_core::running::scan_pids_now(roots, &self.config, &pids);
             if !complete {
                 return None;
             }
-            self.running = running;
+            merge_running(&mut self.running, &pids, found);
             self.index_running();
         }
         self.tabs.get(tab).filter(|t| self.source.is_demo() || t.term.running())?.resume_id.clone()
@@ -954,7 +1042,7 @@ impl AppState {
                 Ok(session) => {
                     if let Some((title, text)) = self.resume_warning(&session, &entry.account, App::Cli) {
                         if let Some(r) =
-                            self.source.running(&self.config).into_iter().find(|r| r.session_id == entry.id)
+                            self.source.running_now(&self.config).into_iter().find(|r| r.session_id == entry.id)
                         {
                             self.restore_failed(&entry, &self.already_open_text(&r));
                             continue;
@@ -1023,9 +1111,9 @@ impl AppState {
     fn try_restore(&mut self, item: &Entry, session: &Session) {
         // A JSON-mode tab follows its saved engine and starts when first shown (`stream_tab`).
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
-        let result = self
-            .prepare_resume(session, &item.account, App::Cli)
-            .and_then(|launch| self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true));
+        let result = self.prepare_resume(session, &item.account, App::Cli).and_then(|launch| {
+            self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true, true)
+        });
         self.streams.restoring = None;
         let id = match result {
             Ok((Ok(id), history)) => {
@@ -1098,7 +1186,7 @@ impl AppState {
         let started = self
             .source
             .new_session(&self.config, &item.account, App::Cli, &item.cwd)
-            .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true));
+            .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true, false));
         self.streams.restoring = None;
         let id = match started {
             Ok((Ok(id), _)) => id,
@@ -1231,6 +1319,14 @@ impl AppState {
         );
         self.restore.failures.push(text);
     }
+}
+
+/// The running records with those of `pids` replaced by `found`, a newer read of theirs, in a
+/// full scan's order (account, then process).
+fn merge_running(running: &mut Vec<Running>, pids: &[u32], found: Vec<Running>) {
+    running.retain(|r| !pids.contains(&r.pid));
+    running.extend(found);
+    running.sort_by(|a, b| a.account.cmp(&b.account).then(a.pid.cmp(&b.pid)));
 }
 
 fn apply_live_identity(tab: &mut crate::tabs::Tab, found: Option<&str>) -> bool {

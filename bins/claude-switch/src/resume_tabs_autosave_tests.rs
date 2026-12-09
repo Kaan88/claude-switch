@@ -23,7 +23,6 @@ fn fixture(name: &str) -> Fixture {
     let mut app = AppState::new(Source::Demo, None, Default::default());
     app.source = disk;
     app.restore.load_snapshot(&file).unwrap();
-    app.autosave.inline = true;
     Fixture { _scratch: scratch, app, file }
 }
 
@@ -535,7 +534,7 @@ fn nothing_is_written_when_nothing_changed() {
 #[test]
 fn the_write_runs_on_its_own_thread_one_at_a_time_and_a_synchronous_write_waits_for_it() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-thread");
-    app.autosave.inline = false;
+    crate::save_queue::set_threaded(true);
     let now = Instant::now();
     open_tab(&mut app, A);
     app.autosave.due = Some(now);
@@ -546,6 +545,38 @@ fn the_write_runs_on_its_own_thread_one_at_a_time_and_a_synchronous_write_waits_
     app.save_tab_restore().unwrap();
     assert!(app.autosave.writing.is_none());
     assert!(saved(&file).is_empty());
+}
+
+#[test]
+fn input_hands_the_tabs_to_the_writer_and_never_waits_for_it_and_the_latest_tabs_follow() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-autosave-checkpoint");
+    crate::save_queue::set_threaded(true);
+    // The writer is busy (a disk that takes seconds): input still returns at once.
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let busy = {
+        let gate = gate.clone();
+        crate::save_queue::submit(|| {}, move || drop(gate.lock()))
+    };
+    let now = Instant::now();
+    open_tab(&mut app, A);
+    app.checkpoint_input(now);
+    assert!(app.autosave.writing.is_some(), "handed to the writer thread");
+    // More input while that write waits: no second write is queued; the check is due instead.
+    open_tab(&mut app, B);
+    app.autosave.due = None;
+    app.checkpoint_input(now);
+    assert_eq!(app.autosave.due, Some(now));
+    assert!(!file.exists(), "nothing was written on this thread");
+    drop(held);
+    assert!(busy.wait().is_some());
+    app.autosave_drain();
+    assert_eq!(saved(&file), vec![A.to_owned()], "the first write, as planned");
+    // The due check (the wake after that write) writes the tabs as they are now.
+    app.autosave_tick(now);
+    app.autosave_drain();
+    assert_eq!(saved(&file), vec![A.to_owned(), B.to_owned()]);
+    crate::save_queue::set_threaded(false);
 }
 
 #[test]
@@ -881,7 +912,6 @@ fn a_second_windows_tabs_survive_a_crash_in_its_own_file_and_closing_it_removes_
         let mut next = AppState::new(Source::Demo, None, Default::default());
         next.source = app_source(&file);
         next.win_file.restore_tabs = mode;
-        next.autosave.inline = true;
         next.load_tab_restore();
         next
     };
@@ -1053,7 +1083,6 @@ fn an_offer_ignored_run_after_run_stays_small_instead_of_growing_with_every_run(
     for run in 0..30 {
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.source = app_source(&file);
-        app.autosave.inline = true;
         app.load_tab_restore();
         app.scanned = true;
         offered.push(app.restore.pending.len());
@@ -1550,6 +1579,12 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
         cwd: cwd.clone(),
     };
     app.running = vec![record(B, pid + 4)];
+    // Nothing is decided on a list read before the terminal ended, nor without one.
+    app.identify_tabs();
+    assert_eq!(app.tabs.get(tab).unwrap().lost, None);
+    // The running poll reads the list (`ActivityScan::processes`).
+    let read = |app: &mut AppState| app.restore.processes = Some(crate::resume_tabs::process::Snapshot::now());
+    read(&mut app);
     app.identify_tabs();
     let t = app.tabs.get(tab).unwrap();
     assert_eq!((t.lost, t.lost_told), (Some(pid), Some(false)));
@@ -1560,6 +1595,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
     // A process list that could not be read lets nothing go and identifies nothing.
     app.running = vec![record(B, pid + 4), record(A, pid)];
     crate::resume_tabs::process::SNAPSHOT_FAILS.with(|n| n.set(1));
+    read(&mut app);
     app.identify_tabs();
     let t = app.tabs.get(tab).unwrap();
     assert_eq!((t.lost, t.resume_id.as_deref()), (Some(pid), None), "kept as it was");
@@ -1568,6 +1604,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
     // each poll), never a fixed time.
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.tabs.get(tab).unwrap().resume_id.is_none() && Instant::now() < deadline {
+        read(&mut app);
         app.identify_tabs();
         if app.tabs.get(tab).unwrap().resume_id.is_none() {
             std::thread::sleep(Duration::from_millis(20));
@@ -1587,6 +1624,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    read(&mut app);
     app.identify_tabs();
     let t = app.tabs.get_mut(tab).unwrap();
     assert_eq!(t.lost, None);
@@ -1609,10 +1647,14 @@ fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
         account: "kweb".into(),
         cwd: std::path::PathBuf::from(crate::testing::native(r"C:\work\Sfera")),
     }];
-    let line = super::super::identity_line(t, 31908, &running, &crate::resume_tabs::process::Processes::default());
+    let empty = crate::resume_tabs::process::Processes::default();
+    let line = super::super::identity_line(t, 31908, &running, Some(&empty));
     for part in ["tab=Sfera", "pid=31908 (gone)", "running=false", "account=kweb", "[pid=31908 account=kweb", A] {
-        assert!(line.contains(part), "{part} in {line}");
+        // Only the part: the line holds an account name, which CodeQL will not see logged.
+        assert!(line.contains(part), "{part} missing from the identity line");
     }
+    let line = super::super::identity_line(t, 31908, &running, None);
+    assert!(line.contains("pid=31908 (process list not read yet)"), "no list read: not said");
 }
 
 #[test]

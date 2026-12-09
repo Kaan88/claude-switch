@@ -394,8 +394,6 @@ fn sessions(st: &AppState) -> Vec<Row> {
     let sleep_labels: Vec<String> = sleep_minutes.iter().map(|m| sleep_label(*m)).collect();
     let sleep_refs: Vec<&str> = sleep_labels.iter().map(String::as_str).collect();
     let mut rows = vec![
-        Row::toggle(SET_EMBEDDED, "Open CLI sessions in a tab of this window", st.config.embedded_terminal)
-            .help("Off: they open in a separate console window."),
         Row::toggle(SET_CLASSIC_VIEW, "Classic terminal view for Claude tabs", st.config.classic_terminal_view)
             .help("Chat cannot send while the CLI draws its full-screen view. Applies to new tabs."),
         Row::toggle(SET_TRIM_IDLE, "Free the memory of idle Claude tabs", st.config.idle_tabs.trim)
@@ -428,6 +426,12 @@ fn sessions(st: &AppState) -> Vec<Row> {
         Row::toggle(SET_SUGGEST_TOPICS, "Include topics when suggesting names", st.config.suggest_topics)
             .help("Shares existing topic labels only when you confirm Suggest names. No extra request."),
     ];
+    // Only Windows has a console window to open them in; elsewhere they always open in a tab.
+    if cfg!(windows) {
+        let row = Row::toggle(SET_EMBEDDED, "Open CLI sessions in a tab of this window", st.config.embedded_terminal)
+            .help("Off: they open in a separate console window.");
+        rows.insert(0, row);
+    }
     rows.extend(meaning::rows(st));
     rows
 }
@@ -1164,11 +1168,12 @@ mod tests {
             }
             prepare_page(&mut st, index);
             let form = page_form(&st, index);
-            // Mica, Acrylic and the terminal opacity over them are Windows' own.
+            // Mica, Acrylic and the terminal opacity over them are Windows' own, and so is the
+            // console window a CLI session can open in instead of a tab.
             let ids: Vec<u32> = ids
                 .iter()
                 .copied()
-                .filter(|id| cfg!(windows) || ![SET_BACKDROP, terminal_appearance::OPACITY].contains(id))
+                .filter(|id| cfg!(windows) || ![SET_BACKDROP, terminal_appearance::OPACITY, SET_EMBEDDED].contains(id))
                 .collect();
             assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
         }
@@ -1360,8 +1365,12 @@ mod tests {
         assert_eq!(current(&st).category(), "Sessions");
         assert!(current(&st).form.value(SET_TERM_FONT).is_none());
         navigate(&mut st, KeyName::Tab);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_EMBEDDED));
-        navigate(&mut st, KeyName::Down);
+        // The console-window row is Windows' own (`cli_in_tabs`).
+        let first = if cfg!(windows) { SET_EMBEDDED } else { SET_CLASSIC_VIEW };
+        assert_eq!(current(&st).form.focus_id(), Some(first));
+        if cfg!(windows) {
+            navigate(&mut st, KeyName::Down);
+        }
         assert_eq!(current(&st).form.focus_id(), Some(SET_CLASSIC_VIEW));
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).form.focus_id(), Some(SET_TRIM_IDLE));
@@ -1374,11 +1383,11 @@ mod tests {
         let archived = st.config.show_archived;
         navigate(&mut st, KeyName::Space);
         assert_ne!(st.config.show_archived, archived);
-        for _ in 0..5 {
+        for _ in 0..if cfg!(windows) { 5 } else { 4 } {
             navigate(&mut st, KeyName::Up);
         }
         assert_eq!(current(&st).category(), "Sessions");
-        assert_eq!(current(&st).form.focus_id(), Some(SET_EMBEDDED));
+        assert_eq!(current(&st).form.focus_id(), Some(first));
         super::super::key(&mut st, Instant::now(), &KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), CHAT);
@@ -1421,7 +1430,9 @@ mod tests {
         // An independent field is merged; the next page is built from the merged values.
         navigate(&mut st, KeyName::Tab);
         navigate(&mut st, KeyName::Space);
-        assert!(!config::load(&roots).embedded_terminal);
+        let saved = config::load(&roots);
+        // The page's first row: the console-window one is Windows' own.
+        assert!(!if cfg!(windows) { saved.embedded_terminal } else { saved.classic_terminal_view });
         st.dialog = Some(settings(&mut st, Some(TERMINAL)));
         assert_eq!(current(&st).form.value(SET_TERM_FONT), Some(Value::Number(21)));
         // Down the rail: Sessions, Chat, Claude Code, Advanced, Status, Updates, Usage.

@@ -168,3 +168,41 @@ fn the_account_drop_down_shows_each_account_colour() {
         assert_eq!(s.accounts_dd.dot(i), Some(a.color));
     }
 }
+
+/// A setting changed again while its save was on the writer thread: the second change is saved on
+/// top of the first, never read as another window's change (turned back, it stayed as the first
+/// save left it; a second new value was refused).
+#[test]
+fn settings_changed_again_while_a_save_runs_are_saved_on_top_of_it() {
+    use claude_switch_core::grouping::Mode;
+    let scratch = crate::testing::Scratch::created("settings-saved-twice");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let mut s = state();
+    s.source = Source::Real(roots.clone());
+    s.config_baseline = s.config.clone();
+    crate::save_queue::set_threaded(true);
+    let start = s.config.show_hidden;
+    // Turned on and back off before the first save is applied.
+    s.config.show_hidden = !start;
+    s.save_config();
+    s.config.show_hidden = start;
+    s.save_config();
+    s.drain_config();
+    assert_eq!(s.config.show_hidden, start, "the window keeps the last change");
+    assert_eq!(Source::Real(roots.clone()).load_config().0.show_hidden, start, "and so does the file");
+    // Two new values in a row: the second is saved, with no refusal.
+    let (a, b) = match s.config.sessions_mode {
+        Mode::Recent => (Mode::Projects, Mode::Topics),
+        Mode::Projects => (Mode::Topics, Mode::Recent),
+        _ => (Mode::Recent, Mode::Projects),
+    };
+    s.config.sessions_mode = a;
+    s.save_config();
+    s.config.sessions_mode = b;
+    s.save_config();
+    s.drain_config();
+    crate::save_queue::set_threaded(false);
+    assert_eq!(s.config.sessions_mode, b);
+    assert_eq!(Source::Real(roots).load_config().0.sessions_mode, b);
+    assert!(s.info.as_ref().is_none_or(|i| i.severity() != Severity::Error), "no refusal");
+}

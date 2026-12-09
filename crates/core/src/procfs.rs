@@ -83,7 +83,32 @@ fn ticks_per_second() -> u64 {
 #[cfg(target_os = "linux")]
 /// When the system started, in seconds since 1970 (`btime` in `/proc/stat`). Whole seconds, cut
 /// short: a time made from it is up to a second early.
+///
+/// Kept for [`BOOT_KEPT`]: `/proc/stat` holds a line per CPU and per interrupt, and was read for
+/// every start time, many times a poll. The boot moment does not change, but the kernel gives it
+/// in wall-clock time, which moves when the clock is set (NTP's first sync after boot): read
+/// again now and then, so such a step is followed within a minute.
 fn boot_seconds() -> Option<u64> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static KEPT: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, secs)) = *kept
+        && at.elapsed() < BOOT_KEPT
+    {
+        return Some(secs);
+    }
+    let secs = read_boot_seconds()?;
+    *kept = Some((Instant::now(), secs));
+    Some(secs)
+}
+
+/// How long [`boot_seconds`] keeps what it read.
+#[cfg(target_os = "linux")]
+const BOOT_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(target_os = "linux")]
+fn read_boot_seconds() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     text.lines().find_map(|line| line.strip_prefix("btime ")).and_then(|s| s.trim().parse().ok())
 }
@@ -131,8 +156,10 @@ fn bsd_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     // SAFETY: proc_bsdinfo is plain data; all zeroes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // A non-zero `arg` asks for a zombie too: with 0 the kernel looks among live processes only,
+    // and an ended, unreaped child read as gone.
     // SAFETY: `info` is writable for `size` bytes until the call returns.
-    let n = unsafe { libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    let n = unsafe { libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
     if n == size {
         return Ok(info);
     }
@@ -267,6 +294,17 @@ mod tests {
         assert!(parse(42, "42 (x) S 7").is_none(), "a short line is not read");
         let cut = b"42 (aaaaaaaaaaaaaa\xc3) S 7 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 9 0 0";
         assert_eq!(parse(42, &String::from_utf8_lossy(cut)).unwrap().parent, 7, "a name cut inside a character");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_boot_time_is_kept_and_matches_proc_stat() {
+        let read = read_boot_seconds().unwrap();
+        assert_eq!(boot_seconds(), Some(read));
+        // Kept: a second call reads nothing (it gives the same value however often it is asked).
+        assert_eq!(boot_seconds(), Some(read));
+        let me = stat(std::process::id()).unwrap();
+        assert_eq!(started_ms(&me), started_ms(&me));
     }
 
     #[test]

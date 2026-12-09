@@ -824,12 +824,12 @@ impl AppState {
 
     /// A terminal's program wrote or ended: feeds them all and redraws what changed.
     pub fn term_woke(&mut self, cx: &mut Cx<'_, Msg>) {
-        let w = self.pump_terms();
+        let w = crate::keytrace::time("pump_terms", || self.pump_terms());
         // While typing, the bells wait for the tick after the frame like the rest (`typing`).
         if self.typing.recent(cx.now()) {
             self.defer_tick(cx, w.output);
         } else {
-            self.attention_tick(cx);
+            crate::keytrace::time("attention_tick", || self.attention_tick(cx));
         }
         // Output of the tab shown, or a title or end that redraws the strip: the tick a frame used
         // to run, now after the frame that draws the output. A hidden tab's output alone ticks at

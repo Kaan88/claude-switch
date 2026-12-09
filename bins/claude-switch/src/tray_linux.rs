@@ -15,17 +15,27 @@
 //!   events above.
 //! - A Wayland window cannot be hidden (winit's `set_visible` does nothing there), so closing to
 //!   the tray minimizes it instead ([`hide`]). Nor can the app bring it back (winit's
-//!   `focus_window` is empty there and un-minimizing is ignored): [`show`] asks for attention,
-//!   which marks its taskbar entry.
+//!   `focus_window` is empty there and un-minimizing is ignored): [`show`], run on the person's
+//!   click, asks the compositor to activate it. [`flash`] does nothing there (its request would
+//!   be the same activation, unasked), so a notice for a window not in front goes to the
+//!   notification server instead ([`flash_signals`]).
 //!
-//! Not yet (toolkit roadmap W12, W10): the icon is not put back when the panel's watcher
-//! restarts, and the XDG activation token the panel and the notification server hand over is not
-//! passed on, which is what bringing the window forward on Wayland needs.
+//! Neither the icon nor the notification server is waited for on the UI thread: both are made
+//! with the toolkit's `new_background`, which asks the bus on a thread of its own and wakes the
+//! app when the answer comes. The toolkit registers the icon again by itself (a watcher that comes
+//! up after the app at login, a panel that restarts), so [`Tray::enabled`] turns true or false
+//! later with a wake, and the app shows a window hidden to a tray that went away
+//! (`sync_tray`). A notice counts as shown only while the server is known to be there: sent
+//! before its first answer, it also falls back, and with no server one is sent again only once
+//! every [`RETRY`] ([`Tray::send_notice`]).
+//!
+//! Not yet (toolkit roadmap W10): the XDG activation token the panel and the notification server
+//! hand over is not passed on, which is what bringing the window forward on Wayland needs.
 //!
 //! macOS uses this module too: the toolkit's `tray` is an `NSStatusItem` in the menu bar there
 //! (made on the main thread, which is the one `sync` runs on), its menu opens on a secondary
 //! click or a Control-click, and a primary click is [`Event::Open`]. The toolkit has no
-//! notifications on macOS yet (`notify` answers `Unsupported`, retried every [`RETRY`]), so
+//! notifications on macOS yet (`notify` answers `Unsupported`, asked again every [`RETRY`]), so
 //! notices fall back as where there is no notification server.
 //!
 //! The icon is the logo's two arrows alone, white on transparency ([`glyph`]): the menu bar's
@@ -47,8 +57,9 @@ use crate::tray_menu::{self, Choice};
 const NAME: &str = "Claude Switch";
 /// The desktop file's name, which the notification server takes the icon and settings from.
 const APP_ID: &str = "claude-switch";
-/// How long a failed try to put the icon in the tray, or to reach the notification server, is
-/// not repeated. Each try is bus calls on the UI thread, of up to five seconds each.
+/// How long a tray or a notifier that could not be made at all (`Unsupported` on macOS, a thread
+/// that did not start) is not made again. A missing watcher or server is not that: the toolkit
+/// keeps asking for those on its own thread.
 const RETRY: Duration = Duration::from_secs(60);
 /// Click targets kept for notices shown. A notice that times out says nothing, so the oldest go.
 const KEPT: usize = 32;
@@ -63,10 +74,12 @@ pub struct Tray {
     /// The tooltip and the menu last given to the icon.
     tip: Option<String>,
     menu: Vec<(Choice, String)>,
-    /// When putting the icon in the tray last failed.
+    /// When making the icon last failed.
     failed_at: Option<Instant>,
-    /// When reaching the notification server last failed.
+    /// When making the notifier last failed.
     notifier_failed_at: Option<Instant>,
+    /// When a notice was last sent.
+    sent_at: Option<Instant>,
     /// The notices shown and what a click on each shows, oldest first.
     notices: VecDeque<(notify::Id, Option<u64>)>,
     /// The usage notice shown, which the app may take back.
@@ -82,25 +95,49 @@ impl Tray {
         self.reach_notifier();
     }
 
-    /// The notification server, reached again once a while has passed since the last failure (a
-    /// server that starts after the app at login).
+    /// The notifier, made again once a while has passed since it could not be made.
     fn reach_notifier(&mut self) -> Option<&mut Notifier> {
         if self.notifier.is_none() && self.notifier_failed_at.is_none_or(|at| at.elapsed() >= RETRY) {
             let wake = self.send.clone()?;
             let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
-            self.notifier = Notifier::new(&identity, move || wake(Event::Pending)).ok();
+            self.notifier = crate::keytrace::time("notifier_new", || {
+                Notifier::new_background(&identity, move || wake(Event::Pending)).ok()
+            });
             self.notifier_failed_at = self.notifier.is_none().then(Instant::now);
         }
         self.notifier.as_mut()
     }
 
+    /// Whether the panel shows the icon: false until its watcher answered, and while it is gone.
     pub fn enabled(&self) -> bool {
-        self.icon.as_ref().is_some_and(sni::Tray::is_shown)
+        self.icon.as_ref().is_some_and(|icon| icon.presence() == sni::Presence::Shown)
+    }
+
+    /// Whether the icon is still waiting for the watcher's first answer: closing to the tray
+    /// then minimizes instead of quitting.
+    pub fn pending(&self) -> bool {
+        self.icon.as_ref().is_some_and(|icon| icon.presence() == sni::Presence::Unknown)
+    }
+
+    /// Sends `notification`: its id, and whether it is known to be shown (the server answered
+    /// the last call). The toolkit asks the server again only when a notice is sent, so with no
+    /// server known one is still sent once every [`RETRY`] (a server that starts after the app);
+    /// until then none is. Not known to be shown, the app falls back as well (a toast).
+    fn send_notice(&mut self, notification: &Notification) -> Option<(notify::Id, bool)> {
+        let last = self.sent_at;
+        let notifier = self.reach_notifier()?;
+        let availability = notifier.availability();
+        if availability == notify::Availability::Unavailable && last.is_some_and(|at| at.elapsed() < RETRY) {
+            return None;
+        }
+        let id = crate::keytrace::time("notify_show", || notifier.show(notification)).ok()?;
+        self.sent_at = Some(Instant::now());
+        Some((id, availability == notify::Availability::Available))
     }
 
     /// `force` changes nothing here: the menu is the panel's and the tooltip is sent on change, and
-    /// a failed try is not repeated before [`RETRY`] even when closing asks (a watcher that hangs
-    /// would freeze every click on the close button).
+    /// an icon that could not be made is not made again before [`RETRY`] even when closing asks.
+    /// Nothing here waits for the bus: a watcher that hangs freezes no click on the close button.
     pub fn sync(&mut self, enabled: bool, tip: String, _force: bool) {
         let Some(send) = &self.send else { return };
         if !enabled {
@@ -117,8 +154,10 @@ impl Tray {
             }
             let wake = send.clone();
             let identity = sni::Identity { name: NAME, id: APP_ID };
-            let made =
-                glyph(TRAY_SIZE).and_then(|icon| sni::Tray::new(&identity, &icon, move || wake(Event::Pending)).ok());
+            let made = crate::keytrace::time("tray_new", || {
+                glyph(TRAY_SIZE)
+                    .and_then(|icon| sni::Tray::new_background(&identity, &icon, move || wake(Event::Pending)).ok())
+            });
             match made {
                 Some(mut icon) => {
                     // macOS only: a template image at the menu bar's 18 points, on one and two
@@ -139,7 +178,7 @@ impl Tray {
             && let Some(icon) = &mut self.icon
         {
             // Kept even when refused, so a refusal is not sent again on every tick.
-            _ = icon.set_tooltip(&tip);
+            _ = crate::keytrace::time("tray_tooltip", || icon.set_tooltip(&tip));
             self.tip = Some(tip);
         }
     }
@@ -150,7 +189,7 @@ impl Tray {
         if entries == self.menu {
             return;
         }
-        _ = icon.set_menu(&menu_items(&entries));
+        _ = crate::keytrace::time("tray_menu", || icon.set_menu(&menu_items(&entries)));
         self.menu = entries;
     }
 
@@ -195,25 +234,24 @@ impl Tray {
 
     pub fn explorer_restarted(&mut self) {}
 
-    /// Shows a notice; a click on it shows `tab`. False when there is no notification server.
+    /// Shows a notice; a click on it shows `tab`. False unless the notification server is known
+    /// to be there (also when it was sent to a server not known yet), so the app falls back.
     pub fn notice(&mut self, title: &str, text: &str, tab: Option<u64>) -> bool {
-        let Some(notifier) = self.reach_notifier() else { return false };
         let notification = Notification { silent: true, ..Notification::new(title, text) };
-        let Ok(id) = notifier.show(&notification) else { return false };
+        let Some((id, shown)) = self.send_notice(&notification) else { return false };
         self.remember(id, tab);
-        true
+        shown
     }
 
     /// A usage warning: a newer one replaces the one shown, and `discard_usage_notices` takes it back.
     pub fn usage_notice(&mut self, title: &str, text: &str) -> bool {
-        let Some(notifier) = self.reach_notifier() else { return false };
         let notification = Notification { silent: true, tag: Some("usage".into()), ..Notification::new(title, text) };
-        let Ok(id) = notifier.show(&notification) else { return false };
+        let Some((id, shown)) = self.send_notice(&notification) else { return false };
         if let Some(old) = self.usage.replace(id) {
             self.forget_quietly(old);
         }
         self.remember(id, None);
-        true
+        shown
     }
 
     fn forget_quietly(&mut self, id: notify::Id) {
@@ -228,7 +266,7 @@ impl Tray {
         let Some(id) = self.usage.take() else { return };
         self.forget_quietly(id);
         if let Some(notifier) = &mut self.notifier {
-            _ = notifier.close(id);
+            _ = crate::keytrace::time("notify_close", || notifier.close(id));
         }
     }
 
@@ -306,7 +344,23 @@ fn inside(polygon: &[(f32, f32)], x: f32, y: f32) -> bool {
     odd
 }
 
+/// Marks the window as wanting attention without bringing it forward: an X11 urgency hint, a
+/// bounce of the Dock icon on macOS. Nothing on Wayland, where winit's request is an
+/// xdg-activation of the window, which a compositor such as KWin grants by focusing it: an
+/// unsolicited notice must never ask for that. [`flash_signals`] says which; where it is false,
+/// callers say it with a tray notice instead.
 pub fn flash(window: &Window) {
+    if flash_signals(window) {
+        request_attention(window);
+    }
+}
+
+/// Whether [`flash`] shows anything: false on Wayland, where it does nothing.
+pub fn flash_signals(window: &Window) -> bool {
+    !is_wayland(window)
+}
+
+fn request_attention(window: &Window) {
     window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
 }
 
@@ -328,8 +382,9 @@ fn is_wayland(window: &Window) -> bool {
 
 pub fn show(window: &Window) {
     if is_wayland(window) {
-        // The app cannot raise or un-minimize its window there; its taskbar entry asks instead.
-        flash(window);
+        // The app cannot raise or un-minimize its window there; it asks the compositor to
+        // activate it, which is what the person asked for with the click.
+        request_attention(window);
         return;
     }
     window.set_visible(true);
@@ -451,6 +506,30 @@ mod tests {
         assert_eq!(tray.failed_at, None);
     }
 
+    /// With no notification server, a notice falls back and is not sent again before [`RETRY`]:
+    /// the toolkit asks the server again only when one is sent. Where a server answers (a
+    /// desktop session), there is nothing to check.
+    #[test]
+    fn with_no_server_a_notice_falls_back_and_one_is_sent_again_after_a_while() {
+        let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
+        let Ok(notifier) = Notifier::new_background(&identity, || {}) else { return };
+        let until = Instant::now() + Duration::from_secs(12);
+        while notifier.availability() == notify::Availability::Unknown && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if notifier.availability() != notify::Availability::Unavailable {
+            return;
+        }
+        let mut tray = Tray { send: Some(Arc::new(|_| {})), notifier: Some(notifier), ..Tray::default() };
+        assert!(!tray.notice("t", "x", Some(1)), "falls back");
+        let sent = tray.sent_at.expect("the first is sent: the server may have come");
+        assert!(!tray.usage_notice("Usage", "x"));
+        assert_eq!(tray.sent_at, Some(sent), "not sent again so soon");
+        tray.sent_at = Some(sent - RETRY);
+        assert!(!tray.notice("t", "x", None));
+        assert!(tray.sent_at.is_some_and(|at| at > sent), "sent again after a while");
+    }
+
     #[test]
     fn not_attached_nothing_is_tried() {
         let mut tray = Tray::default();
@@ -493,8 +572,16 @@ mod tests {
             assert_eq!(e, Event::Pending);
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
+        // The watcher answers on the tray's own thread; the app hears of it by a wake.
+        let taken = |tray: &Tray| {
+            let until = Instant::now() + Duration::from_secs(6);
+            while !tray.enabled() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            tray.enabled()
+        };
         tray.sync(true, "Claude Switch - test".into(), true);
-        assert!(tray.enabled(), "the icon was taken");
+        assert!(taken(&tray), "the icon was taken");
         tray.set_menu(tray_menu::entries([(7, "Fix & ship".to_owned())]));
         std::thread::sleep(Duration::from_millis(300));
         assert!(registered(), "the watcher lists the item");
@@ -524,7 +611,7 @@ mod tests {
         ]);
         busctl(&["call", "--", &name, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", "ii", "0", "0"]);
         std::thread::sleep(Duration::from_millis(200));
-        assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the app was woken");
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst) >= 3, "woken for the answer and both events");
         assert_eq!(tray.events(), [Event::Chosen(Choice::Tab(7)), Event::Open]);
         // Turned off and on again at once, the icon comes back (the bus name is let go).
         tray.sync(false, String::new(), false);
@@ -532,10 +619,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(!registered(), "turned off, the item is gone");
         tray.sync(true, "Claude Switch - again".into(), false);
-        assert!(tray.enabled(), "taken again right away");
+        assert!(taken(&tray), "taken again");
         // A notice through the notification server, closed again at once.
         let identity = notify::Identity { name: NAME, app_id: APP_ID, icon: None };
-        tray.notifier = Some(Notifier::new(&identity, || {}).expect("a notification server"));
+        tray.notifier = Some(Notifier::new_background(&identity, || {}).expect("a notifier"));
         assert!(tray.usage_notice("Claude Switch test", "Checking notices; this closes by itself."));
         std::thread::sleep(Duration::from_millis(500));
         tray.discard_usage_notices();

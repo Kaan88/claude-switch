@@ -50,6 +50,8 @@ pub enum Msg {
     ArchiveReportSaved(crate::archive_report::ReportResult),
     ThemeFile(Result<Option<Box<claude_switch_core::config::theme::NamedTheme>>, String>),
     Tray(crate::tray::Event),
+    /// macOS: Quit (Command+Q, the Dock's Quit, logging out), Settings or About in the menu bar.
+    MenuBar(mdshared_ui::menu_bar::AppCommand),
     /// Another process of this user asked to open a handover tab (`handover_pipe`).
     /// The ticket says whether the pipe thread gave up on it first (then it is not acted on).
     Handover(
@@ -177,6 +179,8 @@ pub struct AppState {
     pub config: Config,
     config_baseline: Config,
     pub config_damaged: bool,
+    /// A save of the settings under way on the writer thread (`save_config`).
+    pub(crate) config_job: Option<recovery::ConfigJob>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
     /// A launch refused because the running check could not read everything, for "Check again".
@@ -222,6 +226,8 @@ pub struct AppState {
     pub memory_look: Option<Instant>,
     /// Saves left to retry for marks no one will set again (a handover's links); see `save_marks`.
     pub marks_retries: u8,
+    /// A save of the marks under way on the writer thread (`save_marks_soon`).
+    pub(crate) marks_job: Option<crate::session_marks::MarksJob>,
     pub undo_hide: Option<crate::session_marks::UndoHide>,
     pub archive_picks: HashSet<String>,
     pub archive_count: usize,
@@ -370,6 +376,7 @@ impl AppState {
             config_baseline: config.clone(),
             config,
             config_damaged,
+            config_job: None,
             desktop_job: None,
             desktop_folder_open: None,
             check_again: None,
@@ -402,6 +409,7 @@ impl AppState {
             marks_flush_at: None,
             memory_look: None,
             marks_retries: 0,
+            marks_job: None,
             undo_hide: None,
             search_scope: None,
             archive_picks: HashSet::new(),
@@ -585,7 +593,9 @@ impl AppState {
             .chain(self.tabs.list.iter().filter_map(|tab| tab.session.clone()))
             .chain(self.selected.clone())
             .collect();
-        self.running_job = Job::start(self.wake_fn(), move |_, _| source.activity(&config, files, watch)).ok();
+        let processes = self.wants_processes();
+        self.running_job =
+            Job::start(self.wake_fn(), move |_, _| source.activity(&config, files, watch, processes)).ok();
     }
 
     /// Takes what finished jobs give. True when something changed.
@@ -596,7 +606,7 @@ impl AppState {
         {
             let scan = job.take().unwrap_or_default();
             self.scan_job = None;
-            self.apply_scan(scan);
+            crate::keytrace::time("apply_scan", || self.apply_scan(scan));
             changed = true;
         }
         if let Some(job) = &self.running_job
@@ -605,11 +615,11 @@ impl AppState {
             let r = job.take();
             self.running_job = None;
             if let Some(r) = r {
-                changed |= self.apply_activity(r);
+                changed |= crate::keytrace::time("apply_activity", || self.apply_activity(r));
             }
         }
         if let Some(reader) = &mut self.details_reader {
-            changed |= reader.collect();
+            changed |= crate::keytrace::time("details_collect", || reader.collect());
         }
         changed |= self.take_conversation_search();
         changed |= self.take_related();

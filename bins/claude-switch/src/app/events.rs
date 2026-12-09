@@ -32,6 +32,7 @@ impl App for AppState {
         self.start_compact();
         self.serve_handovers();
         self.setup_notifications(cx);
+        self.install_menu_bar();
         self.autosave_start(now);
         self.timers(cx);
     }
@@ -70,10 +71,17 @@ impl App for AppState {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        crate::keytrace::begin("raw", false);
         self.handle_raw(cx, event);
+        crate::keytrace::end();
+    }
+
+    fn presented(&mut self, _cx: &mut Cx<'_, Msg>, _report: &mdshared_ui::host::Presented) {
+        crate::keytrace::presented();
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        crate::keytrace::begin_draw();
         let start = std::time::Instant::now();
         // A key that only changed the message box's text: its field alone, when nothing else
         // asked for a frame meanwhile and the box is as the last full frame left it (`typing`).
@@ -302,10 +310,11 @@ impl AppState {
                 self.retheme();
             }
             Event::Wake(now) => {
+                use crate::keytrace::time;
                 if self.palette.as_mut().is_some_and(|p| crate::fieldmouse::with_gfx(|gfx| p.tick_text(now, gfx))) {
                     cx.request_redraw_all();
                 }
-                if self.list_bar_tick(now) {
+                if time("list_bar_tick", || self.list_bar_tick(now)) {
                     cx.request_redraw_all();
                 }
                 if self.folder_scroll_tick(now) {
@@ -314,30 +323,34 @@ impl AppState {
                 if self.scroll_wake_due(now) {
                     cx.request_redraw_all();
                 }
-                if self.sync_usage_setting() {
+                if time("sync_usage_setting", || self.sync_usage_setting()) {
                     cx.request_redraw_all();
                 }
-                self.attention_tick(cx);
-                self.auto_handover_tick(cx);
-                self.usage_warning_tick(now);
-                self.memory_tick(now, cx.window().is_minimized() == Some(true));
-                if self.start_conversation_search(now) {
+                time("attention_tick", || self.attention_tick(cx));
+                time("auto_handover_tick", || self.auto_handover_tick(cx));
+                time("usage_warning_tick", || self.usage_warning_tick(now));
+                time("memory_tick", || self.memory_tick(now, cx.window().is_minimized() == Some(true)));
+                if time("conversation_search", || self.start_conversation_search(now)) {
                     cx.request_redraw_all();
                 }
                 // Also the tick a key or terminal output put off (`typing`).
                 let output = self.typing.take(now).unwrap_or(false);
-                self.session_tick(cx, output);
+                time("session_tick", || self.session_tick(cx, output));
                 // A written handover held while the keyboard was in use.
-                if self.open_finished_handover(now) {
+                if time("handover", || self.open_finished_handover(now)) {
                     cx.request_redraw_all();
                 }
                 if let Some(at) = self.typed_due(now) {
                     cx.wake_at(at);
                 }
-                if self.tip.tick(now) | self.toasts.tick(now) | self.field_tick(now) | self.cc_update_tick(now) {
+                if self.tip.tick(now)
+                    | self.toasts.tick(now)
+                    | self.field_tick(now)
+                    | time("cc_update_tick", || self.cc_update_tick(now))
+                {
                     cx.request_redraw_all();
                 }
-                self.release_held_handovers(cx);
+                time("release_held", || self.release_held_handovers(cx));
                 if self.usage_hover_due(now) {
                     cx.request_redraw_all();
                 }
@@ -345,7 +358,7 @@ impl AppState {
                     cx.request_redraw_all();
                 }
                 if self.config.show_usage && self.usage.cache_retry_at().is_some_and(|at| at <= now) {
-                    self.take_usage_jobs(now);
+                    time("take_usage_jobs", || self.take_usage_jobs(now));
                 }
                 if self.undo_hide.take_if(|undo| undo.until <= now).is_some() {
                     cx.request_redraw_all();
@@ -357,21 +370,23 @@ impl AppState {
                     && cx.window().is_minimized() != Some(true)
                     && cx.window().is_visible() != Some(false)
                 {
-                    self.capture_window(cx);
+                    time("capture_window", || self.capture_window(cx));
                 }
-                if self.autosave_tick(now) {
+                if time("autosave_tick", || self.autosave_tick(now)) {
                     cx.request_redraw_all();
                 }
                 if self.marks_flush_at.is_some_and(|at| at <= now) {
-                    self.save_marks();
+                    time("save_marks", || self.save_marks_soon());
                     if self.info.is_some() {
                         cx.request_redraw_all();
                     }
                 }
                 if self.feed_poll.is_some_and(|t| t <= now) {
                     self.feed_poll = None;
-                    self.take_workers();
-                    if cx.window().is_minimized() != Some(true) && (self.poll_details() | self.poll_workers()) {
+                    time("take_workers", || self.take_workers());
+                    if cx.window().is_minimized() != Some(true)
+                        && (time("poll_details", || self.poll_details()) | time("poll_workers", || self.poll_workers()))
+                    {
                         self.feed_poll = Some(now + crate::view::reader::POLL);
                     }
                 }
@@ -383,18 +398,18 @@ impl AppState {
                     {
                         self.next_poll = None;
                     } else {
-                        self.poll_running();
-                        self.recount_if_due(now);
-                        if self.check_workers_folder() {
+                        time("poll_running", || self.poll_running());
+                        time("recount_if_due", || self.recount_if_due(now));
+                        if time("check_workers_folder", || self.check_workers_folder()) {
                             cx.request_redraw_all();
                         }
-                        if self.check_copy_deletes(now) {
+                        if time("check_copy_deletes", || self.check_copy_deletes(now)) {
                             cx.request_redraw_all();
                         }
                         self.next_poll = Some(now + POLL);
                     }
                 }
-                self.timers(cx);
+                time("timers", || self.timers(cx));
                 return;
             }
             Event::CloseRequested => self.request_window_close(cx),
@@ -487,37 +502,42 @@ impl AppState {
         let tick = !matches!(m, Msg::Term | Msg::Stream | Msg::SessionView | Msg::ChatClipboard | Msg::Woke);
         match m {
             Msg::Woke => {
-                let changed = self.take_switch_update(cx.now())
-                    | self.take_jobs()
-                    | self.take_workers()
-                    | self.take_usage_jobs(cx.now())
-                    | self.take_desktop_job(cx.now())
-                    | self.take_welcome_job()
-                    | self.take_helper_probe()
-                    | self.take_worker_tests()
-                    | self.take_compact_jobs()
-                    | self.take_background_handovers()
-                    | self.autosave_collect(cx.now())
-                    | self.take_opencode_job(cx.now())
-                    | crate::dialogs::take_claude_code_jobs(self)
-                    | self.cc_update_tick(cx.now())
-                    | self.cc_after_event(cx.now());
-                let changed = changed | self.open_finished_handover(cx.now());
-                self.release_held_handovers(cx);
-                self.handover_attention(cx);
-                let changed = changed | self.restore_tabs_if_always(cx.now()) | self.wake_wanted(cx.now());
-                let changed = changed | self.offer_unopened_handovers(cx.now());
-                self.attention_tick(cx);
-                self.auto_handover_tick(cx);
-                self.usage_warning_tick(cx.now());
+                use crate::keytrace::time;
+                let changed = time("take_switch_update", || self.take_switch_update(cx.now()))
+                    | time("take_jobs", || self.take_jobs())
+                    | time("take_workers", || self.take_workers())
+                    | time("take_usage_jobs", || self.take_usage_jobs(cx.now()))
+                    | time("take_desktop_job", || self.take_desktop_job(cx.now()))
+                    | time("take_welcome_job", || self.take_welcome_job())
+                    | time("take_helper_probe", || self.take_helper_probe())
+                    | time("take_worker_tests", || self.take_worker_tests())
+                    | time("take_compact_jobs", || self.take_compact_jobs())
+                    | time("take_background_handovers", || self.take_background_handovers())
+                    | time("autosave_collect", || self.autosave_collect(cx.now()))
+                    | time("collect_marks", || self.collect_marks())
+                    | time("collect_config", || self.collect_config())
+                    | time("take_opencode_job", || self.take_opencode_job(cx.now()))
+                    | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
+                    | time("cc_update_tick", || self.cc_update_tick(cx.now()))
+                    | time("cc_after_event", || self.cc_after_event(cx.now()));
+                let changed = changed | time("open_finished_handover", || self.open_finished_handover(cx.now()));
+                time("release_held", || self.release_held_handovers(cx));
+                time("handover_attention", || self.handover_attention(cx));
+                let changed = changed
+                    | time("restore_tabs_if_always", || self.restore_tabs_if_always(cx.now()))
+                    | time("wake_wanted", || self.wake_wanted(cx.now()));
+                let changed = changed | time("offer_unopened_handovers", || self.offer_unopened_handovers(cx.now()));
+                time("attention_tick", || self.attention_tick(cx));
+                time("auto_handover_tick", || self.auto_handover_tick(cx));
+                time("usage_warning_tick", || self.usage_warning_tick(cx.now()));
                 if self.exit_if_requested(cx) {
                     return;
                 }
                 if changed {
-                    self.session_tick(cx, false);
+                    time("session_tick", || self.session_tick(cx, false));
                     cx.request_redraw_all();
                 }
-                self.timers(cx);
+                time("timers", || self.timers(cx));
             }
             Msg::Term => self.term_woke(cx),
             Msg::Stream => self.stream_woke(cx),
@@ -527,6 +547,13 @@ impl AppState {
                 if !self.exit_if_requested(cx) {
                     self.timers(cx);
                 }
+            }
+            Msg::MenuBar(command) => {
+                self.menu_bar_command(cx, command);
+                if !self.exit_if_requested(cx) {
+                    self.timers(cx);
+                }
+                cx.request_redraw_all();
             }
             Msg::SessionView => self.session_ready(cx),
             Msg::ChatClipboard => {
@@ -704,6 +731,9 @@ impl AppState {
     }
 
     fn finish_exit(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Saves still under way on the writer thread land first, in their order.
+        self.drain_marks();
+        self.drain_config();
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }
@@ -772,6 +802,8 @@ impl AppState {
         if let crate::source::Source::Real(roots) = &self.source {
             claude_switch_core::compact::release_owner(roots);
         }
+        // Nothing handed to the writer thread is left behind when the process ends.
+        crate::save_queue::flush();
         cx.exit();
     }
 

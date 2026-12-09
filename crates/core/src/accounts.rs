@@ -30,7 +30,7 @@ pub fn claude_json(roots: &Roots, account: &Account) -> PathBuf {
 pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path) -> Option<bool> {
     let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
     let projects = json.get("projects")?.as_object()?;
-    let key = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let key = crate::config::path_key;
     let trusted: Vec<String> = projects
         .iter()
         .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
@@ -40,18 +40,26 @@ pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path
 }
 
 /// Whether the CLI folder has a saved login: `.credentials.json` in it, or on macOS, where Claude
-/// Code keeps the login in the Keychain, the folder's Keychain item. Never reads the secret.
+/// Code keeps the login in the Keychain, the folder's Keychain item. Never reads the secret. A
+/// Keychain that cannot be asked (locked, denied) counts as holding a login: Switch could not check,
+/// and "not signed in" would be a claim it cannot make; reading usage then says what is wrong.
 pub fn has_saved_login(roots: &Roots, cli_dir: &std::path::Path) -> bool {
     if cli_dir.join(".credentials.json").exists() {
         return true;
     }
     #[cfg(target_os = "macos")]
-    return crate::keychain::has_login(&crate::keychain::service(cli_dir, &roots.primary_cli_dir()));
+    return assume_login(crate::keychain::has_login(&crate::keychain::service(cli_dir, &roots.primary_cli_dir())));
     #[cfg(not(target_os = "macos"))]
     {
         let _ = roots;
         false
     }
+}
+
+/// A Keychain answer as "has a login": an unknown answer is not a sign-out.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn assume_login(keychain: Result<bool, crate::keychain::ReadError>) -> bool {
+    keychain.unwrap_or(true)
 }
 
 /// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
@@ -239,6 +247,16 @@ mod tests {
     use crate::util::testing::{TempDir, log_in, put};
 
     #[test]
+    fn a_keychain_that_cannot_be_asked_is_not_a_sign_out() {
+        use crate::keychain::{ReadError, outcome};
+        assert!(assume_login(outcome(Some(0))));
+        assert!(!assume_login(outcome(Some(44))));
+        assert!(assume_login(outcome(Some(36))));
+        assert!(assume_login(outcome(None)));
+        assert!(assume_login(Err(ReadError::NotRun)));
+    }
+
+    #[test]
     fn slugs_are_lower_case_with_single_dashes() {
         assert_eq!(slug_for("  Work Account!! 2 ", &[]), "work-account-2");
         assert_eq!(slug_for("Été", &[]), "t");
@@ -309,10 +327,12 @@ mod tests {
             native("C:/other"): {"hasTrustDialogAccepted": false},
         }});
         put(&roots.home.join(".claude.json"), &projects.to_string());
-        assert_eq!(at(r"C:\work\repo"), Some(true));
-        assert_eq!(at(r"C:\work\repo\sub"), Some(true));
+        assert_eq!(at(r"C:\Work\repo"), Some(true));
+        assert_eq!(at(r"C:\Work\repo\sub"), Some(true));
         assert_eq!(at(r"C:\other"), Some(false));
-        assert_eq!(at(r"C:\work"), Some(false));
+        assert_eq!(at(r"C:\Work"), Some(false));
+        // Another spelling's case is the same folder on Windows and macOS, another one on Linux.
+        assert_eq!(at(r"C:\work\repo"), Some(!cfg!(target_os = "linux")));
     }
 
     #[test]

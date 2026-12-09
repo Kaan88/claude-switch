@@ -242,6 +242,17 @@ fn provider_prefix_rules_are_case_insensitive_and_forward_compatible() {
     }
 }
 
+/// zsh names every command after an exported `ARGV0`: the AppImage's own must not reach a tab.
+#[test]
+fn on_linux_the_appimages_own_variables_reach_no_child() {
+    for name in ["ARGV0", "APPDIR", "APPIMAGE", "OWD"] {
+        assert_eq!(scrub_name(OsStr::new(name)), cfg!(target_os = "linux"), "{name}");
+    }
+    for name in ["argv0", "APPDIRS", "OWDX", "XDG_DATA_DIRS"] {
+        assert!(!scrub_name(OsStr::new(name)), "{name}");
+    }
+}
+
 #[test]
 fn a_session_opened_a_moment_ago_is_refused() {
     let t = TempDir::new("lau-moment");

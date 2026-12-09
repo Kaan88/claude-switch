@@ -182,6 +182,19 @@ fn bundle_not_in_place(blocker: mdshared_app::bundle::Blocker) -> String {
     }
 }
 
+/// What a volume that cannot replace an app bundle in one step needs (macOS only; the check is
+/// [`cannot_exchange_bundles`]).
+#[cfg(target_os = "macos")]
+const NO_EXCHANGE: &str = "Could not install the update: the disk Claude Switch is on cannot replace apps in one \
+                           step. Move Claude Switch to the Applications folder on your startup disk, then try again.";
+
+/// The toolkit's refusal for a volume that cannot exchange application bundles atomically. Not
+/// platform-gated so the prefix match is tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn cannot_exchange_bundles(why: &str) -> bool {
+    why.starts_with("this volume cannot exchange application bundles atomically")
+}
+
 /// The words for a refused or failed install. `CHANGED` and `BUSY` are not failures of the version.
 fn install_error(error: InstallError) -> String {
     // Outside Windows the toolkit says every refusal as `Failed`; its AppImage install's two that
@@ -196,6 +209,14 @@ fn install_error(error: InstallError) -> String {
         }
         other => other,
     };
+    // On macOS the toolkit refuses a volume that cannot swap a bundle in one step (mdshared-app
+    // bundle/macos.rs at the pinned rev) as `Failed`; the user can act on it, so say how.
+    #[cfg(target_os = "macos")]
+    if let InstallError::Failed(why) = &error
+        && cannot_exchange_bundles(why)
+    {
+        return NO_EXCHANGE.into();
+    }
     match error {
         InstallError::InstallationChanged => CHANGED.into(),
         InstallError::Busy => BUSY.into(),
@@ -1309,6 +1330,16 @@ mod linux_tests {
         assert_eq!(failed("the running AppImage no longer identifies this installation"), CHANGED);
         assert_eq!(failed("cannot lock the installed AppImage for updating: busy"), BUSY);
         assert_eq!(failed("disk full"), "Could not install the update (disk full).");
+    }
+
+    /// The macOS refusal for a volume without atomic bundle exchange is matched by its prefix.
+    #[test]
+    fn a_volume_that_cannot_exchange_bundles_is_recognised_by_its_prefix() {
+        assert!(cannot_exchange_bundles(
+            "this volume cannot exchange application bundles atomically: Operation not supported (os error 45)"
+        ));
+        assert!(!cannot_exchange_bundles("disk full"));
+        assert!(!cannot_exchange_bundles("error: this volume cannot exchange application bundles atomically"));
     }
 
     /// A test binary is not an AppImage: no installation, and no reason to show for it.

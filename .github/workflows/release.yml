@@ -184,9 +184,12 @@ jobs:
     needs: release
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    # The oldest runner, so the AppImage's glibc floor (2.35: RHEL 9 and Debian 11 are below it)
+    # does not rise with ubuntu-latest. The script fails on a binary that needs more.
+    runs-on: ubuntu-22.04
     env:
       CARGO_BUILD_JOBS: '2'
+      GLIBC_FLOOR: '2.35'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

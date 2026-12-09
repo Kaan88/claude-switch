@@ -307,6 +307,9 @@ pub(super) fn action(st: &mut AppState, id: u32) -> bool {
                 *if theme.dark() { &mut a.dark_theme } else { &mut a.light_theme } = key.clone();
                 a.themes.insert(key.clone(), theme.clone());
                 st.save_config();
+                // Waited for: the editor closes only on a theme that was saved. A failed save
+                // takes its own change back (`config_applied`), and the draft stays open.
+                st.drain_config();
                 st.retheme();
                 if st.config.appearance.themes.get(&key) == Some(&theme) {
                     back(st)

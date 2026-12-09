@@ -758,7 +758,7 @@ impl AppState {
         session: &claude_switch_core::Session,
         account: &str,
     ) -> Result<Launch, claude_switch_core::Refusal> {
-        self.running = self.source.running(&self.config);
+        self.running = self.source.running_now(&self.config);
         self.index_running();
         self.rebuild_view();
         self.source.resume_moved(&self.config, session, account, &self.running)
