@@ -42,6 +42,9 @@ fn sleeping_tab(app: &mut AppState, cli: &Path, cwd: &Path) -> (u64, u32) {
     (tab, pid)
 }
 
+/// Claude Code's program name as the system's process list gives it.
+const CLAUDE: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
+
 fn record(pid: u32, cwd: &Path) -> Running {
     Running { session_id: A.into(), pid, app: App::Cli, account: "main".into(), cwd: cwd.to_owned() }
 }
@@ -53,7 +56,7 @@ fn an_ended_tab_is_decided_on_the_polls_process_list_read_after_it_ended_and_nev
     let mut app = AppState::new(Source::Demo, None, Default::default());
     let (tab, pid) = sleeping_tab(&mut app, &scratch.join("cli"), &cwd);
     app.running = vec![record(pid, &cwd)];
-    let before = Snapshot::of(&[(pid, 1, "claude")], Instant::now());
+    let before = Snapshot::of(&[(pid, 1, CLAUDE)], Instant::now());
     std::thread::sleep(Duration::from_millis(2));
     // Its terminal is taken as ended while its process runs on.
     app.tabs.get_mut(tab).unwrap().term.finish(mdshared_pty::Exit { code: Some(0), signal: None });
@@ -72,7 +75,7 @@ fn an_ended_tab_is_decided_on_the_polls_process_list_read_after_it_ended_and_nev
     assert_eq!((t.lost, t.end_checked), (None, false));
 
     // Read after it ended and listing it as a Claude Code: kept as lost, and identified.
-    app.restore.processes = Some(Snapshot::of(&[(pid, 1, "claude")], Instant::now()));
+    app.restore.processes = Some(Snapshot::of(&[(pid, 1, CLAUDE)], Instant::now()));
     app.identify_tabs();
     let t = app.tabs.get(tab).unwrap();
     assert_eq!((t.lost, t.resume_id.as_deref()), (Some(pid), Some(A)));
