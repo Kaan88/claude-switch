@@ -200,8 +200,8 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 'ring/src/polyfill/once_cell/LICENSE-APACHE' { 'Apache-2.0' }
                 'ring/src/polyfill/once_cell/LICENSE-MIT' { 'MIT' }
                 # KDE's protocol descriptions; winit generates its blur and shadow code from two
-                # of them (blur.xml, shadow.xml: LGPL-2.1-or-later). Accepted for this one file
-                # only, awaiting the owner's decision (P3, 2026-12-08); not in $allowed.
+                # of them (blur.xml, shadow.xml: LGPL-2.1-or-later). Accepted by the owner for this
+                # one file only (2026-12-09, before 0.1.20); not in $allowed.
                 'wayland-protocols-plasma/plasma-wayland-protocols/COPYING.LIB' { 'LGPL-2.1-or-later' }
                 # The mascot pictures it covers (Linux only, through wl-clipboard-rs) are docs
                 # assets: no source file of petgraph 0.8.3 includes them.
