@@ -296,6 +296,7 @@ const PRIVATE_FILE: u32 = 0o600;
 
 /// Makes the folder `dir` (its parent must exist), on Unix readable by its owner alone.
 pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, PRIVATE_DIR);
@@ -725,7 +726,8 @@ mod tests {
         write_atomic(&roots.primary_cli_dir().join("settings.json"), b"{}").unwrap();
         crate::util::write_json(&roots.config_file().with_file_name("marks.json"), &serde_json::json!([])).unwrap();
         assert_eq!(names(&real.join(".claude")), ["settings.json"]);
-        assert!(real.join(".config").join("claude-switch").join("marks.json").is_file());
+        let marks = roots.config_file().with_file_name("marks.json");
+        assert!(marks.is_file() && marks.starts_with(std::fs::canonicalize(&real).unwrap()), "{}", marks.display());
         // A home that is not there yet is kept as given, its existing part resolved.
         let missing = crate::Roots::from_home(&link.join("not-yet"), None);
         assert_eq!(missing.home, std::fs::canonicalize(&real).unwrap().join("not-yet"));
