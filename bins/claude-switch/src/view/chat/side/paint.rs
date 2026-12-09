@@ -157,6 +157,8 @@ struct CachedCard {
     entry: Entry,
     card: Card,
     detail: TextLayout,
+    /// The height the details take: fixed for an agent's card, what they need for the others.
+    detail_h: f32,
     /// Shaped on the first expansion in this model revision, at the cached width and scale.
     body: OnceCell<TextLayout>,
 }
@@ -202,8 +204,24 @@ impl Details {
         let cards = agent_card::entries(model)
             .into_iter()
             .map(|(entry, card)| {
-                let detail = TextLayout::new(&card.detail, pal, scale, text_w, agent_card::DETAIL_SIZE, None, false);
-                CachedCard { entry, card, detail, body: OnceCell::new() }
+                let size = agent_card::DETAIL_SIZE;
+                let (detail, detail_h) = match &card.parts {
+                    Some(parts) => {
+                        let text = parts
+                            .iter()
+                            .map(|(part, lines)| TextLayout::clamp_lines(part, pal, scale, text_w, size, *lines))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let fixed = agent_card::AGENT_LINES as f32 * TextLayout::line_height(pal, scale, size);
+                        (TextLayout::new(&text, pal, scale, text_w, size, None, false), fixed)
+                    }
+                    None => {
+                        let detail = TextLayout::new(&card.detail, pal, scale, text_w, size, None, false);
+                        let h = detail.height();
+                        (detail, h)
+                    }
+                };
+                CachedCard { entry, card, detail, detail_h, body: OnceCell::new() }
             })
             .collect();
         self.agent_cards = Some(AgentCards { key, cards });
@@ -671,7 +689,7 @@ impl Details {
                 let (_, _, _, scale, ref palette) = cache.key;
                 let width = width + INDENT - agent_card::INSET;
                 for (i, cached) in cache.cards.iter().enumerate() {
-                    let h = agent_card::HEAD + cached.detail.height() + agent_card::BOTTOM + agent_card::GAP;
+                    let h = agent_card::HEAD + cached.detail_h + agent_card::BOTTOM + agent_card::GAP;
                     match cached.entry {
                         Entry::Agent(index) => {
                             if f.model.agents.get(index).is_some() {
@@ -812,4 +830,82 @@ fn monitor_rows_and_shell_badge_follow_the_owning_process() {
         );
         assert_eq!(Side::Shells.tab(&model, None).1.unwrap().text(), badge);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn agent_cards_keep_one_height_whatever_their_last_call_and_state() {
+    use crate::view::{agent_status::Listed, model::Source};
+    use claude_switch_core::transcript::{AgentEnd, EndSource, Subagent};
+    use mdshared_text::bitmap::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+    use mdshared_ui::theme::DARK;
+
+    // The owner's case (2026-12-09): a running agent's last call wrapped to more or fewer lines
+    // and the cards below it moved up and down.
+    let agent = |id: &str, call: Option<&str>| Subagent {
+        id: id.into(),
+        agent_type: Some("general-purpose".into()),
+        model: Some("opus-5-5".into()),
+        effort: Some("xhigh".into()),
+        tool_calls: 90,
+        started_at: Some("2026-12-09T08:00:00.000Z".into()),
+        last_activity_at: Some("2026-12-09T09:00:00.000Z".into()),
+        last_tool_summary: call.map(str::to_owned),
+        ..Subagent::default()
+    };
+    let long = format!("cargo test -q -p claude-switch --bin claude-switch {}", "agent_card::layout ".repeat(12));
+    let mut model = Model::new(Source::File("fixture.jsonl".into()), ".".into(), || {});
+    model.agents = vec![
+        agent("short", Some("Read src/lib.rs")),
+        agent("long", Some(&long)),
+        agent("none", None),
+        agent("done", Some(&long)),
+        agent("unknown", Some(&long)),
+    ];
+    model.agents[3].end = Some((AgentEnd::Finished, EndSource::Notification));
+    let running = ["short", "long", "none"].map(|id| (id.to_string(), Listed::Running));
+    model.set_listed(running.into());
+    let mut bmp = Bitmap::new(500, 900);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let mut seen = Vec::new();
+    for (width, scale) in [(300.0, 1.0), (220.0, 1.0), (480.0, 1.5)] {
+        let mut details = Details::default();
+        details.layout_agents(&model, &DARK, scale, width);
+        let frame = Frame::page(1, Rect::new(0.0, 0.0, width, 900.0), Side::Agents, &model, Path::new("."), None);
+        let rows = details.lines(&mut p, &frame, (width - INDENT - 9.0).max(1.0));
+        let heights: Vec<f32> =
+            rows.lines.iter().filter(|(_, _, _, line)| matches!(line, Line::Agent(..))).map(|(_, h, _, _)| *h).collect();
+        assert_eq!(heights.len(), 5, "{width}");
+        let line = TextLayout::line_height(&DARK, scale, agent_card::DETAIL_SIZE);
+        let fixed = agent_card::HEAD + agent_card::AGENT_LINES as f32 * line + agent_card::BOTTOM + agent_card::GAP;
+        assert!(heights.iter().all(|h| (h - fixed).abs() < 0.01), "{width}: {heights:?}, not {fixed}");
+        let cards = &details.agent_cards.as_ref().unwrap().cards;
+        for cached in cards {
+            // Nothing runs past the card's fixed lines.
+            assert!(cached.detail.line_count() <= agent_card::AGENT_LINES, "{width}: {}", cached.card.detail);
+            assert!(cached.detail.height() <= cached.detail_h + 0.5, "{width}: {}", cached.card.detail);
+        }
+        let status = |id: usize| model.agent_status(&model.agents[id]).word;
+        seen.extend([1, 3, 4].map(status).map(|word| word.to_string()));
+    }
+    // The cards cover a running, a finished and an unknown agent.
+    assert!(seen.iter().any(|w| w == "Running") && seen.iter().any(|w| w == "Finished"), "{seen:?}");
+    assert!(seen.iter().any(|w| w == "Unknown"), "{seen:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_clamped_text_ends_in_an_ellipsis_only_when_cut() {
+    use mdshared_ui::theme::DARK;
+    let size = agent_card::DETAIL_SIZE;
+    assert_eq!(TextLayout::clamp_lines("Read a.rs", &DARK, 1.0, 200.0, size, 2), "Read a.rs");
+    let long = "word ".repeat(80);
+    for lines in [1, 2, 3] {
+        let cut = TextLayout::clamp_lines(&long, &DARK, 1.0, 200.0, size, lines);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert_eq!(TextLayout::new(&cut, &DARK, 1.0, 200.0, size, None, false).line_count(), lines, "{cut}");
+    }
+    assert_eq!(TextLayout::clamp_lines(&long, &DARK, 1.0, 200.0, size, 0), "");
 }

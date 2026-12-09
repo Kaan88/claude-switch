@@ -3,6 +3,8 @@
 ## Unreleased
 
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
+- Agents that ended no longer show "Waiting" for hours, also when their end was reported in another way or to the agent that launched them.
+- Agent cards in the side panel keep one height: a long last call is cut with "…", and a finished card is as tall as a running one, so the cards below no longer move while agents work.
 
 ## 0.1.20 (2026-12-09)
 

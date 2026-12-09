@@ -210,6 +210,12 @@ pub(super) struct Background {
     /// Ordered by position, never by time: one notice comes as a user record and again as a queued
     /// attachment, a moment apart (owner, 2026-12-01).
     agent_waits: BTreeMap<String, ItemId>,
+    /// How long the agent had run (`<usage><duration_ms>`) by its newest waiting notice, and by
+    /// its newest end notice with that notice's time, where they say. A queued waiting notice can
+    /// be written after the end notice that followed it, as one was after a TaskStop (owner,
+    /// 2026-12-09: "Waiting" for hours after the end); see [`Self::late_wait`].
+    agent_wait_runs: BTreeMap<String, u64>,
+    agent_end_runs: BTreeMap<String, (u64, i64)>,
     /// The newest successful TaskStop by task id, whether or not a notice is known yet: history
     /// pages in backwards, so a stop may be read before the notice it ends (owner: order by
     /// position, never by read order).
@@ -545,8 +551,11 @@ impl Background {
     /// than the newest notice was overtaken: the agent went on working after it. So was one with
     /// a SendMessage to the agent after it: the message revived it (owner, 2026-12-02, the
     /// "sprawl" agent finished and was sent rounds of fixes), until its next notification.
-    pub(super) fn agent_end(&self, id: &str) -> Option<(AgentEnd, EndSource)> {
-        let wait = self.agent_waits.get(id);
+    ///
+    /// `skip_late` drops a waiting notice [`Self::late_wait`] found late, once the caller has seen
+    /// the agent's own file do nothing since its end.
+    pub(super) fn agent_end(&self, id: &str, skip_late: bool) -> Option<(AgentEnd, EndSource)> {
+        let wait = self.live_wait(id, skip_late);
         let note = self
             .agent_ends
             .get(id)
@@ -563,10 +572,27 @@ impl Background {
 
     /// The agent's newest notice says it waits on its own background work, and no later
     /// notification or stop ended it.
-    pub(super) fn agent_waiting(&self, id: &str) -> bool {
-        let Some(wait) = self.agent_waits.get(id) else { return false };
+    pub(super) fn agent_waiting(&self, id: &str, skip_late: bool) -> bool {
+        let Some(wait) = self.live_wait(id, skip_late) else { return false };
         let ended = |at: Option<&ItemId>| at.is_some_and(|at| at > wait);
         !ended(self.agent_ends.get(id).map(|(at, _)| at)) && !self.stop_ends(id, wait)
+    }
+
+    fn live_wait(&self, id: &str, skip_late: bool) -> Option<&ItemId> {
+        let wait = self.agent_waits.get(id)?;
+        (!(skip_late && self.late_wait(id).is_some())).then_some(wait)
+    }
+
+    /// The time of the agent's newest end notice when its newest waiting notice, though written
+    /// after that end, says the agent had run no longer than the end does: the queued delivery of
+    /// a wait from before the end, written late. Whether the agent did anything since that time
+    /// is for its own file to say: a wait after a real resume is written after newer work there.
+    pub(super) fn late_wait(&self, id: &str) -> Option<i64> {
+        let wait = self.agent_waits.get(id)?;
+        let (end, _) = self.agent_ends.get(id)?;
+        let (end_run, end_ms) = self.agent_end_runs.get(id)?;
+        let wait_run = self.agent_wait_runs.get(id)?;
+        (end < wait && wait_run <= end_run).then_some(*end_ms)
     }
 
     /// The agent's stop ends the wait at `wait`: the stop is newer, or the notice came after it
@@ -624,23 +650,23 @@ impl Background {
         !self.sent_in(id, *stop..)
     }
 
-    fn note_wait(&mut self, at: ItemId, id: Option<&str>) {
+    fn note_wait(&mut self, at: ItemId, id: Option<&str>, run: Option<u64>) {
         if let Some(id) = id.filter(|id| valid_id(id))
             && self.agent_waits.get(id).is_none_or(|old| *old < at)
         {
             self.agent_waits.insert(id.into(), at);
+            set_run(&mut self.agent_wait_runs, id, run);
         }
     }
 
-    fn note_agent(&mut self, at: ItemId, id: &str, status: &str) {
-        let end = match status {
-            "completed" | "finished" => AgentEnd::Finished,
-            "failed" | "error" => AgentEnd::Failed,
-            "stopped" | "killed" | "cancelled" | "canceled" => AgentEnd::Stopped,
-            _ => return,
-        };
+    fn note_agent(&mut self, at: ItemId, id: &str, status: &str, run: Option<u64>, time: Option<&str>) {
+        let Some(end) = agent_end_status(status) else { return };
         if valid_id(id) && self.agent_ends.get(id).is_none_or(|(old, _)| *old <= at) {
             self.agent_ends.insert(id.into(), (at, end));
+            match run.zip(time.and_then(chat::clock_ms)) {
+                Some(run) => self.agent_end_runs.insert(id.into(), run),
+                None => self.agent_end_runs.remove(id),
+            };
         }
     }
 
@@ -692,7 +718,7 @@ impl Background {
                 return true;
             }
             if waiting_notice(field(head, "summary"), field(head, "note")) {
-                self.note_wait(at, field(head, "task-id"));
+                self.note_wait(at, field(head, "task-id"), run_ms(raw));
                 return true;
             }
             if field(head, "status").and_then(|s| status(s, None)).is_none() {
@@ -702,7 +728,7 @@ impl Background {
                 self.status(at, id, status, time);
             }
             if let Some((id, status)) = field(head, "task-id").zip(field(head, "status")) {
-                self.note_agent(at, id, status);
+                self.note_agent(at, id, status, run_ms(raw), time);
             }
             let origin = if value["type"] == "attachment" { &attachment["origin"] } else { &value["origin"] };
             if let Some((id, end)) = mcp_notification(at, raw, origin, time) {
@@ -718,7 +744,7 @@ impl Background {
         if value["type"] == "system" && value["subtype"] == "task_notification" {
             let task = value["task_id"].as_str().or_else(|| value["taskId"].as_str());
             if waiting_notice(value["summary"].as_str(), value["note"].as_str()) {
-                self.note_wait(at, task);
+                self.note_wait(at, task, value["usage"]["duration_ms"].as_u64());
                 return true;
             }
             if value["status"].as_str().and_then(|s| status(s, None)).is_none() {
@@ -732,7 +758,7 @@ impl Background {
                 self.status(at, id, status, time);
             }
             if let Some((id, status)) = task.zip(value["status"].as_str()) {
-                self.note_agent(at, id, status);
+                self.note_agent(at, id, status, value["usage"]["duration_ms"].as_u64(), time);
             }
             if let Some(id) = task.filter(|id| valid_id(id)) {
                 self.note_notification(at, id, value["status"].as_str(), time);
@@ -1020,6 +1046,30 @@ fn started(id: &str, output: &str, sure: bool) -> Option<Start> {
         output: output.into(),
         sure,
     })
+}
+
+/// How an agent's notification says it ended, by its `<status>`.
+pub(super) fn agent_end_status(status: &str) -> Option<AgentEnd> {
+    Some(match status {
+        "completed" | "finished" => AgentEnd::Finished,
+        "failed" | "error" => AgentEnd::Failed,
+        "stopped" | "killed" | "cancelled" | "canceled" => AgentEnd::Stopped,
+        _ => return None,
+    })
+}
+
+fn set_run(runs: &mut BTreeMap<String, u64>, id: &str, run: Option<u64>) {
+    match run {
+        Some(run) => runs.insert(id.into(), run),
+        None => runs.remove(id),
+    };
+}
+
+/// The run time a notification's `<usage>` gives (after its `<result>`, which can itself hold
+/// XML-looking text, so the last `<usage>` counts).
+fn run_ms(payload: &str) -> Option<u64> {
+    let (_, usage) = payload.rsplit_once("<usage>")?;
+    field(usage, "duration_ms")?.parse().ok()
 }
 
 fn header(xml: &str) -> &str {

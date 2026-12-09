@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use super::{delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id, waiting_notice};
-use crate::transcript::{LineKind, blocks, chat, flag, incoming, message_line_with_meta, tool_use};
+use super::{agent_end_status, delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id, waiting_notice};
+use crate::transcript::{AgentEnd, LineKind, blocks, chat, flag, incoming, message_line_with_meta, tool_use};
 
 /// The most calls and launches kept: an agent's own file can be long.
 const KEEP: usize = 512;
@@ -27,6 +27,10 @@ enum Call {
 pub(in crate::transcript) struct Sidechain {
     calls: HashMap<String, Call>,
     open: BTreeSet<String>,
+    /// What the newest notice in this file says of each task it names: an end, or `None` for
+    /// "is waiting on its own background work". An agent that launched another gets that one's
+    /// notices here, not in the session (an agent's end can be read nowhere else).
+    notes: HashMap<String, Option<AgentEnd>>,
 }
 
 impl Sidechain {
@@ -35,12 +39,35 @@ impl Sidechain {
         !self.open.is_empty()
     }
 
+    /// Every task this file's newest notice says ended.
+    pub(in crate::transcript) fn agent_ends(&self) -> impl Iterator<Item = (&str, AgentEnd)> {
+        self.notes.iter().filter_map(|(id, end)| Some((id.as_str(), (*end)?)))
+    }
+
+    fn note(&mut self, id: &str, end: Option<AgentEnd>) {
+        if !valid_id(id) {
+            return;
+        }
+        if self.notes.len() >= KEEP && !self.notes.contains_key(id) {
+            self.notes.clear();
+        }
+        self.notes.insert(id.into(), end);
+    }
+
     pub(in crate::transcript) fn line(&mut self, bytes: &[u8]) {
         let Some((kind, value)) = message_line_with_meta(bytes) else { return };
         if self.notifications(kind, &value) {
             return;
         }
         if kind == LineKind::System && value["subtype"] == "task_notification" {
+            let task = value["task_id"].as_str().or(value["taskId"].as_str());
+            if let Some(id) = task {
+                if waiting_notice(value["summary"].as_str(), value["note"].as_str()) {
+                    self.note(id, None);
+                } else if let Some(end) = value["status"].as_str().and_then(agent_end_status) {
+                    self.note(id, Some(end));
+                }
+            }
             if !waiting_notice(value["summary"].as_str(), value["note"].as_str())
                 && value["status"].as_str().and_then(|s| status(s, None)).is_some()
                 && let Some(id) = value["task_id"].as_str().or(value["taskId"].as_str())
@@ -120,7 +147,15 @@ impl Sidechain {
     fn notified(&mut self, payload: &str) {
         let head = delivery_header(payload);
         if waiting_notice(incoming::field(head, "summary"), incoming::field(head, "note")) {
+            if let Some(id) = incoming::field(head, "task-id") {
+                self.note(id, None);
+            }
             return;
+        }
+        if let Some((id, end)) =
+            incoming::field(head, "task-id").zip(incoming::field(head, "status").and_then(agent_end_status))
+        {
+            self.note(id, Some(end));
         }
         if let Some((id, _)) =
             incoming::field(head, "task-id").zip(incoming::field(head, "status").and_then(|s| status(s, None)))

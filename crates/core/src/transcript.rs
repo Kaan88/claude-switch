@@ -664,6 +664,7 @@ impl Reader {
             Err(err) => return Err(err),
         };
         let mut seen = BTreeSet::new();
+        let nested = nested_ends(&self.agents);
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
             let name = entry.file_name();
@@ -726,7 +727,7 @@ impl Reader {
                 agent.info.tool_pending = agent.calls.pending();
                 agent.info.pending_call_ms = agent.calls.newest_pending_ms();
             }
-            agent.settle(&self.view);
+            agent.settle(&self.view, nested.get(id).copied());
             agent.info.recently_written = agent.info.end.is_none()
                 && agent
                     .tail
@@ -752,10 +753,11 @@ impl Reader {
 
     /// The agents' ends again, after the session's own records changed (a notification, a result).
     fn settle_agents(&mut self, changes: &mut Changes) {
+        let nested = nested_ends(&self.agents);
         for agent in self.agents.values_mut() {
             let key = |a: &Subagent| (a.end, a.waiting, a.held_end, a.wait_source);
             let before = key(&agent.info);
-            agent.settle(&self.view);
+            agent.settle(&self.view, nested.get(&agent.info.id).copied());
             changes.subagents_changed |= before != key(&agent.info);
             if agent.info.end.is_some() {
                 agent.info.recently_written = false;
@@ -806,21 +808,31 @@ impl AgentFollow {
     /// Its end and whether it waits, from the files read so far. A wait takes the place of an end
     /// the agent's own files give (its result, sidecar, final answer), never of a later
     /// notification or stop.
-    fn settle(&mut self, view: &View) {
+    /// `nested` is the end another agent's file gives it: the notice an agent that launched it got.
+    fn settle(&mut self, view: &View, nested: Option<AgentEnd>) {
         let stopped = self.transcript_end == Some(AgentEnd::Finished) || self.turn_ended;
+        // Only while its own newest record is still its final answer or hand-back: a notice in
+        // another file cannot be ordered against this file's records, so work after it wins.
+        let nested = nested.filter(|_| stopped);
+        // A waiting notice written after the end notice it came before is no wait once the
+        // agent's own file shows nothing after that end (its newest dated record is older).
+        let id = self.info.id.as_str();
+        let last_ms = self.info.last_activity_at.as_deref().and_then(timestamp_ms);
+        let skip_late =
+            stopped && view.background.late_wait(id).zip(last_ms).is_some_and(|(end_ms, last)| last <= end_ms);
         // Claude Code marks the sidecar finished when the agent starts to wait, so once the notice
         // is known and the agent's file shows it working again, that mark is no end.
         // So is a SendMessage after its end notice, once its own file shows the message taken up.
         let resumed =
-            (view.background.agent_waiting(&self.info.id) || view.background.agent_revived(&self.info.id)) && !stopped;
-        let end = self.end(view, resumed);
+            (view.background.agent_waiting(id, skip_late) || view.background.agent_revived(id)) && !stopped;
+        let end = self.end(view, resumed, nested, skip_late);
         // The notice says it may resume on its own: it counts only while the agent's own newest
         // record is still its final answer. Once its file shows it working again it falls through
         // to the running evidence, and `end` ignores an end the notice overtook.
         // A sidecar stop mark can only have been written after the agent stopped (a finish mark
         // is also written when it waits), so it ends a wait the notice alone still claims.
         let session =
-            view.background.agent_waiting(&self.info.id) && stopped && self.sidecar_end != Some(AgentEnd::Stopped);
+            view.background.agent_waiting(&self.info.id, skip_late) && stopped && self.sidecar_end != Some(AgentEnd::Stopped);
         // Without the session's notice, open launches in its own file count after its final
         // answer, unless something firmer (a notification, a result, its sidecar) ended it.
         let own = self.sidechain.open()
@@ -839,12 +851,20 @@ impl AgentFollow {
         self.info.held_end = if self.info.waiting { end } else { None };
     }
 
-    /// The session's notification first (a background agent's own report), then its foreground
-    /// call's result, then the sidecar, then the end of its own transcript.
-    fn end(&self, view: &View, resumed: bool) -> Option<(AgentEnd, EndSource)> {
+    /// The session's notification first (a background agent's own report), then the one another
+    /// agent's file holds for it (an agent's agent), then its foreground call's result, then the
+    /// sidecar, then the end of its own transcript.
+    fn end(
+        &self,
+        view: &View,
+        resumed: bool,
+        nested: Option<AgentEnd>,
+        skip_late: bool,
+    ) -> Option<(AgentEnd, EndSource)> {
         let result = || view.agent_results.get(self.info.tool_use_id.as_deref()?).map(|(_, end)| *end);
         view.background
-            .agent_end(&self.info.id)
+            .agent_end(&self.info.id, skip_late)
+            .or(nested.map(|end| (end, EndSource::Notification)))
             .or_else(|| result().map(|end| (end, EndSource::Result)))
             .or(self
                 .sidecar_end
@@ -852,6 +872,17 @@ impl AgentFollow {
                 .map(|end| (end, EndSource::Sidecar)))
             .or(self.transcript_end.map(|end| (end, EndSource::Transcript)))
     }
+}
+
+/// The ends each agent's own file holds for the agents it launched, by agent id.
+fn nested_ends(agents: &BTreeMap<String, AgentFollow>) -> BTreeMap<String, AgentEnd> {
+    let mut ends = BTreeMap::new();
+    for (parent, agent) in agents {
+        for (id, end) in agent.sidechain.agent_ends().filter(|(id, _)| id != parent && agents.contains_key(*id)) {
+            ends.entry(id.to_owned()).or_insert(end);
+        }
+    }
+    ends
 }
 
 /// Claude Code writes `stoppedByUser`, `sweptByStop` and `finished` only as `true`.
