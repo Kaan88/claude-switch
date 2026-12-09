@@ -2,14 +2,14 @@
 # was found beside the choices; every other screen key is read without it, as Chat reads the
 # question. A page with previews has no "Type something" row, and its "Chat about this" no
 # number; the other pages are drawn as in `form`. The `||` alternatives are 2.1.340's design, as in
-# `form`.
+# `form`; 2.1.340 refuses previews (see `preview`), so there is no box beside the first page.
 
 [page1]
 kind = question
 title = Which layout do you prefer?
 choices = Boxed | Tree | Chat about this || Boxed | Tree | Type something else
 highlight = Boxed
-side = yes
+side = yes || no
 send = no
 
 [waiting_transcript]
@@ -20,7 +20,7 @@ asked = - || Layout · Extras · Name (2 previews, 1 multi-select, running)
 [page1_tree]
 kind = question
 highlight = Tree
-side = yes
+side = yes || no
 
 [page2]
 kind = question
@@ -59,4 +59,4 @@ send = yes
 working = no
 
 [submitted_transcript]
-asked = Layout · Extras · Name (2 previews, 1 multi-select, ok)
+asked = Layout · Extras · Name (2 previews, 1 multi-select, ok) || Layout · Extras · Name (2 previews, 1 multi-select, failed) | Layout · Extras · Name (0 previews, 1 multi-select, ok) || Layout · Extras · Name (0 previews, 1 multi-select, ok)

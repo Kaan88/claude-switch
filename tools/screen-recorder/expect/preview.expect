@@ -2,15 +2,16 @@
 # was found beside the choices; every other screen key is read without it, as Chat reads the
 # question. With previews there is no "Type something" row, and "Chat about this" has no number.
 # From 2.1.340 on (the `||` alternatives) "Type something else" follows the options and there is no
-# "Chat about this"; whether a preview box still shows is to be recorded (the first 2.1.340 run had
-# Haiku put the drawings in the descriptions, which the script now forbids).
+# "Chat about this", and no previews: it refuses a call with any ("Only an option's label and
+# description are shown here, not previews", recorded 2026-12-09), so no box shows (`side = no`)
+# and Haiku asks again without them.
 
 [asked]
 kind = question
 title = Which layout do you prefer?
 choices = Boxed | Tree | Plain | Chat about this || Boxed | Tree | Plain | Type something else
 highlight = Boxed
-side = yes
+side = yes || no
 esc = yes
 send = no
 
@@ -18,18 +19,18 @@ send = no
 # Whether the transcript holds the call while the question waits differs from run to run (two
 # tries of the first recording: once it did, once not). Chat uses the call's card whenever the
 # call is there and the screen's menu card otherwise, so either is fine here.
-asked = - || Layout (2 previews, 0 multi-select, running)
+asked = - || Layout (2 previews, 0 multi-select, running) || Layout (2 previews, 0 multi-select, failed) || Layout (0 previews, 0 multi-select, running)
 
 [second]
 kind = question
 highlight = Tree
-side = yes
+side = yes || no
 
 [third]
 # "Plain" has no preview: the box says "No preview available".
 kind = question
 highlight = Plain
-side = yes
+side = yes || no
 
 [chat_about]
 # Recorded 2026-11-28: one Down below the last option highlights "Chat about this", and the
@@ -47,4 +48,4 @@ send = yes
 working = no
 
 [answered_transcript]
-asked = Layout (2 previews, 0 multi-select, ok)
+asked = Layout (2 previews, 0 multi-select, ok) || Layout (2 previews, 0 multi-select, failed) | Layout (0 previews, 0 multi-select, ok) || Layout (0 previews, 0 multi-select, ok)
