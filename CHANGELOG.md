@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.21 (2026-12-09)
 
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
+- Claude Code 2.1.340 no longer shows option previews (it asks Claude to put them in the descriptions or the reply), so a question from it never has a preview box beside the options.
 
 ## 0.1.20 (2026-12-09)
 

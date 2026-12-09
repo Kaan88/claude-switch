@@ -48,13 +48,13 @@ cfg-if 1.0.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.i
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 16
 
-claude-switch 0.1.20 [MIT] (Claude Switch workspace)
+claude-switch 0.1.21 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
-claude-switch-core 0.1.20 [MIT] (Claude Switch workspace)
+claude-switch-core 0.1.21 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
-claude-switch-stream 0.1.20 [MIT] (Claude Switch workspace)
+claude-switch-stream 0.1.21 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
 crc32fast 1.5.6 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
@@ -285,7 +285,7 @@ once_cell 1.21.4 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crat
   LICENSE-APACHE -> text 7
   LICENSE-MIT -> text 3
 
-opencode-cli 0.1.20 [MIT] (Claude Switch workspace)
+opencode-cli 0.1.21 [MIT] (Claude Switch workspace)
   Repository LICENSE -> text 17
 
 parking_lot 0.12.5 [MIT OR Apache-2.0] (registry+https://github.com/rust-lang/crates.io-index)
