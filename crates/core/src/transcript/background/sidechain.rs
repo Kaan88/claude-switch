@@ -8,7 +8,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use super::{agent_end_status, delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id, waiting_notice};
+use super::{
+    agent_end_status, delivery_header, expired_monitor, monitor_start, start, status, stopped_id, valid_id,
+    waiting_notice,
+};
 use crate::transcript::{AgentEnd, LineKind, blocks, chat, flag, incoming, message_line_with_meta, tool_use};
 
 /// The most calls and launches kept: an agent's own file can be long.

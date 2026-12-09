@@ -875,8 +875,12 @@ fn agent_cards_keep_one_height_whatever_their_last_call_and_state() {
         details.layout_agents(&model, &DARK, scale, width);
         let frame = Frame::page(1, Rect::new(0.0, 0.0, width, 900.0), Side::Agents, &model, Path::new("."), None);
         let rows = details.lines(&mut p, &frame, (width - INDENT - 9.0).max(1.0));
-        let heights: Vec<f32> =
-            rows.lines.iter().filter(|(_, _, _, line)| matches!(line, Line::Agent(..))).map(|(_, h, _, _)| *h).collect();
+        let heights: Vec<f32> = rows
+            .lines
+            .iter()
+            .filter(|(_, _, _, line)| matches!(line, Line::Agent(..)))
+            .map(|(_, h, _, _)| *h)
+            .collect();
         assert_eq!(heights.len(), 5, "{width}");
         let line = TextLayout::line_height(&DARK, scale, agent_card::DETAIL_SIZE);
         let fixed = agent_card::HEAD + agent_card::AGENT_LINES as f32 * line + agent_card::BOTTOM + agent_card::GAP;

@@ -637,7 +637,8 @@ fn an_agents_agent_is_ended_by_the_notice_in_the_file_of_the_agent_that_launched
     assert_eq!(child.end, Some((AgentEnd::Finished, EndSource::Notification)));
     // Without that notice it waits, as before.
     let folder = Folder::new("nested-no-notice");
-    let parent: String = NESTED_PARENT.lines().filter(|l| !l.contains("<task-notification>")).map(|l| format!("{l}\n")).collect();
+    let parent: String =
+        NESTED_PARENT.lines().filter(|l| !l.contains("<task-notification>")).map(|l| format!("{l}\n")).collect();
     fs::write(folder.session(), lines(0..2)).unwrap();
     fs::write(folder.agent_file(), parent).unwrap();
     let dir = folder.agent_file().parent().unwrap().to_owned();

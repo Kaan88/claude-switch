@@ -823,16 +823,16 @@ impl AgentFollow {
         // Claude Code marks the sidecar finished when the agent starts to wait, so once the notice
         // is known and the agent's file shows it working again, that mark is no end.
         // So is a SendMessage after its end notice, once its own file shows the message taken up.
-        let resumed =
-            (view.background.agent_waiting(id, skip_late) || view.background.agent_revived(id)) && !stopped;
+        let resumed = (view.background.agent_waiting(id, skip_late) || view.background.agent_revived(id)) && !stopped;
         let end = self.end(view, resumed, nested, skip_late);
         // The notice says it may resume on its own: it counts only while the agent's own newest
         // record is still its final answer. Once its file shows it working again it falls through
         // to the running evidence, and `end` ignores an end the notice overtook.
         // A sidecar stop mark can only have been written after the agent stopped (a finish mark
         // is also written when it waits), so it ends a wait the notice alone still claims.
-        let session =
-            view.background.agent_waiting(&self.info.id, skip_late) && stopped && self.sidecar_end != Some(AgentEnd::Stopped);
+        let session = view.background.agent_waiting(&self.info.id, skip_late)
+            && stopped
+            && self.sidecar_end != Some(AgentEnd::Stopped);
         // Without the session's notice, open launches in its own file count after its final
         // answer, unless something firmer (a notification, a result, its sidecar) ended it.
         let own = self.sidechain.open()
