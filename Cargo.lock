@@ -437,12 +437,12 @@ dependencies = [
  "getrandom 0.4.3",
  "htmd",
  "libc",
- "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
+ "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7)",
  "mdshared-fetch",
- "mdshared-highlight 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
+ "mdshared-highlight 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7)",
  "mdshared-pty",
  "mdshared-term",
- "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
+ "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7)",
  "mdshared-ui",
  "mdview-core",
  "mdview-preview",
@@ -1466,7 +1466,7 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 dependencies = [
  "libc",
  "notify 9.0.0",
@@ -1476,7 +1476,7 @@ dependencies = [
 [[package]]
 name = "mdshared-fetch"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 dependencies = [
  "libc",
  "libloading 0.9.1",
@@ -1494,7 +1494,7 @@ dependencies = [
 [[package]]
 name = "mdshared-highlight"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 dependencies = [
  "syntect",
 ]
@@ -1502,7 +1502,7 @@ dependencies = [
 [[package]]
 name = "mdshared-pty"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -1511,7 +1511,7 @@ dependencies = [
 [[package]]
 name = "mdshared-term"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 
 [[package]]
 name = "mdshared-text"
@@ -1527,7 +1527,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 dependencies = [
  "parley",
  "png",
@@ -1541,14 +1541,14 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9#6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7#4d70dabe9669e4402e03d388995da098cfd040a7"
 dependencies = [
  "arboard",
  "block2 0.6.2",
  "icu_properties",
- "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
+ "mdshared-app 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7)",
  "mdshared-term",
- "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9)",
+ "mdshared-text 0.1.0 (git+https://github.com/Kaan88/markdown-shared-rs?rev=4d70dabe9669e4402e03d388995da098cfd040a7)",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

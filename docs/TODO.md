@@ -377,6 +377,11 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   added to `$reviewedGit`). Nothing deprecated since `010ac7e`; the new opt-ins (settings
   `category_pages` and footer actions, native context menus over web views, `glyph::SPEAKER`)
   are not needed by Switch.
+  Raised again to `4d70dab` (2026-12-09, toolkit #332 and #334): the tray and the notifier are
+  made with `new_background`, so neither waits for the bus on the UI thread; the toolkit registers
+  the icon again when the panel's watcher comes back (W10 part 2), `enabled` reads `presence`, and
+  a notice is not sent once `availability` says there is no server. The notices of the screen
+  recorder's pin moved with it.
 
 - **A switch for Claude Code's background-shell reaping** (owner, 2026-12-05; done on
   `feat/bg-shell-reap`): Settings > Claude Code > "Keep background commands running", on by default
