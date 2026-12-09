@@ -156,8 +156,10 @@ fn bsd_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
     // SAFETY: proc_bsdinfo is plain data; all zeroes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // A non-zero `arg` asks for a zombie too: with 0 the kernel looks among live processes only,
+    // and an ended, unreaped child read as gone.
     // SAFETY: `info` is writable for `size` bytes until the call returns.
-    let n = unsafe { libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    let n = unsafe { libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size) };
     if n == size {
         return Ok(info);
     }
