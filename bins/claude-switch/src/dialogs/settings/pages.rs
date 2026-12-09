@@ -1064,12 +1064,17 @@ mod tests {
                     at += Duration::from_millis(16);
                     peeking = Some(peek_frame(&mut st, &mut s, &mut anim, at, scale));
                 }
-                let (peeking, moving) = peeking.unwrap();
+                let (mut peeking, moving) = peeking.unwrap();
                 assert!(!moving);
                 let pill = pill_at(scale);
                 // The window as it is now: the list's times ("2 min ago") follow the clock, and a
-                // slow run can cross a minute since the first frame.
-                let base = base_frame(&mut st, scale);
+                // slow run can cross a minute since the first frame, or between these two draws:
+                // then both are drawn once more.
+                let mut base = base_frame(&mut st, scale);
+                if differing(&peeking, &base, peek::pill_bounds(pill), scale) != 0 {
+                    peeking = peek_frame(&mut st, &mut s, &mut anim, at, scale).0;
+                    base = base_frame(&mut st, scale);
+                }
                 assert_eq!(
                     differing(&peeking, &base, peek::pill_bounds(pill), scale),
                     0,
