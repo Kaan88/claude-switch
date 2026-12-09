@@ -31,6 +31,7 @@ fn identical_running_snapshot_retries_after_transcript_appears() {
         cwd: cwd.clone(),
         started: std::time::UNIX_EPOCH,
         verified: Default::default(),
+        beside: None,
     };
     let tab = open(&mut st, None, source, cwd.clone());
     let record = Running { session_id: A.into(), app: App::Cli, account: "main".into(), pid: 42, cwd };
@@ -70,7 +71,8 @@ fn mismatch_keeps_the_pinned_pane_but_removes_routing_and_seen_identity() {
     st.window_focused = true;
     let s = st.sessions[0].clone();
     st.marks = Marks::default();
-    let source = TranscriptSource::File(s.file.with_file_name(format!("{}.jsonl", s.id)));
+    // A transcript outside any `projects` folder: the pane cannot follow another session.
+    let source = TranscriptSource::File(s.file.with_file_name("outside").join(format!("{}.jsonl", s.id)));
     let tab_id = open(&mut st, Some(s.id.clone()), source, s.cwd.clone());
     let tab = st.tabs.get_mut(tab_id).unwrap();
     assert!(tab.apply_live_identity(Some(&s.id)));

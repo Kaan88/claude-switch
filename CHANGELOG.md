@@ -4,6 +4,7 @@
 
 - **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
 - Claude Code 2.1.340 no longer shows option previews (it asks Claude to put them in the descriptions or the reply), so a question from it never has a preview box beside the options.
+- **In-place handovers work when Claude Code runs in a subfolder of the session's project.** Such a tab now follows Claude Code to its new session after `/clear`, and the handover note is sent there. Before, the handover stopped on an empty session. An automatic handover that stopped after `/clear` asks next time, also in a reopened tab, instead of starting again at once.
 
 ## 0.1.20 (2026-12-09)
 

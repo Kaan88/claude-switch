@@ -79,6 +79,7 @@ fn discover(root: &std::path::Path) -> model::Source {
         cwd: root.to_owned(),
         started: std::time::UNIX_EPOCH,
         verified: Default::default(),
+        beside: None,
     }
 }
 

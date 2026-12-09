@@ -185,6 +185,11 @@ pub struct Watcher {
     /// Each account's `settings.json` as `auto_handover_reached` last read it (the UI thread asks
     /// on every goal look at an ended turn).
     settings: std::cell::RefCell<std::collections::HashMap<PathBuf, crate::file_cache::FileCached<Settings>>>,
+    /// Sessions whose automatic in-place handover stopped after its `/clear` may have run, in
+    /// this window's life: in any tab (the original reopened in a new one, say) they are asked
+    /// about with the dialog, never started again by themselves (owner, 2026-12-07: reopening
+    /// the original started the same failed handover again at once, three times).
+    pub(crate) stopped_after_clear: Vec<String>,
 }
 
 /// An account's `settings.json`, parsed (`Null` when it cannot be read).
@@ -2130,6 +2135,11 @@ impl AppState {
         let mut toasts = Vec::new();
         let mut changed = false;
         for (file, mut sample, limits) in samples {
+            if self.compact.auto.stopped_after_clear.iter().any(|s| s.eq_ignore_ascii_case(&sample.session))
+                && let Some(tab) = self.tabs.get_mut(sample.tab)
+            {
+                tab.auto.ask = true;
+            }
             let automatic = self.auto_can_run(sample.tab);
             let Some(tab) = self.tabs.get_mut(sample.tab) else { continue };
             if !watching(tab)
@@ -3284,6 +3294,42 @@ mod tests {
         let tab = st.tabs.get(id).unwrap();
         assert!(matches!(tab.auto.note, Some(Note::Ask { .. })), "{:?}", tab.auto.note);
         assert!(tab.auto.done.is_none() && !st.auto_summary_pending(), "no handover on the old note");
+    }
+
+    /// Owner, 2026-12-07: a session whose automatic handover stopped after `/clear` asks in a
+    /// reopened tab, whose own state is fresh, instead of starting the handover again.
+    #[test]
+    fn a_reopened_tab_asks_for_a_session_whose_handover_stopped_after_clear() {
+        use crate::{tabs::NewTab, term::Term};
+        let scratch = crate::testing::Scratch::created("rollover-stopped-after-clear");
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let session = st.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().id.clone();
+        let file = scratch.join(format!("{session}.jsonl"));
+        std::fs::write(&file, "").unwrap();
+        let pane = st.new_session_pane(crate::view::model::Source::File(file.clone()), scratch.to_owned());
+        let mut term = Term::empty((80, 24));
+        term.program = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
+        let new =
+            NewTab { label: "t".into(), color: [0; 3], session: Some(session.clone()), account: Some("main".into()) };
+        let id = st.tabs.open(new, term);
+        let tab = st.tabs.get_mut(id).unwrap();
+        tab.pane = Some(pane);
+        tab.auto.managed = true;
+        tab.auto.attach(&session, || 0, Some(&file), false);
+        tab.apply_live_identity(Some(&session));
+        assert!(!tab.auto.ask, "a fresh tab");
+        st.compact.auto.stopped_after_clear.push(session.to_uppercase());
+        let auto = &st.tabs.get(id).unwrap().auto;
+        let sample = Sample {
+            session: session.clone(),
+            tab: id,
+            stamp: stamp(&file).unwrap(),
+            attachment_epoch: auto.attachment_epoch,
+            ..sample(100_000, true)
+        };
+        st.apply_auto_samples(Instant::now(), vec![(file.clone(), sample, Limits::default())]);
+        assert!(st.tabs.get(id).unwrap().auto.ask, "asks, as the stopped tab did");
     }
 
     #[test]

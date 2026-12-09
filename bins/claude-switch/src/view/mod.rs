@@ -444,6 +444,19 @@ impl Pane {
         self.verified_path.as_deref()
     }
 
+    /// Where the transcript of `id`, the session this pane is pinned to, is or will be written:
+    /// its verified file, else the file Claude Code is awaited to write (after `/clear`, in the
+    /// project folder of the folder it runs in, or beside the session it came from).
+    pub(crate) fn transcript_of(&self, id: &str) -> Option<PathBuf> {
+        if !self.pinned_id().is_some_and(|pin| pin.eq_ignore_ascii_case(id)) {
+            return None;
+        }
+        match self.transcript_source.probe(id) {
+            model::Probe::Found(path) | model::Probe::Missing(path) => Some(path),
+            model::Probe::Rejected => None,
+        }
+    }
+
     /// Length before launching a known resume, not after its process has already written.
     pub(crate) fn launch_transcript_offset(&self) -> u64 {
         self.transcript_source.find_file().and_then(|file| std::fs::metadata(file).ok()).map_or(0, |meta| meta.len())
@@ -586,6 +599,7 @@ impl AppState {
                 cwd: cwd.clone(),
                 started: SystemTime::now(),
                 verified: Default::default(),
+                beside: None,
             }
         };
         Some(self.new_session_pane(source, cwd))

@@ -67,7 +67,6 @@ Updated 2026-12-07. Read `DESIGN.md` first.
   - Unix file modes (`crates/core/src/util.rs`): the app folder and files use the umask (0755/0644); handover notes, saved tabs and marks should be 0700/0600.
   - A linked home folder: a linked `~/.config` already works (`util::tests::a_linked_config_folder_holds_the_apps_files`), but writes under a linked `$HOME` itself (`~/.claude`) still refuse the link. Resolve the home once at start.
 - **Rollover note: steering a running workers job** (claude-workers, 2026-12-07): where the rollover note asks for running workers jobs by id (`crates/core/src/rollover.rs`), name both actions next to them: fetch with `result`, steer with `message`. Do not describe the tool itself: the bridge advertises it in its own instructions and `run` replies.
-- **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19): "turkish english sfera" (`4636d0f5`, started in `Documents\Sfera`) failed three times (19:48, 19:51, 19:54). Each time `/clear` ran and Claude Code started an empty session, but in `Documents\SferaC1774` (Claude's working folder had moved into a subfolder), so its transcript went to another project folder (`a22bed69`, `2e251efa`, `64f982e0`: only the `/clear` records) and the handover note was never sent. Likely cause: Switch looks for the new session beside the original only. Also: a failed in-place handover must not leave the tab on an empty session (resume the original, or send the note anyway), and repeated attempts must stop after the first failure. Confirmed at 19:58 (owner reopened the original): the terminal runs in `~\Documents\Sfera\1031774` while the session belongs to `Documents\Sfera`; the card stopped at \"Starting a fresh session\" with \"The current session could not be verified\", and the notice said the tab did not follow Claude Code to its new session. Reopening the original starts the same failed handover again at once (it is still over 250K).
 - **Ctrl+Shift+F does nothing in Chat** (owner, 2026-12-07, in 0.1.19): Chat search (0.1.17) does not open. Likely the message box or another handler takes the key first; the session list's search shows the same key as its hint.
 - **Windows paths in Chat are not clickable** (owner, 2026-12-07): a plain path such as `C:\Users\kaank\Desktop\koassistant\koassistant.koplugin-main-7cab865f.zip` should open like a link (the file, or its folder).
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched.
@@ -166,6 +165,20 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - Release runbook: already in DESIGN.md ("run Actions › Claude Code withdrawals", around line 3092); nothing to move.
 
 ## Completed follow-ups
+
+- **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
+  done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
+  (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project
+  folder of `Documents\Sfera`. After `/clear`, Claude Code wrote the new session in the
+  subfolder's project folder, and the pane refused to follow any session outside its
+  transcript's own project folder (`view::model::Source::follow`). The tab became "could not be
+  verified", the Follow stage timed out, and the `/clear`-only session was left behind. The pane
+  now follows into the tab's folder's project and still finds sessions beside the transcript it
+  followed from. The handover is linked to the file the pane follows. An automatic handover
+  stopped after `/clear` is remembered by the window: that session asks from then on, in any tab,
+  instead of starting again in each reopened tab. The notice says the original is unchanged and
+  can be reopened from the list. Left: when the tab cannot follow at all (a third folder), the
+  empty session is still listed and the original is not reopened by itself.
 
 - **MCP servers: changes and connection state** (from "MCP servers in Settings"; done 2026-12-07 on
   `chore/pieces-and-small`): Settings › Claude Code › Status has, per user or local server, "Load
