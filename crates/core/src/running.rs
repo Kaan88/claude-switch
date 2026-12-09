@@ -305,19 +305,31 @@ fn record_pid_state(pid: u32, path: &Path) -> Option<bool> {
 /// Whether the process that wrote the record runs: the pid runs and started before the record
 /// was last written (a newer process given the same pid is not it). The start time is read as
 /// `/proc` gives it, up to a second early; a second more is allowed for the record's own clock.
+/// A process found to fit its record once keeps fitting it ([`procfs::Accepted`]): on Linux a
+/// wall-clock step forward moves every start time read later, and an idle session's record is
+/// not written again.
+///
+/// [`procfs::Accepted`]: crate::procfs::Accepted
 #[cfg(unix)]
 fn record_pid_state(pid: u32, path: &Path) -> Option<bool> {
-    let written = std::fs::metadata(path).ok()?.modified().ok()?;
-    let written_ms = u64::try_from(written.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+    static ACCEPTED: std::sync::LazyLock<crate::procfs::Accepted<PathBuf>> = std::sync::LazyLock::new(Default::default);
     let stat = match crate::procfs::stat(pid) {
         Ok(stat) => stat,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ACCEPTED.forget(&path.to_path_buf());
+            return Some(false);
+        }
         Err(_) => return None,
     };
     if stat.ended() {
+        ACCEPTED.forget(&path.to_path_buf());
         return Some(false);
     }
-    Some(crate::procfs::started_ms(&stat)? <= written_ms + 1_000)
+    ACCEPTED.check(path.to_path_buf(), (pid, stat.start_ticks), || {
+        let written = std::fs::metadata(path).ok()?.modified().ok()?;
+        let written_ms = u64::try_from(written.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()?;
+        Some(crate::procfs::started_ms(&stat)? <= written_ms + 1_000)
+    })
 }
 
 #[cfg(windows)]
@@ -465,15 +477,41 @@ mod tests {
         let pid = std::process::id();
         let path = roots.primary_cli_dir().join("sessions").join(format!("{pid}.json"));
         put(&path, &json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string());
+        written_at(&path, std::time::UNIX_EPOCH);
+        let (running, complete) = scan_checked(&roots, &config);
+        assert!(running.is_empty() && complete);
+        put(&path, &json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string());
         assert_eq!(scan_checked(&roots, &config).0.len(), 1);
+    }
+
+    fn written_at(path: &Path, at: std::time::SystemTime) {
         std::fs::OpenOptions::new()
             .write(true)
             .open(path)
             .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .set_times(std::fs::FileTimes::new().set_modified(at))
             .unwrap();
-        let (running, complete) = scan_checked(&roots, &config);
-        assert!(running.is_empty() && complete);
+    }
+
+    /// Linux makes a start time from the boot time, which moves with the wall clock: after NTP
+    /// steps it forward, a session that started before its record was written reads as started
+    /// after it. Shown here the other way round, with the record's time moved back.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_fit_its_process_keeps_fitting_after_a_clock_step() {
+        let t = TempDir::new("run-step");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let path = roots.primary_cli_dir().join("sessions").join(format!("{pid}.json"));
+        put(&path, &json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000002"}).to_string());
+        assert_eq!(scan_checked(&roots, &config).0.len(), 1);
+        written_at(&path, std::time::UNIX_EPOCH);
+        assert_eq!(scan_checked(&roots, &config).0.len(), 1, "the same process still runs");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(scan_checked(&roots, &config).0.is_empty());
     }
 
     #[cfg(unix)]

@@ -122,6 +122,51 @@ pub fn started_ms(stat: &Stat) -> Option<u64> {
     Some(boot_seconds()? * 1000 + stat.start_ticks.checked_mul(1000)? / hz)
 }
 
+/// Processes once found to fit a time they were checked against, by what they were checked for
+/// (`K`: a record's path, a tab), each with the process that fit: its pid and start
+/// (`start_ticks`, which does not move with the clock). On Linux a start time is made from the
+/// boot time, which the kernel gives in wall-clock time: when NTP steps the clock forward, a
+/// process that started before a record it wrote reads as started after it. A process that fit
+/// once keeps fitting while it runs; a newer process given the same pid has another start.
+pub struct Accepted<K>(std::sync::Mutex<std::collections::HashMap<K, (u32, u64)>>);
+
+impl<K> Default for Accepted<K> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Accepted<K> {
+    /// Whether process `(pid, start_ticks)` fits `key`: yes when it fit before, else what `fits`
+    /// says now, remembered when yes. `None` (it could not be told) is neither remembered nor
+    /// held against it; a no forgets the process that fit before.
+    pub fn check(&self, key: K, process: (u32, u64), fits: impl FnOnce() -> Option<bool>) -> Option<bool> {
+        if self.lock().get(&key) == Some(&process) {
+            return Some(true);
+        }
+        let fit = fits();
+        match fit {
+            Some(true) => {
+                self.lock().insert(key, process);
+            }
+            Some(false) => {
+                self.lock().remove(&key);
+            }
+            None => {}
+        }
+        fit
+    }
+
+    /// Forgets what fit `key` (its process has ended).
+    pub fn forget(&self, key: &K) {
+        self.lock().remove(key);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<K, (u32, u64)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[cfg(target_os = "linux")]
 /// The real and effective user ids of `pid` (`Uid:` in `/proc/<pid>/status`).
 pub fn users(pid: u32) -> Option<(u32, u32)> {
@@ -283,6 +328,25 @@ mod tests {
         assert_eq!(listed(80, 74), Listed::Grow);
         assert_eq!(listed(0, 74), Listed::Failed);
         assert_eq!(listed(-1, 74), Listed::Failed);
+    }
+
+    #[test]
+    fn a_process_that_fit_once_keeps_fitting_after_a_clock_step() {
+        let accepted = Accepted::default();
+        assert_eq!(accepted.check("a", (7, 100), || Some(false)), Some(false), "never fit: asked");
+        assert_eq!(accepted.check("a", (7, 100), || None), None, "could not be told: not remembered");
+        assert_eq!(accepted.check("a", (7, 100), || Some(false)), Some(false));
+        assert_eq!(accepted.check("a", (7, 100), || Some(true)), Some(true));
+        // The clock stepped: its start time now reads as later. It is the same process.
+        assert_eq!(accepted.check("a", (7, 100), || Some(false)), Some(true));
+        assert_eq!(accepted.check("a", (7, 100), || unreachable!()), Some(true), "not asked again");
+        // A newer process given pid 7 has another start, and is asked.
+        assert_eq!(accepted.check("a", (7, 900), || Some(false)), Some(false));
+        assert_eq!(accepted.check("a", (7, 100), || Some(false)), Some(false), "a no forgets the old one");
+        assert_eq!(accepted.check("b", (8, 5), || Some(true)), Some(true));
+        assert_eq!(accepted.check("a", (8, 5), || Some(false)), Some(false), "kept for what it fit only");
+        accepted.forget(&"b");
+        assert_eq!(accepted.check("b", (8, 5), || Some(false)), Some(false), "forgotten once it ended");
     }
 
     #[cfg(target_os = "linux")]

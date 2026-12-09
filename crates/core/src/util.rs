@@ -287,6 +287,53 @@ pub fn system_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Unix: the mode of a folder the app makes, and of its private files (handover notes, saved
+/// tabs, marks): the owner's alone, whatever the umask lets others read.
+#[cfg(unix)]
+const PRIVATE_DIR: u32 = 0o700;
+#[cfg(unix)]
+const PRIVATE_FILE: u32 = 0o600;
+
+/// Makes the folder `dir` (its parent must exist), on Unix readable by its owner alone.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, PRIVATE_DIR);
+    builder.create(dir)
+}
+
+/// Makes a new file at `path` for writing; with `private`, on Unix readable by its owner alone.
+fn create_new(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, PRIVATE_FILE);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)
+}
+
+/// Unix: makes this app's own folder (`config.json`'s) readable by its owner alone, when it is
+/// a plain folder of the user's and is not so already: one made by earlier versions took the
+/// umask's mode (0755). Folders made since are made so ([`private_dir`]). Elsewhere nothing.
+pub fn private_app_folder(roots: &crate::Roots) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let Some(dir) = roots.config_file().parent().map(Path::to_owned) else { return };
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+        // SAFETY: getuid takes nothing and cannot fail.
+        let mine = meta.uid() == unsafe { libc::getuid() };
+        if meta.is_dir() && !reparse(&meta) && mine && meta.mode() & 0o077 != 0 {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(PRIVATE_DIR));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = roots;
+}
+
 pub(crate) fn ensure_parent(path: &Path) -> Result<(), Refusal> {
     check_parent(path, true)
 }
@@ -299,7 +346,7 @@ pub(crate) fn check_parent(path: &Path, create: bool) -> Result<(), Refusal> {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(dir) {
+                match private_dir(dir) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(io_refusal("create the folder", dir, &e)),
@@ -317,15 +364,26 @@ pub(crate) fn check_parent(path: &Path, create: bool) -> Result<(), Refusal> {
 
 /// Never resolves the destination; rename replaces the entry, not a link target.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    write_atomic_as(path, bytes, false)
+}
+
+/// [`write_atomic`] for a file of the user's own (marks, saved tabs): on Unix readable by its
+/// owner alone, also when it replaces one that was not.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    write_atomic_as(path, bytes, true)
+}
+
+fn write_atomic_as(path: &Path, bytes: &[u8], private: bool) -> Result<(), Refusal> {
     ensure_parent(path)?;
     regular_target(path)?;
     let tmp = temp_beside(path);
-    write_through_temp(path, &tmp, bytes)
+    write_through_temp(path, &tmp, bytes, private)
 }
 
-/// In addition to syncing the staged contents, request a flush after the rename.
+/// [`write_private`], and a flush after the rename. For the app's own files that bring work back
+/// after a crash (saved tabs, the window's file, a handover's unopened mark).
 pub fn write_recovery_file(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
-    write_atomic(path, bytes)?;
+    write_private(path, bytes)?;
     settle(path);
     Ok(())
 }
@@ -356,8 +414,8 @@ pub(crate) fn settle(path: &Path) {
 
 pub const APP_FILE_LIMIT: usize = 8 * 1024 * 1024;
 
-fn write_through_temp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), Refusal> {
-    let mut file = std::fs::File::create_new(tmp).map_err(|e| io_refusal("create temporary file", tmp, &e))?;
+fn write_through_temp(path: &Path, tmp: &Path, bytes: &[u8], private: bool) -> Result<(), Refusal> {
+    let mut file = create_new(tmp, private).map_err(|e| io_refusal("create temporary file", tmp, &e))?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     written
@@ -371,12 +429,22 @@ fn write_through_temp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), Refus
 
 /// Same-directory staging, but atomically publish only if the user-chosen destination is absent.
 pub(crate) fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    write_new_as(path, bytes, false)
+}
+
+/// [`write_new_atomic`] for a file of the user's own (a handover note): on Unix readable by its
+/// owner alone.
+pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    write_new_as(path, bytes, true)
+}
+
+fn write_new_as(path: &Path, bytes: &[u8], private: bool) -> Result<(), Refusal> {
     let dir = path.parent().ok_or_else(|| io_refusal("save", path, &"missing parent folder"))?;
     let name = path.file_name().ok_or_else(|| io_refusal("save", path, &"missing file name"))?;
     let dir = std::fs::canonicalize(dir).map_err(|e| io_refusal("read the destination folder", dir, &e))?;
     let path = dir.join(name);
     let tmp = temp_beside(&path);
-    let mut file = std::fs::File::create_new(&tmp).map_err(|e| io_refusal("create", &tmp, &e))?;
+    let mut file = create_new(&tmp, private).map_err(|e| io_refusal("create", &tmp, &e))?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     let result = written.map_err(|e| io_refusal("write", &tmp, &e)).and_then(|()| {
@@ -619,7 +687,7 @@ mod tests {
         let t = TempDir::new("occupied-temp");
         let tmp = t.0.join("tmp");
         put(&tmp, "keep");
-        assert!(write_through_temp(&t.0.join("data"), &tmp, b"new").is_err());
+        assert!(write_through_temp(&t.0.join("data"), &tmp, b"new", false).is_err());
         assert_eq!(std::fs::read(&tmp).unwrap(), b"keep");
     }
 
@@ -638,6 +706,64 @@ mod tests {
         write_atomic(&roots.config_file(), b"{}").unwrap();
         crate::util::write_json(&roots.config_file().with_file_name("marks.json"), &serde_json::json!([])).unwrap();
         assert_eq!(names(&real.join("claude-switch")), ["config.json", "marks.json"]);
+    }
+
+    /// A linked `$HOME` (a home moved to another disk, say) is where the user's files are: the
+    /// home is resolved once, when the folders are read from the environment, and writes under
+    /// `~/.claude` go to the folder it leads to. Links below the home are still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_home_folder_holds_claude_codes_and_the_apps_files() {
+        let t = TempDir::new("linked-home");
+        let real = t.0.join("disk").join("me");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = t.0.join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(write_atomic(&link.join(".claude").join("settings.json"), b"{}").is_err(), "unresolved: refused");
+        let roots = crate::Roots::from_home(&link, None);
+        assert_eq!(roots.home, std::fs::canonicalize(&real).unwrap());
+        write_atomic(&roots.primary_cli_dir().join("settings.json"), b"{}").unwrap();
+        crate::util::write_json(&roots.config_file().with_file_name("marks.json"), &serde_json::json!([])).unwrap();
+        assert_eq!(names(&real.join(".claude")), ["settings.json"]);
+        assert!(real.join(".config").join("claude-switch").join("marks.json").is_file());
+        // A home that is not there yet is kept as given, its existing part resolved.
+        let missing = crate::Roots::from_home(&link.join("not-yet"), None);
+        assert_eq!(missing.home, std::fs::canonicalize(&real).unwrap().join("not-yet"));
+        let inner = real.join(".claude").join("linked");
+        std::os::unix::fs::symlink(t.0.join("disk"), &inner).unwrap();
+        assert!(write_atomic(&inner.join("x.json"), b"{}").is_err(), "a link below the home is refused");
+    }
+
+    /// Unix: the app's folders are the owner's alone, as are its private files (saved tabs, the
+    /// window's file, marks, handover notes), whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn the_apps_folder_and_private_files_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let t = TempDir::new("modes");
+        let roots = t.roots();
+        let app = roots.config_file().parent().unwrap().to_owned();
+        write_json(&roots.config_file(), &serde_json::json!({})).unwrap();
+        assert_eq!(mode(&app), 0o700, "a folder the app makes");
+        let tabs = app.join("terminal-tabs.json");
+        put(&tabs, "[]");
+        std::fs::set_permissions(&tabs, std::fs::Permissions::from_mode(0o644)).unwrap();
+        replace_if_unchanged(&tabs, Some(b"[]"), b"[1]").unwrap();
+        assert_eq!(mode(&tabs), 0o600, "saved tabs, also over a file that was not");
+        write_recovery_file(&app.join("window.ini"), b"x").unwrap();
+        assert_eq!(mode(&app.join("window.ini")), 0o600);
+        let mut marks = crate::marks::Marks::load(&roots).unwrap();
+        marks.save(&roots).unwrap();
+        assert_eq!(mode(&app.join("marks.json")), 0o600, "marks");
+        let note = crate::compact::save(&roots, "abc", "note").unwrap();
+        assert_eq!(mode(&note), 0o600, "a handover note");
+        assert_eq!(mode(note.parent().unwrap()), 0o700, "the handover folder");
+        // A folder made by an earlier version, with the umask's mode, is made the owner's alone.
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_app_folder(&roots);
+        assert_eq!(mode(&app), 0o700);
+        private_app_folder(&TempDir::new("modes-none").roots());
     }
 
     #[test]

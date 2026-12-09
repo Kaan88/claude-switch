@@ -7,6 +7,10 @@
 - **In-place handovers work when Claude Code runs in a subfolder of the session's project.** Such a tab now follows Claude Code to its new session after `/clear`, and the handover note is sent there. Before, the handover stopped on an empty session. An automatic handover that stopped after `/clear` asks next time, also in a reopened tab, instead of starting again at once.
 - Agents that ended no longer show "Waiting" for hours, also when their end was reported in another way or to the agent that launched them.
 - Agent cards in the side panel keep one height: a long last call is cut with "…", and a finished card is as tall as a running one, so the cards below no longer move while agents work.
+- On Linux, a session no longer reads as not running after the system clock is set forward (an NTP time sync), and a lost terminal's Claude Code is still found.
+- On Linux and macOS, Switch's own folder is readable by you alone, and so are saved tabs, marks and handover notes, whatever the system's default.
+- On Linux and macOS, a home folder that is itself a link (to another disk, say) works: Claude Code's files under `~/.claude` are written instead of refused.
+- The rollover note names, next to each running workers job, how the next session fetches its result (`result`) and steers it (`message`).
 
 ## 0.1.20 (2026-12-09)
 

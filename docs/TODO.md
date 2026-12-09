@@ -59,12 +59,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 
 - **Goals never end properly** (owner, 2026-12-08, 0.1.19): the owner has never seen a goal complete. Seen: the answer ended with `GOAL STATUS: MET`, yet the chip showed "Goal paused" with "the turn's status could not be read, the screen did not settle: waiting for the latest transcript records". A MET line must end the goal even when the screen or the turn's status cannot be read; pausing on an unreadable screen must not swallow it. Seen again 2026-12-09, mid-work this time: "1 shell running · Goal paused", same note, in a long session; the owner says the goal "keeps breaking all the time". Where: `Goal::decide` (`crates/core/src/goal.rs`) pauses as `Unsettled` once the transcript has stayed unread (`f.unread`, from `current_sample` in `bins/claude-switch/src/view/chat/goal.rs`) for `RECORD_WAIT`. A slow read of a large transcript, or one that keeps growing while a background shell runs, should keep holding, not pause.
 - **Use your own Claude Code version** (owner, 2026-12-09, a possibility): let the owner keep or pick a Claude Code version of their own instead of only the versions the compatibility check passed: for example a setting that turns the start-up update off for a chosen version, or one that takes whatever `claude` is installed, saying that Switch's screens were not checked against it. Today updates go only to passed versions (DESIGN.md "Claude Code updates at the start"), and a newer Claude Code (2.1.337 to 2.1.339) waited days on a check that failed for reasons of its own.
-- **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above. Also fix LINUX-PORT.md's table, which still says "updater off".
-- **Release review minors left for after 0.1.20** (Fable review, 2026-12-09):
-  - Linux start times move with a wall-clock step (`crates/core/src/running.rs`, `procfs.rs`, `resume_tabs_process.rs`): `btime` follows the clock, so after NTP steps it forward an idle session can read as not running. Fix: remember each accepted `(pid, start_ticks)` and keep accepting it.
-  - Unix file modes (`crates/core/src/util.rs`): the app folder and files use the umask (0755/0644); handover notes, saved tabs and marks should be 0700/0600.
-  - A linked home folder: a linked `~/.config` already works (`util::tests::a_linked_config_folder_holds_the_apps_files`), but writes under a linked `$HOME` itself (`~/.claude`) still refuse the link. Resolve the home once at start.
-- **Rollover note: steering a running workers job** (claude-workers, 2026-12-07): where the rollover note asks for running workers jobs by id (`crates/core/src/rollover.rs`), name both actions next to them: fetch with `result`, steer with `message`. Do not describe the tool itself: the bridge advertises it in its own instructions and `run` replies.
+- **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above.
 - **Ctrl+Shift+F does nothing in Chat** (owner, 2026-12-07, in 0.1.19): Chat search (0.1.17) does not open. Likely the message box or another handler takes the key first; the session list's search shows the same key as its hint.
 - **Windows paths in Chat are not clickable** (owner, 2026-12-07): a plain path such as `C:\Users\kaank\Desktop\koassistant\koassistant.koplugin-main-7cab865f.zip` should open like a link (the file, or its folder).
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched.
@@ -192,6 +187,31 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   each part cut with "…" (`TextLayout::clamp_lines`), whatever the card's state
   (`view/agent_card.rs`, `AgentCards` in `view/chat/side/paint.rs`). Tested on the row heights
   across widths and scales.
+- **Release review minors left for after 0.1.20** (Fable review, 2026-12-09; done 2026-12-09 on
+  `todo/minors`):
+  - Linux start times move with a wall-clock step: a process found to fit once is remembered by
+    pid and `start_ticks` (`procfs::Accepted`) and keeps fitting after NTP steps the clock, for a
+    session's record (`running::record_pid_state`, keyed by the record's path) and for a lost
+    terminal's Claude Code (`Processes::claude_alive`, keyed by the tab). Tests:
+    `a_process_that_fit_once_keeps_fitting_after_a_clock_step`,
+    `a_record_that_fit_its_process_keeps_fitting_after_a_clock_step`,
+    `a_lost_terminals_claude_code_that_fit_once_keeps_fitting_after_a_clock_step`. The bridge's
+    owner check (`bridge::process::owner_alive`) still compares start times as read.
+  - Unix file modes: folders the app makes are 0700 (`util::private_dir`, and the handover
+    folder), saved tabs, the window's file, handover marks and notes, and marks are written 0600
+    (`write_private`, `write_recovery_file`, `write_new_private`), also over an older 0644 file;
+    an app folder an earlier version made 0755 is made 0700 at start (`private_app_folder`).
+    Exports keep the umask. Test: `the_apps_folder_and_private_files_are_the_owners_alone`.
+  - A linked home folder: `Roots::from_home` resolves `$HOME` once when the folders are read
+    from the environment, so writes under `~/.claude` go to the folder it leads to; links below
+    the home are still refused. Test: `a_linked_home_folder_holds_claude_codes_and_the_apps_files`.
+- **Rollover note: steering a running workers job** (claude-workers, 2026-12-07; done 2026-12-09 on
+  `todo/minors`): the rollover note asks, for each workers job still running, to tell the next
+  session next to its job ID that it can fetch its result with `result` and steer it with
+  `message`, without describing the tool (`rollover::JOBS`).
+- **LINUX-PORT.md's self-update row** (from "Self-update on macOS and Linux"; done 2026-12-09 on
+  `todo/minors`): the table no longer says "updater off"; it names the AppImage's self-update
+  through the toolkit.
 
 - **MCP servers: changes and connection state** (from "MCP servers in Settings"; done 2026-12-07 on
   `chore/pieces-and-small`): Settings › Claude Code › Status has, per user or local server, "Load

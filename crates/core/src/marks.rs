@@ -1,7 +1,7 @@
 //! App-owned metadata. A damaged file is never replaced with empty defaults.
 
 use crate::transcript::{ItemId, RenameConfirmation};
-use crate::util::{io_refusal, json_bytes, lock_beside, write_atomic};
+use crate::util::{io_refusal, json_bytes, lock_beside, write_private};
 use crate::{Refusal, Roots};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -196,7 +196,7 @@ impl Marks {
 
     fn write_locked(&mut self, path: &Path) -> Result<(), Refusal> {
         let written = json_bytes(path, &self.data)?;
-        write_atomic(path, &written)?;
+        write_private(path, &written)?;
         self.original = Some(written);
         self.base = self.data.clone();
         Ok(())
