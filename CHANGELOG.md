@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Chat reads Claude Code 2.1.340's new screens.** Its questions and forms ("Ask · Colour", "Type something else", the new tab row and review), permission prompts, rewind list, blocked-call list and running shell card all read again, and the older layouts still do. Where 2.1.340 has no "Chat about this", the question card no longer offers it.
+
 ## 0.1.20 (2026-12-09)
 
 - **Claude Switch runs on Linux and macOS.** Linux: `claude-switch-x86_64.AppImage`, for x86-64 systems with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later), on Wayland or X11. It has a tray icon and desktop notices where the desktop offers them, and updates itself like the Windows build. macOS: a disk image (and a zip) for Apple silicon, macOS 11 or newer. It has a menu bar icon, About, Settings and Quit (Command+Q) in the app menu, Command keys, pasted pictures, the Claude Code login read from the Keychain, and self-update. On both, CLI sessions always open in tabs.

@@ -5,13 +5,16 @@
 # the snapshots of the first run before trusting them. Two model requests.
 #: args --permission-mode default
 #: seconds 30
-# The first wait is for the free-text row, "Type something." up to 2.1.336 and "Type something
-# else" in 2.1.340, which has no "Chat about this".
+# Every option gets a description and the drawings go in the preview field by name: 2.1.340
+# refuses an option without a description, and Haiku then put the drawings in the descriptions.
+# The first wait is for the question's footer: "Esc to cancel" ends it in every version, while its
+# rows changed in 2.1.340 ("Type something else" for "Type something.", no "Chat about this") and
+# a page whose options have previews had no free-text row before.
 start
-send Use the AskUserQuestion tool now (no other tools) with one question: header "Layout", question "Which layout do you prefer?", multiSelect false, and three options. Option "Boxed" with a preview of three lines that draws a small box around the word Map with the characters + - and |. Option "Tree" with a preview of three lines: cache/ then two indented lines 12/ and 13/. Option "Plain" with no preview.
+send Use the AskUserQuestion tool now (no other tools) with one question: header "Layout", question "Which layout do you prefer?", multiSelect false, and three options, each with a one-line description. Option "Boxed" with, in its preview field, three lines that draw a small box around the word Map with the characters + - and |. Option "Tree" with, in its preview field, three lines: cache/ then two indented lines 12/ and 13/. Option "Plain" with no preview field. Put the drawings only in the preview fields, never in the descriptions.
 sleep 800
 send \r
-wait Type something 90000
+wait Esc to cancel 90000
 sleep 1500
 snap asked
 tscopy asked_transcript

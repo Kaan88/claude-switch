@@ -1,6 +1,8 @@
+# Each `||` pair is the classic design (up to 2.1.339) and the one from 2.1.340 on: "Type something
+# else" for "Type something.", no "Chat about this", and a review naming each question by its header.
 [review]
 kind = review
-answers = Which size? = Small | Which speed? = Slow
+answers = Which size? = Small | Which speed? = Slow || Size = Small | Speed = Slow
 choices = Submit answers | Cancel
 highlight = Submit answers
 send = no

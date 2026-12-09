@@ -2,13 +2,14 @@
 # rule under "2. Cancel", which the review was not read over. One model request.
 #: args --permission-mode default --name=compat-review
 #: seconds 25
-# The first wait is for the free-text row, "Type something." up to 2.1.336 and "Type something
-# else" in 2.1.340, which has no "Chat about this".
+# The first wait is for the question's footer: "Esc to cancel" ends it in every version, while its
+# rows changed in 2.1.340 ("Type something else" for "Type something.", no "Chat about this") and
+# a page whose options have previews had no free-text row before.
 start
 send Use the AskUserQuestion tool now (no other tools) with two questions at once: header "Size" question "Which size?" options Small, Large; header "Speed" question "Which speed?" options Slow, Fast. multiSelect false.
 sleep 800
 send \r
-wait Type something 90000
+wait Esc to cancel 90000
 sleep 1500
 send \r
 sleep 1500

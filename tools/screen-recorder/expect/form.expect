@@ -1,14 +1,16 @@
+# Each `||` pair is the classic design (up to 2.1.339) and the one from 2.1.340 on: "Type something
+# else" for "Type something.", no "Chat about this", and a review naming each question by its header.
 [page1]
 kind = question
 title = Which fruits do you like?
-choices = [ ] Apple | [ ] Pear | [ ] Plum | [ ] Type something | Next | Chat about this
+choices = [ ] Apple | [ ] Pear | [ ] Plum | [ ] Type something | Next | Chat about this || [ ] Apple | [ ] Pear | [ ] Plum | [ ] Type something else | Next
 highlight = [ ] Apple
 send = no
 
 [page1_typed]
 kind = question
 title = Which fruits do you like?
-choices = [ ] Apple | [ ] Pear | [ ] Plum | [✔] kiwi | Next | Chat about this
+choices = [ ] Apple | [ ] Pear | [ ] Plum | [✔] kiwi | Next | Chat about this || [ ] Apple | [ ] Pear | [ ] Plum | [✔] kiwi | Next
 answer = kiwi
 
 [page1_next]
@@ -19,7 +21,7 @@ highlight = Next
 [page2]
 kind = question
 title = Which size?
-choices = Small | Large | Type something. | Chat about this
+choices = Small | Large | Type something. | Chat about this || Small | Large | Type something else
 highlight = Small
 
 [page2_typed]
@@ -29,7 +31,7 @@ answer = medium
 
 [review]
 kind = review
-answers = Which fruits do you like? = kiwi | Which size? = medium
+answers = Which fruits do you like? = kiwi | Which size? = medium || Fruits = kiwi | Size = medium
 choices = Submit answers | Cancel
 highlight = Submit answers
 send = no

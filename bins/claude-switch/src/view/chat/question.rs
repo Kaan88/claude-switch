@@ -488,6 +488,12 @@ pub(super) struct MenuShown {
 }
 
 impl MenuShown {
+    /// A question of Claude's the terminal shows without "Chat about this" (Claude Code 2.1.340
+    /// on), which the card then does not offer either.
+    pub(super) fn without_chat_about(&self) -> bool {
+        self.question && !self.choices.is_empty() && !self.choices.iter().any(|c| c.starts_with(screens::CHAT_ABOUT))
+    }
+
     /// It only shows information: no choices to pick.
     pub(super) fn panel(&self) -> bool {
         self.choices.is_empty()
@@ -644,6 +650,9 @@ pub(super) struct Card {
     /// The form's question the terminal shows (the number of questions for its review), read as
     /// before every key; `None` when the screen shows none of them.
     pub(super) form_shown: Option<usize>,
+    /// The terminal shows the question without "Chat about this" (Claude Code 2.1.340 on): the
+    /// card does not offer it either. False while the screen shows no question.
+    pub(super) no_chat_about: bool,
     /// The previews of the question's options, as the card shows them.
     pub(in crate::view::chat) previews: preview::State,
     /// The card stands in the composer's place: it waits for an answer, and nothing is sent
@@ -807,7 +816,7 @@ fn read(
     match subject {
         Subject::Question(question) => question_menu(screen, question, typing.is_some()),
         Subject::FormQuestion { questions, at } => {
-            form_question(screen, questions, *at).map(|shown| (shown.menu, shown.other, Some(shown.chat)))
+            form_question(screen, questions, *at).map(|shown| (shown.menu, shown.other, shown.chat))
         }
         Subject::Form(_) => None,
         Subject::Tool { needles, choices } => {
@@ -936,7 +945,8 @@ struct FormShown {
     /// previews, Claude Code 2.1.332).
     other: Option<usize>,
     submit: Option<usize>,
-    chat: usize,
+    /// "Chat about this", the last row; Claude Code 2.1.340 has none.
+    chat: Option<usize>,
     /// The options' boxes (multi-select only), in order.
     marks: Vec<bool>,
     /// The "Type something" row with its box, the rows it wraps onto joined.
@@ -946,7 +956,7 @@ struct FormShown {
 /// Question `at` of the form, only as its own screen: a menu footer; right above the entries,
 /// the tab row naming the form's questions in order, then this question's text and nothing
 /// else; every option in order (with its box for a multi-select), then "Type something", the
-/// multi-select's Submit or Next row, and "Chat about this".
+/// multi-select's Submit or Next row, and "Chat about this" (up to Claude Code 2.1.339).
 fn form_question(screen: &Screen, questions: &[Question], at: usize) -> Option<FormShown> {
     if crate::attention::screen_permission_prompt(screen) {
         return None;
@@ -957,13 +967,17 @@ fn form_question(screen: &Screen, questions: &[Question], at: usize) -> Option<F
     let mut menu = screens::menu(screen)?;
     let n = question.options.len();
     let multi = question.multi_select;
-    // A single choice whose options have previews has no "Type something" row: "Chat about this"
-    // follows the options.
-    let bare = !multi && menu.entries.len() == n + 1;
-    (menu.entries.len() == n + 2 || bare).then_some(())?;
+    // Up to Claude Code 2.1.339 "Chat about this" is the last entry; a single choice whose options
+    // have previews then has no "Type something" row, and "Chat about this" follows the options.
+    // From 2.1.340 there is no "Chat about this", and "Type something else" always follows.
+    let has_chat = menu.entries.last().is_some_and(|e| e.text.starts_with(screens::CHAT_ABOUT));
+    let bare = has_chat && !multi && menu.entries.len() == n + 1;
+    (menu.entries.len() == n + 1 + usize::from(has_chat) || bare).then_some(())?;
     let above = menu.above_box(FORM_ROWS);
     let (tabs, asks) = above.split_first()?;
     (screens::tab_bar(tabs) && squash(&asks.join(" ")) == squash(&question.question)).then_some(())?;
+    // Only the 2.1.340 tab row ("Ask Fruits ✔ Size Submit") goes without "Chat about this".
+    (has_chat || screens::ask_tab_row(tabs)).then_some(())?;
     let tabs = squash(tabs);
     let mut from = 0;
     for header in questions.iter().map(|q| squash(&q.header)).filter(|h| !h.is_empty()) {
@@ -981,26 +995,28 @@ fn form_question(screen: &Screen, questions: &[Question], at: usize) -> Option<F
         label_matches(label, &collapse(&option.label)).then_some(())?;
     }
     if bare {
-        (menu.entries[n].text == screens::CHAT_ABOUT).then_some(())?;
-        return Some(FormShown { menu, other: None, submit: None, chat: n, marks, typed: String::new() });
+        return Some(FormShown { menu, other: None, submit: None, chat: Some(n), marks, typed: String::new() });
     }
-    menu.entries[n + 1].text.starts_with(screens::CHAT_ABOUT).then_some(())?;
     let submit = if multi { Some(screens::submit_row(screen, &menu, n)?) } else { None };
     let other = &menu.entries[n];
-    let end = submit.as_ref().map_or(menu.entries[n + 1].row, |s| s.row);
+    let end = submit.as_ref().map_or_else(|| menu.entries.get(n + 1).map_or(menu.footer, |e| e.row), |s| s.row);
     let typed = collapse(&format!("{} {}", other.text, screens::rows_between(&menu, other.row + 1, end)));
     let fits = if multi { screens::checkbox(&typed).is_some() } else { !typed.starts_with('[') };
     fits.then_some(())?;
     if let Some(submit) = submit {
         menu.entries.insert(n + 1, submit);
     }
-    let chat = menu.entries.len() - 1;
+    let chat = has_chat.then(|| menu.entries.len() - 1);
     Some(FormShown { menu, other: Some(n), submit: multi.then_some(n + 1), chat, marks, typed })
 }
 
 /// The "Type something" row as it opens, holding no text.
 fn pristine(multi: bool, row: &str) -> bool {
-    if multi { row == screens::OTHER_BOX } else { row == format!("{}.", screens::OTHER) }
+    if multi {
+        row == screens::OTHER_BOX || row == screens::OTHER_BOX_ELSE
+    } else {
+        row == format!("{}.", screens::OTHER) || row == screens::OTHER_ELSE
+    }
 }
 
 /// The "Type something" row shows `text`: in its ticked box (multi-select), or in place of the
@@ -1171,7 +1187,10 @@ fn review_next(
 ) -> Result<(Vec<u8>, Expect, &'static str), &'static str> {
     let same = review.answers.len() == run.questions.len()
         && review.answers.iter().zip(run.questions.iter().zip(&run.answers)).all(|((q, a), (question, answer))| {
-            squash(q) == squash(&question.question) && squash(a) == squash(&answer_line(question, answer))
+            // Claude Code 2.1.340 names each question by its header.
+            (squash(q) == squash(&question.question)
+                || !question.header.is_empty() && squash(q) == squash(&question.header))
+                && squash(a) == squash(&answer_line(question, answer))
         });
     if !same {
         return Err(REVIEW_DIFFERS);
@@ -1481,6 +1500,16 @@ impl Chat {
             _ => None,
         };
         changed |= std::mem::replace(&mut self.question.form_shown, form_shown) != form_shown;
+        let no_chat_about = match pending.as_ref().map(|p| p.kind) {
+            Some(Kind::Question(Some(questions))) if form(questions) => form_shown
+                .and_then(|at| form_question(screen, questions, at))
+                .is_some_and(|shown| shown.chat.is_none() && shown.other.is_some()),
+            Some(Kind::Question(Some([question]))) => {
+                question_menu(screen, question, true).is_some_and(|(_, other, chat)| chat.is_none() && other.is_some())
+            }
+            _ => false,
+        };
+        changed |= std::mem::replace(&mut self.question.no_chat_about, no_chat_about) != no_chat_about;
         // A rewind that stopped and left its screen open keeps its card (its reason and that the
         // screen is still open) while that screen shows, and goes once it is gone.
         let rewind_screen = screens::rewind_list(screen).is_some() || screens::rewind_actions(screen).is_some();

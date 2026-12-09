@@ -1,7 +1,9 @@
+# Each `||` pair is the classic design (up to 2.1.339) and the one from 2.1.340 on: "Type something
+# else" for "Type something.", no "Chat about this", and a review naming each question by its header.
 [asked]
 kind = question
 title = Which colour do you prefer?
-choices = Red (warm) | Green (calm) | Blue (cool) | Type something. | Chat about this
+choices = Red (warm) | Green (calm) | Blue (cool) | Type something. | Chat about this || Red (warm) | Green (calm) | Blue (cool) | Type something else
 highlight = Red (warm)
 esc = yes
 send = no
@@ -10,12 +12,12 @@ attention = no
 [other]
 kind = question
 title = Which colour do you prefer?
-highlight = Type something.
+highlight = Type something. || Type something else
 
 [typed]
 kind = question
 title = Which colour do you prefer?
-choices = Red (warm) | Green (calm) | Blue (cool) | my own answer | Chat about this
+choices = Red (warm) | Green (calm) | Blue (cool) | my own answer | Chat about this || Red (warm) | Green (calm) | Blue (cool) | my own answer
 answer = my own answer
 
 [answered]

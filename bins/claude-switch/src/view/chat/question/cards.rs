@@ -571,7 +571,10 @@ fn question(chat: &Chat, questions: Option<&[Question]>, width: f32, scale: f32)
         right.push(("Esc to skip", Hit::Escape));
     }
     parts.push(if can_answer {
-        Part::Foot { left: vec![("Chat about this", Hit::ChatAbout)], text: "", right }
+        // Only while the terminal offers it: Claude Code 2.1.340 has no "Chat about this".
+        let chat_about = !card.no_chat_about && !card.menu.as_ref().is_some_and(super::MenuShown::without_chat_about);
+        let left = if chat_about { vec![("Chat about this", Hit::ChatAbout)] } else { Vec::new() };
+        Part::Foot { left, text: "", right }
     } else {
         Part::Foot { left: Vec::new(), text: TERMINAL_ONLY, right }
     });

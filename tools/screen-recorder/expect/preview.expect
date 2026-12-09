@@ -1,11 +1,14 @@
 # Recorded from Claude Code 2.1.332 (Haiku) on 2026-11-28. `side` says whether the preview box
 # was found beside the choices; every other screen key is read without it, as Chat reads the
 # question. With previews there is no "Type something" row, and "Chat about this" has no number.
+# From 2.1.340 on (the `||` alternatives) "Type something else" follows the options and there is no
+# "Chat about this"; whether a preview box still shows is to be recorded (the first 2.1.340 run had
+# Haiku put the drawings in the descriptions, which the script now forbids).
 
 [asked]
 kind = question
 title = Which layout do you prefer?
-choices = Boxed | Tree | Plain | Chat about this
+choices = Boxed | Tree | Plain | Chat about this || Boxed | Tree | Plain | Type something else
 highlight = Boxed
 side = yes
 esc = yes
@@ -32,7 +35,7 @@ side = yes
 # Recorded 2026-11-28: one Down below the last option highlights "Chat about this", and the
 # last option keeps its own mark in the same colours; the mark on "Chat about this" wins.
 kind = question
-highlight = Chat about this
+highlight = Chat about this || Type something else
 
 [back]
 kind = question

@@ -61,7 +61,14 @@ pub(in crate::view::chat) fn menu_footer(line: &str) -> bool {
             && (text.contains("navigate") || text.contains("select") || text.contains("choose"))
 }
 /// The free-text row after an `AskUserQuestion`'s options.
+/// From Claude Code 2.1.340 on it reads "Type something else"; this prefix matches both.
 pub(super) const OTHER: &str = "Type something";
+/// The single question's free-text row from Claude Code 2.1.340 on, holding no text.
+pub(super) const OTHER_ELSE: &str = "Type something else";
+/// A single question's header row from Claude Code 2.1.340 on ("Ask · Colour"), and the word a
+/// form's tab row starts with.
+const ASK_HEADER: &str = "Ask · ";
+const ASK: &str = "Ask";
 /// The row that leaves an `AskUserQuestion` to talk about it.
 pub(super) const CHAT_ABOUT: &str = "Chat about this";
 /// How a permission prompt asks (the row above its first choice).
@@ -718,6 +725,9 @@ pub(super) struct FormTabs {
 fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
     let raw = screen.row_text(row);
     let raw = raw.trim_end();
+    if let Some(questions) = ask_tabs(raw.trim_start()) {
+        return Some(ask_form_tabs(screen, row, raw, questions));
+    }
     let inside = raw.strip_prefix("←  ")?.strip_suffix("  →")?;
     let tabs: Vec<_> = inside.split("  ").collect();
     let (submit, questions) = tabs.split_last()?;
@@ -749,6 +759,33 @@ fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
     Some(FormTabs { questions, current, answers: Vec::new() })
 }
 
+/// The 2.1.340 tab row's tabs, with the current one where exactly one tab is in reverse video
+/// (Submit after the questions).
+fn ask_form_tabs(screen: &Screen, row: usize, raw: &str, questions: Vec<(String, bool)>) -> FormTabs {
+    let chars: Vec<char> = raw.chars().collect();
+    let normal = screen.cell(row, 0);
+    let cells: Vec<_> = screen
+        .line(row)
+        .map(|line| line.cells().iter().filter(|c| !c.is_spacer()).cloned().collect())
+        .unwrap_or_default();
+    let marked =
+        |at: usize| cells.get(at).is_some_and(|c| c.bg != normal.bg || c.attrs.contains(mdshared_term::Attrs::INVERSE));
+    let labels = questions.iter().map(|q| q.0.as_str()).chain(["Submit"]);
+    // Each label is found after the one before it, past the leading "Ask".
+    let mut from = ASK.len();
+    let mut selected = Vec::new();
+    for (i, label) in labels.enumerate() {
+        let want: Vec<char> = label.chars().collect();
+        let Some(at) = (from..chars.len()).find(|&at| chars[at..].starts_with(&want)) else { break };
+        if marked(at) {
+            selected.push(i);
+        }
+        from = at + want.len();
+    }
+    let current = if let [at] = selected.as_slice() { Some(*at) } else { None };
+    FormTabs { questions, current, answers: Vec::new() }
+}
+
 /// The form header immediately under a rule, above this menu's entries. Search up to the
 /// footer so a cut-off choice list still gets a question notice rather than a permission notice.
 fn form_header(screen: &Screen, footer: usize) -> Option<(usize, FormTabs)> {
@@ -766,7 +803,7 @@ fn form_header(screen: &Screen, footer: usize) -> Option<(usize, FormTabs)> {
 fn form_page_waits(screen: &Screen) -> bool {
     live_footer(screen).is_some_and(|footer| {
         let hint = screen.row_text(footer).to_ascii_lowercase();
-        hint.contains("enter to select") && form_header(screen, footer).is_some()
+        (hint.contains("enter to select") || ask_footer(&hint)) && form_header(screen, footer).is_some()
     })
 }
 
@@ -775,19 +812,53 @@ pub(in crate::view::chat) fn form_waits(screen: &Screen) -> bool {
     !screen.modes().alt_screen && (form_page_waits(screen) || review(screen).is_some())
 }
 
-/// A question's header without its box.
+/// A question's header without its box, or after "Ask · " (Claude Code 2.1.340).
 fn header_text(first: &str) -> String {
     ["☐ ", "☒ ", "[ ] ", "[×] ", "[x] "]
         .iter()
         .find_map(|b| first.strip_prefix(b))
+        .or_else(|| ask_header(first))
         .map(|rest| rest.trim().to_owned())
         .unwrap_or_default()
 }
 
-/// The first row of a question Claude asks: its header with a box (" ☐ Colour"), or a form's row
-/// of tabs. Boxes are drawn `[ ]` and `[×]` where Claude Code draws without Unicode.
+/// The first row of a question Claude asks: its header with a box (" ☐ Colour") or after "Ask · "
+/// (2.1.340), or a form's row of tabs. Boxes are drawn `[ ]` and `[×]` where Claude Code draws
+/// without Unicode.
 fn question_tabs(text: &str) -> bool {
-    tab_bar(text) || ["☐ ", "☒ ", "[ ] ", "[×] ", "[x] "].iter().any(|b| text.starts_with(b))
+    tab_bar(text)
+        || ask_header(text).is_some()
+        || ["☐ ", "☒ ", "[ ] ", "[×] ", "[x] "].iter().any(|b| text.starts_with(b))
+}
+
+/// A single question's header row from Claude Code 2.1.340 on: "Ask · Colour".
+fn ask_header(text: &str) -> Option<&str> {
+    text.strip_prefix(ASK_HEADER).filter(|rest| !rest.trim().is_empty())
+}
+
+/// A form's row of tabs from Claude Code 2.1.340 on: "Ask  Fruits ✔   Size   Submit", each
+/// question's header with a tick once answered, then Submit; no arrows and no boxes. The current
+/// tab is drawn in reverse video. The headers and whether each is answered.
+pub(super) fn ask_tabs(text: &str) -> Option<Vec<(String, bool)>> {
+    let rest = text.strip_prefix(ASK)?;
+    rest.starts_with("  ").then_some(())?;
+    let tabs: Vec<&str> = rest.split("  ").map(str::trim).filter(|tab| !tab.is_empty()).collect();
+    let (submit, questions) = tabs.split_last()?;
+    (*submit == "Submit" && (1..=4).contains(&questions.len())).then_some(())?;
+    questions
+        .iter()
+        .map(|tab| {
+            let ticked = tab.strip_suffix(" ✔").or_else(|| tab.strip_suffix(" √"));
+            let label = ticked.unwrap_or(tab).trim();
+            (!label.is_empty() && !label.contains('·')).then(|| (label.to_owned(), ticked.is_some()))
+        })
+        .collect()
+}
+
+/// A footer under a question from Claude Code 2.1.340 on: "↑/↓ to navigate · … · Esc to cancel".
+fn ask_footer(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    text.starts_with("↑/↓ to navigate") && text.ends_with("esc to cancel")
 }
 
 /// The numbered menu with the rows the arrow keys also stop on: a multi-select question's
@@ -807,20 +878,17 @@ pub(super) fn walk_menu(screen: &Screen) -> Option<Menu> {
 /// The review of a form's answers as a menu of its two entries. It has no footer; it is known by
 /// its own rows (`review`).
 fn review_panel(screen: &Screen) -> Option<Panel> {
-    let review = review(screen)?;
+    let ReviewShown { review, bar, first, footer } = review_rows(screen)?;
     let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
-    let last = review_last(&rows)?;
-    let entries = (last - 1..=last)
+    let entries = (first..first + 2)
         .map(|row| Entry { row, highlighted: rows[row].0, text: numbered(&rows[row].1).map_or("", |n| n.1).to_owned() })
         .collect();
-    let anchor = (0..last).rev().find(|&row| rows[row].1 == REVIEW)?;
-    let bar = (0..anchor).rev().find(|&row| !rows[row].1.is_empty())?;
     let mut form = form_tabs(screen, bar)?;
     (form.questions.len() == review.answers.len()).then_some(())?;
     form.current = Some(form.questions.len());
     form.answers = review.answers.clone();
     let answers: Vec<String> = review.answers.iter().map(|(q, a)| format!("{q} → {a}")).collect();
-    let menu = Menu { entries, lines: rows.into_iter().map(|(_, text)| text).collect(), footer: last + 1 };
+    let menu = Menu { entries, lines: rows.into_iter().map(|(_, text)| text).collect(), footer };
     Some(Panel {
         title: format!("{REVIEW}: {}", answers.join("; ")),
         menu: Some(menu),
@@ -951,9 +1019,15 @@ fn form_panel(screen: &Screen) -> Option<Panel> {
     let menu = walk_menu(screen)?;
     let (bar, mut tabs) = form_header(screen, menu.footer)?;
     let first = menu.entries.first()?.row;
-    let (chat, choices) = menu.entries.split_last()?;
-    (bar < first && chat.text == CHAT_ABOUT && choices.len() >= 2).then_some(())?;
-    select_footer(&menu.lines, menu.footer)?;
+    // Up to Claude Code 2.1.339 "Chat about this" is last; 2.1.340, known by its tab row, has none.
+    let chat = menu.entries.last()?.text == CHAT_ABOUT;
+    (chat || ask_tab_row(&menu.lines[bar])).then_some(())?;
+    let choices = menu.entries.len() - usize::from(chat);
+    (bar < first && choices >= 2).then_some(())?;
+    select_footer(&menu.lines, menu.footer)
+        .is_some()
+        .then_some(())
+        .or_else(|| ask_footer(&menu.lines[menu.footer]).then_some(()))?;
     let text = &menu.lines[bar + 1..first];
     (!text.iter().any(|row| rule(row))).then_some(())?;
     let title = collapse(&text.join(" "));
@@ -994,9 +1068,8 @@ pub(in crate::view::chat) fn context_boundary(screen: &Screen) -> Option<usize> 
         solid_rule(text) && text.chars().count() >= screen.cols()
             || crate::view::chat::submission::screen::named_rule(text)
     };
-    if review(screen).is_some() {
-        let anchor = (0..screen.rows()).rev().find(|&row| clean(&screen.row_text(row)).1 == REVIEW)?;
-        return Some(form_header(screen, anchor)?.0 - 1);
+    if let Some(shown) = review_rows(screen) {
+        return Some(form_header(screen, shown.first)?.0 - 1);
     }
     let footer = live_footer(screen)?;
     if let Some((row, _)) = form_header(screen, footer) {
@@ -2030,6 +2103,8 @@ pub(in crate::view::chat) fn usage_bar(row: &str) -> Option<(u8, &str)> {
 pub(super) const SUBMIT_ROWS: [&str; 2] = ["Submit", "Next"];
 /// The free-text row of a multi-select question while it holds no text.
 pub(super) const OTHER_BOX: &str = "[ ] Type something";
+/// The same from Claude Code 2.1.340 on.
+pub(super) const OTHER_BOX_ELSE: &str = "[ ] Type something else";
 /// The heading of the step after a form's last question.
 pub(super) const REVIEW: &str = "Review your answers";
 const REVIEW_ENTRIES: [&str; 2] = ["Submit answers", "Cancel"];
@@ -2042,8 +2117,15 @@ pub(super) fn checkbox(text: &str) -> Option<(bool, &str)> {
 }
 
 /// The row of question tabs over a form: "←  ☐ Size  ☐ Speed  ✔ Submit  →".
+/// From Claude Code 2.1.340 on, "Ask Fruits ✔ Size Submit" as `clean` leaves it (its tabs are
+/// told apart only on the raw row: `ask_tabs`).
 pub(super) fn tab_bar(text: &str) -> bool {
-    text.starts_with('←') && text.ends_with('→')
+    text.starts_with('←') && text.ends_with('→') || ask_tab_row(text)
+}
+
+/// The 2.1.340 tab row as `clean` leaves it.
+pub(super) fn ask_tab_row(text: &str) -> bool {
+    text.strip_prefix("Ask ").is_some_and(|rest| rest.ends_with(" Submit") && !rest.starts_with('·'))
 }
 
 /// A multi-select question's Submit or Next row, drawn without a number between entry `other`
@@ -2085,6 +2167,64 @@ fn review_last(rows: &[(bool, String)]) -> Option<usize> {
 }
 
 pub(super) fn review(screen: &Screen) -> Option<Review> {
+    review_rows(screen).map(|shown| shown.review)
+}
+
+/// A review as the screen shows it: the review, its tab row, its two entries' rows and the row
+/// under them (the footer, or the row after the last one drawn).
+struct ReviewShown {
+    review: Review,
+    bar: usize,
+    first: usize,
+    footer: usize,
+}
+
+fn review_rows(screen: &Screen) -> Option<ReviewShown> {
+    classic_review(screen).or_else(|| ask_review(screen))
+}
+
+/// The review from Claude Code 2.1.340 on: the tab row with Submit current, a "Header:  answer"
+/// row per question (the answer may wrap onto the rows under it), "1. Submit answers" and "2.
+/// Cancel", then the question footer. The answers are paired with the questions' headers.
+fn ask_review(screen: &Screen) -> Option<ReviewShown> {
+    let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
+    let texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
+    let footer = footer_row(screen, &texts)?;
+    ask_footer(&texts[footer]).then_some(())?;
+    // A blank row comes between "Cancel" and the footer.
+    let last = (0..footer).rev().find(|&row| !texts[row].is_empty())?;
+    let first = last.checked_sub(1)?;
+    let entry = |at: usize, n: usize| numbered(&rows[at].1) == Some((n + 1, REVIEW_ENTRIES[n]));
+    (entry(first, 0) && entry(last, 1)).then_some(())?;
+    let raw = |row: usize| screen.row_text(row).trim().to_owned();
+    let bar = (first.saturating_sub(MENU_ROWS)..first).rev().find(|&row| ask_tabs(&raw(row)).is_some())?;
+    let headers = ask_tabs(&raw(bar))?;
+    let mut answers: Vec<(String, String)> = Vec::new();
+    for (highlighted, text) in &rows[bar + 1..first] {
+        if *highlighted {
+            return None;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let next = headers.get(answers.len()).and_then(|(header, _)| text.strip_prefix(&format!("{header}:")));
+        match next {
+            Some(answer) if answer.is_empty() || answer.starts_with(' ') => {
+                answers.push((headers[answers.len()].0.clone(), answer.trim().to_owned()));
+            }
+            _ => answers.last_mut()?.1.push_str(&format!(" {text}")),
+        }
+    }
+    (answers.len() == headers.len() && answers.iter().all(|(_, answer)| !answer.is_empty())).then_some(())?;
+    let highlight = match (rows[first].0, rows[last].0) {
+        (true, false) => Some(0),
+        (false, true) => Some(1),
+        _ => None,
+    };
+    Some(ReviewShown { review: Review { answers, highlight }, bar, first, footer })
+}
+
+fn classic_review(screen: &Screen) -> Option<ReviewShown> {
     let rows: Vec<(bool, String)> = (0..screen.rows()).map(|row| clean(&screen.row_text(row))).collect();
     let last = review_last(&rows)?;
     let first = last.checked_sub(1)?;
@@ -2121,7 +2261,8 @@ pub(super) fn review(screen: &Screen) -> Option<Review> {
         (false, true) => Some(1),
         _ => None,
     };
-    Some(Review { answers, highlight })
+    let bar = (0..anchor).rev().find(|&row| !rows[row].1.is_empty())?;
+    Some(ReviewShown { review: Review { answers, highlight }, bar, first, footer: last + 1 })
 }
 
 /// The row under a question's preview box about notes (Claude Code 2.1.332).

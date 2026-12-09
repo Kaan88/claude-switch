@@ -128,6 +128,17 @@ pub(in crate::view::chat) const PREVIEW_FORM: &str = include_str!("../fixtures/p
 pub(in crate::view::chat) const PREVIEW_FORM_TREE: &str = include_str!("../fixtures/preview_form_tree.ansi");
 pub(in crate::view::chat) const PREVIEW_FORM_EXTRAS: &str = include_str!("../fixtures/preview_form_extras.ansi");
 pub(in crate::view::chat) const PREVIEW_FORM_REVIEW: &str = include_str!("../fixtures/preview_form_review.ansi");
+/// Recorded from Claude Code 2.1.340 (Haiku) on 2026-12-09 by the `question` and `form` scripts: a
+/// question under "Ask · Colour" with "Type something else" and no "Chat about this", and a form
+/// whose tab row reads "Ask  Fruits ✔   Size   Submit" (the current tab in reverse video) and whose
+/// review pairs each header with its answer above a footer.
+pub(in crate::view::chat) const ASK340: &str = include_str!("../fixtures/ask340_asked.ansi");
+pub(in crate::view::chat) const ASK340_TYPED: &str = include_str!("../fixtures/ask340_typed.ansi");
+pub(in crate::view::chat) const ASK340_FORM: &str = include_str!("../fixtures/ask340_form_page1.ansi");
+pub(in crate::view::chat) const ASK340_FORM_TYPED: &str = include_str!("../fixtures/ask340_form_page1_typed.ansi");
+pub(in crate::view::chat) const ASK340_FORM_NEXT: &str = include_str!("../fixtures/ask340_form_page1_next.ansi");
+pub(in crate::view::chat) const ASK340_FORM_SECOND: &str = include_str!("../fixtures/ask340_form_page2.ansi");
+pub(in crate::view::chat) const ASK340_FORM_REVIEW: &str = include_str!("../fixtures/ask340_form_review.ansi");
 pub(in crate::view::chat) const REWIND_CLOSED: &str = include_str!("../fixtures/rewind_closed.txt");
 pub(in crate::view::chat) const REWIND_ACTIONS_CODE: &str = include_str!("../fixtures/rewind_actions_code.txt");
 pub(in crate::view::chat) const REWIND_ACTIONS_CODE_DOWN: &str =

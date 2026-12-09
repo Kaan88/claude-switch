@@ -1,0 +1,44 @@
+cursor 21 99
+@size 100 40
+@wrapped 7 8
+@modes paste
+[0;38;2;215;119;87m ▐[0;38;2;215;119;87;48;2;0;0;0m▛███▛█[0m   [0;1mClaude[0m [0;1mCode[0m [0;38;2;153;153;153mv2.1.340[0m
+[0;38;2;215;119;87m▝▜[0;38;2;215;119;87;48;2;0;0;0m█████[0;38;2;215;119;87m█▀[0m  [0;38;2;153;153;153mHaiku[0m [0;38;2;153;153;153m5.5[0m [0;38;2;153;153;153m·[0m [0;38;2;153;153;153mClaude[0m [0;38;2;153;153;153mAPI[0m
+[0;38;2;215;119;87m ▝▝[0m   [0;38;2;215;119;87m▝▝[0m   [0;38;2;153;153;153m~\AppData\Local\Temp\cs-compat\work[0m
+
+  Fable 5.2 is here for your longest and toughest coding tasks. It draws down usage faster than Opus
+  5.5. Switch with [0;38;2;177;185;249m/model[0m.
+
+[0;38;2;153;153;153;48;2;55;55;55m❯ [0;38;2;255;255;255;48;2;55;55;55mUse the AskUserQuestion tool now (no other tools) with two questions at once: first header        [0m
+[0;48;2;55;55;55m  [0;38;2;255;255;255;48;2;55;55;55m"Fruits", question "Which fruits do you like?", options Apple, Pear, Plum, multiSelect true;      [0m
+[0;48;2;55;55;55m  [0;38;2;255;255;255;48;2;55;55;55msecond header "Size", question "Which size?", options Small, Large, multiSelect false.            [0m
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  [0;1mAsk[0m  Fruits ✔   Size ✔  [0;1;7m Submit [0m
+
+  [0;1mFruits:[0m  kiwi
+  [0;1mSize:[0m    medium
+
+  [0;38;2;177;185;249m❯[0m [0;38;2;153;153;153m1. [0;38;2;177;185;249mSubmit answers[0m
+    [0;38;2;153;153;153m2. [0mCancel
+
+  [0;38;2;153;153;153m↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

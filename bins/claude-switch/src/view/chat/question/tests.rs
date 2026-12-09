@@ -1674,7 +1674,10 @@ fn recorded_form_screens_lead_to_the_expected_keys() {
     };
 
     let shown = form_question(&screen(FORM_MULTI), &qs, 0).expect("the first question");
-    assert_eq!((shown.other, shown.submit, shown.chat, shown.marks.as_slice()), (Some(3), Some(4), 5, &[false; 3][..]));
+    assert_eq!(
+        (shown.other, shown.submit, shown.chat, shown.marks.as_slice()),
+        (Some(3), Some(4), Some(5), &[false; 3][..])
+    );
     assert!(form_question(&screen(FORM_MULTI), &qs, 1).is_none());
     assert!(form_question(&screen(FORM_SECOND), &qs, 0).is_none(), "the second question shows");
     assert!(form_question(&screen(FORM_SECOND), &qs, 1).is_some());
@@ -2904,7 +2907,7 @@ fn a_form_with_previews_is_driven_over_the_recorded_pages_and_review() {
     let qs = preview_form();
     let first = recorded(PREVIEW_FORM);
     let shown = form_question(&first, &qs, 0).expect("the first page, without its box");
-    assert_eq!((shown.other, shown.chat, shown.menu.highlight()), (None, 2, Some(0)));
+    assert_eq!((shown.other, shown.chat, shown.menu.highlight()), (None, Some(2), Some(0)));
     assert!(form_question(&first, &qs, 1).is_none());
     let tree = recorded(PREVIEW_FORM_TREE);
     assert_eq!(form_question(&tree, &qs, 0).and_then(|s| s.menu.highlight()), Some(1));
@@ -3380,4 +3383,119 @@ fn a_kept_height_goes_with_another_call_and_with_no_question() {
     assert_eq!(super::kept_height(&mut kept, None, 150.0), 150.0, "answered: no question");
     assert_eq!(kept, None);
     assert_eq!(super::kept_height(&mut kept, key, 120.0), 120.0, "the old call is not remembered");
+}
+
+#[test]
+fn claude_code_2_1_340s_question_form_and_review_are_read_and_driven() {
+    use screens::recorded::{
+        ASK340, ASK340_FORM, ASK340_FORM_NEXT, ASK340_FORM_REVIEW, ASK340_FORM_SECOND, ASK340_FORM_TYPED, ASK340_TYPED,
+        recorded,
+    };
+    // One question: "Ask · Colour" over it, "Type something else" after the options, no "Chat
+    // about this".
+    let option = |label: &str| QuestionOption { label: label.into(), ..Default::default() };
+    let colour = Question {
+        header: "Colour".into(),
+        question: "Which colour do you prefer?".into(),
+        options: vec![option("Red (warm)"), option("Green (calm)"), option("Blue (cool)")],
+        multi_select: false,
+    };
+    let asked = recorded(ASK340);
+    let (menu, other, chat) = question_menu(&asked, &colour, false).expect("the question");
+    assert_eq!((menu.highlight(), other, chat), (Some(0), Some(3), None));
+    assert!(pristine(false, &menu.entries[3].text));
+    let panel = screens::panel(&asked).expect("a panel");
+    assert!(panel.question && panel.form.is_none());
+    assert_eq!((panel.header.as_str(), panel.title.as_str()), ("Colour", "Which colour do you prefer?"));
+    let (menu, other, _) = question_menu(&recorded(ASK340_TYPED), &colour, true).expect("the typed question");
+    assert_eq!((menu.highlight(), other), (Some(3), Some(3)));
+    assert!(typed_shows(false, &menu.entries[3].text, "my own answer"));
+
+    // A form: its tab row names the questions, the current one in reverse video.
+    let qs = vec![fruits(), size()];
+    let first = recorded(ASK340_FORM);
+    let form = screens::panel(&first).and_then(|p| p.form).expect("the form's first page");
+    assert_eq!((form.questions, form.current), (vec![("Fruits".into(), false), ("Size".into(), false)], Some(0)));
+    let shown = form_question(&first, &qs, 0).expect("the first question");
+    assert_eq!(
+        (shown.other, shown.submit, shown.chat, shown.marks.as_slice()),
+        (Some(3), Some(4), None, &[false; 3][..])
+    );
+    assert!(form_question(&first, &qs, 1).is_none());
+    let second = recorded(ASK340_FORM_SECOND);
+    let form = screens::panel(&second).and_then(|p| p.form).expect("the form's second page");
+    assert_eq!((form.questions, form.current), (vec![("Fruits".into(), true), ("Size".into(), false)], Some(1)));
+
+    // "kiwi" typed for the first, "medium" for the second, as recorded.
+    let answers = vec![
+        Answer { picks: vec![], text: Some("kiwi".into()) },
+        Answer { picks: vec![], text: Some("medium".into()) },
+    ];
+    let run = |expect: Expect| FormRun { questions: qs.clone(), answers: answers.clone(), expect, why: "" };
+    let next = |expect: Expect, screen: &Screen| form_next(&run(expect), screen).map(|(key, expect, _)| (key, expect));
+    let blank = "[ ] Type something else".to_owned();
+    let shows =
+        |cursor: usize, other: &str| Expect::Shows { at: 0, cursor, marks: vec![false; 3], other: other.into() };
+    assert_eq!(next(Expect::Opened(0), &first), Ok((down(3), shows(3, &blank))));
+    let typed = Expect::Typed { at: 0, cursor: 3, marks: vec![false; 3], text: "kiwi".into() };
+    assert_eq!(next(typed, &recorded(ASK340_FORM_TYPED)), Ok((down(1), shows(4, "[✔] kiwi"))));
+    assert_eq!(next(shows(4, "[✔] kiwi"), &recorded(ASK340_FORM_NEXT)), Ok((b"\r".to_vec(), Expect::Opened(1))));
+    let other = Expect::Shows { at: 1, cursor: 2, marks: vec![], other: "Type something else".into() };
+    assert_eq!(next(Expect::Opened(1), &second), Ok((down(2), other)));
+
+    // The review pairs each header with its answer, above a footer.
+    let review = recorded(ASK340_FORM_REVIEW);
+    let read = screens::review(&review).expect("the review");
+    assert_eq!(read.answers, [("Fruits".into(), "kiwi".into()), ("Size".into(), "medium".into())]);
+    assert_eq!(read.highlight, Some(0));
+    let form = screens::panel(&review).and_then(|p| p.form).expect("the review's form");
+    assert_eq!(form.current, Some(2));
+    assert_eq!(screens::context_boundary(&review), Some(11), "the rule over the tab row");
+    assert_eq!(next(Expect::Review(None), &review), Ok((b"\r".to_vec(), Expect::Submitted)));
+    let wrong = FormRun {
+        questions: qs.clone(),
+        answers: vec![answers[0].clone(), Answer { picks: vec![0], text: None }],
+        expect: Expect::Review(None),
+        why: "",
+    };
+    assert_eq!(form_next(&wrong, &review).map(|n| n.1), Err(REVIEW_DIFFERS));
+}
+
+#[test]
+fn claude_code_2_1_340s_tab_row_is_told_apart_from_a_header_and_from_text() {
+    assert_eq!(
+        screens::ask_tabs("Ask  Fruits ✔   Size   Submit"),
+        Some(vec![("Fruits".into(), true), ("Size".into(), false)])
+    );
+    assert_eq!(screens::ask_tabs("Ask  Size √   Speed √  Submit").map(|t| t.len()), Some(2));
+    assert!(screens::ask_tabs("Ask · Colour").is_none());
+    assert!(screens::ask_tabs("Ask  Submit").is_none(), "no question");
+    assert!(screens::ask_tabs("Ask him to Submit").is_none(), "one space: prose");
+    assert!(screens::tab_bar("Ask Fruits ✔ Size Submit"));
+    assert!(!screens::tab_bar("Ask · Colour"));
+}
+
+#[test]
+fn the_card_offers_chat_about_this_only_while_the_terminal_does() {
+    use screens::recorded::{ASK_SINGLE, ASK340, recorded};
+    let option = |label: &str| QuestionOption { label: label.into(), ..Default::default() };
+    let colour = Question {
+        header: "Colour".into(),
+        question: "Which colour do you prefer?".into(),
+        options: vec![option("Red (warm)"), option("Green (calm)"), option("Blue (cool)")],
+        multi_select: false,
+    };
+    let offered = |fixture: &str| {
+        let mut f = Fixture::new(vec![colour.clone()]);
+        f.tab().term.screen = recorded(fixture);
+        let tab = f.tab();
+        let pane = tab.pane.as_mut().unwrap();
+        pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
+        let parts = cards::parts(&pane.chat, &pane.model, 640.0).expect("the question's card");
+        parts
+            .iter()
+            .any(|p| matches!(p, cards::Part::Foot { left, .. } if left.iter().any(|(_, hit)| *hit == Hit::ChatAbout)))
+    };
+    assert!(offered(ASK_SINGLE), "up to Claude Code 2.1.339");
+    assert!(!offered(ASK340), "2.1.340 has no such row");
 }
