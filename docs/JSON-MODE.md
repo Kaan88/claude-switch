@@ -610,7 +610,9 @@ save (a list remembered from another address never counts). The compatibility wo
 terminal screens, protocol names and JSON recording replays all pass in a full run.
 
 If the version is unknown or withdrawn, Switch returns queued text to the composer, closes the
-stream and explains how to reopen the session in terminal mode.
+stream and explains how to reopen the session in terminal mode. With "Keep the installed version"
+(Settings › Claude Code › Updates, DESIGN.md "Keeping the installed version") nothing is refused
+but a version not reported at all: an unchecked or withdrawn version runs, and is said once.
 
 Besides the gate above (in the app's `cc_update.rs`), `caps.rs` holds the version-dependent code: the flag list (`flags_for`), and which optional
 feature needs which capability of the latest `system/init` (`interrupt_send_now_v1` for Send now,

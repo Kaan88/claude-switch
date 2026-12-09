@@ -134,6 +134,9 @@ pub struct Remembered {
     pub not_native: Option<String>,
     /// The program whose version could not be read ([`Stamp::key`]), once it was said.
     pub unreadable: Option<String>,
+    /// With "Keep the installed version": the versions the check had not passed, once each was
+    /// said (that Switch's screens were not checked against it).
+    pub unchecked_said: Vec<Version>,
 }
 
 impl Remembered {
@@ -142,10 +145,13 @@ impl Remembered {
         let v: Value = serde_json::from_slice(&bytes).ok()?;
         let passed =
             v["passed"].as_array()?.iter().filter_map(|s| Version::parse(s.as_str()?).ok()).collect::<Vec<_>>();
-        let withdrawn = v["withdrawn"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|s| Version::parse(s.as_str()?).ok()).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let versions = |key: &str| {
+            v[key]
+                .as_array()
+                .map(|a| a.iter().filter_map(|s| Version::parse(s.as_str()?).ok()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let withdrawn = versions("withdrawn");
         let installed = (|| {
             let i = &v["installed"];
             let version = Version::parse(i["version"].as_str()?).ok()?;
@@ -164,6 +170,7 @@ impl Remembered {
             installed,
             not_native: v["notNative"].as_str().map(str::to_owned),
             unreadable: v["unreadable"].as_str().map(str::to_owned),
+            unchecked_said: versions("uncheckedSaid"),
         })
     }
 
@@ -180,6 +187,7 @@ impl Remembered {
             "installed": installed,
             "notNative": self.not_native,
             "unreadable": self.unreadable,
+            "uncheckedSaid": self.unchecked_said.iter().map(ToString::to_string).collect::<Vec<_>>(),
         });
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {
@@ -340,6 +348,7 @@ mod tests {
             not_native: Some("C:/elsewhere/claude.exe".into()),
             withdrawn: vec![v("2.1.334")],
             unreadable: Some(stamp.key()),
+            unchecked_said: vec![v("2.1.340")],
         };
         r.write(&path).unwrap();
         let back = Remembered::read(&path).unwrap();
