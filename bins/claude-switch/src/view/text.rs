@@ -100,6 +100,41 @@ impl TextLayout {
         Self { links, layout, runs, scale }
     }
 
+    /// `raw` as interface text cut to at most `lines` lines at `width`, ending in an ellipsis when
+    /// anything was left out.
+    pub fn clamp_lines(raw: &str, pal: &Palette, scale: f32, width: f32, size: f32, lines: usize) -> String {
+        let count = |text: &str| Self::new(text, pal, scale, width, size, None, false).layout.len();
+        if lines == 0 {
+            return String::new();
+        }
+        let full = Self::new(raw, pal, scale, width, size, None, false);
+        if full.layout.len() <= lines {
+            return raw.to_owned();
+        }
+        let end = full.layout.get(lines - 1).map_or(0, |line| line.text_range().end);
+        let mut cut = raw[..raw.floor_char_boundary(end)].trim_end().to_owned();
+        // The ellipsis can push the last word onto a line of its own: shorten until it fits.
+        for _ in 0..400 {
+            let shown = format!("{cut}…");
+            if cut.is_empty() || count(&shown) <= lines {
+                return shown;
+            }
+            cut.pop();
+            cut.truncate(cut.trim_end().len());
+        }
+        "…".into()
+    }
+
+    /// The height of one line of interface text at `size`.
+    pub fn line_height(pal: &Palette, scale: f32, size: f32) -> f32 {
+        Self::new("Ag", pal, scale, 1000.0, size, None, false).height()
+    }
+
+    #[cfg(test)]
+    pub fn line_count(&self) -> usize {
+        self.layout.len()
+    }
+
     pub fn width(&self) -> f32 {
         self.layout.width() / self.scale
     }

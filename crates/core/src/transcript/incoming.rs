@@ -3,6 +3,7 @@
 
 use super::{LineKind, NoticeKind, Value, blocks, notices};
 
+const BANNER: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]";
 const HAND_BACK: &str = "[Subagent hand-back]";
 const MAX_REPORT: usize = 64 * 1024;
 const REPORT_CUT: &str = "\n… (cut; the full report is in the agent's transcript)";
@@ -13,7 +14,13 @@ const REPORT_CUT: &str = "\n… (cut; the full report is in the agent's transcri
 pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
     let content = match kind {
         LineKind::User | LineKind::System => &value["message"]["content"],
-        LineKind::Attachment if queued(value, "task-notification") => &value["attachment"]["prompt"],
+        LineKind::Attachment
+            if queued(value, "task-notification")
+                || value["attachment"]["type"] == "queued_command"
+                    && value["attachment"]["origin"]["kind"] == "task-notification" =>
+        {
+            &value["attachment"]["prompt"]
+        }
         _ => return None,
     };
     let wrapped = kind == LineKind::Attachment || value["origin"]["kind"] == "task-notification";
@@ -23,7 +30,10 @@ pub(super) fn task_payload(kind: LineKind, value: &Value) -> Option<&str> {
         return None;
     }
     texts(content).find_map(|text| {
+        // Claude Code puts this banner before a notification delivered to an agent; one delivered
+        // to the session the same way must still end the agent it names (owner, 2026-12-09).
         let text = text.trim_start();
+        let text = text.strip_prefix(BANNER).map_or(text, str::trim_start);
         if text.starts_with("<task-notification>") {
             Some(text)
         } else if wrapped && text.starts_with("<system-reminder>") {

@@ -58,9 +58,7 @@ Updated 2026-12-07. Read `DESIGN.md` first.
 ## Open
 
 - **Goals never end properly** (owner, 2026-12-08, 0.1.19): the owner has never seen a goal complete. Seen: the answer ended with `GOAL STATUS: MET`, yet the chip showed "Goal paused" with "the turn's status could not be read, the screen did not settle: waiting for the latest transcript records". A MET line must end the goal even when the screen or the turn's status cannot be read; pausing on an unreadable screen must not swallow it. Seen again 2026-12-09, mid-work this time: "1 shell running · Goal paused", same note, in a long session; the owner says the goal "keeps breaking all the time". Where: `Goal::decide` (`crates/core/src/goal.rs`) pauses as `Unsettled` once the transcript has stayed unread (`f.unread`, from `current_sample` in `bins/claude-switch/src/view/chat/goal.rs`) for `RECORD_WAIT`. A slow read of a large transcript, or one that keeps growing while a background shell runs, should keep holding, not pause.
-- **Agents that ended hours ago still show Waiting** (owner, 2026-12-09): a general-purpose agent card ("EQ/SBX link and Direct…", opus, depth 1, 90 tool calls, last call SubagentHandback) showed "Waiting · 7:21:10" long after it ended, and it happens now and then. An agent whose last record is a SubagentHandback result with `toolEndsTurn` waits on the notice (`transcript/waiting_tests.rs`, `an_agent_that_stopped_on_a_handback_that_ends_the_turn_waits_on_the_notice`); the parent's later `<task-notification>` with `<status>completed</status>` ("…delivered to you as a message from … (its SubagentHandback call)", `transcript/incoming.rs`) must end it. Find which shape that end took here (another notice wording, the notice in another file, or one that came before the hand-back's record) and record it as a fixture.
 - **Use your own Claude Code version** (owner, 2026-12-09, a possibility): let the owner keep or pick a Claude Code version of their own instead of only the versions the compatibility check passed: for example a setting that turns the start-up update off for a chosen version, or one that takes whatever `claude` is installed, saying that Switch's screens were not checked against it. Today updates go only to passed versions (DESIGN.md "Claude Code updates at the start"), and a newer Claude Code (2.1.337 to 2.1.339) waited days on a check that failed for reasons of its own.
-- **Agent cards jump as their text changes** (owner, 2026-12-09): in the side panel's Agents list, a running agent's card grows and shrinks as its last command wraps to more or fewer lines, so the cards below move up and down while agents work. Give each card a fixed height: the last-call line keeps a set number of lines (clipped with an ellipsis), and a finished card keeps the same height as a running one. Where: `AgentCards` in `bins/claude-switch/src/view/chat/side/paint.rs`, `view/agent_card.rs`.
 - **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above. Also fix LINUX-PORT.md's table, which still says "updater off".
 - **Release review minors left for after 0.1.20** (Fable review, 2026-12-09):
   - Linux start times move with a wall-clock step (`crates/core/src/running.rs`, `procfs.rs`, `resume_tabs_process.rs`): `btime` follows the clock, so after NTP steps it forward an idle session can read as not running. Fix: remember each accepted `(pid, start_ticks)` and keep accepting it.
@@ -179,6 +177,21 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   instead of starting again in each reopened tab. The notice says the original is unchanged and
   can be reopened from the list. Left: when the tab cannot follow at all (a third folder), the
   empty session is still listed and the original is not reopened by itself.
+- **Agents that ended hours ago still show Waiting** (owner, 2026-12-09; done 2026-12-09 on
+  `todo/agents-panel`). The owner's transcript was not available, so each plausible shape is now a
+  fixture or test in `transcript/waiting_tests.rs`: an end notice behind Claude Code's
+  "[SYSTEM NOTIFICATION - NOT USER INPUT]" banner, or queued as a `queued_command` with a
+  task-notification origin (`incoming.rs`); an agent launched by another agent, whose end notice
+  sits in the launching agent's file (`sidechain.rs` keeps each file's newest notice per task,
+  `transcript.rs` `nested_ends`; fixtures `waiting-2.1.332/agent-nested-*.jsonl`); and a waiting
+  notice written after the end it came before (`background.rs` `late_wait`). Conservative: the late
+  wait is skipped only when its run is no longer than the end's and the agent wrote nothing after
+  the end; the nested end only counts once the agent stopped.
+- **Agent cards jump as their text changes** (owner, 2026-12-09; done 2026-12-09 on
+  `todo/agents-panel`): an agent card's details take `AGENT_LINES` (facts two, last call two),
+  each part cut with "…" (`TextLayout::clamp_lines`), whatever the card's state
+  (`view/agent_card.rs`, `AgentCards` in `view/chat/side/paint.rs`). Tested on the row heights
+  across widths and scales.
 
 - **MCP servers: changes and connection state** (from "MCP servers in Settings"; done 2026-12-07 on
   `chore/pieces-and-small`): Settings › Claude Code › Status has, per user or local server, "Load

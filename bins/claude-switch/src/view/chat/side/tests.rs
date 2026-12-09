@@ -389,7 +389,7 @@ fn mcp_tasks_are_cards_among_the_agents() {
     let app = AppState::new(crate::source::Source::Demo, None, Default::default());
     let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
     pane.chat.side = Side::Agents;
-    pane.chat.layout.side = Rect::new(0.0, 0.0, 280.0, 500.0);
+    pane.chat.layout.side = Rect::new(0.0, 0.0, 280.0, 640.0);
     pane.model.agents = vec![Subagent {
         id: "finished".into(),
         end: Some((AgentEnd::Finished, EndSource::Result)),
@@ -402,10 +402,10 @@ fn mcp_tasks_are_cards_among_the_agents() {
     ];
     let model = &pane.model;
     let details = &mut pane.chat.details;
-    let mut bmp = Bitmap::new(280, 500);
+    let mut bmp = Bitmap::new(280, 640);
     let mut gfx = Gfx::new();
     let mut draw = |details: &mut Details, model: &Model| {
-        let frame = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Agents, model, demo.cwd(), None);
+        let frame = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 640.0), Side::Agents, model, demo.cwd(), None);
         details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame)
     };
     let hits = draw(details, model);
@@ -422,9 +422,9 @@ fn mcp_tasks_are_cards_among_the_agents() {
         crate::view::agent_card::ARROW_HIT,
         "a click this far from the card's edge still expands it, the name opens after it"
     );
-    let shells = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 500.0), Side::Shells, model, demo.cwd(), None);
+    let shells = Frame::page(TAB, Rect::new(0.0, 0.0, 280.0, 640.0), Side::Shells, model, demo.cwd(), None);
     assert!(
-        details.draw(&mut Painter::new(&mut Bitmap::new(280, 500), &mut Gfx::new(), 1.0), &DARK, shells).is_empty(),
+        details.draw(&mut Painter::new(&mut Bitmap::new(280, 640), &mut Gfx::new(), 1.0), &DARK, shells).is_empty(),
         "not under the shells any more"
     );
     let action = |details: &Details, i: usize, part| {

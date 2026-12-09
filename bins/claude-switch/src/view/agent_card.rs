@@ -19,6 +19,13 @@ pub(super) const ARROW_HIT: f32 = 28.0;
 pub(super) const BOTTOM: f32 = 12.0;
 pub(super) const GAP: f32 = 7.0;
 pub(super) const DETAIL_SIZE: f32 = 14.0;
+/// The lines an agent card's details always take, whatever they say: its facts (type, model,
+/// calls, time) two, its last call two. A card no longer grows and shrinks as its last call
+/// changes, moving the cards below (owner, 2026-12-09), and a finished card is as tall as a
+/// running one. A line with nothing to say stays blank.
+pub(super) const FACT_LINES: usize = 2;
+pub(super) const CALL_LINES: usize = 2;
+pub(super) const AGENT_LINES: usize = FACT_LINES + CALL_LINES;
 
 fn timestamp(raw: Option<&str>) -> Option<i64> {
     raw.and_then(timestamp_ms)
@@ -91,6 +98,9 @@ pub(super) struct Card {
     kind: Kind,
     title: String,
     pub detail: String,
+    /// An agent card's details by part, each with the most lines it may take
+    /// (together [`AGENT_LINES`]); `None` for the other cards, whose details take what they need.
+    pub parts: Option<Vec<(String, usize)>>,
     status: Status,
     start: Option<i64>,
 }
@@ -125,17 +135,18 @@ impl Card {
         {
             info.push(mdshared_app::fmt::duration((last - start) as u64 / 1000));
         }
-        let mut detail = info.join(" · ");
-        if let Some(tool) = &agent.last_tool_summary {
-            detail.push('\n');
-            detail.push_str(&last_call(tool));
-        }
-        if status.state == State::Unknown {
-            detail.push('\n');
-            detail.push_str(status.why);
-        }
+        let facts = info.join(" · ");
+        let call = agent.last_tool_summary.as_deref().map(last_call);
+        let why = (status.state == State::Unknown).then_some(status.why);
+        let detail = [Some(facts.as_str()), call.as_deref(), why].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        // An unknown agent's reason takes the last call's second line.
+        let call_lines = if why.is_some() && call.is_some() { CALL_LINES - 1 } else { CALL_LINES };
+        let why_lines = CALL_LINES - if call.is_some() { call_lines } else { 0 };
+        let mut parts = vec![(facts, FACT_LINES)];
+        parts.extend(call.map(|call| (call, call_lines)));
+        parts.extend(why.map(|why| (why.to_owned(), why_lines)));
         let title = agent.description.as_deref().unwrap_or(&agent.id).to_owned();
-        Self { kind: Kind::Agent, title, detail, status, start }
+        Self { kind: Kind::Agent, title, detail, parts: Some(parts), status, start }
     }
 
     pub fn mcp(task: &McpTask, running: bool) -> Self {
@@ -163,6 +174,7 @@ impl Card {
             kind: Kind::Mcp,
             title: task.name.clone(),
             detail,
+            parts: None,
             status: mcp_status(task, running),
             start: task.start_ms,
         }
@@ -191,7 +203,7 @@ impl Card {
             why: state.why(run),
         };
         let title = if run.name.is_empty() { "Workflow".into() } else { run.name.clone() };
-        Self { kind: Kind::Flow, title, detail, status, start: run.start_ms }
+        Self { kind: Kind::Flow, title, detail, parts: None, status, start: run.start_ms }
     }
 
     pub fn has_timer(&self) -> bool {
