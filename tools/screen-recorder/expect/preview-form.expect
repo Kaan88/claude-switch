@@ -15,7 +15,9 @@ send = no
 [waiting_transcript]
 # Whether the transcript holds the call while the form waits differs from run to run (see
 # `preview.expect`): Chat uses the call's card whenever it is there, the screen's otherwise.
-asked = - || Layout · Extras · Name (2 previews, 1 multi-select, running)
+# Claude Code 2.1.340 can refuse the first call for its previews; the second, without them, is the
+# form on screen, so the transcript may hold either call or only the refused one.
+asked = - || Layout · Extras · Name (2 previews, 1 multi-select, running) || Layout · Extras · Name (2 previews, 1 multi-select, failed) || Layout · Extras · Name (0 previews, 1 multi-select, running)
 
 [page1_tree]
 kind = question
