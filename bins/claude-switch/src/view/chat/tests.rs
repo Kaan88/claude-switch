@@ -863,8 +863,13 @@ fn undo_and_redo_walk_every_kind_of_draft_edit_with_its_caret_and_selection() {
     // A recalled prompt is a step too, and so is leaving it.
     let mut model =
         crate::view::model::Model::new(crate::view::model::Source::File(Default::default()), Default::default(), || {});
-    let kind =
-        ItemKind::Prompt { text: "an earlier prompt".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "an earlier prompt".into(),
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 1, block: 0 }, Item { timestamp: None, kind });
     assert!(chat.recall_key(&model, &KeyName::Up));
     assert_eq!(chat.editor.text, "an earlier prompt");
@@ -938,8 +943,13 @@ fn caret_keys_move_and_select_by_character_word_line_and_draft_like_a_windows_te
     let ctrl = Mods { ctrl: true, ..plain };
     let both = Mods { ctrl: true, shift: true, ..plain };
     let mut model = model::Model::new(model::Source::File(Default::default()), Default::default(), || {});
-    let kind =
-        ItemKind::Prompt { text: "an earlier prompt".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "an earlier prompt".into(),
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 1, block: 0 }, Item { timestamp: None, kind });
     let mut chat = Chat::default();
     chat.editor.history.clock = Some(Instant::now());
@@ -1154,8 +1164,13 @@ fn a_branch_is_cut_only_where_a_turn_ended_and_never_in_a_subagents_transcript()
     let mut app = demo();
     let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
     let at = |offset| ItemId { offset, block: 0 };
-    let prompt =
-        |text: &str, queued| ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued };
+    let prompt = |text: &str, queued| ItemKind::Prompt {
+        text: text.into(),
+        pastes: Vec::new(),
+        pictures: vec![],
+        synthetic: false,
+        queued,
+    };
     let answer = |text: &str| ItemKind::Assistant { thought: false, markdown: text.into() };
     pane.model.items = [
         (at(10), prompt("first", false)),
@@ -1549,4 +1564,42 @@ fn the_palette_offers_set_goal_in_chat_and_edit_goal_once_one_is_set() {
     app.set_tab_chat(id, false);
     app.open_palette();
     assert_eq!(app.palette.as_ref().unwrap().label_of(249), None);
+}
+
+#[test]
+fn a_long_paste_waits_as_a_card_and_goes_after_the_text_as_a_paste_of_its_own() {
+    let mut chat = Chat::default();
+    chat.editor.set("Look at this:".into());
+    let end = chat.editor.text.len();
+    chat.editor.move_to(end, false);
+    // A short paste goes into the text, as before.
+    chat.paste_from(false, || Some(" two\nlines".into()), |_| Ok(None));
+    assert_eq!(chat.editor.text, "Look at this: two\nlines");
+    assert!(chat.chips.is_empty());
+    chat.editor.set("Look at this:".into());
+    // One Claude Code would show as its marker is a card, the box keeps what was typed.
+    let log = "\r\nl1\r\nl2\r\nl3\r\nl4\r\n";
+    chat.paste_from(false, || Some(log.into()), |_| Ok(None));
+    assert_eq!(chat.editor.text, "Look at this:");
+    assert_eq!(chat.chips, [Chip::Paste("l1\nl2\nl3\nl4".into())]);
+    // Sent: what was typed, then the paste as a bracketed paste of its own, in one write.
+    assert_eq!(
+        send_bytes(&chat.chips, "Look at this:").unwrap(),
+        b"\x1b[200~Look at this:\x1b[201~\x1b[200~l1\rl2\rl3\rl4\x1b[201~"
+    );
+    assert_eq!(send_bytes(&chat.chips, "").unwrap(), b"\x1b[200~l1\rl2\rl3\rl4\x1b[201~", "a paste alone");
+    assert!(send_bytes(&[Chip::Paste("a\x1b[201~b".into())], "x").is_none(), "a paste is checked as the text is");
+    // A saved draft keeps it as text after what was typed.
+    assert_eq!(chat.draft().unwrap().text, "Look at this:\n\nl1\nl2\nl3\nl4");
+    // "Show in text field": back into the box, after the text.
+    chat.unpaste(0);
+    assert!(chat.chips.is_empty());
+    assert_eq!(chat.editor.text, "Look at this:\n\nl1\nl2\nl3\nl4");
+    assert!(chat.undo_or_redo(false), "one undo step takes it back out");
+    assert_eq!(chat.editor.text, "Look at this:");
+    // A command or a shell line keeps a paste as text: Claude Code would take a card's marker
+    // as part of the command.
+    chat.editor.set("/compact".into());
+    chat.paste_from(false, || Some(log.into()), |_| Ok(None));
+    assert!(chat.chips.is_empty() && chat.editor.text.contains("l4"));
 }

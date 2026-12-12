@@ -366,6 +366,12 @@ impl Ui {
                 self.show(page);
             }
             Action::Picture(id, index) => self.overlay = Some(Overlay::open(m, id, index)),
+            Action::Pasted(id, index) => {
+                let card = self.rows.iter().find(|r| r.id == Id::Message(id)).and_then(|r| r.pastes.get(index));
+                if let Some(card) = card.cloned() {
+                    self.open_pasted(card.detail(), card.text);
+                }
+            }
             Action::File(file) => self.open_markdown(file, m),
             Action::Editor => {
                 if let Some(pane) = &mut self.markdown {
@@ -425,6 +431,16 @@ impl Ui {
         self.selection = None;
         self.focused = true;
         self.markdown = Some(markdown::Markdown::text(title, subtitle, markdown));
+    }
+
+    /// A long paste of a sent message, as plain text in the viewer with Copy.
+    pub(in crate::view) fn open_pasted(&mut self, subtitle: String, text: String) {
+        if self.detail_side().is_some() {
+            self.show(Page::Conversation);
+        }
+        self.selection = None;
+        self.focused = true;
+        self.markdown = Some(markdown::Markdown::pasted("Pasted text".into(), subtitle, text));
     }
 
     pub(in crate::view) fn open_output(&mut self, output: Destination, m: &mut Model) {

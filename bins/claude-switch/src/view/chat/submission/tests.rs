@@ -399,6 +399,35 @@ fn several_lines_show_as_typed_or_as_the_paste_marker() {
 }
 
 #[test]
+fn pastes_sent_apart_show_as_their_markers_after_what_was_typed() {
+    let apart = super::screen::PASTES_APART;
+    let expected = format!("Look at this:{apart}l1\nl2\nl3\nl4{apart}{}", "x".repeat(900));
+    let input = |text: &str| {
+        let mut screen = Screen::new(100, 10, 0);
+        screen.feed(format!("❯ {}", text.replace('\n', "\r\n  ")).as_bytes());
+        screen
+    };
+    // As Claude Code 2.1.346 shows two pastes after a typed line.
+    assert!(screen::shows_lines(&input("Look at this:[Pasted text #1 +3 lines][Pasted text #2]"), &expected));
+    // A marker wrapped onto the next row at one of its spaces.
+    assert!(screen::shows_lines(&input("Look at this:[Pasted text #1 +3\nlines][Pasted text #2]"), &expected));
+    // What was typed, long, shown as its own marker.
+    assert!(screen::shows_lines(
+        &input("[Pasted text #1 +5 lines][Pasted text #2 +3 lines][Pasted text #3]"),
+        &expected
+    ));
+    // Not this message: other words, or a paste missing.
+    assert!(!screen::shows_lines(&input("Look at that:[Pasted text #1 +3 lines][Pasted text #2]"), &expected));
+    assert!(!screen::shows_lines(&input("Look at this:[Pasted text #2]"), &expected));
+    // A paste Claude Code shows as it is, right after what was typed.
+    let short = format!("Look:{apart}a\nb\nc\nd");
+    assert!(screen::shows_lines(&input("Look:a\nb\nc\nd"), &short));
+    // The demo's echo reads as such an input.
+    assert_eq!(screen::as_shown(&expected), "Look at this:\n[Pasted text #1 +3 lines]\n[Pasted text #2]");
+    assert!(screen::shows_lines(&input(&screen::as_shown(&expected)), &expected));
+}
+
+#[test]
 fn a_draft_of_several_lines_does_not_read_as_a_wrapped_rename() {
     // `/rename Foo⏎bar`: Claude Code indents the second line as it does a wrapped row, but the
     // first row breaks where `bar` would have fitted after it.

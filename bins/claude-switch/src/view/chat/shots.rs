@@ -203,7 +203,8 @@ fn waiting_screen(cols: usize) -> String {
 fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
     let now = Instant::now() + Duration::from_secs(1);
     let (demo, mut st, later) = match state {
-        "conversation" | "steps" | "long-diff" | "scrolled" | "pointing" | "jump-lines" | "jump-lines-hover" => {
+        "conversation" | "steps" | "long-diff" | "scrolled" | "pointing" | "jump-lines" | "jump-lines-hover"
+        | "pasted" => {
             // Scrolled back needs a conversation longer than the window: a second, short turn.
             let more = matches!(state, "scrolled" | "jump-lines" | "jump-lines-hover").then_some((
                 "Does the counter survive a restart?",
@@ -219,6 +220,36 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
             let later = shots::show(&mut st, id, shots::IDLE, now);
             if state == "conversation" {
                 pane(&mut st, id).chat.editor.set("Now add elevation tiles to the same cache".into());
+            }
+            if state == "pasted" {
+                // A long paste in the box waits as a card above the text.
+                let chat = &mut pane(&mut st, id).chat;
+                chat.editor.set("And this one, from the second run:".into());
+                let log = (1..=12).map(|n| format!("2026-12-13 09:20:{n:02} WARN tiles: evicted z13 tile {n}"));
+                chat.chips.push(super::Chip::Paste(log.collect::<Vec<_>>().join("\n")));
+                chat.chips.push(super::Chip::Path("notes.md".into()));
+            }
+            if state == "pasted" {
+                // The first message as typed with a long paste: a card above the typed words.
+                let log = (1..=40)
+                    .map(|n| format!("2026-12-13 09:14:{n:02} WARN tiles: evicted z12 tile {n}"))
+                    .collect::<Vec<_>>();
+                let log = log.join("\n");
+                let pane = pane(&mut st, id);
+                if let Some(item) =
+                    pane.model.items.values_mut().find(|item| matches!(item.kind, ItemKind::Prompt { .. }))
+                {
+                    let typed = "Why does the cache evict this often? The log:";
+                    let text = format!("{typed}\n\n{log}\n");
+                    let at = typed.len() + 2;
+                    item.kind = ItemKind::Prompt {
+                        text,
+                        pastes: std::iter::once(at..at + log.len()).collect(),
+                        pictures: Vec::new(),
+                        synthetic: false,
+                        queued: false,
+                    };
+                }
             }
             if state == "steps" || state == "long-diff" {
                 // The run of calls with its failed call, and the edit, opened as a click would.
@@ -261,6 +292,12 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                 let (x, y) = pane(&mut st, id).ui.prompt_point().expect("a prompt on screen");
                 st.mouse = (x, y);
                 pane(&mut st, id).ui.moved(x, y);
+            }
+            if state == "pasted" {
+                let mut anim = mdshared_ui::anim::Animator::new();
+                shots::frame_at(&mut st, &mut anim, later, size);
+                let area = pane(&mut st, id).chat.layout.conversation;
+                pane(&mut st, id).ui.wheel(area.cx(), area.cy(), 5000.0);
             }
             if state == "scrolled" {
                 let mut anim = mdshared_ui::anim::Animator::new();
@@ -732,6 +769,7 @@ fn chat_shots() {
     let want = |name: &str| only.as_deref().is_none_or(|only| only.split(',').any(|n| n.trim() == name));
     let states = [
         "conversation",
+        "pasted",
         "steps",
         "long-diff",
         "question",

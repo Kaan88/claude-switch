@@ -66,7 +66,7 @@ fn says(fake: &Fake) -> Vec<(String, String)> {
     fake.take_sent()
         .into_iter()
         .filter_map(|o| match o {
-            Outgoing::Say { uuid, content: Content::Text(t) } => Some((uuid, t)),
+            Outgoing::Say { uuid, content: Content::Text(t), .. } => Some((uuid, t)),
             _ => None,
         })
         .collect()
@@ -171,6 +171,28 @@ fn only_the_recorded_server_and_tool_warn_and_live_json_evidence_retires_the_ver
 }
 
 #[test]
+fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.editor.insert("Look at this:");
+    chat.chips.push(crate::view::chat::Chip::Paste("l1\nl2\tx\nl3\nl4".into()));
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    drain(&mut app);
+    let sent: Vec<_> = fake
+        .take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Say { content: Content::Text(t), pastes, .. } => Some((t, pastes)),
+            _ => None,
+        })
+        .collect();
+    // Claude Code wraps it in its tags where it stands (`inline_pastes`, 2.1.346).
+    assert_eq!(sent, [("Look at this:\n\nl1\nl2 x\nl3\nl4".to_owned(), vec!["l1\nl2 x\nl3\nl4".to_owned()])]);
+    assert!(tab(&mut app).pane.as_ref().unwrap().chat.chips.is_empty());
+}
+
+#[test]
 fn a_send_while_starting_waits_then_goes_once_and_the_gate_follows_the_turn() {
     let (mut app, fake) = stream_app();
     let init = initialize_id(&mut app, &fake);
@@ -245,7 +267,13 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
     let pane = tab(&mut app).pane.as_mut().unwrap();
     let generation = pane.model.chat.generation;
     for offset in [at + 200, at + 400] {
-        let kind = ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false };
+        let kind = ItemKind::Prompt {
+            text: "continue".into(),
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        };
         pane.model.items.insert(ItemId { offset, block: 0 }, Item { timestamp: None, kind });
     }
     let session = pane.pinned_id().map(str::to_owned);
@@ -256,7 +284,13 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
     // A message Stop gave back is never recorded: it pairs with nothing.
     pane.chat.note_entered("again", session, generation, at + 500);
     pane.chat.drop_entered_texts(&["again".to_owned()]);
-    let kind = ItemKind::Prompt { text: "again".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "again".into(),
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     pane.model.items.insert(ItemId { offset: at + 600, block: 0 }, Item { timestamp: None, kind });
     pane.chat.pair_entered(&pane.model, session);
     assert_eq!(pane.chat.entered_at(session, generation, at + 600), None);
@@ -310,6 +344,7 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
     let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
     let prompt = ItemKind::Prompt {
         text: "Run the benchmarks in the background".into(),
+        pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
         queued: false,
@@ -2202,7 +2237,7 @@ fn sent_split(fake: &Fake) -> (Vec<(String, String)>, Vec<String>) {
     let (mut says, mut settings) = (Vec::new(), Vec::new());
     for o in fake.take_sent() {
         match o {
-            Outgoing::Say { uuid, content: Content::Text(t) } => says.push((uuid, t)),
+            Outgoing::Say { uuid, content: Content::Text(t), .. } => says.push((uuid, t)),
             Outgoing::Request { request_id, body: Request::GetSettings } => settings.push(request_id),
             _ => {}
         }
@@ -2835,7 +2870,13 @@ fn a_json_tab_stopped_on_the_usage_limit_continues_once_after_the_events_reset()
     // Its message is recorded: the stop is over, and nothing more goes, also past the time a
     // continue that started no turn may go again.
     let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
-    let prompt = ItemKind::Prompt { text: limit::TEXT.into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let prompt = ItemKind::Prompt {
+        text: limit::TEXT.into(),
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 200, block: 0 }, Item { timestamp: None, kind: prompt });
     model.chat.prompt = Some(200);
     for _ in 0..(limit::RETRY / 20 + 2) {

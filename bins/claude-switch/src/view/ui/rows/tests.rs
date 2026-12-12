@@ -10,7 +10,16 @@ fn id(offset: u64) -> ItemId {
 fn review_newest_answer_keeps_its_footer_while_the_next_prompt_waits() {
     let items = BTreeMap::from([
         (id(1), item(ItemKind::Assistant { thought: false, markdown: "Done".into() })),
-        (id(2), item(ItemKind::Prompt { text: "Next?".into(), pictures: vec![], synthetic: false, queued: false })),
+        (
+            id(2),
+            item(ItemKind::Prompt {
+                text: "Next?".into(),
+                pastes: Vec::new(),
+                pictures: vec![],
+                synthetic: false,
+                queued: false,
+            }),
+        ),
     ]);
     assert_eq!(answer_actions(&items).1, Some(id(1)));
 }
@@ -22,7 +31,13 @@ fn review_many_short_turns_do_not_block_the_window_on_footer_layout() {
     for i in 0..6000 {
         model.items.insert(
             id(2 * i),
-            item(ItemKind::Prompt { text: "Go".into(), pictures: vec![], synthetic: false, queued: false }),
+            item(ItemKind::Prompt {
+                text: "Go".into(),
+                pastes: Vec::new(),
+                pictures: vec![],
+                synthetic: false,
+                queued: false,
+            }),
         );
         model.items.insert(id(2 * i + 1), item(ItemKind::Assistant { thought: false, markdown: "Done".into() }));
     }
@@ -58,8 +73,15 @@ fn tool(name: &str, state: ToolState, card: Option<ToolCard>) -> Item {
 fn tool_only_outputs_follow_the_next_answer_and_repeated_links_use_its_label() {
     use crate::view::outputs::collect;
     use claude_switch_core::transcript::ResultDetails;
-    let prompt =
-        || item(ItemKind::Prompt { text: "show outputs".into(), pictures: vec![], synthetic: false, queued: false });
+    let prompt = || {
+        item(ItemKind::Prompt {
+            text: "show outputs".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        })
+    };
     let answer = item(ItemKind::Assistant {
         thought: false,
         markdown: "[Named artifact](https://claude.ai/artifacts/1)".into(),
@@ -112,7 +134,15 @@ fn both_views_say_runs_in_words_show_edits_as_rows_and_put_only_successful_named
         patch: None,
     };
     let shell = ToolCard::Shell { command: "echo enter/leave".into(), result: vec!["enter/leave".into()] };
-    let prompt = || item(ItemKind::Prompt { text: "short".into(), pictures: vec![], synthetic: false, queued: false });
+    let prompt = || {
+        item(ItemKind::Prompt {
+            text: "short".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        })
+    };
     model.items = [
         prompt(),
         item(ItemKind::Assistant { thought: false, markdown: "Here is the answer.".into() }),
@@ -279,7 +309,13 @@ fn a_run_reads_in_words_by_kind_and_a_call_a_card_asks_about_waits() {
         call
     };
     model.items = [
-        item(ItemKind::Prompt { text: "go".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "go".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         call("Bash", "cargo test -p tiles", ToolState::Ok, Some(shell("cargo test -p tiles"))),
         item(ItemKind::Assistant { thought: false, markdown: "Now the benchmark.".into() }),
         call("Bash", "cargo bench", ToolState::Running, Some(shell("cargo bench"))),
@@ -332,7 +368,13 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
     let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
     let notice = |kind, text: &str| item(ItemKind::Notice { kind, text: text.into() });
     model.items = [
-        item(ItemKind::Prompt { text: "go".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "go".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         notice(NoticeKind::Thought, "First I **read** the file.\nThen I edit it."),
         tool("Read", ToolState::Ok, None),
         notice(NoticeKind::Thought, "Now the edit."),
@@ -400,7 +442,16 @@ fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() 
     );
     let text = "@garden: Ready.\nA second line.";
     model.items = BTreeMap::from([
-        (id(0), item(ItemKind::Prompt { text: "Go.".into(), pictures: vec![], synthetic: false, queued: false })),
+        (
+            id(0),
+            item(ItemKind::Prompt {
+                text: "Go.".into(),
+                pastes: Vec::new(),
+                pictures: vec![],
+                synthetic: false,
+                queued: false,
+            }),
+        ),
         (id(1), write.clone()),
         (id(2), item(ItemKind::Notice { kind: NoticeKind::PeerMessage, text: text.into() })),
         (id(3), write),
@@ -449,7 +500,13 @@ fn hiding_a_confirmed_rename_keeps_message_times_rewind_and_card_bodies_on_their
     let mut model = Model::new(crate::view::model::Source::File("fixture.jsonl".into()), ".".into(), || {});
     let prompt = |text: &str, second| Item {
         timestamp: Some(format!("2026-12-03T10:15:{second:02}Z")),
-        kind: ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued: false },
+        kind: ItemKind::Prompt {
+            text: text.into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        },
     };
     let output = |name: &str, text: &str| {
         let mut row = tool(name, ToolState::Ok, Some(ToolCard::Output { text: text.into(), ansi: None }));
@@ -535,13 +592,31 @@ fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
         })
     };
     model.items = [
-        item(ItemKind::Prompt { text: "/model".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "/model".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         local("/model", "", "Set model to Opus 5.5", ToolState::Ok),
-        item(ItemKind::Prompt { text: "/context".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "/context".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         local("/context", "", "Context Usage\n⛁ ⛁ ⛀ 12k / 200k", ToolState::Ok),
         local("Shell", "! git status", "On branch main", ToolState::Ok),
         local("Shell", "! git lg", "git: 'lg' is not a git command.", ToolState::Failed),
-        item(ItemKind::Prompt { text: "next".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "next".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         local("Shell", "! true", "", ToolState::Ok),
     ]
     .into_iter()
@@ -621,7 +696,13 @@ fn coloured_command_output_is_a_terminal_grid_that_reads_and_copies_as_plain_tex
         call
     };
     model.items = [
-        item(ItemKind::Prompt { text: "/context".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "/context".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         output(Some(&fixture)),
         output(None),
     ]
@@ -701,7 +782,13 @@ fn a_denied_call_says_who_refused_it_instead_of_failed() {
         call
     };
     model.items = [
-        item(ItemKind::Prompt { text: "go".into(), pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: "go".into(),
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
         denied(DenialKind::AutoMode, "Too risky."),
         denied(DenialKind::User, "The user doesn't want to proceed with this tool use."),
         tool("Read", ToolState::Failed, None),
@@ -747,8 +834,9 @@ fn a_denied_call_says_who_refused_it_instead_of_failed() {
 fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
     let demo = crate::demo::Transcript::new().unwrap();
     let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
-    let prompt =
-        |text: &str, queued| item(ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued });
+    let prompt = |text: &str, queued| {
+        item(ItemKind::Prompt { text: text.into(), pastes: Vec::new(), pictures: vec![], synthetic: false, queued })
+    };
     let answer = |text: &str| item(ItemKind::Assistant { thought: false, markdown: text.into() });
     model.items = [
         prompt("first", false),
@@ -822,4 +910,87 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
         assert!(next(0).top >= row(0).bottom());
         assert!(next(4).top >= row(4).bottom());
     }
+}
+
+#[test]
+fn a_sent_messages_pastes_are_cards_above_what_was_typed_and_copy_gives_it_all() {
+    let demo = crate::demo::Transcript::new().unwrap();
+    let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
+    // As Claude Code 2.1.346 records a typed line and two pastes, the tags taken out.
+    let first = format!("\n  first line of the log\n{}", "x\n".repeat(39));
+    let first = first.trim_end_matches('\n').to_owned();
+    let typed = "Fix this, please";
+    let text = format!("{typed}\n\n{first}\n\n\nm\nm\nm\n");
+    let a = typed.len() + 2;
+    let b = a + first.len() + 3;
+    let pastes = vec![a..a + first.len(), b..b + 5];
+    let only = "a lone paste\nof two lines".to_owned();
+    model.items = [
+        item(ItemKind::Prompt { text: text.clone(), pastes, pictures: vec![], synthetic: false, queued: false }),
+        item(ItemKind::Prompt {
+            text: only.clone(),
+            pastes: std::iter::once(0..only.len()).collect(),
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, item)| (id(i as u64), item))
+    .collect();
+    model.groups = super::super::super::model::group(&model.items);
+    let project = |chat| {
+        let mut rows = Rows {
+            list: vec![],
+            previous: BTreeMap::new(),
+            end: 0.0,
+            width: 700.0,
+            scale: 1.0,
+            pal: &mdshared_ui::theme::DARK,
+            chat,
+            offer: None,
+            awaiting: None,
+            actions: MessageActions::of(&model, chat),
+            cells: cells(),
+        };
+        rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new(), None);
+        rows.list
+    };
+    let rows = project(true);
+    let row = &rows[0];
+    assert_eq!(row.body.as_ref().unwrap().raw(), typed, "only what was typed is the bubble's text");
+    let cards: Vec<_> = row.pastes.iter().map(|c| (c.first.as_str(), c.lines, c.detail())).collect();
+    assert_eq!(
+        cards,
+        [
+            ("first line of the log", 41, "Pasted text · 41 lines".to_owned()),
+            ("m", 3, "Pasted text · 3 lines".to_owned())
+        ]
+    );
+    assert_eq!(row.copy_source(), Some(text.as_str()), "Copy gives the message as sent");
+    assert_eq!(row.geo.ty, rows[1].geo.ty + 2.0 * (PASTE_H + PASTE_GAP), "the text is under the cards");
+    assert!(row.geo.w >= PASTE_W, "the bubble fits a card");
+    // A message that starts with a paste: Chat's own typed text as Claude Code records a long
+    // one, so it is the text and no card.
+    assert!(rows[1].pastes.is_empty() && rows[1].body.as_ref().unwrap().raw() == only);
+    assert_eq!(rows[1].copy_source(), Some(only.as_str()));
+    // The Session view shows the same cards.
+    let session = project(false);
+    assert_eq!(session[0].pastes.len(), 2);
+    assert_eq!(session[0].body.as_ref().unwrap().raw(), typed);
+}
+
+#[test]
+fn the_typed_text_is_what_is_left_around_the_pastes() {
+    let one = |r: std::ops::Range<usize>| -> Vec<std::ops::Range<usize>> { std::iter::once(r).collect() };
+    let kept: Vec<_> =
+        card_pastes("PASTE then\n\nMORE", &[0..5, 12..16]).into_iter().map(|r| (r.start, r.end)).collect();
+    assert_eq!(kept, [(12, 16)], "a paste the message starts with is no card");
+    assert!(card_pastes("  \nPASTE", &one(3..8)).is_empty());
+    assert_eq!(typed_text("a\n\nPASTE\n\nb", &one(3..8)), "a\n\nb");
+    assert_eq!(typed_text("PASTE", &one(0..5)), "");
+    assert_eq!(typed_text("  keep  \nPASTE", &one(9..14)), "  keep  ");
+    // A range that does not fit the text leaves the rest as it is.
+    assert_eq!(typed_text("abc", &one(1..9)), "abc");
 }

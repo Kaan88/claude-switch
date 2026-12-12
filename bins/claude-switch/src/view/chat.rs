@@ -12,6 +12,7 @@ mod layout;
 pub(crate) mod limit_wait;
 pub(crate) mod mcp_warning;
 mod paint;
+mod pasted;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
@@ -241,6 +242,8 @@ enum Chip {
     Clipboard(clipboard::Picture),
     Loading(clipboard::LoadingPicture),
     PictureFailed,
+    /// A long paste, shown as a card above the text and sent after it (`pasted.rs`).
+    Paste(String),
 }
 
 impl Chip {
@@ -256,7 +259,7 @@ impl Chip {
             Self::Clipboard(picture) => Some(picture.bytes()),
             Self::Loading(picture) => Some(picture.bytes),
             Self::PictureFailed => Some(0),
-            Self::Path(_) => None,
+            Self::Path(_) | Self::Paste(_) => None,
         }
     }
 }
@@ -545,14 +548,11 @@ impl Chat {
                 _ => None,
             })
             .collect();
-        let text = &self.editor.text;
+        // A paste kept as a card goes back into the text: a draft saves text and files only.
+        let text = pasted::joined(&self.editor.text, &self.chips);
         let unsent = self.outbox.unsent();
-        (!text.is_empty() || !files.is_empty() || self.shell_mode || !unsent.is_empty()).then(|| Draft {
-            text: text.clone(),
-            files,
-            shell: self.shell_mode,
-            unsent,
-        })
+        let some = !text.is_empty() || !files.is_empty() || self.shell_mode || !unsent.is_empty();
+        some.then_some(Draft { text, files, shell: self.shell_mode, unsent })
     }
 
     /// The box holds a picture that only lives in memory (pasted, or still loading): a [`Draft`]

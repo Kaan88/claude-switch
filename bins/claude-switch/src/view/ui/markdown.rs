@@ -14,6 +14,8 @@ pub(super) struct Markdown {
     /// The file's full path, or where the text came from.
     subtitle: String,
     source: Option<io::Result<Document>>,
+    /// Text the user sent (a paste): the header has Copy.
+    copy: bool,
     text_lines: (usize, Vec<CodeLine>),
     line_count: usize,
     highlight: Option<(bool, Option<Vec<mdshared_highlight::Token>>)>,
@@ -37,12 +39,19 @@ impl Markdown {
         Self::with(None, title, subtitle, Some(Ok(Document::Markdown(markdown))))
     }
 
+    /// A paste of a message the user sent, as plain text, with Copy in the header.
+    pub fn pasted(title: String, subtitle: String, text: String) -> Self {
+        let line_count = text.bytes().filter(|b| *b == b'\n').count().saturating_add(1);
+        Self { copy: true, line_count, ..Self::with(None, title, subtitle, Some(Ok(Document::Text(text)))) }
+    }
+
     fn with(file: Option<NamedFile>, title: String, subtitle: String, source: Option<io::Result<Document>>) -> Self {
         Self {
             file,
             title,
             subtitle,
             source,
+            copy: false,
             text_lines: (0, Vec::new()),
             line_count: 1,
             highlight: None,
@@ -292,6 +301,17 @@ impl Ui {
                 self.button(p, pal, r, label, Action::Editor, false);
             }
             end = editor.x;
+        }
+        if pane.copy
+            && let Some(Ok(Document::Text(text))) = &pane.source
+        {
+            let word = if self.copied.as_deref() == Some(text.as_str()) { "Copied" } else { "Copy" };
+            let w = (p.measure(Face::Semibold, 12.0, word) + 18.0).ceil();
+            let r = Rect::new(end - w - 6.0, close.y, w, close.h);
+            if r.x > area.x + 90.0 {
+                self.button(p, pal, r, word, Action::CopyCode(text.clone()), false);
+                end = r.x;
+            }
         }
         let reads = matches!(&pane.source, Some(Ok(Document::Markdown(_) | Document::Text(_))));
         if reads {

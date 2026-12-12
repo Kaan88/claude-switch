@@ -86,6 +86,9 @@ pub enum Control {
     /// The composer's `!` mark: back from shell mode to a message.
     ShellMode,
     Remove(usize),
+    /// A long paste's card: its text in the viewer, or back into the box as text.
+    OpenPaste(usize),
+    Unpaste(usize),
     MoreChips,
     Question(super::question::Hit),
     /// A start under a new session's message box: it fills the box and sends nothing.
@@ -1192,6 +1195,15 @@ impl AppState {
             Control::Remove(i) if i < chat.chips.len() && !chat.editor_locked() => {
                 chat.remove_chip(i);
             }
+            Control::Unpaste(i) if i < chat.chips.len() && !chat.editor_locked() => {
+                chat.unpaste(i);
+            }
+            Control::OpenPaste(i) => {
+                if let Some(Chip::Paste(text)) = chat.chips.get(i) {
+                    let detail = super::pasted::detail(super::pasted::summary(text).1);
+                    pane.ui.open_pasted(detail, text.clone());
+                }
+            }
             Control::MoreChips => chat.chip_page = (chat.chip_page + 1) % chat.attachment_pages(),
             Control::ShellMode => {
                 chat.leave_shell();
@@ -1400,10 +1412,7 @@ impl Chat {
 
     pub(super) fn paste_plain_from(&mut self, text: impl FnOnce() -> Option<String>) {
         match text().filter(|s| !s.is_empty()) {
-            Some(text) => {
-                self.recall.end();
-                self.editor.paste(&text);
-            }
+            Some(text) => self.paste_text(&text),
             None => {
                 self.error = Some(NO_TEXT);
                 self.retry = None;
@@ -1436,8 +1445,7 @@ impl Chat {
         picture: impl FnOnce(usize) -> Result<Option<Chip>, &'static str>,
     ) {
         if !picture_only && let Some(text) = text().filter(|s| !s.is_empty()) {
-            self.recall.end();
-            self.editor.paste(&text);
+            self.paste_text(&text);
         } else {
             let room = clipboard::draft_room(self.chips.iter().filter_map(Chip::picture_bytes));
             let result = room.and_then(|room| match picture(room)? {
@@ -1451,6 +1459,32 @@ impl Chat {
             }
         }
         self.recall.cancel_load();
+    }
+
+    /// Pasted text into the box: a long one as a card above the text (`pasted.rs`), as Claude
+    /// Code would show it as its marker; a command or a shell line keeps it as text.
+    fn paste_text(&mut self, text: &str) {
+        self.recall.end();
+        if self.takes_plain_paste() || !super::pasted::long(text) {
+            self.editor.paste(text);
+            return;
+        }
+        self.clear_clipboard_offer();
+        self.chips.push(Chip::Paste(super::pasted::card_text(text)));
+        self.chip_page = self.attachment_pages() - 1;
+        self.error = None;
+        self.retry = None;
+    }
+
+    /// "Show in text field": the card's text back into the box, after what it holds.
+    pub(super) fn unpaste(&mut self, i: usize) {
+        let Some(Chip::Paste(text)) = self.chips.get(i) else { return };
+        let text = text.clone();
+        self.remove_chip(i);
+        let end = self.editor.text.len();
+        self.editor.move_to(end, false);
+        let gap = if self.editor.text.trim().is_empty() { "" } else { "\n\n" };
+        self.editor.paste(&format!("{gap}{text}"));
     }
 
     fn add_picture(&mut self, picture: Chip, room: usize) -> Result<(), &'static str> {

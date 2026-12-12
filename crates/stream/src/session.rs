@@ -454,7 +454,7 @@ impl Session {
             && !self.identity_lost
         {
             self.sent.insert(held_from, sent(uuid.clone(), &content, true, Some(now)));
-            self.outbox.push(Outgoing::Say { uuid, content });
+            self.outbox.push(Outgoing::Say { uuid, content, pastes: Vec::new() });
         }
         self.outbox.append(&mut self.held);
     }
@@ -671,16 +671,34 @@ impl Session {
     /// `initialize` reply; otherwise it is written now, also during a turn (Claude Code queues
     /// it). Refused only for the holds of [`Session::hold`] other than starting.
     pub fn say(&mut self, uuid: String, content: Content, now: Instant) -> Result<(), Hold> {
-        self.say_as(uuid, content, now, false)
+        self.say_as(uuid, content, Vec::new(), now, false)
+    }
+
+    /// [`Session::say`] for a message that holds long pastes, each as it stands in its text.
+    pub fn say_pasted(
+        &mut self,
+        uuid: String,
+        content: Content,
+        pastes: Vec<String>,
+        now: Instant,
+    ) -> Result<(), Hold> {
+        self.say_as(uuid, content, pastes, now, false)
     }
 
     /// [`Session::say`] for a message Switch writes by itself (a goal's reminder, a handover's
     /// step): the same, but never put back into the user's box.
     pub fn say_own(&mut self, uuid: String, content: Content, now: Instant) -> Result<(), Hold> {
-        self.say_as(uuid, content, now, true)
+        self.say_as(uuid, content, Vec::new(), now, true)
     }
 
-    fn say_as(&mut self, uuid: String, content: Content, now: Instant, own: bool) -> Result<(), Hold> {
+    fn say_as(
+        &mut self,
+        uuid: String,
+        content: Content,
+        pastes: Vec<String>,
+        now: Instant,
+        own: bool,
+    ) -> Result<(), Hold> {
         match self.hold() {
             Some(Hold::Starting) if self.start_overdue() => return Err(Hold::Starting),
             None | Some(Hold::Starting) => {}
@@ -688,7 +706,7 @@ impl Session {
         }
         let written = (self.phase != Phase::Starting).then_some(now);
         self.sent.push(sent(uuid.clone(), &content, own, written));
-        let out = Outgoing::Say { uuid, content };
+        let out = Outgoing::Say { uuid, content, pastes };
         if self.phase == Phase::Starting {
             self.held.push(out);
         } else {

@@ -216,6 +216,9 @@ const PICKER_HEADER: f32 = 22.0;
 const PICKER_ROW: f32 = 25.0;
 const PILL_FONT: f32 = 11.5;
 const CHIPS_PER_PAGE: usize = 3;
+/// A long paste's card in the box at its widest, and its link back into the text.
+const PASTE_CARD_W: f32 = 270.0;
+const SHOW_IN_FIELD: &str = "Show in text field ›";
 const SEND_WITHOUT_BACKUP: &str = "Send anyway (some of your clipboard cannot be put back)";
 
 pub(super) struct Suggestions {
@@ -509,7 +512,17 @@ impl Draw<'_> {
         let pages = chat.attachment_pages();
         let more = if pages > 1 { 62.0 } else { 0.0 };
         let slot = ((r.right() - x - more) / CHIPS_PER_PAGE as f32 - 6.0).clamp(0.0, 150.0);
+        let page_end = chat.chips.len().min((chat.chip_page + 1) * CHIPS_PER_PAGE);
         for (i, chip) in chat.chips.iter().enumerate().skip(chat.chip_page * CHIPS_PER_PAGE).take(CHIPS_PER_PAGE) {
+            if let Chip::Paste(text) = chip {
+                // Wider than a file's chip, as far as the chips after it on the page leave room.
+                let after = (page_end - i - 1) as f32 * (slot + 6.0);
+                let w = (r.right() - more - x - after - 6.0).min(PASTE_CARD_W).max(slot);
+                let card = Rect::new(x, r.y + 1.0, w, 42.0);
+                self.paste_card(p, chat, card, i, text);
+                x = card.right() + 6.0;
+                continue;
+            }
             if chip.picture_bytes().is_some() {
                 let card = Rect::new(x, r.y + 1.0, slot.min(65.0), 42.0);
                 p.rbox(card, 5.0, self.pal.bar);
@@ -552,6 +565,45 @@ impl Draw<'_> {
             let label = format!("{}/{} ›", chat.chip_page + 1, pages);
             self.hit(p, Rect::new(r.right() - 62.0, r.y + 8.0, 60.0, 26.0), &label, Control::MoreChips, false);
         }
+    }
+
+    /// A long paste's card (`pasted.rs`): its first line and size, a click shows it in the viewer;
+    /// "Show in text field ›" puts it back into the box as text, × removes it.
+    fn paste_card(&mut self, p: &mut Painter, chat: &Chat, card: Rect, i: usize, text: &str) {
+        let open = Target::Chat(Control::OpenPaste(i));
+        p.rbox(card, 6.0, if self.hover == Some(open) { self.pal.hover } else { self.pal.bar });
+        self.hits.push((card, open));
+        let icon = Rect::new(card.x + 7.0, card.y + 8.0, 26.0, 26.0);
+        p.rbox(icon, 5.0, self.pal.on);
+        p.icon(mdshared_ui::glyph::DOC, 13.0, icon.cx(), icon.cy(), self.pal.accent);
+        let editable = !chat.editor_locked();
+        let x = icon.right() + 8.0;
+        let right = card.right() - if editable { 20.0 } else { 7.0 };
+        let (first, lines) = super::pasted::summary(text);
+        p.text(Face::Semibold, 11.5, x, card.y + 14.0, first, self.pal.text, (right - x).max(0.0));
+        let detail = super::pasted::detail(lines);
+        let row = card.y + 29.0;
+        if !editable {
+            p.text(Face::Ui, 10.5, x, row, &detail, self.pal.muted, (right - x).max(0.0));
+            return;
+        }
+        let link_w = p.measure(Face::Ui, 10.5, SHOW_IN_FIELD);
+        let room = card.right() - 7.0 - x - link_w - 8.0;
+        // As much of "Pasted text · N lines" as leaves the link its room.
+        let shown = [detail.as_str(), "Pasted text"].into_iter().find(|d| p.measure(Face::Ui, 10.5, d) <= room);
+        let link_x = match shown {
+            Some(d) => {
+                p.text(Face::Ui, 10.5, x, row, d, self.pal.muted, room);
+                x + p.measure(Face::Ui, 10.5, d) + 8.0
+            }
+            None => x,
+        };
+        let link = Rect::new(link_x, row - 8.0, link_w.min(card.right() - 7.0 - link_x).max(0.0), 16.0);
+        let unpaste = Target::Chat(Control::Unpaste(i));
+        let ink = if self.hover == Some(unpaste) { self.pal.text } else { self.pal.accent };
+        p.text(Face::Ui, 10.5, link.x, row, SHOW_IN_FIELD, ink, link.w);
+        self.hits.push((link, unpaste));
+        self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::Remove(i), false);
     }
 
     fn editor(&mut self, p: &mut Painter, chat: &mut Chat) {

@@ -482,6 +482,8 @@ fn message(chat: &super::Chat) -> Result<Option<Content>, &'static str> {
             }
             // Still being read from the clipboard, or failed: not sent as anything.
             super::Chip::Loading(_) | super::Chip::PictureFailed => return Err(PICTURE_UNREADABLE),
+            // In the text (`text_of`).
+            super::Chip::Paste(_) => {}
         }
     }
     let text = text_of(chat)?;
@@ -493,9 +495,10 @@ fn message(chat: &super::Chat) -> Result<Option<Content>, &'static str> {
     Ok(Some(Content::Parts(parts)))
 }
 
-/// The message's text: attached paths, then what was typed.
+/// The message's text: attached paths, then what was typed, then each long paste after a blank
+/// line (sent with `inline_pastes`, so that Claude Code records it in its tags as in a terminal).
 fn text_of(chat: &super::Chat) -> Result<Option<String>, &'static str> {
-    let text = chat.editor.text.replace('\t', " ");
+    let text = super::pasted::joined(&chat.editor.text, &chat.chips).replace('\t', " ");
     if text.chars().any(|c| c.is_control() && c != '\n') {
         return Err(CONTROL);
     }
@@ -531,12 +534,13 @@ pub(super) fn send(tab: &mut Tab, now: Instant) {
         Err(error) => return chat.refused(error, None),
     };
     // Into a running turn: Claude Code may record it only once that turn is over (a goal asks).
-    let text = chat.editor.text.clone();
+    let text = super::pasted::joined(&chat.editor.text, &chat.chips);
+    let pastes: Vec<String> = super::pasted::of(&chat.chips).map(|paste| paste.replace('\t', " ")).collect();
     let session = pane.pinned_id().map(str::to_owned);
     let entered =
         (!st.session.at_rest()).then(|| (text, pane.model.chat.generation, super::goal::transcript_end(pane)));
     let chat = &mut pane.chat;
-    match st.session.say(new_uuid(), content, now) {
+    match st.session.say_pasted(new_uuid(), content, pastes, now) {
         Ok(()) => {
             if let Some((text, generation, at)) = entered {
                 chat.note_entered(&text, session.as_deref(), generation, at);

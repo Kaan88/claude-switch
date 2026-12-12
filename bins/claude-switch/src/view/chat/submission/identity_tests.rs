@@ -306,6 +306,24 @@ fn a_message_of_several_lines_keeps_its_breaks_and_waits_for_the_input_line() {
 }
 
 #[test]
+fn a_long_paste_goes_after_the_text_and_enter_waits_for_its_marker() {
+    let mut f = Fixture::new("pasted", discover);
+    let root = f.root.clone();
+    f.transcript(A, &root);
+    f.tab().apply_live_identity(Some(A));
+    f.chat().demo_progress = true;
+    let now = Instant::now();
+    f.chat().chips.push(Chip::Paste("l1\nl2\nl3\nl4".into()));
+    assert_eq!(f.send("Look at this:", now), None);
+    let writes = std::mem::take(&mut f.chat().writes);
+    assert_eq!(writes, [b"\x1b[200~Look at this:\x1b[201~\x1b[200~l1\rl2\rl3\rl4\x1b[201~".to_vec()]);
+    assert!(f.chat().waiting().is_some(), "Enter waits for the input to show the paste's marker");
+    assert!(AppState::advance_submission(f.tab(), now, true));
+    assert_eq!(f.chat().writes, [b"\r".to_vec()]);
+    assert!(f.chat().waiting().is_none() && f.chat().chips.is_empty());
+}
+
+#[test]
 fn a_pasted_message_is_not_given_up_while_the_window_takes_no_writes() {
     // Pasted just before the window is minimized: Enter cannot go, and the five seconds for the
     // input line to show the text do not pass meanwhile (the text would be left on the input).

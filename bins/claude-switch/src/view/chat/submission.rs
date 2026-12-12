@@ -192,8 +192,15 @@ const BUSY_CMD: &str = "A turn is running. Wait for it to finish before running 
 pub(super) const REMOVE_ATTACHMENTS: &str = "Remove attachments before running a slash command.";
 
 /// A refusal that goes away when the last attachment is removed.
+/// A command takes its attachments as paths after it: a long paste has none.
+pub(super) const PASTE_IN_COMMAND: &str =
+    "A command can’t take a pasted text card. Show it in the text field, or remove it.";
+
 pub(super) fn attachment_error(error: &str) -> bool {
-    error == REMOVE_ATTACHMENTS || error == LINE_TOO_LONG || error.starts_with("This command takes no attachments")
+    error == REMOVE_ATTACHMENTS
+        || error == PASTE_IN_COMMAND
+        || error == LINE_TOO_LONG
+        || error.starts_with("This command takes no attachments")
 }
 
 /// The command and the paths of its attachments together pass what one line may hold.
@@ -2254,6 +2261,7 @@ fn attached_line(chips: &[Chip], line: &str) -> Result<String, &'static str> {
                 paths.push(super::super::attach::save_picture(&png).map_err(|_| NO_PICTURE_FILE)?);
             }
             Chip::Loading(_) | Chip::PictureFailed => return Err(PICTURE_LOADING),
+            Chip::Paste(_) => return Err(PASTE_IN_COMMAND),
         }
     }
     // A path that cannot be passed (a quote, a control character, not UTF-8) must not be dropped
@@ -2312,6 +2320,12 @@ fn message_bytes(chips: &[Chip], text: &str, notice: bool) -> Option<Vec<u8>> {
     }
     // Line breaks stay: the bracketed paste keeps them in one message.
     let text = text.replace('\t', " ");
+    // Each long paste goes after the text as a paste of its own: Claude Code shows it as its
+    // marker and records it in tags of its own, which the sent message shows as a card.
+    let pastes: Vec<String> = super::pasted::of(chips).map(|paste| paste.replace('\t', " ")).collect();
+    if pastes.iter().any(|paste| control_refusal(paste).is_some()) {
+        return None;
+    }
     let paths: Vec<_> = chips
         .iter()
         .filter_map(|chip| match chip {
@@ -2328,10 +2342,14 @@ fn message_bytes(chips: &[Chip], text: &str, notice: bool) -> Option<Vec<u8>> {
     if notice {
         payload = goal::with_over_notice(&payload);
     }
-    if payload.is_empty() && !chips.iter().any(|chip| chip.picture_bytes().is_some()) {
+    if payload.is_empty() && pastes.is_empty() && !chips.iter().any(|chip| chip.picture_bytes().is_some()) {
         return None;
     }
-    Some(if payload.is_empty() { Vec::new() } else { mdshared_term::input::encode_paste(&payload, true) })
+    let mut bytes = if payload.is_empty() { Vec::new() } else { mdshared_term::input::encode_paste(&payload, true) };
+    for paste in &pastes {
+        bytes.extend(mdshared_term::input::encode_paste(paste, true));
+    }
+    Some(bytes)
 }
 
 fn advance_image(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
@@ -2540,7 +2558,10 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
         .replace('\r', "\n");
     let demo_echo;
     let echo = if tab.pane.as_ref().unwrap().chat.demo && picture {
-        demo_echo = format!("{} {expected}", marker_text(&images));
+        demo_echo = format!("{} {}", marker_text(&images), screen::as_shown(&expected));
+        &demo_echo
+    } else if tab.pane.as_ref().unwrap().chat.demo && expected.contains(screen::PASTES_APART) {
+        demo_echo = screen::as_shown(&expected);
         &demo_echo
     } else {
         &expected
@@ -2566,7 +2587,7 @@ fn finish(tab: &mut Tab, now: Instant, paste: &[u8], completion: Completion, ima
     let into_turn = into_turn && !chat.demo;
     let shell = chat.shell_mode && !chat.demo && matches!(completion, Completion::Message(_));
     let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn || echo_first);
-    if expected.contains('\n') || needs_echo || shell {
+    if expected.contains('\n') || expected.contains(screen::PASTES_APART) || needs_echo || shell {
         let Completion::Message(text) = completion else { unreachable!("commands are one line") };
         chat.error = None;
         chat.retry = None;
@@ -2653,7 +2674,8 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
     match input.completion {
         Completion::Message(_) => {
             chat.first_sent |= chat.awaiting_transcript;
-            let (expected, text) = (input.expected, chat.editor.text.clone());
+            // With its long pastes, as the transcript will have the message.
+            let (expected, text) = (input.expected, super::pasted::joined(&chat.editor.text, &chat.chips));
             if input.into_turn {
                 // Into a running turn Claude Code queues it: Chat shows it waiting until the
                 // transcript has it.

@@ -113,6 +113,9 @@ pub enum NoticeKind {
 pub enum ItemKind {
     Prompt {
         text: String,
+        /// Where in `text` each long paste stands, in order: Claude Code recorded it inside
+        /// `<pasted_content>` tags, which are taken out. Chat shows each as a card.
+        pastes: Vec<std::ops::Range<usize>>,
         pictures: Vec<Picture>,
         synthetic: bool,
         /// Sent while a turn ran (a `queued_command` record): Claude Code hands it to the running
@@ -1238,10 +1241,11 @@ impl View {
                         }
                         self.chat.observe(offset, ChatPhase::Active);
                     }
+                    let (text, pastes) = prompt_join(&texts);
                     self.add(
                         id(0),
                         timestamp,
-                        ItemKind::Prompt { text: texts.join("\n"), pictures, synthetic, queued: false },
+                        ItemKind::Prompt { text, pastes, pictures, synthetic, queued: false },
                         changes,
                     );
                 }
@@ -1375,8 +1379,8 @@ impl View {
                     }
                     if !texts.is_empty() || !pictures.is_empty() {
                         self.chat.observe(offset, ChatPhase::Active);
-                        let item =
-                            ItemKind::Prompt { text: texts.join("\n"), pictures, synthetic: false, queued: true };
+                        let (text, pastes) = prompt_join(&texts);
+                        let item = ItemKind::Prompt { text, pastes, pictures, synthetic: false, queued: true };
                         self.add(id(0), timestamp, item, changes);
                     }
                 } else if let Some((kind, text)) = notices::attachment(attachment) {
@@ -1695,41 +1699,69 @@ pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
         .then(|| &attachment["prompt"])
 }
 
-/// A prompt's text as Claude Code showed it: a long paste is recorded wrapped as
-/// `<pasted_content id="N">\n…\n</pasted_content id="N">` (2.1.332, `recorder compat`'s
-/// `queued-text`); the tags go, the text stays. `None` for what is no prompt (see `prompt_text`).
+/// A prompt's text as recorded, when it is one (see `prompt_text`). A long paste is recorded wrapped
+/// as `<pasted_content id="N">\n…\n</pasted_content id="N">` (2.1.332, `recorder compat`'s
+/// `queued-text`); it is judged without the tags, and keeps them for [`prompt_join`], which takes
+/// them out and notes where each paste stands.
 fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     // What Switch put in front of the message is not the user's text.
     let text = crate::goal::without_over_notice(text);
     match unwrap_pastes(text) {
         Cow::Borrowed(text) => prompt_text(text).map(Cow::Borrowed),
-        Cow::Owned(text) => prompt_text(&text).is_some().then_some(Cow::Owned(text)),
+        Cow::Owned(plain) => prompt_text(&plain).is_some().then_some(Cow::Borrowed(text)),
     }
+}
+
+/// A prompt's blocks as one text, a line break between them, with the paste tags taken out; and
+/// where in that text each paste's own text stands (owner, 2026-12-13: a paste shows as a card).
+pub(crate) fn prompt_join<S: AsRef<str>>(blocks: &[S]) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::new();
+    let mut pastes = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
+        }
+        let start = text.len();
+        let (plain, ranges) = split_pastes(block.as_ref());
+        text.push_str(&plain);
+        pastes.extend(ranges.into_iter().map(|r| r.start + start..r.end + start));
+    }
+    (text, pastes)
 }
 
 /// The text with every `<pasted_content …>` tag pair taken out around what it holds.
 pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
-    const OPEN: &str = "<pasted_content";
-    const CLOSE: &str = "</pasted_content";
-    if !text.contains(OPEN) {
+    if !text.contains(PASTE_OPEN) {
         return text.into();
     }
+    split_pastes(text).0.into()
+}
+
+const PASTE_OPEN: &str = "<pasted_content";
+const PASTE_CLOSE: &str = "</pasted_content";
+
+/// [`unwrap_pastes`], with where each paste's text stands in the result (byte ranges, in order).
+/// The line break Claude Code writes inside each tag goes with the tags.
+pub(crate) fn split_pastes(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let mut out = String::with_capacity(text.len());
+    let mut ranges = Vec::new();
     let mut rest = text;
-    while let Some(at) = rest.find(OPEN) {
+    while let Some(at) = rest.find(PASTE_OPEN) {
         let after = &rest[at..];
         let Some(open_end) = after.find('>') else { break };
         let inner = &after[open_end + 1..];
-        let Some(close) = inner.find(CLOSE) else { break };
+        let Some(close) = inner.find(PASTE_CLOSE) else { break };
         let Some(close_end) = inner[close..].find('>') else { break };
         out.push_str(&rest[..at]);
         let body = inner[..close].strip_prefix('\n').unwrap_or(&inner[..close]);
-        out.push_str(body.strip_suffix('\n').unwrap_or(body));
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        ranges.push(out.len()..out.len() + body.len());
+        out.push_str(body);
         rest = &inner[close + close_end + 1..];
     }
     out.push_str(rest);
-    out.into()
+    (out, ranges)
 }
 
 /// Claude Code's record of an Esc: `[Request interrupted by user]`, `… for tool use]`.

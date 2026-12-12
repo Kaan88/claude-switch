@@ -597,7 +597,68 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 }
 
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
+    if let Some((typed, pastes)) = sent_apart(expected) {
+        return shows_pastes(shown, typed, &pastes, allow_paste_marker);
+    }
     allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || rows_match(shown, expected)
+}
+
+/// Between two pastes of one write: a message with long pastes goes as what was typed, then each
+/// paste as a bracketed paste of its own (`submission::message_bytes`), and the text the echo waits
+/// for keeps them apart by this.
+pub(in crate::view::chat) const PASTES_APART: &str = "\x1b[201~\x1b[200~";
+
+/// What was typed and the pastes after it, for a message sent with pastes apart.
+pub(in crate::view::chat) fn sent_apart(expected: &str) -> Option<(&str, Vec<&str>)> {
+    let mut parts = expected.split(PASTES_APART);
+    let typed = parts.next()?;
+    let pastes: Vec<&str> = parts.collect();
+    (!pastes.is_empty()).then_some((typed, pastes))
+}
+
+/// The input as Claude Code shows a message sent with pastes apart: what was typed (or its own
+/// marker), then each paste's marker right after it, `[Pasted text #n +m lines]` (2.1.346,
+/// measured: `typed[Pasted text #1][Pasted text #2 +4 lines]`). A marker may wrap onto the next
+/// row at one of its spaces. A paste Claude Code shows as it is (a newer version's size for its
+/// marker) is taken as well: the whole text, the pastes right after what was typed.
+fn shows_pastes(shown: &str, typed: &str, pastes: &[&str], allow_paste_marker: bool) -> bool {
+    let mut rest = shown.trim_end();
+    let mut markers = true;
+    for _ in pastes {
+        let Some(at) = rest.rfind(PASTE_MARKER) else {
+            markers = false;
+            break;
+        };
+        let marker: Vec<&str> = rest[at..].split('\n').map(str::trim).collect();
+        if !paste_marker(&marker.join(" ")) {
+            markers = false;
+            break;
+        }
+        rest = rest[..at].trim_end();
+    }
+    let typed_shown = if typed.trim().is_empty() {
+        rest.trim().is_empty()
+    } else {
+        allow_paste_marker && paste_marker(rest.trim()) || rows_match(rest, typed)
+    };
+    markers && typed_shown || rows_match(shown, &[typed].iter().chain(pastes).copied().collect::<String>())
+}
+
+/// The input as Claude Code draws a message sent with pastes apart, one marker a row: what the
+/// demo echoes.
+pub(in crate::view::chat) fn as_shown(expected: &str) -> String {
+    let Some((typed, pastes)) = sent_apart(expected) else { return expected.to_owned() };
+    let mut out = typed.to_owned();
+    for (n, paste) in pastes.iter().enumerate() {
+        let breaks = paste.matches('\n').count();
+        out.push('\n');
+        out.push_str(&if breaks > 0 {
+            format!("{PASTE_MARKER}{} +{breaks} lines]", n + 1)
+        } else {
+            format!("{PASTE_MARKER}{}]", n + 1)
+        });
+    }
+    out
 }
 
 /// The CLI may drop a space when it wraps and adds an indent to the next row. Neither

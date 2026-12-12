@@ -107,7 +107,17 @@ fn record(f: &mut Live, offset: u64, kind: ItemKind) {
 }
 
 fn prompt(f: &mut Live, offset: u64, text: &str) {
-    record(f, offset, ItemKind::Prompt { text: text.into(), pictures: Vec::new(), synthetic: false, queued: false });
+    record(
+        f,
+        offset,
+        ItemKind::Prompt {
+            text: text.into(),
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        },
+    );
     let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
     info.prompt = Some(offset);
     info.latest = Some((offset + 1, ChatPhase::Active));
@@ -372,7 +382,13 @@ fn nothing_is_paired_while_a_subagents_conversation_is_open() {
     record(
         &mut f,
         200,
-        ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false },
+        ItemKind::Prompt {
+            text: "continue".into(),
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        },
     );
     let now = f.now;
     let pane = f.tab().pane.as_mut().unwrap();
@@ -702,6 +718,7 @@ fn only_the_turns_last_text_speaks_and_an_older_wordings_reminder_is_not_the_use
         160,
         ItemKind::Prompt {
             text: goal::nudge("Make the tests pass"),
+            pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,
             queued: true,
@@ -2577,7 +2594,13 @@ fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of
     // A task notification's turn was running: Claude Code handed the reminder to it as a queued
     // message, and that turn ended with MET (about the notification, not started by the reminder).
     f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(100);
-    let queued = ItemKind::Prompt { text: goal::nudge(GOAL), pictures: Vec::new(), synthetic: false, queued: true };
+    let queued = ItemKind::Prompt {
+        text: goal::nudge(GOAL),
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: true,
+    };
     record(&mut f, 120, queued);
     answer(&mut f, 200, "The task is done.\n\nGOAL STATUS: MET");
     idle(&mut f);
@@ -2590,7 +2613,13 @@ fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of
     // Absorbed again by the next delivery's turn: sent again all the same (through 0.1.20 it paused
     // as lost); the limit in a row bounds it.
     f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(300);
-    let queued = ItemKind::Prompt { text: goal::nudge(GOAL), pictures: Vec::new(), synthetic: false, queued: true };
+    let queued = ItemKind::Prompt {
+        text: goal::nudge(GOAL),
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: true,
+    };
     record(&mut f, 320, queued);
     answer(&mut f, 400, "Second task done.");
     idle(&mut f);
@@ -3605,7 +3634,11 @@ fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
     for command in ["/model", "/effort", "/add-dir"] {
         let mut f = sleepy();
         let text = command.to_owned();
-        record(&mut f, 950, ItemKind::Prompt { text, pictures: Vec::new(), synthetic: false, queued: false });
+        record(
+            &mut f,
+            950,
+            ItemKind::Prompt { text, pastes: Vec::new(), pictures: Vec::new(), synthetic: false, queued: false },
+        );
         let now = f.now;
         assert_eq!(f.app.sleep_hold(id, now), Some("a model, effort or folder was set in this session"), "{command}");
         assert_eq!(unrest_for_memory(f.tab(), now, false), None, "its memory may still be given back");

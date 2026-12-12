@@ -54,7 +54,11 @@ fn add(m: &mut Model, offset: u64, kind: ItemKind) {
 }
 
 fn prompt(m: &mut Model, offset: u64, text: &str, synthetic: bool) {
-    add(m, offset, ItemKind::Prompt { text: text.into(), pictures: Vec::new(), synthetic, queued: false });
+    add(
+        m,
+        offset,
+        ItemKind::Prompt { text: text.into(), pastes: Vec::new(), pictures: Vec::new(), synthetic, queued: false },
+    );
 }
 
 fn answer(m: &mut Model, offset: u64) {

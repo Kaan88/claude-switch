@@ -207,6 +207,12 @@ fn same_text(prompt: &str, text: &str) -> bool {
     if prompt == text {
         return true;
     }
+    // Long pastes go after the text, each in tags of its own: Claude Code records blank lines
+    // around them that the text sent does not have.
+    let (bare_prompt, bare_text) = (no_blank_lines(prompt), no_blank_lines(text));
+    if (bare_prompt != prompt || bare_text != text) && same_text(&bare_prompt, &bare_text) {
+        return true;
+    }
     // Claude Code writes a picture's marker before the text, often with no space between
     // ("[Image #3]sorting and …", 2.1.332 to 2.1.335, the owner's transcripts): a message with a
     // pasted picture never matched, and its bubble stayed queued (owner, 2026-12-04).
@@ -221,6 +227,11 @@ fn same_text(prompt: &str, text: &str) -> bool {
     let (first, second) = (chars.next(), chars.next());
     matches!(first, Some('"' | '\'' | '/' | '\\' | '~' | '.' | '@' | '['))
         || first.is_some_and(|c| c.is_ascii_alphabetic()) && second == Some(':')
+}
+
+/// The text without its blank lines and the spaces at the end of its lines.
+fn no_blank_lines(text: &str) -> String {
+    text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 /// `prompt` without the picture markers ("[Image #n]") it begins with, and the spaces among them.

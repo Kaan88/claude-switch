@@ -1314,6 +1314,37 @@ fn a_long_paste_is_shown_as_its_text_without_claude_codes_tags() {
 }
 
 #[test]
+fn each_paste_is_noted_where_it_stands_in_the_prompt() {
+    // Claude Code 2.1.346: a typed line, then two pastes, each in its own tags (the same id).
+    let typed = "Fix this, it is a short typed line\n\n";
+    let first = "L".repeat(900);
+    let raw = format!(
+        "{typed}<pasted_content id=\"c068\">\n{first}\n</pasted_content id=\"c068\">\n\n\n\
+         <pasted_content id=\"c068\">\nm\nm\nm\n</pasted_content id=\"c068\">\n"
+    );
+    let folder = Folder::new();
+    let path = folder.session();
+    fs::write(&path, [prompt(&raw), prompt("plain")].concat()).unwrap();
+    let reader = Reader::open(&path, 64 * 1024).unwrap();
+    let prompts: Vec<_> = reader
+        .items()
+        .filter_map(|(_, item)| match &item.kind {
+            ItemKind::Prompt { text, pastes, .. } => Some((text.clone(), pastes.clone())),
+            _ => None,
+        })
+        .collect();
+    let (text, pastes) = &prompts[0];
+    assert_eq!(pastes.len(), 2);
+    assert_eq!(&text[pastes[0].clone()], first);
+    assert_eq!(&text[pastes[1].clone()], "m\nm\nm");
+    assert!(text.starts_with(typed));
+    assert_eq!(prompts[1], ("plain".to_owned(), Vec::new()));
+    // Blocks are joined by a line break, and the ranges move with them.
+    let (joined, ranges) = super::prompt_join(&["a", "b <pasted_content id=\"1\">\nzz\n</pasted_content id=\"1\">"]);
+    assert_eq!((joined.as_str(), &joined[ranges[0].clone()]), ("a\nb zz", "zz"));
+}
+
+#[test]
 fn the_session_a_fork_goes_on_in_is_read_from_the_record_it_writes_last() {
     // Claude Code 2.1.332's `/fork` ends the transcript it leaves with this record.
     const NEXT: &str = "7e6b2a9e-5649-42e7-8db5-01617d00d7cd";
@@ -1418,6 +1449,9 @@ fn an_enlarged_initial_read_returns_to_the_normal_tail_after_replacement() {
 fn the_notice_switch_put_before_a_message_is_not_part_of_the_prompt() {
     let sent = crate::goal::with_over_notice("Thanks, what changed?");
     assert_eq!(prompt_value(&sent).as_deref(), Some("Thanks, what changed?"));
+    // A paste keeps its tags here; the prompt's text is made without them (`prompt_join`).
+    let pasted = "<pasted_content id=\"1\">\nx\n</pasted_content id=\"1\">";
+    assert_eq!(prompt_value(pasted).as_deref(), Some(pasted));
     assert_eq!(prompt_value("plain").as_deref(), Some("plain"));
     // Only at the start and only with the blank line: the user's own mention stays.
     let quoted = format!("see {}\n\nthis", crate::goal::OVER_NOTICE);

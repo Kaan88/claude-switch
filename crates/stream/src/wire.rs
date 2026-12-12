@@ -345,6 +345,10 @@ pub enum Outgoing {
     Say {
         uuid: String,
         content: Content,
+        /// Long pastes the text holds, each as it stands there: Claude Code records each in
+        /// `<pasted_content>` tags in place, as it does a paste into its terminal input
+        /// (`inline_pastes`, 2.1.346, seen).
+        pastes: Vec<String>,
     },
     Request {
         request_id: String,
@@ -774,7 +778,7 @@ fn control_response(v: &Value) -> Incoming {
 /// One line, without its newline. Text is sent as given: nothing trimmed, nothing added.
 pub fn encode(out: &Outgoing) -> String {
     let v = match out {
-        Outgoing::Say { uuid, content } => {
+        Outgoing::Say { uuid, content, pastes } => {
             let content = match content {
                 Content::Text(t) => Value::String(t.clone()),
                 Content::Parts(parts) => Value::Array(
@@ -789,13 +793,17 @@ pub fn encode(out: &Outgoing) -> String {
                         .collect(),
                 ),
             };
-            json!({
+            let mut v = json!({
                 "type": "user",
                 "message": {"role": "user", "content": content},
                 "parent_tool_use_id": null,
                 "session_id": "",
                 "uuid": uuid,
-            })
+            });
+            if !pastes.is_empty() {
+                v["inline_pastes"] = json!(pastes);
+            }
+            v
         }
         Outgoing::Request { request_id, body } => {
             json!({"type": "control_request", "request_id": request_id, "request": request_body(body)})

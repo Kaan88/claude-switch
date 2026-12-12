@@ -74,6 +74,7 @@ impl Ui {
             };
             let tx = body.x + geo.tx;
             let mut py = y + geo.ty;
+            let marked = self.find_card_marks(row);
             let mut frame_hit = |r, action| {
                 let Some(hit) = intersection(r, body) else { return false };
                 self.hits.push((hit, action));
@@ -81,7 +82,23 @@ impl Ui {
             };
             match row.style {
                 // A neutral bubble; answers have no mark and no bubble.
-                Style::Prompt => p.rbox(frame, 16.0_f32.min(frame.h / 2.0), crate::view::look::bubble(pal)),
+                Style::Prompt => {
+                    p.rbox(frame, 16.0_f32.min(frame.h / 2.0), crate::view::look::bubble(pal));
+                    if let Id::Message(id) = row.id {
+                        let text = row.body.is_some() || !row.pictures.is_empty();
+                        let top = py - super::rows::pastes_height(row.pastes.len(), text);
+                        for (index, card) in row.pastes.iter().enumerate() {
+                            let w = super::rows::PASTE_W.min(geo.tw);
+                            let y = top + index as f32 * (super::rows::PASTE_H + super::rows::PASTE_GAP);
+                            let r = Rect::new(tx, y, w, super::rows::PASTE_H);
+                            if intersection(r, body).is_none() {
+                                continue;
+                            }
+                            let hot = frame_hit(r, Action::Pasted(id, index));
+                            paint_paste_card(p, pal, r, card, hot, marked.get(index).copied().flatten());
+                        }
+                    }
+                }
                 Style::Answer => {}
                 Style::Tool | Style::Group | Style::Edit => {
                     let action = match &row.id {
@@ -263,8 +280,8 @@ impl Ui {
             {
                 let mut buttons = Vec::new();
                 if let Some(actions) = row.actions {
-                    if let Some(body) = &row.body {
-                        let word = if self.copied.as_deref() == Some(body.raw()) { "Copied" } else { "Copy" };
+                    if let Some(source) = row.copy_source() {
+                        let word = if self.copied.as_deref() == Some(source) { "Copied" } else { "Copy" };
                         buttons.push((mdshared_ui::glyph::COPY, word, Action::CopyMessage(id)));
                     }
                     if actions.rewind {
@@ -336,6 +353,31 @@ impl Ui {
         }
         p.restore(clip);
     }
+}
+
+/// A long paste in a sent message: a document icon, its first line cut short, and "Pasted text"
+/// with its line count; a click opens it in the viewer. `marked` is a find match in it (current
+/// or not).
+fn paint_paste_card(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    card: &super::rows::PasteCard,
+    hot: bool,
+    marked: Option<bool>,
+) {
+    p.frame(r, 8.0, if hot { pal.hover } else { pal.page }, pal.line);
+    if let Some(current) = marked {
+        let colour = if current { pal.find_current } else { pal.find_mark };
+        p.fill_a(r, colour, if current { 0.35 } else { 0.22 });
+    }
+    let icon = Rect::new(r.x + 8.0, r.y + 8.0, 28.0, 28.0);
+    p.rbox(icon, 6.0, pal.on);
+    p.icon(mdshared_ui::glyph::DOC, 14.0, icon.cx(), icon.cy(), pal.accent);
+    let x = icon.right() + 9.0;
+    let w = (r.right() - x - 8.0).max(0.0);
+    p.text(Face::Semibold, 12.0, x, r.y + 15.0, &card.first, pal.text, w);
+    p.text(Face::Ui, 11.0, x, r.y + 31.0, &card.detail(), pal.muted, w);
 }
 
 /// Pictures as thumbnails from `(x, y)` in `width`: each keeps its aspect within its slot, framed

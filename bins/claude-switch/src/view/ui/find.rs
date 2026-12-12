@@ -129,7 +129,7 @@ impl Ui {
             return;
         }
         let due = if !query_same {
-            let size: usize = self.rows.iter().filter_map(|r| r.body.as_ref()).map(|b| b.text().len()).sum();
+            let size: usize = self.rows.iter().map(|r| find_text(r).len()).sum();
             if size <= c.small { now } else { c.edited.unwrap_or(now) + TYPING }
         } else {
             c.last.map_or(now, |last| last + STREAMING)
@@ -142,11 +142,7 @@ impl Ui {
         let query = c.find.field.text().to_owned();
         let matcher = if query_same { c.find.compiled() } else { c.find.compile() };
         if matcher.is_some() && c.built != Some(self.rows_gen) {
-            c.texts = self
-                .rows
-                .iter()
-                .map(|r| r.body.as_ref().map_or_else(Vec::new, |b| b.text().chars().collect()))
-                .collect();
+            c.texts = self.rows.iter().map(|r| find_text(r).chars().collect()).collect();
             c.built = Some(self.rows_gen);
         }
         // The current match, to keep when only the conversation changed: its row and place in it.
@@ -165,10 +161,12 @@ impl Ui {
             for (i, chars) in c.texts.iter().enumerate().filter(|(_, chars)| !chars.is_empty()) {
                 found.clear();
                 matcher.find(chars, &mut found);
-                let Some(text) = self.rows.get(i).and_then(|r| r.body.as_ref()).map(|b| b.text()) else { continue };
                 if found.is_empty() {
                     continue;
                 }
+                let Some(row) = self.rows.get(i) else { continue };
+                let text = find_text(row);
+                let text = &*text;
                 let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
                 let first = hits.len();
                 for &(a, b) in &found {
@@ -180,7 +178,8 @@ impl Ui {
                 if hits.len() == first {
                     continue;
                 }
-                by_row.insert(self.rows[i].id.clone(), (first..hits.len(), text.len()));
+                let shown = row.body.as_ref().map_or(0, |b| b.text().len());
+                by_row.insert(self.rows[i].id.clone(), (first..hits.len(), shown));
             }
         }
         let empty = hits.is_empty();
@@ -216,8 +215,19 @@ impl Ui {
         }
         let Some(hit) = self.find.as_ref().and_then(|c| c.find.current()) else { return };
         let Some(row) = self.rows.get(hit.start.line as usize) else { return };
-        let Some(body) = &row.body else { return };
-        let Some(first) = body.text_rects(hit.start.col..hit.end.col).first().copied() else { return };
+        let shown = row.body.as_ref().map_or(0, |b| b.text().len());
+        let first = if hit.end.col <= shown {
+            let Some(body) = &row.body else { return };
+            let Some(first) = body.text_rects(hit.start.col..hit.end.col).first().copied() else { return };
+            first
+        } else {
+            // In a paste's card above the text.
+            let Some(card) = card_of(row, hit.start.col) else { return };
+            let text = row.body.is_some() || !row.pictures.is_empty();
+            let top = -super::rows::pastes_height(row.pastes.len(), text)
+                + card as f32 * (super::rows::PASTE_H + super::rows::PASTE_GAP);
+            Rect::new(0.0, top, 0.0, super::rows::PASTE_H)
+        };
         let y = row.top + row.geo.ty + first.y;
         let height = self.shown_body().h;
         if y >= self.offset + EDGE && y + first.h <= self.offset + height {
@@ -248,6 +258,10 @@ impl Ui {
         let current_late = shown.filter(|i| range.contains(i) && *i >= range.start + MARKED);
         for i in range.clone().take(MARKED).chain(current_late) {
             let Some(hit) = matches.get(i) else { break };
+            // A match in a paste's card is marked on the card (`find_card_marks`).
+            if hit.end.col > *len {
+                continue;
+            }
             let (colour, alpha) = if shown == Some(i) { (pal.find_current, current) } else { (pal.find_mark, others) };
             for r in text.text_rects(hit.start.col..hit.end.col) {
                 let r = Rect::new(at.0 + r.x, at.1 + r.y, r.w, r.h);
@@ -256,6 +270,27 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// For each paste card of `row`, whether a match is in it: `Some(true)` for the current one.
+    pub(super) fn find_card_marks(&self, row: &super::rows::Row) -> Vec<Option<bool>> {
+        let mut marks = vec![None; row.pastes.len()];
+        if row.pastes.is_empty() || self.find_off() {
+            return marks;
+        }
+        let Some(c) = &self.find else { return marks };
+        let Some((range, len)) = c.by_row.get(&row.id) else { return marks };
+        let shown = c.find.current_index();
+        for i in range.clone() {
+            let Some(hit) = c.find.matches().get(i) else { break };
+            if hit.start.col < *len {
+                continue;
+            }
+            if let Some(card) = card_of(row, hit.start.col).and_then(|card| marks.get_mut(card)) {
+                *card = Some(card.unwrap_or(false) || shown == Some(i));
+            }
+        }
+        marks
     }
 
     /// The matches of the conversation, as the bar counts them.
@@ -312,4 +347,32 @@ impl Ui {
         self.cache = None;
         true
     }
+}
+
+/// The text Find searches in a row: what it shows, then each paste of a sent message (a line
+/// break before each), so a word in a paste is found and marked on its card.
+pub(super) fn find_text(row: &super::rows::Row) -> std::borrow::Cow<'_, str> {
+    let shown = row.body.as_ref().map_or("", |b| b.text());
+    if row.pastes.is_empty() {
+        return shown.into();
+    }
+    let mut text = shown.to_owned();
+    for card in &row.pastes {
+        text.push('\n');
+        text.push_str(&card.text);
+    }
+    text.into()
+}
+
+/// The card of `row` whose paste holds the byte `col` of its [`find_text`].
+fn card_of(row: &super::rows::Row, col: usize) -> Option<usize> {
+    let mut at = row.body.as_ref().map_or(0, |b| b.text().len());
+    for (index, card) in row.pastes.iter().enumerate() {
+        let start = at + 1;
+        at = start + card.text.len();
+        if (start..=at).contains(&col) {
+            return Some(index);
+        }
+    }
+    None
 }

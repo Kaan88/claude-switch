@@ -54,6 +54,8 @@ enum Action {
     Group(ItemId),
     Tool(ItemId),
     Picture(ItemId, usize),
+    /// A long paste's card in a sent message: its text in the viewer.
+    Pasted(ItemId, usize),
     File(NamedFile),
     Editor,
     Reading,

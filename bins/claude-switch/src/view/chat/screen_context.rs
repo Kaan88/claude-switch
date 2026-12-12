@@ -446,7 +446,13 @@ mod tests {
         put(
             &mut model,
             20,
-            ItemKind::Prompt { text: want.into(), pictures: Vec::new(), synthetic: false, queued: true },
+            ItemKind::Prompt {
+                text: want.into(),
+                pastes: Vec::new(),
+                pictures: Vec::new(),
+                synthetic: false,
+                queued: true,
+            },
         );
         assert!(!observe(&mut chat, &model, &screen));
         assert_eq!(chat.screen_context.text(), Some(want));

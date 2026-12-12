@@ -419,6 +419,68 @@ fn thumbs(id: ItemId, count: usize, caption: impl Fn(usize) -> String) -> impl I
     (0..count).map(move |index| Thumb { id, index, caption: caption(index) })
 }
 
+/// A long paste in a message the user sent, shown as a card (owner, 2026-12-13): its first line,
+/// how many lines it has, and its text for the viewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PasteCard {
+    pub first: String,
+    pub lines: usize,
+    pub text: String,
+}
+
+impl PasteCard {
+    pub fn new(text: &str) -> Self {
+        let first = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+        PasteCard { first: one_line(first, 200), lines: text.lines().count().max(1), text: text.to_owned() }
+    }
+
+    /// "Pasted text · 40 lines" under the first line.
+    pub fn detail(&self) -> String {
+        match self.lines {
+            1 => "Pasted text".to_owned(),
+            n => format!("Pasted text · {n} lines"),
+        }
+    }
+}
+
+/// A paste card's size in a message's bubble, and the room under each.
+pub(super) const PASTE_W: f32 = 280.0;
+pub(super) const PASTE_H: f32 = 44.0;
+pub(super) const PASTE_GAP: f32 = 6.0;
+
+/// The height the cards of a message take above its text (with the gap under the last when there
+/// is text under them).
+pub(super) fn pastes_height(count: usize, text: bool) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    count as f32 * (PASTE_H + PASTE_GAP) - if text { 0.0 } else { PASTE_GAP }
+}
+
+/// The pastes of a message shown as cards: all but one the message starts with. Chat sends what
+/// was typed as a paste of its own (a bracketed paste, so that its line breaks stay), and Claude
+/// Code records a long one in the same tags as a paste: a message that starts with a paste is
+/// read as typed there, and a card only follows something else (`submission::message_bytes`).
+pub(super) fn card_pastes(text: &str, pastes: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+    pastes.iter().filter(|r| text.get(..r.start).is_some_and(|before| !before.trim().is_empty())).cloned().collect()
+}
+
+/// What the user typed around the pastes of a message: `text` without the `pastes` ranges, the
+/// line breaks Claude Code put around each taken out with them.
+pub(super) fn typed_text(text: &str, pastes: &[std::ops::Range<usize>]) -> String {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for range in pastes {
+        let (Some(before), true) = (text.get(at..range.start), range.end <= text.len()) else { break };
+        parts.push(before);
+        at = range.end;
+    }
+    parts.push(text.get(at..).unwrap_or(""));
+    let parts: Vec<&str> =
+        parts.iter().map(|part| part.trim_matches(['\n', '\r'])).filter(|part| !part.trim().is_empty()).collect();
+    parts.join("\n\n")
+}
+
 pub(super) struct Row {
     pub id: Id,
     pub style: Style,
@@ -428,6 +490,10 @@ pub(super) struct Row {
     pub title: String,
     pub stamp: String,
     pub body: Option<Body>,
+    /// A sent message's long pastes, as cards above its text.
+    pub pastes: Vec<PasteCard>,
+    /// What Copy gives for a message whose text is not all shown (its pastes are cards).
+    pub source: Option<String>,
     pub pictures: Vec<Thumb>,
     pub files: Vec<NamedFile>,
     pub outputs: Vec<Output>,
@@ -461,6 +527,11 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// What Copy gives for the row's message: all of it, its pastes too.
+    pub fn copy_source(&self) -> Option<&str> {
+        self.source.as_deref().or_else(|| self.body.as_ref().map(Body::raw))
+    }
+
     pub fn footer_step(&self) -> f32 {
         // Prompt and answer frames both end at the right edge of the reading column.
         if self.actions.is_some() && self.message_time.is_some() && self.geo.x + self.geo.w < 220.0 {
@@ -736,6 +807,8 @@ impl Rows<'_> {
             title: String::new(),
             stamp: String::new(),
             body: None,
+            pastes: Vec::new(),
+            source: None,
             pictures: Vec::new(),
             files: Vec::new(),
             outputs: Vec::new(),
@@ -772,8 +845,11 @@ impl Rows<'_> {
         let pictures = row.pictures.len();
         if row.style == Style::Prompt {
             let room = Geometry::prompt_max(self.width) - 2.0 * BUBBLE_PAD;
-            let used = row.body.as_ref().map_or(0.0, Body::used_width).max(thumbs_width(room, pictures));
+            let cards = if row.pastes.is_empty() { 0.0 } else { PASTE_W.min(room) };
+            let used = row.body.as_ref().map_or(0.0, Body::used_width).max(thumbs_width(room, pictures)).max(cards);
             row.geo = Geometry::new(row.style, self.width, (used + 2.0 * BUBBLE_PAD + 1.0).max(40.0));
+            // The text starts under the cards: selection, find and painting all go from `ty`.
+            row.geo.ty += pastes_height(row.pastes.len(), row.body.is_some() || pictures > 0);
         }
         let content = row.body.as_ref().map_or(0.0, Body::height) + thumbs_height(row.geo.tw, pictures);
         let (h, gap) = match row.style {
@@ -966,12 +1042,21 @@ impl Rows<'_> {
     fn item(&mut self, id: ItemId, item: &Item, line: Line, files: Option<&Files>) {
         let open = line.open;
         let mut row = match &item.kind {
-            ItemKind::Prompt { text, pictures, synthetic, .. } => {
+            ItemKind::Prompt { text, pastes, pictures, synthetic, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Prompt);
                 let rewind = crate::view::chat::question::rewind::listed(text);
                 let branch = self.actions.branch.contains(&id);
                 row.actions = (self.actions.on && !synthetic).then_some(Actions { rewind, newest: false, branch });
-                row.body = (!text.is_empty()).then(|| self.shape(&row.id, text, row.geo.tw, BodyKind::Prompt, files));
+                // Each long paste is a card above what was typed (owner, 2026-12-13).
+                let pastes = card_pastes(text, pastes);
+                let cards = !pastes.is_empty();
+                let typed = if cards { typed_text(text, &pastes) } else { text.clone() };
+                if cards {
+                    row.pastes = pastes.iter().filter_map(|r| text.get(r.clone())).map(PasteCard::new).collect();
+                    row.source = Some(text.clone());
+                }
+                row.body =
+                    (!typed.is_empty()).then(|| self.shape(&row.id, &typed, row.geo.tw, BodyKind::Prompt, files));
                 let count = pictures.len();
                 row.pictures.extend(thumbs(id, count, move |i| {
                     if count > 1 { format!("Pasted picture {}", i + 1) } else { "Pasted picture".into() }

@@ -43,7 +43,6 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 
 ## Open
 
-- **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13, two ChatGPT screenshots): a long paste in Chat's message box becomes a card above the text (an icon, the paste's first line cut short, "Pasted text" and a "Show in text field ›" link that puts it back into the box as text), so the draft stays short; it is sent as the full text, as now. In the conversation (Chat and the Session view) the sent message shows the same card beside the typed text, and a click opens the pasted text in the viewer pane (title "Pasted text", Copy, scrollable). Where each paste sits is known: Claude Code records a long paste inside `<pasted_content id="N">` tags, which Switch takes out today (DESIGN.md line ~1033, the Prompt row), so old messages get cards too; one card per tag. Decide: the size that makes a card (Claude Code's own marker, `[Pasted text #n +m lines]`, is the natural one); several pastes in one message; how the rich paste (`rich_paste.rs`, HTML to Markdown) and pictures sit beside cards; that sending through the terminal still pastes the text whole (`IN_PLACE_INLINE` and the echo wait); Rewind and Edit of a message with cards; search finds text inside a card. Code: `view/chat/input.rs`, `composer.rs`, `rich_paste.rs`, the sent bubble (`Preview::sent`) and the viewer.
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13): handovers no longer leave duplicates, but copies still collect (Open a copy, forks, `--fork-session`, account copies from before `account_copy.rs`). A manual scan on 2026-12-10 found 8: sessions whose every user and assistant record (matched by content, not uuid) is also in a longer session that begins the same. An action lists them first (name, folder, date, the session that holds it all), then sends the ticked ones to the Recycle Bin through `delete::delete` (transcript and its own folder). Never a running session, nothing changed in the last 15 minutes, and two sessions that went on separately from one handover note are not duplicates (each holds turns the other lacks). The same scan's other rule, an original with no turns after a handover note that names it, is a second category for older leftovers.
 - **A housekeeping page** (owner, 2026-12-13): one place that lists what is left behind, with sizes, and removes it on a click: git worktrees of the session folders' repositories (branch merged or not, uncommitted or unpushed work named, `git worktree remove` only when clean), folders that once were worktrees and are no longer registered, handover notes in `%APPDATA%\\claude-switch\\handover` whose sessions are gone, `marks.json` entries for sessions that no longer exist (67 of 258 on 2026-12-13), and build output (the cargo build folders under `D:\\cargo-build`, `E:\\cargo-target`) with the free space of each drive. Nothing is removed without the list shown first; worktrees with work in them are only listed.
 - **Session records of ended processes** (owner, 2026-12-13): Claude Code leaves `sessions/<pid>.json` behind when its process ends without cleaning up (seen 2026-12-11: `kaankasim/cli/sessions/30612.json` named mdapps with pid 30612 gone). Check that every reader (`running::scan_folders`, the account checks, the open refusals) treats a record whose pid is gone, or whose pid now belongs to another program (compare the process start time), as not running and never as a reason to refuse; then remove such records, or list them on the housekeeping page.
@@ -150,6 +149,23 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - Release runbook: already in DESIGN.md ("run Actions › Claude Code withdrawals", around line 3092); nothing to move.
 
 ## Completed follow-ups
+
+- **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13; done 2026-12-13 on
+  `todo/paste-cards`): a paste Claude Code would show as its marker (more than 800 UTF-16 units or
+  more than two line breaks, measured on 2.1.346) waits in the box as a card above the text, with
+  its first line, "Pasted text · N lines", Show in text field ›, × and a click that opens it in the
+  viewer. It is sent after the typed text as a bracketed paste of its own (the echo wait reads
+  `typed[Pasted text #1 +m lines]`), or in a JSON tab named in `inline_pastes`; either way Claude
+  Code records it in its own tags, and the sent message shows the same card in Chat and the Session
+  view (viewer with Copy, Copy gives all, Find searches inside cards). Decided: several pastes are
+  several cards; rich paste converts first; pictures and files sit beside cards; a command or shell
+  line keeps a paste as text; a saved draft keeps cards as text; a message that starts with a paste
+  shows it as text (Chat's own typed text of more than two lines is recorded that way). DESIGN.md
+  "Long pastes as cards". Checked: unit tests (threshold, bytes, echo reading with wrapped markers,
+  the JSON line, rows, Find, the demo send), Claude Code 2.1.346 in a terminal by hand (markers,
+  transcript tags, `inline_pastes`), offscreen shots (`chat_shots`, state `pasted`). Not seen: the
+  running app on Windows or macOS against a real Claude Code, and a rewind's text for a message
+  with cards.
 
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder

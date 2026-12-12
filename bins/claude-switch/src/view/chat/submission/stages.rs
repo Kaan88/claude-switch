@@ -445,7 +445,7 @@ pub(super) fn shows_sent(tab: &Tab, expected: &str, images: &[u32], allow_single
 }
 
 pub(super) fn shown_exactly(tab: &Tab, expected: &str) -> bool {
-    if expected.contains('\n') {
+    if expected.contains('\n') || expected.contains(screen::PASTES_APART) {
         return screen::shows_lines(&tab.term.screen, expected);
     }
     // A command line longer than the terminal is wide wraps onto more rows.
