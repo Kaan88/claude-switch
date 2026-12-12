@@ -131,8 +131,11 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
         st.hits.push((r, t));
         y += 32.0 + 26.0;
     } else {
-        let (slug, app) = st.folder_open(&s.cwd, s.last_app);
-        let name = st.account_name(slug);
+        let (slug, app) = st.session_open(&s.id).unwrap_or_else(|| {
+            let (slug, app) = st.folder_open(&s.cwd, s.last_app);
+            (slug.to_owned(), app)
+        });
+        let name = st.account_name(&slug);
         let app = if app == App::Cli { "CLI" } else { "Desktop" };
         let buttons = [
             (format!("Open in {app} as {name}"), true, Target::OpenDefault),

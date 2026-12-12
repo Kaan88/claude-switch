@@ -312,10 +312,9 @@ impl AppState {
                 }
             }
             OPEN_LAST => {
-                if let Some(s) = self.selected_session() {
-                    let id = s.id.clone();
-                    let (account, app) = self.folder_open(&s.cwd, s.last_app);
-                    let account = account.to_owned();
+                if let Some(id) = self.selected_session().map(|s| s.id.clone())
+                    && let Some((account, app)) = self.session_open(&id)
+                {
                     self.open(now, &id, account, app);
                 }
             }
@@ -329,9 +328,9 @@ impl AppState {
                 }
             }
             OPEN_JSON => {
-                if let Some(s) = self.selected_session() {
-                    let id = s.id.clone();
-                    let account = self.folder_open(&s.cwd, s.last_app).0.to_owned();
+                if let Some(id) = self.selected_session().map(|s| s.id.clone())
+                    && let Some((account, _)) = self.session_open(&id)
+                {
                     self.open_json(now, &id, account);
                 }
             }
@@ -555,10 +554,12 @@ impl AppState {
         }
     }
 
-    /// Opens a copy of a session (a fork, a new session) in the CLI as the current account: safe
-    /// while the original runs anywhere. The carry warning applies to it too.
+    /// Opens a copy of a session (a fork, a new session) in the CLI as the account that owns it
+    /// ([`Self::session_owner`]), else the current account: safe while the original runs
+    /// anywhere. The carry warning applies to it too.
     pub fn open_copy(&mut self, now: Instant, id: &str) {
-        self.open_copy_as(now, id, self.current().slug.clone());
+        let account = self.session_owner(id).unwrap_or_else(|| self.current().slug.clone());
+        self.open_copy_as(now, id, account);
     }
 
     pub fn open_copy_as(&mut self, now: Instant, id: &str, account: String) {
@@ -599,7 +600,7 @@ impl AppState {
                 let name = self.account_name(account);
                 let done = format!("Opened a copy of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
                 if self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli))) {
-                    self.remember_folder_open(&session.cwd, account, App::Cli);
+                    self.remember_session_open(id, &session.cwd, account, App::Cli);
                     if delete && self.source.is_demo() {
                         self.toast("Demo: the original was not deleted".into(), now);
                     } else if delete {
@@ -737,7 +738,7 @@ impl AppState {
                     if let Some(folder) = picked {
                         self.set_session_folder(id, &folder);
                     }
-                    self.remember_folder_open(&session.cwd, account, app);
+                    self.remember_session_open(id, &session.cwd, account, app);
                 }
             }
         }

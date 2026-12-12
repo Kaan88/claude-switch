@@ -206,6 +206,9 @@ pub struct AppState {
     pub by_id: HashMap<String, usize>,
     pub running: Vec<Running>,
     pub statuses: HashMap<String, AccountStatus>,
+    /// Each transcript's last `session-owner` account as last read, with the file's size and
+    /// modification time then ([`AppState::session_owner`]).
+    pub session_owners: HashMap<std::path::PathBuf, crate::folder_defaults::OwnerRead>,
     pub usage: crate::usage::Usage,
     pub usage_warnings: crate::usage_warnings::Warnings,
     pub notifications: crate::attention::Notifications,
@@ -393,6 +396,7 @@ impl AppState {
             by_id: HashMap::new(),
             running: Vec::new(),
             statuses: HashMap::new(),
+            session_owners: HashMap::new(),
             usage,
             usage_warnings,
             notifications: Default::default(),

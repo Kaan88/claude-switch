@@ -3890,6 +3890,22 @@ Open action uses the session’s last app when there is no folder preference; Ne
 CLI in that case. A removed account falls back to the selected account without changing the
 preferred app. Defaults do not change the global account selection.
 
+**A session opens as the account that owns it (owner, 2026-12-11).** Claude Code records the
+account a session runs as (`session-owner` records, `accountUuid`) and asks "This session belongs
+to another account" when it is resumed as another. So the plain Open (double-click, Enter, the
+details pane's primary button, the palette), Shift+double-click's JSON mode and **Open a copy**
+(`launch::fork`, `--fork-session`) take the account named by the transcript's last `session-owner`
+record when it is one of Switch's accounts, matched by each account's `.claude.json`
+`oauthAccount.accountUuid` (so only an account logged in to the CLI matches). The app is still the
+folder default's. With no owner record, or an owner that is none of Switch's, Open takes the
+folder default and Open a copy the selected account, as before. **Open as…**, **Open in CLI** and
+**Open in Desktop** of the row menu still use the account chosen there (Claude Code then asks, and
+`account_copy.rs` adopts the copy). A launch as the session's owner does not make that account the
+folder's default (the app is still remembered): the default stays for new sessions and sessions
+with no owner. The owner is read by `account_copy::last_owner` (the same records the copy check
+reads, from the end of the file) and kept per transcript until its size or modification time
+changes; the demo reads none.
+
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever
 Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say.
