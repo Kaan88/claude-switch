@@ -1196,11 +1196,14 @@ impl Worker {
             }
             // As for monitors: the open tasks of the session the process left (a handover in
             // place, `/clear`) are the main conversation's only.
-            let tasks = if self.child.is_none() {
+            let mut tasks = if self.child.is_none() {
                 reader.mcp_tasks_with(&self.inherited_monitors, now_ms)
             } else {
                 reader.mcp_tasks()
             };
+            // A task whose `run` call is not in this transcript (carried from the session left,
+            // or known only from a `result` call) takes the call kept for its job.
+            crate::worker_calls::fill(&mut tasks);
             // A task without its own start ends by time: look again then.
             let task_expiry = tasks.iter().filter_map(|t| t.expires_ms).min();
             self.monitor_expiry = self.monitor_expiry.into_iter().chain(task_expiry).min();

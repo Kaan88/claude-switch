@@ -5234,7 +5234,15 @@ shows “Not reported” and contributes only to the total.
 
 **MCP tasks** have cards in Agents in both Session view and Chat. The chevron or detail line
 expands a card. A workers call shows its worker, effort and job label when supplied. The reader
-keeps only these display fields and the directory from the call's input. The expanded card shows
+keeps only these display fields and the directory from the call's input. Only the `run` call
+names them, and a session that follows a handover holds none: its task is carried from the
+session left (in place or after `/clear`; the left transcript's `run` call comes with the carried
+task) or known only from a later `result` call (a new tab). So every `run` call a pane reads is
+also kept by job id in Switch's own `worker-calls.json` (the newest 500 jobs; `bridge::calls`,
+`worker_calls.rs`), which outlives the original that a handover sends to the Recycle Bin, and a
+task with no `run` call of its own takes the call kept for its job, else the label, worker and
+folder of the bridge's own state file for it (which names no effort, so the worker's default
+effort shows). The expanded card shows
 those fields, status, recorded start and end times, elapsed time and up to four lines of the
 result. Full result opens the recorded output, Output opens a bridge job in Workers, and Show call
 jumps to the original tool call. The expanded text is laid out on first expansion and cached with
