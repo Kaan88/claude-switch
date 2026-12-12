@@ -12,7 +12,7 @@ fn demo() -> AppState {
 fn codex_starts_in_the_folder_with_the_note_after_the_options() {
     let folder = std::env::temp_dir().join("cs-codex folder");
     let program = Path::new("C:/tools/codex.exe");
-    let l = codex_launch(program, &folder, "--looks like an option");
+    let l = codex_launch(program, &folder, Some("--looks like an option"));
     assert_eq!(l.program, program);
     assert_eq!(l.cwd.as_deref(), Some(folder.as_path()), "started in the session's folder");
     assert_eq!(
@@ -21,6 +21,28 @@ fn codex_starts_in_the_folder_with_the_note_after_the_options() {
     );
     assert_eq!(l.label, "Codex · cs-codex folder");
     assert!(l.env_remove.iter().any(|k| k == "CLAUDE_CONFIG_DIR"), "no Claude account leaks in");
+    let fresh = codex_launch(program, &folder, None);
+    assert_eq!(fresh.args, ["--cd".to_owned(), folder.to_string_lossy().into_owned()], "a new session: no prompt");
+    assert_eq!(fresh.cwd.as_deref(), Some(folder.as_path()));
+    assert!(fresh.env_remove.iter().any(|k| k == "CLAUDE_CONFIG_DIR"), "no Claude account leaks in");
+    assert!(!fresh.env.keys().any(|k| k.starts_with("CODEX_")), "no Codex overrides: the owner's own config applies");
+}
+
+#[test]
+fn new_codex_tab_asks_for_a_folder_only_and_opens_a_tab_that_is_no_claude_session() {
+    let mut st = demo();
+    st.command(std::time::Instant::now(), crate::actions::NEW_CODEX, None);
+    assert!(matches!(st.dialog, Some(crate::dialogs::Dialog::NewSession(_))));
+    let folder = st.sessions[0].cwd.clone();
+    crate::dialogs::text_input(&mut st, &folder.to_string_lossy());
+    crate::dialogs::click(&mut st, std::time::Instant::now(), crate::dialogs::OK, 0.0);
+    assert!(st.dialog.is_none(), "{:?}", st.info.as_ref().map(|i| i.message().to_owned()));
+    let tab = st.tabs.shown().expect("the new tab is shown");
+    assert_eq!(tab.codex.as_deref(), Some(folder.as_path()));
+    assert!(tab.opencode.is_none());
+    assert!(tab.session.is_none() && tab.account.is_none() && tab.pane.is_none() && tab.cwd.is_none());
+    assert!(tab.label.starts_with("Codex · "));
+    assert!(tab.term.screen.row_text(0).contains("new session"), "no first prompt");
 }
 
 #[test]
@@ -71,6 +93,7 @@ fn the_demo_opens_a_codex_tab_beside_the_source_and_records_nothing() {
     let at = ids.iter().position(|&id| id == claude).unwrap();
     assert_eq!(ids[at + 1], tab, "next to the source session's tab");
     assert!(st.tabs.get(tab).unwrap().label.starts_with("Codex · "));
+    assert_eq!(st.tabs.get(tab).unwrap().codex.as_deref(), Some(session.cwd.as_path()), "a Codex tab like any other");
     assert_eq!(format!("{:?}", st.marks), marks);
     assert!(st.by_id.contains_key(&session.id), "the original stays");
     let (url, whole) = st.continue_in_chatgpt(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();

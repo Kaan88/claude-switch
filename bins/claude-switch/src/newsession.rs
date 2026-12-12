@@ -36,6 +36,29 @@ const APP: u8 = 2;
 const LIST: u8 = 3;
 const JSON: u8 = 4;
 
+/// A picker for a folder only: the program its tab runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderOnly {
+    OpenCode,
+    Codex,
+}
+
+impl FolderOnly {
+    fn title(self) -> &'static str {
+        match self {
+            Self::OpenCode => "New OpenCode tab",
+            Self::Codex => "New Codex tab",
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::OpenCode => "Your own OpenCode setup, in a terminal tab. Not a Claude session.",
+            Self::Codex => "Your own Codex CLI setup, in a terminal tab. Not a Claude session.",
+        }
+    }
+}
+
 pub struct NewSession {
     field: TextField,
     hit: Option<FieldHit>,
@@ -46,13 +69,13 @@ pub struct NewSession {
     folder_key: Option<String>,
     focus: u8,
     error: Option<&'static str>,
-    /// "New OpenCode tab": the folder only; OpenCode has no Claude account or app.
-    opencode: bool,
+    /// "New OpenCode tab" or "New Codex tab": the folder only; neither has a Claude account or app.
+    folder_only: Option<FolderOnly>,
     /// Start found this folder missing and offered to create it: Start again with the same text
     /// creates it. Any edit of the field withdraws the offer.
     create: Option<PathBuf>,
     /// "Open in JSON mode" is offered: Settings › Chat talks to Claude Code through the terminal
-    /// (on JSON a new session opens in JSON mode anyway), and this is not the OpenCode picker.
+    /// (on JSON a new session opens in JSON mode anyway), and this is not a folder-only picker.
     json_offered: bool,
     /// "Open in JSON mode" is ticked: Start opens the new session as a one-off JSON tab
     /// (`AppState::open_json`'s path; owner, 2026-12-03). Off each time the dialog opens, never
@@ -195,7 +218,7 @@ impl NewSession {
             folder_key: None,
             focus: 0,
             error: None,
-            opencode: false,
+            folder_only: None,
             create: None,
             json_offered: st.config.chat.engine() == ChatEngine::Terminal,
             json: false,
@@ -206,8 +229,9 @@ impl NewSession {
         picker
     }
 
-    pub(crate) fn for_opencode(st: &AppState) -> Self {
-        Self { opencode: true, json_offered: false, ..Self::new(st) }
+    /// The picker for a folder only, starting an OpenCode or a Codex tab.
+    pub(crate) fn folder_only(st: &AppState, kind: FolderOnly) -> Self {
+        Self { folder_only: Some(kind), json_offered: false, ..Self::new(st) }
     }
 
     fn sync_defaults(&mut self, st: &AppState) {
@@ -229,11 +253,11 @@ impl NewSession {
     pub(super) fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
         let pal = d.pal;
         // The card without the list's rows: the fields, the list's label and gap, the footer.
-        let fixed = if self.opencode { 132.0 } else { 216.0 } + 28.0 + DIALOG_FOOTER;
+        let fixed = if self.folder_only.is_some() { 132.0 } else { 216.0 } + 28.0 + DIALOG_FOOTER;
         let list_height = self.list.height(h - 48.0 - fixed);
         let card = dialog_card(600.0, fixed + list_height, w, h);
         let footer = d.card(p, card);
-        d.title(p, card, if self.opencode { "New OpenCode tab" } else { "New session" });
+        d.title(p, card, self.folder_only.map_or("New session", FolderOnly::title));
         let x = card.x + DIALOG_PAD;
         let width = card.w - 2.0 * DIALOG_PAD;
 
@@ -267,9 +291,8 @@ impl NewSession {
             p.rbox_a(Rect::new(x - 1.0, y - 1.0, width + 2.0, list_height + 2.0), 5.0, pal.popup, 0.6);
         }
         y += list_height + 10.0;
-        if self.opencode {
-            let note = "Your own OpenCode setup, in a terminal tab. Not a Claude session.";
-            p.text(Face::Ui, 12.0, x, y + 8.0, note, pal.muted, width);
+        if let Some(kind) = self.folder_only {
+            p.text(Face::Ui, 12.0, x, y + 8.0, kind.note(), pal.muted, width);
             d.footer(p, footer, &[("Start", true, OK), ("Cancel", false, CANCEL)]);
             return;
         }
@@ -311,7 +334,7 @@ impl NewSession {
 
     /// Desktop is chosen: it asks for its own folder, so the field is not used.
     fn folder_unused(&self) -> bool {
-        !self.opencode && self.app == App::Desktop
+        self.folder_only.is_none() && self.app == App::Desktop
     }
 
     /// The tick can be changed: offered, and the app is the CLI (JSON mode is Claude Code's CLI).
@@ -380,9 +403,15 @@ impl NewSession {
                         path.is_dir()
                     }
                 }) {
-                    Ok(cwd) if self.opencode => {
+                    Ok(cwd) if self.folder_only == Some(FolderOnly::OpenCode) => {
                         if let Err(e) = st.open_opencode_tab(&cwd, crate::opencode_tab::Start::Fresh) {
                             st.error("Could not open OpenCode", e);
+                        }
+                        return false;
+                    }
+                    Ok(cwd) if self.folder_only == Some(FolderOnly::Codex) => {
+                        if let Err(e) = st.open_codex_tab(&cwd, None) {
+                            st.error("Could not open Codex", e);
                         }
                         return false;
                     }
@@ -451,7 +480,7 @@ impl NewSession {
     fn tab(&mut self, back: bool) {
         let json = self.json_enabled();
         self.focus = match (self.focus, back) {
-            _ if self.opencode => FOLDER,
+            _ if self.folder_only.is_some() => FOLDER,
             (LIST, true) => FOLDER,
             (FOLDER | LIST, false) | (APP, true) => ACCOUNT,
             (ACCOUNT, false) | (JSON, true) => APP,

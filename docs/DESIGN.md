@@ -579,6 +579,23 @@ whether a later first message keeps that id could only be seen with a model requ
 relied on.
 A folder that is gone is listed in the "Tabs not reopened" notice.
 
+**Codex tabs.** The palette's **New Codex tab…** opens the same folder-only picker ("New Codex tab",
+`NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
+(`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
+install whose `codex.cmd` is on the path), the plain shell's sanitized environment and no Codex
+overrides, so the owner's own config applies, run as `codex --cd <folder>` with the folder also as
+the process folder. The handover preview's **In Codex CLI** opens the same kind of tab in the
+source session's folder, beside the source's tab, with the note (or the request to read the saved
+file, as for Claude Code) after `--`, so a note that starts like an option is never read as one.
+The tab is labelled “Codex · <folder>”, shows the OpenCode tab's terminal glyph and keeps its
+folder in its own field (`Tab::codex`); like an OpenCode tab it has no session id, account or pane,
+so it is never a list row and gets no Chat, Session view, live-record matching, send gate, usage or
+handover. A Codex tab is not saved in `terminal-tabs.json` and does not reopen at startup, as a
+shell tab: `codex resume --last` would bring back the last session, but it was not checked against
+`codex --help` (Codex was not installed where this was built), neither whether it keeps to the
+folder it runs in nor whether `resume` takes `--cd`, so a restored tab could open another folder's
+session or fail at every start. Codex keeps its own sessions; `codex resume` in the tab finds them.
+
 **Find in a terminal.** Ctrl+Shift+F while the terminal has the keyboard (Windows Terminal's key;
 Ctrl+F stays the program's), "Find in terminal" in the palette or "Find…" in the tab's menu opens a
 bar at the top right of the terminal shown; in Chat it opens the terminal drawer and sits over it.

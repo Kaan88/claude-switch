@@ -1,10 +1,16 @@
-//! "In Codex CLI" and "In ChatGPT app" in the handover preview: the handover note as the first
-//! message of a new Codex CLI session or a new chat in the ChatGPT desktop app, each in the
-//! session's folder. Like "In OpenCode" the Claude session is left as it is.
+//! Codex tabs, and "In Codex CLI" and "In ChatGPT app" in the handover preview: the palette's
+//! "New Codex tab…" starts the owner's normal Codex CLI in a folder, and the handover preview
+//! sends the handover note as the first message of a new Codex CLI session or a new chat in the
+//! ChatGPT desktop app, each in the session's folder. Like "In OpenCode" the Claude session is
+//! left as it is. See DESIGN.md, "Codex tabs".
 //!
 //! Codex CLI (checked with `codex --help`): `codex [OPTIONS] [PROMPT]` starts the interactive
-//! CLI with a first prompt, and `-C, --cd <DIR>` sets its working root. The prompt goes after
-//! `--`, so a note that starts like an option is never taken for one.
+//! CLI, with a first prompt when one is given, and `-C, --cd <DIR>` sets its working root. The
+//! prompt goes after `--`, so a note that starts like an option is never taken for one.
+//!
+//! A Codex tab is not reopened at startup: `codex resume --last` was not checked against the
+//! installed CLI (whether it keeps to the folder, and whether `resume` takes `--cd`), so a saved
+//! tab could resume another folder's session or fail at every start.
 //!
 //! ChatGPT desktop app (the app that took over the Codex app; learn.chatgpt.com, "Commands",
 //! deep links): `codex://new?prompt=<text>&path=<absolute folder>` opens a new local chat in that
@@ -96,12 +102,16 @@ pub fn codex_label(folder: &Path) -> String {
     format!("Codex · {}", folder_name(folder))
 }
 
-/// A plain shell's sanitized environment (Claude Code's variables removed), the folder as the
-/// process folder and as Codex's `--cd`, and the prompt after `--`.
-pub fn codex_launch(program: &Path, folder: &Path, prompt: &str) -> Launch {
+/// A plain shell's sanitized environment (Claude Code's variables removed) and no Codex overrides,
+/// so the owner's own config applies; the folder as the process folder and as Codex's `--cd`, and
+/// a first prompt, if any, after `--`.
+pub fn codex_launch(program: &Path, folder: &Path, prompt: Option<&str>) -> Launch {
     let mut l = launch::shell(folder);
     l.program = program.to_owned();
-    l.args.extend(["--cd".into(), folder.to_string_lossy().into_owned(), "--".into(), prompt.into()]);
+    l.args.extend(["--cd".into(), folder.to_string_lossy().into_owned()]);
+    if let Some(prompt) = prompt {
+        l.args.extend(["--".into(), prompt.into()]);
+    }
     l.label = codex_label(folder);
     l
 }
@@ -187,25 +197,43 @@ pub fn chatgpt_toast(whole: bool) -> &'static str {
 }
 
 impl AppState {
-    /// A new Codex CLI tab in the session's folder with the handover as its first prompt, beside
-    /// the source session's tab. Nothing is recorded: there is no Claude session to link.
-    pub fn continue_in_codex(&mut self, session: &Session, text: &str, saved: &Path) -> Result<u64, String> {
-        let folder = &session.cwd;
-        let prompt = crate::compact_open::first_prompt(text, saved)?;
-        let tab = if self.source.is_demo() {
+    pub fn ask_new_codex_tab(&mut self) {
+        self.check_folders();
+        self.dialog = Some(crate::dialogs::new_codex_dialog(self));
+    }
+
+    /// Opens a Codex CLI tab in `folder` and shows it: a new session, with `prompt` as its first
+    /// message when given. The demo opens a placeholder tab.
+    pub fn open_codex_tab(&mut self, folder: &Path, prompt: Option<&str>) -> Result<u64, String> {
+        let id = if self.source.is_demo() {
             let mut term = crate::term::Term::empty(self.grid);
-            term.feed(b"Demo Codex tab (handover as the first prompt); no program started\r\n");
+            let what = if prompt.is_some() { "handover as the first prompt" } else { "new session" };
+            term.feed(format!("Demo Codex tab ({what}); no program started\r\n").as_bytes());
             let color = self.pal().muted;
             self.tabs
                 .open(crate::tabs::NewTab { label: codex_label(folder), color, session: None, account: None }, term)
         } else {
             if !folder.is_dir() {
-                return Err("The original session folder is not available.".into());
+                return Err(format!("{} is not an available folder.", folder.display()));
             }
             let program = codex_program().ok_or("Codex CLI not found on PATH.")?;
-            let l = codex_launch(&program, folder, &prompt);
+            let l = codex_launch(&program, folder, prompt);
             self.open_tab(&l, None, None).map_err(|e| format!("Could not start Codex: {e}"))?
         };
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.codex = Some(folder.to_owned());
+        }
+        Ok(id)
+    }
+
+    /// A new Codex CLI tab in the session's folder with the handover as its first prompt, beside
+    /// the source session's tab. Nothing is recorded: there is no Claude session to link.
+    pub fn continue_in_codex(&mut self, session: &Session, text: &str, saved: &Path) -> Result<u64, String> {
+        if !self.source.is_demo() && !session.cwd.is_dir() {
+            return Err("The original session folder is not available.".into());
+        }
+        let prompt = crate::compact_open::first_prompt(text, saved)?;
+        let tab = self.open_codex_tab(&session.cwd, Some(&prompt))?;
         if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != tab).map(|t| t.id) {
             self.tabs.place_after(tab, source);
         }

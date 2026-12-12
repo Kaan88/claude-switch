@@ -361,7 +361,7 @@ impl AppState {
         let tab = self.tabs.get(id);
         tab.and_then(|t| t.folder.clone())
             .or_else(|| self.tab_folder(id))
-            .or_else(|| tab.and_then(|t| t.opencode.clone()))
+            .or_else(|| tab.and_then(|t| t.opencode.clone().or_else(|| t.codex.clone())))
             // Bounded: a folder on a share that does not answer must not hold the window.
             .filter(|c| self.source.is_demo() || saved::folder_answers(c, saved::FOLDER_PROBE) == Some(true))
             .unwrap_or_else(|| self.source.home())

@@ -78,6 +78,7 @@ const SET_GOAL: u32 = 249;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
+pub const NEW_CODEX: u32 = 251;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
 pub const SPLIT_DOWN: u32 = 245;
@@ -149,6 +150,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(crate::compact_dialog::COMMAND, "session.compact", crate::compact_dialog::LABEL),
     Command::new(NEW_SHELL, "tab.new_shell", "New shell tab").keys("Ctrl+Shift+T"),
     Command::new(NEW_OPENCODE, "tab.new_opencode", "New OpenCode tab…"),
+    Command::new(NEW_CODEX, "tab.new_codex", "New Codex tab…"),
     Command::new(NEXT_TAB, "tab.next", "Next tab").keys("Ctrl+Tab"),
     Command::new(PREV_TAB, "tab.previous", "Previous tab").keys("Ctrl+Shift+Tab"),
     Command::new(CLOSE_TAB, "tab.close", "Close terminal tab").keys("Ctrl+Shift+W"),
@@ -270,6 +272,7 @@ impl AppState {
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
             NEW_OPENCODE => self.ask_new_opencode_tab(),
+            NEW_CODEX => self.ask_new_codex_tab(),
             FIND_TERMINAL => self.open_find(),
             SPLIT_RIGHT | SPLIT_DOWN => {
                 if let Some(t) = self.tabs.active {

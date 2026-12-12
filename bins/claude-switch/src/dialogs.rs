@@ -228,7 +228,12 @@ pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
 
 /// The New session picker for a folder only, starting an OpenCode tab.
 pub(crate) fn new_opencode_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::for_opencode(st)))
+    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::OpenCode)))
+}
+
+/// The New session picker for a folder only, starting a Codex CLI tab.
+pub(crate) fn new_codex_dialog(st: &AppState) -> Dialog {
+    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Codex)))
 }
 
 /// What the goal dialog says before "Start goal": what Switch will do and how to stop it.

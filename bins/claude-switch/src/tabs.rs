@@ -88,6 +88,8 @@ pub struct Tab {
     pub attention: crate::attention::TabAttention,
     /// An OpenCode tab: the folder it runs in. Not a Claude session: no account, transcript or pane.
     pub opencode: Option<PathBuf>,
+    /// A Codex CLI tab (`codex_open`): the folder it runs in. Not a Claude session either.
+    pub codex: Option<PathBuf>,
     /// The folder the tab's program was started in, whatever it is (new panes start there).
     pub folder: Option<PathBuf>,
     /// Further panes the tab is split into (`panes`); `term` is pane 0.
@@ -334,6 +336,7 @@ impl Tabs {
             term,
             pane: None,
             opencode: None,
+            codex: None,
             attention: Default::default(),
             folder: None,
             panes: Default::default(),
@@ -558,7 +561,7 @@ pub fn draw(
                     p.icon(crate::opencode_tab::GLYPH, 13.0, gx, gy, if s.active { pal.accent } else { pal.muted });
                 }
                 None => p.icon(glyph::OUTLINE, 13.0, gx, gy, if s.active { pal.accent } else { pal.muted }),
-                Some(_) if tabs.get(*id).is_some_and(|t| t.opencode.is_some()) => {
+                Some(_) if tabs.get(*id).is_some_and(|t| t.opencode.is_some() || t.codex.is_some()) => {
                     p.icon(crate::opencode_tab::GLYPH, 13.0, gx, gy, if s.active { pal.accent } else { pal.muted });
                 }
                 Some(c) => p.rbox(Rect::new(gx - 4.5, gy - 4.5, 9.0, 9.0), 4.5, *c),
