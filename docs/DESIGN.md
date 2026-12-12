@@ -4035,6 +4035,35 @@ original's delete is refused because the file still says it is pinned; the notic
 move is not saved yet and to delete the original by hand afterwards, not "Unpin it first"
 (which the window, showing it unpinned, would contradict).
 
+## Clean up duplicates
+
+Copies of a session still collect: Open a copy, forks and `--fork-session`, and account copies
+from before `account_copy.rs`. **Clean up duplicates…** (the session list's archive menu and the
+palette) lists them first and deletes only what the user ticks. The scan
+(`claude_switch_core::duplicates`) reads every listed session's whole transcript, so it runs off
+the window's thread while the dialog says "Scanning the transcripts…"; a result that comes after
+the dialog closed is dropped. Each transcript is read as the ordered list of its `user` and
+`assistant` records, each by a hash of its role and `message.content` (object keys in sorted
+order), never its uuid, which a copy changes. Two kinds are listed:
+
+- **All in** (a copy): session A begins with the same record as session B, every record of A is
+  in B, and B has more records; with the same records, the later changed file is the copy. The
+  holder named is the longest such session, which is never listed itself. Two sessions that went
+  on separately from one handover note each hold turns the other lacks, so neither is a copy.
+- **Handed over:** a prompt of session N (its text, not a tool result) has a handover note's
+  `## Source session` section whose `ID:` line names session O, and O has no record timestamped
+  after that prompt. N is the holder. These are older leftovers from before a handover deleted
+  its original. A session that is a copy is listed as that only.
+
+A running session and a transcript changed in the last 15 minutes are never listed. Each row
+gives the title, folder, last activity and the holder's title; copies come first and are ticked,
+handed-over originals are not (their holder keeps a summary, not the turns). A row that is
+pinned, open in a tab or running in a tab is shown with that reason and cannot be ticked.
+**Delete** (not the default button; Enter and Escape cancel) sends each ticked session through
+the list's own Delete ("Deleting a session": checked again, transcript and its own folder to the
+Recycle Bin, marks and summary removed), then says in one toast how many went, or in one notice
+which were kept and why. `--demo` lists made-up findings and deletes nothing.
+
 ## Background notices and notification area
 
 An embedded Claude tab can ask for attention when it is not the focused window's selected

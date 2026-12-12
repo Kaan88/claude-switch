@@ -611,6 +611,10 @@ impl AppState {
                 self.branch_written(cx.now(), *job, written);
                 cx.request_redraw_all();
             }
+            Msg::DuplicatesFound(found) => {
+                self.duplicates_found(found);
+                cx.request_redraw_all();
+            }
             Msg::AttachPictures(id, files, chat) => {
                 if chat {
                     self.chat_attach(id, &files);

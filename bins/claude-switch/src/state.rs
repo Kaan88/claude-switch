@@ -64,6 +64,8 @@ pub enum Msg {
     HandoverNotice(crate::compact_cli::Notice),
     /// A branch's transcript copy was written (or not) off the window's thread.
     BranchWritten(Box<crate::actions::BranchJob>, Result<(), String>),
+    /// The duplicates scan finished off the window's thread (`duplicates`).
+    DuplicatesFound(Vec<claude_switch_core::duplicates::Found>),
 }
 
 /// The height of a folder heading and of a session row in the list.
