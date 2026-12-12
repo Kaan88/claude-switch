@@ -1,6 +1,6 @@
-//! The user's own messages in Chat are rendered as the answers are when they carry a web link
-//! or code (owner, 2026-12-02: a pasted `[title](url)` showed raw), in a bubble as wide
-//! as their lines, while what was sent stays the message's text.
+//! The user's own messages in Chat are rendered as the answers are when they carry Markdown
+//! (owner, 2026-12-02: a pasted `[title](url)` showed raw; 2026-12-13: headings, lists, bold and
+//! tables too), in a bubble as wide as their lines, while what was sent stays the message's text.
 use serde_json::{Value, json};
 
 use super::quiet_tests::{fixture, model, paint};
@@ -145,5 +145,50 @@ fn sent_links_and_code_render_as_in_answers_and_copy_keeps_the_sent_text() {
         let (x, y) = along(linked)[1];
         assert!(ui.sent_link_at(x, y).is_none(), "{name}: \"See\" is not the link");
         assert!(along(coded).into_iter().all(|(x, y)| ui.sent_link_at(x, y).is_none()), "{name}");
+    }
+}
+
+const MARKDOWN: &str = "## Plan for the **release**\n\n- check `cargo test`\n- read the *notes*\n  - then ~~skip~~ ship\n\n> Quoted: keep `pkg/__init__.py` as is\n\n| step | who |\n|---|:-:|\n| build | CI |\n| tag | me |";
+const DUNDER: &str = "**Fix** pkg/__init__.py and src/**/foo";
+
+#[test]
+fn sent_markdown_renders_every_block_kind_and_keeps_paths_as_typed() {
+    let scratch = crate::testing::Scratch::new("cs-sent-blocks");
+    let dir = scratch.to_path_buf();
+    let path = fixture(&dir, &[sent(0, MARKDOWN), sent(1, DUNDER)]);
+    for (name, pal) in
+        [("sent-blocks-dark", mdshared_ui::theme::DARK), ("sent-blocks-light", mdshared_ui::theme::LIGHT)]
+    {
+        let mut model = model(&path, &dir);
+        let mut ui = Ui::default();
+        let _bmp = paint(&mut ui, &mut model, &pal, name);
+        let prompts: Vec<&Row> = ui.rows.iter().filter(|r| r.style == Style::Prompt).collect();
+        let body = |text: &str| {
+            let row = prompts.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == text)).expect(text);
+            (*row, row.body.as_ref().unwrap())
+        };
+        let (row, text) = body(MARKDOWN);
+        assert!(text.preview().is_some(), "{name}: rendered");
+        assert!(
+            text.text().starts_with("Plan for the release\ncheck cargo test\nread the notes"),
+            "{name}: {:?}",
+            text.text()
+        );
+        assert_eq!(ui.message_source(&row.id), Some(MARKDOWN), "{name}: Copy gives what was sent");
+        // The quote fits its line, and the bubble holds the table's last row with its padding.
+        let preview = text.preview().unwrap();
+        let quote = text.text().find("Quoted").unwrap();
+        let lines = preview.text_rects(quote..quote + "Quoted: keep pkg/__init__.py as is".len());
+        assert!(lines.iter().all(|l| (l.y - lines[0].y).abs() < 1.0), "{name}: the quote wraps: {lines:?}");
+        let me = text.text().rfind("me").unwrap();
+        let last = preview.text_rects(me..me + 2)[0];
+        assert!(
+            last.bottom() + 6.0 <= text.height() && text.height() <= last.bottom() + 30.0,
+            "{name}: {last:?} in {}",
+            text.height()
+        );
+        let (row, text) = body(DUNDER);
+        assert_eq!(text.text(), DUNDER, "{name}: as typed");
+        assert_eq!(ui.message_source(&row.id), Some(DUNDER));
     }
 }
