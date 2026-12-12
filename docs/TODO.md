@@ -1,43 +1,24 @@
 # Where this stands and what is next
 
-Updated 2026-12-07. Read `DESIGN.md` first.
+Updated 2026-12-13. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.17 (tag `v0.1.17`, 2026-12-07), after four Fable release-review rounds over `v0.1.16..main`; the last found nothing blocking and its two minors were fixed.
-- **Merged since 0.1.16 (2026-12-06/07), none seen in the running app yet:** the UX batches 1-5 and
-  polish; the review fixes of `ae42cab3..main`; keep background shells (setting, on by default; the
-  hand-set variable in the first account's `settings.json` was removed 2026-12-07, backup
-  `settings.json.bak-bgshell`); background tasks in the side panel and goals waiting on work; Chat
-  search (Ctrl+Shift+F) and Copy on every answer; toolkit pin `010ac7e` with its pieces (undo in
-  fields, Menu key, tooltip shortcuts, batched drops, usage bars, guarded updater); Claude Code alone
-  by default (OpenCode and claude-workers opt-in, tested before use, changeable in Settings); the
-  Workers page with plain names and effort levels.
-- **Also merged 2026-12-07:** Chat sending (multi-line slash commands, terminal-only commands from
-  Chat, read-only MCP server list on Settings › Claude Code › Status, waiting on a missing input
-  line), handovers and duplicates ("Hand over at" in tokens, default 250K, or a percentage 25-95, or
-  Claude Code's point; the early "quiet" point removed; originals to the Recycle Bin once the new
-  session is verified and covers them; account copies recognised), search summaries in the
-  background, hand over and open in Codex CLI and the ChatGPT app; then `fix/chat-polish`,
-  `fix/handover-safety` and `fix/gates-and-tests` (jump lines, queue nits, two tabs on one session,
-  the update restart marker, connectors in JSON tabs, gates counting waiting agents, Insert keys
-  only where the toolkit allows). Fable reviewed the first part as a whole (2026-12-07, nothing
-  serious); all its findings are fixed and merged. From now on batches merge on a green full test
-  run and Fable reviews them as a whole (owner, 2026-12-07).
-- **TODO cleaned up (2026-12-07):** nothing is open in this file except the owner's live checks
-  below, what the owner parked, what belongs to another repository, and nothing else (batch 4 merged). Every owner decision of the plan was accepted on 2026-12-07.
-- **Not built, from the MCP item:** turning a server off per folder (Claude Code has no `claude mcp`
-  command for it; `/mcp disable` writes `disabledMcpServers` in the project entry of `.claude.json`)
-  and the per-tab "Artifacts tools" switch (the narrowest way needs one logged run with a live Claude
-  Code). The duplicate pairs left from before the fix were
-  cleared on 2026-12-07 (55 originals to the Recycle Bin; 6 kept because they had turns after the handover).
-- **Owed before the next release:** a Fable review of everything since 0.1.16 (release rule); the
-  open-PR check below; the owner's live checks in "Owner's live checks before 0.1.17" (the new
-  screens, helper test calls, a Haiku handover, the new delete rules and the rest are listed there).
-- **Housekeeping:** locked worktree folders under `Desktop/cs-wt` (`b1-reap`, `b4-bg`, `fix-review`,
-  `claude-first`, `workers-page`, `handover-dups`, `ux-dead-ends`, `ux-opening`, `ux-words`) hold merged work; delete
-  them once nothing holds them. `E:/cargo-target/main-check` (8.3 GB) and `main-merge` are check
-  builds and can go.
+- **Last release:** 0.1.22 (tag `v0.1.22`, 2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
+  sessions; 0.1.21 Claude Code 2.1.340's screens, goals that end on MET, your own Claude Code version; 0.1.22 Codex
+  app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.
+- **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
+  top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
+- **Open pull requests:** Dependabot's cargo update (#44, superseding #41). **Open issues:** #40 and #42, Claude Code
+  2.1.341 and 2.1.346 failing the daily check (the first Open item).
+- **In a cloud session (Linux container, no Windows desktop):** `cargo build`, `cargo test --workspace`, clippy and
+  fmt run there (the Linux port is in `main`); the Windows and macOS halves are checked by CI's other jobs, so push a
+  branch, open a PR and let CI pass before merging. Not available there: the running app on the owner's PC, the
+  owner's sessions, accounts and `%APPDATA%\claude-switch`, the workers MCP server, and Claude Code's real screens
+  except through CI's `cli-compat` workflow and its recordings (artifacts `cli-compat-<version>`, readable with
+  `gh run download`). Screens are checked with the offscreen screenshot tests (`--demo`, the `shots` tests), never by
+  driving a desktop. Items that need the owner's machine (the housekeeping page's real folders, session records of
+  ended processes) are built against fixtures and listed as not seen in the running app.
 - **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (open, the owner's to
   merge); the app-pin table PR #314 is merged.
 - **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
@@ -142,7 +123,7 @@ Memory, CPU, sessions, first checks:
 
 - A Claude Code version chip (owner, 2026-12-13: deferred): in the status bar, "Claude Code 2.1.340 ✓" when up to date and checked, "2.1.340 · 2.1.346 waiting ⚠" when a newer version failed the daily check (tooltip names what Chat cannot read and the issue; a click opens it), "2.1.346 (not checked) ⚠" when installed outside Switch; small and grey when all is well.
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
-- A Linux port and carrying sessions between Windows and Linux: a maybe, not for this release; the first step later is a Linux `cargo check` CI job (estimate and work list in git history of this file, 2026-12-01).
+- Carrying one session on between Windows and Linux: not planned (the Linux port shipped in 0.1.20; Import sessions covers moving work).
 - Settings as in-window pages, then the toolkit's theme cards: deferred past this release (every page inline first, then `settings::Form::inline` with `show_as_theme_cards`).
 - The `fixed | agent` automatic handover setting: kept until a live run of the agent trigger (then removed after a week of clean logs).
 - Memory idea 3, restart a long-lived idle tab by size: parked for later.
