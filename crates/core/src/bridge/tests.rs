@@ -371,6 +371,153 @@ fn codex_exec_items_render_in_order_without_config_warnings_or_turn_markers() {
     );
 }
 
+fn expected_entry(kind: Kind, title: &str, text: &str) -> Entry {
+    Entry { kind, title: title.to_owned(), text: text.to_owned() }
+}
+
+#[test]
+fn codex_app_server_items_render_in_order_and_clear_running_commands() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-codex-app-server");
+    let path = t.0.join("job_a_1.jsonl");
+    let fixture = include_str!("fixtures/codex-app-server.jsonl");
+    let (start, rest) = fixture.split_at(fixture.find(r#"{"method":"item/commandExecution/outputDelta""#).unwrap());
+    put(&path, start);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.pending.rows(true), [expected_entry(Kind::Tool, "Running", "Get-Content missing.txt")]);
+    assert_eq!(tail.pending.rows(false), [expected_entry(Kind::Error, "Did not finish", "Get-Content missing.txt")]);
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(rest.as_bytes()).unwrap();
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty());
+    let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Text, "", "I'll check the worker log first."),
+            (Kind::Error, "Exit 1", "Get-Content missing.txt"),
+            (Kind::Note, "Output", "Cannot find path 'missing.txt'."),
+            (Kind::Tool, "Edited", "src/worker.rs (update)"),
+            (Kind::Tool, "Exit 0", "git diff --check"),
+            (Kind::Note, "Output", "Diff check passed."),
+            (Kind::Text, "", "Updated the worker log reader.\n\n- Checked the patch."),
+        ]
+    );
+}
+
+#[test]
+fn codex_app_server_tracks_plan_and_tool_calls_and_reports_turn_failure() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-codex-app-server-plan");
+    let path = t.0.join("job_a_1.jsonl");
+    put(
+        &path,
+        concat!(
+            r#"{"method":"turn/plan/updated","params":{"turnId":"t","plan":[{"step":"Old step","status":"pending"}]}}"#,
+            "\n",
+            r#"{"method":"turn/plan/updated","params":{"turnId":"t","plan":[{"step":"Inspect","status":"completed"},{"step":"Build","status":"inProgress"},{"step":"Review","status":"pending"}]}}"#,
+            "\n",
+            r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"m","server":"demo","tool":"check","status":"inProgress"}}}"#,
+            "\n",
+        ),
+    );
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    let current_plan = [
+        expected_entry(Kind::Note, "Done", "Inspect"),
+        expected_entry(Kind::Note, "In progress", "Build"),
+        expected_entry(Kind::Note, "To do", "Review"),
+    ];
+    let rows = tail.pending.rows(true);
+    assert_eq!(rows[0], expected_entry(Kind::Tool, "Running", "demo/check"));
+    assert_eq!(rows[1], expected_entry(Kind::Note, "Current plan", ""));
+    assert_eq!(rows[2..], current_plan);
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for line in [
+        r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"m","server":"demo","tool":"check","status":"failed","error":{"message":"Unavailable"}}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"demo","tool":"check","status":"completed"}}}"#,
+        r#"{"method":"error","params":{"error":{"message":"Connection closed."},"willRetry":false}}"#,
+        r#"{"method":"turn/completed","params":{"turn":{"id":"t","status":"failed","error":{"message":"Disconnected"}}}}"#,
+        r#"{"method":"turn/completed","params":{"turn":{"id":"other","status":"interrupted","error":null}}}"#,
+    ] {
+        writeln!(file, "{line}").unwrap();
+    }
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty());
+    assert_eq!(
+        tail.entries.into_iter().collect::<Vec<_>>(),
+        [
+            expected_entry(Kind::Error, "demo/check", "Unavailable"),
+            expected_entry(Kind::Tool, "MCP finished", "demo/check"),
+            expected_entry(Kind::Error, "Error", "Connection closed."),
+            expected_entry(Kind::Error, "Turn failed", "Disconnected"),
+            current_plan[0].clone(),
+            current_plan[1].clone(),
+            current_plan[2].clone(),
+            expected_entry(Kind::Error, "Turn failed", "interrupted"),
+        ]
+    );
+}
+
+#[test]
+fn codex_app_server_renders_completed_items_without_their_starts() {
+    let cases = [
+        (
+            json!({"type":"reasoning","summary":["Check the paths.","Compare both formats."],"content":[]}),
+            expected_entry(Kind::Thought, "", "Check the paths.\n\nCompare both formats."),
+        ),
+        (json!({"type":"plan","text":"Check the build."}), expected_entry(Kind::Note, "Plan", "Check the build.")),
+        (
+            json!({"type":"webSearch","query":"Rust documentation"}),
+            expected_entry(Kind::Tool, "Web search", "Rust documentation"),
+        ),
+        (
+            json!({"type":"dynamicToolCall","tool":"check","status":"failed","success":false}),
+            expected_entry(Kind::Error, "Tool failed", "check"),
+        ),
+    ];
+    for (item, expected) in cases {
+        let frame = json!({"method":"item/completed","params":{"item":item}});
+        assert_eq!(parse_line(frame.to_string().as_bytes()), [expected]);
+    }
+}
+
+#[test]
+fn codex_tail_accepts_both_formats_with_interleaved_noise() {
+    let t = TempDir::new("bridge-codex-mixed-noise");
+    let path = t.0.join("job_a_1.jsonl");
+    let mut lines = String::from(concat!(
+        "{\"type\":\"bridge\",\"message\":\"Worker started\"}\n",
+        "{\"type\":\"turn.started\"}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Exec text\"}}\n",
+    ));
+    lines.push_str(&text_line("Stray OpenCode text"));
+    lines.push_str(include_str!("fixtures/codex-app-server.jsonl"));
+    lines.push_str(concat!(
+        "malformed\n",
+        "{\"id\":2,\"error\":{\"message\":\"RPC response error\"}}\n",
+        "{\"method\":\"warning\",\"params\":{\"message\":\"Warning noise\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Exec final\"}}\n",
+    ));
+    put(&path, &lines);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.entries.len(), 9);
+    let messages: Vec<_> = tail.entries.iter().filter(|e| e.kind == Kind::Text).map(|e| e.text.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Exec text",
+            "I'll check the worker log first.",
+            "Updated the worker log reader.\n\n- Checked the patch.",
+            "Exec final",
+        ]
+    );
+}
+
 #[test]
 fn codex_command_previews_are_bounded_and_failures_remain_readable() {
     let event = json!({"type":"item.completed","item":{"type":"command_execution","command":"build",

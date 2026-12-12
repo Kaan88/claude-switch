@@ -7,8 +7,8 @@
 //! `{type: "text"|"reasoning"|"tool_use"|"step_start"|"step_finish"|"error", part: {...}}`, a tool
 //! call's `part` carrying `tool` and `state: {status, title, input}`. A Claude Code worker writes
 //! `claude -p --output-format stream-json` messages: `system` (`init`, `api_retry`), `assistant`
-//! and `user` with `message.content` blocks, and the closing `result`. Codex writes
-//! `codex exec --json` thread, turn and item events. The format belongs to the file.
+//! and `user` with `message.content` blocks, and the closing `result`. Codex writes app-server
+//! JSON-RPC frames or `codex exec --json` events. Both count as the same worker format.
 
 mod codex;
 pub use codex::Pending;
@@ -121,6 +121,9 @@ enum Format {
 
 impl Format {
     fn event(v: &Value) -> Self {
+        if v.get("method").is_some() {
+            return Self::Codex;
+        }
         match str_field(v, "type").unwrap_or("") {
             "thread.started" | "turn.started" | "turn.completed" | "turn.failed" => Self::Codex,
             "item.started" | "item.updated" | "item.completed" if v["item"].is_object() => Self::Codex,
@@ -415,10 +418,11 @@ impl Tail {
             }
         }
         if show && let Some(v) = event {
-            if format == Format::Codex && self.pending.observe(&v) {
+            let mut rows = entries(&v, format);
+            if format == Format::Codex && self.pending.observe(&v, &mut rows) {
                 self.revision += 1;
             }
-            for entry in entries(&v, format) {
+            for entry in rows {
                 self.push(entry);
             }
         }

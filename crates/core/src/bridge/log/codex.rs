@@ -1,5 +1,5 @@
-//! Entries from `codex exec --json`. A completion carries the whole item, so it can also
-//! be shown when its start fell outside the tail.
+//! Entries from Codex app-server frames and `codex exec --json` events. An item completion
+//! carries the whole item, so it can also be shown when its start fell outside the tail.
 use super::{Entry, Kind, Value, squeeze, str_field};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -13,23 +13,42 @@ pub struct Pending {
 }
 
 impl Pending {
-    pub(super) fn observe(&mut self, event: &Value) -> bool {
-        let item = &event["item"];
-        let Some(id) = str_field(item, "id").filter(|s| !s.is_empty() && s.len() <= super::TEXT) else { return false };
-        let kind = str_field(item, "type");
-        match (str_field(event, "type"), kind) {
-            (Some("item.completed"), Some("todo_list")) => self.plan.take_if(|(plan, _)| plan == id).is_some(),
-            (Some("item.completed"), Some("command_execution" | "mcp_tool_call")) => {
+    pub(super) fn observe(&mut self, event: &Value, rows: &mut Vec<Entry>) -> bool {
+        let (phase, data) = event_parts(event);
+        let item = &data["item"];
+        let id = match phase {
+            "turn/plan/updated" => str_field(data, "turnId"),
+            "turn/completed" => str_field(&data["turn"], "id"),
+            _ => str_field(item, "id"),
+        };
+        let Some(id) = id.filter(|s| !s.is_empty() && s.len() <= super::TEXT) else { return false };
+        let kind = item_kind(item);
+        match (phase, kind) {
+            ("turn/plan/updated", _) => {
+                self.plan = Some((id.to_owned(), plan_entries(data)));
+                true
+            }
+            ("turn/completed", _) => {
+                let Some((_, steps)) = self.plan.take_if(|(plan, _)| plan == id) else { return false };
+                rows.extend(steps);
+                true
+            }
+            ("item.completed", "todo_list") => self.plan.take_if(|(plan, _)| plan == id).is_some(),
+            ("item.completed", "command_execution" | "mcp_tool_call" | "dynamicToolCall") => {
                 let Some(i) = self.calls.iter().position(|(key, _)| key == id) else { return false };
                 self.calls.remove(i);
                 true
             }
-            (Some("item.started" | "item.updated"), Some("todo_list")) => {
+            ("item.started" | "item.updated", "todo_list") => {
                 self.plan = Some((id.to_owned(), plan_entries(item)));
                 true
             }
-            (Some("item.started" | "item.updated"), Some("command_execution" | "mcp_tool_call")) => {
-                let label = if kind == Some("command_execution") { command_line(item) } else { mcp_name(item) };
+            ("item.started" | "item.updated", "command_execution" | "mcp_tool_call" | "dynamicToolCall") => {
+                let label = match kind {
+                    "command_execution" => command_line(item),
+                    "mcp_tool_call" => mcp_name(item),
+                    _ => squeeze(str_field(item, "tool").unwrap_or(""), 100),
+                };
                 if let Some((_, old)) = self.calls.iter_mut().find(|(key, _)| key == id) {
                     *old = label;
                 } else {
@@ -56,6 +75,32 @@ impl Pending {
     }
 }
 
+fn event_parts(event: &Value) -> (&str, &Value) {
+    if event.get("method").is_some() {
+        let params = &event["params"];
+        let phase = match str_field(event, "method").unwrap_or("") {
+            "item/started" => "item.started",
+            "item/completed" => "item.completed",
+            "error" => return ("error", &params["error"]),
+            method => method,
+        };
+        (phase, params)
+    } else {
+        (str_field(event, "type").unwrap_or(""), event)
+    }
+}
+
+fn item_kind(item: &Value) -> &str {
+    match str_field(item, "type").unwrap_or("") {
+        "agentMessage" => "agent_message",
+        "commandExecution" => "command_execution",
+        "fileChange" => "file_change",
+        "mcpToolCall" => "mcp_tool_call",
+        "webSearch" => "web_search",
+        kind => kind,
+    }
+}
+
 fn command_line(item: &Value) -> String {
     line(&command_body(str_field(item, "command").unwrap_or("")), 400)
 }
@@ -65,14 +110,21 @@ fn mcp_name(item: &Value) -> String {
     format!("{}/{}", field("server"), field("tool"))
 }
 
-fn plan_entries(item: &Value) -> Vec<Entry> {
-    item["items"]
+fn plan_entries(value: &Value) -> Vec<Entry> {
+    value
+        .get("plan")
+        .unwrap_or(&value["items"])
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|todo| {
-            let task = str_field(todo, "text")?;
-            let title = if todo["completed"].as_bool() == Some(true) { "Done" } else { "To do" };
+            let task = str_field(todo, "step").or_else(|| str_field(todo, "text"))?;
+            let title = match str_field(todo, "status") {
+                Some("completed") => "Done",
+                Some("inProgress") => "In progress",
+                _ if todo["completed"].as_bool() == Some(true) => "Done",
+                _ => "To do",
+            };
             Some(Entry::new(Kind::Note, title, &squeeze(task, 300)))
         })
         .take(super::KEEP)
@@ -80,34 +132,57 @@ fn plan_entries(item: &Value) -> Vec<Entry> {
 }
 
 pub(super) fn entries(event: &Value) -> Vec<Entry> {
-    let phase = str_field(event, "type").unwrap_or("");
-    let item = &event["item"];
-    let completed = phase == "item.completed";
+    let (phase, data) = event_parts(event);
+    let item = &data["item"];
     let mut out = Vec::new();
     match phase {
-        "error" => return error(event),
-        "turn.failed" => return error(&event["error"]),
-        "item.started" | "item.updated" | "item.completed" => {}
+        "error" => return error(data),
+        "turn.failed" => return error(&data["error"]),
+        "turn/completed" => {
+            let turn = &data["turn"];
+            if let Some(status) = str_field(turn, "status").filter(|status| *status != "completed") {
+                let message = str_field(&turn["error"], "message").filter(|s| !s.trim().is_empty()).unwrap_or(status);
+                out.push(Entry::new(Kind::Error, "Turn failed", message));
+            }
+            return out;
+        }
+        "item.completed" => {}
         // OpenCode step boundaries have no visible separator either.
         _ => return out,
     }
     let text = |field| str_field(item, field).unwrap_or("");
     let failed = text("status") == "failed";
-    match text("type") {
-        "agent_message" if completed => {
+    let kind = item_kind(item);
+    match kind {
+        "agent_message" | "plan" => {
             let body: String = display_chars(text("text"), true).take(super::TEXT + 1).collect();
             if !body.trim().is_empty() {
-                out.push(Entry::new(Kind::Text, "", &body));
+                let (kind, title) = if kind == "plan" { (Kind::Note, "Plan") } else { (Kind::Text, "") };
+                out.push(Entry::new(kind, title, &body));
             }
         }
-        "reasoning" if completed => {
+        "reasoning" => {
             let body = text("text");
             if !body.trim().is_empty() {
                 out.push(Entry::new(Kind::Thought, "", body));
+            } else {
+                for field in ["summary", "content"] {
+                    let parts: Vec<_> = item[field]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|part| !part.trim().is_empty())
+                        .collect();
+                    if !parts.is_empty() {
+                        out.push(Entry::new(Kind::Thought, "", &parts.join("\n\n")));
+                        break;
+                    }
+                }
             }
         }
-        "command_execution" if completed => {
-            let code = item["exit_code"].as_i64();
+        "command_execution" => {
+            let code = item.get("exitCode").unwrap_or(&item["exit_code"]).as_i64();
             let (kind, title) = if text("status") == "declined" {
                 (Kind::Error, "Declined".to_owned())
             } else {
@@ -119,16 +194,17 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
                 )
             };
             out.push(Entry::new(kind, title, &command_line(item)));
-            let preview = output_tail(text("aggregated_output"));
+            let preview = output_tail(str_field(item, "aggregatedOutput").unwrap_or_else(|| text("aggregated_output")));
             if !preview.is_empty() {
                 out.push(Entry::new(Kind::Note, "Output", &preview));
             }
         }
-        "file_change" if completed => {
+        "file_change" => {
             for change in item["changes"].as_array().into_iter().flatten() {
                 if let Some(path) = str_field(change, "path") {
                     let path = line(path, 1024);
-                    let change = str_field(change, "kind").unwrap_or("");
+                    let kind = &change["kind"];
+                    let change = kind.as_str().or_else(|| str_field(kind, "type")).unwrap_or("");
                     let detail = match change {
                         "add" | "update" | "delete" => format!("{path} ({change})"),
                         _ => path,
@@ -138,12 +214,12 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
                 }
             }
         }
-        "web_search" if completed => {
+        "web_search" => {
             out.push(Entry::new(Kind::Tool, "Web search", &squeeze(text("query"), 300)));
         }
-        "error" if completed => return error(item),
-        "todo_list" if completed => return plan_entries(item),
-        "mcp_tool_call" if completed => {
+        "error" => return error(item),
+        "todo_list" => return plan_entries(item),
+        "mcp_tool_call" => {
             let name = mcp_name(item);
             if failed {
                 let why = str_field(&item["error"], "message").map(|s| squeeze(s, 300)).unwrap_or_default();
@@ -151,6 +227,14 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
             } else {
                 out.push(Entry::new(Kind::Tool, "MCP finished", &name));
             }
+        }
+        "dynamicToolCall" => {
+            let (kind, title) = if failed || item["success"].as_bool() == Some(false) {
+                (Kind::Error, "Tool failed")
+            } else {
+                (Kind::Tool, "Tool finished")
+            };
+            out.push(Entry::new(kind, title, &squeeze(text("tool"), 100)));
         }
         _ => {}
     }
