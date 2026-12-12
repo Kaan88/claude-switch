@@ -1,0 +1,19 @@
+{"id":1,"result":{}}
+{"method":"configWarning","params":{}}
+{"method":"thread/status/changed","params":{}}
+{"method":"thread/tokenUsage/updated","params":{}}
+{"method":"turn/started","params":{"threadId":"thread-1","turn":{"items":[],"error":null,"status":"inProgress","id":"turn-1"}}}
+{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"item-1","text":"","phase":"commentary"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","delta":"partial output"}}
+{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"item-1","text":"I'll check the worker log first.","phase":"commentary"}}}
+{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"commandExecution","id":"item-2","command":"pwsh -Command 'Get-Content missing.txt'","aggregatedOutput":null,"exitCode":null,"status":"inProgress"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"thread-1","turnId":"turn-1","itemId":"item-2","delta":"partial output"}}
+{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"commandExecution","id":"item-2","command":"pwsh -Command 'Get-Content missing.txt'","aggregatedOutput":"Cannot find path 'missing.txt'.","exitCode":1,"status":"failed"}}}
+{"method":"account/rateLimits/updated","params":{}}
+{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"fileChange","id":"item-3","status":"inProgress","changes":[{"diff":"","path":"src/worker.rs","kind":{"type":"update","move_path":null}}]}}}
+{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"fileChange","id":"item-3","status":"completed","changes":[{"diff":"","path":"src/worker.rs","kind":{"type":"update","move_path":null}}]}}}
+{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"commandExecution","id":"item-4","command":"pwsh -NoProfile -Command 'git diff --check'","aggregatedOutput":null,"exitCode":null,"status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"commandExecution","id":"item-4","command":"pwsh -NoProfile -Command 'git diff --check'","aggregatedOutput":"Diff check passed.","exitCode":0,"status":"completed"}}}
+{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"item-5","text":"","phase":"final_answer"}}}
+{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"item-5","text":"Updated the worker log reader.\n\n- Checked the patch.","phase":"final_answer"}}}
+{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"items":[],"error":null,"status":"completed","id":"turn-1"}}}
