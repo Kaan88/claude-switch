@@ -455,6 +455,40 @@ impl Marks {
         sessions.len() != before
     }
 
+    /// How many sessions have an entry.
+    pub fn session_count(&self) -> usize {
+        self.data["sessions"].as_object().map_or(0, serde_json::Map::len)
+    }
+
+    /// The sessions whose entries are left behind (Housekeeping): `present` does not know the id
+    /// (no transcript of it in any account) and the transcript the entry names is gone from disk.
+    /// An entry that names no transcript, or that waits for a handover's new session to appear, is
+    /// never listed: its session may still be written.
+    pub fn stale(&self, present: &dyn Fn(&str) -> bool) -> Vec<String> {
+        let Some(sessions) = self.data["sessions"].as_object() else { return Vec::new() };
+        let mut ids: Vec<String> = sessions
+            .iter()
+            .filter(|(id, entry)| {
+                let Some(entry) = entry.as_object() else { return false };
+                let Some(file) = entry.get("file").and_then(Value::as_str).map(Path::new) else { return false };
+                !present(&id.to_ascii_lowercase())
+                    && !entry.contains_key("pendingPinFile")
+                    && !entry.contains_key("handoverLaunchName")
+                    && file.is_absolute()
+                    && std::fs::symlink_metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Forgets the entries of `ids` that are still [`Marks::stale`]. How many went.
+    pub fn forget_stale(&mut self, ids: &[String], present: &dyn Fn(&str) -> bool) -> usize {
+        let still: std::collections::HashSet<String> = self.stale(present).into_iter().collect();
+        ids.iter().filter(|id| still.contains(*id)).filter(|id| self.forget(id)).count()
+    }
+
     pub fn pinned(&self, id: &str) -> bool {
         self.data["sessions"][id]["pinned"] == true
     }

@@ -19,7 +19,8 @@
 //!   "appearance": {"backdrop":"off", "accentSource":"theme", "reduceMotion":false,
 //!                  "cornerRadius":8, "softShadows":true, "cursorBlink":false},
 //!   "chat": {"chips": ["model", "effort"], "commands": ["/review", "", ""], "compactChip": "handover",
-//!            "answerMenus": true}
+//!            "answerMenus": true},
+//!   "buildFolders": ["D:\\cargo-build", "E:\\cargo-target"]
 //! }
 //! ```
 //!
@@ -349,6 +350,15 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         updates: UpdatePrefs::read(&file["updates"]),
         welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
         import_folder: str_field(&file, "importFolder").unwrap_or_default().to_owned(),
+        build_folders: file["buildFolders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
@@ -554,6 +564,7 @@ fn config_value(config: &Config) -> Value {
         "updates": config.updates.json(),
         "welcomeSeen": config.welcome_seen,
         "importFolder": config.import_folder,
+        "buildFolders": config.build_folders,
     })
 }
 

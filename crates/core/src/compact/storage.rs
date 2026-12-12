@@ -513,6 +513,63 @@ pub fn unopened_left(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(found)
 }
 
+/// A kept handover note whose session is gone (Housekeeping, DESIGN.md "Housekeeping").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftNote {
+    /// The note, `<session id>-<stamp>.md` in this app's handover folder.
+    pub path: PathBuf,
+    /// The session it was written from, in lower case.
+    pub session: String,
+    pub size: u64,
+}
+
+/// The kept handover notes whose session `present` does not know (no transcript of that id in any
+/// account): left behind once their session was deleted. A note still marked unopened is never
+/// listed: it waits to be offered at a start.
+pub fn left_notes(roots: &Roots, present: &dyn Fn(&str) -> bool) -> io::Result<Vec<LeftNote>> {
+    let dir = match directory(roots, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        let Some(id) = kept_id(roots, &path) else { continue };
+        let id = id.to_ascii_lowercase();
+        if present(&id) || !matches!(path.with_extension(UNOPENED).try_exists(), Ok(false)) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_file() && !reparse(&meta) {
+            found.push(LeftNote { path, session: id, size: meta.len() });
+        }
+    }
+    found.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// Deletes a note [`left_notes`] listed, checked again under the folder's lock: still a kept note
+/// of this app's handover folder, not marked unopened, its session still unknown to `present`.
+pub fn remove_left_note(roots: &Roots, path: &Path, present: &dyn Fn(&str) -> bool) -> io::Result<()> {
+    let Some(id) = kept_id(roots, path) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a kept handover note"));
+    };
+    let dir = directory(roots, false)?;
+    let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(io::Error::other)?;
+    if present(&id.to_ascii_lowercase()) {
+        return Err(io::Error::other("its session is there again"));
+    }
+    if !matches!(path.with_extension(UNOPENED).try_exists(), Ok(false)) {
+        return Err(io::Error::other("it waits to be offered at the next start"));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || reparse(&meta) {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    fs::remove_file(path)
+}
+
 /// Publish a new Markdown file atomically; never replace any existing path.
 pub fn export(path: &Path, text: &str) -> io::Result<()> {
     crate::util::write_new_atomic(path, text.as_bytes()).map_err(io::Error::other)

@@ -28,6 +28,7 @@ pub mod fulltext;
 pub mod goal;
 pub mod grouping;
 pub mod helpers;
+pub mod housekeeping;
 pub mod import;
 pub mod keychain;
 pub mod launch;
@@ -401,6 +402,9 @@ pub struct Config {
     pub welcome_seen: bool,
     /// The Claude folder last imported from ("Import sessions…"); empty when none.
     pub import_folder: String,
+    /// Folders that hold cargo's build output (`buildFolders`), listed by Housekeeping with each
+    /// drive's free space: each one, and each folder directly in it, that cargo built into.
+    pub build_folders: Vec<String>,
 }
 
 /// Convenience for callers: the account with this slug.

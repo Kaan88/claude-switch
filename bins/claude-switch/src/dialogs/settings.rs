@@ -135,6 +135,16 @@ fn sleep_label(minutes: u16) -> String {
     }
 }
 const SET_ROLLOVER_TRIGGER: u32 = 133;
+/// Settings › Sessions, Housekeeping: the build folders, and the page itself.
+const SET_BUILD_FOLDERS: u32 = 260;
+const OPEN_HOUSEKEEPING: u32 = 261;
+const BUILD_FOLDERS_EXAMPLE: &str =
+    if cfg!(windows) { r"D:\cargo-build; E:\cargo-target" } else { "/data/cargo-build; /data/cargo-target" };
+
+/// The build folders as typed: separated by `;` or new lines, blanks dropped.
+fn build_folders(text: &str) -> Vec<String> {
+    text.split([';', '\n']).map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect()
+}
 const CLAUDE_POINT: u32 = 172;
 const TOKEN_STEPS: [u64; 6] = [150_000, 200_000, 250_000, 300_000, 400_000, 500_000];
 const AUTO_STEPS: [u8; 6] = [25, 30, 40, 50, 60, 70];
@@ -433,6 +443,13 @@ fn sessions(st: &AppState) -> Vec<Row> {
         rows.insert(0, row);
     }
     rows.extend(meaning::rows(st));
+    rows.push(Row::header("Housekeeping"));
+    rows.push(
+        Row::text(SET_BUILD_FOLDERS, "Build folders", st.config.build_folders.join("; "))
+            .placeholder(BUILD_FOLDERS_EXAMPLE)
+            .help("Where cargo builds: listed by Housekeeping with the session folders' own, and each drive's free space."),
+    );
+    rows.push(Row::action(OPEN_HOUSEKEEPING, "Worktrees, notes, marks and build output left behind", "Housekeeping…"));
     rows
 }
 
@@ -630,6 +647,12 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
     }
     match o {
         Outcome::Closed => st.dialog = None,
+        Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
+            // Saved as typed; the page is not rebuilt, so the field keeps its caret.
+            st.config.build_folders = build_folders(&text);
+            st.save_config();
+        }
+        Outcome::Action(OPEN_HOUSEKEEPING) => st.ask_housekeeping(),
         Outcome::Action(id) if crate::workers_page::owns(id) => crate::workers_page::apply(st, id),
         Outcome::Action(id) if mcp::is_action(id) => mcp::apply(st, id),
         Outcome::Changed { id, value } if chat_page::owns(id) => {
@@ -906,6 +929,20 @@ mod tests {
     }
 
     #[test]
+    fn build_folders_are_saved_as_typed_and_the_page_opens_from_sessions() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        let typed = Value::Text(" D:\\cargo-build;;E:\\cargo-target \n /data/out ".into());
+        settings_outcome(&mut st, Outcome::Changed { id: SET_BUILD_FOLDERS, value: typed });
+        assert_eq!(st.config.build_folders, [r"D:\cargo-build", r"E:\cargo-target", "/data/out"]);
+        let rows = sessions(&st);
+        let form = Form::new("Sessions", rows).single_page();
+        let shown = form.value(SET_BUILD_FOLDERS);
+        assert!(matches!(shown, Some(Value::Text(t)) if t == r"D:\cargo-build; E:\cargo-target; /data/out"));
+        settings_outcome(&mut st, Outcome::Action(OPEN_HOUSEKEEPING));
+        assert!(matches!(st.dialog, Some(Dialog::Housekeeping(_))));
+    }
+
+    #[test]
     fn idle_tab_rows_change_their_settings_and_keep_a_time_set_by_hand() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         assert_eq!(st.config.idle_tabs, Default::default());
@@ -1086,6 +1123,8 @@ mod tests {
                 meaning::SET_MEANING_MODEL,
                 meaning::LIST_MEANING_MODELS,
                 meaning::FORGET_MEANING,
+                SET_BUILD_FOLDERS,
+                OPEN_HOUSEKEEPING,
             ],
             &[
                 chat_page::CHIP_SLOT,

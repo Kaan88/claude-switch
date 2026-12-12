@@ -210,6 +210,8 @@ pub enum Dialog {
     Compact(Box<crate::compact_dialog::Compact>),
     /// "Import sessions…" (`import_dialog`).
     Import(Box<crate::import_dialog::ImportDialog>),
+    /// "Housekeeping…" (`housekeeping`).
+    Housekeeping(Box<crate::housekeeping::Housekeeping>),
     Session(Box<Panel>),
     Settings(Box<settings::Settings>),
     About,
@@ -552,6 +554,7 @@ pub fn draw_with(
         Dialog::ArchiveReport(report) => report.draw(&mut d, p, window),
         Dialog::Compact(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Import(dialog) => dialog.draw(&mut d, p, w, h),
+        Dialog::Housekeeping(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Session(panel) => panel.draw(&mut d, p, window),
         Dialog::Settings(_) => {}
         Dialog::Welcome(welcome) => welcome.draw((&st.config, &st.statuses), &mut d, p, w, h),
@@ -886,6 +889,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.open_next_import();
             }
         }
+        Dialog::Housekeeping(mut d) => {
+            if d.click(st, id) {
+                st.dialog = Some(Dialog::Housekeeping(d));
+            }
+        }
         Dialog::ArchiveReport(report) => report.click(st, id),
         Dialog::Session(panel) => panel.click(st, now, id, false),
         Dialog::Compact(mut compact) => {
@@ -1117,6 +1125,15 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         Dialog::Import(d) => {
             if d.key(st, k, mods, text) {
                 st.dialog = Some(dialog);
+                return true;
+            }
+        }
+        Dialog::Housekeeping(d) => {
+            if !matches!(k, KeyName::Escape) {
+                // Its own Enter: Remove is never the default.
+                if d.key(st, k) {
+                    st.dialog = Some(dialog);
+                }
                 return true;
             }
         }

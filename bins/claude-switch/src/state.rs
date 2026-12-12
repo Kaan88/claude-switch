@@ -64,6 +64,8 @@ pub enum Msg {
     HandoverNotice(crate::compact_cli::Notice),
     /// A branch's transcript copy was written (or not) off the window's thread.
     BranchWritten(Box<crate::actions::BranchJob>, Result<(), String>),
+    /// Housekeeping looked or removed off the window's thread (`housekeeping`).
+    Housekeeping(Box<crate::housekeeping::Update>),
 }
 
 /// The height of a folder heading and of a session row in the list.

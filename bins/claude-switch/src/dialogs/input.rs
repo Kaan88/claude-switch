@@ -35,6 +35,7 @@ pub fn wheel(st: &mut AppState, x: f32, y: f32, dy: f32) {
         Some(Dialog::Compact(compact)) => compact.wheel(dy),
         Some(Dialog::NewSession(picker)) => picker.wheel(dy),
         Some(Dialog::Import(d)) => d.wheel(dy),
+        Some(Dialog::Housekeeping(d)) => d.wheel(dy),
         Some(Dialog::Confirm { .. }) => st.confirm_scroll = (st.confirm_scroll - dy).max(0.0),
         _ => {}
     }

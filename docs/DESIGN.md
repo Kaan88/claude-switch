@@ -4035,6 +4035,63 @@ original's delete is refused because the file still says it is pinned; the notic
 move is not saved yet and to delete the original by hand afterwards, not "Unpin it first"
 (which the window, showing it unpinned, would contradict).
 
+## Housekeeping
+
+**Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
+what is left behind, with sizes, and removes it on a click. It only reads until the list has been
+shown, ticked and confirmed (`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
+Looking and removing run off the window's thread; the page says "Looking…" and "Removing…" meanwhile.
+If it is closed while a removal runs, a notice says afterwards how it went. `--demo` lists made-up rows
+and removes nothing.
+
+What it lists, in sections:
+
+- **Git worktrees** of the session folders' repositories (each session's `cwd`, walked up to its
+  `.git`; a worktree's `.git` file leads to its main worktree). `git worktree list --porcelain` in
+  each repository gives the linked worktrees (never the main one). Each is read with git: its branch,
+  merged or not into the main worktree's branch (`merge-base --is-ancestor`), commits that no remote
+  branch has (`rev-list --count HEAD --not --remotes`), uncommitted changes and untracked files
+  (`status --porcelain`, ignored files aside), locked, and whether its folder is gone (git still
+  lists it). Its size includes everything in it (its `target` too). A worktree **with work in it is
+  only listed**, with the reason instead of a tick: uncommitted changes, commits neither pushed nor
+  merged, a lock, a state git could not give, or a running session or open tab working in it.
+- **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
+  record that is gone. Looked for at the session folders (and above them), beside the repository's
+  linked worktrees, and in Claude Code's own `<repo>/.claude/worktrees`; beside the worktrees only
+  those that belonged to that repository.
+- **Handover notes** of sessions that are gone: kept notes (`handover/<id>-<stamp>.md`) whose
+  session has no transcript in any account and is not in the list. A note still marked unopened
+  (waiting to be offered at a start) is never listed. One row for all of them.
+- **Session marks**: `marks.json` entries whose session has no transcript in any account and is
+  not in the list, and whose recorded transcript path is gone from disk ("67 of 258 entries"). An
+  entry that records no transcript, or that waits for a handover's new session, is not listed.
+  (These also expire by themselves after 90 days of absence: "Recent sessions and local marks".)
+- **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
+  folder. Found in the **Build folders** named in Settings › Sessions (`buildFolders` in
+  `config.json`; for example `D:\cargo-build; E:\cargo-target`): each named folder, each folder
+  directly in it, and each one's `target`. Also the session folders', repositories' and worktrees' own
+  `target`, the `build.target-dir` of their `.cargo/config.toml` and of `~/.cargo/config.toml`,
+  and `CARGO_TARGET_DIR`. The section's heading gives each drive's free space and size. Nothing is
+  hard-coded: with no Build folders named, the projects' own output is still found.
+
+Each removable row has a tick; the footer's **Remove…** (with nothing ticked, greyed) shows a
+confirmation that names each ticked item and what happens to it. There **Back** is the default
+(Enter), and **Remove** acts:
+
+- a worktree: `git worktree remove <path>`, never forced, so git itself refuses one with changes;
+  its branch stays. One whose folder is gone is only forgotten by git. It is read again first, and
+  work found since the list (or a session started in it) keeps it.
+- a folder that once was a worktree: to the Recycle Bin (it may hold work git can no longer tell
+  of), through the same bin as Delete session; refused where the bin would delete it for good.
+- build output: deleted for good, since cargo builds it again; checked again to be cargo's first.
+- handover notes: deleted, each checked again under the handover folder's lock.
+- marks: forgotten in this window and saved through the marks' merge, each checked again.
+
+Nothing in a folder that a running session (any account's `sessions/` record) or a tab of this
+window works in, or holds, is removed: such rows are only listed, and the check is made again at
+removal. The results list what was removed and freed and what was kept, with why; **Look again**
+reads everything afresh.
+
 ## Background notices and notification area
 
 An embedded Claude tab can ask for attention when it is not the focused window's selected
