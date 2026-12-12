@@ -19,6 +19,11 @@ Updated 2026-12-13. Read `DESIGN.md` first.
   `gh run download`). Screens are checked with the offscreen screenshot tests (`--demo`, the `shots` tests), never by
   driving a desktop. Items that need the owner's machine (the housekeeping page's real folders, session records of
   ended processes) are built against fixtures and listed as not seen in the running app.
+- **How the owner wants it done:** one Open item per branch; merge it once CI is green on all three systems, close
+  the item (move it to "Completed follow-ups" with what was checked and what was not) and go on to the next without
+  asking. Commit messages short and plain: a one-line summary and a paragraph on why. A release only after the owner
+  says yes, and before it the Fable review and the open-PR check of the standing rule below. A bug found on the way
+  that is not the item at hand goes into the TODO, not into the branch.
 - **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (open, the owner's to
   merge); the app-pin table PR #314 is merged.
 - **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
