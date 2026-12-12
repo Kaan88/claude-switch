@@ -139,6 +139,7 @@ Memory, CPU, sessions, first checks:
 
 ## Parked by the owner (2026-12-07)
 
+- A Claude Code version chip (owner, 2026-12-13: deferred): in the status bar, "Claude Code 2.1.340 ✓" when up to date and checked, "2.1.340 · 2.1.346 waiting ⚠" when a newer version failed the daily check (tooltip names what Chat cannot read and the issue; a click opens it), "2.1.346 (not checked) ⚠" when installed outside Switch; small and grey when all is well.
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
 - A Linux port and carrying sessions between Windows and Linux: a maybe, not for this release; the first step later is a Linux `cargo check` CI job (estimate and work list in git history of this file, 2026-12-01).
 - Settings as in-window pages, then the toolkit's theme cards: deferred past this release (every page inline first, then `settings::Form::inline` with `show_as_theme_cards`).
