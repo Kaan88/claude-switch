@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.22 (2026-12-13)
+
+- **The Workers tab shows Codex jobs again.** Since claude-workers bridge 4.2.0, Codex workers log in the `codex app-server` format, which the Workers tab skipped, so their jobs looked empty. It now reads that format as well as the older `codex exec --json` one: the worker's messages, commands while they run and when they end (with a short output preview), file edits, tool calls, plan steps and errors. A turn that ends without completing shows as failed.
+
 ## 0.1.21 (2026-12-09)
 
 - **Use your own Claude Code version.** With "Update Claude Code to the newest tested version" off (Settings › Claude Code › Updates), Switch uses whatever `claude` is installed and blocks nothing, JSON mode included: when that version, or one a tab runs, has not passed the compatibility check, it says once for that version (across starts and windows) that its screens were not checked against it. The list of passed versions is still read in the background, so Settings and the tabs' tips stay current.
