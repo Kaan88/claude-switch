@@ -50,8 +50,18 @@ session). The default desktop data dir is `%APPDATA%\Claude`.
 
 **Running sessions.** `<config dir>/sessions/<pid>.json`:
 `{"pid":…, "sessionId":"<transcript id>", "cwd":"…", "kind":"interactive", "entrypoint":"claude-desktop"|…,
-"hostSessionId":"local_…"}`. The file can outlive its process: a session counts as running only while
-that pid is alive.
+"hostSessionId":"local_…"}`. The file can outlive its process (Claude Code leaves it behind when it
+ends without cleaning up): a session counts as running only while that pid is alive and its process
+started before the record was last written, so a pid the system has since given to another program
+does not count (`running::record_pid_state`: the process's start time, on Windows, Linux and macOS).
+Such a record is never a reason to refuse: unreadable or naming no session, it does not leave the
+running-session scan incomplete as a record being written does. Each full scan removes the records
+whose process is gone (and, when the record names another process, that one too), in every CLI folder the
+scan reads (`running::remove_ended`): moved aside first and removed only when unchanged, so that a
+record a new process wrote there in the meantime is put back. A record whose pid now belongs to
+another program is kept until that program ends (on Linux a start time moves with the wall clock,
+so it cannot prove a live process did not write the record), and so is any record whose process
+may still be alive or cannot be read.
 
 **Accounts.**
 
@@ -3012,7 +3022,8 @@ this.", and **Check again** reads again after they were closed. "May run" is any
   `%USERPROFILE%\.claude` and holds `%USERPROFILE%\.claude.json` (`running::live_folders` keeps
   the folder each record was found in);
 - a running-session scan that could not read everything, or found a live process whose record
-  names no session yet (one that is starting): then nothing tells that the account is free;
+  names no session yet (one that is starting; not a record written before that process started,
+  which an ended process left behind): then nothing tells that the account is free;
 - a program in one of this window's tabs for that account (a Claude tab or a sign-in tab that
   started seconds ago may not have written its record yet).
 

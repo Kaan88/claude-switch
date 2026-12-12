@@ -69,7 +69,7 @@ fn read_entry(path: &Path, pid: u32, retries: u32, mut wait: impl FnMut()) -> Op
         })
     };
     let mut entry = read();
-    if entry.is_none() && retries > 0 && pid_alive(pid) {
+    if entry.is_none() && retries > 0 && record_pid_state(pid, path) != Some(false) {
         for _ in 0..retries {
             wait();
             entry = read();
@@ -245,7 +245,9 @@ fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, Pa
             };
             let retries = if matches!(look, Look::Wait) { RETRIES } else { 0 };
             let Some(v) = read_entry(&path, stem_pid, retries, wait) else {
-                if pid_state(stem_pid) != Some(false) {
+                // The record of an ended process (its pid gone, or now another program's, started
+                // after the record was last written) is not one being written: nothing to tell.
+                if record_pid_state(stem_pid, &path) != Some(false) {
                     note(format!(
                         "The record of running process {stem_pid} in account {who} could not be read (sessions/{stem_pid}.json)."
                     ));
@@ -282,6 +284,83 @@ fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, Pa
     }
     out.sort_by(|(a, _), (b, _)| a.account.cmp(&b.account).then(a.pid.cmp(&b.pid)));
     (out, gap)
+}
+
+/// Removes the records Claude Code left behind when its process ended without cleaning up: each
+/// `<cli_dir>/sessions/<pid>.json` (in every CLI folder [`scan`] reads) whose process is gone, and,
+/// when the record names a process of its own (`"pid"`), that one too. Gives how many it removed.
+/// Never fails: what cannot be read or removed is kept.
+///
+/// [`scan`] already counts such a record as not running, and also one whose pid now belongs to
+/// another program (started after the record was last written). That one is kept here while the
+/// other program runs, and removed once it has ended: on Linux a start time moves with the wall
+/// clock ([`record_pid_state`]), so it cannot prove that a live process did not write the record.
+/// A record whose process may still be alive is never removed.
+pub fn remove_ended(roots: &Roots, config: &Config) -> usize {
+    let mut complete = true;
+    let mut seen = HashSet::new();
+    let mut removed = 0;
+    for (cli_dir, _) in cli_dirs(roots, config, &mut complete) {
+        let dir = cli_dir.join("sessions");
+        let Ok(canonical) = std::fs::canonicalize(&dir) else { continue };
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let pid = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok());
+            if let Some(pid) = pid
+                && remove_if_ended(&path, pid)
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Removes `path`, the record of process `pid`, when that process has ended (and the process the
+/// record names, if another): true when removed. It is first moved aside and removed only when
+/// the moved file is the one judged (same length and time): a new process given the pid in the
+/// meantime may have written its own record there, which is then put back.
+fn remove_if_ended(path: &Path, pid: u32) -> bool {
+    let gone = |pid: u32| pid_state(pid) == Some(false);
+    let Ok(judged) = std::fs::symlink_metadata(path) else { return false };
+    if !judged.is_file() || !gone(pid) {
+        return false;
+    }
+    if let Some(named) = read_json(path).and_then(|v| v.get("pid").cloned())
+        && named.as_u64() != Some(pid.into())
+        && !named.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(gone)
+    {
+        return false;
+    }
+    remove_unchanged(path, &judged)
+}
+
+/// Removes `path` if it is still the file `judged` described: moved aside first, so that a record
+/// written there after the judging is not lost.
+fn remove_unchanged(path: &Path, judged: &std::fs::Metadata) -> bool {
+    let aside = path.with_extension("json.ended");
+    if std::fs::rename(path, &aside).is_err() {
+        return false;
+    }
+    let unchanged = std::fs::symlink_metadata(&aside).is_ok_and(|moved| {
+        moved.is_file() && moved.len() == judged.len() && moved.modified().ok() == judged.modified().ok()
+    });
+    if unchanged {
+        return std::fs::remove_file(&aside).is_ok();
+    }
+    // Written again since it was judged: put back, unless a newer record took its place.
+    if std::fs::hard_link(&aside, path).is_ok() || std::fs::symlink_metadata(path).is_ok() {
+        let _ = std::fs::remove_file(&aside);
+    } else {
+        let _ = std::fs::rename(&aside, path);
+    }
+    false
 }
 
 /// Whether a process with this id exists now.
@@ -482,6 +561,126 @@ mod tests {
         assert!(running.is_empty() && complete);
         put(&path, &json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string());
         assert_eq!(scan_checked(&roots, &config).0.len(), 1);
+    }
+
+    /// A record left by an ended process whose pid now belongs to another program (started after
+    /// the record was last written) neither runs nor leaves the scan incomplete, readable or not,
+    /// and a scan that may wait does not wait for it.
+    #[test]
+    fn a_record_whose_pid_now_belongs_to_another_program_is_not_running_and_no_gap() {
+        let t = TempDir::new("run-reused-gap");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let me = std::process::id();
+        let path = roots.primary_cli_dir().join("sessions").join(format!("{me}.json"));
+        for left in [
+            "{\"pid\":".to_owned(),
+            json!({"pid":me}).to_string(),
+            json!({"pid":me,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string(),
+        ] {
+            put(&path, &left);
+            written_at(&path, std::time::UNIX_EPOCH);
+            let start = std::time::Instant::now();
+            assert_eq!(scan_explained(&roots, &config), (Vec::new(), None), "{left}");
+            assert!(start.elapsed() < RETRY_PAUSE, "not read again: {left}");
+            assert_eq!(scan_checked_now(&roots, &config), (Vec::new(), true));
+            assert_eq!(scan_pids_now(&roots, &config, &[me]), (Vec::new(), true));
+            assert_eq!(live_folders(&roots, &config), (Vec::new(), true));
+            let account = &config.accounts[0];
+            assert!(crate::cc_config::refuse_if_running(&roots, &config, account, false).is_ok(), "{left}");
+            let id = "00000000-0000-4000-a000-000000000001";
+            let reserved = crate::launch::reserve(&roots, &config, id, "main");
+            assert!(reserved.is_ok(), "Open is not refused: {left}");
+            reserved.unwrap().finish(false).unwrap();
+            assert_eq!(remove_ended(&roots, &config), 0, "kept while that program runs: {left}");
+            assert!(path.is_file());
+        }
+        // Written since this process started: one being written, which cannot be told yet.
+        put(&path, "{\"pid\":");
+        assert!(!scan_checked_now(&roots, &config).1);
+    }
+
+    #[test]
+    fn records_of_ended_processes_are_removed_and_no_other() {
+        let t = TempDir::new("run-remove");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let me = std::process::id();
+        let main = roots.primary_cli_dir().join("sessions");
+        let work = config.accounts[1].cli_dir.join("sessions");
+        let unconfigured = roots.accounts_dir().join("removed").join("cli").join("sessions");
+        let record = |pid: u32| json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string();
+        let ended = [
+            main.join(format!("{DEAD}.json")),
+            work.join(format!("{}.json", DEAD - 1)),
+            unconfigured.join(format!("{DEAD}.json")),
+        ];
+        put(&ended[0], &record(DEAD));
+        put(&ended[1], "{");
+        put(&ended[2], &json!({"sessionId":"x"}).to_string());
+        let kept = [
+            // A live process's record, a half-written one, and one written before it started.
+            main.join(format!("{me}.json")),
+            work.join(format!("{me}.json")),
+            unconfigured.join(format!("{me}.json")),
+            // Its file name's process is gone, but it names a live one.
+            main.join(format!("{}.json", DEAD - 2)),
+            // Not records.
+            main.join("notes.json"),
+            main.join(format!("{DEAD}.abc.key")),
+        ];
+        put(&kept[0], &record(me));
+        put(&kept[1], "{\"pid\":");
+        put(&kept[2], &record(me));
+        written_at(&kept[2], std::time::UNIX_EPOCH);
+        put(&kept[3], &record(me));
+        put(&kept[4], &record(DEAD));
+        put(&kept[5], "x");
+        std::fs::create_dir_all(main.join(format!("{}.json", DEAD - 3))).unwrap();
+        assert_eq!(remove_ended(&roots, &config), 3);
+        for path in &ended {
+            assert!(!path.exists() && !path.with_extension("json.ended").exists(), "{}", path.display());
+        }
+        for path in &kept {
+            assert!(path.is_file(), "{}", path.display());
+        }
+        assert!(main.join(format!("{}.json", DEAD - 3)).is_dir());
+        assert_eq!(remove_ended(&roots, &config), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_s_record_is_kept_while_it_runs_and_removed_after() {
+        let t = TempDir::new("run-remove-child");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let path = roots.primary_cli_dir().join("sessions").join(format!("{pid}.json"));
+        put(&path, &json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-00000000000a"}).to_string());
+        assert_eq!(remove_ended(&roots, &config), 0);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(remove_ended(&roots, &config), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_record_written_again_while_it_is_removed_is_put_back() {
+        let t = TempDir::new("run-remove-race");
+        let path = t.0.join(format!("{DEAD}.json"));
+        put(&path, &json!({"pid":DEAD}).to_string());
+        written_at(&path, std::time::UNIX_EPOCH);
+        let judged = std::fs::symlink_metadata(&path).unwrap();
+        // A new process given the pid writes its record after the old one was judged ended.
+        let new = json!({"pid":DEAD,"sessionId":"00000000-0000-4000-a000-00000000000b"}).to_string();
+        put(&path, &new);
+        assert!(!remove_unchanged(&path, &judged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), new, "put back");
+        assert!(!path.with_extension("json.ended").exists());
+        let judged = std::fs::symlink_metadata(&path).unwrap();
+        assert!(remove_unchanged(&path, &judged));
+        assert!(!path.exists() && !path.with_extension("json.ended").exists());
     }
 
     fn written_at(path: &Path, at: std::time::SystemTime) {
