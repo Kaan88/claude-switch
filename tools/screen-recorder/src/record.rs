@@ -448,6 +448,10 @@ impl Recorder {
         (0..self.screen.rows()).any(|r| self.screen.row_text(r).contains(text))
     }
 
+    fn has_words(&self, text: &str) -> bool {
+        shows_words(&self.screen, text)
+    }
+
     fn stopped(&self) -> Result<(), Abort> {
         match &self.stop {
             Some(stop) if stop.load(Ordering::Relaxed) => Err(Abort::Stopped),
@@ -753,7 +757,7 @@ impl Recorder {
                 self.write(&bytes);
             }
             Step::Wait { text, want, max, must } => {
-                if !self.until(max, |r| r.has(&text) == want)? {
+                if !self.until(max, |r| r.has_words(&text) == want)? {
                     let op = if must {
                         "need"
                     } else if want {
@@ -1427,6 +1431,14 @@ pub fn main(args: &[String]) {
     }
 }
 
+/// What a script's `wait`, `need` and `gone` look for: the text on a row, in any case. Claude Code
+/// 2.1.341 writes its footers' hints in lower case ("esc to cancel", "enter to continue", "tab to
+/// toggle"), and a script waits for the words, not their case.
+fn shows_words(screen: &Screen, text: &str) -> bool {
+    let text = text.to_lowercase();
+    (0..screen.rows()).any(|r| screen.row_text(r).to_lowercase().contains(&text))
+}
+
 /// Copies a file, or a folder and everything under it, to `to`; the number of files copied.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
     let meta = std::fs::symlink_metadata(from)?;
@@ -1452,6 +1464,14 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_waits_for_words_in_any_case() {
+        let mut screen = Screen::new(60, 3, 0);
+        screen.feed("  \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel".as_bytes());
+        assert!(shows_words(&screen, "Esc to cancel") && shows_words(&screen, "enter to select"));
+        assert!(!shows_words(&screen, "Enter to continue"));
+    }
 
     #[test]
     fn claude_gets_no_secret_but_the_one_it_is_given_and_never_rec_env() {

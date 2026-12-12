@@ -1002,10 +1002,28 @@ const RECORDED_336: [(&str, &str, &str); 10] = [
     ("symlink-write", "declined", include_str!("../fixtures/symlink_declined.ansi")),
 ];
 
+/// Snapshots of Claude Code 2.1.346 (2026-12-12, Linux, the recorder's own scripts), each with its
+/// script and state. From 2.1.341 on Claude Code writes its footers' hints in lower case ("tab to
+/// amend · esc to cancel", "enter to continue · esc to cancel", "tab to toggle") and adds "Yes, and
+/// switch to auto mode" to a permission prompt. Claude Code drew these itself; the model's replies
+/// came from a local stand-in for the API that answers each script's prompt with the call it asks
+/// for (the daily check's own recordings could not be downloaded where these were made).
+const RECORDED_346: [(&str, &str, &str); 9] = [
+    ("permission", "bash", include_str!("../fixtures/cc346_perm_bash.ansi")),
+    ("permission", "write", include_str!("../fixtures/cc346_perm_write.ansi")),
+    ("agent", "prompt", include_str!("../fixtures/cc346_perm_agent.ansi")),
+    ("two", "second", include_str!("../fixtures/cc346_two_second.ansi")),
+    ("symlink-write", "write", include_str!("../fixtures/cc346_symlink_write.ansi")),
+    ("idle", "rewind", include_str!("../fixtures/cc346_rewind_list.ansi")),
+    ("rewind-send", "up", include_str!("../fixtures/cc346_rewind_up.ansi")),
+    ("question", "asked", include_str!("../fixtures/cc346_ask_single.ansi")),
+    ("effort-ultracode", "panel_on", include_str!("../fixtures/cc346_effort_panel_on.ansi")),
+];
+
 #[test]
 fn the_recorded_fixtures_read_as_their_scripts_expect() {
-    let dir = crate::testing::unique("cs-compat-336");
-    for (script, state, text) in RECORDED_336 {
+    let dir = crate::testing::unique("cs-compat-recorded");
+    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_346) {
         let folder = dir.join(script);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(format!("{state}.ansi")), text).unwrap();

@@ -34,7 +34,9 @@ const MOVED_ROWS: usize = 24;
 const REWIND_TITLE: &str = "Rewind";
 const REWIND_LIST: &str = "Restore the code and/or conversation to the point before…";
 const REWIND_LIST_FOOTER: &str = "Enter to continue · Esc to cancel";
-/// The same footer from Claude Code 2.1.340 on, with the arrows' hint first.
+/// The same footer from Claude Code 2.1.340 on, with the arrows' hint first; 2.1.341 writes the
+/// hints in lower case ("↑/↓ to navigate · enter to continue · esc to cancel"), so both are
+/// compared in lower case.
 const REWIND_LIST_ARROWS: &str = "↑/↓ to navigate · ";
 const REWIND_CURRENT: &str = "(current)";
 const REWIND_ACTIONS: &str = "Restore to the point before you sent this message:";
@@ -662,7 +664,7 @@ pub(in crate::view::chat) fn effort_panel_shown(screen: &Screen) -> bool {
     }
     let footer = (0..screen.rows()).any(|r| {
         let row = screen.row_text(r);
-        row.contains("to adjust") && row.contains("Esc to cancel")
+        row.contains("to adjust") && row.to_lowercase().contains("esc to cancel")
     });
     footer || panel(screen).is_some_and(|p| p.title == "Effort" || p.rows.first().is_some_and(|row| row == "Effort"))
 }
@@ -1184,12 +1186,16 @@ const BLOCKED_PENDING_TO: &str = "Esc to ";
 
 /// The row under the marked calls, in the words up to 2.1.336 whichever words it shows in: "Esc
 /// will approve 1 blocked call". 2.1.340's "Esc to approve 1 blocked call" is told from the footer's
-/// "Esc to approve 1 blocked" by the word after "blocked".
+/// "Esc to approve 1 blocked" by the word after "blocked". The key's name in either case (2.1.341
+/// writes its hints in lower case).
 fn blocked_pending(text: &str) -> Option<String> {
-    if text.starts_with(BLOCKED_PENDING) {
-        return Some(text.to_owned());
+    let after = |prefix: &str| {
+        text.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(prefix)).map(|_| &text[prefix.len()..])
+    };
+    if let Some(rest) = after(BLOCKED_PENDING) {
+        return Some(format!("{BLOCKED_PENDING}{rest}"));
     }
-    let rest = text.strip_prefix(BLOCKED_PENDING_TO)?;
+    let rest = after(BLOCKED_PENDING_TO)?;
     (rest.contains(" blocked call")).then(|| format!("{BLOCKED_PENDING}{rest}"))
 }
 
@@ -2024,9 +2030,10 @@ pub(super) fn rewind_list(screen: &Screen) -> Option<RewindList> {
     // Blank rows part the entries; they carry nothing.
     let rows: Vec<(bool, String)> =
         (start..screen.rows()).map(|r| clean(&screen.row_text(r))).filter(|(_, text)| !text.is_empty()).collect();
-    let footer = rows
-        .iter()
-        .position(|(_, text)| text.strip_prefix(REWIND_LIST_ARROWS).unwrap_or(text) == REWIND_LIST_FOOTER)?;
+    let footer = rows.iter().position(|(_, text)| {
+        let text = text.to_lowercase();
+        text.strip_prefix(REWIND_LIST_ARROWS).unwrap_or(&text) == REWIND_LIST_FOOTER.to_lowercase()
+    })?;
     // Nothing under the footer.
     if footer + 1 != rows.len() {
         return None;
@@ -2403,6 +2410,17 @@ pub(in crate::view::chat) mod recorded;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_row_under_marked_calls_is_read_with_the_key_in_either_case() {
+        let will = Some("Esc will approve 1 blocked call".to_owned());
+        assert_eq!(super::blocked_pending("Esc will approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("Esc to approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("esc will approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("esc to approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("esc to approve 1 blocked"), None, "the footer's words");
+        assert_eq!(super::blocked_pending("Escape"), None);
+    }
+
+    #[test]
     fn the_dialogs_footer_is_read_in_each_of_its_three_forms_and_nothing_else_is() {
         let read = |text: &str| super::footer_words(text);
         let footer = |keys: bool, esc: &str| Some((keys, esc.to_owned()));
@@ -2417,6 +2435,9 @@ mod tests {
             ("↓ to navigate · ←/→ to switch · Esc to approve 1 blocked", footer(false, "approve 1 blocked")),
             ("←/→ to switch · / to search · Enter to select · Esc to close", footer(false, "close")),
             ("Enter to approve · Esc to close", footer(false, "close")),
+            // In lower case, as Claude Code 2.1.341 writes its hints.
+            ("↑/↓ to navigate · r to retry · enter to approve · esc to close", footer(true, "close")),
+            ("r to retry · enter to approve · esc to approve 4 blocked", footer(true, "approve 4 blocked")),
             // A moment after one Ctrl+C.
             ("Press Ctrl-C again to close", footer(false, "")),
             ("Press ctrl+x ctrl+c again to close", footer(false, "")),

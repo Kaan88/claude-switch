@@ -4708,7 +4708,10 @@ source in its header, and at the first prompt the transcript holds neither call.
 prompt Claude Code leaves its hidden cursor on the first call's output row, fifteen rows above the
 prompt's footer (`perm_two_after`), so a prompt is known by its place and not by the cursor: its
 "Esc to cancel" footer is the last text on the screen, which prompt text left in the conversation
-never is (the input box and its status rows are under it). So the transcript
+never is (the input box and its status rows are under it). From Claude Code 2.1.341 on the footer's
+hints are in lower case ("tab to amend · esc to cancel"), and a prompt the account could hand to
+auto mode has a choice more above No ("Yes, and switch to auto mode · auto mode handles these
+prompts for you"); hints are compared in either case (`attention::prompt_footer`). So the transcript
 cannot say what such a prompt is for, and the card is built from the screen alone
 (`question/prompt.rs`): every row from the prompt's own top rule down to its question (what is asked
 for and by whom, the tip, the description, the command or the file's content between its dashed
@@ -4951,7 +4954,7 @@ The first Esc only at an idle, quiet, empty prompt with no turn, pending call or
 a direct slash command); it shows nothing, so the second follows 150 ms later only while the screen
 still shows that same prompt. The list ("Rewind", "Restore the code and/or conversation to the point
 before…", each prompt over a row naming its code changes, "(current)", "Enter to continue · Esc to
-cancel") must open on "(current)"; then one Up at a time, each only once the highlight moved one
+cancel", in lower case from Claude Code 2.1.341 on) must open on "(current)"; then one Up at a time, each only once the highlight moved one
 entry up (or the list scrolled by one), until the highlighted row reads the chosen prompt: its first
 line, whole, or cut with "…" (a prompt of several lines always is). A later prompt the same row could
 read stops it before Enter. Enter must lead to the prompt's choices, under "Restore to the point

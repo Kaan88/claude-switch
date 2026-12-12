@@ -119,12 +119,14 @@ pub(crate) const OUTSIDE_READ_CHOICES: [&str; 4] = [
 
 /// A permission prompt's footer: "Esc to cancel" first ("Esc to cancel · Tab to amend", up to
 /// 2.1.336), or "Tab to amend" first and "Esc to cancel" last ("Tab to amend · ctrl+x r to report
-/// unwanted prompt · Esc to cancel", 2.1.340). Only "Esc to cancel" last is not enough: a
-/// question's footer ends with it too ("Enter to select · ↑/↓ to navigate · Esc to cancel").
+/// unwanted prompt · Esc to cancel", 2.1.340; "tab to amend · esc to cancel" in lower case from
+/// 2.1.341 on). Only "Esc to cancel" last is not enough: a question's footer ends with it too
+/// ("Enter to select · ↑/↓ to navigate · Esc to cancel").
 pub(crate) fn prompt_footer(text: &str) -> bool {
+    let text = text.to_lowercase();
     let hints: Vec<&str> = text.split('·').map(str::trim).collect();
-    hints.first().is_some_and(|first| first.starts_with("Esc to cancel"))
-        || hints.len() >= 2 && hints[0] == "Tab to amend" && hints.last() == Some(&"Esc to cancel")
+    hints.first().is_some_and(|first| first.starts_with("esc to cancel"))
+        || hints.len() >= 2 && hints[0] == "tab to amend" && hints.last() == Some(&"esc to cancel")
 }
 
 pub(crate) fn screen_permission_prompt(screen: &mdshared_term::Screen) -> bool {
@@ -796,5 +798,16 @@ mod tests {
         assert!(prompt(&["❯ 1. Yes", "  2. No"]));
         assert!(!prompt(&["❯ 1. Yes", "  3. No"]), "a missing choice is not the CLI's menu");
         assert!(!prompt(&["❯ 1. Maybe", "  2. No"]));
+    }
+
+    #[test]
+    fn a_prompt_footer_is_read_in_either_case_and_never_from_a_questions_footer() {
+        // Up to 2.1.336, 2.1.340, and 2.1.341 on (lower case, with an agent's hint between).
+        assert!(prompt_footer("Esc to cancel · Tab to amend"));
+        assert!(prompt_footer("Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel"));
+        assert!(prompt_footer("tab to amend · esc to cancel"));
+        assert!(prompt_footer("tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel"));
+        assert!(!prompt_footer("↑/↓ to navigate · enter to select · esc to cancel"));
+        assert!(!prompt_footer("Enter to select · ↑/↓ to navigate · Esc to cancel"));
     }
 }

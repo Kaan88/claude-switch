@@ -52,7 +52,7 @@ does not read (an unknown op, a number that is not one) ends the script before a
 | `start` | Waits for the input box; answers the "trust this folder" dialog and the question about an API key from the environment when they show. It never answers a sign-in or first-run screen: the script ends there. |
 | `sleep MS` | |
 | `send TEXT` | Bytes to the terminal. Escapes: `\e` Esc, `\r` Enter, `\n`, `\t` Tab, `\s` space, `\xHH`, `\\`. Arrows `\e[A` `\e[B` `\e[C` `\e[D`, Shift+Tab `\e[Z`, Ctrl+C `\x03`, Ctrl+U `\x15`, a paste `\e[200~…\e[201~` with `\r` between its lines. |
-| `wait TEXT MS` | Until some row contains TEXT, at most MS. |
+| `wait TEXT MS` | Until some row contains TEXT, at most MS. TEXT matches in any case (here and in `need` and `gone`): Claude Code 2.1.341 writes its footers' hints in lower case ("esc to cancel", "enter to continue", "tab to toggle"). |
 | `need TEXT MS` | As `wait`, but when TEXT does not show in time the script ends there, before another key goes, in any run (a `wait` ends it only in `recorder compat`). For keys that would do harm on another screen. |
 | `gone TEXT MS` | Until no row contains TEXT. |
 | `quiet MS MAX` | Until the terminal sent nothing for MS. |
