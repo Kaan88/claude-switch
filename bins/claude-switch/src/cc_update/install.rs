@@ -52,6 +52,16 @@ pub struct Plan {
     /// The program as the start's check read its version: a program changed since (Claude Code
     /// updated itself meanwhile, say) is not installed over, as that could be a downgrade.
     pub stamp: Option<Stamp>,
+    /// Switch's own copy (`super::own`): `program` is the copy, which may not be there yet.
+    pub own: Option<OwnPlan>,
+}
+
+/// An install into Switch's own copy: which installer runs, the home it runs with, and the
+/// system's programs that must come out of it unchanged.
+pub struct OwnPlan {
+    pub installer: PathBuf,
+    pub home: PathBuf,
+    pub untouched: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -60,7 +70,8 @@ impl Plan {
         if !busy.is_empty() {
             return Err(Outcome::Busy(busy));
         }
-        if self.stamp.is_none() || Stamp::of(&self.program) != self.stamp {
+        // Switch's copy may be missing: then it must still be.
+        if (self.stamp.is_none() && self.own.is_none()) || Stamp::of(&self.program) != self.stamp {
             return Err(Outcome::Failed("Claude Code changed since this start's check; nothing was installed".into()));
         }
         Ok(())
@@ -87,7 +98,22 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
         return outcome;
     }
     let original = plan.stamp.clone();
-    let mut command = Command::new(program);
+    let mut command = match &plan.own {
+        Some(own) => {
+            if let Err(e) = std::fs::create_dir_all(&own.home) {
+                return Outcome::Failed(format!("{} could not be made ({e})", own.home.display()));
+            }
+            let mut command = Command::new(&own.installer);
+            for name in super::own::INSTALLER_REMOVALS {
+                command.env_remove(name);
+            }
+            command.envs(super::own::installer_env(&own.home)).current_dir(&own.home);
+            command
+        }
+        None => Command::new(program),
+    };
+    let untouched: Vec<(&Path, Option<Stamp>)> =
+        plan.own.iter().flat_map(|own| &own.untouched).map(|p| (p.as_path(), Stamp::of(p))).collect();
     command.arg("install").arg(version.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, job) = match tree::spawn(&mut command) {
         Ok(spawned) => spawned,
@@ -169,6 +195,13 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
     if !status.success() {
         let said = if last.is_empty() { String::new() } else { format!(": {last}") };
         return Outcome::Failed(format!("claude install {version} ended with {status}{said}"));
+    }
+    // An installer that did not keep to the home it was given is said, whatever it installed.
+    if let Some((changed, _)) = untouched.iter().find(|(path, before)| Stamp::of(path) != *before) {
+        return Outcome::Failed(format!(
+            "the installer changed the system's Claude Code ({}) too, though it was given a home of its own",
+            changed.display()
+        ));
     }
     match lookup::read_version(program, lookup::VERSION_LIMIT) {
         Ok(now) if now == *version => Outcome::Installed(now),

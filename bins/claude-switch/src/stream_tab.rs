@@ -724,13 +724,16 @@ impl AppState {
         };
         #[cfg(not(test))]
         let program = crate::run::native_program(&stream.program)?;
+        // Switch's own copy never updates itself (`cc_update::own`).
+        let own = crate::cc_update::own::is_own(&program).then_some(crate::cc_update::own::NO_SELF_UPDATE);
         let spawn = Spawn {
             program,
             args: stream.args.clone(),
             cwd: stream.cwd.clone(),
-            env: json_env(stream.env.iter().map(|(k, v)| (k.clone(), v.clone())), |name| {
-                std::env::var_os(name).is_some()
-            }),
+            env: json_env(
+                stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(own.map(|(k, v)| (k.into(), v.into()))),
+                |name| std::env::var_os(name).is_some(),
+            ),
             env_remove: claude_switch_core::launch::child_removals(&stream).collect(),
         };
         // The mark that keeps a JSON-born session in the list (its transcript says `sdk-cli`).

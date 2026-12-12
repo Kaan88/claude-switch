@@ -23,6 +23,18 @@ impl AppState {
         if self.cc_update.checked_base() != self.config.updates.base {
             self.cc_read_checked();
         }
+        self.cc_follow_own();
+    }
+
+    /// Whether `claude` is Switch's own checked copy follows the setting at once (a tab started
+    /// from now on runs it, once it is there); it is installed at a start.
+    pub(crate) fn cc_follow_own(&self) {
+        crate::cc_update::own::follow(match &self.source {
+            Source::Real(roots) if self.config.updates.own_copy => {
+                Some(crate::cc_update::own::Own::at(roots).program())
+            }
+            _ => None,
+        });
     }
 
     /// Saves the settings on the writer thread (`save_queue`): the result (the settings as saved,

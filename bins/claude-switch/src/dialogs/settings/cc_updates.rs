@@ -18,6 +18,8 @@ pub(super) const SET_UPDATER_OFF: u32 = 4105;
 pub(super) const TABS: u32 = 4106;
 pub(super) const SET_APP_AT_START: u32 = 4107;
 pub(super) const CHECK_APP: u32 = 4108;
+/// "Run the tabs on Switch's own copy" (`crate::cc_update::own`).
+pub(super) const SET_OWN_COPY: u32 = 4109;
 const LAST: u32 = 4110;
 
 pub(super) fn owns(id: u32) -> bool {
@@ -29,7 +31,11 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let base = cc.typed_base.clone().unwrap_or_else(|| st.config.updates.base.clone());
     let installed = cc.installed.as_ref().map_or_else(|| "not read".to_owned(), ToString::to_string);
     let newest = cc.newest().map_or_else(|| "not known".to_owned(), ToString::to_string);
-    let found = format!("Installed {installed} · newest tested {newest}");
+    let found = if cc.own {
+        format!("Switch's copy {installed} · newest tested {newest}")
+    } else {
+        format!("Installed {installed} · newest tested {newest}")
+    };
     let mut found = Row::choice(FOUND, "At this start", &[found.as_str()], 0);
     if let Some(outcome) = &cc.outcome {
         found = found.help(outcome.clone());
@@ -57,6 +63,14 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             } else {
                 "Your installed version; an unchecked one is warned about, never blocked."
             }),
+        Row::toggle(SET_OWN_COPY, "Run the tabs on Switch's own copy", st.config.updates.own_copy).help(
+            if st.config.updates.own_copy {
+                "Installed in Switch's settings folder at a start; the system's Claude Code is left alone. Until it \
+                 is there, the system's runs."
+            } else {
+                "The system's Claude Code is updated and run."
+            },
+        ),
         found,
         Row::header("Where updates are looked up"),
         Row::text(SET_BASE, "Address", base)
@@ -136,6 +150,12 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.cc_follow_base();
             st.save_config();
         }
+        (SET_OWN_COPY, Some(Value::Bool(on))) => {
+            st.config.updates.own_copy = on;
+            // Tabs started from now on run the copy, once it is there; it is installed at a start.
+            st.cc_follow_base();
+            st.save_config();
+        }
         (SET_UPDATER_OFF, Some(Value::Bool(off))) => set_updater(st, off),
         (SET_BASE, Some(Value::Text(text))) => {
             st.cc_update.typed_base = Some(text);
@@ -200,5 +220,9 @@ mod tests {
         assert!(st.config.updates.app);
         apply(&mut st, SET_APP_AT_START, Some(Value::Bool(false)));
         assert!(!st.config.updates.app);
+        assert!(!st.config.updates.own_copy, "Switch's own copy is off by default");
+        apply(&mut st, SET_OWN_COPY, Some(Value::Bool(true)));
+        assert!(st.config.updates.own_copy);
+        assert_eq!(crate::cc_update::own::in_use(), None, "the demo runs no Claude Code");
     }
 }

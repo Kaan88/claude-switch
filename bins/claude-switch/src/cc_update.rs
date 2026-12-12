@@ -16,6 +16,9 @@
 //! nothing waits: the same lookup runs in the background, only to know the installed version and
 //! the passed ones, and a version the check has not passed is said once (remembered between
 //! starts); nothing is blocked.
+//!
+//! With "Run the tabs on Switch's own copy" on (`own`), the install goes into Switch's own folder
+//! instead, and the tabs run that copy; the system's Claude Code is left alone.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -34,6 +37,7 @@ use crate::state::AppState;
 mod install;
 mod list;
 mod lookup;
+pub mod own;
 #[cfg(test)]
 mod tests;
 mod versions;
@@ -88,13 +92,45 @@ pub struct Seams {
     pub versions: Option<PathBuf>,
     /// `--version`'s limit.
     pub version_limit: Duration,
+    /// Switch's own copy (the setting on): then `program` is the copy when it is there, and an
+    /// install goes into its home, never to the system's Claude Code.
+    pub own: Option<OwnSeam>,
+}
+
+/// Switch's own copy, for the start's check and its install.
+#[derive(Clone)]
+pub struct OwnSeam {
+    /// The copy's program, whether it is there or not.
+    pub program: PathBuf,
+    /// The installer's home ([`own::Own::home`]).
+    pub home: PathBuf,
+    /// The system's Claude Code: it runs the installer while the copy is missing or does not
+    /// answer, and it must not change.
+    pub system: Option<PathBuf>,
 }
 
 impl Seams {
-    fn production(roots: &claude_switch_core::Roots) -> Seams {
-        let program = crate::compact_runner::native_program("claude");
+    fn production(roots: &claude_switch_core::Roots, own_copy: bool) -> Seams {
         let local = roots.home.join(".local");
         let native = local.join("bin").join(install::PROGRAM);
+        if own_copy {
+            let own = own::Own::at(roots);
+            let program = own.program();
+            let system =
+                crate::compact_runner::on_path("claude").or_else(|| crate::run::executable(&native).then_some(native));
+            let (programs, versions) = (vec![program.clone()], own.versions());
+            return Seams {
+                program: crate::run::executable(&program).then(|| program.clone()),
+                fetch: lookup::fetch(),
+                running: Arc::new(move || install::native_running(programs.clone(), versions.clone())),
+                remembered: Some(roots.config_file().with_file_name("claude-code-ok.json")),
+                native: None,
+                versions: None,
+                version_limit: lookup::VERSION_LIMIT,
+                own: Some(OwnSeam { program, home: own.home, system }),
+            };
+        }
+        let program = crate::compact_runner::on_path("claude");
         let versions = local.join("share").join("claude").join("versions");
         let programs: Vec<PathBuf> = program.iter().cloned().chain([native.clone()]).collect();
         let for_running = versions.clone();
@@ -106,6 +142,7 @@ impl Seams {
             native: Some(native),
             versions: Some(versions),
             version_limit: lookup::VERSION_LIMIT,
+            own: None,
         }
     }
 }
@@ -125,12 +162,13 @@ enum Phase {
         /// Set when the window gives up: the lookup then writes nothing.
         cancel: Arc<AtomicBool>,
     },
-    /// A version to install while a dialog is open: it starts once the dialog closes.
-    Ready { version: Version, from: Version, base: String },
+    /// A version to install while a dialog is open: it starts once the dialog closes. `from`:
+    /// the version installed (`None`: Switch's own copy is not there yet).
+    Ready { version: Version, from: Option<Version>, base: String },
     Installing {
         job: Job<Outcome>,
         version: Version,
-        from: Version,
+        from: Option<Version>,
         started: Instant,
         shared: Arc<install::Shared>,
         skipping: bool,
@@ -177,6 +215,8 @@ pub struct CcUpdate {
     putting_back: Option<Job<Result<Version, String>>>,
     /// The start-up update off: the lookup that only reads, holding nothing back.
     kept: Option<Job<lookup::Answer>>,
+    /// This start's check is of Switch's own copy (`own`), not of the system's Claude Code.
+    pub own: bool,
 }
 
 impl CcUpdate {
@@ -268,7 +308,7 @@ impl AppState {
     fn cc_seams(&self) -> Option<Seams> {
         match (&self.cc_update.seams, &self.source) {
             (Some(seams), _) => Some(seams.clone()),
-            (None, crate::source::Source::Real(roots)) => Some(Seams::production(roots)),
+            (None, crate::source::Source::Real(roots)) => Some(Seams::production(roots, self.config.updates.own_copy)),
             (None, crate::source::Source::Demo) => None,
         }
     }
@@ -302,6 +342,7 @@ impl AppState {
             return;
         }
         let Some(seams) = self.cc_seams() else { return };
+        self.cc_update.own = seams.own.is_some();
         let install = self.config.updates.claude_code;
         let cancel = Arc::new(AtomicBool::new(false));
         let ask = lookup::Ask {
@@ -472,6 +513,38 @@ impl AppState {
         self.cc_update.installed = answer.installed.as_ref().ok().cloned();
         self.cc_update.program = answer.program.clone();
         self.cc_update.stamp = answer.stamp.clone();
+        // Switch's own copy: one that is not there, or does not answer, is installed (again) from
+        // the newest passed version; it is Switch's, and the system's Claude Code runs meanwhile.
+        if self.cc_update.own {
+            let installed = answer.installed.as_ref().ok().cloned();
+            let passed = match answer.passed {
+                Ok(passed) => passed,
+                Err(why) => return self.cc_fail(why, now),
+            };
+            let due = match &installed {
+                Some(v) => list::to_install(&passed, v),
+                None => passed.iter().max().cloned(),
+            };
+            let Some(version) = due else {
+                self.cc_update.outcome = Some(match (&installed, passed.iter().max()) {
+                    (None, _) => "Switch's copy is not installed: no checked version counts now. The tabs run \
+                                  the system's Claude Code."
+                        .to_owned(),
+                    (Some(_), None) => "No checked version counts now.".to_owned(),
+                    (Some(v), Some(newest)) if v > newest => {
+                        format!("Switch's copy is newer than the newest checked, {newest}.")
+                    }
+                    (Some(_), Some(_)) => "Switch's copy is the newest checked.".to_owned(),
+                });
+                return self.cc_release(now);
+            };
+            if let Some(v) = &installed
+                && !answer.busy.is_empty()
+            {
+                return self.cc_busy(&version, Some(v), &answer.busy, now);
+            }
+            return self.cc_install(version, installed, answer.base, now);
+        }
         // What concerns the program itself is said whatever the list came to.
         let said = self.cc_program_notices(&answer);
         let installed = match answer.installed {
@@ -512,9 +585,19 @@ impl AppState {
             return self.cc_release(now);
         }
         if !answer.busy.is_empty() {
-            return self.cc_busy(&version, &installed, &answer.busy, now);
+            return self.cc_busy(&version, Some(&installed), &answer.busy, now);
         }
-        self.cc_install(version, installed, answer.base, now);
+        self.cc_install(version, Some(installed), answer.base, now);
+    }
+
+    /// What the tabs run while `from` is installed: "2.1.333", or with Switch's own copy not
+    /// there, the system's Claude Code.
+    fn cc_runs(&self, from: Option<&Version>) -> String {
+        match from {
+            Some(v) if self.cc_update.own => format!("Switch's copy of {v}"),
+            Some(v) => v.to_string(),
+            None => "the system's Claude Code".to_owned(),
+        }
     }
 
     /// What concerns the program itself, whatever the list came to: missing, or its version not
@@ -557,6 +640,15 @@ impl AppState {
         self.cc_update.installed = answer.installed.as_ref().ok().cloned();
         self.cc_update.program = answer.program.clone();
         self.cc_update.stamp = answer.stamp.clone();
+        if self.cc_update.own && answer.installed.is_err() {
+            // Nothing is installed with the start-up update off: the system's Claude Code runs.
+            self.cc_update.outcome = Some(
+                "Switch's copy is not there or does not answer, and is installed only with the update at the start \
+                 on: the tabs run the system's Claude Code."
+                    .to_owned(),
+            );
+            return self.cc_warn_newer();
+        }
         if self.cc_program_notices(&answer) {
             return;
         }
@@ -666,10 +758,11 @@ impl AppState {
     }
 
     /// Claude Code runs: nothing is installed, the notice says so and the tabs open.
-    fn cc_busy(&mut self, version: &Version, installed: &Version, busy: &[String], now: Instant) {
+    fn cc_busy(&mut self, version: &Version, installed: Option<&Version>, busy: &[String], now: Instant) {
+        let runs = self.cc_runs(installed);
         let text = format!(
             "Claude Code {version} passed the compatibility check but was not installed: Claude Code runs \
-             ({}). The tabs run {installed}; {version} is installed at a start when no Claude Code runs.",
+             ({}). The tabs run {runs}; {version} is installed at a start when no Claude Code runs.",
             busy.join(", ")
         );
         self.cc_update.outcome = Some(format!("{version} waits: Claude Code was running."));
@@ -677,7 +770,7 @@ impl AppState {
         self.cc_release(now);
     }
 
-    fn cc_install(&mut self, version: Version, from: Version, base: String, now: Instant) {
+    fn cc_install(&mut self, version: Version, from: Option<Version>, base: String, now: Instant) {
         if !self.config.updates.claude_code || self.config.updates.base != base {
             self.cc_update.outcome = Some("Not updated: the update settings changed.".into());
             return self.cc_release(now);
@@ -686,11 +779,32 @@ impl AppState {
             self.cc_update.phase = Phase::Ready { version, from, base };
             return;
         }
-        let Some(program) = self.cc_update.program.clone() else {
-            return self.cc_not_found(now);
-        };
         let Some(seams) = self.cc_seams() else {
             return self.cc_fail("Claude Code's program could not be checked".into(), now);
+        };
+        // Switch's own copy: installed into its home by its own installer when it answers, else
+        // by the system's Claude Code's, which must not change.
+        let own = match &seams.own {
+            Some(own) => {
+                let installer = if from.is_some() { Some(own.program.clone()) } else { own.system.clone() };
+                let Some(installer) = installer else {
+                    return self.cc_fail(
+                        "Switch's copy needs a Claude Code to run its installer, and none was found".into(),
+                        now,
+                    );
+                };
+                Some(install::OwnPlan {
+                    installer,
+                    home: own.home.clone(),
+                    untouched: own.system.iter().cloned().collect(),
+                })
+            }
+            None => None,
+        };
+        let program = match (&seams.own, self.cc_update.program.clone()) {
+            (Some(own), _) => own.program.clone(),
+            (None, Some(program)) => program,
+            (None, None) => return self.cc_not_found(now),
         };
         let shared = Arc::new(install::Shared::default());
         // The installer looks at the running processes itself, right before it starts.
@@ -700,6 +814,7 @@ impl AppState {
             running: seams.running,
             counting: self.cc_counting(base, seams.fetch, seams.remembered),
             stamp: self.cc_update.stamp.clone(),
+            own,
         };
         let theirs = shared.clone();
         let job = Job::start(self.wake_fn(), move |cancel, progress| install::run(&plan, cancel, progress, &theirs));
@@ -718,32 +833,49 @@ impl AppState {
             self.dialog = None;
         }
         self.cc_take_recheck();
+        let runs = self.cc_runs(from.as_ref());
         match outcome {
             Outcome::Installed(v) => {
                 self.cc_update.installed = Some(v.clone());
-                self.cc_update.outcome = Some(format!("Updated from {from} at this start."));
-                self.cc_notice(
-                    Notice::Note,
-                    "Claude Code updated",
-                    format!("Claude Code {v} is installed (was {from}): the compatibility check passed it."),
-                );
+                let (outcome, text) = match (&from, self.cc_update.own) {
+                    (Some(from), false) => (
+                        format!("Updated from {from} at this start."),
+                        format!("Claude Code {v} is installed (was {from}): the compatibility check passed it."),
+                    ),
+                    (Some(from), true) => (
+                        format!("Switch's copy updated from {from} at this start."),
+                        format!(
+                            "Switch's copy of Claude Code is now {v} (was {from}): the compatibility check passed \
+                             it. The system's Claude Code was left alone."
+                        ),
+                    ),
+                    (None, _) => (
+                        "Switch's copy installed at this start.".to_owned(),
+                        format!(
+                            "Switch's copy of Claude Code {v} is installed in its settings folder: the compatibility \
+                             check passed it. The tabs run it from now on; the system's Claude Code was left alone."
+                        ),
+                    ),
+                };
+                self.cc_update.outcome = Some(outcome);
+                self.cc_notice(Notice::Note, "Claude Code updated", text);
             }
             Outcome::Busy(busy) => {
                 if matches!(self.dialog, Some(Dialog::CcUpdate)) {
                     self.dialog = None;
                 }
-                return self.cc_busy(&version, &from, &busy, now);
+                return self.cc_busy(&version, from.as_ref(), &busy, now);
             }
             Outcome::Skipped => {
                 self.cc_update.outcome = Some(format!("{version} was skipped at this start."));
-                self.toast(format!("Claude Code {version} is installed at the next start; the tabs run {from}."), now);
+                self.toast(format!("Claude Code {version} is installed at the next start; the tabs run {runs}."), now);
             }
             Outcome::Failed(why) => {
                 self.cc_update.outcome = Some(format!("{version} could not be installed."));
                 self.cc_notice(
                     Notice::Warn,
                     "Claude Code was not updated",
-                    format!("Claude Code {version} could not be installed: {why}. The tabs run {from}."),
+                    format!("Claude Code {version} could not be installed: {why}. The tabs run {runs}."),
                 );
             }
         }
@@ -943,8 +1075,13 @@ pub fn draw_dialog(
     d.title(p, card, "Updating Claude Code");
     let x = card.x + DIALOG_PAD;
     let tw = card.w - 2.0 * DIALOG_PAD;
+    let now_text = match (from, cc.own) {
+        (Some(from), false) => format!("now {from}"),
+        (Some(from), true) => format!("into Switch's own copy, now {from}"),
+        (None, _) => "into Switch's own copy, for the first time".to_owned(),
+    };
     let text = format!(
-        "Installing Claude Code {version} (now {from}), the newest version the compatibility check passed. \
+        "Installing Claude Code {version} ({now_text}), the newest version the compatibility check passed. \
          It is a download of about 400 MB; the tabs open when it is done."
     );
     let pal = d.pal;

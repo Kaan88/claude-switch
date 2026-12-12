@@ -3398,6 +3398,48 @@ the switch: the owner kept the switch, as it says the same. Rejected: a pinned v
 installed and switching Claude Code's own updater off, below, does the same without Switch
 changing the program).
 
+### Switch's own checked copy (`cc_update/own.rs`; the owner's idea of 2026-12-09)
+
+Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" (`updates.ownCopy`, **off
+by default**: the owner has not chosen it as the default yet, and it means a second download of
+about 400 MB). On, the start-up update above installs into a folder of Switch's own,
+`<settings folder>/claude-code` (`%APPDATA%\claude-switch\claude-code` on Windows), and never
+into the system's Claude Code (`~/.local/bin`), which is neither updated nor changed:
+
+- **The install** is Claude Code's own native installer, `claude install <version>`, run with
+  that folder as its home: `HOME`, `USERPROFILE` and the XDG folders (`XDG_DATA_HOME`,
+  `XDG_STATE_HOME`, `XDG_BIN_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) point into it and
+  `CLAUDE_CONFIG_DIR` is taken away, so the installer puts its program in
+  `claude-code/.local/bin` and its kept versions in `claude-code/.local/share/claude/versions`.
+  The copy runs its own installer when it answers `--version`; while it is missing or does not
+  answer, the system's Claude Code runs the installer (the copy is Switch's, so it is installed
+  again from the newest passed version, never "put back"; there is no "not the native install"
+  or "missing program" notice for it). The system's program is stamped before the installer and
+  after it: an installer that changed it anyway makes the install count as failed, said in the
+  notice. Everything else is as above: only a version the check passed, read again from the
+  address right before the installer; never a downgrade of a copy that answers; nothing while a
+  process of the copy runs (by its file, or a file of its versions folder); the progress window
+  with "Skip this time"; `--version` must say the version after.
+- **The tabs** run the copy: `run::native_program` and `compact_runner::native_program` give the
+  copy for `claude` asked for by name (every launch names it so until it is started), so terminal
+  and JSON tabs, reopened tabs, handovers and their writer, Ask and the session panel's calls
+  all run it; another program is looked up on the PATH as before. The setting is followed at
+  once (in each window, and by `claude-switch compact`), the install at the next start.
+  **A missing copy** (the first start with the setting on, an install skipped or failed, no
+  Claude Code to run the installer, the folder deleted) runs the system's Claude Code, as with
+  the setting off; the start's notice, or Settings' row, says which one the tabs run. With no Claude Code at
+  all to run the installer, the notice says the copy needs one.
+- **It never updates itself**: every process of the copy is started with `DISABLE_AUTOUPDATER=1`
+  (`own::NO_SELF_UPDATE`, in `run::command_for`, `term::command` and the JSON tab's spawn): its
+  updater would install into the real home, the system's Claude Code.
+- **With the start-up update off**, nothing is installed: the tabs run the copy if it is there,
+  else the system's Claude Code, and Settings says so.
+- The version checks follow it without a change of their own: a tab's version is read from its
+  own process's session record, and JSON mode's refusal from the version its process reports.
+
+Rejected for now: downloading the binary from Claude Code's release bucket by hand (its address
+and manifest are the installer's business, not a published interface).
+
 ### The version each tab runs, and Claude Code's own updater
 
 Claude Code writes its version into its record of a running session (`<config

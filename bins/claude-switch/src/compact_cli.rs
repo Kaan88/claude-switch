@@ -192,6 +192,8 @@ fn ready(options: &Options) -> Result<Ready, String> {
         "HOME is not set."
     })?;
     let config = config::load(&roots);
+    // The handover's writer runs Switch's own checked Claude Code when the window's tabs do.
+    crate::cc_update::own::follow(config.updates.own_copy.then(|| crate::cc_update::own::Own::at(&roots).program()));
     // `--model` asks for OpenCode by name; otherwise the chosen writer, which is Claude unless
     // the user opted into OpenCode.
     let model = options.model.clone().or_else(|| match config.helpers.handover_writer(&config.compact) {
@@ -549,7 +551,9 @@ impl Loaded {
 }
 
 pub fn handoff(roots: &Roots, args: Handoff) -> Result<compact_open::NewHandover, String> {
-    load(roots, args)?.new_tab(roots, &config::load(roots))
+    let config = config::load(roots);
+    crate::cc_update::own::follow(config.updates.own_copy.then(|| crate::cc_update::own::Own::at(roots).program()));
+    load(roots, args)?.new_tab(roots, &config)
 }
 
 pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {
