@@ -344,23 +344,10 @@ pub fn open_folder(folder: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt as _;
+        // Queued: the shell can wait on Explorer for ever, so never on the window thread. A
+        // failure of the shell itself comes back through `shell_open::Queue::take_failures`.
         let (verb, target) = folder_shell_call(folder);
-        let path: Vec<u16> = target.encode_wide().chain([0]).collect();
-        let verb: Vec<u16> = verb.encode_utf16().chain([0]).collect();
-        // SAFETY: both strings are NUL-terminated and outlive the call; the other pointers may be
-        // null. The return value is a status code, not a handle to close.
-        let status = unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                path.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-            )
-        } as isize;
-        if status <= 32 { Err(io::Error::other(format!("the shell refused it (code {status})"))) } else { Ok(()) }
+        crate::shell_open::open("Could not open the folder", verb, target, Default::default()).map(|_| ())
     }
     #[cfg(not(windows))]
     {

@@ -272,6 +272,51 @@ mod tests {
     }
 
     #[test]
+    fn shell_failures_accumulate_in_their_own_bar_and_never_touch_another() {
+        use crate::shell_open::{Failure, Queue};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        let failure = |title, detail: &str| Failure { title, detail: detail.into() };
+        assert!(!app.show_shell_failures(vec![]), "nothing to show leaves the window alone");
+        assert!(app.shell_notice.bar().is_none());
+        // A synchronous error with the same title as a shell failure: two bars, neither replaces
+        // the other, and closing the shell's batch leaves it.
+        app.error("Could not open the folder", "sync one".into());
+        assert!(app.show_shell_failures(vec![failure("Could not open the folder", "code 5")]));
+        assert!(app.show_shell_failures(vec![failure("Could not open the folder", "code 31")]));
+        let shell = format!("{:?}", app.shell_notice.bar());
+        assert!(shell.contains("code 5") && shell.contains("code 31"), "{shell}");
+        assert!(format!("{:?}", app.info).contains("sync one") && !format!("{:?}", app.info).contains("code 5"));
+        app.error("Could not open the folder", "sync two".into());
+        assert!(app.shell_notice.bar().is_some(), "a new error does not clear the shell batch");
+        app.shell_notice = Default::default();
+        assert!(format!("{:?}", app.info).contains("sync two"), "closing the shell bar leaves the other");
+
+        // Many failures never grow the bar past a few lines.
+        let many: Vec<_> =
+            (0..40).map(|n| failure("Could not open the folder", &format!("code {n} {}", "x".repeat(500)))).collect();
+        app.shell_notice = Default::default();
+        app.show_shell_failures(many);
+        let text = format!("{:?}", app.shell_notice.bar());
+        assert!(text.contains("and 37 more") && !text.contains("code 5 "), "{}", text.len());
+        assert!(text.len() < 1500, "{}", text.len());
+        assert!(app.shell_notice.full_text().contains("code 39 ") && text.contains("Copy"), "Copy has them all");
+        app.shell_notice = Default::default();
+        // An isolated queue: a report wakes the window, and the wake's drain shows it.
+        let woke = std::sync::Arc::new(AtomicUsize::new(0));
+        let queue = std::sync::Arc::new(Queue::default());
+        let counter = woke.clone();
+        queue.set_wake(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        app.shell_queue = queue.clone();
+        queue.report("Could not open the folder", "code 2".into());
+        assert_eq!(woke.load(Ordering::SeqCst), 1, "a report wakes the window");
+        assert!(app.shell_open_failures(), "the wake's drain redraws");
+        assert!(format!("{:?}", app.shell_notice.bar()).contains("code 2"));
+    }
+
+    #[test]
     fn digit_shortcuts_leave_terminal_input_and_altgr_alone() {
         let ctrl = Mods { ctrl: true, ..Default::default() };
         assert_eq!(number(&KeyName::Char('9'), ctrl, false), Some(9));
