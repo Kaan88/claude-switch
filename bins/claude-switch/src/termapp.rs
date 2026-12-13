@@ -124,7 +124,7 @@ impl AppState {
 
     /// What a Claude tab's launch `l` runs as, its pane, whether automatic handover watches it and
     /// whether it has the rollover hooks (`rollover_hook`): the launch as [`open_tab`](Self::open_tab)
-    /// and [`relaunch_tab`](Self::relaunch_tab) start it.
+    /// and [`relaunch_terminal_tab`](Self::relaunch_terminal_tab) start it.
     fn tab_launch(
         &self,
         l: &Launch,
@@ -170,18 +170,20 @@ impl AppState {
         Ok((l, pane, managed, hooks))
     }
 
-    /// Starts a sleeping tab's session again in that tab (`tab_memory`): a new Claude Code for
+    /// Starts a sleeping terminal tab's session again in that tab (`tab_memory`): a new Claude Code for
     /// `session` with `--resume`, and a new pane as a reopened tab gets, with what the old pane's
     /// message box held and its layout. The tab keeps its place, name, goal and split panes.
-    pub(crate) fn relaunch_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
+    pub(crate) fn relaunch_terminal_tab(
+        &mut self,
+        id: u64,
+        l: &Launch,
+        session: &str,
+        account: &str,
+    ) -> io::Result<()> {
         let mut l = l.clone();
         if l.cwd.is_none() {
             // The demo's launches name no folder; the session ran in the tab's.
             l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
-        }
-        // JSON mode: a Chat-layout tab wakes as a stream tab, and a move follows the layout.
-        if let Some(woke) = self.try_relaunch_stream_tab(id, &l, session, account) {
-            return woke;
         }
         let (l, pane, managed, hooks) = self.tab_launch(&l, Some(session), Some(account))?;
         let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
@@ -211,9 +213,17 @@ impl AppState {
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         // Settings › Chat on JSON: a Chat-layout session opens as a stream tab (`stream_tab`).
         if let Some(opened) = self.try_open_stream_tab(l, session, account) {
-            self.sync_duplicates_dialog();
             return opened;
         }
+        self.open_terminal_tab(l, session, account)
+    }
+
+    pub(crate) fn open_terminal_tab(
+        &mut self,
+        l: &Launch,
+        session: Option<&str>,
+        account: Option<&str>,
+    ) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
         let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
@@ -938,9 +948,12 @@ impl AppState {
     /// The tab a session is open in, as the safeguard sees it.
     pub fn tab_of_session(&self, session: &str) -> Option<u64> {
         self.tabs
-            // A sleeping tab holds its session: it resumes it when shown (`tab_memory`).
+            // Sleeping and waiting tabs hold their session while its process is stopped.
             .by_session(session, |t| {
-                t.term.running() || t.memory.asleep().is_some() || self.source.is_demo() && t.term.ended.is_none()
+                t.term.running()
+                    || t.memory.asleep().is_some()
+                    || t.stream.as_ref().is_some_and(|stream| stream.waiting.is_some())
+                    || self.source.is_demo() && t.term.ended.is_none()
             })
             .map(|t| t.id)
     }

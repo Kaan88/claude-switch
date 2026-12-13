@@ -180,7 +180,7 @@ pub struct Waiting {
     /// The question was asked (or the start failed) and nothing starts it by itself: Send asks
     /// again.
     pub asked: bool,
-    /// The saved session this tab must reserve at spawn time.
+    /// The session this tab must reserve at spawn time when resuming.
     resume: Option<String>,
     /// Verification or running-record settling is in progress on a worker.
     pause: Option<RestorePause>,
@@ -612,7 +612,9 @@ impl AppState {
         if once {
             self.streams.json_once = Some(JsonOnce::Opened);
         }
-        Some(self.open_stream_tab(l, session, account, restoring.is_some(), once))
+        let opened = self.open_stream_tab(l, session, account, restoring.is_some(), once);
+        self.sync_duplicates_dialog();
+        Some(opened)
     }
 
     fn open_stream_tab(
@@ -624,9 +626,6 @@ impl AppState {
         once: bool,
     ) -> io::Result<u64> {
         let mut built = self.build_stream(l, session, account)?;
-        if restored && let Some(waiting) = built.stream.waiting.as_mut() {
-            waiting.resume = session.map(str::to_owned);
-        }
         if once {
             // A one-off JSON tab is a Chat tab whatever layout new tabs open in: the layout decides
             // the engine.
@@ -751,15 +750,12 @@ impl AppState {
         };
         self.mark_opened_in_tab(&id, file.as_deref());
         let folder = stream.cwd.clone().unwrap_or_default();
-        let tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first);
-        Ok(Built {
-            stream: tab,
-            id,
-            pane,
-            label: stream.label.clone(),
-            cwd: stream.cwd.clone(),
-            auto: (managed, hooks, offset, resumed.is_some()),
-        })
+        let mut tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first);
+        let auto = (managed, hooks, offset, resumed.is_some());
+        if let Some(waiting) = tab.waiting.as_mut() {
+            waiting.resume = resumed;
+        }
+        Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: stream.cwd.clone(), auto })
     }
 
     /// [`AppState::prepare_resume_for_owner`] for a move between engines: the 20-second launch guard is
@@ -1110,10 +1106,10 @@ impl AppState {
     /// that means for Chat. Off the key path: it runs on the stream's own wakes and the Chat tick,
     /// never because a key was pressed. Whether to redraw.
     pub(crate) fn drain_stream_tabs(&mut self, now: Instant) -> bool {
-        let active = self.tabs.active;
         // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
         // answered no to the trust question or the start failed: then Send asks again.
         let mut redraw = self.continue_paused_restore(now);
+        let active = self.tabs.active;
         let ready: Vec<_> = self
             .tabs
             .list

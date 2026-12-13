@@ -611,8 +611,8 @@ impl AppState {
         self.source.resume_for_owner(&self.config, session, account, app, &self.running, expected_owner)
     }
 
-    /// Starts `launch`, reserving `note`'s session first. An unreadable running record refuses
-    /// immediately, so the caller can let it settle off the window thread before trying again.
+    /// Starts `launch`. Terminal and external launches reserve first, while JSON resumes reserve
+    /// in the waiting tab at spawn time. An unreadable running record can settle off-thread.
     pub fn start_launch(
         &mut self,
         launch: &Launch,
@@ -620,17 +620,14 @@ impl AppState {
         account: Option<&str>,
         in_tab: bool,
     ) -> Result<Started, Refusal> {
-        // A restored JSON tab can be hidden for hours. Its waiting stream reserves the session
-        // when it actually starts.
-        let deferred =
-            in_tab && self.streams.restoring.is_some() && self.stream_wanted(launch, account, self.streams.restoring);
-        let reservation = note
-            .filter(|_| !deferred)
-            .map(|(id, account)| self.source.reserve_now(&self.config, id, account))
-            .transpose()?
-            .flatten();
+        let session = note.map(|(id, _)| id);
+        if in_tab && let Some(opened) = self.try_open_stream_tab(launch, session, account) {
+            return Ok((opened.map(Some), Ok(())));
+        }
+        let reservation =
+            note.map(|(id, account)| self.source.reserve_now(&self.config, id, account)).transpose()?.flatten();
         let started = if in_tab && !self.source.is_demo() {
-            self.open_tab(launch, note.map(|(id, _)| id), account).map(Some)
+            self.open_terminal_tab(launch, session, account).map(Some)
         } else {
             self.source.run(launch).map(|()| None)
         };

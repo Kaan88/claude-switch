@@ -1096,6 +1096,7 @@ impl AppState {
             return Err(());
         }
         let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
+        self.info = None;
         let (started, history) = match self.start_launch(l, note, account, in_tab) {
             Ok(outcome) => outcome,
             Err(r @ Refusal::Unverified(_)) => {
@@ -1109,9 +1110,10 @@ impl AppState {
         };
         let result = match started {
             Ok(tab) => {
-                let done = if self.source.is_demo() { format!("{done} (demo: nothing started)") } else { done };
-                self.toast(done, now);
-                self.info = None;
+                if self.info.is_none() {
+                    let done = if self.source.is_demo() { format!("{done} (demo: nothing started)") } else { done };
+                    self.toast(done, now);
+                }
                 Ok(tab)
             }
             Err(e) => {

@@ -511,7 +511,7 @@ impl AppState {
         self.memory_look = Some(now + WAKE_RETRY);
     }
 
-    /// Resumes a sleeping tab's session in it (`relaunch_tab`): the same launch as reopening the
+    /// Resumes a sleeping tab's session in it: the same launch as reopening the
     /// session, so the safeguard against a session open twice applies. The new Claude Code is sent
     /// nothing until its prompt is idle, as for any reopened tab. A wake that fails leaves the tab
     /// asleep with its pane and draft, and is tried again while the tab is wanted; only a refusal
@@ -550,10 +550,14 @@ impl AppState {
                 };
                 prepared.map_err(refused).and_then(|mut launch| {
                     launch.args.extend(asleep.carry.iter().cloned());
+                    // A JSON wake can wait for trust or verification, and reserves at spawn.
+                    if let Some(started) = self.try_relaunch_stream_tab(id, &launch, &asleep.session, &asleep.account) {
+                        return started.map_err(|e| Some(e.to_string()));
+                    }
                     // As every launch of a session: checked and noted under the launch lock.
                     let reservation =
                         self.source.reserve_now(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
-                    let started = self.relaunch_tab(id, &launch, &asleep.session, &asleep.account);
+                    let started = self.relaunch_terminal_tab(id, &launch, &asleep.session, &asleep.account);
                     if let Some(Err(error)) = reservation.map(|r| r.finish(started.is_ok())) {
                         self.error("Could not finish the launch record", error.to_string());
                     }

@@ -276,7 +276,7 @@ fn startup_restore_checks_the_saved_owner_again_after_private_version_verificati
     own::follow(None, false);
 }
 
-fn restore_waiting_json_tab(app: &mut AppState) -> u64 {
+fn restore_waiting_json_tab(app: &mut AppState, draft: Option<crate::view::chat::Draft>) -> u64 {
     let session = app.sessions[app.by_id[A]].clone();
     app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
     app.config.chat.trust(&session.cwd);
@@ -284,6 +284,7 @@ fn restore_waiting_json_tab(app: &mut AppState) -> u64 {
         account: "work".into(),
         cwd: session.cwd.clone(),
         chat: Some(true),
+        draft,
         engine: Some(crate::stream_tab::SavedEngine::Json),
         expected_owner: Some("u-work".into()),
         ..row(A)
@@ -292,23 +293,28 @@ fn restore_waiting_json_tab(app: &mut AppState) -> u64 {
     app.tabs.active.unwrap()
 }
 
+fn write_running_session(app: &AppState) -> std::path::PathBuf {
+    let pid = std::process::id();
+    let sessions = app.source.roots().unwrap().primary_cli_dir().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let running = sessions.join(format!("{pid}.json"));
+    let record = serde_json::json!({"pid": pid, "sessionId": A, "entrypoint": "cli"});
+    std::fs::write(&running, record.to_string()).unwrap();
+    running
+}
+
 #[test]
 fn a_hidden_json_restore_reserves_at_spawn_and_refuses_a_session_opened_elsewhere() {
     let scratch = crate::testing::Scratch::created("cs-json-restore-reservation");
     let (mut app, _) = crate::testing::owner_session(&scratch, A);
     app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
-    let tab = restore_waiting_json_tab(&mut app);
+    let tab = restore_waiting_json_tab(&mut app, None);
     app.show_tab(crate::tabs::SESSIONS);
     let roots = app.source.roots().unwrap().clone();
     let history = claude_switch_core::launch::history_file(&roots);
     assert!(!history.exists(), "creating a waiting tab must not reserve the session");
 
-    let pid = std::process::id();
-    let sessions = roots.primary_cli_dir().join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let running = sessions.join(format!("{pid}.json"));
-    let record = serde_json::json!({"pid": pid, "sessionId": A, "entrypoint": "cli"});
-    std::fs::write(&running, record.to_string()).unwrap();
+    let running = write_running_session(&app);
     app.show_tab(tab);
     assert!(app.drain_stream_tabs(Instant::now()));
     assert!(app.streams.spawned.is_none());
@@ -323,23 +329,109 @@ fn a_hidden_json_restore_reserves_at_spawn_and_refuses_a_session_opened_elsewher
 }
 
 #[test]
+fn a_json_open_waiting_for_trust_reserves_only_at_spawn() {
+    use crate::dialogs::{self, Dialog, Pending};
+
+    for one_off in [false, true] {
+        let scratch = crate::testing::Scratch::created("cs-json-open-trust-reservation");
+        let (mut app, _) = crate::testing::owner_session(&scratch, A);
+        app.config.embedded_terminal = true;
+        app.win_file.chat_default = true;
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let now = Instant::now();
+        if one_off {
+            app.open_json_now(now, A, "work");
+        } else {
+            app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+            app.open_now(now, A, "work", claude_switch_core::App::Cli, true, true);
+        }
+        let tab = app.tabs.active.unwrap();
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+        let history = claude_switch_core::launch::history_file(app.source.roots().unwrap());
+        assert!(!history.exists(), "waiting for trust must not record a launch");
+
+        let running = write_running_session(&app);
+        dialogs::click(&mut app, now, dialogs::OK, 0.0);
+        assert!(app.streams.spawned.is_none());
+        assert!(app.info.as_ref().unwrap().message().contains("already open"));
+        assert!(!history.exists());
+
+        std::fs::remove_file(running).unwrap();
+        assert!(app.start_stream_tab(tab, now));
+        let records: serde_json::Value = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+        assert_eq!(records[A]["account"], "work");
+        assert!(records[A]["at"].is_u64());
+    }
+}
+
+#[test]
+fn opening_a_session_with_a_waiting_restored_json_tab_focuses_its_draft() {
+    let scratch = crate::testing::Scratch::created("cs-focus-restored-json-draft");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    let draft = crate::view::chat::Draft { text: "Keep my restored draft".into(), ..Default::default() };
+    let tab = restore_waiting_json_tab(&mut app, Some(draft.clone()));
+    app.show_sessions();
+
+    app.open(Instant::now(), A, "work".into(), claude_switch_core::App::Cli);
+    assert_eq!(app.tabs.active, Some(tab));
+    assert_eq!(app.tabs.list.len(), 1);
+    assert!(app.dialog.is_none());
+    assert_eq!(box_of(&mut app, tab).draft(), Some(draft));
+    assert!(app.tabs.get(tab).unwrap().term.program.is_none());
+}
+
+#[test]
+#[cfg(windows)]
+fn a_drain_checks_the_newly_selected_tab_after_resuming_restore() {
+    use crate::cc_update::own;
+    use crate::dialogs::{Dialog, Pending};
+    use crate::stream_tab::SavedEngine;
+
+    let scratch = crate::testing::Scratch::created("cs-drain-after-restore-selection");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    let waiting = restore_waiting_json_tab(&mut app, None);
+    app.config.chat.trusted_folders.clear();
+    let finish = hold_private_version_probe(&mut app);
+    app.restore.pending = [Entry {
+        id: String::new(),
+        account: "work".into(),
+        cwd: app.sessions[app.by_id[A]].cwd.clone(),
+        active: true,
+        engine: Some(SavedEngine::Terminal),
+        draft: Some(crate::view::chat::Draft { text: "Other saved tab".into(), ..Default::default() }),
+        ..row(B)
+    }]
+    .into();
+    let now = Instant::now();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    app.begin_tab_restore(now);
+    assert!(matches!(app.restore.pause, Some(super::super::RestorePause::Version(_))));
+    assert_eq!(app.tabs.active, Some(waiting));
+
+    std::thread::spawn(finish).join().unwrap();
+    assert!(app.drain_stream_tabs(Instant::now()));
+    let shown = app.tabs.shown().unwrap();
+    assert_ne!(shown.id, waiting);
+    assert!(shown.term.pty.is_some());
+    assert!(app.dialog.is_none(), "the previous tab must not ask for trust while hidden");
+    assert!(app.tabs.get(waiting).unwrap().term.program.is_none());
+
+    app.show_tab(waiting);
+    assert!(app.drain_stream_tabs(Instant::now()));
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == waiting));
+    own::follow(None, false);
+}
+
+#[test]
 #[cfg(windows)]
 fn a_json_restore_checks_its_owner_only_when_the_version_probe_finishes() {
     use crate::cc_update::own;
 
     let scratch = crate::testing::Scratch::created("cs-json-restore-probe");
     let (mut app, login) = crate::testing::owner_session(&scratch, A);
-    let own = own::Own::at(app.source.roots().unwrap());
-    let stage = own.stage().unwrap();
-    let program = own::Own::staged_program(&stage);
-    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
-    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
-    let finish = own::hold_version_probe_for_test(&program);
-    app.config.updates.claude_code = false;
-    app.config.updates.own_copy = true;
-    app.cc_follow_own();
+    let finish = hold_private_version_probe(&mut app);
 
-    let tab = restore_waiting_json_tab(&mut app);
+    let tab = restore_waiting_json_tab(&mut app, None);
     assert!(!app.drain_stream_tabs(Instant::now()));
     std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
     for _ in 0..3 {
@@ -352,6 +444,22 @@ fn a_json_restore_checks_its_owner_only_when_the_version_probe_finishes() {
     assert!(app.tabs.get(tab).unwrap().term.program.is_none());
     assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));
     own::follow(None, false);
+}
+
+#[cfg(windows)]
+fn hold_private_version_probe(app: &mut AppState) -> impl FnOnce() + use<> {
+    use crate::cc_update::own;
+
+    let own = own::Own::at(app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
+    let finish = own::hold_version_probe_for_test(&program);
+    app.config.updates.claude_code = false;
+    app.config.updates.own_copy = true;
+    app.cc_follow_own();
+    finish
 }
 
 #[test]
