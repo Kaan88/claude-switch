@@ -239,16 +239,21 @@ pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     write_new_atomic(path, bytes)
 }
 
-/// Refuse any existing non-file or reparse-point entry, including dangling links.
-pub(crate) fn regular_target(path: &Path) -> Result<(), Refusal> {
+/// Inspect a regular file without following links, including dangling links.
+pub(crate) fn regular_file(path: &Path) -> Result<Option<std::fs::Metadata>, Refusal> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_refusal("inspect", path, &e)),
     };
     if !metadata.is_file() || reparse(&metadata) {
-        return Err(io_refusal("replace", path, &"not a regular file"));
+        return Err(io_refusal("inspect", path, &"not a regular file"));
     }
+    Ok(Some(metadata))
+}
+
+pub(crate) fn regular_target(path: &Path) -> Result<(), Refusal> {
+    let Some(metadata) = regular_file(path)? else { return Ok(()) };
     // Windows refuses to rename over a read-only file; elsewhere the rename would go through, so
     // a file the user marked read-only is refused here alike, on every system.
     if cfg!(not(windows)) && metadata.permissions().readonly() {

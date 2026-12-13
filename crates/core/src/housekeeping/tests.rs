@@ -1,0 +1,686 @@
+//! Every test works in a temporary folder of its own: repositories, worktrees and build output
+//! are made there, never looked for elsewhere on this machine.
+
+use super::*;
+use crate::util::testing::{TempDir, config_with, put};
+
+const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+const GLOBAL_CONFIG: &str = "SWITCH_HOUSEKEEPING_TEST_GLOBAL_CONFIG";
+
+pub(super) fn git_global_config() -> std::ffi::OsString {
+    std::env::var_os(GLOBAL_CONFIG).unwrap_or_else(|| if cfg!(windows) { "NUL" } else { "/dev/null" }.into())
+}
+
+/// Git in `dir`, as a fixture's author, with no system or user configuration.
+fn run(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository `repo` on `main` with one commit, ignoring `target/`.
+fn repo(root: &Path) -> Option<PathBuf> {
+    if let Err(error) = check_git_version() {
+        assert!(error.to_string().contains("requires Git 2.45.1"), "{error}");
+        return None;
+    }
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).unwrap();
+    put(&root.join(".cargo/config.toml"), "build.target-dir = 'fixture-target'");
+    run(&main, &["init", "-q", "-b", "main"]);
+    put(&main.join(".gitignore"), "target/\n");
+    run(&main, &["add", "."]);
+    run(&main, &["commit", "-q", "-m", "first"]);
+    Some(canonical(&main).unwrap())
+}
+
+fn cargo_output(dir: &Path) {
+    put(&dir.join("CACHEDIR.TAG"), CARGO_TAG);
+    put(&dir.join("debug").join("app"), &"x".repeat(5000));
+}
+
+fn places(root: &Path, folders: &[&Path]) -> Places {
+    Places {
+        folders: folders.iter().map(|f| f.to_path_buf()).collect(),
+        cargo_config_root: canonical(root),
+        ..Places::default()
+    }
+}
+
+fn by_name<'a>(found: &'a Found, name: &str) -> &'a Worktree {
+    found.worktrees.iter().find(|w| w.path.file_name().is_some_and(|n| n == name)).unwrap_or_else(|| panic!("{name}"))
+}
+
+type FileSnapshot = BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime, Option<std::time::SystemTime>)>;
+
+fn snapshot_files(root: &Path) -> FileSnapshot {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let metadata = entry.metadata().unwrap();
+                files.insert(
+                    path.clone(),
+                    (std::fs::read(path).unwrap(), metadata.modified().unwrap(), metadata.created().ok()),
+                );
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn worktree_inventory_reports_history_and_preserves_repository_files() {
+    let t = TempDir::new("hk-worktrees");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let Some(main) = repo(&t.0) else { return };
+    let wt = |name: &str| {
+        let path = t.0.join(name);
+        run(&main, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
+        canonical(&path).unwrap()
+    };
+    let (clean, dirty, ahead, gone, used) = (wt("clean"), wt("dirty"), wt("ahead"), wt("gone"), wt("used"));
+    put(&dirty.join("notes.txt"), "not committed");
+    put(&ahead.join("more.txt"), "committed here only");
+    run(&ahead, &["add", "."]);
+    run(&ahead, &["commit", "-q", "-m", "more"]);
+    cargo_output(&clean.join("target"));
+    std::fs::remove_dir_all(&gone).unwrap();
+    let mut places = places(&t.0, &[&main.join("src-not-there"), &main]);
+    places.busy = vec![used.join("sub")];
+    let before = snapshot_files(&t.0);
+    let found = scan(&places, &roots, &config, &HashSet::new());
+    assert_eq!(snapshot_files(&t.0), before);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(found.worktrees.len(), 5, "the main worktree is not listed");
+
+    let w = by_name(&found, "clean");
+    assert_eq!((w.branch.as_deref(), w.base.as_deref(), w.merged), (Some("clean"), Some("main"), Some(true)));
+    assert!(w.history_error.is_none());
+    assert!(w.size >= 5000, "its build output counts: {}", w.size);
+    assert!(by_name(&found, "dirty").merged == Some(true));
+    let a = by_name(&found, "ahead");
+    assert_eq!((a.merged, a.unpushed), (Some(false), 2), "no remote: the first commit is on none either");
+    let g = by_name(&found, "gone");
+    assert!(g.gone && g.merged == Some(true));
+    assert!(by_name(&found, "used").busy);
+    assert!(
+        found.builds.iter().any(|b| key(&b.path) == key(&clean.join("target"))),
+        "a worktree's target: {:?}",
+        found.builds
+    );
+}
+
+#[test]
+fn clean_and_missing_checkouts_are_listed_with_their_commit_state() {
+    let t = TempDir::new("hk-remove-wt");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let Some(main) = repo(&t.0) else { return };
+    for name in ["clean", "dirty", "gone"] {
+        run(&main, &["worktree", "add", "-q", t.0.join(name).to_str().unwrap(), "-b", name]);
+    }
+    let detached = t.0.join("gone-detached");
+    run(&main, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+    run(&detached, &["commit", "--allow-empty", "-q", "-m", "local only"]);
+    std::fs::remove_dir_all(&detached).unwrap();
+    cargo_output(&t.0.join("clean").join("target"));
+    put(&t.0.join("dirty").join("x.txt"), "work");
+    put(&t.0.join("gone").join("staged.txt"), "staged work");
+    run(&t.0.join("gone"), &["add", "staged.txt"]);
+    std::fs::remove_dir_all(t.0.join("gone")).unwrap();
+    let before = snapshot_files(&t.0);
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
+    assert_eq!(snapshot_files(&t.0), before);
+    assert!(by_name(&found, "clean").merged == Some(true));
+    let gone = by_name(&found, "gone");
+    assert!(gone.gone && gone.merged == Some(true));
+    let gone_detached = by_name(&found, "gone-detached");
+    assert!(gone_detached.gone && gone_detached.merged == Some(false) && gone_detached.history_error.is_none());
+}
+
+#[test]
+fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
+    let t = TempDir::new("hk-loose");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let Some(main) = repo(&t.0) else { return };
+    // Claude Code's own place for worktrees, and one beside the repository; both unregistered.
+    let claude = main.join(".claude").join("worktrees").join("old");
+    run(&main, &["worktree", "add", "-q", claude.to_str().unwrap(), "-b", "old"]);
+    let beside = t.0.join("beside");
+    run(&main, &["worktree", "add", "-q", beside.to_str().unwrap(), "-b", "beside"]);
+    let kept = t.0.join("kept");
+    run(&main, &["worktree", "add", "-q", kept.to_str().unwrap(), "-b", "kept"]);
+    std::fs::remove_dir_all(main.join(".git").join("worktrees").join("old")).unwrap();
+    std::fs::remove_dir_all(main.join(".git").join("worktrees").join("beside")).unwrap();
+    put(&beside.join("src").join("lib.rs"), "fn work() {}");
+    // A folder of another repository beside them, and a plain one, are not this repository's.
+    std::fs::create_dir_all(t.0.join("plain")).unwrap();
+    put(&t.0.join("other").join(".git"), "gitdir: /nowhere/.git/worktrees/other\n");
+
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
+    let mut loose: Vec<String> = found.loose.iter().map(|l| key(&l.path)).collect();
+    loose.sort();
+    let mut want = vec![key(&claude), key(&beside)];
+    want.sort();
+    assert_eq!(loose, want);
+    assert!(found.loose.iter().all(|l| l.repo.as_deref().map(key) == Some(key(&main))));
+    assert_eq!(found.worktrees.len(), 1, "only `kept` is registered");
+
+    // A session that ran in a subfolder of one finds it too, and a session in it keeps it.
+    let found = scan(
+        &Places { busy: vec![beside.join("src")], ..places(&t.0, &[&beside.join("src")]) },
+        &roots,
+        &config,
+        &HashSet::new(),
+    );
+    let l = found.loose.iter().find(|l| key(&l.path) == key(&beside)).expect("found by its session");
+    assert!(l.busy);
+    assert!(l.error.is_some());
+}
+
+#[test]
+fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
+    let t = TempDir::new("hk-builds");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let base = canonical(&t.0).unwrap();
+    put(&base.join(".cargo/config.toml"), "build.target-dir = 'fixture-target'");
+    let named = base.join("cargo-build");
+    cargo_output(&named.join("tiles"));
+    cargo_output(&named.join("notes").join("target"));
+    std::fs::create_dir_all(named.join("empty")).unwrap();
+    // Another tool's cache tag is not cargo's.
+    put(
+        &named.join("other").join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# made by another tool\n",
+    );
+    let single = base.join("cargo-target");
+    cargo_output(&single);
+    let project = base.join("project");
+    cargo_output(&project.join("target"));
+    let elsewhere = base.join("shared-target");
+    cargo_output(&elsewhere);
+    put(&base.join("configured").join(".cargo").join("config.toml"), "[build]\ntarget-dir = \"../shared-target\"\n");
+    let home = t.0.join("home");
+    let places = Places {
+        folders: vec![project.clone(), base.join("configured")],
+        busy: vec![project.join("src")],
+        build_roots: vec![named.clone(), single.clone()],
+        home: Some(home),
+        cargo_config_root: Some(base.clone()),
+        ..Places::default()
+    };
+    let found = scan(&places, &roots, &config, &HashSet::new());
+    let mut paths: Vec<PathBuf> = found.builds.iter().map(|b| key(&b.path).into()).collect();
+    paths.sort();
+    let mut want: Vec<PathBuf> = [
+        named.join("tiles"),
+        named.join("notes").join("target"),
+        single.clone(),
+        project.join("target"),
+        base.join("configured").join("../shared-target"),
+    ]
+    .iter()
+    .map(|p| key(p).into())
+    .collect();
+    want.sort();
+    assert_eq!(paths, want);
+    assert!(found.builds.iter().all(|b| b.size >= 5000));
+    assert_eq!(found.drives.len(), 1, "one drive here: {:?}", found.drives);
+    assert!(found.drives[0].total >= found.drives[0].free && found.drives[0].total > 0);
+}
+
+#[test]
+fn saved_handover_notes_are_listed_with_their_marker_status() {
+    use crate::compact::HandoverMarker;
+    let t = TempDir::new("hk-notes");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let here = "11111111-0000-4000-8000-000000000001";
+    let waiting = "33333333-0000-4000-8000-000000000003";
+    put(&config.accounts[0].cli_dir.join("projects").join("-repo").join(format!("{here}.jsonl")), "{}\n");
+    let kept = crate::compact::save(&roots, here, "kept").unwrap();
+    let unopened = crate::compact::save_unopened(&roots, waiting, "waits").unwrap();
+    let found = scan(&Places::default(), &roots, &config, &HashSet::new());
+    assert!(found.present.contains(here));
+    assert_eq!(found.notes.len(), 2);
+    assert!(
+        found.notes.iter().any(|note| note.path == kept && note.size == 4 && note.marker == HandoverMarker::Absent)
+    );
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|note| note.path == unopened && note.size == 5 && note.marker == HandoverMarker::Unopened)
+    );
+}
+
+#[test]
+fn marks_with_missing_transcripts_are_listed_as_orphans() {
+    let t = TempDir::new("hk-marks");
+    let roots = t.roots();
+    let there = t.0.join("there.jsonl");
+    put(&there, "{}");
+    let mut marks = crate::marks::Marks::default();
+    marks.rename("a-here", &there, "Here");
+    marks.rename("b-gone", &t.0.join("gone.jsonl"), "Gone");
+    marks.rename("c-listed", &t.0.join("moved.jsonl"), "Moved, still listed");
+    marks.hide_folder("folder", true);
+    assert!(marks.set_parent("44444444-0000-4000-8000-000000000004", "11111111-0000-4000-8000-000000000001"));
+    marks.await_handover_pin("e-pending", &t.0.join("pending.jsonl"));
+    marks.save(&roots).unwrap();
+    let present = |id: &str| id == "c-listed";
+    assert_eq!(marks.stale(&present), vec!["b-gone".to_string()]);
+    assert_eq!(marks.session_count(), 5);
+    put(&t.0.join("gone.jsonl"), "{}");
+    assert!(marks.stale(&present).is_empty(), "its transcript came back");
+    std::fs::remove_file(t.0.join("gone.jsonl")).unwrap();
+    assert_eq!(marks.stale(&present), vec!["b-gone"]);
+    assert!(marks.folder_hidden("folder"), "folders are not touched");
+}
+
+#[test]
+fn a_cargo_config_target_dir_is_read_from_its_build_table() {
+    let target_dir_in = |text: &str| super::target_dir_in(&toml_edit::Document::parse(text).unwrap());
+    assert_eq!(
+        target_dir_in("[build]\ntarget-dir = \"D:\\\\cargo-build\"\n").unwrap().as_deref(),
+        Some(Path::new("D:\\cargo-build"))
+    );
+    assert_eq!(
+        target_dir_in("[build]\njobs = 2\ntarget-dir = 'E:\\cargo-target'").unwrap().as_deref(),
+        Some(Path::new("E:\\cargo-target"))
+    );
+    assert_eq!(target_dir_in("build.target-dir = \"out\"").unwrap().as_deref(), Some(Path::new("out")));
+    assert_eq!(target_dir_in("[profile.dev]\ntarget-dir = \"no\"\n[build]\nrustflags = []").unwrap(), None);
+}
+
+#[test]
+fn tagged_targets_are_listed_through_the_checkout_root_without_reading_manifests() {
+    let t = TempDir::new("hk-ancestor-targets");
+    let outer = canonical(&t.0).unwrap();
+    let repo = outer.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q"]);
+    cargo_output(&outer.join("target"));
+    let workspace = repo.join("rust");
+    let member = workspace.join("crates/member");
+    let sibling = repo.join("ws");
+    put(&workspace.join("Cargo.toml"), "[workspace]\nexclude = ['crates/member']");
+    put(&member.join("Cargo.toml"), "[package]\nworkspace = '../../../ws'\nname = 'member'\nversion = '0.0.0'");
+    put(&sibling.join("Cargo.toml"), "[workspace]\nmembers = ['../rust/crates/member']");
+    cargo_output(&sibling.join("target"));
+    put(&workspace.join("crates/target/CACHEDIR.TAG"), "not a Cargo tag");
+    let expected = BTreeSet::from([repo.join("target"), workspace.join("target"), member.join("target")]);
+    for target in &expected {
+        cargo_output(target);
+    }
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&outer, &[&member]), &roots, &config, &HashSet::new());
+    assert_eq!(found.builds.into_iter().map(|build| build.path).collect::<BTreeSet<_>>(), expected);
+}
+
+#[test]
+fn a_cargo_include_only_marks_folders_with_that_config_in_their_chain() {
+    let t = TempDir::new("hk-cargo-include");
+    let base = canonical(&t.0).unwrap();
+    let workspace = base.join("workspace");
+    let member_a = workspace.join("a");
+    let member_b = workspace.join("b");
+    let session_a = member_a.join("src");
+    std::fs::create_dir_all(&session_a).unwrap();
+    put(&workspace.join("Cargo.toml"), "[workspace]\nmembers = ['a', 'b']");
+    put(&member_a.join(".cargo/config"), "include = ['target-location.toml']");
+    put(&member_a.join(".cargo/target-location.toml"), "build.target-dir = 'included-output'");
+    put(&member_b.join(".cargo/config.toml"), "build.target-dir = 'member-output'");
+    cargo_output(&member_a.join("included-output"));
+    cargo_output(&member_b.join("member-output"));
+    cargo_output(&workspace.join("target"));
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&base, &[&session_a, &member_b]), &roots, &config, &HashSet::new());
+    assert_eq!(found.builds_using_includes, BTreeSet::from([session_a]));
+    assert_eq!(
+        found.builds.into_iter().map(|build| build.path).collect::<BTreeSet<_>>(),
+        BTreeSet::from([workspace.join("target"), member_b.join("member-output")])
+    );
+    assert!(found.problems.is_empty());
+}
+
+#[test]
+fn a_detached_main_checkout_leaves_merge_status_unknown() {
+    let t = TempDir::new("hk-detached-main");
+    let Some(main) = repo(&t.0) else { return };
+    let linked = t.0.join("linked");
+    run(&main, &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+    run(&main, &["switch", "--detach"]);
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
+    let linked = by_name(&found, "linked");
+    assert_eq!((linked.base.as_deref(), linked.merged, linked.unpushed), (None, None, 1));
+    assert!(linked.history_error.is_none());
+}
+
+#[test]
+fn cargo_target_discovery_prefers_legacy_config_and_the_nearest_value() {
+    let t = TempDir::new("hk-cargo-precedence");
+    let base = canonical(&t.0).unwrap();
+    let project = base.join("project");
+    let nested = project.join("src");
+    let outer = base.join("parent-output");
+    let legacy = project.join("legacy-output");
+    let toml = project.join("toml-output");
+    for output in [&outer, &legacy, &toml] {
+        cargo_output(output);
+    }
+    std::fs::create_dir_all(&nested).unwrap();
+    put(&base.join(".cargo/config.toml"), "build.target-dir = 'parent-output'");
+    put(&project.join(".cargo/config.toml"), "build.target-dir = 'toml-output'");
+    let legacy_config = project.join(".cargo/config");
+    put(&legacy_config, "build.target-dir = 'legacy-output'");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let mut places = places(&t.0, &[&nested]);
+    let targets = |places: &Places| {
+        scan(places, &roots, &config, &HashSet::new()).builds.into_iter().map(|build| build.path).collect::<Vec<_>>()
+    };
+    assert_eq!(targets(&places), [legacy]);
+    put(&legacy_config, "build.jobs = 2");
+    assert_eq!(targets(&places), [outer]);
+    std::fs::remove_file(legacy_config).unwrap();
+    assert_eq!(targets(&places), [toml]);
+
+    let env_output = nested.join("env-output");
+    cargo_output(&env_output);
+    let get = |key: &str| match key {
+        "CARGO_TARGET_DIR" => Some("env-output".into()),
+        "CARGO_BUILD_TARGET_DIR" => Some("ignored-output".into()),
+        _ => None,
+    };
+    places.cargo_target_dir = environment_target(get);
+    assert_eq!(targets(&places).as_slice(), std::slice::from_ref(&env_output));
+    places.cargo_target_dir = environment_target(|key| (key == "CARGO_BUILD_TARGET_DIR").then(|| "env-output".into()));
+    assert_eq!(targets(&places), [env_output]);
+    places.cargo_target_dir = environment_target(|key| (key == "CARGO_TARGET_DIR").then(std::ffi::OsString::new));
+    assert!(targets(&places).is_empty());
+}
+
+#[test]
+fn git_inventory_requires_a_parsable_version_at_least_2_45_1() {
+    for version in
+        ["git version 2.45.1", "git version 2.45.1.windows.1", "git version 2.55.0.vfs.0.8", "git version 3.0.0"]
+    {
+        assert!(supports_git(version), "{version}");
+    }
+    for version in ["git version 2.45.0", "git version 2.45.1-rc1", "git version 2.45", "git version unknown", ""] {
+        assert!(!supports_git(version), "{version}");
+    }
+}
+
+#[test]
+fn cargo_home_supplies_relative_paths_with_no_sessions() {
+    let t = TempDir::new("hk-cargo-home");
+    let base = canonical(&t.0).unwrap();
+    let home = base.join("cargo-home");
+    let target = base.join("global-output");
+    put(&home.join("config"), "build.target-dir = 'global-output'");
+    cargo_output(&target);
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let places = Places { cargo_home: Some(home), ..Places::default() };
+    let found = scan(&places, &roots, &config, &HashSet::new());
+    assert_eq!(found.builds.iter().map(|build| &build.path).collect::<Vec<_>>(), [&target]);
+}
+
+#[test]
+fn sizes_read_in_the_largest_unit() {
+    assert_eq!(size_text(0), "0 bytes");
+    assert_eq!(size_text(1), "1 byte");
+    assert_eq!(size_text(2048), "2.0 KB");
+    assert_eq!(size_text(150 * 1024 * 1024), "150 MB");
+    assert_eq!(size_text(3 * 1024 * 1024 * 1024 + 512 * 1024 * 1024), "3.5 GB");
+}
+
+#[test]
+fn the_porcelain_list_is_read_block_by_block() {
+    let root = if cfg!(windows) { "C:/" } else { "/" };
+    let text = format!(
+        "worktree {root}r\0HEAD abc\0branch refs/heads/main\0\0worktree {root}w\0HEAD def\0detached\0locked moving\0\0worktree {root}g\0HEAD 123\0branch refs/heads/g\0prunable gitdir file points to non-existent location\0\0"
+    );
+    let l = parse_list(&text).unwrap();
+    assert!(parse_list(text.trim_end_matches('\0')).is_err());
+    assert_eq!(l.len(), 3);
+    assert_eq!(
+        (l[0].branch.as_deref(), l[1].branch.as_deref(), l[1].locked, l[2].prunable),
+        (Some("main"), None, true, true)
+    );
+}
+
+fn make_dir_link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let link = canonical(link.parent().unwrap()).unwrap().join(link.file_name().unwrap());
+        let target = canonical(target).unwrap();
+        let out = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().expect("mklink /J");
+        assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+}
+
+#[test]
+fn default_build_scan_skips_ancestors_above_a_link_in_the_session_path() {
+    let t = TempDir::new("hk-linked-target");
+    let base = canonical(&t.0).unwrap();
+    let checkout = base.join("repo");
+    let source = checkout.join("crate");
+    let alias = base.join("alias");
+    let link = alias.join("src");
+    let session = link.join("nested");
+    let direct = source.join("nested");
+    std::fs::create_dir_all(&direct).unwrap();
+    run(&checkout, &["init", "-q"]);
+    cargo_output(&alias.join("target"));
+    cargo_output(&source.join("target"));
+    make_dir_link(&link, &source);
+
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let scan_sessions = |folders: &[&Path]| scan(&places(&base, folders), &roots, &config, &HashSet::new());
+    let linked_only = scan_sessions(&[&session]);
+    assert!(linked_only.builds.is_empty(), "{:?}", linked_only.builds);
+    assert_eq!(
+        linked_only.unchecked_default_builds,
+        BTreeMap::from([(session.clone(), "path goes through a link".into())])
+    );
+    // The direct spelling still finds the correct target and does not hide the linked session's warning.
+    let both = scan_sessions(&[&direct, &session]);
+    assert_eq!(both.builds.into_iter().map(|build| build.path).collect::<Vec<_>>(), [source.join("target")]);
+    assert_eq!(both.unchecked_default_builds, BTreeMap::from([(session, "path goes through a link".into())]));
+}
+
+#[test]
+fn default_build_scan_reports_a_removed_session_folder() {
+    let t = TempDir::new("hk-missing-session-folder");
+    let base = canonical(&t.0).unwrap();
+    let checkout = base.join("repo");
+    let member = checkout.join("crate");
+    let session = member.join("src");
+    let target = member.join("target");
+    std::fs::create_dir_all(&session).unwrap();
+    run(&checkout, &["init", "-q"]);
+    cargo_output(&target);
+    std::fs::remove_dir(&session).unwrap();
+
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&base, &[&session]), &roots, &config, &HashSet::new());
+    assert!(found.builds.is_empty());
+    assert_eq!(found.unchecked_default_builds, BTreeMap::from([(session, "folder no longer exists".into())]));
+    assert!(is_target(&target));
+}
+
+#[test]
+fn retained_accounts_and_linked_projects_are_checked() {
+    let t = TempDir::new("hk-retained");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let projects = roots.accounts_dir().join("retained/cli/projects");
+    let elsewhere = t.0.join("project");
+    put(&elsewhere.join("present.jsonl"), "{}");
+    std::fs::create_dir_all(&projects).unwrap();
+    make_dir_link(&projects.join("linked"), &elsewhere);
+    assert!(transcript_ids(&roots, &config).unwrap().contains("present"));
+    std::fs::remove_file(elsewhere.join("present.jsonl")).unwrap();
+    std::fs::remove_dir(&elsewhere).unwrap();
+    assert!(transcript_ids(&roots, &config).is_err());
+}
+
+#[test]
+fn a_dangling_unopened_marker_is_still_listed_as_unopened() {
+    let t = TempDir::new("hk-unopened-link");
+    let roots = t.roots();
+    let id = "22222222-0000-4000-8000-000000000002";
+    let note = crate::compact::save(&roots, id, "keep me").unwrap();
+    let missing = t.0.join("missing");
+    std::fs::create_dir(&missing).unwrap();
+    make_dir_link(&note.with_extension("unopened"), &missing);
+    std::fs::remove_dir(missing).unwrap();
+    let listed = crate::compact::stored_notes(&roots).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].marker, crate::compact::HandoverMarker::Unopened);
+    assert!(note.is_file());
+}
+
+#[test]
+fn repository_with_sessions_only_in_linked_worktrees_is_found() {
+    let t = TempDir::new("hk-linked-only");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let Some(main) = repo(&t.0) else { return };
+    let wt1 = t.0.join("wt1");
+    let wt2 = t.0.join("wt2");
+    run(&main, &["worktree", "add", "-q", wt1.to_str().unwrap(), "-b", "wt1"]);
+    run(&main, &["worktree", "add", "-q", wt2.to_str().unwrap(), "-b", "wt2"]);
+    let sub = wt1.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // Only the linked worktree's subfolder is in `places.folders`, never `main`.
+    let found = scan(&places(&t.0, &[&sub]), &roots, &config, &HashSet::new());
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    let names: BTreeSet<String> =
+        found.worktrees.iter().filter_map(|w| w.path.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    assert_eq!(names, BTreeSet::from(["wt1".to_owned(), "wt2".to_owned()]));
+}
+
+#[test]
+fn unreadable_account_projects_is_treated_as_error_not_empty() {
+    let t = TempDir::new("hk-unreadable-account");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    // Put a regular file where `projects/` directory should be so `read_dir` fails on all OSes.
+    put(&config.accounts[0].cli_dir.join("projects"), "not a directory");
+    let gone = "22222222-0000-4000-8000-000000000002";
+    crate::compact::save(&roots, gone, "left").unwrap();
+
+    assert!(transcript_ids(&roots, &config).is_err());
+    let found = scan(&Places::default(), &roots, &config, &HashSet::new());
+    assert!(!found.transcripts_complete);
+    assert_eq!(found.notes.len(), 1, "read-only notes are independent of transcript discovery");
+    assert!(!found.problems.is_empty());
+}
+
+#[test]
+fn inventory_includes_transcripts_from_the_saved_import_source() {
+    let t = TempDir::new("hk-import-presence");
+    let roots = t.roots();
+    let mut config = config_with(&roots, &[]);
+    let import = t.0.join("import");
+    let project = import.join("projects/copied");
+    std::fs::create_dir_all(&project).unwrap();
+    config.import_folder = import.to_string_lossy().into_owned();
+    assert!(transcript_ids(&roots, &config).unwrap().is_empty());
+    put(&project.join("moved.jsonl"), "{}");
+    assert!(transcript_ids(&roots, &config).unwrap().contains("moved"));
+    config.import_folder = t.0.join("unavailable").to_string_lossy().into_owned();
+    assert!(transcript_ids(&roots, &config).is_err());
+}
+
+#[test]
+fn inventory_ignores_inherited_git_config_and_trace_targets() {
+    const CHECKOUT: &str = "SWITCH_HOUSEKEEPING_TEST_REPO";
+    if let Some(main) = std::env::var_os(CHECKOUT) {
+        let main = PathBuf::from(main);
+        let root = main.parent().unwrap();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let config = config_with(&roots, &[]);
+        let before = snapshot_files(root);
+        let found = scan(&places(root, &[&main]), &roots, &config, &HashSet::new());
+        let work = by_name(&found, "work");
+        assert!(work.history_error.is_none());
+        assert_eq!(snapshot_files(root), before);
+        return;
+    }
+
+    let t = TempDir::new("hk-git-env");
+    let Some(main) = repo(&t.0) else { return };
+    let root = main.parent().unwrap();
+    let work = root.join("work");
+    run(&main, &["worktree", "add", "-qb", "work", work.to_str().unwrap()]);
+    let empty = root.join("empty-config");
+    put(&empty, "");
+    let global = root.join("global-config");
+    let global_trace = root.join("global-trace.json");
+    let env_trace = root.join("env-trace.json");
+    run(&main, &["config", "--file", global.to_str().unwrap(), "trace2.eventTarget", global_trace.to_str().unwrap()]);
+    for trace_env in [false, true] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "housekeeping::tests::inventory_ignores_inherited_git_config_and_trace_targets"])
+            .env(CHECKOUT, &main)
+            .env(GLOBAL_CONFIG, &global)
+            .env("GIT_CONFIG", &empty)
+            .env("GIT_DIR", &empty)
+            .env_remove("GIT_TRACE2_EVENT");
+        if trace_env {
+            child.env("GIT_TRACE2_EVENT", &env_trace).env("GIT_TRACE", &env_trace);
+        }
+        let out = child.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(!global_trace.exists() && !env_trace.exists());
+    }
+    // The same configured global target is active for a plain Git command.
+    let out = Command::new("git")
+        .arg("--version")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env_remove("GIT_TRACE2_EVENT")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(global_trace.is_file());
+}

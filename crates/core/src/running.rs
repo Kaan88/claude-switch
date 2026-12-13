@@ -32,15 +32,16 @@ fn desktop_owner<'a>(accounts: &'a [Account], host_id: &str) -> Option<&'a Accou
 /// The CLI folders to look in, each with the slug it stands for: every configured account's, then
 /// every `<accounts folder>/<name>/cli` on disk (a removed account's sessions may still run), with the
 /// folder's name as the slug.
-fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf, String)> {
+pub(crate) fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf, String)> {
     let mut out: Vec<(PathBuf, String)> = config.accounts.iter().map(|a| (a.cli_dir.clone(), a.slug.clone())).collect();
-    match std::fs::read_dir(roots.accounts_dir()) {
+    let root = roots.accounts_dir();
+    match std::fs::read_dir(&root) {
         Ok(entries) => {
             let mut found = Vec::new();
             for entry in entries {
                 match entry {
-                    Ok(e) => match e.file_type() {
-                        Ok(t) if t.is_dir() || t.is_symlink() => {
+                    Ok(e) => match std::fs::symlink_metadata(e.path()) {
+                        Ok(m) if m.is_dir() || crate::delete::is_link(&m) => {
                             found.push((e.path().join("cli"), e.file_name().to_string_lossy().into_owned()))
                         }
                         Ok(_) => {}
@@ -52,7 +53,18 @@ fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf
             found.sort();
             out.extend(found);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling link, including one in the path to the root, also looks absent to read_dir.
+            // Accept absence only below an existing directory.
+            *complete &= root
+                .ancestors()
+                .find_map(|path| match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Ok(_) => Some(path != root && std::fs::metadata(path).is_ok_and(|m| m.is_dir())),
+                    Err(_) => Some(false),
+                })
+                .unwrap_or(false);
+        }
         Err(_) => *complete = false,
     }
     out

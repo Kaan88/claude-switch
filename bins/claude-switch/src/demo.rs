@@ -140,6 +140,7 @@ pub fn config() -> Config {
         updates: Default::default(),
         welcome_seen: true,
         import_folder: String::new(),
+        build_folders: Vec::new(),
     }
 }
 

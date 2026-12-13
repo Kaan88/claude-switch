@@ -477,6 +477,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "toml_edit",
  "trash",
  "windows-sys 0.101.0",
 ]

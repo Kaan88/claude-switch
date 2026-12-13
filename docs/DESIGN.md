@@ -4207,6 +4207,72 @@ original's delete is refused because the file still says it is pinned; the notic
 move is not saved yet and to delete the original by hand afterwards, not "Unpin it first"
 (which the window, showing it unpinned, would contradict).
 
+## Housekeeping
+
+**Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
+what is left behind, with sizes (`claude_switch_core::housekeeping`,
+`bins/claude-switch/src/housekeeping.rs`). It is a read-only inventory. It never writes, moves or
+deletes files. Scans run off the window thread while the page says "Looking…". Each scan carries a
+generation number so reopening the page drops stale results. **Look again** starts a fresh scan.
+`--demo` lists made-up rows.
+
+What it lists, in sections:
+
+- **Git worktrees** of the session folders' repositories (found through `grouping::project`,
+  including repositories whose sessions are all in linked worktrees). The page runs `git version`
+  once per scan with repositories and reports “not checked” if Git is unavailable, older than
+  2.45.1, or its version is unrecognizable. On supported versions, `git worktree list --porcelain -z`
+  reads linked worktree registrations and their branch, HEAD, and lock state. `git merge-base
+  --is-ancestor` walks commit ancestry to tell whether the main branch contains the checkout's
+  commit. A detached main checkout leaves merge status unknown. `git rev-list --count <oid>
+  --not --remotes --` counts commits absent from remote-tracking
+  refs. These commands use a scrubbed Git environment, with lazy fetch, tracing and optional locks
+  disabled. They inspect registrations, refs and commits. The page never runs `git status`,
+  `git diff`, `git ls-files`, or any command that reads the index or compares checkout content.
+  All worktrees are list-only, including missing checkouts. Rows show activity, size and
+  “Uncommitted work not checked.” Existing checkouts offer a copyable `git -C <path> status`
+  command. Missing checkouts offer a `git worktree prune` dry-run command for reviewing registrations.
+- **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
+  record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
+  --porcelain` succeeds and confirms the folder is unregistered (on any git error, kept). Looked for
+  at the session folders (and above them), beside the repository's linked worktrees, and in Claude
+  Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
+  repository. **Every former worktree is list-only**. Git can no longer verify the work it
+  contains. The row offers a command to open the folder for manual inspection.
+- **Handover notes** are list-only. Each saved note (`handover/<id>-<stamp>.md`) has a size,
+  a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
+  link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
+  attempting delivery.
+- **Session marks**: a count of saved `marks.json` entries whose session is absent from the
+  session list and whose transcript was not found at its recorded path, in configured or
+  retained accounts, or in the saved Import sessions source. The section lists each session's
+  saved name or ID. It excludes entries without a recorded transcript and entries waiting for
+  a handover's new session. If an account or saved import source cannot be read, the page
+  reports the incomplete scan. Normal session refreshes prune marks after at least 90 days of
+  observed absence (see "Recent sessions and local marks").
+- **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
+  folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
+  Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
+  named folder, each folder directly in it, and each one's `target`. For each session folder,
+  the page lists every tagged `target` directory between that folder and its Git checkout root
+  or filesystem root, inclusive. If a component of the session path is a link or junction, its
+  default build folder is marked “not checked (path goes through a link).” A missing path or
+  a path that cannot be verified also gets a “not checked” row with the reason. The page checks
+  discovered repository and worktree roots.
+  The scan checks the nearest direct `build.target-dir` setting by walking up the config chain
+  and then consulting Cargo home. In each directory,
+  `config` takes precedence over `config.toml`. Relative config paths are resolved from the
+  config directory's parent. `CARGO_TARGET_DIR` overrides `CARGO_BUILD_TARGET_DIR`, and either
+  overrides the config. Relative environment paths are resolved from each invocation folder.
+  The inventory uses the directories and tags on disk. It never reads Cargo manifests or runs
+  Cargo. An `include` key makes the configured build folder “not checked (config uses include)”
+  for the folder whose config chain contains that key. Tagged `target` directories are still listed.
+  The section's heading gives each drive's
+  free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
+  to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
+  folder and its contents. One clipboard worker processes copy requests in click order across
+  dialog instances and sends each result to the generation that requested it.
+
 ## Clean up duplicates
 
 Copies of a session still collect: Open a copy, forks and `--fork-session`, and account copies

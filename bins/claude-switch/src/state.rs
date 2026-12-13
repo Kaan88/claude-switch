@@ -64,6 +64,12 @@ pub enum Msg {
     HandoverNotice(crate::compact_cli::Notice),
     /// A branch's transcript copy was written (or not) off the window's thread.
     BranchWritten(Box<crate::actions::BranchJob>, Result<(), String>),
+    /// Housekeeping scan finished off the window's thread (`housekeeping`).
+    Housekeeping(Box<crate::housekeeping::Update>),
+    HousekeepingCopied {
+        generation: u64,
+        result: Result<(), &'static str>,
+    },
 }
 
 /// The height of a folder heading and of a session row in the list.
@@ -297,6 +303,9 @@ pub struct AppState {
     pub toasts: Stack<String>,
     pub info: Option<InfoBar>,
     pub dialog: Option<Dialog>,
+    /// Generation counter for housekeeping scans so stale results are dropped.
+    pub housekeeping_gen: u64,
+    pub(crate) housekeeping_clipboard: Option<std::sync::mpsc::Sender<crate::housekeeping::ClipboardJob>>,
     pub settings_category: Option<&'static str>,
     /// What Settings › Claude Code › Advanced read, and its search and account.
     pub cc_page: crate::dialogs::CcPage,
@@ -473,6 +482,8 @@ impl AppState {
             toasts: Stack::new(),
             info: None,
             dialog: None,
+            housekeeping_gen: 0,
+            housekeeping_clipboard: None,
             settings_category: None,
             cc_page: Default::default(),
             cc_status: Default::default(),
