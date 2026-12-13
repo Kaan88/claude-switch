@@ -4109,7 +4109,8 @@ What it lists, in sections:
   2.45.1, or its version is unrecognizable. On supported versions, `git worktree list --porcelain -z`
   reads linked worktree registrations and their branch, HEAD, and lock state. `git merge-base
   --is-ancestor` walks commit ancestry to tell whether the main branch contains the checkout's
-  commit. `git rev-list --count <oid> --not --remotes` counts commits absent from remote-tracking
+  commit. A detached main checkout leaves merge status unknown. `git rev-list --count <oid>
+  --not --remotes --` counts commits absent from remote-tracking
   refs. These commands use a scrubbed Git environment, with lazy fetch, tracing and optional locks
   disabled. They inspect registrations, refs and commits. The page never runs `git status`,
   `git diff`, `git ls-files`, or any command that reads the index or compares checkout content.
@@ -4138,15 +4139,20 @@ What it lists, in sections:
   folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
   Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
   named folder, each folder directly in it, and each one's `target`. Also the session folders',
-  repositories' and worktrees' own `target`, plus the nearest direct `build.target-dir` setting
+  repositories' and worktrees' default `target`, plus the nearest direct `build.target-dir` setting
   found by walking up their ancestors and then consulting Cargo home. In each directory,
   `config` takes precedence over `config.toml`. Relative config paths are resolved from the
   config directory's parent. `CARGO_TARGET_DIR` overrides `CARGO_BUILD_TARGET_DIR`, and either
   overrides the config. Relative environment paths are resolved from each invocation folder.
+  The default target is under the nearest enclosing manifest with a `[workspace]` table.
+  The manifest search stops at the first Git checkout root or the filesystem root. This uses
+  manifest reads and never runs Cargo. An `include` key in any applicable config makes the workspace's
+  build folder “not checked (config uses include).”
   The section's heading gives each drive's
   free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
-  folder and its contents.
+  folder and its contents. Copying a path or command runs off the window thread and shows the result
+  in the dialog.
 
 ## Background notices and notification area
 

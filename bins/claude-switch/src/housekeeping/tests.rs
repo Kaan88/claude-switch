@@ -12,6 +12,29 @@ fn powershell_paths_escape_straight_and_typographic_apostrophes() {
     assert_eq!(powershell_path("a'b‘c’d‚e‛f"), "'a''b‘‘c’’d‚‚e‛‛f'");
 }
 
+#[test]
+fn inventory_shows_unknown_merge_status_and_build_folders_with_includes() {
+    let mut found = demo();
+    found.worktrees[0].base = None;
+    found.worktrees[0].merged = None;
+    found.builds_using_includes.insert(PathBuf::from("workspace-with-include"));
+    let all = texts(&list_lines(&found, &[], 0)).join("\n");
+    assert!(all.contains("Merge status unknown"), "{all}");
+    assert!(all.contains("workspace-with-include | Build folder not checked (config uses include)"), "{all}");
+}
+
+#[test]
+fn clipboard_completion_updates_the_matching_dialog_request() {
+    let mut st = readme_shots::window(true);
+    let mut d = open(&mut st);
+    d.copy = CopyState::Copying(2);
+    st.dialog = Some(Dialog::Housekeeping(d));
+    st.housekeeping_copied(1, Ok(()));
+    assert!(matches!(&st.dialog, Some(Dialog::Housekeeping(d)) if matches!(d.copy, CopyState::Copying(2))));
+    st.housekeeping_copied(2, Err("The clipboard is busy. Try again in a moment."));
+    assert!(matches!(&st.dialog, Some(Dialog::Housekeeping(d)) if matches!(d.copy, CopyState::Done(Err(_)))));
+}
+
 fn open(st: &mut AppState) -> Box<Housekeeping> {
     st.ask_housekeeping();
     let Some(Dialog::Housekeeping(d)) = st.dialog.take() else { panic!("no housekeeping page") };

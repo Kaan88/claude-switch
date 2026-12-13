@@ -66,6 +66,10 @@ pub enum Msg {
     BranchWritten(Box<crate::actions::BranchJob>, Result<(), String>),
     /// Housekeeping scan finished off the window's thread (`housekeeping`).
     Housekeeping(Box<crate::housekeeping::Update>),
+    HousekeepingCopied {
+        generation: u64,
+        result: Result<(), &'static str>,
+    },
 }
 
 /// The height of a folder heading and of a session row in the list.

@@ -51,8 +51,12 @@ fn cargo_output(dir: &Path) {
     put(&dir.join("debug").join("app"), &"x".repeat(5000));
 }
 
-fn places(folders: &[&Path]) -> Places {
-    Places { folders: folders.iter().map(|f| f.to_path_buf()).collect(), ..Places::default() }
+fn places(root: &Path, folders: &[&Path]) -> Places {
+    Places {
+        folders: folders.iter().map(|f| f.to_path_buf()).collect(),
+        cargo_config_root: canonical(root),
+        ..Places::default()
+    }
 }
 
 fn by_name<'a>(found: &'a Found, name: &str) -> &'a Worktree {
@@ -101,7 +105,7 @@ fn worktree_inventory_reports_history_and_preserves_repository_files() {
     run(&ahead, &["commit", "-q", "-m", "more"]);
     cargo_output(&clean.join("target"));
     std::fs::remove_dir_all(&gone).unwrap();
-    let mut places = places(&[&main.join("src-not-there"), &main]);
+    let mut places = places(&t.0, &[&main.join("src-not-there"), &main]);
     places.busy = vec![used.join("sub")];
     let before = snapshot_files(&t.0);
     let found = scan(&places, &roots, &config, &HashSet::new());
@@ -110,14 +114,14 @@ fn worktree_inventory_reports_history_and_preserves_repository_files() {
     assert_eq!(found.worktrees.len(), 5, "the main worktree is not listed");
 
     let w = by_name(&found, "clean");
-    assert_eq!((w.branch.as_deref(), w.base.as_deref(), w.merged), (Some("clean"), Some("main"), true));
+    assert_eq!((w.branch.as_deref(), w.base.as_deref(), w.merged), (Some("clean"), Some("main"), Some(true)));
     assert!(w.history_error.is_none());
     assert!(w.size >= 5000, "its build output counts: {}", w.size);
-    assert!(by_name(&found, "dirty").merged);
+    assert!(by_name(&found, "dirty").merged == Some(true));
     let a = by_name(&found, "ahead");
-    assert_eq!((a.merged, a.unpushed), (false, 2), "no remote: the first commit is on none either");
+    assert_eq!((a.merged, a.unpushed), (Some(false), 2), "no remote: the first commit is on none either");
     let g = by_name(&found, "gone");
-    assert!(g.gone && g.merged);
+    assert!(g.gone && g.merged == Some(true));
     assert!(by_name(&found, "used").busy);
     assert!(
         found.builds.iter().any(|b| key(&b.path) == key(&clean.join("target"))),
@@ -145,13 +149,13 @@ fn clean_and_missing_checkouts_are_listed_with_their_commit_state() {
     run(&t.0.join("gone"), &["add", "staged.txt"]);
     std::fs::remove_dir_all(t.0.join("gone")).unwrap();
     let before = snapshot_files(&t.0);
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
     assert_eq!(snapshot_files(&t.0), before);
-    assert!(by_name(&found, "clean").merged);
+    assert!(by_name(&found, "clean").merged == Some(true));
     let gone = by_name(&found, "gone");
-    assert!(gone.gone && gone.merged);
+    assert!(gone.gone && gone.merged == Some(true));
     let gone_detached = by_name(&found, "gone-detached");
-    assert!(gone_detached.gone && !gone_detached.merged && gone_detached.history_error.is_none());
+    assert!(gone_detached.gone && gone_detached.merged == Some(false) && gone_detached.history_error.is_none());
 }
 
 #[test]
@@ -174,7 +178,7 @@ fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
     std::fs::create_dir_all(t.0.join("plain")).unwrap();
     put(&t.0.join("other").join(".git"), "gitdir: /nowhere/.git/worktrees/other\n");
 
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
     let mut loose: Vec<String> = found.loose.iter().map(|l| key(&l.path)).collect();
     loose.sort();
     let mut want = vec![key(&claude), key(&beside)];
@@ -185,7 +189,7 @@ fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
 
     // A session that ran in a subfolder of one finds it too, and a session in it keeps it.
     let found = scan(
-        &Places { busy: vec![beside.join("src")], ..places(&[&beside.join("src")]) },
+        &Places { busy: vec![beside.join("src")], ..places(&t.0, &[&beside.join("src")]) },
         &roots,
         &config,
         &HashSet::new(),
@@ -224,6 +228,7 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
         busy: vec![project.join("src")],
         build_roots: vec![named.clone(), single.clone()],
         home: Some(home),
+        cargo_config_root: Some(base.clone()),
         ..Places::default()
     };
     let found = scan(&places, &roots, &config, &HashSet::new());
@@ -297,6 +302,7 @@ fn marks_with_missing_transcripts_are_listed_as_orphans() {
 
 #[test]
 fn a_cargo_config_target_dir_is_read_from_its_build_table() {
+    let target_dir_in = |text: &str| super::target_dir_in(&toml_edit::Document::parse(text).unwrap());
     assert_eq!(
         target_dir_in("[build]\ntarget-dir = \"D:\\\\cargo-build\"\n").unwrap().as_deref(),
         Some(Path::new("D:\\cargo-build"))
@@ -307,6 +313,62 @@ fn a_cargo_config_target_dir_is_read_from_its_build_table() {
     );
     assert_eq!(target_dir_in("build.target-dir = \"out\"").unwrap().as_deref(), Some(Path::new("out")));
     assert_eq!(target_dir_in("[profile.dev]\ntarget-dir = \"no\"\n[build]\nrustflags = []").unwrap(), None);
+}
+
+#[test]
+fn a_session_under_a_workspace_member_finds_the_workspace_target() {
+    let t = TempDir::new("hk-workspace-target");
+    let Some(repo) = repo(&t.0) else { return };
+    let outer = repo.parent().unwrap();
+    put(&outer.join("Cargo.toml"), "[workspace]");
+    cargo_output(&outer.join("target"));
+    let workspace = repo.join("rust");
+    let member = workspace.join("crates/member");
+    let solitary = repo.join("separate/src");
+    put(&workspace.join("Cargo.toml"), "[workspace]\nmembers = ['crates/member']");
+    put(&member.join("Cargo.toml"), "[package]\nname = 'member'\nversion = '0.0.0'");
+    std::fs::create_dir_all(&solitary).unwrap();
+    cargo_output(&workspace.join("target"));
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(outer, &[&member, &solitary]), &roots, &config, &HashSet::new());
+    assert_eq!(found.builds.into_iter().map(|build| build.path).collect::<Vec<_>>(), [workspace.join("target")]);
+}
+
+#[test]
+fn an_ancestor_cargo_include_marks_the_workspace_build_folder_unchecked() {
+    let t = TempDir::new("hk-cargo-include");
+    let base = canonical(&t.0).unwrap();
+    let workspace = base.join("workspace");
+    let member = workspace.join("member");
+    put(&workspace.join("Cargo.toml"), "[workspace]\nmembers = ['member']");
+    put(&base.join(".cargo/config"), "include = ['target-location.toml']");
+    put(&base.join(".cargo/target-location.toml"), "build.target-dir = 'included-output'");
+    put(&member.join(".cargo/config.toml"), "build.target-dir = 'member-output'");
+    cargo_output(&base.join("included-output"));
+    cargo_output(&member.join("member-output"));
+    cargo_output(&workspace.join("target"));
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&base, &[&member]), &roots, &config, &HashSet::new());
+    assert_eq!(found.builds_using_includes, BTreeSet::from([workspace]));
+    assert!(found.builds.is_empty());
+    assert!(found.problems.is_empty());
+}
+
+#[test]
+fn a_detached_main_checkout_leaves_merge_status_unknown() {
+    let t = TempDir::new("hk-detached-main");
+    let Some(main) = repo(&t.0) else { return };
+    let linked = t.0.join("linked");
+    run(&main, &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+    run(&main, &["switch", "--detach"]);
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
+    let linked = by_name(&found, "linked");
+    assert_eq!((linked.base.as_deref(), linked.merged, linked.unpushed), (None, None, 1));
+    assert!(linked.history_error.is_none());
 }
 
 #[test]
@@ -328,7 +390,7 @@ fn cargo_target_discovery_prefers_legacy_config_and_the_nearest_value() {
     put(&legacy_config, "build.target-dir = 'legacy-output'");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let mut places = places(&[&nested]);
+    let mut places = places(&t.0, &[&nested]);
     let targets = |places: &Places| {
         scan(places, &roots, &config, &HashSet::new()).builds.into_iter().map(|build| build.path).collect::<Vec<_>>()
     };
@@ -464,7 +526,7 @@ fn repository_with_sessions_only_in_linked_worktrees_is_found() {
     std::fs::create_dir_all(&sub).unwrap();
 
     // Only the linked worktree's subfolder is in `places.folders`, never `main`.
-    let found = scan(&places(&[&sub]), &roots, &config, &HashSet::new());
+    let found = scan(&places(&t.0, &[&sub]), &roots, &config, &HashSet::new());
     assert!(found.problems.is_empty(), "{:?}", found.problems);
     let names: BTreeSet<String> =
         found.worktrees.iter().filter_map(|w| w.path.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
@@ -513,7 +575,7 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
         let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
         let config = config_with(&roots, &[]);
         let before = snapshot_files(root);
-        let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+        let found = scan(&places(root, &[&main]), &roots, &config, &HashSet::new());
         let work = by_name(&found, "work");
         assert!(work.history_error.is_none());
         assert_eq!(snapshot_files(root), before);

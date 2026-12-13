@@ -30,6 +30,8 @@ pub struct Places {
     pub cargo_target_dir: Option<PathBuf>,
     /// The `CARGO_HOME` override, relative to each invocation folder if it isn't absolute.
     pub cargo_home: Option<PathBuf>,
+    /// Optional boundary for ancestor config discovery in isolated inventories.
+    pub cargo_config_root: Option<PathBuf>,
     /// The home folder, for the default Cargo home and to exclude the profile from inventory.
     pub home: Option<PathBuf>,
 }
@@ -54,8 +56,8 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// The branch of the main worktree, which "merged" is measured against.
     pub base: Option<String>,
-    /// Its commit is in `base`.
-    pub merged: bool,
+    /// Whether its commit is in `base`, when that branch and its history are known.
+    pub merged: Option<bool>,
     /// Commits of its own that no remote branch has.
     pub unpushed: usize,
     pub locked: bool,
@@ -95,6 +97,8 @@ pub struct Found {
     pub worktrees: Vec<Worktree>,
     pub loose: Vec<Loose>,
     pub builds: Vec<Build>,
+    /// Workspaces whose build output was not resolved because a Cargo config uses includes.
+    pub builds_using_includes: BTreeSet<PathBuf>,
     /// The drives of the build output and of the named build folders, with their free space.
     pub drives: Vec<Drive>,
     pub notes: Vec<crate::compact::HandoverNote>,
@@ -209,19 +213,46 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             }
         }
     }
+    let mut inferred = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
     for project in repos.iter().chain(&trees).chain(folders) {
-        builds.push(project.join("target"));
-        builds.extend(configured_target(project, places));
+        let workspace = workspace_root(project, places.cargo_config_root.as_deref());
+        match configured_target(project, places) {
+            Ok(CargoTarget::Includes) => {
+                found.builds_using_includes.insert(workspace);
+            }
+            Ok(target) => {
+                let default = workspace.join("target");
+                let candidates = inferred.entry(workspace).or_default();
+                candidates.push(default);
+                if let CargoTarget::Path(path) = target {
+                    candidates.push(path);
+                }
+            }
+            Err(error) => found.problems.push(format!("{}: build output not checked ({error})", project.display())),
+        }
     }
-    // An absolute environment override or global configured path can be useful with no sessions.
-    if let Some(path) = places.cargo_target_dir.as_ref().filter(|path| path.is_absolute()) {
-        builds.push(path.clone());
+    for (workspace, candidates) in inferred {
+        if !found.builds_using_includes.contains(&workspace) {
+            builds.extend(candidates);
+        }
     }
-    if places.folders.is_empty()
-        && places.cargo_target_dir.is_none()
-        && let Some(cargo_home) = cargo_home(places).filter(|path| path.is_absolute())
-    {
-        builds.extend(target_from_config(&cargo_home).ok().flatten());
+    if places.folders.is_empty() {
+        // An absolute environment override or a global configured path can be useful without sessions.
+        let cargo_home = cargo_home(places).filter(|path| path.is_absolute());
+        let config = cargo_home.as_deref().map(target_from_config).transpose();
+        match config {
+            Ok(Some(CargoTarget::Includes)) => found.builds_using_includes.extend(cargo_home),
+            Ok(target) => {
+                if let Some(path) = &places.cargo_target_dir {
+                    if path.is_absolute() {
+                        builds.push(path.clone());
+                    }
+                } else if let Some(CargoTarget::Path(path)) = target {
+                    builds.push(path);
+                }
+            }
+            Err(error) => found.problems.push(format!("Cargo home: build output not checked ({error})")),
+        }
     }
     let mut seen = HashSet::new();
     for path in builds {
@@ -555,7 +586,7 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
         path: l.path,
         branch: l.branch,
         base,
-        merged: false,
+        merged: None,
         unpushed: 0,
         locked: l.locked,
         prunable: l.prunable,
@@ -571,11 +602,10 @@ fn read_commit_state(w: &mut Worktree, head: &str) -> io::Result<()> {
     if head.is_empty() {
         return Err(io::Error::other("Git did not report the checkout's commit"));
     }
-    w.merged = match &w.base {
-        Some(base) => is_ancestor(&w.repo, head, base)?,
-        None => false,
-    };
-    let count = git(&w.repo, &["rev-list", "--count", head, "--not", "--remotes"])?;
+    if let Some(base) = &w.base {
+        w.merged = Some(is_ancestor(&w.repo, head, base)?);
+    }
+    let count = git(&w.repo, &["rev-list", "--count", head, "--not", "--remotes", "--"])?;
     w.unpushed = count.trim().parse().map_err(|_| io::Error::other("git gave no count"))?;
     Ok(())
 }
@@ -660,40 +690,84 @@ fn cargo_home(places: &Places) -> Option<PathBuf> {
     places.cargo_home.clone().or_else(|| places.home.as_ref().map(|home| home.join(".cargo")))
 }
 
-fn configured_target(folder: &Path, places: &Places) -> Option<PathBuf> {
-    if let Some(target) = &places.cargo_target_dir {
-        return (!target.as_os_str().is_empty()).then(|| folder.join(target));
-    }
-    for ancestor in folder.ancestors() {
-        if let Some(path) = target_from_config(&ancestor.join(".cargo")).ok()? {
-            return Some(path);
+/// Find the nearest enclosing Cargo workspace without crossing a checkout boundary.
+fn workspace_root(folder: &Path, root: Option<&Path>) -> PathBuf {
+    for ancestor in folder.ancestors().take_while(|ancestor| root.is_none_or(|root| ancestor.starts_with(root))) {
+        let manifest = crate::read_bounded(&ancestor.join("Cargo.toml"), 256 * 1024);
+        if let Ok(bytes) = &manifest
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && let Ok(document) = toml_edit::Document::parse(text)
+            && document.get("workspace").and_then(toml_edit::Item::as_table_like).is_some()
+        {
+            return ancestor.to_path_buf();
+        }
+        if !std::fs::symlink_metadata(ancestor.join(".git")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            break;
         }
     }
-    let cargo_home = folder.join(cargo_home(places)?);
-    target_from_config(&cargo_home).ok().flatten()
+    folder.to_path_buf()
+}
+
+enum CargoTarget {
+    Default,
+    Path(PathBuf),
+    Includes,
+}
+
+fn configured_target(folder: &Path, places: &Places) -> io::Result<CargoTarget> {
+    let configs = folder
+        .ancestors()
+        .take_while(|ancestor| places.cargo_config_root.as_ref().is_none_or(|root| ancestor.starts_with(root)))
+        .map(|ancestor| ancestor.join(".cargo"))
+        .chain(cargo_home(places).map(|home| folder.join(home)));
+    let mut nearest = CargoTarget::Default;
+    let mut unreadable = None;
+    for config in configs {
+        match target_from_config(&config) {
+            Ok(CargoTarget::Includes) => return Ok(CargoTarget::Includes),
+            Ok(path @ CargoTarget::Path(_)) if matches!(nearest, CargoTarget::Default) => nearest = path,
+            Ok(_) => {}
+            Err(error) => {
+                unreadable.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = unreadable {
+        return Err(error);
+    }
+    match &places.cargo_target_dir {
+        Some(target) if target.as_os_str().is_empty() => Ok(CargoTarget::Default),
+        Some(target) => Ok(CargoTarget::Path(folder.join(target))),
+        None => Ok(nearest),
+    }
 }
 
 /// Cargo selects the extensionless file first and resolves paths from the config directory's parent.
-fn target_from_config(config_dir: &Path) -> io::Result<Option<PathBuf>> {
+fn target_from_config(config_dir: &Path) -> io::Result<CargoTarget> {
     let legacy = config_dir.join("config");
     let bytes = match crate::read_bounded(&legacy, 256 * 1024) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match crate::read_bounded(&config_dir.join("config.toml"), 256 * 1024) {
                 Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(CargoTarget::Default),
                 Err(error) => return Err(error),
             }
         }
         Err(error) => return Err(error),
     };
     let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-    let Some(target) = target_dir_in(text)? else { return Ok(None) };
-    Ok(Some(config_dir.parent().unwrap_or(config_dir).join(target)))
+    let config = toml_edit::Document::parse(text).map_err(io::Error::other)?;
+    if config.get("include").is_some() {
+        return Ok(CargoTarget::Includes);
+    }
+    Ok(match target_dir_in(&config)? {
+        Some(target) => CargoTarget::Path(config_dir.parent().unwrap_or(config_dir).join(target)),
+        None => CargoTarget::Default,
+    })
 }
 
-fn target_dir_in(text: &str) -> io::Result<Option<PathBuf>> {
-    let config: toml_edit::Document<&str> = toml_edit::Document::parse(text).map_err(io::Error::other)?;
+fn target_dir_in(config: &toml_edit::Document<&str>) -> io::Result<Option<PathBuf>> {
     let Some(target) = config.get("build").and_then(|build| build.get("target-dir")) else { return Ok(None) };
     let path = target
         .as_str()
@@ -701,6 +775,7 @@ fn target_dir_in(text: &str) -> io::Result<Option<PathBuf>> {
         .ok_or_else(|| io::Error::other("invalid Cargo build.target-dir"))?;
     Ok(Some(PathBuf::from(path)))
 }
+
 /// "1.4 GB", "820 MB", "12 KB", "0 bytes".
 pub fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];

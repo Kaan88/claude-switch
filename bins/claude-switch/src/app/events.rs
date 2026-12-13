@@ -612,6 +612,10 @@ impl AppState {
                 self.housekeeping_update(*update);
                 cx.request_redraw_all();
             }
+            Msg::HousekeepingCopied { generation, result } => {
+                self.housekeeping_copied(generation, result);
+                cx.request_redraw_all();
+            }
             Msg::BranchWritten(job, written) => {
                 self.branch_jobs -= 1;
                 self.branch_written(cx.now(), *job, written);

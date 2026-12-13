@@ -69,7 +69,13 @@ pub struct Housekeeping {
     lines: Vec<Line>,
     scroll: usize,
     rows_in_view: usize,
-    copy_error: Option<&'static str>,
+    copy: CopyState,
+}
+
+enum CopyState {
+    Ready,
+    Copying(u64),
+    Done(Result<(), &'static str>),
 }
 
 fn name(path: &std::path::Path) -> String {
@@ -120,7 +126,9 @@ impl AppState {
         d.looking = true;
         d.lines.clear();
         d.scroll = 0;
-        d.copy_error = None;
+        if !matches!(d.copy, CopyState::Copying(_)) {
+            d.copy = CopyState::Ready;
+        }
         let update = match &self.source {
             Source::Real(roots) => {
                 let roots = roots.clone();
@@ -147,7 +155,11 @@ impl AppState {
                 #[cfg(not(test))]
                 let places = places.with_environment(&roots.home);
                 #[cfg(test)]
-                let places = Places { home: Some(roots.home.clone()), ..places };
+                let places = Places {
+                    home: Some(roots.home.clone()),
+                    cargo_config_root: roots.home.parent().map(PathBuf::from),
+                    ..places
+                };
                 self.housekeeping_run(generation, move || {
                     let mut found = hk::scan(&places, &roots, &config, &known);
                     let listed = match Marks::load_for_inventory(&roots) {
@@ -208,6 +220,14 @@ impl AppState {
         }
     }
 
+    pub fn housekeeping_copied(&mut self, generation: u64, result: Result<(), &'static str>) {
+        if let Some(Dialog::Housekeeping(d)) = &mut self.dialog
+            && matches!(d.copy, CopyState::Copying(pending) if pending == generation)
+        {
+            d.copy = CopyState::Done(result);
+        }
+    }
+
     fn housekeeping_known_ids(&self) -> HashSet<String> {
         self.by_id
             .keys()
@@ -221,7 +241,7 @@ impl AppState {
 
 impl Housekeeping {
     fn new() -> Self {
-        Self { looking: true, generation: 0, lines: Vec::new(), scroll: 0, rows_in_view: 8, copy_error: None }
+        Self { looking: true, generation: 0, lines: Vec::new(), scroll: 0, rows_in_view: 8, copy: CopyState::Ready }
     }
 
     fn apply(&mut self, update: Update) {
@@ -273,7 +293,11 @@ fn powershell_path(path: &str) -> String {
 
 #[cfg(not(windows))]
 fn try_copy_text(text: &str) -> Result<(), &'static str> {
-    if mdshared_ui::platform::set_clipboard_text(text) { Ok(()) } else { Err("Could not copy text to the clipboard.") }
+    if mdshared_ui::platform::set_clipboard_text(text) {
+        Ok(())
+    } else {
+        Err("Could not copy text to the clipboard. Try again.")
+    }
 }
 
 #[cfg(windows)]
@@ -297,8 +321,11 @@ fn worktree_item(w: &Worktree) -> Item {
     if let Some(error) = &w.history_error {
         state.push(format!("Commit history unavailable: {error}"));
     } else {
-        let base = w.base.as_deref().unwrap_or("the main branch");
-        state.push(if w.merged { format!("merged into {base}") } else { format!("not merged into {base}") });
+        state.push(match w.base.as_deref().zip(w.merged) {
+            Some((base, true)) => format!("merged into {base}"),
+            Some((base, false)) => format!("not merged into {base}"),
+            None => "Merge status unknown".into(),
+        });
         state.push(match w.unpushed {
             0 => "pushed".to_owned(),
             1 => "1 commit on no remote".to_owned(),
@@ -399,9 +426,20 @@ fn list_lines(found: &Found, marks: &[(String, Option<String>)], total: usize) -
             kept: None,
         })
     }));
-    let builds = found.builds.iter().map(build_item).collect();
+    let builds = found
+        .builds
+        .iter()
+        .map(build_item)
+        .chain(found.builds_using_includes.iter().map(|workspace| Item {
+            what: What::Info,
+            title: workspace.display().to_string(),
+            detail: "Build folder not checked (config uses include)".into(),
+            size: 0,
+            kept: None,
+        }))
+        .collect();
     section(&mut lines, "Build output", builds, "None found", Some(drives_text(&found.drives)));
-    if found.builds.is_empty() {
+    if found.builds.is_empty() && found.builds_using_includes.is_empty() {
         let text = "Name the folders cargo builds into in Settings › Sessions, Build folders.".into();
         lines.push(Line::Note { text, error: false });
     }
@@ -419,7 +457,7 @@ fn demo() -> Found {
         path: p(path),
         branch: Some(branch.into()),
         base: Some("main".into()),
-        merged,
+        merged: Some(merged),
         unpushed,
         locked: false,
         prunable: false,
@@ -466,12 +504,12 @@ impl Housekeeping {
         d.title(p, card, "Housekeeping");
         let x = card.x + DIALOG_PAD;
         let width = card.w - 2.0 * DIALOG_PAD;
-        let (status, color) = if let Some(error) = self.copy_error {
-            (error, pal.danger)
-        } else if self.looking {
-            ("Looking at worktrees, notes, marks and build output…", pal.muted)
-        } else {
-            ("Read-only inventory", pal.muted)
+        let (status, color) = match self.copy {
+            CopyState::Done(Err(error)) => (error, pal.danger),
+            CopyState::Done(Ok(())) => ("Copied to clipboard", pal.muted),
+            CopyState::Copying(_) => ("Copying to clipboard…", pal.muted),
+            CopyState::Ready if self.looking => ("Looking at worktrees, notes, marks and build output…", pal.muted),
+            CopyState::Ready => ("Read-only inventory", pal.muted),
         };
         p.text(Face::Ui, 12.0, x, card.y + 62.0, status, color, width);
         let list = Rect::new(x, card.y + 80.0, width, rows as f32 * ROW_H);
@@ -506,7 +544,7 @@ impl Housekeeping {
                         let copy = matches!(item.what, What::CopyCommand | What::CopyPath);
                         let space = if copy { 112.0 } else { 12.0 };
                         p.text(Face::Ui, 12.0, tx, r.y + 52.0, &text, pal.warn, r.right() - space - tx);
-                        if copy {
+                        if copy && !matches!(self.copy, CopyState::Copying(_)) {
                             let button = Rect::new(r.right() - 108.0, r.y + 39.0, 100.0, 22.0);
                             let target = Target::Dialog(COPY_ROW + k as u32);
                             if d.hover == Some(target) {
@@ -539,15 +577,28 @@ impl Housekeeping {
         match id {
             CANCEL => return false,
             AGAIN if !self.looking => st.housekeeping_look(self),
-            id if id >= COPY_ROW && !self.looking => {
+            id if id >= COPY_ROW && !self.looking && !matches!(self.copy, CopyState::Copying(_)) => {
                 if let Some(item) = self.item((id - COPY_ROW) as usize) {
                     let text = match item.what {
                         What::CopyCommand => item.kept.as_deref(),
                         What::CopyPath => Some(item.title.as_str()),
                         What::Info => None,
                     };
-                    if let Some(text) = text {
-                        self.copy_error = try_copy_text(text).err();
+                    if let (Some(text), Some(proxy)) = (text, st.proxy.clone()) {
+                        let text = text.to_owned();
+                        let generation = self.generation;
+                        self.copy = CopyState::Copying(generation);
+                        if std::thread::Builder::new()
+                            .spawn(move || {
+                                let result = try_copy_text(&text);
+                                if let Ok(proxy) = proxy.lock() {
+                                    proxy.send(Msg::HousekeepingCopied { generation, result });
+                                }
+                            })
+                            .is_err()
+                        {
+                            self.copy = CopyState::Done(Err("Could not copy text to the clipboard. Try again."));
+                        }
                     }
                 }
             }
