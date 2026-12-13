@@ -48,25 +48,26 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
     };
     let mut wrappers = crate::transcript::paste_wrappers(&text).peekable();
     let mut literals = crate::transcript::literal_paste_tags(&text).peekable();
-    let reminders = text.match_indices("<system-reminder");
-    for (open, _) in reminders {
-        if open < offset {
-            continue;
-        }
-        while wrappers.peek().is_some_and(|(span, _)| span.end <= open) {
+    let mut protected = |at| {
+        while wrappers.peek().is_some_and(|(span, _)| span.end <= at) {
             wrappers.next();
         }
-        while literals.peek().is_some_and(|span| span.end <= open) {
+        while literals.peek().is_some_and(|span| span.end <= at) {
             literals.next();
         }
-        if wrappers.peek().is_some_and(|(span, _)| span.contains(&open))
-            || literals.peek().is_some_and(|span| span.contains(&open))
-        {
+        wrappers.peek().is_some_and(|(span, _)| span.contains(&at))
+            || literals.peek().is_some_and(|span| span.contains(&at))
+    };
+    const CLOSE: &str = "</system-reminder>";
+    for (open, _) in text.match_indices("<system-reminder") {
+        if open < offset || protected(open) {
             continue;
         }
         keep(offset, open);
-        let Some(close) = text[open..].find("</system-reminder>") else { return result };
-        offset = open + close + "</system-reminder>".len();
+        let Some(close) = text[open..].match_indices(CLOSE).map(|(at, _)| open + at).find(|&at| !protected(at)) else {
+            return result;
+        };
+        offset = close + CLOSE.len();
     }
     keep(offset, text.len());
     for block in &mut result {

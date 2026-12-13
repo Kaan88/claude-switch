@@ -358,3 +358,24 @@ fn search_removes_only_reminders_outside_valid_inline_paste_tags() {
     assert_eq!(matched, ["needle"]);
     assert_eq!(hits.more, 0);
 }
+
+#[test]
+fn search_skips_reminder_closers_inside_paste_tags() {
+    for quoted in [
+        r#"<pasted_content id="1"></system-reminder></pasted_content id="1">"#,
+        "<pasted_content id=\"1\">\n</system-reminder>\n</pasted_content id=\"1\">",
+    ] {
+        let text = format!("Hi<system-reminder>Runtime reminder quotes {quoted}\nprivate detail</system-reminder>");
+        let body = format!("{}\n", serde_json::json!({"type":"user","message":{"content":text}}));
+        assert_eq!(crate::prompt_clean::strip_blocks([text.as_str()]), ["Hi"]);
+
+        let mut hits = Hits::default();
+        Query::new("Hi").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["Hi"]);
+        assert_eq!(hits.more, 0);
+        Query::new("private detail")
+            .unwrap()
+            .scan(body.as_bytes(), || false, |hits| panic!("indexed a runtime reminder: {hits:?}"))
+            .unwrap();
+    }
+}
