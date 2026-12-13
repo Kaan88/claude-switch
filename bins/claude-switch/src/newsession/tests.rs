@@ -181,6 +181,10 @@ fn real_folder_validation_refuses_blank_missing_and_file_paths() {
     let file = here.join("Cargo.toml");
     assert!(folder_from_text(&file.to_string_lossy(), Path::is_dir).is_err());
     assert!(folder_from_text(&file.join("missing").to_string_lossy(), Path::is_dir).is_err());
+    // A relative folder becomes one absolute path, so a launch never applies it twice.
+    let relative = folder_from_text("project", |_| true).unwrap();
+    assert!(relative.is_absolute(), "{}", relative.display());
+    assert!(relative.ends_with("project"), "{}", relative.display());
 }
 
 #[test]

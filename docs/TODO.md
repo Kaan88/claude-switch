@@ -153,9 +153,10 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - **New Codex tab, like New OpenCode tab** (owner, 2026-12-09; done 2026-12-13 on
   `todo/new-codex-tab`): the palette's **New Codex tab…** opens the New session picker with the
   folder only (`NewSession::folder_only`, shared with New OpenCode tab) and starts
-  `codex --cd <folder>` in a terminal tab of its own kind (`Tab::codex`, the terminal glyph, no
-  account, session or pane) with the plain shell's sanitized environment (`codex_open.rs`
-  `open_codex_tab`). **In Codex CLI** now opens the same kind of tab. Saved Codex tabs do not
+  `codex --cd <folder>` in a terminal tab of its own kind (`Tab::codex` with its folder in
+  `Tab::folder`, the terminal glyph, no account, session or pane) with the plain shell's sanitized
+  environment, prepared and started off the window thread (`codex_open.rs` `open_codex_tab`,
+  `take_codex_openings`). **In Codex CLI** now opens the same kind of tab. Saved Codex tabs do not
   reopen at startup: `codex --help` could not be checked (Codex is not installed in the cloud
   container), so `codex resume --last` was not relied on (whether it keeps to the folder and takes
   `--cd`); DESIGN.md "Codex tabs". Checked with the demo tests (the picker opens the tab, the

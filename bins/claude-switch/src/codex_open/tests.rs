@@ -38,7 +38,8 @@ fn new_codex_tab_asks_for_a_folder_only_and_opens_a_tab_that_is_no_claude_sessio
     crate::dialogs::click(&mut st, std::time::Instant::now(), crate::dialogs::OK, 0.0);
     assert!(st.dialog.is_none(), "{:?}", st.info.as_ref().map(|i| i.message().to_owned()));
     let tab = st.tabs.shown().expect("the new tab is shown");
-    assert_eq!(tab.codex.as_deref(), Some(folder.as_path()));
+    assert!(tab.codex, "a Codex tab");
+    assert_eq!(tab.folder.as_deref(), Some(folder.as_path()), "its folder is kept once, in Tab::folder");
     assert!(tab.opencode.is_none());
     assert!(tab.session.is_none() && tab.account.is_none() && tab.pane.is_none() && tab.cwd.is_none());
     assert!(tab.label.starts_with("Codex · "));
@@ -88,12 +89,14 @@ fn the_demo_opens_a_codex_tab_beside_the_source_and_records_nothing() {
         crate::tabs::NewTab { label: "other".into(), color: [1, 2, 3], session: None, account: None },
         crate::term::Term::empty(st.grid),
     );
-    let tab = st.continue_in_codex(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();
+    let tab = st.continue_in_codex(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap().unwrap();
     let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();
     let at = ids.iter().position(|&id| id == claude).unwrap();
     assert_eq!(ids[at + 1], tab, "next to the source session's tab");
     assert!(st.tabs.get(tab).unwrap().label.starts_with("Codex · "));
-    assert_eq!(st.tabs.get(tab).unwrap().codex.as_deref(), Some(session.cwd.as_path()), "a Codex tab like any other");
+    let handover = st.tabs.get(tab).unwrap();
+    assert!(handover.codex && handover.folder.as_deref() == Some(session.cwd.as_path()), "a Codex tab like any other");
+    assert!(handover.term.screen.row_text(0).contains("handover as the first prompt"));
     assert_eq!(format!("{:?}", st.marks), marks);
     assert!(st.by_id.contains_key(&session.id), "the original stays");
     let (url, whole) = st.continue_in_chatgpt(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();
@@ -121,4 +124,122 @@ fn an_npm_install_runs_its_native_codex_or_stays_hidden() {
     std::fs::write(&exe, "").unwrap();
     assert_eq!(npm_codex(&dir), Some(exe));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_relative_folder_is_one_absolute_path_for_the_process_and_for_cd() {
+    let program = Path::new("C:/tools/codex.exe");
+    let l = codex_launch(program, Path::new("project"), None);
+    let folder = l.cwd.as_deref().expect("a process folder");
+    // Codex CLI reads a relative `--cd` against its own working folder, so passing `project` to
+    // both `cwd` and `--cd` would apply it twice (`project/project`).
+    assert!(folder.is_absolute(), "{}", folder.display());
+    assert!(folder.ends_with("project"), "{}", folder.display());
+    assert_eq!(l.args, ["--cd".to_owned(), folder.to_string_lossy().into_owned()], "the same one path as --cd");
+    assert_eq!(l.label, "Codex · project");
+    let typed = Path::new(".").join("project").join("..").join("project");
+    assert_eq!(codex_launch(program, &typed, None).cwd, Some(folder.to_path_buf()), "cleaned to one spelling");
+    let given = std::env::temp_dir().join("cs-codex folder");
+    assert_eq!(codex_launch(program, &given, None).cwd.as_deref(), Some(given.as_path()), "an absolute one is kept");
+}
+
+/// A window reading a scratch home as if real.
+fn real(scratch: &Path) -> AppState {
+    let mut st = demo();
+    st.source = Source::Real(claude_switch_core::Roots { home: scratch.to_path_buf(), appdata: scratch.to_path_buf() });
+    st
+}
+
+/// Waits until `done`, failing after a while.
+fn settled(done: impl Fn() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "the opening did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_codex_tab_is_prepared_and_started_off_the_window_thread_and_failures_report_back() {
+    let scratch = crate::testing::Scratch::created("cs-codex-open");
+    let folder = crate::testing::Scratch::created("cs-codex-folder");
+    let mut st = real(&scratch);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let window = std::thread::current().id();
+    let t0 = std::time::Instant::now();
+    let pending = st
+        .start_codex_tab(&folder, None, None, None, move || {
+            started_tx.send(std::thread::current().id()).unwrap();
+            // Stands for a slow PATH search or a hanging share.
+            let _ = wait.recv();
+            None
+        })
+        .unwrap();
+    assert_eq!(pending, None, "real opens run on a background thread");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2), "the window did not wait for the worker");
+    assert_ne!(started_rx.recv().unwrap(), window, "the lookup ran on another thread");
+    assert!(!st.take_codex_openings(), "nothing to take while the worker runs");
+    assert!(st.tabs.list.is_empty() && st.info.is_none());
+    release.send(()).unwrap();
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings());
+    assert!(st.codex_openings.is_empty());
+    let error = st.info.as_ref().expect("the failure reached the window");
+    assert_eq!(error.title(), "Could not open Codex");
+    assert!(error.message().contains("Codex CLI not found on PATH"), "{}", error.message());
+    assert!(st.tabs.list.is_empty(), "no tab for a failed start");
+    assert!(!st.take_codex_openings(), "taken once");
+}
+
+#[test]
+fn a_missing_folder_is_checked_off_the_window_thread_and_reported_back() {
+    let scratch = crate::testing::Scratch::created("cs-codex-missing");
+    let mut st = real(&scratch);
+    let missing = scratch.join("nowhere");
+    let t0 = std::time::Instant::now();
+    assert_eq!(st.open_codex_tab(&missing, None).unwrap(), None);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings());
+    let error = st.info.as_ref().expect("the failure is reported");
+    assert_eq!(error.title(), "Could not open Codex");
+    assert!(error.message().contains("is not an available folder"), "{}", error.message());
+    assert!(st.tabs.list.is_empty());
+}
+
+#[test]
+fn a_background_codex_tab_attaches_with_its_folder_beside_the_handovers_source() {
+    let scratch = crate::testing::Scratch::created("cs-codex-attach");
+    let folder = crate::testing::Scratch::created("cs-codex-folder-ok");
+    let mut st = real(&scratch);
+    let session = st.sessions[3].clone();
+    let claude = st.tabs.open(
+        crate::tabs::NewTab {
+            label: "source".into(),
+            color: [1, 2, 3],
+            session: Some(session.id.clone()),
+            account: Some("main".into()),
+        },
+        crate::term::Term::empty(st.grid),
+    );
+    st.tabs.open(
+        crate::tabs::NewTab { label: "other".into(), color: [1, 2, 3], session: None, account: None },
+        crate::term::Term::empty(st.grid),
+    );
+    let grid = st.grid;
+    let started = Started { folder: folder.to_path_buf(), label: codex_label(&folder), term: Term::empty(grid) };
+    let job = Job::start(|| {}, move |_, _| Ok(Some(started))).unwrap();
+    st.codex_openings.push(Opening { job, beside_session: Some(session.id.clone()) });
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings());
+    let tab = st.tabs.shown().expect("the new tab is shown");
+    assert!(tab.codex);
+    assert_eq!(tab.folder.as_deref(), Some(&*folder), "kept once, in Tab::folder");
+    assert!(tab.opencode.is_none());
+    assert!(tab.session.is_none() && tab.account.is_none() && tab.pane.is_none() && tab.cwd.is_none());
+    assert!(tab.label.starts_with("Codex · "));
+    let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();
+    let at = ids.iter().position(|&id| id == claude).unwrap();
+    assert_eq!(ids[at + 1], tab.id, "placed next to the source session's tab");
 }

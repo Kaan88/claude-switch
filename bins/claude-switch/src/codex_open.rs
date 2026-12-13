@@ -20,8 +20,10 @@
 use std::path::{Path, PathBuf};
 
 use claude_switch_core::{Launch, Session, launch, sessions::folder_name};
+use mdshared_app::job::Job;
 
 use crate::state::AppState;
+use crate::term::Term;
 
 /// Above this many characters the deep link may be cut by the shell, so the chat is asked to read
 /// the saved handover file instead (Windows' URL limit is 2,083).
@@ -103,17 +105,30 @@ pub fn codex_label(folder: &Path) -> String {
 }
 
 /// A plain shell's sanitized environment (Claude Code's variables removed) and no Codex overrides,
-/// so the owner's own config applies; the folder as the process folder and as Codex's `--cd`, and
-/// a first prompt, if any, after `--`.
+/// so the owner's own config applies; one absolute folder as both the process folder and Codex's
+/// `--cd` (a relative path passed to both would be applied twice by Codex), and a first prompt, if
+/// any, after `--`.
 pub fn codex_launch(program: &Path, folder: &Path, prompt: Option<&str>) -> Launch {
-    let mut l = launch::shell(folder);
+    let folder = absolute_folder(folder);
+    let mut l = launch::shell(&folder);
     l.program = program.to_owned();
     l.args.extend(["--cd".into(), folder.to_string_lossy().into_owned()]);
     if let Some(prompt) = prompt {
         l.args.extend(["--".into(), prompt.into()]);
     }
-    l.label = codex_label(folder);
+    l.label = codex_label(&folder);
     l
+}
+
+/// One absolute, cleaned folder path so a relative path is never applied twice (once as the
+/// child's working folder and again as Codex's `--cd`).
+fn absolute_folder(folder: &Path) -> PathBuf {
+    let resolved = if folder.is_absolute() {
+        folder.to_path_buf()
+    } else {
+        std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf())
+    };
+    crate::recent_folders::clean(&resolved)
 }
 
 /// Percent-encoding for a query value: everything but RFC 3986's unreserved characters.
@@ -196,48 +211,157 @@ pub fn chatgpt_toast(whole: bool) -> &'static str {
     if whole { CHATGPT_OPENED } else { CHATGPT_OPENED_FILE }
 }
 
+/// A Codex tab being prepared and started off the window's thread: checking the folder, finding
+/// `codex`, and spawning its terminal all run on the worker so a hanging network share or slow
+/// `PATH` search cannot freeze the window.
+pub(crate) struct Opening {
+    pub(crate) job: Job<Result<Option<Started>, String>>,
+    /// The source session whose tab this new tab should sit beside, for "In Codex CLI".
+    beside_session: Option<String>,
+}
+
+pub(crate) struct Started {
+    folder: PathBuf,
+    label: String,
+    term: Term,
+}
+
+/// Checks `folder`, finds Codex with `find_program`, and starts it in a new terminal of `grid`.
+/// Runs on a background thread. Returns `Ok(None)` if `cancel` was set before spawning so a
+/// closing window never spawns a stray process.
+fn prepare_and_spawn<F, W>(
+    folder: &Path,
+    prompt: Option<&str>,
+    missing_message: Option<&str>,
+    grid: (u16, u16),
+    wake: W,
+    find_program: F,
+    cancel: &mdshared_app::job::Cancel,
+) -> Result<Option<Started>, String>
+where
+    F: FnOnce() -> Option<PathBuf>,
+    W: Fn() + Send + Sync + 'static,
+{
+    let folder = absolute_folder(folder);
+    if !folder.is_dir() {
+        return Err(missing_message
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} is not an available folder.", folder.display())));
+    }
+    if cancel.cancelled() {
+        return Ok(None);
+    }
+    let program = find_program().ok_or("Codex CLI not found on PATH.")?;
+    if cancel.cancelled() {
+        return Ok(None);
+    }
+    let mut l = codex_launch(&program, &folder, prompt);
+    l.program = crate::run::native_program(&l.program).map_err(|e| format!("Could not start Codex: {e}"))?;
+    if cancel.cancelled() {
+        return Ok(None);
+    }
+    let term = Term::spawn(&crate::term::command(&l), grid, wake).map_err(|e| format!("Could not start Codex: {e}"))?;
+    Ok(Some(Started { folder, label: l.label, term }))
+}
+
 impl AppState {
     pub fn ask_new_codex_tab(&mut self) {
         self.check_folders();
         self.dialog = Some(crate::dialogs::new_codex_dialog(self));
     }
 
-    /// Opens a Codex CLI tab in `folder` and shows it: a new session, with `prompt` as its first
-    /// message when given. The demo opens a placeholder tab.
-    pub fn open_codex_tab(&mut self, folder: &Path, prompt: Option<&str>) -> Result<u64, String> {
-        let id = if self.source.is_demo() {
-            let mut term = crate::term::Term::empty(self.grid);
+    /// Starts opening a Codex CLI tab in `folder`: a new session, with `prompt` as its first
+    /// message when given. The demo opens a placeholder tab immediately and returns its id; a real
+    /// session checks the folder, finds `codex` and spawns the terminal on a background thread
+    /// (`take_codex_openings` attaches the tab or shows the error) and returns `Ok(None)`.
+    pub fn open_codex_tab(&mut self, folder: &Path, prompt: Option<&str>) -> Result<Option<u64>, String> {
+        self.start_codex_tab(folder, prompt.map(str::to_owned), None, None, codex_program)
+    }
+
+    /// [`Self::open_codex_tab`] and [`Self::continue_in_codex`]: `find_program` is the lookup
+    /// tests can stand in for, `beside_session` the tab the new one is placed after.
+    fn start_codex_tab<F>(
+        &mut self,
+        folder: &Path,
+        prompt: Option<String>,
+        beside_session: Option<String>,
+        missing_message: Option<&'static str>,
+        find_program: F,
+    ) -> Result<Option<u64>, String>
+    where
+        F: FnOnce() -> Option<PathBuf> + Send + 'static,
+    {
+        if self.source.is_demo() {
+            let folder = absolute_folder(folder);
+            let mut term = Term::empty(self.grid);
             let what = if prompt.is_some() { "handover as the first prompt" } else { "new session" };
             term.feed(format!("Demo Codex tab ({what}); no program started\r\n").as_bytes());
-            let color = self.pal().muted;
-            self.tabs
-                .open(crate::tabs::NewTab { label: codex_label(folder), color, session: None, account: None }, term)
-        } else {
-            if !folder.is_dir() {
-                return Err(format!("{} is not an available folder.", folder.display()));
-            }
-            let program = codex_program().ok_or("Codex CLI not found on PATH.")?;
-            let l = codex_launch(&program, folder, prompt);
-            self.open_tab(&l, None, None).map_err(|e| format!("Could not start Codex: {e}"))?
-        };
-        if let Some(tab) = self.tabs.get_mut(id) {
-            tab.codex = Some(folder.to_owned());
+            let id =
+                self.attach_codex_tab(Started { label: codex_label(&folder), folder, term }, beside_session.as_deref());
+            return Ok(Some(id));
         }
-        Ok(id)
+        let folder = folder.to_owned();
+        let grid = self.grid;
+        let term_wake = self.term_wake();
+        let job = Job::start(self.wake_fn(), move |cancel, _| {
+            prepare_and_spawn(&folder, prompt.as_deref(), missing_message, grid, term_wake, find_program, cancel)
+        })
+        .map_err(|e| format!("Could not start Codex: {e}"))?;
+        self.codex_openings.push(Opening { job, beside_session });
+        Ok(None)
+    }
+
+    /// Attaches an already-started Codex terminal as a tab, optionally beside `beside_session`'s
+    /// tab, and marks it as a Codex tab with its folder in `Tab::folder`.
+    fn attach_codex_tab(&mut self, started: Started, beside_session: Option<&str>) -> u64 {
+        let color = self.pal().muted;
+        let id = self.open_started(started.label, color, started.term);
+        if let Some(tab) = self.tabs.get_mut(id) {
+            tab.codex = true;
+            tab.folder = Some(started.folder);
+        }
+        if let Some(session_id) = beside_session
+            && let Some(source) = self.tabs.by_session(session_id, |t| t.id != id).map(|t| t.id)
+        {
+            self.tabs.place_after(id, source);
+        }
+        id
+    }
+
+    /// Collects finished background Codex openings: opens each started tab or shows its error.
+    pub fn take_codex_openings(&mut self) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.codex_openings.len() {
+            if self.codex_openings[i].job.running() {
+                i += 1;
+                continue;
+            }
+            let opening = self.codex_openings.remove(i);
+            changed = true;
+            match opening.job.take() {
+                Some(Ok(Some(started))) => {
+                    self.attach_codex_tab(started, opening.beside_session.as_deref());
+                }
+                Some(Ok(None)) => {}
+                Some(Err(why)) => self.error("Could not open Codex", why),
+                None => self.error("Could not open Codex", "The Codex launcher stopped unexpectedly.".into()),
+            }
+        }
+        changed
     }
 
     /// A new Codex CLI tab in the session's folder with the handover as its first prompt, beside
     /// the source session's tab. Nothing is recorded: there is no Claude session to link.
-    pub fn continue_in_codex(&mut self, session: &Session, text: &str, saved: &Path) -> Result<u64, String> {
-        if !self.source.is_demo() && !session.cwd.is_dir() {
-            return Err("The original session folder is not available.".into());
-        }
+    pub fn continue_in_codex(&mut self, session: &Session, text: &str, saved: &Path) -> Result<Option<u64>, String> {
         let prompt = crate::compact_open::first_prompt(text, saved)?;
-        let tab = self.open_codex_tab(&session.cwd, Some(&prompt))?;
-        if let Some(source) = self.tabs.by_session(&session.id, |t| t.id != tab).map(|t| t.id) {
-            self.tabs.place_after(tab, source);
-        }
-        Ok(tab)
+        self.start_codex_tab(
+            &session.cwd,
+            Some(prompt),
+            Some(session.id.clone()),
+            Some("The original session folder is not available."),
+            codex_program,
+        )
     }
 
     /// A new ChatGPT app chat in the session's folder with the handover in its message box.

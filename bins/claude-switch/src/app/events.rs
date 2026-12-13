@@ -518,6 +518,7 @@ impl AppState {
                     | time("collect_marks", || self.collect_marks())
                     | time("collect_config", || self.collect_config())
                     | time("take_opencode_job", || self.take_opencode_job(cx.now()))
+                    | time("take_codex_openings", || self.take_codex_openings())
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
                     | time("cc_after_event", || self.cc_after_event(cx.now()));
@@ -669,6 +670,9 @@ impl AppState {
             if job.running() {
                 return true;
             }
+        }
+        for opening in &self.codex_openings {
+            opening.job.cancel();
         }
         self.finish_exit(cx);
         true

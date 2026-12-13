@@ -248,6 +248,17 @@ impl AppState {
         Ok(id)
     }
 
+    /// Shows a tab for a terminal already started elsewhere (off the window's thread): not a
+    /// Claude session, so no account, session id or pane.
+    pub(crate) fn open_started(&mut self, label: String, color: [u8; 3], term: Term) -> u64 {
+        let new = NewTab { label, color, session: None, account: None };
+        let before = self.tabs.active;
+        let id = self.tabs.open(new, term);
+        self.report_switch(before);
+        self.see_shown();
+        id
+    }
+
     /// Tells the programs of the tab left and the tab shown that the keyboard moved, when they
     /// asked to be told.
     fn report_switch(&mut self, before: Option<u64>) {

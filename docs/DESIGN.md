@@ -583,12 +583,16 @@ A folder that is gone is listed in the "Tabs not reopened" notice.
 `NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
 (`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
 install whose `codex.cmd` is on the path), the plain shell's sanitized environment and no Codex
-overrides, so the owner's own config applies, run as `codex --cd <folder>` with the folder also as
-the process folder. The handover preview's **In Codex CLI** opens the same kind of tab in the
+overrides, so the owner's own config applies, run as `codex --cd <folder>` with the same absolute
+folder as the process folder (a relative path turned into one absolute path first so Codex never
+applies it twice). Checking the folder, finding `codex`, and spawning its terminal run on a
+background thread (`codex_open::Opening`), so a hanging share or slow `PATH` search cannot hold the
+window; the started terminal attaches on the next wake (`take_codex_openings`), or its failure
+shows as an error bar. The handover preview's **In Codex CLI** opens the same kind of tab in the
 source session's folder, beside the source's tab, with the note (or the request to read the saved
 file, as for Claude Code) after `--`, so a note that starts like an option is never read as one.
-The tab is labelled “Codex · <folder>”, shows the OpenCode tab's terminal glyph and keeps its
-folder in its own field (`Tab::codex`); like an OpenCode tab it has no session id, account or pane,
+The tab is labelled “Codex · <folder>”, shows the OpenCode tab's terminal glyph (`Tab::codex`) and
+keeps its folder in `Tab::folder`; like an OpenCode tab it has no session id, account or pane,
 so it is never a list row and gets no Chat, Session view, live-record matching, send gate, usage or
 handover. A Codex tab is not saved in `terminal-tabs.json` and does not reopen at startup, as a
 shell tab: `codex resume --last` would bring back the last session, but it was not checked against

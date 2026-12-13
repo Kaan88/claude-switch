@@ -182,7 +182,17 @@ impl AppState {
 }
 
 fn folder_from_text(text: &str, is_dir: impl FnOnce(&Path) -> bool) -> Result<PathBuf, &'static str> {
-    let path = clean(Path::new(text.trim()));
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a folder.");
+    }
+    // Turn a relative path into one absolute path before it reaches any launch: passing a
+    // relative path as both the child's cwd and an argument (`--cd`, OpenCode's directory) would
+    // apply it twice.
+    let path = match std::path::absolute(trimmed) {
+        Ok(p) => clean(&p),
+        Err(_) => return Err(MISSING),
+    };
     if path.as_os_str().is_empty() {
         Err("Enter a folder.")
     } else if !is_dir(&path) {
