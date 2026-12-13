@@ -509,7 +509,7 @@ impl AppState {
         self.begin_opening(intent);
         // Not remembered as the folder's default either: a plain double-click goes on as before.
         let started = self.start_json_once(now, refused, |st| {
-            st.start_with_result(now, &launch, Some((id, account)), Some(account), done, None)
+            st.start_with_result(now, &launch, Some((id, account)), Some(account), done, None).is_ok()
         });
         self.opening = None;
         if started && let Some(folder) = picked {
@@ -810,11 +810,11 @@ impl AppState {
                 }
                 let name = self.account_name(account);
                 let done = format!("Opened a copy of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
-                if self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli, by_owner)))
+                if let Ok(tab) =
+                    self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli, by_owner)))
                 {
-                    if self.cli_in_tabs()
-                        && let Some(owner) = expected_owner
-                        && let Some(tab) = self.tabs.active.and_then(|t| self.tabs.get_mut(t))
+                    if let Some(owner) = expected_owner
+                        && let Some(tab) = tab.and_then(|id| self.tabs.get_mut(id))
                     {
                         tab.expected_owner = Some(owner.to_owned());
                     }
@@ -906,7 +906,10 @@ impl AppState {
         }
         let name = self.account_name(&account);
         let done = format!("Opened a branch of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
-        if self.start_with_result(now, &launch, None, Some(&account), done, Some((&session.cwd, App::Cli, false))) {
+        if self
+            .start_with_result(now, &launch, None, Some(&account), done, Some((&session.cwd, App::Cli, false)))
+            .is_ok()
+        {
             self.remember_folder_open(&session.cwd, &account, App::Cli);
         } else if !self.source.is_demo() {
             self.marks.clear_parent(&new_id);
@@ -952,11 +955,10 @@ impl AppState {
                     Some((&session.cwd, app, by_owner)),
                 );
                 self.opening = None;
-                if started {
+                if let Ok(tab) = started {
                     if app == App::Cli
-                        && self.cli_in_tabs()
                         && let Some(owner) = expected_owner
-                        && let Some(tab) = self.tabs.active.and_then(|t| self.tabs.get_mut(t))
+                        && let Some(tab) = tab.and_then(|id| self.tabs.get_mut(id))
                     {
                         tab.expected_owner = Some(owner.to_owned());
                     }
@@ -1064,9 +1066,11 @@ impl AppState {
     /// tab of the window when the setting says so (the demo starts nothing either way).
     /// `account` gives the tab its colour.
     pub fn start(&mut self, now: Instant, l: &Launch, note: Option<(&str, &str)>, account: Option<&str>, done: String) {
-        self.start_with_result(now, l, note, account, done, None);
+        let _ = self.start_with_result(now, l, note, account, done, None);
     }
 
+    /// Returns the new tab's id when started in a tab. Refusals and pending handoffs return `Err`
+    /// so the caller waits to remember the folder preference.
     fn start_with_result(
         &mut self,
         now: Instant,
@@ -1075,11 +1079,11 @@ impl AppState {
         account: Option<&str>,
         done: String,
         folder: Option<(&Path, App, bool)>,
-    ) -> bool {
+    ) -> Result<Option<u64>, ()> {
         if !self.source.is_demo() && crate::run::needs_desktop_worker(l) {
             if self.desktop_job.is_some() {
                 self.warn("Desktop handoff pending", "Wait for the current handoff to finish.".into());
-                return false;
+                return Err(());
             }
             self.start_desktop_handoff(l.clone(), note.map(|(id, account)| (id.to_owned(), account.to_owned())), done);
             self.desktop_folder_open = self
@@ -1087,33 +1091,36 @@ impl AppState {
                 .as_ref()
                 .and(folder.zip(account))
                 .map(|((cwd, app, by_owner), slug)| (cwd.to_owned(), slug.to_owned(), app, by_owner));
-            return false; // Pending is not success; do not persist a folder preference yet.
+            return Err(());
         }
         let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
         let (started, history) = match self.start_launch(l, note, account, in_tab, false) {
             Ok(outcome) => outcome,
             Err(r @ Refusal::Unverified(_)) => {
                 self.refused_unverified(r);
-                return false;
+                return Err(());
             }
             Err(r) => {
                 self.refused("Not opened", r);
-                return false;
+                return Err(());
             }
         };
-        let success = started.is_ok();
-        match started {
-            Ok(_) => {
+        let result = match started {
+            Ok(tab) => {
                 let done = if self.source.is_demo() { format!("{done} (demo: nothing started)") } else { done };
                 self.toast(done, now);
                 self.info = None;
+                Ok(tab)
             }
-            Err(e) => self.error("Could not start it", format!("{}: {e}", l.program.display())),
-        }
+            Err(e) => {
+                self.error("Could not start it", format!("{}: {e}", l.program.display()));
+                Err(())
+            }
+        };
         if let Err(error) = history {
             self.error("Could not finish the launch record", error.to_string());
         }
-        success
+        result
     }
 
     /// A refusal as the window says it; an account that is not signed in gets a Sign in button.
@@ -1239,10 +1246,10 @@ impl AppState {
                         Some(why) => format!("{done} (not in JSON mode: {why})"),
                     };
                     self.start_json_once(now, refused, |st| {
-                        st.start_with_result(now, &l, None, Some(account), done, at)
+                        st.start_with_result(now, &l, None, Some(account), done, at).is_ok()
                     })
                 } else {
-                    self.start_with_result(now, &l, None, Some(account), done, at)
+                    self.start_with_result(now, &l, None, Some(account), done, at).is_ok()
                 };
                 if started && !desktop {
                     self.remember_folder_open(cwd, account, app);

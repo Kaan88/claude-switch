@@ -44,6 +44,29 @@ fn terminal_palette_uses_the_visible_verified_tab_not_the_identically_named_sele
 }
 
 #[test]
+fn demo_owner_launches_leave_the_existing_tab_untouched() {
+    let mut app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    app.config.embedded_terminal = true;
+    app.apply_scan(crate::demo::scan(&app.config));
+    let i = app
+        .sessions
+        .iter()
+        .position(|s| s.last_app == App::Cli && app.running.iter().all(|r| r.session_id != s.id))
+        .unwrap();
+    let id = app.sessions[i].id.clone();
+    app.sessions[i].owner_uuid = Some("u-work".into());
+    let tab = app.tabs.open(
+        crate::tabs::NewTab { label: "Existing".into(), color: [0; 3], session: None, account: None },
+        crate::term::Term::empty((80, 24)),
+    );
+
+    app.open_now(Instant::now(), &id, "work", App::Cli, true, true);
+    assert_eq!(app.tabs.get(tab).unwrap().expected_owner, None);
+    app.copy_now_then(Instant::now(), &id, "work", false, true, true);
+    assert_eq!(app.tabs.get(tab).unwrap().expected_owner, None);
+}
+
+#[test]
 fn ambiguous_desktop_delivery_does_not_claim_an_account() {
     assert_eq!(resume_status(App::Desktop, "Session", "Work"), "Asked the desktop app to open “Session” as Work");
 }
