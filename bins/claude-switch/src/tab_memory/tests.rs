@@ -31,6 +31,8 @@ fn opening_as_work_in_terminal_binds_its_login_for_both_wake_engines() {
             crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
         }
         std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+        assert!(!app.wake_tab(id, Instant::now()), "the changed profile is read on a worker");
+        app.settle_profile_jobs(Instant::now());
         assert!(!app.wake_tab(id, Instant::now()));
         crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
         assert!(app.tabs.get(id).unwrap().term.pty.is_none());
@@ -105,6 +107,7 @@ fn waking_an_owner_selected_tab_refuses_a_changed_login() {
     tab.memory.put_asleep_for_move(ID.into(), "work".into(), None);
 
     std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    app.refresh_launch_profiles_for_test();
     for moving in [false, true] {
         let asleep = app.tabs.get_mut(id).unwrap().memory.asleep.as_mut().unwrap();
         asleep.moving = moving;

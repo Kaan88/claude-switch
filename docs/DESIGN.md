@@ -4048,15 +4048,35 @@ session scan (`sessions.rs`) searches backwards in chunks for the newest complet
 record. When a transcript grows, it uses cached offsets and fingerprints to validate the owner
 anchor and bound the search. Without a validated anchor, a changed transcript is searched back to
 the beginning. The activity poll updates the owner when the stamp changes, and Import skips owner
-discovery. Just before starting (and again
-after any confirmation, folder-selection or retry deferral, reconfirming with both account names
-if the target changed), Switch checks each account's `.claude.json` stamp against the background
-scan (`accounts::live_account_uuid`, never opening credentials), re-reading only
-`oauthAccount.accountUuid` up to 32 MiB when the stamp changed and asking before falling back to
-the folder default if a changed file exceeds that cap; CLI resume, fork and saved-tab restore
-(`expectedOwner` persisted for owner-selected tabs only) also verify that the live login status's
-`accountUuid` still matches the expected owner. Owner-selected tabs check again before a deferred
-JSON start or when waking from sleep. The demo reads none.
+discovery.
+
+### Session launch approvals
+
+An approval names the session the child will run, the account slug and its login UUID, and the
+indexed transcript owner seen when the opening was approved. A copy also names its source session
+and binds the owner of that transcript. An owner-selected opening requires the login UUID to match
+the owner. An explicit opening can approve a different login for that owner. A folder selection is
+the launch directory, and a pending folder default records the app and whether to remember the
+chosen account. Folder writes take effect after successful spawn. A JSON trust approval applies to
+the actual launch directory. It cannot change the approved login, session, or copy source.
+
+| Entry point | What is bound | Where it is checked |
+| --- | --- | --- |
+| Open | Resumed session, indexed owner, resolved account and login, launch folder, pending default | Resolve ownership on Open. Recheck after the warning, folder picker, or running-record retry and at spawn. Ask before using an unverified fallback. |
+| Open as…, Open in CLI/Desktop, and one-off JSON | Resumed session, indexed owner, requested account and login, launch folder. One-off JSON leaves the default alone. | Recheck when confirming, focusing a waiting tab, and spawning. A changed target or login requires another approval. |
+| Open a copy, including delete after copy | New session and source session, indexed source owner, selected account and login, chosen launch folder and pending default | Confirm the exact source owner and login, including for a fallback. Check the source again at spawn, even after trust or private Claude Code verification. A fork does not reserve the original session. |
+| New CLI session | New session, account and login, launch folder and applicable default | Bind before a deferred start. When the first transcript owner matches the login that started the child, it becomes the owner for subsequent resumes. |
+| Startup restore | Saved session and copy source if present, account, owner, login, withdrawn approval, chosen folder and pending default | A withdrawn or stale approval requires confirmation. A paused batch carries the same approval until spawn. |
+| Wake and engine switch | The tab's bound launch identity and folder work. A new tab retains its original launch. | Recheck before either engine spawns. An existing session needs a resume reservation at spawn. An unstarted new session keeps its launch arguments and composer. |
+| Retry, including running-record settling | The waiting opening's approval, folder and pending default | Retry with the same approval, repeating account selection and asking again if its result changed. No reservation is held while waiting. |
+| Folder trust | The waiting tab and its launch folder, with its existing identity and default | Trust sends the tab through the same spawn check. It does not renew an approval. |
+| Private Claude Code verification and profile refresh | The original waiting action, including its account, owner, login, folder and default once approved | Completion only makes the action eligible to retry. Recheck the current profile stamp and identity before spawn, using the currently shown tab for delayed JSON starts. |
+
+The window thread checks profile metadata only. A worker reads `.claude.json` and caches the CLI
+login status and trusted project paths together with the profile stamp, without reading credentials.
+On a stale or missing result, the opening waits for the worker. A stamp change invalidates both
+login and trust information. The final spawn check compares the current stamp with the worker's
+result. The demo reads no profile data.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever

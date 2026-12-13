@@ -874,6 +874,54 @@ fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mo
     assert!(!t.term.running());
 }
 
+#[test]
+fn a_new_json_tab_wakes_after_its_first_owner_record_matches_the_starting_login() {
+    use claude_switch_core::{App, config::ChatEngine};
+    let scratch = crate::testing::Scratch::created("cs-first-json-owner-wake");
+    let (mut app, _) = crate::testing::owner_session(&scratch, SID);
+    let cwd = app.sessions[app.by_id[SID]].cwd.clone();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    let fake = Arc::new(Fake::new());
+    app.streams.fake = Some(fake.clone());
+    let now = Instant::now();
+    app.new_session_now(now, App::Cli, "work", &cwd, false);
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    let (id, session) = (t.id, t.session.clone().unwrap());
+    assert!(t.resume_approval.as_ref().unwrap().transcript_owner.is_none());
+    let path = t.pane.as_ref().unwrap().transcript_source.find_file().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let prompt = serde_json::json!({"type":"user", "cwd":cwd, "entrypoint":"sdk-cli",
+        "message":{"role":"user","content":"one"}});
+    std::fs::write(&path, format!("{prompt}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n")).unwrap();
+    let scan = app.source.scan(&app.config, &mut claude_switch_core::sessions::ScanCache::default());
+    app.apply_scan(scan);
+    assert_eq!(app.indexed_owner(&session), Some("u-work"));
+    tab(&mut app).apply_live_identity(Some(&session));
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    let sample = std::fs::metadata(path).unwrap();
+    pane.model.loaded = true;
+    pane.model.chat.pending = None;
+    pane.model.chat.sample = Some((sample.len(), sample.modified().unwrap()));
+    pane.chat.identity_unverified = false;
+    pane.chat.awaiting_transcript = false;
+    app.show_sessions();
+    assert_eq!(app.sleep_hold(id, now), None);
+    app.sleep_tab(id, now);
+    app.finish_leaving(now);
+    assert!(fake.was_left());
+    app.show_tab(id);
+    app.streams.spawned = None;
+    app.streams.fake = Some(Arc::new(Fake::new()));
+    assert!(app.wake_tab(id, now));
+    assert!(
+        app.streams.spawned.as_ref().unwrap().args.windows(2).any(|args| args[0] == "--resume" && args[1] == session)
+    );
+}
+
 fn switch_during_turn() -> (AppState, Arc<Fake>, u64) {
     let (mut app, fake, id) = resting_app();
     fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["first"]}}"#));

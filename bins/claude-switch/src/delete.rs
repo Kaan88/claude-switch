@@ -111,6 +111,16 @@ impl AppState {
             return;
         }
         let account = self.current().slug.clone();
+        if action == COPY_DELETE {
+            let (session, slug) = (s.id.clone(), account.clone());
+            if self.defer_for_profiles(Some(&account), move |st, _| {
+                if st.selected.as_deref() == Some(&session) && st.current().slug == slug {
+                    st.delete_action(action);
+                }
+            }) {
+                return;
+            }
+        }
         let mut text = self.delete_text(&s, action == COPY_DELETE);
         let (title, ok, then) = match action {
             DELETE_ROW => ("Delete session?", "Delete", Pending::Delete { id: s.id.clone() }),
@@ -126,7 +136,14 @@ impl AppState {
                 (
                     "Open a copy, then delete the original?",
                     "Open copy",
-                    Pending::Copy { id: s.id.clone(), account, delete: true, automatic: false, folder: None },
+                    Pending::Copy {
+                        id: s.id.clone(),
+                        approval: Some(self.resume_approval(&s.id, &account, None)),
+                        account,
+                        delete: true,
+                        automatic: false,
+                        folder: None,
+                    },
                 )
             }
             _ => return,

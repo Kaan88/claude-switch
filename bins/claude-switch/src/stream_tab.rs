@@ -187,6 +187,7 @@ pub struct Waiting {
     account: Option<String>,
     /// Verification or running-record settling is in progress on a worker.
     pause: Option<RestorePause>,
+    profile_pending: bool,
     settled: bool,
     /// Retry state for a wake whose spawn may still be refused.
     wake: Option<crate::tab_memory::Asleep>,
@@ -357,6 +358,7 @@ impl StreamTab {
                 terminal_launch: None,
                 account: account.map(str::to_owned),
                 pause: None,
+                profile_pending: false,
                 settled: false,
                 wake: None,
                 relaunch: None,
@@ -618,10 +620,8 @@ impl AppState {
         if self.config.chat.trusts(folder) {
             return false;
         }
-        // The demo has no Claude Code to ask: it trusts nothing.
-        let crate::source::Source::Real(roots) = &self.source else { return true };
         let Ok(account) = claude_switch_core::account(&self.config, account) else { return true };
-        claude_switch_core::accounts::folder_trusted(roots, account, folder) != Some(true)
+        !self.profile_trusts(account, folder).unwrap_or(false)
     }
 
     /// Opens `l` as a stream tab when [`AppState::stream_wanted`]; `None` otherwise (the caller
@@ -959,8 +959,20 @@ impl AppState {
     /// Starts a stream tab that has not started: after Switch's own trust question when Claude
     /// Code does not trust the folder. Whether it started.
     pub(crate) fn start_stream_tab(&mut self, id: u64, now: Instant) -> bool {
+        let Some(account) =
+            self.tabs.get(id).and_then(|tab| tab.stream.as_ref()?.waiting.as_ref().and(tab.account.clone()))
+        else {
+            return false;
+        };
+        if !self.profiles_ready(Some(&account)) {
+            if let Some(waiting) = self.tabs.get_mut(id).and_then(|tab| tab.stream.as_mut()?.waiting.as_mut()) {
+                waiting.profile_pending = true;
+                waiting.asked = false;
+            }
+            return false;
+        }
         let Some(tab) = self.tabs.get(id) else { return false };
-        let (Some(st), Some(account)) = (tab.stream.as_ref(), tab.account.clone()) else { return false };
+        let Some(st) = tab.stream.as_ref() else { return false };
         let Some(waiting) = st.waiting.as_ref() else { return false };
         if waiting.pause.is_some() {
             return false;
@@ -1028,6 +1040,9 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         match spawned {
             Ok(link) => {
+                if let Some(approval) = &mut tab.resume_approval {
+                    approval.copy_started();
+                }
                 if let Some(StreamRelaunch { mut pane, managed, hooks, offset }) =
                     tab.stream.as_mut().and_then(|s| s.waiting.as_mut()?.relaunch.take())
                 {
@@ -1081,6 +1096,7 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
             waiting.asked = true;
+            waiting.profile_pending = false;
             waiting.pause = None;
             waiting.settled = false;
         }
@@ -1137,16 +1153,21 @@ impl AppState {
         // answered no to the trust question or the start failed: then Send asks again.
         let mut redraw = self.continue_paused_restore(now);
         let active = self.tabs.active;
+        let profiles_busy = self.launch_profiles.busy();
         let ready: Vec<_> = self
             .tabs
             .list
             .iter_mut()
             .filter_map(|tab| {
                 let waiting = tab.stream.as_mut()?.waiting.as_mut()?;
+                if waiting.profile_pending && profiles_busy {
+                    return None;
+                }
+                waiting.profile_pending = false;
                 match &waiting.pause {
                     Some(pause) if pause.ready() => {
                         waiting.pause = None;
-                        Some(tab.id)
+                        (Some(tab.id) == active).then_some(tab.id)
                     }
                     None if Some(tab.id) == active && !waiting.asked => Some(tab.id),
                     _ => None,

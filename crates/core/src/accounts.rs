@@ -2,6 +2,8 @@
 
 use crate::util::{io_refusal, str_field};
 use crate::{Account, AccountStatus, Config, Refusal, Roots, WorkersUse};
+use std::collections::HashSet;
+use std::io::BufReader;
 use std::path::PathBuf;
 
 /// The colours given to accounts in order of adding; the first is the first account's.
@@ -30,14 +32,109 @@ pub fn claude_json(roots: &Roots, account: &Account) -> PathBuf {
 pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path) -> Option<bool> {
     let bytes = crate::read_bounded(&claude_json(roots, account), CLAUDE_JSON_LIMIT).ok()?;
     let json = crate::settings_sync::parse_object(&bytes)?;
-    let projects = json.get("projects")?.as_object()?;
-    let key = crate::config::path_key;
-    let trusted: Vec<String> = projects
-        .iter()
-        .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
-        .map(|(k, _)| key(k))
-        .collect();
-    Some(folder.ancestors().any(|p| trusted.contains(&key(&p.to_string_lossy()))))
+    Some(trusted_paths(json.get("projects")?)?.contains_folder(folder))
+}
+
+#[derive(Clone, Debug, Default)]
+struct TrustedPaths(std::sync::Arc<HashSet<String>>);
+
+impl TrustedPaths {
+    fn contains_folder(&self, folder: &std::path::Path) -> bool {
+        folder.ancestors().any(|p| self.0.contains(&crate::config::path_key(&p.to_string_lossy())))
+    }
+}
+
+fn trusted_paths(projects: &serde_json::Value) -> Option<TrustedPaths> {
+    Some(TrustedPaths(std::sync::Arc::new(
+        projects
+            .as_object()?
+            .iter()
+            .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
+            .map(|(k, _)| crate::config::path_key(k))
+            .collect(),
+    )))
+}
+
+/// Metadata sufficient to invalidate a launch profile without reading its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileStamp {
+    Missing,
+    Unreadable,
+    Present(crate::sessions::Stamp, bool),
+}
+
+pub fn profile_stamp(roots: &Roots, account: &Account) -> ProfileStamp {
+    match std::fs::File::open(claude_json(roots, account)) {
+        Ok(file) => stamp_profile(&file, account),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProfileStamp::Missing,
+        Err(_) => ProfileStamp::Unreadable,
+    }
+}
+
+fn stamp_profile(file: &std::fs::File, account: &Account) -> ProfileStamp {
+    match crate::sessions::Stamp::read_file(file) {
+        Some(stamp) => ProfileStamp::Present(stamp, account.cli_dir.join(".credentials.json").exists()),
+        None => ProfileStamp::Unreadable,
+    }
+}
+
+/// The login and folder trust from the same verified .claude.json version. Built on a worker.
+#[derive(Clone, Debug)]
+pub struct LaunchProfile {
+    pub stamp: ProfileStamp,
+    pub status: AccountStatus,
+    pub login: LiveUuid,
+    trust: TrustedPaths,
+}
+
+impl LaunchProfile {
+    pub fn trusts(&self, folder: &std::path::Path) -> bool {
+        self.trust.contains_folder(folder)
+    }
+}
+
+/// Reads one profile on a worker. Returns no data if the file changes during the read.
+pub fn read_launch_profile(roots: &Roots, account: &Account) -> Option<LaunchProfile> {
+    use std::io::{BufRead as _, Read as _};
+    #[derive(serde::Deserialize)]
+    struct Fields {
+        #[serde(rename = "oauthAccount", default)]
+        oauth: Option<serde_json::Value>,
+        #[serde(default)]
+        projects: serde_json::Value,
+    }
+    let mut status = desktop_status(account);
+    let Ok(file) = std::fs::File::open(claude_json(roots, account)) else {
+        let stamp = profile_stamp(roots, account);
+        if matches!(stamp, ProfileStamp::Present(..)) {
+            return None;
+        }
+        let login = if stamp == ProfileStamp::Missing { LiveUuid::Known(None) } else { LiveUuid::TooLarge };
+        return Some(LaunchProfile { stamp, status, login, trust: TrustedPaths::default() });
+    };
+    let stamp = stamp_profile(&file, account);
+    let mut reader = BufReader::new(file);
+    if reader.fill_buf().ok()?.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        reader.consume(3);
+    }
+    // Deserialize only login fields and project trust from the worker's file handle.
+    let fields = serde_json::from_reader::<_, Fields>(reader.by_ref()).ok();
+    if stamp_profile(reader.get_ref(), account) != stamp || profile_stamp(roots, account) != stamp {
+        return None;
+    }
+    let Some(fields) = fields else {
+        // Preserve the unverified fallback question for an unreadable, oversized profile.
+        let large = matches!(stamp, ProfileStamp::Present(file, _) if file.size() > CLAUDE_JSON_LIMIT as u64);
+        let login = if large || stamp == ProfileStamp::Unreadable { LiveUuid::TooLarge } else { LiveUuid::Known(None) };
+        return Some(LaunchProfile { stamp, status, login, trust: TrustedPaths::default() });
+    };
+    if let Some(oauth) = fields.oauth.filter(serde_json::Value::is_object)
+        && has_saved_login(roots, &account.cli_dir)
+    {
+        fill_status(&mut status, &oauth);
+    }
+    let login = LiveUuid::Known(status.account_uuid.clone());
+    Some(LaunchProfile { stamp, status, login, trust: trusted_paths(&fields.projects).unwrap_or_default() })
 }
 
 /// Whether the CLI folder has a saved login: `.credentials.json` in it, or on macOS, where Claude
@@ -63,159 +160,41 @@ fn assume_login(keychain: Result<bool, crate::keychain::ReadError>) -> bool {
     keychain.unwrap_or(true)
 }
 
-/// Cap for reading a changed `.claude.json` on the window thread (same limit as `cc_status`).
+/// Distinguishes a damaged large profile from ordinary signed-out or empty settings.
 const CLAUDE_JSON_LIMIT: usize = 4 * crate::APP_FILE_LIMIT;
 
 /// Result of checking an account's live `oauthAccount.accountUuid`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveUuid {
-    /// Verified from a matching cached `.claude.json` stamp or a fresh bounded read.
+    /// Verified from the recorded profile version.
     Known(Option<String>),
-    /// `.claude.json` changed since the last scan and exceeds the window thread's read cap.
+    /// A large or inaccessible profile could not be verified.
     TooLarge,
 }
 
-fn parse_oauth_object(bytes: &[u8]) -> Option<serde_json::Value> {
-    #[derive(serde::Deserialize)]
-    struct Root {
-        #[serde(rename = "oauthAccount", default)]
-        oauth: Option<serde_json::Value>,
-    }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let root: Root = serde_json::from_slice(bytes).ok()?;
-    root.oauth.filter(serde_json::Value::is_object)
-}
-
-fn parse_live_login(bytes: &[u8]) -> (bool, LiveUuid) {
-    #[derive(serde::Deserialize)]
-    struct Root {
-        #[serde(rename = "oauthAccount", default)]
-        oauth: Option<OAuth>,
-    }
-    #[derive(serde::Deserialize)]
-    struct OAuth {
-        #[serde(rename = "accountUuid", default)]
-        uuid: Option<serde_json::Value>,
-    }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let Some(oauth) = serde_json::from_slice::<Root>(bytes).ok().and_then(|root| root.oauth) else {
-        return (false, LiveUuid::Known(None));
-    };
-    let uuid = oauth.uuid.as_ref().and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
-    (true, LiveUuid::Known(uuid.map(str::to_owned)))
-}
-
-/// The account's CLI `oauthAccount.accountUuid`, when it has a saved login. Never opens
-/// `.credentials.json`; reads `.claude.json` up to [`CLAUDE_JSON_LIMIT`] and deserializes only
-/// `oauthAccount.accountUuid`, skipping all other fields.
+/// The account's CLI OAuth UUID, for standalone callers. The window uses stamped worker results.
 pub fn account_uuid(roots: &Roots, account: &Account) -> Option<String> {
-    match live_account_uuid(roots, account, None, None) {
-        LiveUuid::Known(uuid) => uuid,
-        LiveUuid::TooLarge => None,
-    }
+    read_launch_profile(roots, account)?.status.account_uuid
 }
 
-/// Checks an account's live `oauthAccount.accountUuid`. When `.claude.json` still matches
-/// `cached_stamp` (from the background scan), returns `cached_uuid` without reading the file —
-/// keeping the read off the window thread in the usual case and supporting files over the cap.
-/// Re-reads up to [`CLAUDE_JSON_LIMIT`] only when the stamp changed, returning
-/// [`LiveUuid::TooLarge`] if the changed file exceeds the cap. Never opens `.credentials.json`.
-pub fn live_account_uuid(
-    roots: &Roots,
-    account: &Account,
-    cached_stamp: Option<crate::sessions::Stamp>,
-    cached_uuid: Option<&str>,
-) -> LiveUuid {
-    live_account_uuid_with_limit(roots, account, cached_stamp, cached_uuid, CLAUDE_JSON_LIMIT)
+/// Status for standalone callers. The window reads it on the background scan.
+pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
+    read_launch_profile(roots, account).map_or_else(|| desktop_status(account), |profile| profile.status)
 }
-
-fn live_account_uuid_with_limit(
-    roots: &Roots,
-    account: &Account,
-    cached_stamp: Option<crate::sessions::Stamp>,
-    cached_uuid: Option<&str>,
-    limit: usize,
-) -> LiveUuid {
-    live_login_with_limit(roots, account, cached_stamp, (false, cached_uuid), limit).1
-}
-
-pub(crate) fn live_login(
-    roots: &Roots,
-    account: &Account,
-    cached: Option<(crate::sessions::Stamp, &AccountStatus)>,
-) -> (bool, LiveUuid) {
-    let status = cached.map(|(_, s)| (s.cli_logged_in, s.account_uuid.as_deref())).unwrap_or_default();
-    live_login_with_limit(roots, account, cached.map(|(stamp, _)| stamp), status, CLAUDE_JSON_LIMIT)
-}
-
-fn live_login_with_limit(
-    roots: &Roots,
-    account: &Account,
-    cached_stamp: Option<crate::sessions::Stamp>,
-    (cached_login, cached_uuid): (bool, Option<&str>),
-    limit: usize,
-) -> (bool, LiveUuid) {
-    let no_login = (false, LiveUuid::Known(None));
-    if !has_saved_login(roots, &account.cli_dir) {
-        return no_login;
-    }
-    let path = claude_json(roots, account);
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return no_login;
-    };
-    let stamp = crate::sessions::Stamp::read_file(&file);
-    if let (Some(now), Some(prev)) = (stamp, cached_stamp)
-        && now == prev
-    {
-        return (cached_login, LiveUuid::Known(cached_uuid.map(str::to_owned)));
-    }
-    if stamp.is_some_and(|s| s.size() > limit as u64) {
-        return (false, LiveUuid::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    let max = (limit as u64).saturating_add(1);
-    if std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, max), &mut bytes).is_err() {
-        return no_login;
-    }
-    if bytes.len() > limit {
-        return (false, LiveUuid::TooLarge);
-    }
-    parse_live_login(&bytes)
-}
-
-/// What the files say about the account's login, together with the verified `.claude.json` stamp
-/// read on the same handle (for caching [`live_account_uuid`] across scans). Never fails and
-/// never opens `.credentials.json`; only asks whether it exists.
-pub fn status_with_stamp(roots: &Roots, account: &Account) -> (AccountStatus, Option<crate::sessions::Stamp>) {
+fn desktop_status(account: &Account) -> AccountStatus {
     let desktop = &account.desktop_dir;
     let desktop_used = desktop.join("claude-code-sessions").is_dir() || desktop.join("Local State").is_file();
-    let mut status = AccountStatus { desktop_used, ..AccountStatus::default() };
-    if !has_saved_login(roots, &account.cli_dir) {
-        return (status, None);
-    }
-    let Ok(mut file) = std::fs::File::open(claude_json(roots, account)) else { return (status, None) };
-    let before = crate::sessions::Stamp::read_file(&file);
-    let mut bytes = Vec::new();
-    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
-        return (status, None);
-    }
-    let after = crate::sessions::Stamp::read_file(&file);
-    let stamp = before.filter(|b| after == Some(*b));
-    let Some(oauth) = parse_oauth_object(&bytes) else { return (status, stamp) };
-    let field = |k: &str| str_field(&oauth, k).map(str::to_string);
+    AccountStatus { desktop_used, ..AccountStatus::default() }
+}
+
+fn fill_status(status: &mut AccountStatus, oauth: &serde_json::Value) {
+    let field = |k: &str| str_field(oauth, k).map(str::to_string);
     status.cli_logged_in = true;
     status.account_uuid = field("accountUuid");
     status.email = field("emailAddress");
     status.display_name = field("displayName");
     status.organization = field("organizationName");
     status.plan = field("planDisplayName");
-    (status, stamp)
-}
-
-/// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
-/// Never opens `.credentials.json`; only asks whether it exists.
-pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
-    status_with_stamp(roots, account).0
 }
 
 /// The longest a slug is before a number is appended, well inside what the settings file accepts.
@@ -547,27 +526,19 @@ mod tests {
         assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-1"));
         put(&roots.home.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"u-2"}}"#);
         assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-2"));
-        // UTF-8 BOM and unrelated large keys are skipped; oversized changed files past the cap return TooLarge.
+        // The worker handles a UTF-8 BOM and skips unrelated keys.
         let with_bom =
             format!("\u{feff}{{\"extra\":\"{}\",\"oauthAccount\":{{\"accountUuid\":\"u-3\"}}}}", "x".repeat(4096));
         put(&roots.home.join(".claude.json"), &with_bom);
         assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-3"));
-        let (st, stamp) = status_with_stamp(&roots, &main);
-        assert_eq!(st.account_uuid.as_deref(), Some("u-3"));
-        assert!(stamp.is_some());
-        // Unchanged stamp returns the cached uuid without re-reading even when the file exceeds the cap.
-        assert_eq!(
-            live_account_uuid_with_limit(&roots, &main, stamp, st.account_uuid.as_deref(), 1024),
-            LiveUuid::Known(Some("u-3".into()))
-        );
-        // Once the file changes and exceeds the cap, live check reports TooLarge rather than silently returning None.
+        let profile = read_launch_profile(&roots, &main).unwrap();
+        assert_eq!(profile.login, LiveUuid::Known(Some("u-3".into())));
+        assert_eq!(profile.stamp, profile_stamp(&roots, &main));
         let bigger =
             format!("\u{feff}{{\"extra\":\"{}\",\"oauthAccount\":{{\"accountUuid\":\"u-4\"}}}}", "y".repeat(5000));
         put(&roots.home.join(".claude.json"), &bigger);
-        assert_eq!(
-            live_account_uuid_with_limit(&roots, &main, stamp, st.account_uuid.as_deref(), 1024),
-            LiveUuid::TooLarge
-        );
+        assert_ne!(profile.stamp, profile_stamp(&roots, &main));
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-4"));
         std::fs::remove_file(main.cli_dir.join(".credentials.json")).unwrap();
         assert_eq!(account_uuid(&roots, &main), None, "signed out");
     }

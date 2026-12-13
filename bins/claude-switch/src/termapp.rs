@@ -242,7 +242,7 @@ impl AppState {
         approval: Option<crate::resume_tabs::ResumeApproval>,
     ) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
-        let approval = approval.or_else(|| {
+        let mut approval = approval.or_else(|| {
             account
                 .filter(|_| !signing_in)
                 .map(|account| self.resume_approval(session.unwrap_or_default(), account, None))
@@ -254,7 +254,13 @@ impl AppState {
             (Some(pane), None) => pane.launched_new(),
             (None, _) => {}
         }
+        if let Some(approval) = &approval {
+            self.check_resume_approval(approval).map_err(io::Error::other)?;
+        }
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
+        if let Some(approval) = &mut approval {
+            approval.copy_started();
+        }
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;
             tab.auto.hooks = hooks;

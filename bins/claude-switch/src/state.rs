@@ -222,7 +222,7 @@ pub struct AppState {
     pub statuses: HashMap<String, AccountStatus>,
     /// Verified `.claude.json` stamp per account from the last background scan, so live identity
     /// checks only re-read `.claude.json` when its stamp changed.
-    pub status_stamps: HashMap<String, claude_switch_core::sessions::Stamp>,
+    pub(crate) launch_profiles: crate::launch_profiles::Profiles,
     pub usage: crate::usage::Usage,
     pub usage_warnings: crate::usage_warnings::Warnings,
     pub notifications: crate::attention::Notifications,
@@ -423,7 +423,7 @@ impl AppState {
             by_id: HashMap::new(),
             running: Vec::new(),
             statuses: HashMap::new(),
-            status_stamps: HashMap::new(),
+            launch_profiles: Default::default(),
             usage,
             usage_warnings,
             notifications: Default::default(),
@@ -702,8 +702,9 @@ impl AppState {
         self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();
-        self.status_stamps = scan.status_stamps;
+        self.install_launch_profiles(scan.launch_profiles);
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.follow_started_owners();
         self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
         if !self.scanned && self.source.is_demo() {
             crate::demo::seed_marks(&mut self.marks, &self.sessions);

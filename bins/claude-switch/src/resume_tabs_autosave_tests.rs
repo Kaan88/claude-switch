@@ -63,6 +63,7 @@ fn row(id: &str) -> Entry {
         expected_owner: None,
         approval: None,
         chosen_folder: None,
+        folder_default: None,
     }
 }
 
@@ -273,6 +274,7 @@ fn startup_restore_checks_the_saved_owner_again_after_private_version_verificati
     std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
     std::thread::spawn(finish).join().unwrap();
     assert!(app.cc_after_event(Instant::now()));
+    app.settle_profile_jobs(Instant::now());
     assert!(app.restore.pending.is_empty() && app.restore.pause.is_none() && !app.restore.started);
     assert!(app.tabs.is_empty());
     assert!(app.toasts.find(|t| t.contains("Work") && t.contains("no longer signed in")).is_some());
@@ -355,13 +357,16 @@ fn the_waiting_owner_gate_uses_a_matching_large_profile_cache_and_caps_a_changed
         let (mut app, login) = crate::testing::owner_session(&scratch, A);
         app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
         let tab = restore_waiting_json_tab(&mut app, None);
-        let large = std::fs::OpenOptions::new().write(true).open(&login).unwrap();
-        large.set_len(33 * 1024 * 1024).unwrap();
-        drop(large);
         if !changed {
-            let stamp = claude_switch_core::sessions::Stamp::read_file(&std::fs::File::open(&login).unwrap()).unwrap();
-            app.status_stamps.insert("work".into(), stamp);
+            use std::io::Read as _;
+            let mut large = std::fs::OpenOptions::new().append(true).open(&login).unwrap();
+            std::io::copy(&mut std::io::repeat(b' ').take(33 * 1024 * 1024), &mut large).unwrap();
+        } else {
+            std::fs::OpenOptions::new().write(true).open(&login).unwrap().set_len(33 * 1024 * 1024).unwrap();
         }
+        assert!(!app.start_stream_tab(tab, Instant::now()), "a stamp miss waits for a worker");
+        assert!(app.streams.spawned.is_none());
+        app.settle_profile_jobs(Instant::now());
         assert_eq!(app.start_stream_tab(tab, Instant::now()), !changed);
         assert_eq!(app.streams.spawned.is_some(), !changed);
         if changed {
@@ -379,7 +384,9 @@ fn a_chosen_replacement_is_restored_before_the_waiting_child_starts() {
     let chosen = scratch.join("replacement");
     std::fs::create_dir(&chosen).unwrap();
     before.config.embedded_terminal = true;
-    before.open_json_now(Instant::now(), A, "work");
+    before.win_file.chat_default = true;
+    before.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    before.open_now(Instant::now(), A, "work", App::Cli, false, false);
     let Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::FolderGone(then), .. }) =
         before.dialog.take()
     else {
@@ -403,9 +410,130 @@ fn a_chosen_replacement_is_restored_before_the_waiting_child_starts() {
     }
     assert_eq!(after.tabs.shown().unwrap().cwd.as_deref(), Some(chosen.as_path()));
     assert!(after.marks.folder(A).is_none());
+    let key = claude_switch_core::sessions::folder_key(&chosen);
+    assert!(after.marks.folder_default_parts(&key).is_none());
     assert!(after.drain_stream_tabs(now));
     assert!(after.streams.spawned.is_some());
     assert_eq!(after.marks.folder(A), chosen.to_str());
+    assert_eq!(after.marks.folder_default_parts(&key), Some((Some("work"), App::Cli)));
+}
+
+#[test]
+fn a_copy_can_use_a_valid_profile_over_the_old_window_read_limit() {
+    use std::io::Read as _;
+
+    let scratch = crate::testing::Scratch::created("cs-copy-large-profile");
+    let (mut app, login) = crate::testing::owner_session(&scratch, A);
+    let cwd = app.sessions[app.by_id[A]].cwd.clone();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+
+    let mut profile = std::fs::OpenOptions::new().append(true).open(&login).unwrap();
+    std::io::copy(&mut std::io::repeat(b' ').take(33 * 1024 * 1024), &mut profile).unwrap();
+    drop(profile);
+    let now = Instant::now();
+    app.open_copy(now, A);
+    assert!(app.streams.spawned.is_none() && app.launch_profiles.busy());
+    app.settle_profile_jobs(now);
+    if matches!(app.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::Copy { .. }, .. })) {
+        crate::dialogs::click(&mut app, now, crate::dialogs::OK, 0.0);
+    }
+    let spawn = app.streams.spawned.as_ref().expect("the stamped login permits the fork");
+    assert!(spawn.args.windows(2).any(|pair| pair[0] == "--resume" && pair[1] == A));
+    assert!(spawn.args.iter().any(|arg| arg == "--fork-session"));
+}
+
+#[test]
+fn accepting_a_fallback_copy_rechecks_the_source_and_login_from_the_question() {
+    use crate::dialogs::{self, Dialog, Pending};
+
+    for change_login in [true, false] {
+        let scratch = crate::testing::Scratch::created("cs-fallback-copy-approval");
+        let (mut app, login) = crate::testing::owner_session(&scratch, A);
+        let cwd = app.sessions[app.by_id[A]].cwd.clone();
+        app.remember_folder_open(&cwd, "work", App::Cli);
+        app.config.embedded_terminal = true;
+        app.win_file.chat_default = true;
+        app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+        app.config.chat.trust(&cwd);
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        app.sessions[app.by_id[A]].owner_uuid = Some("u-source".into());
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        let profile = claude_switch_core::accounts::claude_json(app.source.roots().unwrap(), main);
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::File::create(profile).unwrap().set_len(33 * 1024 * 1024).unwrap();
+
+        let now = Instant::now();
+        app.open_copy(now, A);
+        app.settle_profile_jobs(now);
+        let Some(Dialog::Confirm { then: Pending::Copy { approval: Some(approval), .. }, .. }) = &app.dialog else {
+            panic!("expected the fallback copy confirmation");
+        };
+        assert_eq!(approval.transcript_owner.as_deref(), Some("u-source"));
+        assert_eq!(approval.login, claude_switch_core::accounts::LiveUuid::Known(Some("u-work".into())));
+        if change_login {
+            std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other-login"}}"#).unwrap();
+        } else {
+            app.sessions[app.by_id[A]].owner_uuid = Some("u-other-owner".into());
+        }
+        dialogs::click(&mut app, now, dialogs::OK, 0.0);
+        app.settle_profile_jobs(now);
+        assert!(app.streams.spawned.is_none() && app.tabs.is_empty());
+        let message = app.info.as_ref().unwrap().message();
+        assert!(message.contains(if change_login { "approved login" } else { "owner changed" }), "{message}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_fork_waiting_for_verification_rechecks_the_source_transcript_owner() {
+    use crate::cc_update::own;
+    use std::io::Write as _;
+
+    let scratch = crate::testing::Scratch::created("cs-copy-source-after-probe");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    let cwd = app.sessions[app.by_id[A]].cwd.clone();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    let own = own::Own::at(app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
+    let finish = own::hold_version_probe_for_test(&program);
+    app.config.updates.claude_code = false;
+    app.config.updates.own_copy = true;
+    app.cc_follow_own();
+
+    let now = Instant::now();
+    app.copy_now_then(now, A, "work", false, true, true);
+    let tab = app.tabs.shown().unwrap();
+    assert!(tab.waiting_to_resume() && tab.term.program.is_none());
+    assert!(!app.drain_stream_tabs(now), "verification still holds the fork");
+
+    let path = app.sessions[app.by_id[A]].file.clone();
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        r#"{{"type":"session-owner","accountUuid":"u-new-source-owner"}}"#
+    )
+    .unwrap();
+    let files =
+        [(A.into(), (path, app.grouping.transcript_stamps[A], app.grouping.transcript_tails.get(A).copied()))].into();
+    let activity = app.source.activity(&app.config, files, [A.into()].into(), false);
+    assert!(app.apply_activity(activity));
+    assert_eq!(app.indexed_owner(A), Some("u-new-source-owner"));
+
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    std::thread::spawn(finish).join().unwrap();
+    app.drain_stream_tabs(Instant::now());
+    assert!(app.streams.spawned.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
+    own::follow(None, false);
 }
 
 #[test]
@@ -429,6 +557,7 @@ fn automatic_restore_reasks_a_cancelled_fallback_confirmation() {
     before.select(A);
     let now = Instant::now();
     before.command(now, crate::actions::OPEN_LAST, None);
+    before.settle_profile_jobs(now);
     assert!(matches!(before.dialog, Some(Dialog::Confirm { then: Pending::OpenFallback { .. }, .. })));
     dialogs::click(&mut before, now, dialogs::CANCEL, 0.0);
     assert!(before.tabs.get(tab).unwrap().resume_withdrawn);
@@ -474,6 +603,8 @@ fn plain_open_binds_a_legacy_waiting_tab_before_trust_can_start_it() {
 
     std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
     dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    app.settle_profile_jobs(now);
+    app.drain_stream_tabs(now);
     assert!(app.streams.spawned.is_none());
     assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));
 }
@@ -494,6 +625,12 @@ fn the_resume_gate_refuses_a_changed_owner_when_shown_focused_or_retried() {
             _ => assert!(!app.start_stream_tab(tab, now)),
         }
         app.drain_stream_tabs(now);
+        app.settle_profile_jobs(now);
+        if route == "retry" {
+            assert!(!app.start_stream_tab(tab, now));
+        } else {
+            app.drain_stream_tabs(now);
+        }
         assert!(app.streams.spawned.is_none(), "{route}");
         if route == "open" {
             assert!(matches!(
@@ -560,6 +697,7 @@ fn an_unverified_owner_cannot_start_a_waiting_fallback_without_its_exact_approva
     app.select(A);
     let now = Instant::now();
     app.command(now, crate::actions::OPEN_LAST, None);
+    app.settle_profile_jobs(now);
     assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::OpenFallback { .. }, .. })));
     assert_ne!(app.tabs.active, Some(tab));
     dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
@@ -570,6 +708,7 @@ fn an_unverified_owner_cannot_start_a_waiting_fallback_without_its_exact_approva
     app.command(now, crate::actions::OPEN_LAST, None);
     std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-replacement"}}"#).unwrap();
     dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    app.settle_profile_jobs(now);
     app.drain_stream_tabs(now);
     assert!(app.streams.spawned.is_none(), "approval cannot carry over to a different login");
 
@@ -741,10 +880,13 @@ fn a_json_restore_checks_its_owner_only_when_the_version_probe_finishes() {
     std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
     for _ in 0..3 {
         assert!(!app.drain_stream_tabs(Instant::now()));
+        assert!(!app.launch_profiles.busy(), "verification holds the login check");
         assert!(app.info.is_none(), "a drain must not check the changed login while verification is pending");
     }
 
     std::thread::spawn(finish).join().unwrap();
+    assert!(!app.drain_stream_tabs(Instant::now()));
+    app.settle_profile_jobs(Instant::now());
     assert!(app.drain_stream_tabs(Instant::now()));
     assert!(app.tabs.get(tab).unwrap().term.program.is_none());
     assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));

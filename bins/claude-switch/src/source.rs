@@ -30,7 +30,7 @@ pub struct Scan {
     pub sessions: Vec<Session>,
     pub running: Vec<Running>,
     pub statuses: Vec<(String, AccountStatus)>,
-    pub status_stamps: HashMap<String, Stamp>,
+    pub launch_profiles: Vec<(PathBuf, accounts::LaunchProfile)>,
     pub projects: HashMap<String, Project>,
     pub transcript_stamps: HashMap<String, Stamp>,
     pub transcript_tails: HashMap<String, TailCheck>,
@@ -121,12 +121,11 @@ impl Source {
                     .filter_map(|s| Some((s.id.clone(), cache.transcript_tail_check(&s.file)?)))
                     .collect();
                 let mut statuses = Vec::with_capacity(c.accounts.len());
-                let mut status_stamps = HashMap::new();
+                let mut launch_profiles = Vec::new();
                 for a in &c.accounts {
-                    let (status, stamp) = accounts::status_with_stamp(roots, a);
-                    statuses.push((a.slug.clone(), status));
-                    if let Some(stamp) = stamp {
-                        status_stamps.insert(a.slug.clone(), stamp);
+                    if let Some(profile) = accounts::read_launch_profile(roots, a) {
+                        statuses.push((a.slug.clone(), profile.status.clone()));
+                        launch_profiles.push((accounts::claude_json(roots, a), profile));
                     }
                 }
                 Scan {
@@ -138,7 +137,7 @@ impl Source {
                     transcript_tails,
                     running: running::scan(roots, c),
                     statuses,
-                    status_stamps,
+                    launch_profiles,
                     hidden_duplicates,
                     ..Scan::default()
                 }
@@ -203,21 +202,6 @@ impl Source {
         }
     }
 
-    /// Checks the account's live CLI `oauthAccount.accountUuid` using the cached `.claude.json`
-    /// stamp from the last scan (re-reading only if the stamp changed, capped at 32 MiB, never
-    /// opening `.credentials.json`).
-    pub fn live_account_uuid(
-        &self,
-        a: &Account,
-        cached_stamp: Option<Stamp>,
-        cached_uuid: Option<&str>,
-    ) -> accounts::LiveUuid {
-        match self {
-            Source::Real(roots) => accounts::live_account_uuid(roots, a, cached_stamp, cached_uuid),
-            Source::Demo => accounts::LiveUuid::Known(None),
-        }
-    }
-
     pub fn carry_warning(&self, c: &Config, s: &Session, account: &str) -> Option<String> {
         match self {
             Source::Real(roots) => launch::carry_warning(roots, c, s, account),
@@ -242,37 +226,32 @@ impl Source {
         }
     }
 
-    pub fn check_resume_owner(
-        &self,
-        account: &Account,
-        expected_owner: Option<&str>,
-        cached: Option<(Stamp, &AccountStatus)>,
-    ) -> Result<(), Refusal> {
-        match self {
-            Source::Real(roots) => launch::check_cli_login_cached(roots, account, expected_owner, cached),
-            Source::Demo => Ok(()),
-        }
-    }
-
-    pub fn fork_for_owner(
+    pub fn fork_checked(
         &self,
         c: &Config,
         s: &Session,
         account: &str,
         new_id: &str,
-        expected_owner: Option<&str>,
+        check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
     ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::fork_for_owner(roots, c, s, account, new_id, expected_owner),
+            Source::Real(roots) => launch::fork_checked(roots, c, s, account, new_id, check_login),
             Source::Demo => Ok(demo::fork(s, account)),
         }
     }
 
     /// What resumes a branch of `s` under `new_id` once its transcript copy is written
     /// (`claude_switch_core::branch`; the demo has no transcripts to copy).
-    pub fn branch(&self, c: &Config, s: &Session, account: &str, new_id: &str) -> Result<Launch, Refusal> {
+    pub fn branch_checked(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        new_id: &str,
+        check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::branch(roots, c, s, account, new_id),
+            Source::Real(roots) => launch::branch_checked(roots, c, s, account, new_id, check_login),
             Source::Demo => Ok(demo::branch(new_id, account)),
         }
     }

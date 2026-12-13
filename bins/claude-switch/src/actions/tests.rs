@@ -142,8 +142,15 @@ fn a_desktop_session_opened_in_the_cli_asks_first_and_a_cli_one_does_not() {
     // Enter chooses the primary button: Cancel for closing, Continue for opening.
     assert!(!Pending::Quit.ok_is_primary() && !Pending::CloseTab(1).ok_is_primary());
     assert!(
-        Pending::Copy { id: cli.clone(), account: "main".into(), delete: false, automatic: false, folder: None }
-            .ok_is_primary()
+        Pending::Copy {
+            id: cli.clone(),
+            account: "main".into(),
+            delete: false,
+            automatic: false,
+            folder: None,
+            approval: None
+        }
+        .ok_is_primary()
     );
 }
 
@@ -369,6 +376,7 @@ fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
         delete: false,
         automatic: false,
         folder: None,
+        approval: None,
     };
     let mut session = original.clone();
     assert!(app.folder_gone(&mut session, then()).is_none(), "asks first");
@@ -467,6 +475,7 @@ fn switching_a_waiting_resume_keeps_the_chosen_folder_and_checks_the_owner() {
     app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
 
     std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    app.refresh_launch_profiles_for_test();
     crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
     assert!(!app.wake_tab(tab, now), "a terminal wake must refuse the changed login too");
     assert!(app.tabs.get(tab).unwrap().term.pty.is_none());
@@ -474,6 +483,7 @@ fn switching_a_waiting_resume_keeps_the_chosen_folder_and_checks_the_owner() {
     assert_eq!(app.sessions[app.by_id[ID]].cwd, old);
 
     std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
+    app.refresh_launch_profiles_for_test();
     crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
     assert!(app.wake_tab(tab, now));
     assert!(app.tabs.get(tab).unwrap().term.pty.is_some());

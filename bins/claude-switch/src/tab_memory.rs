@@ -362,12 +362,7 @@ impl AppState {
         } else {
             tab.resume_approval.as_ref().filter(|a| a.account == account).map(|a| {
                 let mut approval = a.clone();
-                if approval.session != session {
-                    // A new conversation in the same live process keeps the login it started with.
-                    approval.session.clone_from(&session);
-                    approval.transcript_owner = self.indexed_owner(&session).map(str::to_owned);
-                    approval.fallback_for = None;
-                }
+                approval.follow_running_session(&session, self.indexed_owner(&session));
                 approval
             })
         };
@@ -573,6 +568,13 @@ impl AppState {
     /// asleep with its pane and draft, and is tried again while the tab is wanted; only a refusal
     /// that is not about the old process still ending is reported, once.
     pub(crate) fn wake_tab(&mut self, id: u64, now: Instant) -> bool {
+        let Some(account) = self.tabs.get(id).and_then(|tab| tab.memory.asleep()).map(|asleep| asleep.account.clone())
+        else {
+            return false;
+        };
+        if !self.profiles_ready(Some(&account)) {
+            return false;
+        }
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let Some(asleep) = tab.memory.asleep.as_mut() else { return false };
         // Noted before the launch: nothing it calls can start a second one meanwhile.

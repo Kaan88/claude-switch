@@ -421,6 +421,7 @@ impl AppState {
             return;
         }
         use crate::keytrace::time;
+        time("take_launch_profiles", || self.take_launch_profiles(cx.now()));
         time("restore", || self.restore_tabs_if_always(cx.now()));
         // A New session asked for during Claude Code's update check, once nothing is over the window.
         self.cc_after_event(cx.now());
@@ -507,6 +508,7 @@ impl AppState {
                 use crate::keytrace::time;
                 let changed = time("take_switch_update", || self.take_switch_update(cx.now()))
                     | time("take_jobs", || self.take_jobs())
+                    | time("take_launch_profiles", || self.take_launch_profiles(cx.now()))
                     | time("take_workers", || self.take_workers())
                     | time("take_usage_jobs", || self.take_usage_jobs(cx.now()))
                     | time("take_desktop_job", || self.take_desktop_job(cx.now()))

@@ -287,19 +287,20 @@ fn desktop_resume(account: &Account, id: &str, folder: &str) -> Result<Launch, R
 
 /// Checks the current CLI login and, when specified, that it matches the expected owner UUID.
 pub fn check_cli_login(roots: &Roots, account: &Account, expected_owner: Option<&str>) -> Result<(), Refusal> {
-    check_cli_login_cached(roots, account, expected_owner, None)
+    let profile = crate::accounts::read_launch_profile(roots, account)
+        .ok_or_else(|| Refusal::Invalid(format!("{}'s profile changed. Refresh and try again.", account.name)))?;
+    check_cli_status(account, expected_owner, profile.status.cli_logged_in, &profile.login)
 }
 
-/// Checks a CLI login with a matching background status, or a bounded fresh read.
-pub fn check_cli_login_cached(
-    roots: &Roots,
+/// Validates login data collected on a worker and checked against the current profile stamp.
+pub fn check_cli_status(
     account: &Account,
     expected_owner: Option<&str>,
-    cached: Option<(crate::sessions::Stamp, &crate::AccountStatus)>,
+    logged_in: bool,
+    live: &crate::accounts::LiveUuid,
 ) -> Result<(), Refusal> {
     use crate::accounts::LiveUuid;
-    let (logged_in, live) = crate::accounts::live_login(roots, account, cached);
-    if live == LiveUuid::TooLarge {
+    if *live == LiveUuid::TooLarge {
         return Err(Refusal::Invalid(format!(
             "Could not verify the login for {}. Refresh and try again.",
             account.name
@@ -309,7 +310,7 @@ pub fn check_cli_login_cached(
         return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
     }
     if let Some(expected) = expected_owner
-        && !matches!(live, LiveUuid::Known(Some(ref uuid)) if uuid == expected)
+        && !matches!(live, LiveUuid::Known(Some(uuid)) if uuid == expected)
     {
         return Err(Refusal::Invalid(format!(
             "\"{}\" is no longer signed in as the account that owns this session. Refresh and try again.",
@@ -338,13 +339,25 @@ pub fn fork_for_owner(
     new_id: &str,
     expected_owner: Option<&str>,
 ) -> Result<Launch, Refusal> {
+    fork_checked(roots, config, session, account, new_id, |account| check_cli_login(roots, account, expected_owner))
+}
+
+/// Prepares a copy after validating the caller's stamped login, as for a resume.
+pub fn fork_checked(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     validate_session_id(new_id)?;
     if session.id.eq_ignore_ascii_case(new_id) {
         return Err(Refusal::Invalid("A copy requires a different session ID.".into()));
     }
     let account = find_account(config, account)?;
-    check_cli_login(roots, account, expected_owner)?;
+    check_login(account)?;
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
@@ -371,15 +384,25 @@ pub fn branch(
     account: &str,
     new_id: &str,
 ) -> Result<Launch, Refusal> {
+    branch_checked(roots, config, session, account, new_id, |account| check_cli_login(roots, account, None))
+}
+
+/// Prepares a branch after validating the caller's stamped CLI login.
+pub fn branch_checked(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     validate_session_id(new_id)?;
     if session.id.eq_ignore_ascii_case(new_id) {
         return Err(Refusal::Invalid("A branch requires a different session ID.".into()));
     }
     let account = find_account(config, account)?;
-    if !crate::accounts::status(roots, account).cli_logged_in {
-        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
-    }
+    check_login(account)?;
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };

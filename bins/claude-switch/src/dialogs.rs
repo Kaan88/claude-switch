@@ -102,6 +102,7 @@ pub enum Pending {
         automatic: bool,
         /// Replacement folder chosen when the session's folder was gone, discarded on cancel.
         folder: Option<Option<std::path::PathBuf>>,
+        approval: Option<crate::resume_tabs::ResumeApproval>,
     },
     /// Delete a session (to the Recycle Bin).
     Delete {
@@ -827,9 +828,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             }
             (OK, Pending::ApproveWaitingResume { tab, approval }) => st.approve_waiting_resume(now, tab, approval),
             (OK, then @ Pending::OpenJson { .. }) => st.run_folder_pending(now, then),
-            (OK, Pending::Copy { id, account, delete, automatic, folder }) => {
-                st.resume_deferred_copy(now, &id, &account, delete, automatic, folder)
-            }
+            (OK, then @ Pending::Copy { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),

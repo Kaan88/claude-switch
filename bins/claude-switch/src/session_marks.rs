@@ -134,6 +134,7 @@ impl AppState {
             }
         }
         if updated {
+            self.follow_started_owners();
             self.all_groups = group_by_folder(&self.sessions);
             if selected_updated && let Some(id) = self.selected.clone() {
                 self.load_details(&id, true);
