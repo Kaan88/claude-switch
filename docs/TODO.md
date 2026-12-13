@@ -174,14 +174,18 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   clipboard), `rewind-task`'s task files, and every script against the real recordings; the
   installed version stays at 2.1.340 until a live `cli-compat` run of the newest version passes.
   The owner's go-ahead came on 2026-12-13: that run, against this branch, read 222 of 227 states
-  and 35 of 37 scripts, all 96 JSON-mode names. `blocked` stopped at `wait Enter to approve`
-  (as since 2.1.341; 5 of 5 on 2.1.340): its recording (the owner sent `blocked/aborted.txt`)
-  shows Haiku declining the call itself, quoting the auto-mode rule it now sees, so nothing was
-  blocked and `/permissions` opened on Allow. The prompt now says the refusal is what is checked,
+  and 35 of 37 scripts, all 96 JSON-mode names. `blocked` stopped at `wait Enter to approve` in
+  both 2.1.341 and 2.1.346, but for different reasons: in 2.1.341 auto mode did block the call and
+  `/permissions` opened on Recently blocked (its `aborted.ansi` is now fixture
+  `cc341_blocked_list.ansi`, read as `list` by Switch), and only the old case-sensitive wait timed
+  out against the lower-case `enter to approve`; in 2.1.346 (with case-insensitive waits) Haiku
+  declined the call itself, quoting the auto-mode rule it saw, so nothing was blocked and
+  `/permissions` opened on Allow. The prompt now says the refusal is what is checked,
   and the rule in `block-probe.json` says the call is expected. `agents-below/agents_later` read
   as working twice (it passed on a retry on 2026-12-11): Haiku ended the agents' two hundred
   numbers before the second snapshot, so they count to five hundred now. Not checked: either
-  change, until the next live run.
+  script change, and raising the checked Claude Code version past 2.1.340 still needs a live
+  `cli-compat` run passing whole.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project

@@ -438,6 +438,10 @@ form) and `<run>\two\log.txt` (the timeline). Three things can be behind it:
 - Chat reads the screen correctly and only the expectation is out of date (a choice was reworded,
   a panel has another row): change `expect/<script>.expect`.
 
+Fixtures and offline checks (`CS_COMPAT_RECORDINGS=… cargo test … cli_compat`) only prove the
+readers against saved screens: raising the checked Claude Code version (`claude-code-ok.txt`)
+needs a live `cli-compat` run that passes whole against the real CLI, including any changed script.
+
 `recording: expected "a snapshot", got "no recording"` means the script ended before that
 snapshot: a `wait` ran out (`aborted.txt` is the screen at that moment, and the report names the
 wait), usually because the screen before it already went wrong. A script stops there on purpose:

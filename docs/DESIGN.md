@@ -5039,7 +5039,9 @@ was recorded by `recorder compat` (script `queued`): the text pasted after it fo
 a space. That script now waits for two different pictures' markers in order, then the caption;
 the two-picture version still needs a live recording.
 
-The fixtures prove the readers against the version they were recorded from. For each new Claude
+The fixtures prove the readers against the version they were recorded from; offline fixture checks
+alone never raise the checked Claude Code version (`claude-code-ok.txt`), which needs a passing
+live `cli-compat` run against the real CLI. For each new Claude
 Code version `recorder compat` records these states again from the installed CLI and the readers
 are asked what each screen is (`screens/compat.rs`, the expectations in
 `tools/screen-recorder/expect`): by hand with `tools/cli-compat.ps1`, and daily in

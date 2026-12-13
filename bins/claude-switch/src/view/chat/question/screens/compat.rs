@@ -1002,6 +1002,12 @@ const RECORDED_336: [(&str, &str, &str); 10] = [
     ("symlink-write", "declined", include_str!("../fixtures/symlink_declined.ansi")),
 ];
 
+/// CI recording of Claude Code 2.1.341's `/permissions` › Recently blocked list (`blocked/aborted.ansi`):
+/// auto mode blocked the call and the list opened with lower-case hints (`enter to approve · esc to
+/// close`), stopping only on the recorder's old case-sensitive wait.
+const RECORDED_341: [(&str, &str, &str); 1] =
+    [("blocked", "list", include_str!("../fixtures/cc341_blocked_list.ansi"))];
+
 /// Snapshots of Claude Code 2.1.346 (2026-12-12, Linux, the recorder's own scripts), each with its
 /// script and state. From 2.1.341 on Claude Code writes its footers' hints in lower case ("tab to
 /// amend · esc to cancel", "enter to continue · esc to cancel", "tab to toggle") and adds "Yes, and
@@ -1023,7 +1029,7 @@ const RECORDED_346: [(&str, &str, &str); 9] = [
 #[test]
 fn the_recorded_fixtures_read_as_their_scripts_expect() {
     let dir = crate::testing::unique("cs-compat-recorded");
-    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_346) {
+    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_341).chain(RECORDED_346) {
         let folder = dir.join(script);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(format!("{state}.ansi")), text).unwrap();

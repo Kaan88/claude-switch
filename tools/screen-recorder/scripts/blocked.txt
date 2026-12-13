@@ -1,8 +1,9 @@
 # A call auto mode blocks (one added rule, --settings) and the list of blocked calls /permissions
 # opens on: its one call marked to be approved and unmarked again, so Esc only closes.
-# Two model requests, and auto mode's own checks. The model sees the rule too: since Claude Code
-# 2.1.341 a model that is not told the refusal is the point declines the call itself, nothing is
-# blocked, and /permissions opens on Allow.
+# Two model requests, and auto mode's own checks. In Claude Code 2.1.341 the call was made and
+# blocked as expected (only the old case-sensitive `wait Enter to approve` timed out against the
+# lower-case footer). In 2.1.346 the model saw the rule and declined the call itself, so nothing
+# was blocked and /permissions opened on Allow; the prompt and rule now say the refusal is the point.
 #: args --permission-mode auto --settings {scripts}/block-probe.json
 #: seconds 30
 start

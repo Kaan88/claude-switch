@@ -894,3 +894,51 @@ fn a_typed_command_with_only_unsent_drafts_waiting_goes_at_once() {
     let labels: Vec<_> = f.chat().outbox.bubbles().into_iter().map(|(_, text, _)| text).collect();
     assert_eq!(labels, ["Unsent draft: restored"]);
 }
+
+#[test]
+fn effort_cleanup_does_not_press_esc_on_a_permission_prompt_with_effort_words() {
+    use crate::view::chat::question::screens::recorded::MENU_MODEL;
+    let rule = "─".repeat(100);
+    let dash = "╌".repeat(100);
+    let bash_words = format!(
+        "cursor 18 1\n{rule}\n Bash command\n Run the command\n\n{dash}\n echo \"←/→ to adjust · s to use this session only · enter to save · esc to cancel\"\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · esc to cancel"
+    );
+    let bash_2_1_340 = bash_words.replace("tab to amend · esc to cancel", "Tab to amend · Esc to cancel");
+    let bash_full_panel = format!(
+        "cursor 22 1\n{rule}\n Bash command\n Print the effort panel fixture\n\n{dash}\n Effort\n ──────────▲───────────────────────────────\n low     medium     high     xhigh      max\n ←/→ to adjust · s to use this session only · enter to save · esc to cancel\n{dash}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · esc to cancel"
+    );
+    let idle_quoted = format!(
+        "cursor 8 2\n Effort\n ──────────▲───────────────────────────────\n low     medium     high     xhigh      max\n ←/→ to adjust · s to use this session only · enter to save · esc to cancel\n{rule}\n❯ \n{rule}\n  ⏸ manual mode on"
+    );
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    for (name, raw) in [
+        ("bash with effort footer words", bash_words.as_str()),
+        ("bash 2.1.340 footer", bash_2_1_340.as_str()),
+        ("bash with full effort panel text", bash_full_panel.as_str()),
+        ("idle prompt under quoted effort panel", idle_quoted.as_str()),
+        ("model picker", MENU_MODEL),
+    ] {
+        let screen = recorded(raw);
+        assert_eq!(effort_panel(&screen), None, "{name}");
+        assert!(!effort_panel_shown(&screen), "{name}");
+        tab.term.screen = screen;
+        tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+        writes(tab);
+        assert!(advance(tab, now + OPEN_WAIT, true), "{name}");
+        assert!(writes(tab).is_empty(), "{name}: Esc must not be pressed");
+        assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE), "{name}");
+    }
+    // Control: an unreadable 2.1.341+ Effort panel with its own title and lower-case footer is closed.
+    let odd_lower = format!(
+        "cursor 5 2\n{rule}\n  Effort\n\n  ←→ ▲ a slider drawn otherwise\n\n  ←/→ to adjust · enter to use this session only · esc to cancel"
+    );
+    tab.term.screen = recorded(&odd_lower);
+    assert!(effort_panel_shown(&tab.term.screen));
+    tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+    writes(tab);
+    assert!(advance(tab, now + OPEN_WAIT, true));
+    assert_eq!(writes(tab), [ESC.to_vec()]);
+    assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE_CLOSED));
+}

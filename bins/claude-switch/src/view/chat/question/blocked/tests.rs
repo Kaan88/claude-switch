@@ -1506,7 +1506,7 @@ fn the_dialog_drawn_as_its_source_lays_it_out_is_held_at_every_width_whoever_has
 fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
     // Every screen recorded from Claude Code, whatever it was recorded for: only the open list
     // holds Chat as the list, and nothing else stops Stop's Esc.
-    const OPEN: [&str; 9] = [
+    const OPEN: [&str; 10] = [
         "blocked_four_agents",
         "blocked_one",
         "blocked_one_approved",
@@ -1516,6 +1516,7 @@ fn no_other_recorded_screen_is_taken_for_the_list_of_blocked_calls() {
         "blocked_two_down",
         "blocked_two_retry",
         "blocked_two_second",
+        "cc341_blocked_list",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/view/chat/question/fixtures");
     let mut read = 0;
