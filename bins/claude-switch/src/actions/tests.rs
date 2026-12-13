@@ -96,7 +96,7 @@ fn a_desktop_session_opened_in_the_cli_asks_first_and_a_cli_one_does_not() {
 
     s.open(Instant::now(), &desk, "work".into(), App::Cli);
     match &s.dialog {
-        Some(Dialog::Confirm { text, then: Pending::Open { id, account, app: App::Cli }, .. }) => {
+        Some(Dialog::Confirm { text, then: Pending::Open { id, account, app: App::Cli, .. }, .. }) => {
             assert_eq!((id, account.as_str()), (&desk, "work"));
             assert!(text.contains("full price") && text.ends_with(DESKTOP_WARNING));
         }
@@ -118,7 +118,7 @@ fn a_desktop_session_opened_in_the_cli_asks_first_and_a_cli_one_does_not() {
     assert!(s.info.is_none());
     // Enter chooses the primary button: Cancel for closing, Continue for opening.
     assert!(!Pending::Quit.ok_is_primary() && !Pending::CloseTab(1).ok_is_primary());
-    assert!(Pending::Copy { id: cli.clone(), account: "main".into(), delete: false }.ok_is_primary());
+    assert!(Pending::Copy { id: cli.clone(), account: "main".into(), delete: false, by_owner: false }.ok_is_primary());
 }
 
 #[test]
@@ -337,7 +337,8 @@ fn gone_folder_app() -> (AppState, crate::testing::Scratch, String) {
 fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
     let (mut app, scratch, id) = gone_folder_app();
     let original = app.sessions[app.by_id[&id]].clone();
-    let then = || crate::dialogs::Pending::Copy { id: id.clone(), account: "main".into(), delete: false };
+    let then =
+        || crate::dialogs::Pending::Copy { id: id.clone(), account: "main".into(), delete: false, by_owner: false };
     let mut session = original.clone();
     assert!(app.folder_gone(&mut session, then()).is_none(), "asks first");
     assert!(matches!(
@@ -363,7 +364,7 @@ fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
 fn a_folder_picked_for_another_session_is_dropped() {
     let (mut app, scratch, id) = gone_folder_app();
     let before = app.sessions[app.by_id[&id]].cwd.clone();
-    let then = crate::dialogs::Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli };
+    let then = crate::dialogs::Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli, by_owner: false };
     assert_eq!(pending_session(&then), Some(id.as_str()), "the opening keeps its session and account");
     app.session_folder_picked(Instant::now(), "someone-else".into(), scratch.join("x"), Some(then));
     assert!(app.gone_folder_choice.is_none() && app.dialog.is_none() && app.info.is_none());
@@ -374,8 +375,14 @@ fn a_folder_picked_for_another_session_is_dropped() {
 fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
     let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
-    let intent =
-        OpenIntent { id: app.sessions[0].id.clone(), account: "work".into(), app: App::Cli, json: false, folder: None };
+    let intent = OpenIntent {
+        id: app.sessions[0].id.clone(),
+        account: "work".into(),
+        app: App::Cli,
+        json: false,
+        folder: None,
+        by_owner: false,
+    };
     app.opening = Some((intent.clone(), true));
     app.refused_unverified(Refusal::Unverified("The record of running process 7 could not be read.".into()));
     assert_eq!(app.check_again.as_ref(), Some(&intent));
@@ -408,8 +415,14 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
     app.apply_scan(crate::demo::scan(&app.config));
     let id = app.sessions[0].id.clone();
     let folder = Some(PathBuf::from(r"C:\chosen"));
-    let intent =
-        OpenIntent { id: id.clone(), account: "main".into(), app: App::Cli, json: false, folder: Some(folder) };
+    let intent = OpenIntent {
+        id: id.clone(),
+        account: "main".into(),
+        app: App::Cli,
+        json: false,
+        folder: Some(folder),
+        by_owner: false,
+    };
     app.dialog = Some(Dialog::About);
     app.open_settled(Instant::now(), intent.clone());
     assert_eq!(app.held_open.front(), Some(&intent), "held, nothing opened under the dialog");
@@ -425,7 +438,14 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
     assert!(app.gone_folder_choice.is_none(), "the opening took the choice made before");
     assert!(!matches!(app.dialog, Some(Dialog::Confirm { .. })), "the folder question is not asked again");
     app.held_open.clear();
-    app.held_open.push_back(OpenIntent { id, account: "main".into(), app: App::Cli, json: false, folder: None });
+    app.held_open.push_back(OpenIntent {
+        id,
+        account: "main".into(),
+        app: App::Cli,
+        json: false,
+        folder: None,
+        by_owner: false,
+    });
     assert!(app.release_held_open(Instant::now()));
     assert!(app.held_open.is_empty());
 }

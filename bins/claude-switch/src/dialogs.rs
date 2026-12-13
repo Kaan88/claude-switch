@@ -67,6 +67,8 @@ pub enum Pending {
         id: String,
         account: String,
         app: App,
+        /// True when plain Open switched to the session's owning account automatically.
+        by_owner: bool,
     },
     /// Open a session in JSON mode for this opening, as an account (`AppState::open_json`).
     OpenJson {
@@ -79,6 +81,8 @@ pub enum Pending {
         account: String,
         /// Delete the original once the copy is written (`delete`).
         delete: bool,
+        /// True when Open a copy switched to the session's owning account automatically.
+        by_owner: bool,
     },
     /// Delete a session (to the Recycle Bin).
     Delete {
@@ -787,9 +791,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
-            (OK, Pending::Open { id, account, app }) => st.open_now(now, &id, &account, app),
+            (OK, Pending::Open { id, account, app, by_owner }) => st.open_now(now, &id, &account, app, by_owner),
             (OK, Pending::OpenJson { id, account }) => st.open_json_now(now, &id, &account),
-            (OK, Pending::Copy { id, account, delete }) => st.copy_now_then(now, &id, &account, delete),
+            (OK, Pending::Copy { id, account, delete, by_owner }) => {
+                st.copy_now_then(now, &id, &account, delete, by_owner)
+            }
             (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),

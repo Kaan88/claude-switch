@@ -21,6 +21,7 @@ fn session(cwd: &Path) -> Session {
         archived: false,
         worker: false,
         file: PathBuf::new(),
+        owner_uuid: None,
     }
 }
 

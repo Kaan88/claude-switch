@@ -1,6 +1,6 @@
 //! Scan-local parsed entries, reusable only when the open file still matches their stamp.
 
-use super::{CHUNK, Lines, TitleFrom, prompts, read_inner, scan_cached, str_field, transcript_id};
+use super::{CHUNK, Lines, TitleFrom, prompts, read_inner, read_owner, scan_cached, str_field, transcript_id};
 use crate::{Config, Roots, Session};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -73,12 +73,31 @@ fn checked<T>(file: &mut File, before: Stamp, read: impl FnOnce(&mut File) -> Op
     (Stamp::read(file)? == before).then_some(body)
 }
 
+#[cfg(test)]
 pub(super) fn transcript_snapshot(path: &Path) -> Option<(Stamp, Lines)> {
     transcript_id(path)?;
     let mut file = File::open(path).ok()?;
     let stamp = Stamp::read(&file)?;
     let lines = checked(&mut file, stamp, |f| Lines::read_from(f, stamp.size, CHUNK))?;
     Some((stamp, lines))
+}
+
+fn read_transcript_handle(path: &Path, f: &mut File, stamp: Stamp) -> Option<Option<(Session, TitleFrom)>> {
+    checked(f, stamp, |f| {
+        let lines = Lines::read_from(f, stamp.size, CHUNK)?;
+        let Some((mut session, from)) = read_inner(path, stamp, &lines) else {
+            return Some(None);
+        };
+        session.owner_uuid = read_owner(f, stamp.size, &lines).ok()?;
+        Some(Some((session, from)))
+    })
+}
+
+pub(super) fn read_transcript_entry(path: &Path) -> Option<(Session, TitleFrom)> {
+    transcript_id(path)?;
+    let mut file = File::open(path).ok()?;
+    let stamp = Stamp::read(&file)?;
+    read_transcript_handle(path, &mut file, stamp)?
 }
 
 /// Read a changed row's tail only. A changing or unreadable snapshot never advances the caller's
@@ -147,8 +166,7 @@ impl ScanCache {
             {
                 *reads += 1;
             }
-            let lines = checked(f, stamp, |f| Lines::read_from(f, stamp.size, CHUNK))?;
-            Some(read_inner(path, stamp, lines))
+            read_transcript_handle(path, f, stamp)
         })
     }
 

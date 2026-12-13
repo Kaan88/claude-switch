@@ -165,6 +165,15 @@ impl Source {
         }
     }
 
+    /// The account's live CLI `oauthAccount.accountUuid` (never opens `.credentials.json`),
+    /// or `None` in the demo.
+    pub fn account_uuid(&self, a: &Account) -> Option<String> {
+        match self {
+            Source::Real(roots) => accounts::account_uuid(roots, a),
+            Source::Demo => None,
+        }
+    }
+
     pub fn carry_warning(&self, c: &Config, s: &Session, account: &str) -> Option<String> {
         match self {
             Source::Real(roots) => launch::carry_warning(roots, c, s, account),

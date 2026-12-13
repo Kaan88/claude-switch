@@ -62,6 +62,17 @@ fn assume_login(keychain: Result<bool, crate::keychain::ReadError>) -> bool {
     keychain.unwrap_or(true)
 }
 
+/// The account's CLI `oauthAccount.accountUuid`, when it has a saved login. Never opens
+/// `.credentials.json`; reads only `.claude.json`.
+pub fn account_uuid(roots: &Roots, account: &Account) -> Option<String> {
+    if !has_saved_login(roots, &account.cli_dir) {
+        return None;
+    }
+    let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
+    let oauth = json.get("oauthAccount").filter(|v| v.is_object())?;
+    str_field(oauth, "accountUuid").map(str::to_string)
+}
+
 /// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
 /// Never opens `.credentials.json`; only asks whether it exists.
 pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
@@ -377,6 +388,23 @@ mod tests {
         put(&main.cli_dir.join(".credentials.json"), "{}");
         put(&roots.home.join(".claude.json"), "{not json");
         assert!(!status(&roots, &main).cli_logged_in);
+    }
+
+    #[test]
+    fn account_uuid_tracks_live_login_without_reading_credentials() {
+        let t = TempDir::new("acc-uuid-live");
+        let roots = t.roots();
+        let main = crate::config::load(&roots).accounts.remove(0);
+        assert_eq!(account_uuid(&roots, &main), None);
+        put(&roots.home.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"u-1"}}"#);
+        assert_eq!(account_uuid(&roots, &main), None, "no saved login yet");
+        // Unparseable credentials file proves it is never opened, only checked for existence.
+        put(&main.cli_dir.join(".credentials.json"), "not json");
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-1"));
+        put(&roots.home.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"u-2"}}"#);
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-2"));
+        std::fs::remove_file(main.cli_dir.join(".credentials.json")).unwrap();
+        assert_eq!(account_uuid(&roots, &main), None, "signed out");
     }
 
     #[test]

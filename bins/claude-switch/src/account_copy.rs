@@ -29,7 +29,7 @@ fn facts(file: &Path) -> Option<Facts> {
     for line in bytes.split(|&b| b == b'\n') {
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
         match record["type"].as_str() {
-            Some("session-owner") => facts.owner = owner(&record),
+            Some("session-owner") => facts.owner = record["accountUuid"].as_str().map(str::to_owned),
             Some("derived-from") => facts.via.extend(
                 record["sessions"]
                     .as_array()
@@ -53,25 +53,8 @@ fn head_owner(file: &Path) -> Option<String> {
     std::fs::File::open(file).ok()?.take(HEAD).read_to_end(&mut head).ok()?;
     head.split(|&b| b == b'\n').find_map(|line| {
         let record = serde_json::from_slice::<serde_json::Value>(line).ok()?;
-        (record["type"] == "session-owner").then(|| owner(&record)).flatten()
+        (record["type"] == "session-owner").then(|| record["accountUuid"].as_str().map(str::to_owned)).flatten()
     })
-}
-
-/// The account a `session-owner` record names.
-fn owner(record: &serde_json::Value) -> Option<String> {
-    record["accountUuid"].as_str().map(str::to_owned)
-}
-
-/// The account (`session-owner.accountUuid`) last recorded in `file`, as [`Facts::owner`] reads it,
-/// looked for from the end and parsing only the lines that can be one: what Open and Open a copy
-/// resume a session as (owner, 2026-12-11).
-pub(crate) fn last_owner(file: &Path) -> Option<String> {
-    const TYPE: &[u8] = b"session-owner";
-    let bytes = claude_switch_core::read_bounded(file, READ).ok()?;
-    bytes.rsplit(|&b| b == b'\n').filter(|line| line.windows(TYPE.len()).any(|w| w == TYPE)).find_map(|line| {
-        let record = serde_json::from_slice::<serde_json::Value>(line).ok()?;
-        (record["type"] == "session-owner").then(|| owner(&record))
-    })?
 }
 
 /// The head [`head_owner`] reads.
@@ -232,19 +215,5 @@ mod tests {
         assert_eq!(head_owner(&original).as_deref(), Some("a"));
         assert_eq!(head_owner(&copy).as_deref(), Some("b"));
         assert_eq!(head_owner(&dir.join("missing.jsonl")), None);
-    }
-
-    #[test]
-    fn the_last_owner_is_the_newest_session_owner_record_as_the_copy_check_reads_it() {
-        let dir = crate::testing::Scratch::created("last-owner");
-        let file = dir.join("s.jsonl");
-        // A turn that quotes the record's name is not one.
-        let quoted = serde_json::json!({"type": "user", "uuid": "q", "message": {"content": "session-owner b"}});
-        write(&file, &[owner("a"), turn("user", "u1"), owner("b"), turn("assistant", "a1"), quoted]);
-        assert_eq!(last_owner(&file).as_deref(), Some("b"));
-        assert_eq!(last_owner(&file), facts(&file).unwrap().owner);
-        write(&file, &[turn("user", "u1"), turn("assistant", "a1")]);
-        assert_eq!(last_owner(&file), None, "no owner record");
-        assert_eq!(last_owner(&dir.join("missing.jsonl")), None);
     }
 }

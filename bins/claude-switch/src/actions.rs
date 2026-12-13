@@ -30,6 +30,8 @@ pub(crate) struct OpenIntent {
     /// The folder chosen for a session whose folder is gone (`None` inside: the home folder),
     /// so trying it again does not ask a second time.
     pub(crate) folder: Option<Option<PathBuf>>,
+    /// True when plain Open switched to the session's owning account automatically.
+    pub(crate) by_owner: bool,
 }
 
 pub const NEW_SESSION: u32 = 1;
@@ -313,9 +315,9 @@ impl AppState {
             }
             OPEN_LAST => {
                 if let Some(id) = self.selected_session().map(|s| s.id.clone())
-                    && let Some((account, app)) = self.session_open(&id)
+                    && let Some((account, app, by_owner)) = self.session_open_live(&id)
                 {
-                    self.open(now, &id, account, app);
+                    self.open_with(now, &id, account, app, by_owner);
                 }
             }
             OPEN_AS => {
@@ -328,9 +330,9 @@ impl AppState {
                 }
             }
             OPEN_JSON => {
-                if let Some(id) = self.selected_session().map(|s| s.id.clone())
-                    && let Some((account, _)) = self.session_open(&id)
-                {
+                if let Some(s) = self.selected_session() {
+                    let id = s.id.clone();
+                    let account = self.folder_open(&s.cwd, s.last_app).0.to_owned();
                     self.open_json(now, &id, account);
                 }
             }
@@ -490,7 +492,14 @@ impl AppState {
             None => format!("Opened \u{201c}{title}\u{201d} in JSON mode as {name}"),
             Some(why) => format!("{} (not in JSON mode: {why})", resume_status(App::Cli, &title, &name)),
         };
-        let intent = OpenIntent { id: id.into(), account: account.into(), app: App::Cli, json: true, folder: chosen };
+        let intent = OpenIntent {
+            id: id.into(),
+            account: account.into(),
+            app: App::Cli,
+            json: true,
+            folder: chosen,
+            by_owner: false,
+        };
         self.begin_opening(intent);
         // Not remembered as the folder's default either: a plain double-click goes on as before.
         let started = self.start_json_once(now, refused, |st| {
@@ -535,6 +544,10 @@ impl AppState {
 
     /// Opens a session: asks first for a cold cache or a Desktop record when opening in the CLI.
     pub fn open(&mut self, now: Instant, id: &str, account: String, app: App) {
+        self.open_with(now, id, account, app, false);
+    }
+
+    pub(crate) fn open_with(&mut self, now: Instant, id: &str, account: String, app: App, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
         if self.focus_tab_of(now, id) {
@@ -547,43 +560,43 @@ impl AppState {
         }
         match self.resume_warning(&session, &account, app) {
             Some((title, text)) => {
-                let then = Pending::Open { id: id.to_string(), account, app };
+                let then = Pending::Open { id: id.to_string(), account, app, by_owner };
                 self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
             }
-            None => self.open_now(now, id, &account, app),
+            None => self.open_now(now, id, &account, app, by_owner),
         }
     }
 
-    /// Opens a copy of a session (a fork, a new session) in the CLI as the account that owns it
-    /// ([`Self::session_owner`]), else the current account: safe while the original runs
-    /// anywhere. The carry warning applies to it too.
+    /// Opens a copy of a session (a fork, a new session) in the CLI using the same account choice
+    /// as plain Open ([`Self::session_open_live`]: the account that owns it, else the folder's
+    /// default): safe while the original runs anywhere. The carry warning applies to it too.
     pub fn open_copy(&mut self, now: Instant, id: &str) {
-        let account = self.session_owner(id).unwrap_or_else(|| self.current().slug.clone());
-        self.open_copy_as(now, id, account);
+        let Some((account, _, by_owner)) = self.session_open_live(id) else { return };
+        self.open_copy_with(now, id, account, by_owner);
     }
 
     pub fn open_copy_as(&mut self, now: Instant, id: &str, account: String) {
+        self.open_copy_with(now, id, account, false);
+    }
+
+    fn open_copy_with(&mut self, now: Instant, id: &str, account: String, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
         match self.source.carry_warning(&self.config, &session, &account) {
             Some(text) => {
                 let title = format!("Open a copy as {}?", self.account_name(&account));
-                let then = Pending::Copy { id: id.to_string(), account, delete: false };
+                let then = Pending::Copy { id: id.to_string(), account, delete: false, by_owner };
                 self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
             }
-            None => self.copy_now(now, id, &account),
+            None => self.copy_now_then(now, id, &account, false, by_owner),
         }
     }
 
-    pub fn copy_now(&mut self, now: Instant, id: &str, account: &str) {
-        self.copy_now_then(now, id, account, false);
-    }
-
     /// Opens a copy; with `delete`, the original is deleted once the copy's transcript is written.
-    pub fn copy_now_then(&mut self, now: Instant, id: &str, account: &str, delete: bool) {
+    pub fn copy_now_then(&mut self, now: Instant, id: &str, account: &str, delete: bool, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let mut session = self.sessions[i].clone();
-        let then = Pending::Copy { id: id.to_string(), account: account.to_string(), delete };
+        let then = Pending::Copy { id: id.to_string(), account: account.to_string(), delete, by_owner };
         if self.folder_gone(&mut session, then).is_none() {
             return;
         }
@@ -600,7 +613,7 @@ impl AppState {
                 let name = self.account_name(account);
                 let done = format!("Opened a copy of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
                 if self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli))) {
-                    self.remember_session_open(id, &session.cwd, account, App::Cli);
+                    self.remember_open(&session.cwd, account, App::Cli, by_owner);
                     if delete && self.source.is_demo() {
                         self.toast("Demo: the original was not deleted".into(), now);
                     } else if delete {
@@ -698,7 +711,7 @@ impl AppState {
     }
 
     /// Reads the running sessions again, then resumes and starts.
-    pub fn open_now(&mut self, now: Instant, id: &str, account: &str, app: App) {
+    pub fn open_now(&mut self, now: Instant, id: &str, account: &str, app: App, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let mut session = self.sessions[i].clone();
         if self.focus_tab_of(now, id) {
@@ -707,7 +720,7 @@ impl AppState {
         let chosen = self.folder_choice_of(id);
         // The desktop app keeps its own folder for a session.
         let picked = if app == App::Cli {
-            let then = Pending::Open { id: id.into(), account: account.into(), app };
+            let then = Pending::Open { id: id.into(), account: account.into(), app, by_owner };
             let Some(picked) = self.folder_gone(&mut session, then) else { return };
             picked
         } else {
@@ -721,7 +734,8 @@ impl AppState {
             Err(r) => self.refused("Not opened", r),
             Ok(l) => {
                 let done = resume_status(app, self.title_of(&session), &self.account_name(account));
-                let intent = OpenIntent { id: id.into(), account: account.into(), app, json: false, folder: chosen };
+                let intent =
+                    OpenIntent { id: id.into(), account: account.into(), app, json: false, folder: chosen, by_owner };
                 self.begin_opening(intent);
                 let started = self.start_with_result(
                     now,
@@ -738,7 +752,7 @@ impl AppState {
                     if let Some(folder) = picked {
                         self.set_session_folder(id, &folder);
                     }
-                    self.remember_session_open(id, &session.cwd, account, app);
+                    self.remember_open(&session.cwd, account, app, by_owner);
                 }
             }
         }
@@ -761,7 +775,7 @@ impl AppState {
         if intent.json {
             self.open_json_now(now, &intent.id, &intent.account);
         } else {
-            self.open_now(now, &intent.id, &intent.account, intent.app);
+            self.open_now(now, &intent.id, &intent.account, intent.app, intent.by_owner);
         }
         self.settled_for = None;
     }
@@ -1276,9 +1290,9 @@ impl AppState {
     /// The opening held by [`Pending::FolderGone`], after the folder was chosen.
     pub(crate) fn run_folder_pending(&mut self, now: Instant, then: Pending) {
         match then {
-            Pending::Open { id, account, app } => self.open_now(now, &id, &account, app),
+            Pending::Open { id, account, app, by_owner } => self.open_now(now, &id, &account, app, by_owner),
             Pending::OpenJson { id, account } => self.open_json_now(now, &id, &account),
-            Pending::Copy { id, account, delete } => self.copy_now_then(now, &id, &account, delete),
+            Pending::Copy { id, account, delete, by_owner } => self.copy_now_then(now, &id, &account, delete, by_owner),
             Pending::Branch { tab, item, .. } => self.branch_at(now, tab, item),
             _ => {}
         }

@@ -33,6 +33,8 @@ enum TitleFrom {
 struct Lines {
     head: Vec<u8>,
     tail: Vec<u8>,
+    /// The cut tail half of the line straddling the start of `tail`, carried into a backwards scan.
+    tail_cut: Vec<u8>,
     whole: bool,
 }
 
@@ -49,7 +51,7 @@ impl Lines {
         if len <= head_len + CHUNK {
             let mut all = Vec::with_capacity(len as usize);
             f.take(len).read_to_end(&mut all).ok()?;
-            return Some(Lines { head: all, tail: Vec::new(), whole: true });
+            return Some(Lines { head: all, tail: Vec::new(), tail_cut: Vec::new(), whole: true });
         }
         let mut head = vec![0; head_len as usize];
         f.read_exact(&mut head).ok()?;
@@ -63,13 +65,18 @@ impl Lines {
         f.seek(SeekFrom::Start(len - CHUNK - 1)).ok()?;
         let mut tail = Vec::with_capacity(CHUNK as usize + 1);
         f.take(CHUNK + 1).read_to_end(&mut tail).ok()?;
-        match tail.iter().position(|&b| b == b'\n') {
+        let tail_cut = match tail.iter().position(|&b| b == b'\n') {
             Some(start) => {
+                let cut = tail[..start].to_vec();
                 tail.drain(..=start);
+                cut
             }
-            None => tail.clear(),
-        }
-        Some(Lines { head, tail, whole: false })
+            None => {
+                tail.clear();
+                Vec::new()
+            }
+        };
+        Some(Lines { head, tail, tail_cut, whole: false })
     }
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = &[u8]> + '_ {
@@ -154,10 +161,10 @@ fn transcript_id(file: &Path) -> Option<&str> {
     (file.extension().is_some_and(|e| e == "jsonl") && !id.is_empty()).then_some(id)
 }
 
-fn read_inner(file: &Path, stamp: Stamp, lines: Lines) -> Option<(Session, TitleFrom)> {
+fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, TitleFrom)> {
     let id = file.file_stem()?.to_str()?.to_string();
     let transcript_ms = stamp.modified_ms();
-    let (last_prompt, turn_ended) = prompts::activity(&lines);
+    let (last_prompt, turn_ended) = prompts::activity(lines);
     let grouping = grouping::head(&lines.head, &id);
     let (mut custom, mut ai, mut prompt) = (None::<String>, None::<String>, None::<String>);
     let mut is_session = false;
@@ -232,9 +239,72 @@ fn read_inner(file: &Path, stamp: Stamp, lines: Lines) -> Option<(Session, Title
         archived: false,
         worker: entrypoint.as_deref().is_some_and(|e| e.starts_with("sdk")),
         file: file.to_path_buf(),
+        owner_uuid: None,
         id,
     };
     Some((session, from))
+}
+
+/// How far back from a transcript's end the session scan looks for a `session-owner` record.
+const OWNER_SCAN: u64 = 4 * 1024 * 1024;
+
+/// The last `session-owner` record in `buf`: `Some(Some(uuid))` when it names an account,
+/// `Some(None)` when the newest record has no `accountUuid`, or `None` when none is there.
+fn owner_in_buf(buf: &[u8]) -> Option<Option<String>> {
+    buf.rsplit(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .filter(|line| contains(line, b"\"session-owner\""))
+        .filter_map(parse)
+        .find(|v| str_field(v, "type") == Some("session-owner"))
+        .map(|v| str_field(&v, "accountUuid").map(str::to_owned))
+}
+
+/// The account (`session-owner.accountUuid`) last recorded in `f`, looking backwards from the end
+/// (bounded by [`OWNER_SCAN`]) and falling back to the head already in memory when no record
+/// appears in that tail window.
+fn read_owner(f: &mut File, len: u64, lines: &Lines) -> std::io::Result<Option<String>> {
+    read_owner_within(f, len, lines, OWNER_SCAN)
+}
+
+fn read_owner_within(f: &mut File, len: u64, lines: &Lines, limit: u64) -> std::io::Result<Option<String>> {
+    if lines.whole {
+        return Ok(owner_in_buf(&lines.head).flatten());
+    }
+    if let Some(found) = owner_in_buf(&lines.tail) {
+        return Ok(found);
+    }
+    let head_end = lines.head.len() as u64;
+    let floor = head_end.max(len.saturating_sub(limit));
+    let mut end = len.saturating_sub(CHUNK + 1);
+    let mut carry = lines.tail_cut.clone();
+    while end > floor {
+        let start = end.saturating_sub(CHUNK).max(floor);
+        let mut buf = vec![0; (end - start) as usize];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut buf)?;
+        buf.extend_from_slice(&carry);
+        let at_line_start = start == 0 || (start == head_end && head_end > 0);
+        let (first, whole) = if at_line_start {
+            (Vec::new(), &buf[..])
+        } else if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            (buf[..i].to_vec(), &buf[i + 1..])
+        } else {
+            (Vec::new(), &[][..])
+        };
+        if let Some(found) = owner_in_buf(whole) {
+            return Ok(found);
+        }
+        carry = first;
+        end = start;
+    }
+    if end == head_end
+        && head_end > 0
+        && !carry.is_empty()
+        && let Some(found) = owner_in_buf(&carry)
+    {
+        return Ok(found);
+    }
+    Ok(owner_in_buf(&lines.head).flatten())
 }
 
 /// The JSON files two folder levels under `<desktop_dir>/claude-code-sessions` (account, organisation).
@@ -377,8 +447,7 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
 /// One transcript read alone (head and tail only, see `docs/DESIGN.md`), without desktop records.
 /// `None` when the file is not a session's transcript.
 pub fn read_transcript(file: &Path) -> Option<Session> {
-    let (stamp, lines) = cache::transcript_snapshot(file)?;
-    read_inner(file, stamp, lines).map(|(s, _)| s)
+    cache::read_transcript_entry(file).map(|(s, _)| s)
 }
 
 /// The sessions of one working folder.
