@@ -1094,7 +1094,7 @@ impl AppState {
             return Err(());
         }
         let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
-        let (started, history) = match self.start_launch(l, note, account, in_tab, false) {
+        let (started, history) = match self.start_launch(l, note, account, in_tab) {
             Ok(outcome) => outcome,
             Err(r @ Refusal::Unverified(_)) => {
                 self.refused_unverified(r);

@@ -10,7 +10,9 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 - **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
   top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
 - **Open pull requests:** Dependabot's cargo update (#44, superseding #41). **Open issues:** #40 and #42, Claude Code
-  2.1.341 and 2.1.346 failing the daily check (the first Open item).
+  2.1.341 and 2.1.346 failing the daily check (readers fixed on `todo/cc-compat`; a live `cli-compat` run of
+  2.1.346 against that branch on 2026-12-13 read 222 of 227 states; the two scripts left are changed there and wait
+  for another live run, which needs the owner's go-ahead).
 - **In a cloud session (Linux container, no Windows desktop):** `cargo build`, `cargo test --workspace`, clippy and
   fmt run there (the Linux port is in `main`); the Windows and macOS halves are checked by CI's other jobs, so push a
   branch, open a PR and let CI pass before merging. Not available there: the running app on the owner's PC, the
@@ -47,8 +49,6 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 - **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13, two ChatGPT screenshots): a long paste in Chat's message box becomes a card above the text (an icon, the paste's first line cut short, "Pasted text" and a "Show in text field ›" link that puts it back into the box as text), so the draft stays short; it is sent as the full text, as now. In the conversation (Chat and the Session view) the sent message shows the same card beside the typed text, and a click opens the pasted text in the viewer pane (title "Pasted text", Copy, scrollable). Where each paste sits is known: Claude Code records a long paste inside `<pasted_content id="N">` tags, which Switch takes out today (DESIGN.md line ~1033, the Prompt row), so old messages get cards too; one card per tag. Decide: the size that makes a card (Claude Code's own marker, `[Pasted text #n +m lines]`, is the natural one); several pastes in one message; how the rich paste (`rich_paste.rs`, HTML to Markdown) and pictures sit beside cards; that sending through the terminal still pastes the text whole (`IN_PLACE_INLINE` and the echo wait); Rewind and Edit of a message with cards; search finds text inside a card. Code: `view/chat/input.rs`, `composer.rs`, `rich_paste.rs`, the sent bubble (`Preview::sent`) and the viewer.
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13): handovers no longer leave duplicates, but copies still collect (Open a copy, forks, `--fork-session`, account copies from before `account_copy.rs`). A manual scan on 2026-12-10 found 8: sessions whose every user and assistant record (matched by content, not uuid) is also in a longer session that begins the same. An action lists them first (name, folder, date, the session that holds it all), then sends the ticked ones to the Recycle Bin through `delete::delete` (transcript and its own folder). Never a running session, nothing changed in the last 15 minutes, and two sessions that went on separately from one handover note are not duplicates (each holds turns the other lacks). The same scan's other rule, an original with no turns after a handover note that names it, is a second category for older leftovers.
 - **A housekeeping page** (owner, 2026-12-13): one place that lists what is left behind, with sizes, and removes it on a click: git worktrees of the session folders' repositories (branch merged or not, uncommitted or unpushed work named, `git worktree remove` only when clean), folders that once were worktrees and are no longer registered, handover notes in `%APPDATA%\\claude-switch\\handover` whose sessions are gone, `marks.json` entries for sessions that no longer exist (67 of 258 on 2026-12-13), and build output (the cargo build folders under `D:\\cargo-build`, `E:\\cargo-target`) with the free space of each drive. Nothing is removed without the list shown first; worktrees with work in them are only listed.
-- **Claude Code 2.1.341 and 2.1.346 fail the daily check** (issues #40 and #42, opened by the daily check on 2026-12-10 and 2026-12-11; owner, 2026-12-13): both read 64 of 227 states wrong in 15 of 37 scripts, the same failures each time, so the change came in 2.1.341. The installed Claude Code stays at 2.1.340 (last version passed) until a newer one passes. The clearest change: the permission prompt has a new choice, "Yes, and switch to auto mode · auto mode handles these prompts for you", and its title and body are no longer read (`agent/prompt` reads `permission-unread`). Failing scripts: effort-ultracode, preview-form (12 each), preview (9), form (8), blocked, idle, question (5 each), permission, review-named, symlink-write (3 each), queued, rewind-send, two (2 each), agent, rewind-task (1 each); several have no recording at all, so a script may stop early on the changed prompt (`blocked`: "wait Enter to approve" never showed). Recordings: artifacts `cli-compat-2.1.341` and `cli-compat-2.1.346`. Steps: `tools/screen-recorder/README.md`, "After a Claude Code update"; close both issues once the newest version passes.
-- **A checked Claude Code of Switch's own** (owner, 2026-12-09, an idea): install a version the check passed into Switch's own config folder and run tabs on that copy, leaving the system's Claude Code (`~/.local/bin`) alone, instead of updating the system install. Where it would change: the start-up update (`bins/claude-switch/src/cc_update.rs` `start_cc_update`/`cc_install`, `cc_update/install.rs`, which runs `claude install <version>` into `~/.local/bin`, and `cc_update/lookup.rs`, which reads the installed version from the `claude` on the path) would install into and read from Switch's folder; the tab launch (`crates/core/src/launch.rs`, whose program is `claude` from the path, `compact_runner::native_program("claude")`, `stream_tab.rs` for JSON mode, `resume_tabs_process.rs`) would run that copy; and the version checks (`cc_update/versions.rs`, JSON mode's `json_refusal`) would follow it. DESIGN.md "Claude Code updates at the start".
 - **New Codex tab, like New OpenCode tab** (owner, 2026-12-09): today Codex CLI starts only from the handover preview's **In Codex CLI** (`bins/claude-switch/src/codex_open.rs`, `codex -C <folder> -- <note>`), while OpenCode also has the palette's **New OpenCode tab…** (the New session picker with the folder only, `NewSession::for_opencode` in `bins/claude-switch/src/newsession.rs`, `opencode_tab.rs`) and its tabs come back at startup (`resume_tabs.rs`, `{"kind":"opencode"}` with `--continue`). Add **New Codex tab…** the same way: the folder picker, then `codex -C <folder>` in a terminal tab of its own kind with the plain shell's sanitized environment, and decide whether saved Codex tabs reopen at startup (Codex has `codex resume --last`; check with `codex --help` first). DESIGN.md "OpenCode tabs".
 - **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above.
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner to check: whose notification it was, which account's window was open, and whether the new window is the first account's.
@@ -190,6 +190,14 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   Markdown (as before).
   - Original report. pasted Markdown (headings, lists, bold, tables) shows as plain source in the sent bubble. Today, by design, a sent bubble renders only links and code (`Preview::sent`, `preview::faithful`; DESIGN.md "The user's own messages, rendered"), and any heading, list, emphasis, quote or table keeps the whole message as typed, so that `pkg/__init__.py` or `src/**/foo` is never shown wrong. Wanted: sent bubbles rendered with the answers' Markdown renderer for every block kind, keeping the plain fallback only where rendering would lose characters (underscores and stars inside paths and words); Copy gives the source as now. The message box stays plain text (owner, 2026-12-13: render in Chat, not in the input).
 
+- **A checked Claude Code of Switch's own** (owner, 2026-12-09; done on `todo/checked-cc`):
+  Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" is off by default.
+  Switch downloads Anthropic's exact passed release into staging, checks size, SHA-256 and
+  `--version`, then atomically selects it and keeps the previous good copy. A settings change
+  cancels the pending update. If the private copy is missing or broken, Claude tabs show a
+  reason and reinstall instructions. See DESIGN.md, "Switch's own checked copy", for the
+  native installer's documented behavior and the private installation.
+
 - **MCP tasks lose their worker, name and effort after a handover** (owner, 2026-12-13; done
   2026-12-13 on `todo/mcp-worker-handover`): a worker job started before a handover showed in the
   new session's panel without its worker, label and effort, which only the `run` call's input
@@ -232,6 +240,40 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   cannot be read still leaves the scan incomplete, as before). Tested with temp-folder fixtures on
   Windows.
 
+- **Claude Code 2.1.341 and 2.1.346 fail the daily check** (issues #40 and #42, owner, 2026-12-13;
+  done 2026-12-12 on `todo/cc-compat`): Claude Code 2.1.341 writes its footers' hints in lower case
+  ("tab to amend · esc to cancel", "↑/↓ to navigate · enter to continue · esc to cancel", "tab to
+  toggle"). Switch compared the permission prompt's footer (`attention::prompt_footer`) and the
+  rewind list's footer as written, so every prompt read as `permission-unread` and the rewind list
+  as a panel; the effort panel's Esc hint and the blocked list's "Esc will …" row are now compared
+  in either case too. The new "Yes, and switch to auto mode" choice was already allowed (up to five
+  choices). The recorder's `wait`, `need` and `gone` now match in any case, since the scripts that
+  stopped early (question, form, preview, preview-form, review-named, idle, queued, blocked,
+  effort-ultracode) waited for "Esc to cancel", "Enter to continue", "Enter to approve" and "Tab to
+  toggle". `symlink-write`'s expectation lets the warning wrap anywhere. Checked: the CI artifacts
+  could not be downloaded here (their storage host is not reachable), so Claude Code 2.1.346 was
+  recorded on Linux with the recorder's own scripts against a local stand-in for the API (a dummy
+  key; the model's replies scripted, the screens Claude Code's own): permission, two, agent,
+  symlink-write, question, form, review-named, idle, effort-ultracode and rewind-send read 57 of 57
+  states as expected (45 with `main`'s readers, failing as in the issues); nine of those screens
+  are fixtures now (`cc346_*`, `RECORDED_346`), and the 2.1.336 ones still pass. Not checked: the
+  list of blocked calls (the stand-in cannot make auto mode block), questions with previews
+  (`preview`, `preview-form`: the tool takes no previews with an API key), `queued` (Windows
+  clipboard), `rewind-task`'s task files, and every script against the real recordings; the
+  installed version stays at 2.1.340 until a live `cli-compat` run of the newest version passes.
+  The owner's go-ahead came on 2026-12-13: that run, against this branch, read 222 of 227 states
+  and 35 of 37 scripts, all 96 JSON-mode names. `blocked` stopped at `wait Enter to approve` in
+  both 2.1.341 and 2.1.346, but for different reasons: in 2.1.341 auto mode did block the call and
+  `/permissions` opened on Recently blocked (its `aborted.ansi` is now fixture
+  `cc341_blocked_list.ansi`, read as `list` by Switch), and only the old case-sensitive wait timed
+  out against the lower-case `enter to approve`; in 2.1.346 (with case-insensitive waits) Haiku
+  declined the call itself, quoting the auto-mode rule it saw, so nothing was blocked and
+  `/permissions` opened on Allow. The prompt now says the refusal is what is checked,
+  and the rule in `block-probe.json` says the call is expected. `agents-below/agents_later` read
+  as working twice (it passed on a retry on 2026-12-11): Haiku ended the agents' two hundred
+  numbers before the second snapshot, so they count to five hundred now. Not checked: either
+  script change, and raising the checked Claude Code version past 2.1.340 still needs a live
+  `cli-compat` run passing whole.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project

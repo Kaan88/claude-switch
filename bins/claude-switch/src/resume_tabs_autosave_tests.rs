@@ -177,6 +177,106 @@ fn restoring_a_fresh_row_launches_a_pty_and_delivers_its_draft_to_the_new_pane()
 }
 
 #[test]
+#[cfg(windows)]
+fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
+    use crate::cc_update::own;
+
+    let Fixture { _scratch: _keep, file, .. } = fixture("cs-restore-version-probe");
+    let mut app = AppState::new(app_source(&file), None, Default::default());
+    let own = own::Own::at(app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
+    let finish = own::hold_version_probe_for_test(&program);
+    app.config.updates.claude_code = false;
+    app.config.updates.own_copy = true;
+    app.cc_follow_own();
+
+    let draft = crate::view::chat::Draft { text: "keep this draft".into(), ..Default::default() };
+    let fresh = Entry {
+        id: String::new(),
+        cwd: file.parent().unwrap().to_owned(),
+        draft: Some(draft.clone()),
+        active: true,
+        chat: Some(true),
+        ..row(A)
+    };
+    std::fs::write(&file, encode([fresh])).unwrap();
+    app.load_tab_restore();
+    app.scanned = true;
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.started && app.restore.pause.is_some());
+    assert_eq!(app.restore.pending.len(), 1);
+    assert!(app.restore.failures.is_empty());
+    assert!(app.tabs.shown().is_none());
+    assert!(!app.drain_stream_tabs(Instant::now()));
+    assert_eq!(app.restore.pending.len(), 1);
+
+    app.dialog = Some(crate::dialogs::Dialog::About);
+    std::thread::spawn(finish).join().unwrap();
+    assert!(!app.drain_stream_tabs(Instant::now()));
+    app.dialog = None;
+    assert!(app.cc_after_event(Instant::now()));
+    assert!(app.restore.pending.is_empty() && !app.restore.started);
+    let tab = app.tabs.shown().unwrap();
+    assert!(tab.term.pty.is_some());
+    assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    own::follow(None, false);
+}
+
+#[test]
+#[cfg(windows)]
+fn startup_restore_checks_the_saved_owner_again_after_private_version_verification() {
+    use crate::cc_update::own;
+    use crate::dialogs::{Dialog, Pending};
+    use crate::stream_tab::SavedEngine;
+
+    let scratch = crate::testing::Scratch::created("cs-restore-owner-after-probe");
+    let (mut app, login) = crate::testing::owner_session(&scratch, A);
+    let own = own::Own::at(app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
+    let finish = own::hold_version_probe_for_test(&program);
+    app.config.updates.claude_code = false;
+    app.config.updates.own_copy = true;
+    app.cc_follow_own();
+
+    let saved = Entry {
+        account: "work".into(),
+        cwd: app.sessions[app.by_id[A]].cwd.clone(),
+        active: true,
+        engine: Some(SavedEngine::Terminal),
+        expected_owner: Some("u-work".into()),
+        ..row(A)
+    };
+    let file = path(&app.source).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, encode([saved.clone()])).unwrap();
+    app.win_file.restore_tabs = RestoreTabs::Always;
+    app.load_tab_restore();
+    let now = Instant::now();
+    assert!(app.restore_tabs_if_always(now));
+    assert!(matches!(app.dialog.take(), Some(Dialog::Confirm { then: Pending::RestoreTab, .. })));
+    app.confirm_restore_tab(now, true);
+    assert!(matches!(app.restore.pause, Some(super::super::RestorePause::Version(_))));
+    assert_eq!(app.restore.pending.front().map(|entry| entry.target()), Some(saved.target()));
+    assert!(app.tabs.is_empty());
+    assert!(!app.continue_paused_restore(now));
+
+    std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    std::thread::spawn(finish).join().unwrap();
+    assert!(app.cc_after_event(Instant::now()));
+    assert!(app.restore.pending.is_empty() && app.restore.pause.is_none() && !app.restore.started);
+    assert!(app.tabs.is_empty());
+    assert!(app.toasts.find(|t| t.contains("Work") && t.contains("no longer signed in")).is_some());
+    own::follow(None, false);
+}
+
+#[test]
 fn overflow_snapshot_opens_with_every_draft_and_can_be_replaced_again() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-overflow");
     let draft = crate::view::chat::Draft { text: "é".repeat(4 * 1024 * 1024), ..Default::default() };
@@ -1690,6 +1790,64 @@ fn files_left_aside_are_offered_while_the_saved_tabs_cannot_be_read_and_once_eac
     app.autosave_tick(now);
     assert!(!left.exists());
     assert_eq!(saved(&file).len(), 3);
+}
+
+#[test]
+fn a_reread_requires_a_new_restore_warning_if_the_approved_session_or_account_changes() {
+    use super::super::RestorePause;
+    use crate::dialogs::{Dialog, Pending};
+    use mdshared_app::job::Job;
+
+    for (id, account, owner) in [(B, "work", "main"), (A, "main", "work")] {
+        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-restore-approval-reread");
+        let approved = Entry { account: "work".into(), ..row(A) };
+        let left = file.with_file_name("terminal-tabs-window-7-1.json");
+        std::fs::write(&left, encode([approved.clone()])).unwrap();
+        std::fs::write(left.with_extension("json.lock"), "").unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.load_tab_restore();
+        assert!(app.autosave.unread);
+        assert_eq!(app.restore.pending.front(), Some(&approved));
+
+        // The orphan was approved and its launch paused. Recover the main file while it waits.
+        app.restore.started = true;
+        app.restore.approved.insert(approved.target());
+        let (finish, settling) = std::sync::mpsc::channel();
+        app.restore.pause = Some(RestorePause::Records(
+            Job::start(
+                || {},
+                move |_, _| {
+                    settling.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+            )
+            .unwrap(),
+        ));
+        std::fs::remove_dir(&file).unwrap();
+        let replacement = Entry { account: account.into(), ..row(id) };
+        std::fs::write(&file, encode([replacement.clone()])).unwrap();
+        let now = Instant::now();
+        app.autosave_reread(now, true);
+        assert_eq!(app.restore.pending.front(), Some(&replacement));
+
+        // Use the demo launch path so the only possible result before confirmation is a warning.
+        app.source = Source::Demo;
+        let mut scan = crate::demo::scan(&app.config);
+        scan.sessions[0].id = id.into();
+        scan.sessions[0].desktop_account = Some(owner.into());
+        app.apply_scan(scan);
+        finish.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !app.continue_paused_restore(now) {
+            assert!(Instant::now() < until, "the restore never resumed");
+            std::thread::yield_now();
+        }
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.restore.waiting, Some(replacement));
+        let Some(Dialog::Confirm { title, then: Pending::RestoreTab, .. }) = app.dialog else {
+            panic!("the replacement row needs its own account confirmation");
+        };
+        assert_eq!(title, format!("Open as {}?", if account == "work" { "Work" } else { "Main" }));
+    }
 }
 
 #[test]

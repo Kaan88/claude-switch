@@ -516,6 +516,7 @@ impl AppState {
         }
         s.rebuild_accounts();
         s.load_meaning();
+        s.cc_follow_own();
         s
     }
 

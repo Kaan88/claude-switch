@@ -2910,7 +2910,7 @@ withdrawn: 2.1.334
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
         let (_, job) = release.split_once("\n  carry:").expect("a separate carry job");
-        assert!(job.lines().any(|l| l == "    needs: release"));
+        assert!(job.lines().any(|l| l == "    needs: manifest"));
         assert!(!release.contains("group: claude-code-ok"));
         let carry = steps(job).into_iter().find(|s| s.contains("Carry on the passed")).unwrap().to_owned();
         assert!(!carry.contains("continue-on-error"), "a carry that fails is seen");

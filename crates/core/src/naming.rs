@@ -128,6 +128,12 @@ pub fn parse_suggestions(answer: &str, count: usize, topics: Option<&[String]>) 
 
 struct WorkDir(PathBuf);
 
+/// An already resolved Claude Code executable and the environment specific to that copy.
+pub struct Program<'a> {
+    pub path: &'a Path,
+    pub env: &'a [(&'a str, &'a str)],
+}
+
 impl WorkDir {
     fn new() -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -146,7 +152,7 @@ impl Drop for WorkDir {
 }
 
 pub fn suggest(
-    program: &Path,
+    program: Program<'_>,
     account: &Account,
     items: &[Excerpts],
     topics: Option<&[String]>,
@@ -160,7 +166,7 @@ fn run(
     items: &[Excerpts],
     topics: Option<&[String]>,
     cancelled: impl Fn() -> bool,
-    program: &Path,
+    program: Program<'_>,
     prefix: &[&str],
 ) -> io::Result<BTreeMap<usize, Suggestion>> {
     if items.is_empty() {
@@ -172,7 +178,12 @@ fn run(
 
 /// One headless, tool-less Claude request with the same isolation as name suggestions (Haiku, an
 /// empty private folder, no tools, MCP, settings or session persistence). Returns the model's text.
-pub fn ask_claude(program: &Path, account: &Account, prompt: &str, cancelled: impl Fn() -> bool) -> io::Result<String> {
+pub fn ask_claude(
+    program: Program<'_>,
+    account: &Account,
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<String> {
     let envelope = run_text(account, prompt, cancelled, program, &[])?;
     result_text(&envelope).ok_or_else(|| {
         io::Error::other(error_text(&envelope).unwrap_or_else(|| "Claude returned no usable answer".into()))
@@ -203,7 +214,7 @@ fn run_text(
     account: &Account,
     prompt: &str,
     cancelled: impl Fn() -> bool,
-    program: &Path,
+    program: Program<'_>,
     prefix: &[&str],
 ) -> io::Result<String> {
     if cancelled() {
@@ -227,7 +238,7 @@ fn run_text(
         "--disable-slash-commands",
     ];
     let l = launch::cli_launch(account, &args, dir.0.clone(), Place::Detached, String::new());
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(program.path);
     cmd.current_dir(&dir.0)
         .args(prefix)
         .args(&l.args)
@@ -238,6 +249,7 @@ fn run_text(
         cmd.env_remove(key);
     }
     cmd.envs(&l.env);
+    cmd.envs(program.env.iter().copied());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -391,6 +403,7 @@ mod tests {
             r#"
 if (!(Split-Path -Leaf (Get-Location)).StartsWith('claude-switch-naming-')) { exit 2 }
 if (Get-ChildItem -Force) { exit 3 }
+if ($env:DISABLE_AUTOUPDATER -ne '1') { exit 6 }
 if ($args[0] -ne '-p' -or $args[2] -ne 'haiku' -or $args[4] -ne 'json') { exit 4 }
 $request = [Console]::In.ReadToEnd()
 if (!$request.Contains('synthetic request') -or !$request.Contains('Existing topic labels: ["Build checks"]')) { exit 5 }
@@ -403,11 +416,28 @@ if (!$request.Contains('synthetic request') -or !$request.Contains('Existing top
         let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.to_str().unwrap()];
         let sample = [Excerpts { first: Some("synthetic request".into()), last: vec![] }];
         let topics = vec!["Build checks".into()];
-        let names = run(&config.accounts[0], &sample, Some(&topics), || false, &powershell, &args).unwrap();
+        let names = run(
+            &config.accounts[0],
+            &sample,
+            Some(&topics),
+            || false,
+            Program { path: &powershell, env: &[("DISABLE_AUTOUPDATER", "1")] },
+            &args,
+        )
+        .unwrap();
         assert_eq!(names.get(&0).map(|s| s.title.as_str()), Some("Synthetic title"));
         assert_eq!(names[&0].topic.as_deref(), Some("Build checks"));
         assert_eq!(
-            run(&config.accounts[0], &sample, None, || true, Path::new("must-not-run.exe"), &[]).unwrap_err().kind(),
+            run(
+                &config.accounts[0],
+                &sample,
+                None,
+                || true,
+                Program { path: Path::new("must-not-run.exe"), env: &[] },
+                &[]
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::Interrupted
         );
 
@@ -426,7 +456,7 @@ Start-Sleep -Seconds 30
             &sample,
             None,
             || signal.is_file() || started.elapsed() >= Duration::from_secs(10),
-            &powershell,
+            Program { path: &powershell, env: &[] },
             &args,
         )
         .unwrap_err();
