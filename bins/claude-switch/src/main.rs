@@ -61,6 +61,7 @@ mod save_queue;
 mod session_marks;
 mod session_panel;
 mod session_size;
+mod shell_open;
 mod source;
 mod state;
 mod stream_tab;
