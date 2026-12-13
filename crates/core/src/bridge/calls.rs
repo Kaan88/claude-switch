@@ -39,13 +39,16 @@ impl Calls {
         roots.config_file().with_file_name("worker-calls.json")
     }
 
-    fn parse(bytes: &[u8]) -> Self {
-        let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Self::default() };
+    fn decode(path: &Path, bytes: &[u8]) -> Result<Self, crate::Refusal> {
+        let v: Value = serde_json::from_slice(bytes).map_err(|e| crate::util::io_refusal("decode", path, &e))?;
         if v["version"].as_u64() != Some(2) {
-            return Self::default();
+            return Err(crate::Refusal::Io(format!("The structure of {} is not recognized.", path.display())));
         }
+        let Some(sessions) = v["sessions"].as_object() else {
+            return Err(crate::Refusal::Io(format!("The structure of {} is not recognized.", path.display())));
+        };
         let mut calls = Self::default();
-        for (session, jobs) in v["sessions"].as_object().into_iter().flatten() {
+        for (session, jobs) in sessions {
             let Some(session) = session_id(session) else { continue };
             for (job, c) in jobs.as_object().into_iter().flatten() {
                 if super::job_id(&format!("{job}.json")).is_none() {
@@ -65,12 +68,12 @@ impl Calls {
             }
         }
         calls.trim();
-        calls
+        Ok(calls)
     }
 
-    /// Reads `path`, returning an empty store only when the file does not exist (`NotFound`).
-    /// Any other read error fails so callers that save after loading never overwrite existing data
-    /// with an empty baseline.
+    /// Reads and decodes `path`, returning an empty store only when the file does not exist
+    /// (`NotFound`). Read errors and malformed or unrecognized JSON fail so callers that reload
+    /// keep their last good cache and callers that save never overwrite a damaged file.
     pub fn try_load(path: &Path) -> Result<Self, crate::Refusal> {
         crate::util::regular_target(path)?;
         let bytes = match crate::read_bounded(path, crate::APP_FILE_LIMIT) {
@@ -78,7 +81,7 @@ impl Calls {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(crate::util::io_refusal("read", path, &e)),
         };
-        Ok(Self::parse(&bytes))
+        Self::decode(path, &bytes)
     }
 
     /// Best-effort read for display: a missing, unreadable or unrecognized file reads as empty.
@@ -419,6 +422,23 @@ mod tests {
             drop(held);
 
             assert_eq!(Calls::load(&existing), initial, "existing entry stays intact after failed save");
+        }
+    }
+
+    #[test]
+    fn malformed_json_fails_try_load_and_save_while_display_load_returns_empty() {
+        let t = TempDir::new("worker-calls-malformed");
+        let path = t.0.join("worker-calls.json");
+        let mut fresh = Calls::default();
+        fresh.remember(S2, "job_b_1", &call("flash", None), 20);
+
+        for damaged in ["{not valid json", r#"{"version":1,"jobs":{}}"#, r#"{"version":2,"sessions":[]}"#] {
+            put(&path, damaged);
+            assert!(Calls::try_load(&path).is_err(), "try_load must fail on {damaged}");
+            assert!(Calls::load(&path).is_empty(), "display-only load keeps empty fallback for {damaged}");
+            assert!(fresh.save(&path).is_err(), "save must not overwrite damaged file {damaged}");
+            assert!(Calls::save_additions(&path, &fresh).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged, "damaged file left untouched");
         }
     }
 

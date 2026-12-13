@@ -3957,10 +3957,14 @@ it, the shell asks before deleting permanently, and declining keeps it). Switch 
 path is gone afterwards.
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
-handover links) is removed through the marks' merge, so another window's changes elsewhere are
-kept; other sessions' entries, including links that name it, are kept. Its summary in
-`meaning.json` is removed. (A summarizing run already going when the session is deleted can write
-its summary back; it names a session no longer listed and is never shown.)
+handover links) is removed under the marks lock through the marks' merge, so another window's
+changes elsewhere are kept; if any session in the current `marks.json` names the deleted session as
+its `parentSessionId`, its bare `parentSessionId` link is kept (with all other marks dropped) so
+multi-hop handover lineage (`A → B → C`) stays intact for saved worker-call lookups, and if the
+marks lock is busy the entry is left untouched. Other sessions' entries, including links that name
+it, are kept. Its summary in `meaning.json` is removed. (A summarizing run already going when the
+session is deleted can write its summary back; it names a session no longer listed and is never
+shown.)
 
 It is refused, with the item disabled and the reason as its hint (Running, Open in a tab,
 Pinned), while the session runs (a live pid in any account's `sessions/`, including the

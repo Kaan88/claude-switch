@@ -79,18 +79,17 @@ fn is_job(job: &str) -> bool {
 /// ancestors. On idle polls (`record == false`), only refreshes displayed details and retries
 /// pending writes so panes with over `KEPT` calls never evict and rewrite on every poll.
 ///
-/// Uses `try_lock` so contention skips this tick without blocking; returns `false` only when
-/// skipped due to lock contention.
-pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) -> bool {
+/// Called on the transcript worker thread (never the window thread), so waiting for `STORE.lock()`
+/// avoids dropping recordings or publishing unfilled rows on contention.
+pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) {
     if tasks.is_empty() && !has_pending() {
-        return true;
+        return;
     }
-    let Ok(mut guard) = STORE.try_lock() else { return false };
+    let Ok(mut guard) = STORE.lock() else { return };
     if let Some(store) = guard.as_mut() {
         store.fill(tasks, session, record, &bridge::folder(), claude_switch_core::usage::now_ms());
         HAS_PENDING.store(store.has_pending(), Ordering::Release);
     }
-    true
 }
 
 impl Store {
@@ -590,5 +589,98 @@ mod tests {
         store.fill(&mut tasks, Some(S1), false, &env.bridge_dir, 300);
         assert!(!store.has_pending());
         assert_eq!(std::fs::read(&calls_path).unwrap(), snapshot, "idle polls must not rewrite worker-calls.json");
+    }
+
+    #[test]
+    fn reload_keeps_last_good_cache_and_save_refuses_when_file_becomes_malformed() {
+        let env = TestEnv::new("malformed-reload");
+        env.link_handover(S2, S1);
+        let call = WorkerCall {
+            label: Some("review".into()),
+            worker: Some("deep".into()),
+            effort: Some("high".into()),
+            directory: None,
+        };
+        let mut store = env.store();
+        let mut initial = [task("job_ab_1-review", Some(call.clone()))];
+        store.fill(&mut initial, Some(S1), true, &env.bridge_dir, 100);
+
+        // Corrupt worker-calls.json on disk; its stamp changes, triggering a reload attempt.
+        let calls_path = Calls::path(&env.roots);
+        let damaged = "{truncated";
+        std::fs::write(&calls_path, damaged).unwrap();
+
+        // Display fill keeps the last good in-memory cache rather than dropping it to empty.
+        let mut view = [task("job_ab_1-review", None)];
+        store.fill(&mut view, Some(S2), false, &env.bridge_dir, 200);
+        assert_eq!(view[0].worker_call.as_deref(), Some(&call));
+
+        // Recording a new call fails to save and leaves the damaged file untouched on disk.
+        let new_call = WorkerCall {
+            label: Some("tests".into()),
+            worker: Some("flash".into()),
+            effort: Some("low".into()),
+            directory: None,
+        };
+        let mut extra = [task("job_ab_2-tests", Some(new_call))];
+        store.fill(&mut extra, Some(S1), true, &env.bridge_dir, 300);
+        assert!(store.has_pending(), "failed save stays pending");
+        assert_eq!(std::fs::read_to_string(&calls_path).unwrap(), damaged, "damaged file must not be overwritten");
+    }
+
+    #[test]
+    fn fill_waits_for_store_lock_instead_of_skipping_under_contention() {
+        struct ResetStore;
+        impl Drop for ResetStore {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = STORE.lock() {
+                    *guard = None;
+                }
+                HAS_PENDING.store(false, Ordering::Release);
+            }
+        }
+
+        let env = TestEnv::new("contention");
+        env.link_handover(S2, S1);
+        let saved = WorkerCall {
+            label: Some("review".into()),
+            worker: Some("deep".into()),
+            effort: Some("high".into()),
+            directory: None,
+        };
+        let recorded = WorkerCall {
+            label: Some("tests".into()),
+            worker: Some("flash".into()),
+            effort: Some("low".into()),
+            directory: None,
+        };
+        let calls_path = Calls::path(&env.roots);
+        let mut seed = Calls::default();
+        assert!(seed.remember(S1, "job_ab_1-review", &Arc::new(saved.clone()), 10));
+        seed.save(&calls_path).unwrap();
+
+        let _reset = ResetStore;
+        init(env.roots.clone());
+
+        // Hold STORE while a worker thread calls fill for both a lookup and a recording.
+        let guard = STORE.lock().unwrap();
+        let worker = std::thread::spawn({
+            let recorded = recorded.clone();
+            move || {
+                let mut tasks = [task("job_ab_1-review", None), task("job_ab_2-tests", Some(recorded))];
+                fill(&mut tasks, Some(S2), true);
+                tasks
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        drop(guard);
+
+        let tasks = worker.join().unwrap();
+        assert_eq!(tasks[0].worker_call.as_deref(), Some(&saved), "lookup must wait for lock instead of skipping");
+        assert_eq!(
+            Calls::load(&calls_path).get(S2, "job_ab_2-tests").as_deref(),
+            Some(&recorded),
+            "recording must wait for lock instead of being dropped"
+        );
     }
 }
