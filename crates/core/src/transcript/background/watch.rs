@@ -31,7 +31,8 @@ enum Call {
         label: String,
         start_ms: Option<i64>,
     },
-    Mcp,
+    /// An MCP call, with what a workers `run` call named (its worker, label and effort).
+    Mcp(Option<std::sync::Arc<crate::bridge::WorkerCall>>),
     /// A workers `result` call on these jobs.
     WorkerWait(Vec<String>),
     Workflow,
@@ -84,6 +85,9 @@ pub struct CarriedMcp {
     pub start_ms: Option<i64>,
     /// The newest time a workers `result` answer said it still runs.
     pub alive_ms: Option<i64>,
+    /// What its `run` call named, read from the left transcript: the session that follows holds
+    /// no `run` call, and the left transcript may soon be in the Recycle Bin.
+    pub worker_call: Option<std::sync::Arc<crate::bridge::WorkerCall>>,
 }
 
 impl CarriedMcp {
@@ -378,7 +382,10 @@ impl Work {
                             .take(32)
                             .collect(),
                     ),
-                    _ if name.starts_with("mcp__") => Call::Mcp,
+                    _ if name.starts_with("mcp__") => Call::Mcp(
+                        (name == "mcp__workers__run")
+                            .then(|| std::sync::Arc::new(crate::bridge::WorkerCall::from_input(input))),
+                    ),
                     _ => Call::Other,
                 };
                 self.calls.insert(tool.into(), call);
@@ -454,11 +461,11 @@ impl Work {
                     self.shells.insert(shell.id);
                 }
             }
-            Call::Mcp => {
+            Call::Mcp(worker_call) => {
                 if let Some((name, job, id)) = chat::result_text(content).find_map(mcp_start) {
                     self.mcp.insert(
                         id.into(),
-                        CarriedMcp { job: job.into(), name: name.into(), start_ms: at, alive_ms: None },
+                        CarriedMcp { job: job.into(), name: name.into(), start_ms: at, alive_ms: None, worker_call },
                     );
                 }
             }
