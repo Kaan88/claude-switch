@@ -832,6 +832,36 @@ impl AppState {
     }
 }
 
+/// Outcome of a non-blocking poll of an [`mdshared_app::job::Job`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PollJob<T> {
+    Pending,
+    Done(T),
+    Panicked,
+}
+
+/// Polls `job` without losing either wake race:
+/// 1. calls [`Job::take`] before [`Job::running`], so a result stored before `running` clears is
+///    collected immediately on the final wake;
+/// 2. if `running()` is false after an empty `take()`, calls `take()` once more so a result stored
+///    between those two checks is never discarded as a panic.
+pub(crate) fn poll_job<T: Send + 'static>(job: &Job<T>) -> PollJob<T> {
+    poll_job_with(|| job.take(), || job.running())
+}
+
+pub(crate) fn poll_job_with<T>(mut take: impl FnMut() -> Option<T>, running: impl FnOnce() -> bool) -> PollJob<T> {
+    if let Some(value) = take() {
+        return PollJob::Done(value);
+    }
+    if running() {
+        return PollJob::Pending;
+    }
+    match take() {
+        Some(value) => PollJob::Done(value),
+        None => PollJob::Panicked,
+    }
+}
+
 mod recovery;
 
 fn appearance(config: &Config, forced_dark: Option<bool>, high_contrast: bool) -> (Tokens, Appearance, (Scheme, Rgb)) {

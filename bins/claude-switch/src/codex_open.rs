@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use claude_switch_core::{Launch, Session, launch, sessions::folder_name};
 use mdshared_app::job::Job;
 
-use crate::state::AppState;
+use crate::state::{AppState, PollJob, poll_job};
 use crate::term::Term;
 
 /// Above this many characters the deep link may be cut by the shell, so the chat is asked to read
@@ -341,6 +341,17 @@ impl AppState {
         Ok(CodexStart::Queued(id))
     }
 
+    /// Moves reviews off cancelled Codex openings back to the Sessions strip right away (e.g. when
+    /// a quit was aborted after cancelling them), so a stalled worker cannot hold the review away
+    /// from the user.
+    pub(crate) fn park_cancelled_codex_reviews(&mut self, now: std::time::Instant) {
+        let reviews: Vec<_> =
+            self.codex_openings.iter_mut().filter(|o| o.job.cancelled()).filter_map(|o| o.review.take()).collect();
+        for review in reviews {
+            self.park_codex_review(review, now);
+        }
+    }
+
     /// Ties a handover review dialog to its in-flight Codex opening so the handover is marked
     /// opened only once the tab attaches and returns to review with the error if starting fails.
     pub(crate) fn attach_codex_review(&mut self, opening_id: u64, review: Box<crate::compact_dialog::Compact>) {
@@ -375,24 +386,28 @@ impl AppState {
     }
 
     /// Collects finished background Codex openings: attaches each started tab or reports its error.
-    /// Calls `Job::take()` first so a wake that fires before `running` clears is never missed.
+    /// Uses [`poll_job`] (`take()` -> `running()` -> second `take()`) so neither wake race drops
+    /// or stalls a finished opening. While quitting (or if the opening was cancelled), never
+    /// attaches a tab or marks a handover opened; parks any review back in the strip so an exit
+    /// cancellation keeps it accessible while exit still preserves the startup offer on disk.
     pub fn take_codex_openings(&mut self, now: std::time::Instant) -> bool {
         let mut changed = false;
         let mut attached = false;
         let mut i = 0;
         while i < self.codex_openings.len() {
-            let outcome = match self.codex_openings[i].job.take() {
-                Some(outcome) => outcome,
-                None if !self.codex_openings[i].job.running() => Err("The Codex launcher stopped unexpectedly.".into()),
-                None => {
+            let outcome = match poll_job(&self.codex_openings[i].job) {
+                PollJob::Done(outcome) => outcome,
+                PollJob::Panicked => Err("The Codex launcher stopped unexpectedly.".into()),
+                PollJob::Pending => {
                     i += 1;
                     continue;
                 }
             };
             let opening = self.codex_openings.remove(i);
             changed = true;
+            let quitting_or_cancelled = self.quit || opening.job.cancelled();
             match outcome {
-                Ok(Some(started)) => {
+                Ok(Some(started)) if !quitting_or_cancelled => {
                     let focus = opening.id == self.codex_opening_seq
                         && self.tabs.selection_gen() == opening.tab_gen
                         && self.tabs.shown_id() == opening.origin_tab;
@@ -405,8 +420,18 @@ impl AppState {
                         }
                     }
                 }
-                Ok(None) => {
-                    // Cancelled (e.g. window closing): keep any review unmarked for next startup.
+                Ok(_) => {
+                    // Quitting or cancelled: drop any started terminal without attaching or
+                    // marking opened, and park the review in the strip if exit is later cancelled.
+                    if let Some(review) = opening.review {
+                        self.park_codex_review(review, now);
+                    }
+                }
+                Err(why) if quitting_or_cancelled => {
+                    if let Some(mut review) = opening.review {
+                        review.codex_open_failed(why);
+                        self.park_codex_review(review, now);
+                    }
                 }
                 Err(why) => {
                     if let Some(review) = opening.review {

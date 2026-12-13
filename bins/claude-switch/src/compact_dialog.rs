@@ -8,7 +8,7 @@ use crate::compact_open::{self, names};
 use crate::compact_runner as runner;
 use crate::dialogs::{CANCEL, Dialog, OK};
 use crate::source::Source;
-use crate::state::{AppState, Target};
+use crate::state::{AppState, PollJob, Target, poll_job};
 use claude_switch_core::{Session, compact};
 pub use draw::draw_history_row;
 use editor::Editor;
@@ -405,18 +405,22 @@ impl AppState {
     pub fn take_compact_jobs(&mut self) -> bool {
         let mut changed = false;
         if let Some(job) = &self.compact.offers_job {
-            if let Some(offers) = job.take() {
-                self.compact.offers = Some(offers);
-                self.compact.offers_job = None;
-                if let Some(Dialog::Compact(dialog)) = &mut self.dialog {
-                    dialog.offers = offers;
+            match poll_job(job) {
+                PollJob::Done(offers) => {
+                    self.compact.offers = Some(offers);
+                    self.compact.offers_job = None;
+                    if let Some(Dialog::Compact(dialog)) = &mut self.dialog {
+                        dialog.offers = offers;
+                    }
+                    for bg in &mut self.compact.jobs.list {
+                        bg.dialog.offers = offers;
+                    }
+                    changed = true;
                 }
-                for bg in &mut self.compact.jobs.list {
-                    bg.dialog.offers = offers;
+                PollJob::Panicked => {
+                    self.compact.offers_job = None;
                 }
-                changed = true;
-            } else if !job.running() {
-                self.compact.offers_job = None;
+                PollJob::Pending => {}
             }
         }
         self.compact.retiring.retain(Job::running);
@@ -1332,11 +1336,17 @@ impl Compact {
     /// Background "In Codex CLI" failed: returns the dialog to review with the error so the user
     /// can retry or choose another target.
     pub(crate) fn codex_open_failed(&mut self, why: String) {
+        self.codex_open_cancelled();
+        self.error(why);
+    }
+
+    /// Background "In Codex CLI" did not attach (quitting or cancelled): makes the review parkable
+    /// and retryable again without marking it opened.
+    pub(crate) fn codex_open_cancelled(&mut self) {
         self.acted = false;
         self.opening_codex = None;
         self.phase = Phase::Preview;
         self.choice = None;
-        self.error(why);
     }
 
     /// The review was discarded without opening it: the copy saved on arrival is deleted.

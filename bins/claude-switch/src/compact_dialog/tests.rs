@@ -770,16 +770,26 @@ fn in_codex_marks_handover_opened_only_after_attach_and_returns_to_review_on_fai
     );
     assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_none(), "no success toast before attach");
 
-    // Background worker fails on missing folder -> review returns with error and stays unopened.
+    // Background worker fails on missing folder -> queued as Finished so typing is never
+    // interrupted; once the keyboard rests, open_finished_handover returns the review with error
+    // and kicks off a fresh offers re-probe while keeping cached offers visible immediately.
+    st.compact.offers = Some(crate::codex_open::Offers { codex: true, chatgpt: false });
+    st.compact.jobs.typed = Some(now);
     let end = Instant::now() + std::time::Duration::from_secs(10);
     while !st.take_codex_openings(now) {
         assert!(Instant::now() < end, "codex opening did not settle");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(st.tabs.list.len() == 1, "no Codex tab created on failure");
+    assert!(!st.open_finished_handover(now), "held back while the user is typing");
+    assert!(st.dialog.is_none(), "modal did not pop over active typing");
+    let rested = now + crate::handover_jobs::TYPING_HOLD;
+    assert!(st.open_finished_handover(rested), "reopens once the keyboard rests");
+    assert!(st.compact.offers_job.is_some(), "reopening a review re-probes offers in the background");
     let returned = compact(&st);
     assert!(returned.is_review(), "returned to the handover review UI");
     assert!(returned.parkable(), "remains retryable and parkable");
+    assert!(returned.offers.codex, "cached offers shown immediately while re-probing");
     assert!(
         returned.notice_text().is_some_and(|t| t.contains("not available")),
         "shows the spawn failure in the review: {:?}",
@@ -807,4 +817,58 @@ fn in_codex_marks_handover_opened_only_after_attach_and_returns_to_review_on_fai
     assert_eq!(ids[at + 1], tab.id, "attached beside the source session's tab");
     assert!(compact::unopened(&roots).unwrap().is_empty(), "marked opened only once the tab attached");
     assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_some(), "keeps-original toast shown on attach");
+}
+
+#[test]
+fn quitting_does_not_attach_codex_or_clear_unopened_and_cancelled_exit_returns_review_to_strip() {
+    let scratch = crate::testing::Scratch::created("cs-codex-quit-keep");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let folder = crate::testing::Scratch::created("cs-codex-quit-folder");
+    let mut st = app();
+    st.source = Source::Real(roots.clone());
+    let now = Instant::now();
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: false };
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nKeep across quit.".into())));
+    dialog.delete_original = true;
+    let saved = dialog.arrived.clone().expect("saved unopened");
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), saved.clone())]);
+
+    // 1. Opening completes while `st.quit` is true (e.g. waiting on another job): never attach or
+    //    clear the unopened marker, and park the review in the strip in case exit is cancelled.
+    st.push_codex_test_success(folder.to_path_buf(), Some(source.id.clone()), Box::new(dialog));
+    st.quit = true;
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_codex_openings(now) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(st.tabs.list.is_empty(), "never attaches Codex while quitting");
+    assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_none(), "no opened toast while quitting");
+    assert_eq!(
+        compact::unopened(&roots).unwrap(),
+        [(source.id.clone(), saved.clone())],
+        "unopened marker stays on disk for next startup"
+    );
+    // Simulate exit cancellation (`st.quit = false`): the review is right in the strip as Ready.
+    st.quit = false;
+    assert_eq!(st.compact.jobs.list.len(), 1);
+    assert_eq!(st.compact.jobs.list[0].state, crate::handover_jobs::State::Ready);
+    assert!(st.compact.jobs.list[0].dialog.parkable());
+
+    // 2. An opening cancelled during quit that finishes after exit is cancelled also parks back in
+    //    the strip without attaching or clearing the unopened marker.
+    let parked = st.compact.jobs.list.pop().unwrap().dialog;
+    st.push_codex_test_success(folder.to_path_buf(), Some(source.id.clone()), parked);
+    st.codex_openings[0].job.cancel();
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_codex_openings(now) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(st.tabs.list.is_empty(), "cancelled opening does not attach after exit is cancelled");
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id, saved)]);
+    assert_eq!(st.compact.jobs.list.len(), 1);
+    assert_eq!(st.compact.jobs.list[0].state, crate::handover_jobs::State::Ready);
 }

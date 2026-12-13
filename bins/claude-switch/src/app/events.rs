@@ -746,6 +746,7 @@ impl AppState {
         self.capture_window(cx);
         if let Err(stop) = self.exit_saves() {
             self.quit = false;
+            self.park_cancelled_codex_reviews(cx.now());
             let restarting = std::mem::take(&mut self.switch_update.restarting);
             match stop {
                 ExitStop::Handover(error) => self.error("Could not keep the automatic handover", error),
@@ -768,6 +769,7 @@ impl AppState {
         }
         if !self.finish_chat_clipboard() {
             self.quit = false;
+            self.park_cancelled_codex_reviews(cx.now());
             self.switch_update.restarting = false;
             self.error(
                 "Chat could not put your clipboard back",
@@ -791,6 +793,7 @@ impl AppState {
                     crate::resume_tabs::restart::clear(&file.with_file_name("terminal-tabs.json"));
                 }
                 self.quit = false;
+                self.park_cancelled_codex_reviews(cx.now());
                 self.error("Could not restart Claude Switch", error.to_string());
                 cx.request_redraw_all();
                 return;

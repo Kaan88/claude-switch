@@ -458,3 +458,47 @@ fn a_slow_codex_opening_does_not_steal_focus_after_tab_switch_or_newer_opening()
     assert_eq!(st.tabs.shown().map(|t| t.label.as_str()), Some("Codex · six"), "slower older #5 stays in background");
     assert!(st.tabs.list.iter().any(|t| t.label == "Codex · five"));
 }
+
+#[test]
+fn poll_job_retries_take_after_running_turns_false() {
+    use crate::state::{PollJob, poll_job_with};
+    // Worker finishes between the first empty `take()` and `!running()`: second `take()` saves it.
+    let mut calls = 0;
+    let outcome = poll_job_with(
+        || {
+            calls += 1;
+            (calls == 2).then_some(42u32)
+        },
+        || false,
+    );
+    assert_eq!(outcome, PollJob::Done(42));
+    assert_eq!(calls, 2);
+
+    // Truly panicked (empty before and after `!running()`).
+    let mut calls = 0;
+    let panicked: PollJob<u32> = poll_job_with(
+        || {
+            calls += 1;
+            None
+        },
+        || false,
+    );
+    assert_eq!(panicked, PollJob::Panicked);
+    assert_eq!(calls, 2);
+
+    // Still running: stops after one `take()`.
+    let mut calls = 0;
+    let pending: PollJob<u32> = poll_job_with(
+        || {
+            calls += 1;
+            None
+        },
+        || true,
+    );
+    assert_eq!(pending, PollJob::Pending);
+    assert_eq!(calls, 1);
+
+    // Result already present on first `take()`: never asks `running()`.
+    let ready = poll_job_with(|| Some(7u32), || panic!("should not check running"));
+    assert_eq!(ready, PollJob::Done(7));
+}

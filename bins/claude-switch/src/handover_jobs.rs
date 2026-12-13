@@ -250,26 +250,30 @@ impl AppState {
     }
 
     fn show_review(&mut self, mut dialog: Box<Compact>, settle_from: Option<Instant>) {
-        if !self.source.is_demo() && self.compact.offers.is_none() {
-            self.ensure_codex_offers();
-        }
+        // Show the cached offers at once (in `reopened`) and kick off a fresh background probe so
+        // reopening a parked review picks up installs or removals without blocking the window.
         dialog.reopened(self, settle_from);
+        self.ensure_codex_offers();
         self.dialog = Some(Dialog::Compact(dialog));
     }
 
+    /// Parks a handover review back in the Sessions strip without marking it opened (e.g. when a
+    /// Codex opening was stopped by a quit that may later be cancelled).
+    pub(crate) fn park_codex_review(&mut self, mut dialog: Box<Compact>, now: Instant) {
+        dialog.codex_open_cancelled();
+        let id = self.compact.jobs.next_id();
+        self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
+    }
+
     /// Returns a handover review whose background "In Codex CLI" opening failed, with the error
-    /// shown in the review so the user can retry or pick another target; parks it as ready to
-    /// open automatically if another modal or menu is currently over the window.
+    /// shown in the review: queues it as `State::Finished` so [`Self::open_finished_handover`]
+    /// applies its modal and keyboard-idle (`TYPING_HOLD`) checks before reopening.
     pub(crate) fn return_failed_codex_review(&mut self, mut dialog: Box<Compact>, why: String, now: Instant) {
         dialog.codex_open_failed(why.clone());
-        if self.nothing_over() && !self.usage.popup.open && !self.quit {
-            self.show_review(dialog, Some(now));
-        } else {
-            let id = self.compact.jobs.next_id();
-            self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Finished });
-            if !self.quit {
-                self.error("Could not open Codex", why);
-            }
+        let id = self.compact.jobs.next_id();
+        self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Finished });
+        if !self.quit && (!self.nothing_over() || self.usage.popup.open || self.handover_held(now).is_some()) {
+            self.error("Could not open Codex", why);
         }
     }
 
