@@ -640,8 +640,12 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
                 *expected = Some(snap);
             }
             duplicates::verify_coverage(&item.found).map_err(|k| k.text().to_owned())?;
+            if std::fs::canonicalize(&item.found.key.file).ok().as_deref() != Some(&plan.transcript) {
+                return Err(duplicates::Kept::Changed.text().into());
+            }
             if backup.is_none() {
-                verify_candidate(&item.found, &plan.transcript)?;
+                duplicates::verify_candidate(&item.found, &plan.transcript, crate::list::now_ms())
+                    .map_err(|k| k.text().to_owned())?;
             }
             Ok(())
         };
@@ -660,7 +664,10 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             &item.key.file,
             recycle.as_ref(),
             also,
-            (verify_before_move, verify_folder, |path| verify_candidate(&item.found, path)),
+            (verify_before_move, verify_folder, |file| {
+                duplicates::verify_candidate_handle(&item.found, file, crate::list::now_ms())
+                    .map_err(|k| k.text().to_owned())
+            }),
         ) {
             Ok(outcome) => {
                 let folder_error =
@@ -681,13 +688,6 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
         }
     }
     DeleteReport { roots, outcomes }
-}
-
-fn verify_candidate(found: &Found, path: &Path) -> Result<(), String> {
-    if std::fs::canonicalize(&found.key.file).ok().as_deref() != Some(path) {
-        return Err(duplicates::Kept::Changed.text().into());
-    }
-    duplicates::verify_candidate(found, path, crate::list::now_ms()).map_err(|k| k.text().to_owned())
 }
 
 /// The demo's findings: in each of the first folders with three sessions or more, its oldest

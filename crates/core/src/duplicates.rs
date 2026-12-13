@@ -71,7 +71,6 @@ const BOOKKEEPING: &[&str] = &[
     "summary",
     "ai-title",
     "agent-name",
-    "agent-setting",
     "cost-state",
     "data-flow-records",
     "data-flow-incomplete",
@@ -217,8 +216,8 @@ pub struct Transcript {
     pub digest: Digest,
     /// Conversation, title and resume records in file order.
     turns: Vec<Record>,
-    project: Option<Arc<Path>>,
-    folders: HashMap<String, Arc<Path>>,
+    project: Option<Arc<str>>,
+    folders: HashMap<String, Arc<str>>,
     uuids: HashSet<Arc<str>>,
     repeated_uuid: bool,
     /// The newest usable timestamp among its conversation records.
@@ -234,27 +233,45 @@ pub struct Transcript {
 #[derive(Clone, Debug)]
 struct Record {
     digest: [u8; 32],
-    cwd: Option<Arc<Path>>,
+    cwd: Option<Arc<str>>,
     uuid: Option<Arc<str>>,
     links: [Option<Box<str>>; RECORD_LINKS.len()],
 }
 
-/// Resolves aliases for existing folders. An old, missing folder can still be compared by its
-/// absolute recorded path. Keep paths with unresolved parent components or inaccessible metadata.
-fn project_folder(cwd: &str) -> Option<Arc<Path>> {
+/// Compares recorded project paths without probing drives, network shares, or symlinks.
+fn project_folder(cwd: &str) -> Option<Arc<str>> {
     let path = Path::new(cwd);
-    if !path.is_absolute() {
+    if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
         return None;
     }
-    match std::fs::canonicalize(path) {
-        Ok(real) if real.is_dir() => Some(real.into()),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && !path.components().any(|c| c == std::path::Component::ParentDir) =>
-        {
-            Some(path.into())
-        }
-        _ => None,
+    #[cfg(windows)]
+    {
+        // Components normalize separators and interior dots. Keep prefixes, including verbatim
+        // paths, distinct. Windows' ordinal case comparison is applied by same_project.
+        let normalized: PathBuf = path.components().collect();
+        normalized.to_str().map(|s| Arc::from(s.replace('/', "\\")))
+    }
+    #[cfg(not(windows))]
+    Some(Arc::from(cwd))
+}
+
+fn same_project(a: Option<&str>, b: Option<&str>) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::CompareStringOrdinal;
+        let a: Vec<u16> = a.encode_utf16().collect();
+        let b: Vec<u16> = b.encode_utf16().collect();
+        // SAFETY: both UTF-16 buffers are live and their explicit lengths fit in i32
+        // (any record is bounded by MAX_TRANSCRIPT).
+        unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
     }
 }
 
@@ -341,7 +358,7 @@ impl Transcript {
         if is_bookkeeping(kind, v) {
             return true;
         }
-        let metadata = matches!(kind, "custom-title" | "last-prompt");
+        let metadata = matches!(kind, "custom-title" | "last-prompt" | "agent-setting");
         let recognized = match kind {
             "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
             "attachment" => !v["attachment"].is_null(),
@@ -546,7 +563,11 @@ fn hash_value(v: &Value, h: &mut Context) {
 /// Matches in file order and translates each edge through its already matched target. Duplicate
 /// UUIDs and edges to records we cannot map (such as dangling or forward links) leave the copy kept.
 fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
-    if part.project.is_none() || part.project != whole.project || part.repeated_uuid || whole.repeated_uuid {
+    if part.project.is_none()
+        || !same_project(part.project.as_deref(), whole.project.as_deref())
+        || part.repeated_uuid
+        || whole.repeated_uuid
+    {
         return false;
     }
     let mut mapping: HashMap<&str, &str> = HashMap::new();
@@ -554,7 +575,7 @@ fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
     for (index, want) in part.turns.iter().enumerate() {
         let matches = |have: &Record| {
             want.digest == have.digest
-                && want.cwd == have.cwd
+                && same_project(want.cwd.as_deref(), have.cwd.as_deref())
                 && want.uuid.is_some() == have.uuid.is_some()
                 && want.links.iter().zip(&have.links).all(|(from, to)| match (from.as_deref(), to.as_deref()) {
                     (None, None) => true,
@@ -979,15 +1000,15 @@ pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
     if !meta.is_file() || is_reparse(&meta) {
         return None;
     }
-    digest_open_file(File::open(file).ok()?, max)
+    digest_open_file(&File::open(file).ok()?, max)
 }
 
-fn digest_open_file(mut f: File, max: u64) -> Option<(Digest, u64)> {
+fn digest_open_file(mut f: &File, max: u64) -> Option<(Digest, u64)> {
     let meta = f.metadata().ok()?;
     if !meta.is_file() || is_reparse(&meta) {
         return None;
     }
-    let before = crate::sessions::Stamp::of_file(&f)?;
+    let before = crate::sessions::Stamp::of_file(f)?;
     if before.size() > max {
         return None;
     }
@@ -1005,7 +1026,7 @@ fn digest_open_file(mut f: File, max: u64) -> Option<(Digest, u64)> {
         }
         hasher.update(&buf[..n]);
     }
-    let after = crate::sessions::Stamp::of_file(&f)?;
+    let after = crate::sessions::Stamp::of_file(f)?;
     if after != before || total != before.size() {
         return None;
     }
@@ -1013,7 +1034,7 @@ fn digest_open_file(mut f: File, max: u64) -> Option<(Digest, u64)> {
 }
 
 /// Computes the SHA-256 digest of the first `prefix_len` bytes of `file` (refusing symlinks,
-/// folders, shorter files and read errors).
+/// folders, shorter files and read errors). Growth is allowed only after a newline.
 pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
     if prefix_len == 0 || prefix_len > MAX_TRANSCRIPT {
         return None;
@@ -1026,6 +1047,7 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
     let mut hasher = Context::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     let mut remaining = prefix_len;
+    let mut last = 0;
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = f.read(&mut buf[..want]).ok()?;
@@ -1033,7 +1055,11 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
             return None;
         }
         hasher.update(&buf[..n]);
+        last = buf[n - 1];
         remaining -= n as u64;
+    }
+    if last != b'\n' && f.read(&mut buf[..1]).ok()? != 0 {
+        return None;
     }
     Some(Digest { bytes: prefix_len, sha256: finish_sha256(hasher) })
 }
@@ -1075,12 +1101,8 @@ pub fn verify_coverage(found: &Found) -> Result<(), Kept> {
     Ok(())
 }
 
-/// Re-reads the exact candidate just before the move. On Windows the file denies write and delete
-/// sharing during the read. The handle closes on return so the shell can perform the move.
+/// Re-reads the candidate at its original path before preparing a backup.
 pub fn verify_candidate(found: &Found, path: &Path, now_ms: u64) -> Result<(), Kept> {
-    if found.digest.bytes == 0 || found.digest.bytes > MAX_TRANSCRIPT {
-        return Err(Kept::Changed);
-    }
     let meta = std::fs::symlink_metadata(path).map_err(|_| Kept::Changed)?;
     if !meta.is_file() || is_reparse(&meta) {
         return Err(Kept::Changed);
@@ -1094,6 +1116,14 @@ pub fn verify_candidate(found: &Found, path: &Path, now_ms: u64) -> Result<(), K
         options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|_| Kept::Changed)?;
+    verify_candidate_handle(found, &file, now_ms)
+}
+
+/// Verifies the bytes and quiet window on the same open file that Windows will rename.
+pub fn verify_candidate_handle(found: &Found, file: &File, now_ms: u64) -> Result<(), Kept> {
+    if found.digest.bytes == 0 || found.digest.bytes > MAX_TRANSCRIPT {
+        return Err(Kept::Changed);
+    }
     let Some((digest, modified_ms)) = digest_open_file(file, found.digest.bytes) else {
         return Err(Kept::Changed);
     };

@@ -155,8 +155,9 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   scans transcripts within a 64 MiB limit off the window's thread (`claude_switch_core::duplicates`,
   tagged with a scan generation number) and compares whole conversation-carrying records after
   ignoring copy-specific `sessionId` and `timestamp` fields and non-displayed bookkeeping types.
-  It checks the project folder and uses matched record UUIDs to verify parent, tool-result and
-  rewind links. User titles and last-prompt records count as content;
+  It compares recorded project paths without filesystem access and uses matched record UUIDs to
+  verify parent, tool-result and rewind links. User titles, agent settings and last-prompt records
+  count as content;
   malformed lines, unknown types, ambiguous ids across accounts (tracked before deduplication in
   `sessions::ScanCache`, with any metadata error marking partial), live tabs, undated original
   turns and candidates with unheld sibling-folder files are kept. Two kinds are listed with their
@@ -170,9 +171,10 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   transcript and folder under `<appdata>/claude-switch/duplicates-backup/`, capped at 256 MiB
   and 10,000 entries across pending and retained backups, before moving via
   Windows `IFileOperation` recycle-only (`FOFX_RECYCLEONDELETE`, progress sink, checked
-  `GetAnyOperationsAborted` HRESULT). It re-verifies the candidate's SHA-256 after queuing the
-  shell operation, checks the sibling folder just before its own move, and reports the backup
-  path if a move goes unconfirmed or backup cleanup fails. DESIGN.md "Clean up
+  `GetAnyOperationsAborted` HRESULT). It re-verifies the candidate's SHA-256 on the handle used
+  for a same-volume rename into private staging before recycling. Holder growth requires a
+  newline at the scanned boundary. It checks the sibling folder just before its own move and
+  reports retained staged files and backup paths. DESIGN.md "Clean up
   duplicates". Checked: core and window tests covering every review finding and negative case. Not
   seen: the running app on the owner's sessions (the 8 found by hand on 2026-12-10).
 - **Session records of ended processes** (owner, 2026-12-13; done 2026-12-13 on

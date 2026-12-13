@@ -731,14 +731,14 @@ fn identical_records_in_different_projects_are_not_copies() {
 }
 
 #[test]
-fn copy_matches_folder_aliases_and_uuid_links_and_keeps_missing_titles_and_rewinds() {
+fn copy_matches_uuid_links_and_keeps_missing_titles_and_rewinds() {
     let t = TempDir::new("duplicate-project-links");
     let project = t.0.join("work");
     std::fs::create_dir(&project).unwrap();
     let build = |id: &str, title: &str, changed_link: Option<&str>, rewind: bool| {
         let mut out =
             Transcript { id: id.into(), key: key("main", id), modified_ms: NOW - 3 * HOUR, ..Default::default() };
-        let cwd = if id == "holder" { project.clone() } else { project.join(".") };
+        let cwd = &project;
         let at = "2026-12-02T12:00:00Z";
         let [root, first, second] = ["root", "first", "second"].map(|part| format!("{id}-{part}"));
         for (role, text, uuid, parent) in [
@@ -783,6 +783,57 @@ fn copy_matches_folder_aliases_and_uuid_links_and_keeps_missing_titles_and_rewin
     }
     assert!(find(&[holder, build("copy", "Another title", None, true)], &none(), NOW).is_empty());
     assert!(find(&[build("holder", "My title", None, false), copy], &none(), NOW).is_empty());
+}
+
+#[test]
+fn project_comparison_uses_recorded_paths_without_resolving_aliases() {
+    #[cfg(windows)]
+    {
+        let a = project_folder(r"\\unreachable.example.invalid\Share\Work\").unwrap();
+        let b = project_folder("//UNREACHABLE.example.invalid/share/work/.").unwrap();
+        let other = project_folder(r"\\unreachable.example.invalid\share\other").unwrap();
+        assert!(same_project(Some(&a), Some(&b)));
+        assert!(!same_project(Some(&a), Some(&other)));
+    }
+    #[cfg(not(windows))]
+    {
+        let a = project_folder("/unreachable/Work").unwrap();
+        for spelling in ["/unreachable/work", "/unreachable/Work/", "/unreachable/./Work"] {
+            let other = project_folder(spelling).unwrap();
+            assert!(!same_project(Some(&a), Some(&other)));
+        }
+    }
+}
+
+#[test]
+fn agent_settings_are_compared_as_whole_records() {
+    let mut holder = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
+    let mut copy = transcript("copy", NOW - 3 * HOUR, &BASE[..2], "b");
+    let setting = json!({"type":"agent-setting", "agentSetting":"custom", "extra":"kept"});
+    assert!(copy.add(&setting));
+    assert!(find(&[holder.clone(), copy.clone()], &none(), NOW).is_empty());
+    let mut different = setting.clone();
+    different["extra"] = json!("another setting");
+    assert!(holder.add(&different));
+    assert!(find(&[holder.clone(), copy.clone()], &none(), NOW).is_empty());
+    assert!(holder.add(&setting));
+    assert_eq!(find(&[holder, copy], &none(), NOW).len(), 1);
+}
+
+#[test]
+fn holder_growth_requires_a_newline_at_the_scanned_boundary() {
+    let (_t, long, short) = pair("dup-no-trailing-newline");
+    let text = lines("a", 4);
+    put(&long, text.strip_suffix('\n').unwrap());
+    old(&long);
+    let entries = [entry("long", "main", &long), entry("short", "main", &short)];
+    let later = crate::modified_ms(&short) + QUIET_MS + 1000;
+    let found = scan(&entries, &none(), later).remove(0);
+    assert_eq!(still_holds(&found, later), Ok(()));
+    let mut file = File::options().append(true).open(&long).unwrap();
+    writeln!(file, "{}", record("user", json!("new turn"), "new", "2026-12-02T12:00:00Z")).unwrap();
+    drop(file);
+    assert_eq!(still_holds(&found, later), Err(Kept::HolderMissing));
 }
 
 /// Finding 3: `snapshot_folder` + `verify_folder_snapshot` detects late files and directory

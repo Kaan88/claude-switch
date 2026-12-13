@@ -4087,9 +4087,10 @@ bookkeeping records (`progress`, `summary`, `ai-title`, `cost-state`,
 `file-history-snapshot`, `turn_duration` and non-enqueue `queue-operation`s) may be ignored. Every
 conversation-carrying or user-visible record (`user`, `assistant`, `attachment`, `away_summary`,
 `local_command`, `stop_hook_summary`, `informational`, `compact_boundary`, `microcompact_boundary`,
-`task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, and
+`task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, `agent-setting`, and
 `queue-operation` enqueues) is compared as a whole JSON record. The comparison ignores the
-copy's `sessionId` and `timestamp`, compares `cwd` as a folder, and translates parent, tool-result
+copy's `sessionId` and `timestamp`, compares recorded `cwd` paths without filesystem access
+(normalised and case-insensitive on Windows, exact elsewhere), and translates parent, tool-result
 and rewind links through the matched record UUIDs. Unknown types, duplicate UUIDs, and links
 whose targets cannot be proven keep the candidate. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
@@ -4130,7 +4131,8 @@ refuses such a holder as defense in depth).
 background `Job` via `delete::delete_to_bin`, leaving the list's own Delete verbatim as on main.
 Under the launch lock, each row is checked for saved pins, live tabs, account-path swaps and
 cross-account id ambiguity, then checked against `Bin::check_recycle_only`. The worker checks
-the holder's scanned-prefix SHA-256 digest and the sibling folder byte-for-byte match. It snapshots
+the holder's scanned-prefix SHA-256 digest and the sibling folder byte-for-byte match. If the
+holder grew, its scanned prefix must have ended in a newline. The worker snapshots
 the folder and checks the candidate's full digest and 15-minute quiet window. Before any move, `delete_to_bin` copies
 the transcript (and sibling folder, if present) into a Switch-owned safety backup under
 `<appdata>/claude-switch/duplicates-backup/<timestamp>/`. The worker verifies the backup against
@@ -4143,10 +4145,13 @@ refuses long paths and uses COM `IFileOperation` with `FOF_NO_UI | FOF_ALLOWUNDO
 FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING | FOFX_EARLYFAILURE` plus an
 `IFileOperationProgressSink` that aborts in `PreDeleteItem` unless `TSF_DELETE_RECYCLE_IF_POSSIBLE`
 is set and checks in `PostDeleteItem` that `hr >= 0` and a non-null Recycle Bin `IShellItem` was
-created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. The last transcript digest
-check runs after the shell queues the move and after all folder checks. Its Windows file handle
-denies writes and deletes during hashing. The check releases the handle so the shell can take
-delete access, leaving a race between releasing it and the shell moving the item. The safety backup is removed
+created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. On Windows, the last
+transcript check opens the candidate with delete access while denying write and delete sharing.
+It verifies the digest and renames that same open file into the private `staged` folder inside
+its backup. The rename requires the same volume and leaves the transcript in place on failure.
+The shell receives the staged path after the handle closes. If the staged file remains, the
+notice gives its exact path. A Recycle Bin restore points to the staging path, so move a restored
+transcript back to its projects folder to resume it. The safety backup is removed
 only once every planned item is confirmed in the Recycle Bin. If an item
 disappears without Recycle Bin confirmation, the backup is kept and the notice reports that it may
 have been deleted permanently along with the exact backup path. Cleanup errors also report the

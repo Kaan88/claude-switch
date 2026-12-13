@@ -10,6 +10,8 @@ use crate::{Config, Refusal, Roots};
 
 #[cfg(windows)]
 mod recycle_only;
+#[cfg(windows)]
+mod staging;
 
 /// Where deleted files go. The real one is the Recycle Bin; tests use a folder of their own, so
 /// no test ever touches the real Recycle Bin.
@@ -42,6 +44,28 @@ pub trait Bin: Send + Sync {
     fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
         verify()?;
         self.recycle_only(path)
+    }
+
+    /// Moves a verified duplicate transcript. The Windows shell implementation first renames
+    /// the verified open file into private staging.
+    fn recycle_transcript(
+        &self,
+        path: &Path,
+        backup: &Path,
+        verify: &mut dyn FnMut(&std::fs::File) -> Result<(), String>,
+    ) -> Result<(), Refusal> {
+        let mut check_error = None;
+        let moved = self.recycle_only_checked(path, &mut || {
+            let checked = std::fs::File::open(path).map_err(|e| e.to_string()).and_then(|file| verify(&file));
+            checked.map_err(|why| {
+                check_error = Some(transcript_kept(&why, backup));
+                io::Error::other(why)
+            })
+        });
+        if let Some(error) = check_error {
+            return Err(error);
+        }
+        recycle_confirmed(moved, path, backup).map_err(Refusal::RecycleUnconfirmed)
     }
 }
 
@@ -182,6 +206,16 @@ impl Bin for RecycleBin {
             verify()?;
             self.recycle(path)
         }
+    }
+
+    #[cfg(windows)]
+    fn recycle_transcript(
+        &self,
+        path: &Path,
+        backup: &Path,
+        verify: &mut dyn FnMut(&std::fs::File) -> Result<(), String>,
+    ) -> Result<(), Refusal> {
+        staging::recycle_staged(path, backup, verify, |staged| self.recycle_only(staged))
     }
 }
 
@@ -427,7 +461,8 @@ pub fn delete_unattended(
 /// - runs `verify_before_move` after the bin check and again after the backup;
 /// - copies the transcript (and sibling folder, if present) to a Switch-owned backup folder under
 ///   `<appdata>/claude-switch/duplicates-backup/<timestamp>/` before any move;
-/// - verifies the transcript immediately before the recycle operation, after all folder work;
+/// - verifies the transcript after all folder work, then on Windows renames it by the same
+///   handle into same-volume private staging before recycling it;
 /// - runs `verify_folder` immediately before moving any sibling folder;
 /// - removes the backup after every planned item is confirmed in the Recycle Bin.
 pub fn delete_to_bin(
@@ -440,7 +475,7 @@ pub fn delete_to_bin(
     verify: (
         impl FnMut(&Plan, Option<&Path>) -> Result<(), String>,
         impl FnMut(&Path) -> Result<(), String>,
-        impl FnMut(&Path) -> Result<(), String>,
+        impl FnMut(&std::fs::File) -> Result<(), String>,
     ),
 ) -> Result<DuplicateOutcome, Refusal> {
     let (mut verify_before_move, mut verify_folder, mut verify_transcript) = verify;
@@ -458,18 +493,9 @@ pub fn delete_to_bin(
         if let Err(why) = verify_before_move(&plan, Some(&backup)) {
             return Err(Refusal::Invalid(format!("{why} A backup is kept at {}.", backup.display())));
         }
-        let mut check_error = None;
-        let moved = bin.recycle_only_checked(&plan.transcript, &mut || {
-            verify_transcript(&plan.transcript).map_err(|why| {
-                check_error = Some(format!("{why} A backup is kept at {}.", backup.display()));
-                io::Error::other(why)
-            })
-        });
-        if let Some(why) = check_error {
-            return Err(Refusal::Invalid(why));
-        }
-        recycle_confirmed(moved, &plan.transcript, &backup).map_err(Refusal::RecycleUnconfirmed)?;
+        bin.recycle_transcript(&plan.transcript, &backup, &mut verify_transcript)?;
         let folder_error = if let Some(folder) = &plan.folder {
+            let mut check_error = None;
             let moved = bin.recycle_only_checked(folder, &mut || {
                 verify_folder(folder).map_err(|why| {
                     check_error =
@@ -488,6 +514,10 @@ pub fn delete_to_bin(
         };
         Ok(DuplicateOutcome { plan, folder_error, backup_error })
     })
+}
+
+fn transcript_kept(reason: &str, backup: &Path) -> Refusal {
+    Refusal::Invalid(format!("{reason} A backup is kept at {}.", backup.display()))
 }
 
 /// Duplicate cleanup confirmed the transcript move. Its folder and backup can need attention.
@@ -613,7 +643,14 @@ fn create_backup(roots: &Roots, plan: &Plan) -> io::Result<PathBuf> {
     let dir = dir.ok_or_else(|| io::Error::other("could not allocate a unique backup directory"))?;
     let mut copy_all = || -> io::Result<()> {
         let name = plan.transcript.file_name().ok_or_else(|| io::Error::other("missing transcript filename"))?;
-        copy_plain_file(&plan.transcript, &dir.join(name), &mut budget)?;
+        let saved = dir.join(name);
+        copy_plain_file(&plan.transcript, &saved, &mut budget)?;
+        #[cfg(windows)]
+        {
+            // A refused recycle can leave both the original staged file and the safety copy.
+            budget.charge(0)?;
+            budget.charge(std::fs::symlink_metadata(&saved)?.len())?;
+        }
         if let Some(folder) = &plan.folder {
             let fname = folder.file_name().ok_or_else(|| io::Error::other("missing folder name"))?;
             copy_plain_dir(folder, &dir.join(fname), &mut budget)?;
