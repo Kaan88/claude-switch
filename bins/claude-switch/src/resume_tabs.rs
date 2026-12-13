@@ -1679,6 +1679,17 @@ mod tests {
     }
 
     #[test]
+    fn codex_tabs_are_not_saved_so_they_do_not_reopen_at_startup() {
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        let folder = app.sessions[0].cwd.clone();
+        app.open_codex_tab(&folder, None).unwrap();
+        app.open_codex_tab(&folder, Some("## Goal\nx")).unwrap();
+        assert!(snapshot(&app.tabs).is_empty(), "the exit's save keeps no Codex tab");
+        assert!(rows(&app.tabs, true).is_empty(), "nor does a save while the window runs");
+    }
+
+    #[test]
     fn only_one_opencode_tab_per_folder_reopens_with_continue_the_others_start_fresh() {
         let mut app = AppState::new(Source::Demo, None, Default::default());
         app.apply_scan(crate::demo::scan(&app.config));

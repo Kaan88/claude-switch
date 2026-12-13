@@ -153,7 +153,7 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
     let mut st = demo_state();
     let now = Instant::now();
     st.ask_new_session();
-    dialogs::text_input(&mut st, r"C:\made-up\missing");
+    dialogs::text_input(&mut st, &crate::testing::native(r"C:\made-up\missing"));
     dialogs::key(&mut st, now, &KeyName::Enter, Mods::default(), None);
     assert!(picker(&st).error.is_some());
     assert!(st.toasts.is_empty());
@@ -173,14 +173,19 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
 #[test]
 fn real_folder_validation_refuses_blank_missing_and_file_paths() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert_eq!(folder_from_text(&here.to_string_lossy(), Path::is_dir), Ok(here.to_owned()));
+    assert_eq!(folder_from_text(&here.to_string_lossy(), None, Path::is_dir), Ok(here.to_owned()));
     let typed = format!(" {}{} ", crate::testing::native(r"C:\work\Sfera"), std::path::MAIN_SEPARATOR);
-    let accepted = folder_from_text(&typed, |_| true).unwrap();
+    let accepted = folder_from_text(&typed, None, |_| true).unwrap();
     assert_eq!(accepted.as_os_str(), crate::testing::native(r"C:\work\Sfera").as_str());
-    assert!(folder_from_text(" ", Path::is_dir).is_err());
+    assert!(folder_from_text(" ", None, Path::is_dir).is_err());
     let file = here.join("Cargo.toml");
-    assert!(folder_from_text(&file.to_string_lossy(), Path::is_dir).is_err());
-    assert!(folder_from_text(&file.join("missing").to_string_lossy(), Path::is_dir).is_err());
+    assert!(folder_from_text(&file.to_string_lossy(), None, Path::is_dir).is_err());
+    assert!(folder_from_text(&file.join("missing").to_string_lossy(), None, Path::is_dir).is_err());
+    // A relative folder resolves against the picker's shown folder (never Switch's launch dir),
+    // and is refused with "Type a full path." when the picker shows none.
+    let shown = PathBuf::from(crate::testing::native(r"C:\shown\root"));
+    assert_eq!(folder_from_text("project", Some(&shown), |_| true), Ok(shown.join("project")));
+    assert_eq!(folder_from_text("project", None, |_| true), Err(FULL_PATH));
 }
 
 #[test]
@@ -342,7 +347,9 @@ fn typing_narrows_the_list_and_enter_takes_the_first_match() {
 
 #[test]
 fn typing_from_the_list_goes_on_filtering_and_a_typed_path_is_left_for_enter_to_start() {
-    let mut st = state_with(&[r"C:\work\app\sub".to_string(), r"C:\work\app".to_string()]);
+    let app = crate::testing::native(r"C:\work\app");
+    let sub = crate::testing::native(r"C:\work\app\sub");
+    let mut st = state_with(&[sub, app.clone()]);
     dialogs::text_input(&mut st, "ap");
     press(&mut st, KeyName::Down);
     assert_eq!(picker(&st).focus, LIST);
@@ -351,7 +358,7 @@ fn typing_from_the_list_goes_on_filtering_and_a_typed_path_is_left_for_enter_to_
 
     st.dialog = None;
     st.ask_new_session();
-    dialogs::text_input(&mut st, r"C:\work\app");
+    dialogs::text_input(&mut st, &app);
     assert_eq!(listed(&st).len(), 2);
     assert!(highlighted(&st).is_none());
     press(&mut st, KeyName::Enter);
@@ -474,7 +481,7 @@ fn only_a_missing_full_path_under_an_existing_folder_may_be_created() {
 fn start_on_a_missing_folder_in_the_demo_only_says_so() {
     let mut st = state_with(&numbered(3));
     if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
-        picker.field.set_text(r"C:\work\not-there-yet");
+        picker.field.set_text(&crate::testing::native(r"C:\work\not-there-yet"));
     }
     let mut dialog = st.dialog.take();
     if let Some(Dialog::NewSession(picker)) = &mut dialog {
@@ -622,6 +629,14 @@ fn real_dialog(scratch: &Path) -> AppState {
     st
 }
 
+fn settle_new_session(st: &mut AppState, now: Instant) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !st.take_new_session_job(now) {
+        assert!(Instant::now() < end, "the folder check did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn start_with_open_in_json_mode_opens_a_json_chat_tab_that_is_not_remembered() {
     use crate::stream_tab::SavedEngine;
@@ -631,6 +646,7 @@ fn start_with_open_in_json_mode_opens_a_json_chat_tab_that_is_not_remembered() {
     assert_eq!(picker(&st).app, App::Cli);
     dialogs::click(&mut st, now, JSON_BOX, 0.0);
     dialogs::click(&mut st, now, OK, 0.0);
+    settle_new_session(&mut st, now);
     assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
     assert!(st.toasts.find(|t| t.contains("as Main in JSON mode")).is_some());
     let t = st.tabs.list.iter().find(|t| t.stream.is_some()).expect("a JSON tab");
@@ -705,4 +721,288 @@ fn a_desktop_new_session_neither_checks_nor_remembers_the_folder() {
     assert!(!missing.exists());
     assert_eq!(st.marks.folder_default(&folder_key(&missing)), None);
     assert_eq!(st.marks.folder_default(&folder_key(&st.source.home())), None);
+}
+
+#[test]
+fn relative_input_resolves_against_the_pickers_shown_folder_and_refuses_without_one() {
+    let base = PathBuf::from(crate::testing::native(r"C:\shown\parent"));
+    let child = base.join("project");
+    let mut st = state_with(&[base.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()]);
+    let now = Instant::now();
+    // Pick `base` so the picker shows it, then type a relative subfolder name.
+    dialogs::click(&mut st, now, ROW, 0.0);
+    assert_eq!(picker(&st).base.as_deref(), Some(base.as_path()));
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.field.set_text("project");
+    }
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none(), "{:?}", st.dialog.as_ref().map(|_| "still open"));
+    assert!(st.toasts.find(|t| t.contains("project")).is_some(), "started in the shown folder's child");
+
+    // When the picker shows no folder, relative input is refused with "Type a full path."
+    let mut st = state_with(&[child.to_string_lossy().into_owned()]);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.base = None;
+        picker.field.set_text("project");
+    }
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert_eq!(picker(&st).error, Some(FULL_PATH));
+}
+
+#[test]
+fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
+    let scratch = crate::testing::Scratch::created("cs-new-bg-check");
+    let mut st = real_dialog(&scratch);
+    let now = Instant::now();
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    // 1. A stalled is_dir probe runs on a worker thread without blocking Start.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+    let window = std::thread::current().id();
+    let target = scratch.to_path_buf();
+    let t0 = Instant::now();
+    if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+        picker.start_check_with(
+            &mut st,
+            FolderAsk { path: target.clone(), creating: false, explicit_full: true },
+            |_| unreachable!(),
+            move |_| {
+                worker_tx.send(std::thread::current().id()).unwrap();
+                let _ = wait.recv();
+                true
+            },
+            |_| false,
+        );
+        st.dialog = Some(Dialog::NewSession(picker));
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_ne!(worker_rx.recv().unwrap(), window, "validation runs off the window thread");
+    assert!(!st.take_new_session_job(now), "still checking while the worker is blocked");
+    release.send(()).unwrap();
+    settle_new_session(&mut st, now);
+    assert!(st.dialog.is_none(), "ready folder closed the dialog and started");
+
+    // 2. A missing creatable full path probes off the window thread, offers creation, then
+    //    confirmed Start creates it on the worker thread and proceeds.
+    let mut st = real_dialog(&scratch);
+    let created = scratch.join("made-by-worker").join("nested");
+    st.config.chat.trust(&created);
+    assert!(!created.exists());
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.field.set_text(&created.to_string_lossy());
+    }
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(picker(&st).checking.is_some(), "Start queued the background probe");
+    settle_new_session(&mut st, now);
+    assert_eq!(picker(&st).error, Some(OFFER), "missing creatable folder offers to create it");
+    assert_eq!(picker(&st).create.as_deref(), Some(created.as_path()));
+    assert!(!created.exists(), "not created before confirmation");
+
+    // Confirm creation: Start runs create_dir_all on the worker, then launches.
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(picker(&st).checking.as_ref().is_some_and(|c| c.creating));
+    settle_new_session(&mut st, now);
+    assert!(created.is_dir(), "the worker created the folder");
+    assert!(st.dialog.is_none() && st.info.is_none(), "dialog closed after creating and launching");
+
+    // 3. A failed creation on the worker keeps the dialog open and reports the error.
+    let mut st = real_dialog(&scratch);
+    if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+        picker.start_check_with(
+            &mut st,
+            FolderAsk { path: scratch.join("cant-make"), creating: true, explicit_full: true },
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+            |_| false,
+            |_| false,
+        );
+        st.dialog = Some(Dialog::NewSession(picker));
+    }
+    settle_new_session(&mut st, now);
+    assert!(st.dialog.is_some(), "dialog stays open on creation failure");
+    assert_eq!(st.info.as_ref().map(|i| i.title()), Some("Could not create the folder"));
+}
+
+#[test]
+fn relative_input_uses_the_resolved_folders_remembered_account() {
+    let base = PathBuf::from(crate::testing::native(r"C:\shown\parent"));
+    let child = base.join("project");
+    let mut st = state_with(&[base.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()]);
+    let now = Instant::now();
+    // Remember "work" for `base/project`, while the current account stays "main".
+    st.remember_folder_open(&child, "work", App::Cli);
+    assert_eq!(st.config.current, "main");
+    dialogs::click(&mut st, now, ROW, 0.0);
+    assert_eq!(picker(&st).base.as_deref(), Some(base.as_path()));
+    assert_eq!(picker(&st).accounts[picker(&st).account].0, "main");
+    if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+        picker.field.set_text("project");
+        picker.typed(&st);
+        st.dialog = Some(Dialog::NewSession(picker));
+    }
+    assert_eq!(picker(&st).accounts[picker(&st).account].0, "work", "looked up under base/project");
+    assert!(picker(&st).remembered, "shows remembered for base/project");
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none());
+    assert!(st.toasts.find(|t| t.contains("project as Work")).is_some(), "launched as the remembered account");
+    assert_eq!(st.folder_open(&child, App::Cli), ("work", App::Cli), "did not overwrite the saved default");
+}
+
+#[test]
+fn changing_controls_or_browsing_cancels_pending_check_and_browse_probes_off_thread() {
+    let scratch = crate::testing::Scratch::created("cs-new-cancel-controls");
+    let now = Instant::now();
+    let start_blocked = |st: &mut AppState| -> std::sync::mpsc::Sender<()> {
+        let (rel, wait) = std::sync::mpsc::channel::<()>();
+        let target = scratch.to_path_buf();
+        if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+            picker.start_check_with(
+                st,
+                FolderAsk { path: target, creating: false, explicit_full: true },
+                |_| Ok(()),
+                move |_| {
+                    let _ = wait.recv();
+                    true
+                },
+                |_| false,
+            );
+            st.dialog = Some(Dialog::NewSession(picker));
+        }
+        assert!(picker(st).checking.is_some());
+        rel
+    };
+
+    // Account click (NEXT) cancels the pending check.
+    let mut st = real_dialog(&scratch);
+    let r = start_blocked(&mut st);
+    dialogs::click(&mut st, now, NEXT, 0.0);
+    assert!(picker(&st).checking.is_none(), "changing account cancels pending check");
+    let _ = r.send(());
+
+    // Account keyboard step cancels the pending check.
+    let mut st = real_dialog(&scratch);
+    let r = start_blocked(&mut st);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.focus = ACCOUNT;
+    }
+    press(&mut st, KeyName::Right);
+    assert!(picker(&st).checking.is_none(), "keyboard account step cancels pending check");
+    let _ = r.send(());
+
+    // App change (click & keyboard) cancels the pending check.
+    let mut st = real_dialog(&scratch);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.desktop_missing = false;
+    }
+    let r = start_blocked(&mut st);
+    dialogs::click(&mut st, now, DESKTOP, 0.0);
+    assert!(picker(&st).checking.is_none(), "changing app via click cancels pending check");
+    let _ = r.send(());
+
+    let r = start_blocked(&mut st);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.focus = APP;
+    }
+    press(&mut st, KeyName::Left);
+    assert!(picker(&st).checking.is_none(), "changing app via key cancels pending check");
+    let _ = r.send(());
+
+    // JSON toggle (click & Space key) cancels the pending check.
+    let mut st = real_dialog(&scratch);
+    let r = start_blocked(&mut st);
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    assert!(picker(&st).checking.is_none(), "toggling JSON via click cancels pending check");
+    let _ = r.send(());
+
+    let r = start_blocked(&mut st);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.focus = JSON;
+    }
+    press(&mut st, KeyName::Space);
+    assert!(picker(&st).checking.is_none(), "toggling JSON via Space cancels pending check");
+    let _ = r.send(());
+
+    // Browse cancels the pending check and probes `is_dir` off the window thread.
+    let mut st = real_dialog(&scratch);
+    let r = start_blocked(&mut st);
+    let (browse_rel, browse_wait) = std::sync::mpsc::channel::<()>();
+    let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+    let window = std::thread::current().id();
+    if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+        picker.cancel_check();
+        picker.start_browse_probe_with(&mut st, scratch.to_path_buf(), move |p| {
+            worker_tx.send(std::thread::current().id()).unwrap();
+            let _ = browse_wait.recv();
+            p.is_dir()
+        });
+        st.dialog = Some(Dialog::NewSession(picker));
+    }
+    assert!(picker(&st).checking.is_none());
+    assert!(picker(&st).browsing.is_some());
+    assert_ne!(worker_rx.recv().unwrap(), window, "Browse is_dir probe runs off the window thread");
+    let _ = r.send(());
+    let opened = std::cell::RefCell::new(None::<Option<PathBuf>>);
+    assert!(!st.take_new_session_job_with(now, |_, dir| *opened.borrow_mut() = Some(dir.map(Path::to_path_buf))));
+    browse_rel.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !st.take_new_session_job_with(now, |_, dir| *opened.borrow_mut() = Some(dir.map(Path::to_path_buf))) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opened.into_inner(), Some(Some(scratch.to_path_buf())), "passes probed dir to chooser");
+
+    // Clicking BROWSE directly cancels checking and starts the background browse probe.
+    let mut st = real_dialog(&scratch);
+    let r = start_blocked(&mut st);
+    dialogs::click(&mut st, now, BROWSE, 0.0);
+    assert!(picker(&st).checking.is_none(), "clicking Browse cancels pending Start check");
+    assert!(picker(&st).browsing.is_some(), "clicking Browse queues background dir probe");
+    let _ = r.send(());
+    // Drop dialog cleanly before any native picker opens.
+    st.dialog = None;
+}
+
+#[test]
+fn a_cancelled_creation_worker_does_not_call_create_dir_all() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let scratch = crate::testing::Scratch::created("cs-new-cancel-create");
+    let target = scratch.join("must-not-exist");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let called = Arc::new(AtomicBool::new(false));
+    let called_flag = called.clone();
+    let target_for_worker = target.clone();
+    let job = Job::start(
+        || {},
+        move |cancel, _| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            check_folder_with(
+                FolderAsk { path: target_for_worker, creating: true, explicit_full: true },
+                cancel,
+                move |p| {
+                    called_flag.store(true, Ordering::SeqCst);
+                    std::fs::create_dir_all(p)
+                },
+                Path::is_dir,
+                creatable,
+            )
+        },
+    )
+    .unwrap();
+    entered_rx.recv().unwrap();
+    job.cancel();
+    release_tx.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let outcome = loop {
+        if let crate::state::PollJob::Done(o) = crate::state::poll_job(&job) {
+            break o;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(matches!(outcome, FolderOutcome::Cancelled));
+    assert!(!called.load(Ordering::SeqCst), "create_dir_all was never invoked after cancel");
+    assert!(!target.exists(), "directory was not created on disk");
 }

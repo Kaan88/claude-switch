@@ -337,6 +337,10 @@ pub struct AppState {
     pub switch_update: crate::switch_update::SwitchUpdate,
     /// Transcript copies that have yet to return and open their new tabs.
     pub(crate) branch_jobs: usize,
+    /// Codex tabs being opened off the window's thread (`codex_open`), and the sequence of the
+    /// newest opening started so an older, slower one never steals focus from a newer one.
+    pub(crate) codex_openings: Vec<crate::codex_open::Opening>,
+    pub(crate) codex_opening_seq: u64,
     /// Stream tabs' window state (`stream_tab`, docs/JSON-MODE.md).
     pub streams: crate::stream_tab::Streams,
     /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
@@ -498,6 +502,8 @@ impl AppState {
             cc_update: Default::default(),
             switch_update: Default::default(),
             branch_jobs: 0,
+            codex_openings: Vec::new(),
+            codex_opening_seq: 0,
             streams: Default::default(),
             autosave: Default::default(),
             cell_font: CellFont::new(),
@@ -846,6 +852,36 @@ impl AppState {
         self.high_contrast = mdshared_ui::platform::system_high_contrast();
         (self.tokens, self.appearance, self.term_colours) =
             appearance(&self.config, self.forced_dark, self.high_contrast);
+    }
+}
+
+/// Outcome of a non-blocking poll of an [`mdshared_app::job::Job`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PollJob<T> {
+    Pending,
+    Done(T),
+    Panicked,
+}
+
+/// Polls `job` without losing either wake race:
+/// 1. calls [`Job::take`] before [`Job::running`], so a result stored before `running` clears is
+///    collected immediately on the final wake;
+/// 2. if `running()` is false after an empty `take()`, calls `take()` once more so a result stored
+///    between those two checks is never discarded as a panic.
+pub(crate) fn poll_job<T: Send + 'static>(job: &Job<T>) -> PollJob<T> {
+    poll_job_with(|| job.take(), || job.running())
+}
+
+pub(crate) fn poll_job_with<T>(mut take: impl FnMut() -> Option<T>, running: impl FnOnce() -> bool) -> PollJob<T> {
+    if let Some(value) = take() {
+        return PollJob::Done(value);
+    }
+    if running() {
+        return PollJob::Pending;
+    }
+    match take() {
+        Some(value) => PollJob::Done(value),
+        None => PollJob::Panicked,
     }
 }
 

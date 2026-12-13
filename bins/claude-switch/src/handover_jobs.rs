@@ -98,6 +98,10 @@ impl AppState {
     /// goes on in the background; a written one closed without acting on it waits in the strip;
     /// anything else is dropped, its worker cancelled.
     pub(crate) fn compact_closed(&mut self, mut dialog: Box<Compact>, now: Instant) {
+        if let Some(opening_id) = dialog.take_opening_codex() {
+            self.attach_codex_review(opening_id, dialog);
+            return;
+        }
         if dialog.generating() {
             self.clear_stopped_summary(dialog.session_id());
             let id = self.compact.jobs.next_id();
@@ -155,6 +159,9 @@ impl AppState {
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
             offered += 1;
+        }
+        if offered > 0 {
+            self.ensure_codex_offers();
         }
         let text = match offered {
             0 => return false,
@@ -243,8 +250,31 @@ impl AppState {
     }
 
     fn show_review(&mut self, mut dialog: Box<Compact>, settle_from: Option<Instant>) {
+        // Show the cached offers at once (in `reopened`) and kick off a fresh background probe so
+        // reopening a parked review picks up installs or removals without blocking the window.
         dialog.reopened(self, settle_from);
+        self.ensure_codex_offers();
         self.dialog = Some(Dialog::Compact(dialog));
+    }
+
+    /// Parks a handover review back in the Sessions strip without marking it opened (e.g. when a
+    /// Codex opening was stopped by a quit that may later be cancelled).
+    pub(crate) fn park_codex_review(&mut self, mut dialog: Box<Compact>, now: Instant) {
+        dialog.codex_open_cancelled();
+        let id = self.compact.jobs.next_id();
+        self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
+    }
+
+    /// Returns a handover review whose background "In Codex CLI" opening failed, with the error
+    /// shown in the review: queues it as `State::Finished` so [`Self::open_finished_handover`]
+    /// applies its modal and keyboard-idle (`TYPING_HOLD`) checks before reopening.
+    pub(crate) fn return_failed_codex_review(&mut self, mut dialog: Box<Compact>, why: String, now: Instant) {
+        dialog.codex_open_failed(why.clone());
+        let id = self.compact.jobs.next_id();
+        self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Finished });
+        if !self.quit && (!self.nothing_over() || self.usage.popup.open || self.handover_held(now).is_some()) {
+            self.error("Could not open Codex", why);
+        }
     }
 
     /// The background handover of `session`, when one is being written, is written or failed:
