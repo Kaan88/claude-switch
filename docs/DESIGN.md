@@ -373,7 +373,9 @@ document, image and URL opens use OS associations; Switch does not control their
 Opening a working folder in Explorer and a `codex:` link in the ChatGPT app call `ShellExecuteW`, which waits on 
 Explorer and froze the window once (2026-12-13), so the call runs on a short-lived thread (`shell_open.rs`, 
 COM apartment-threaded, one per target, at most four waiting); the cheap checks and refusals stay on the window 
-thread, and a refusal by the shell is shown as an error when it arrives.
+thread, and a refusal by the shell (one error bar for all that arrive together) is shown when it arrives. 
+`ShellExecuteExW` with `SEE_MASK_NOASYNC` is used because the thread ends right after the call. The ChatGPT handover 
+says it “asked” the app, and a failure names the saved handover file.
 
 **New session.** The toolbar button asks for a folder and account first. It starts with the selected
 session's folder (or home when none is selected) and the current account. Start or Enter checks that

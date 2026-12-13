@@ -1314,10 +1314,20 @@ impl AppState {
     /// Shows what the shell said to a folder or link opening queued earlier (`shell_open`).
     pub(crate) fn shell_open_failures(&mut self) -> bool {
         let failures = crate::shell_open::global().take_failures();
-        for f in &failures {
-            self.error(f.title, f.detail.clone());
+        self.show_shell_failures(failures)
+    }
+
+    /// One error bar for all of them, so none hides another.
+    pub(crate) fn show_shell_failures(&mut self, failures: Vec<crate::shell_open::Failure>) -> bool {
+        match failures.as_slice() {
+            [] => return false,
+            [one] => self.error(one.title, one.detail.clone()),
+            many => {
+                let lines: Vec<String> = many.iter().map(|f| format!("{}: {}", f.title, f.detail)).collect();
+                self.error("Could not open several things", lines.join("\n"));
+            }
         }
-        !failures.is_empty()
+        true
     }
 
     /// Opens a session's or tab's working folder in Explorer, or says why not.

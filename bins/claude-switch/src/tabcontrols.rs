@@ -272,6 +272,27 @@ mod tests {
     }
 
     #[test]
+    fn shell_failures_arriving_together_all_reach_one_error_bar() {
+        use crate::shell_open::Failure;
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        assert!(!app.show_shell_failures(vec![]), "nothing to show leaves the window alone");
+        assert!(app.info.is_none());
+        let failure = |title, detail: &str| Failure { title, detail: detail.into() };
+        // Two failures that arrived before one wake: the wake handler drains both and redraws.
+        assert!(app.show_shell_failures(vec![
+            failure("Could not open the folder", "code 5"),
+            failure("Could not open the ChatGPT app", "code 31")
+        ]));
+        let shown = format!("{:?}", app.info.as_ref().expect("an error bar"));
+        assert!(shown.contains("code 5") && shown.contains("code 31"), "{shown}");
+        // A failure queued while the window is idle is drained by `Msg::Woke` (it is in that
+        // handler's `changed` chain), so it is shown without another event.
+        crate::shell_open::global().report("Could not open the folder", "code 2".into());
+        assert!(app.shell_open_failures(), "an idle window gets the failure and redraws");
+        assert!(format!("{:?}", app.info).contains("code 2"));
+    }
+
+    #[test]
     fn digit_shortcuts_leave_terminal_input_and_altgr_alone() {
         let ctrl = Mods { ctrl: true, ..Default::default() };
         assert_eq!(number(&KeyName::Char('9'), ctrl, false), Some(9));

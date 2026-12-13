@@ -521,7 +521,8 @@ impl AppState {
                     | time("take_opencode_job", || self.take_opencode_job(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
-                    | time("cc_after_event", || self.cc_after_event(cx.now()));
+                    | time("cc_after_event", || self.cc_after_event(cx.now()))
+                    | time("shell_open_failures", || self.shell_open_failures());
                 let changed = changed | time("open_finished_handover", || self.open_finished_handover(cx.now()));
                 time("release_held", || self.release_held_handovers(cx));
                 time("handover_attention", || self.handover_attention(cx));
