@@ -234,13 +234,23 @@ impl AppState {
             problems.push(format!("{} is a link and was left in place.", link.display()));
         }
         self.drain_marks();
-        crate::worker_calls::carry_forward(&roots, id, &self.marks);
-        if self.marks.forget(id) {
-            if self.marks_read_only {
-                problems.push("its marks were not removed: marks.json is read-only in this window.".into());
-            } else if let Err(e) = self.marks.save(&roots) {
-                problems.push(format!("its marks were not removed yet ({e})."));
+        // Bounded non-blocking try-lock: delete_session_as runs synchronously on the window
+        // thread. Only forget `id`'s marks once any worker calls reachable through it are durably
+        // copied forward to its handover children; otherwise keep the parent link and retry on a
+        // later poll.
+        if crate::worker_calls::carry_forward(&roots, id, &self.marks) {
+            if self.marks.forget(id) {
+                if self.marks_read_only {
+                    problems.push("its marks were not removed: marks.json is read-only in this window.".into());
+                } else if let Err(e) = self.marks.save(&roots) {
+                    problems.push(format!("its marks were not removed yet ({e})."));
+                }
             }
+        } else {
+            if !self.pending_carry_forward.iter().any(|s| s.eq_ignore_ascii_case(id)) {
+                self.pending_carry_forward.push(id.to_owned());
+            }
+            problems.push("its marks were not removed yet (worker-calls.json is busy).".into());
         }
         if let Err(e) = self.forget_meaning_of(id) {
             problems.push(format!("its kept summary was not removed ({e})."));
@@ -318,6 +328,34 @@ impl AppState {
             }
         }
         shown
+    }
+
+    /// Retries carrying worker calls forward for deleted sessions whose `worker-calls.json` lock
+    /// was busy, then forgets their kept marks once the copy is durable on disk. Bounded to one
+    /// non-blocking try-lock per queued session.
+    pub fn retry_worker_call_carry_forward(&mut self) {
+        if self.pending_carry_forward.is_empty() {
+            return;
+        }
+        let Source::Real(roots) = &self.source else {
+            self.pending_carry_forward.clear();
+            return;
+        };
+        let roots = roots.clone();
+        self.collect_marks();
+        let mut still_pending = Vec::new();
+        let mut forgot_any = false;
+        for id in std::mem::take(&mut self.pending_carry_forward) {
+            if crate::worker_calls::carry_forward(&roots, &id, &self.marks) {
+                forgot_any |= self.marks.forget(&id);
+            } else {
+                still_pending.push(id);
+            }
+        }
+        self.pending_carry_forward = still_pending;
+        if forgot_any && !self.marks_read_only {
+            self.save_marks_soon();
+        }
     }
 }
 

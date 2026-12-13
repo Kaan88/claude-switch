@@ -396,6 +396,7 @@ impl AppState {
                     if cx.window().is_minimized() == Some(true)
                         && !self.tabs.list.iter().any(|tab| tab.pane.is_some() && tab.term.running())
                         && !self.pending_external_ownership()
+                        && self.pending_carry_forward.is_empty()
                     {
                         self.next_poll = None;
                     } else {
@@ -407,6 +408,7 @@ impl AppState {
                         if time("check_copy_deletes", || self.check_copy_deletes(now)) {
                             cx.request_redraw_all();
                         }
+                        time("retry_worker_call_carry_forward", || self.retry_worker_call_carry_forward());
                         self.next_poll = Some(now + POLL);
                     }
                 }
@@ -735,6 +737,8 @@ impl AppState {
         // Saves still under way on the writer thread land first, in their order.
         self.drain_marks();
         self.drain_config();
+        self.retry_worker_call_carry_forward();
+        self.drain_marks();
         if self.marks_flush_at.is_some() {
             self.save_marks();
         }

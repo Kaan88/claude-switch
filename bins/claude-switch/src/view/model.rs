@@ -1016,7 +1016,7 @@ impl Worker {
     fn run_with(
         &mut self,
         command: Command,
-        mut fill: impl FnMut(&mut [McpTask], Option<&str>),
+        mut fill: impl FnMut(&mut [McpTask], Option<&str>, bool),
     ) -> io::Result<Option<Event>> {
         if let Command::Inherit(source) = command {
             self.monitor_source = Some(source);
@@ -1034,7 +1034,7 @@ impl Worker {
             if !matches!(command, Command::Poll) {
                 return Ok(None);
             }
-            fill(&mut [], self.session.as_deref());
+            fill(&mut [], self.session.as_deref(), false);
             let path = match &self.source {
                 Source::File(path) | Source::Predicted(path) | Source::Demo(path) => path.clone(),
                 Source::Discover { verified, .. } => {
@@ -1221,8 +1221,10 @@ impl Worker {
                 reader.mcp_tasks()
             };
             // A task whose `run` call is not in this transcript (carried from the session left,
-            // or known only from a `result` call) takes the call kept for its job.
-            fill(&mut tasks, self.session.as_deref());
+            // or known only from a `result` call) takes the call kept for its job. Record new
+            // `run` calls only when the transcript changed (`background_dirty`); idle polls only
+            // refresh displayed details and retry pending writes.
+            fill(&mut tasks, self.session.as_deref(), background_dirty);
             // A task without its own start ends by time: look again then.
             let task_expiry = tasks.iter().filter_map(|t| t.expires_ms).min();
             self.monitor_expiry = self.monitor_expiry.into_iter().chain(task_expiry).min();
@@ -1231,7 +1233,7 @@ impl Worker {
                 u.mcp_tasks = Some(tasks);
             }
         } else {
-            fill(&mut [], self.session.as_deref());
+            fill(&mut [], self.session.as_deref(), false);
         }
         if self.child.is_some()
             && (rebuild
@@ -1729,7 +1731,8 @@ mod tests {
 
         let mut store = crate::worker_calls::Store::new(roots.clone());
         let mut worker = make_worker(s2_path);
-        let first = worker.run_with(Command::Poll, |tasks, s| store.fill(tasks, s, &bridge_dir, 100)).unwrap();
+        let first =
+            worker.run_with(Command::Poll, |tasks, s, rec| store.fill(tasks, s, rec, &bridge_dir, 100)).unwrap();
         let Some(Event::Update(u)) = first else { panic!("expected initial update") };
         let initial_tasks = u.mcp_tasks.expect("initial mcp_tasks");
         assert_eq!(initial_tasks.len(), 1);
@@ -1747,7 +1750,7 @@ mod tests {
         other_calls.save(&Calls::path(&roots)).unwrap();
 
         // Next ordinary poll with no transcript change must still update mcp_tasks.
-        let idle = worker.run_with(Command::Poll, |tasks, s| store.fill(tasks, s, &bridge_dir, 102)).unwrap();
+        let idle = worker.run_with(Command::Poll, |tasks, s, rec| store.fill(tasks, s, rec, &bridge_dir, 102)).unwrap();
         let Some(Event::Update(u)) = idle else { panic!("idle poll should emit updated mcp_tasks") };
         let refreshed_tasks = u.mcp_tasks.expect("updated mcp_tasks");
         assert_eq!(refreshed_tasks[0].worker_call.as_deref(), Some(&saved_call));
@@ -1766,18 +1769,21 @@ mod tests {
         let s3_path = dir.join(format!("{S3}.jsonl"));
         fs::write(&s3_path, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n").unwrap();
         let mut empty_worker = make_worker(s3_path);
-        let _ = empty_worker.run_with(Command::Poll, |tasks, s| store.fill(tasks, s, &bridge_dir, 199)).unwrap();
+        let _ =
+            empty_worker.run_with(Command::Poll, |tasks, s, rec| store.fill(tasks, s, rec, &bridge_dir, 199)).unwrap();
 
         let calls_path = Calls::path(&roots);
         let lock = claude_switch_core::lock_app_file(&calls_path).unwrap();
         let mut writer_worker = make_worker(s1_path);
-        let _ = writer_worker.run_with(Command::Poll, |tasks, s| store.fill(tasks, s, &bridge_dir, 200)).unwrap();
+        let _ =
+            writer_worker.run_with(Command::Poll, |tasks, s, rec| store.fill(tasks, s, rec, &bridge_dir, 200)).unwrap();
         assert!(store.has_pending(), "save was blocked by the lock and stays pending");
         assert!(Calls::load(&calls_path).get(S1, "job_ab_2-tests").is_none());
 
         drop(lock);
         // Ordinary idle poll on an already-loaded pane with no transcript change and no MCP tasks.
-        let _ = empty_worker.run_with(Command::Poll, |tasks, s| store.fill(tasks, s, &bridge_dir, 201)).unwrap();
+        let _ =
+            empty_worker.run_with(Command::Poll, |tasks, s, rec| store.fill(tasks, s, rec, &bridge_dir, 201)).unwrap();
         assert!(!store.has_pending(), "idle poll retried and flushed the pending write");
         assert_eq!(
             Calls::load(&calls_path).get(S1, "job_ab_2-tests").as_deref().and_then(|c| c.effort.as_deref()),

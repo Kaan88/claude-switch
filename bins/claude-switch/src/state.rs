@@ -235,6 +235,9 @@ pub struct AppState {
     pub recycle: std::sync::Arc<dyn claude_switch_core::delete::Bin>,
     /// Copies whose original is deleted once the copy's transcript is written (`delete`).
     pub copy_deletes: Vec<crate::delete::AfterCopy>,
+    /// Deleted sessions whose worker calls could not be carried forward yet (`worker-calls.json`
+    /// lock was busy); their parent link stays in `marks` until a later poll finishes the copy.
+    pub pending_carry_forward: Vec<String>,
     pub naming_job: Option<Job<crate::session_panel::NameResults>>,
     pub meaning: crate::meaning::Meaning,
     pub sections: Sections,
@@ -416,6 +419,7 @@ impl AppState {
             archive_count: 0,
             recycle: crate::delete::default_bin(),
             copy_deletes: Vec::new(),
+            pending_carry_forward: Vec::new(),
             naming_job: None,
             meaning: Default::default(),
             sections: Sections::new(400.0, ROW_H),

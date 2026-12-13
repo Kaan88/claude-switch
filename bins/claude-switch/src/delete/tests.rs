@@ -864,3 +864,57 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     assert!(r.st.delete_left_originals());
     r.kept();
 }
+
+#[test]
+fn recycling_an_intermediate_handover_keeps_its_parent_mark_until_calls_carry_forward() {
+    use claude_switch_core::bridge::{WorkerCall, calls::Calls};
+
+    // Chain: OTHER (A) -> ID (B, recycled) -> NEW (C).
+    let mut r = real("carry-forward-locked");
+    assert!(r.st.marks.set_parent(ID, OTHER));
+    assert!(r.st.marks.set_parent(NEW, ID));
+    r.st.marks.save(&r.roots).unwrap();
+
+    let call = Arc::new(WorkerCall {
+        label: Some("review".into()),
+        worker: Some("deep".into()),
+        effort: Some("high".into()),
+        directory: None,
+    });
+    let calls_path = Calls::path(&r.roots);
+    let mut calls = Calls::default();
+    assert!(calls.remember(OTHER, "job_ab_1-review", &call, 10));
+    calls.save(&calls_path).unwrap();
+
+    // Another window holds worker-calls.json's lock while B is recycled.
+    let lock = claude_switch_core::lock_app_file(&calls_path).unwrap();
+    let result = r.st.delete_session(ID);
+    assert!(matches!(result, Deleted::Partly(_)));
+    r.deleted();
+    assert_eq!(r.st.pending_carry_forward, vec![ID.to_owned()]);
+
+    // B's parent link stays durable in marks.json while the copy is not yet on disk, so even a
+    // restart right now still reaches A's call from C.
+    let disk_marks = Marks::load(&r.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), Some(OTHER));
+    assert_eq!(
+        Calls::load(&calls_path)
+            .get_for(&claude_switch_core::bridge::calls::lineage(Some(NEW), &disk_marks), "job_ab_1-review"),
+        Some(call.clone()),
+        "C is not stranded while B's parent mark is kept"
+    );
+
+    // Once the lock is free, the retry copies A's call to C durably and forgets B's mark.
+    drop(lock);
+    r.st.retry_worker_call_carry_forward();
+    r.st.drain_marks();
+    assert!(r.st.pending_carry_forward.is_empty());
+    let disk_marks = Marks::load(&r.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), None, "B's mark is forgotten once the copy is durable");
+    let disk_calls = Calls::load(&calls_path);
+    assert_eq!(disk_calls.get(NEW, "job_ab_1-review"), Some(call.clone()));
+    assert_eq!(
+        disk_calls.get_for(&claude_switch_core::bridge::calls::lineage(Some(NEW), &disk_marks), "job_ab_1-review"),
+        Some(call)
+    );
+}

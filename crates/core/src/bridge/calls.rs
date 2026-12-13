@@ -124,6 +124,33 @@ impl Calls {
         sessions.iter().find_map(|session| self.get(session, job))
     }
 
+    /// True when `removed` has at least one direct acyclic handover child in `marks`.
+    pub fn has_handover_children(removed: &str, marks: &Marks) -> bool {
+        let Some(removed_lower) = session_id(removed) else { return false };
+        acyclic_parents(marks).values().any(|parent| *parent == removed_lower)
+    }
+
+    /// Acquires the cross-process lock on `path`, loads the current store from disk, merges
+    /// `pending`, computes and applies every call carried forward from `removed` to its direct
+    /// handover children while holding the lock, and writes the file back if anything changed.
+    /// Returns the durable store on disk, or `Err` while another window holds the lock.
+    pub fn carry_forward_file(
+        path: &Path,
+        pending: &Self,
+        removed: &str,
+        marks: &Marks,
+        now_ms: u64,
+    ) -> Result<Self, crate::Refusal> {
+        let _lock = crate::util::lock_beside(path)?;
+        let mut on_disk = pending.clone();
+        on_disk.merge(Self::load(path));
+        let added = on_disk.carry_forward(removed, marks, now_ms);
+        if !added.is_empty() || !pending.is_empty() {
+            on_disk.write_locked(path)?;
+        }
+        Ok(on_disk)
+    }
+
     /// Copies every call reachable through `removed`'s handover lineage onto each direct handover
     /// child of `removed` (when the child has no entry of its own for that job), so recycling an
     /// intermediate session B in A -> B -> C does not strand C without A's calls. Returns the
@@ -398,6 +425,35 @@ mod tests {
             Some(call_a),
             "C still gets A's call after B's parent mark is gone"
         );
+    }
+
+    #[test]
+    fn carry_forward_file_computes_copies_under_lock_and_refuses_when_locked() {
+        let t = TempDir::new("worker-calls-carry-lock");
+        let path = t.0.join("worker-calls.json");
+        let call_a = call("deep", Some("high"));
+
+        let mut marks = Marks::default();
+        assert!(marks.set_parent(S2, S1));
+        assert!(marks.set_parent(S3, S2));
+        assert!(Calls::has_handover_children(S2, &marks));
+        assert!(!Calls::has_handover_children(S3, &marks));
+
+        // While another window holds the lock, carry_forward_file refuses and writes nothing.
+        let lock = crate::util::lock_beside(&path).unwrap();
+        assert!(Calls::carry_forward_file(&path, &Calls::default(), S2, &marks, 10).is_err());
+        assert!(!path.exists());
+        drop(lock);
+
+        // Another window saves A's call on disk; carry_forward_file loads it while holding the
+        // lock and writes C's durable copy in one locked step.
+        let mut writer = Calls::default();
+        assert!(writer.remember(S1, "job_ab_1-review", &call_a, 15));
+        writer.save(&path).unwrap();
+
+        let durable = Calls::carry_forward_file(&path, &Calls::default(), S2, &marks, 20).unwrap();
+        assert_eq!(durable.get(S3, "job_ab_1-review"), Some(call_a.clone()));
+        assert_eq!(Calls::load(&path).get(S3, "job_ab_1-review"), Some(call_a));
     }
 
     #[test]
