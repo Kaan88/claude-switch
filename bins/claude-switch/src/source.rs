@@ -35,6 +35,9 @@ pub struct Scan {
     pub related: Arc<RelatedIndex>,
     /// The scan could not read some folder it found: a session missing from it may still exist.
     pub partial: bool,
+    /// Lowercase session ids seen at more than one distinct physical path before deduplication.
+    pub ambiguous_ids: HashSet<String>,
+    pub hidden_duplicates: Option<crate::duplicates::HiddenRows>,
 }
 
 impl Scan {
@@ -104,16 +107,20 @@ impl Source {
                 // anyway, and would otherwise collect.
                 running::remove_ended(roots, c);
                 let sessions = cache.scan(roots, c);
+                let hidden_duplicates =
+                    Some(claude_switch_core::duplicates::hidden::list(roots, c).map_err(|e| e.to_string()));
                 let projects = projects_for_scan(sessions.iter().map(|s| s.cwd.as_path()));
                 let transcript_stamps =
                     sessions.iter().filter_map(|s| Some((s.id.clone(), cache.transcript_stamp(&s.file)?))).collect();
                 Scan {
                     partial: cache.partial(),
+                    ambiguous_ids: cache.ambiguous_ids().clone(),
                     sessions,
                     projects,
                     transcript_stamps,
                     running: running::scan(roots, c),
                     statuses: c.accounts.iter().map(|a| (a.slug.clone(), accounts::status(roots, a))).collect(),
+                    hidden_duplicates,
                     ..Scan::default()
                 }
                 .with_related()
