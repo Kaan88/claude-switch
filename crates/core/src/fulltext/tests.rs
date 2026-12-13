@@ -419,3 +419,23 @@ fn search_strips_nested_reminders_through_the_outer_closer() {
             .unwrap();
     }
 }
+
+#[test]
+fn search_keeps_the_question_after_reminders_with_similar_or_self_closing_tags() {
+    use serde_json::json;
+    const QUESTION: &str = "Where is my file?";
+    for reminder in [
+        "<system-reminder>See <system-reminder-example/></system-reminder>",
+        r#"<system-reminder source="runtime > host">See <system-reminder/> or <system-reminder source="example > tag" /></system-reminder >"#,
+        r#"<system-reminder source="runtime">See <system-reminder source='nested > tag'>private</system-reminder> context</system-reminder>"#,
+        "<system-reminder>See <system-reminder unfinished</system-reminder>",
+        r#"<system-reminder>Ignore </system-reminder-example> and </system-reminder source="example"> private</system-reminder>"#,
+    ] {
+        let text = format!("{reminder}{QUESTION}");
+        let body = format!("{}\n", json!({"type":"user","message":{"content":text}}));
+        assert_eq!(crate::prompt_clean::strip_blocks([text.as_str()]), [QUESTION]);
+        let mut hits = Hits::default();
+        Query::new(QUESTION).unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [QUESTION]);
+    }
+}

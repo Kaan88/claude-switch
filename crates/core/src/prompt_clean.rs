@@ -73,19 +73,20 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
     const TAG: &str = "system-reminder";
     let mut depth = 0;
     for (at, _) in text.match_indices(TAG) {
-        if text[..at].ends_with('<') && !protected(at - 1) {
+        let tail = &text[at + TAG.len()..];
+        if text[..at].ends_with('<') && reminder_opens(tail) && !protected(at - 1) {
             if depth == 0 {
                 keep(offset, at - 1);
             }
             depth += 1;
         } else if depth > 0
             && text[..at].ends_with("</")
-            && text[at + TAG.len()..].starts_with('>')
+            && let Some(rest) = tail.trim_ascii_start().strip_prefix('>')
             && !protected(at - 2)
         {
             depth -= 1;
             if depth == 0 {
-                offset = at + TAG.len() + 1;
+                offset = text.len() - rest.len();
             }
         }
     }
@@ -101,6 +102,27 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
         }
     }
     result
+}
+
+/// The text after the tag name must finish an opening tag. Quotes can enclose a greater-than sign.
+fn reminder_opens(tail: &str) -> bool {
+    match tail.as_bytes().first() {
+        Some(b'>') => return true,
+        Some(byte) if byte.is_ascii_whitespace() => {}
+        _ => return false,
+    }
+    let mut quote = None;
+    for (at, byte) in tail.bytes().enumerate() {
+        match (quote, byte) {
+            // Stop at another tag even if this one has an unterminated quote.
+            (_, b'<') => return false,
+            (Some(open), byte) if open == byte => quote = None,
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'>') => return !tail[..at].trim_ascii_end().ends_with('/'),
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(crate) fn user_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
