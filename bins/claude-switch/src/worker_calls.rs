@@ -660,10 +660,11 @@ mod tests {
         seed.save(&calls_path).unwrap();
 
         let _reset = ResetStore;
-        init(env.roots.clone());
-
-        // Hold STORE while a worker thread calls fill for both a lookup and a recording.
-        let guard = STORE.lock().unwrap();
+        // Install the test store directly under the blocking guard so a parallel test holding
+        // STORE cannot cause non-blocking `init` to skip setup.
+        let mut guard = STORE.lock().unwrap();
+        *guard = Some(Store::new(env.roots.clone()));
+        HAS_PENDING.store(false, Ordering::Release);
         let worker = std::thread::spawn({
             let recorded = recorded.clone();
             move || {
