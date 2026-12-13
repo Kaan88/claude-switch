@@ -112,8 +112,14 @@ fn a_session_running_anywhere_is_refused() {
     let t = TempDir::new("lau-running");
     let (roots, config) = setup(&t);
     let s = session(&t.0);
-    let running =
-        [Running { session_id: s.id.clone(), pid: 42, app: App::Desktop, account: "work".into(), cwd: PathBuf::new() }];
+    let running = [Running {
+        session_id: s.id.clone(),
+        pid: 42,
+        app: App::Desktop,
+        account: "work".into(),
+        cwd: PathBuf::new(),
+        version: None,
+    }];
     for app in [App::Cli, App::Desktop] {
         for account in ["main", "work"] {
             let r = resume(&roots, &config, &s, account, app, &running);
@@ -185,7 +191,14 @@ fn a_further_account_resumes_in_its_own_desktop_app() {
     assert!(work.env_remove.iter().any(|name| name == "CLAUDE_CONFIG_DIR"));
     assert!(!work.args.iter().any(|a| a == "--desktop"), "no CLI handoff, so no terminal-only worker");
     // Still refused as before: a running session, an invalid id.
-    let running = [Running { session_id: ID.into(), pid: 1, app: App::Cli, account: "main".into(), cwd: t.0.clone() }];
+    let running = [Running {
+        session_id: ID.into(),
+        pid: 1,
+        app: App::Cli,
+        account: "main".into(),
+        cwd: t.0.clone(),
+        version: None,
+    }];
     assert!(matches!(
         resume(&roots, &config, &session(&t.0), "work", App::Desktop, &running),
         Err(Refusal::AlreadyRunning(_))
