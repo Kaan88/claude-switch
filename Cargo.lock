@@ -472,6 +472,7 @@ version = "0.1.22"
 dependencies = [
  "libc",
  "pulldown-cmark",
+ "ring",
  "same-file",
  "serde",
  "serde_json",

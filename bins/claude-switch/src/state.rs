@@ -246,6 +246,8 @@ pub struct AppState {
     pub recycle: std::sync::Arc<dyn claude_switch_core::delete::Bin>,
     /// Copies whose original is deleted once the copy's transcript is written (`delete`).
     pub copy_deletes: Vec<crate::delete::AfterCopy>,
+    /// Background scan and delete workers for "Clean up duplicates…" (`duplicates`).
+    pub duplicates: crate::duplicates::State,
     pub naming_job: Option<Job<crate::session_panel::NameResults>>,
     pub meaning: crate::meaning::Meaning,
     pub sections: Sections,
@@ -282,6 +284,8 @@ pub struct AppState {
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
+    /// Lowercase session ids seen at more than one distinct physical path across accounts.
+    pub ambiguous_ids: HashSet<String>,
     /// Each session's last verified account from the launch history, by lowercase id, with the
     /// history file's stamp and the accounts known when it was read (`list::row_account`).
     pub last_accounts: crate::list::LastAccounts,
@@ -430,6 +434,7 @@ impl AppState {
             archive_count: 0,
             recycle: crate::delete::default_bin(),
             copy_deletes: Vec::new(),
+            duplicates: Default::default(),
             naming_job: None,
             meaning: Default::default(),
             sections: Sections::new(400.0, ROW_H),
@@ -455,6 +460,7 @@ impl AppState {
             scan_job: None,
             running_job: None,
             running_ids: HashSet::new(),
+            ambiguous_ids: HashSet::new(),
             last_accounts: Default::default(),
             scanned: false,
             last_scan: None,
@@ -584,12 +590,14 @@ impl AppState {
             return;
         }
         let (source, config) = (self.source.clone(), self.config.clone());
-        self.last_scan = Some(now);
         let cache = self.grouping.scan_cache.clone();
         self.scan_job = Job::start(self.wake_fn(), move |_, _| {
             source.scan(&config, &mut cache.lock().unwrap_or_else(|e| e.into_inner()))
         })
         .ok();
+        if self.scan_job.is_some() {
+            self.last_scan = Some(now);
+        }
     }
 
     /// Starts the cheap scan of running sessions, unless a scan runs.
@@ -674,6 +682,7 @@ impl AppState {
         self.cancel_related();
         self.grouping.related_index = scan.related;
         self.running = scan.running;
+        self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();
         self.status_stamps = scan.status_stamps;
@@ -682,7 +691,10 @@ impl AppState {
         if !self.scanned && self.source.is_demo() {
             crate::demo::seed_marks(&mut self.marks, &self.sessions);
         }
-        self.prune_marks();
+        if let Some(hidden) = scan.hidden_duplicates {
+            self.prune_marks(&hidden);
+            self.apply_hidden_duplicates(hidden);
+        }
         self.finish_launched_handovers();
         self.rebuild_threads();
         self.scanned = true;

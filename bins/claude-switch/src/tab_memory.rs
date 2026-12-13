@@ -565,6 +565,7 @@ impl AppState {
         match result {
             Ok(()) => {
                 tab.memory = Rest::default();
+                self.sync_duplicates_dialog();
                 true
             }
             Err(why) => {

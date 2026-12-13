@@ -211,6 +211,7 @@ impl AppState {
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         // Settings › Chat on JSON: a Chat-layout session opens as a stream tab (`stream_tab`).
         if let Some(opened) = self.try_open_stream_tab(l, session, account) {
+            self.sync_duplicates_dialog();
             return opened;
         }
         let signing_in = claude_switch_core::launch::is_login(l);
@@ -237,6 +238,7 @@ impl AppState {
         }
         self.show_closed_request(id);
         self.see_shown();
+        self.sync_duplicates_dialog();
         Ok(id)
     }
 
@@ -358,6 +360,7 @@ impl AppState {
         }
         self.see_shown();
         self.rebuild_view();
+        self.sync_duplicates_dialog();
     }
 
     /// The window is asked to close: true when it can at once; otherwise the question is open.
@@ -368,6 +371,13 @@ impl AppState {
                 "Not closed yet",
                 "An MCP server is still being changed in Settings › Claude Code › Status. Close again once it is done."
                     .into(),
+            );
+            return false;
+        }
+        if self.duplicates.changing() {
+            self.error(
+                "Not closed yet",
+                "A duplicate hide or restore is still running. Close again once it finishes.".into(),
             );
             return false;
         }
@@ -463,6 +473,9 @@ impl AppState {
                 }
                 _ => w.all = true,
             }
+        }
+        if w.list {
+            self.sync_duplicates_dialog();
         }
         if !sign_ins.is_empty() {
             let now = Instant::now();

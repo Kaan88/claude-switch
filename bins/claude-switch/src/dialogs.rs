@@ -221,6 +221,8 @@ pub enum Dialog {
     Compact(Box<crate::compact_dialog::Compact>),
     /// "Import sessions…" (`import_dialog`).
     Import(Box<crate::import_dialog::ImportDialog>),
+    /// "Clean up duplicates…" (`duplicates`).
+    Duplicates(Box<crate::duplicates::DuplicatesDialog>),
     Session(Box<Panel>),
     Settings(Box<settings::Settings>),
     About,
@@ -563,6 +565,7 @@ pub fn draw_with(
         Dialog::ArchiveReport(report) => report.draw(&mut d, p, window),
         Dialog::Compact(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Import(dialog) => dialog.draw(&mut d, p, w, h),
+        Dialog::Duplicates(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Session(panel) => panel.draw(&mut d, p, window),
         Dialog::Settings(_) => {}
         Dialog::Welcome(welcome) => welcome.draw((&st.config, &st.statuses), &mut d, p, w, h),
@@ -902,6 +905,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             }
         }
         Dialog::ArchiveReport(report) => report.click(st, id),
+        Dialog::Duplicates(d) => d.click(st, now, id),
         Dialog::Session(panel) => panel.click(st, now, id, false),
         Dialog::Compact(mut compact) => {
             if compact.click(st, now, id, x) {
@@ -1129,6 +1133,12 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         }
         Dialog::FolderOpen(editor) => editor.key(k),
         Dialog::Archive(archive) => archive.key(st, k),
+        Dialog::Duplicates(d) => {
+            if d.key(k) {
+                st.dialog = Some(dialog);
+                return true;
+            }
+        }
         Dialog::Import(d) => {
             if d.key(st, k, mods, text) {
                 st.dialog = Some(dialog);
@@ -1162,9 +1172,11 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         // Enter chooses the button drawn as primary.
         KeyName::Enter => match &st.dialog {
             Some(Dialog::Accounts { .. }) | Some(Dialog::About) => click(st, now, CANCEL, 0.0),
-            Some(Dialog::Archive(_) | Dialog::ArchiveReport(crate::archive_report::Report::Saved(_))) => {
-                click(st, now, CANCEL, 0.0)
-            }
+            Some(
+                Dialog::Archive(_)
+                | Dialog::Duplicates(_)
+                | Dialog::ArchiveReport(crate::archive_report::Report::Saved(_)),
+            ) => click(st, now, CANCEL, 0.0),
             // The share question has no default: Enter typed after the name must not answer it.
             Some(Dialog::Confirm { then: Pending::AddAccount { .. } | Pending::ShareAgain { .. }, .. }) => {}
             Some(Dialog::Confirm { then, .. }) if !then.ok_is_primary() => click(st, now, CANCEL, 0.0),

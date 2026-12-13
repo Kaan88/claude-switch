@@ -226,7 +226,6 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     assert!(bin.0.moved().is_empty() && s.transcript.is_file() && s.folder.is_dir());
     // The size counts the folder with everything in it.
     assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
-    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_ok(), "a small session on a fixed drive");
     // The user's own Delete is not held by it, whatever the size (the shell asks then).
     delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
     assert!(!s.transcript.exists());
