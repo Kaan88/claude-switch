@@ -203,51 +203,6 @@ fn a_linked_session_folder_is_left_in_place_and_not_followed() {
     s.untouched();
 }
 
-/// Review of PR #46, 2: a session whose own folder holds a name the Recycle Bin refuses is
-/// kept by the deletions Switch runs unasked (`delete_to_bin`, `delete_unattended`), with the
-/// reason; it is never removed for good on their behalf.
-#[cfg(windows)]
-#[test]
-fn a_name_too_long_for_the_recycle_bin_is_kept_not_removed_for_good_when_switch_runs_the_deletion() {
-    /// The real bin's answer to `check` (never its `recycle`), and a folder for what moves.
-    struct Checked(FolderBin);
-    impl Bin for Checked {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.0.recycle(path)
-        }
-        fn check(&self, paths: &[&Path]) -> io::Result<()> {
-            RecycleBin.check(paths)
-        }
-    }
-    let s = setup("delete-too-long");
-    let deep = s.folder.join("x".repeat(70)).join("tool-results");
-    put(&deep.join("r.txt"), "result");
-    assert!(longest_path(&s.folder) >= TOO_LONG && longest_path(&deep) < 260);
-    assert!(too_long_for_bin(&s.folder) && !too_long_for_bin(&s.transcript));
-    let bin = Checked(s.bin());
-
-    let Err(Refusal::Io(why)) = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
-        panic!("refused")
-    };
-    assert!(why.contains("too long for the Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
-    let Err(Refusal::Io(why)) = delete_unattended(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
-        panic!("refused")
-    };
-    assert!(why.contains("too long for the Recycle Bin"), "{why}");
-    assert!(bin.0.moved().is_empty(), "nothing went to any bin");
-    assert!(s.transcript.is_file() && s.folder.is_dir());
-    assert_eq!(std::fs::read_to_string(deep.join("r.txt")).unwrap(), "result", "not removed for good");
-    s.untouched();
-
-    // The list's own Delete reaches the bin, which refuses it too, never deleting for good.
-    let err = RecycleBin.recycle(&s.folder).unwrap_err();
-    assert!(err.to_string().contains(TOO_LONG_KEPT), "{err}");
-    assert_eq!(std::fs::read_to_string(deep.join("r.txt")).unwrap(), "result", "still on disk");
-    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_err_and(|e| e.to_string().contains(TOO_LONG_KEPT)));
-    let short = setup("delete-short-enough");
-    assert!(RecycleBin.check(&[&short.transcript, &short.folder]).is_ok(), "a small session on a fixed drive");
-}
-
 /// Release review of 0.1.17, 4: what could not go to the Recycle Bin (none on the drive, too
 /// large) is kept with the reason, before anything moves, and no question is asked.
 #[test]
@@ -268,15 +223,6 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
         panic!("refused")
     };
     assert!(why.contains("no Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
-    // `delete_to_bin` (a deletion Switch runs unasked, off the window's thread) keeps it too, and
-    // does not send the user to the list for it.
-    let Err(Refusal::Io(why)) = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
-        panic!("refused")
-    };
-    assert!(
-        why.contains("no Recycle Bin") && why.contains("Nothing was deleted") && !why.contains("from the list"),
-        "{why}"
-    );
     assert!(bin.0.moved().is_empty() && s.transcript.is_file() && s.folder.is_dir());
     // The size counts the folder with everything in it.
     assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
@@ -287,14 +233,160 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
 }
 
 #[test]
-fn longest_path_measures_nested_entries_without_removing_them() {
-    let t = TempDir::new("cs-long");
-    let deep = t.0.join("a".repeat(120)).join("b".repeat(120));
+fn a_folder_with_names_too_long_for_the_recycle_bin_is_removed_whole() {
+    let root = std::env::temp_dir().join(format!("cs-long-{}", std::process::id()));
+    let deep = root.join("a".repeat(120)).join("b".repeat(120));
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::write(deep.join("tool-result.txt"), "x").unwrap();
-    assert!(super::longest_path(&t.0) >= super::TOO_LONG);
-    assert!(super::longest_path(&t.0.join("a".repeat(120))) >= super::TOO_LONG);
-    let short = TempDir::new("cs-short");
-    std::fs::create_dir_all(&short.0).unwrap();
-    assert!(super::longest_path(&short.0) < super::TOO_LONG);
+    assert!(super::longest_path(&root) >= super::TOO_LONG);
+    assert!(super::longest_path(&root.join("a".repeat(120))) >= super::TOO_LONG);
+    let short = std::env::temp_dir().join(format!("cs-short-{}", std::process::id()));
+    std::fs::create_dir_all(&short).unwrap();
+    assert!(super::longest_path(&short) < super::TOO_LONG);
+    std::fs::remove_dir(&short).unwrap();
+    super::remove_for_good(&root).unwrap();
+    assert!(!root.exists());
+}
+
+/// The list's own Delete keeps the 2026-12-07 fallback for too-long folders, while `delete_to_bin`
+/// and `RecycleBin::recycle_only` refuse them and never delete permanently.
+#[cfg(windows)]
+#[test]
+fn list_delete_keeps_long_path_fallback_while_delete_to_bin_refuses_without_deleting() {
+    struct Checked(FolderBin);
+    impl Bin for Checked {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.0.recycle(path)
+        }
+        fn check(&self, paths: &[&Path]) -> io::Result<()> {
+            RecycleBin.check(paths)
+        }
+        fn check_recycle_only(&self, paths: &[&Path]) -> io::Result<()> {
+            RecycleBin.check_recycle_only(paths)
+        }
+        fn recycle_only(&self, path: &Path) -> io::Result<()> {
+            RecycleBin.check_recycle_only(&[path])?;
+            self.0.recycle(path)
+        }
+    }
+
+    let s = setup("delete-bin-only-long");
+    let deep = s.folder.join("x".repeat(70)).join("tool-results");
+    put(&deep.join("r.txt"), "result");
+    assert!(too_long_for_bin(&s.folder));
+    let bin = Checked(s.bin());
+
+    // `delete_to_bin` refuses and keeps everything untouched.
+    let Err(Refusal::Io(why)) = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), |_| Ok(()))
+    else {
+        panic!("expected refusal")
+    };
+    assert!(why.contains(TOO_LONG_KEPT) && why.contains("Nothing was deleted"), "{why}");
+    assert!(bin.0.moved().is_empty() && s.transcript.is_file() && deep.join("r.txt").is_file());
+
+    // `RecycleBin::recycle_only` itself refuses too-long paths directly and never removes them.
+    let err = RecycleBin.recycle_only(&s.folder).unwrap_err();
+    assert!(err.to_string().contains(TOO_LONG_KEPT), "{err}");
+    assert!(deep.join("r.txt").is_file());
+
+    // Meanwhile, the list's own `RecycleBin::check` (2026-12-07) still allows too-long folders.
+    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_ok());
+    assert!(RecycleBin.check_recycle_only(&[&s.transcript, &s.folder]).is_err());
+
+    // And the list's own `delete` with `FolderBin` still succeeds as on main.
+    delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
+    assert!(!s.transcript.exists() && !s.folder.exists());
+    s.untouched();
+}
+
+/// `delete_to_bin` runs `verify` after `check_recycle_only` and before any `recycle_only` call.
+#[test]
+fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
+    use std::sync::{Arc, Mutex};
+
+    struct TracingBin {
+        inner: FolderBin,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Bin for TracingBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.log.lock().unwrap().push("recycle");
+            self.inner.recycle(path)
+        }
+        fn check_recycle_only(&self, _paths: &[&Path]) -> io::Result<()> {
+            self.log.lock().unwrap().push("check_recycle_only");
+            Ok(())
+        }
+        fn recycle_only(&self, path: &Path) -> io::Result<()> {
+            self.log.lock().unwrap().push("recycle_only");
+            self.inner.recycle(path)
+        }
+    }
+
+    let s = setup("delete-to-bin-order");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let bin = TracingBin { inner: s.bin(), log: Arc::clone(&log) };
+    let log_v = Arc::clone(&log);
+    delete_to_bin(
+        &s.roots,
+        &s.config,
+        ID,
+        &s.transcript,
+        &bin,
+        || Ok(()),
+        |_| {
+            log_v.lock().unwrap().push("verify");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(*log.lock().unwrap(), vec!["check_recycle_only", "verify", "recycle_only", "recycle_only"]);
+    assert!(!s.transcript.exists() && !s.folder.exists());
+
+    // If `verify` refuses, `recycle_only` is never called and nothing moves.
+    let s2 = setup("delete-to-bin-verify-refuse");
+    let log2 = Arc::new(Mutex::new(Vec::new()));
+    let bin2 = TracingBin { inner: s2.bin(), log: Arc::clone(&log2) };
+    let err = delete_to_bin(
+        &s2.roots,
+        &s2.config,
+        ID,
+        &s2.transcript,
+        &bin2,
+        || Ok(()),
+        |_| Err("content digest changed".into()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("content digest changed"), "{err}");
+    assert_eq!(*log2.lock().unwrap(), vec!["check_recycle_only"]);
+    assert!(s2.transcript.is_file() && s2.folder.is_dir());
+}
+
+/// The Windows `IFileOperation` progress sink aborts if `TSF_DELETE_RECYCLE_IF_POSSIBLE` is absent
+/// and rejects a delete that reports no Recycle Bin item.
+#[cfg(windows)]
+#[test]
+fn windows_recycle_only_sink_fails_closed_when_permanent_delete_is_attempted() {
+    use super::recycle_only::{SinkState, check_pre_delete, interpret_result, record_post_delete};
+    use windows_sys::Win32::Foundation::{E_ABORT, S_OK};
+    use windows_sys::Win32::UI::Shell::{COPYENGINE_E_RECYCLE_FORCE_NUKE, TSF_DELETE_RECYCLE_IF_POSSIBLE};
+
+    let mut st = SinkState::default();
+    assert_eq!(check_pre_delete(&mut st, 0), E_ABORT);
+    assert!(interpret_result(&st, E_ABORT, true).unwrap_err().to_string().contains("permanent delete"));
+
+    let mut st = SinkState::default();
+    assert_eq!(check_pre_delete(&mut st, TSF_DELETE_RECYCLE_IF_POSSIBLE as u32), S_OK);
+    record_post_delete(&mut st, S_OK, false);
+    assert!(interpret_result(&st, S_OK, false).unwrap_err().to_string().contains("Recycle Bin item"));
+
+    let mut st = SinkState::default();
+    assert_eq!(check_pre_delete(&mut st, TSF_DELETE_RECYCLE_IF_POSSIBLE as u32), S_OK);
+    record_post_delete(&mut st, COPYENGINE_E_RECYCLE_FORCE_NUKE, false);
+    assert!(interpret_result(&st, S_OK, false).unwrap_err().to_string().contains("delete permanently"));
+
+    let mut st = SinkState::default();
+    assert_eq!(check_pre_delete(&mut st, TSF_DELETE_RECYCLE_IF_POSSIBLE as u32), S_OK);
+    record_post_delete(&mut st, S_OK, true);
+    assert!(interpret_result(&st, S_OK, false).is_ok());
 }

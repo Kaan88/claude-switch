@@ -3954,9 +3954,7 @@ are not touched; when the session has one, the confirmation says the desktop app
 it. The move uses the shell (`SHFileOperationW`, `FOF_ALLOWUNDO`, no confirmation and no error
 UI, with `FOF_WANTNUKEWARNING`: where the drive has no Recycle Bin or the file is too large for
 it, the shell asks before deleting permanently, and declining keeps it). Switch checks that each
-path is gone afterwards. A session whose own folder holds a name too long for the Recycle Bin
-(near MAX_PATH) is kept with that reason, from every Delete; Switch never removes one for good
-(the review of "Clean up duplicates", 2026-12-13, which took back the removal of 2026-12-07).
+path is gone afterwards.
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
 handover links) is removed through the marks' merge, so another window's changes elsewhere are
@@ -4041,39 +4039,66 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 
 Copies of a session still collect: Open a copy, forks and `--fork-session`, and account copies
 from before `account_copy.rs`. **Clean up duplicates…** (the session list's archive menu and the
-palette) lists them first and deletes only what the user ticks. The scan
-(`claude_switch_core::duplicates`) reads each listed session's transcript within a 64 MiB limit
-(anything larger, or modified while being read, is skipped and kept), so it runs off the window's
-thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is tagged with a
-generation number, so closing or reopening the dialog drops any older scan's result. Each
-transcript is read as the ordered list of its `user` and `assistant` records, each by a hash of
-its role and `message.content` (object keys in sorted order), never its uuid, which a copy
-changes. Two kinds are listed:
+palette, command id 251) lists them first and deletes only what the user ticks. Anything
+unverifiable is kept.
+
+The scan (`claude_switch_core::duplicates`) reads each listed session's transcript within a 64 MiB
+limit (anything larger, unreadable, or modified while being read is skipped and kept), so it runs
+off the window's thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is
+tagged with a generation number, so closing or reopening the dialog drops any older scan's result.
+Every non-blank line must parse as a JSON object; only an explicit allow-list of bookkeeping
+records (`progress`, `summary`, titles, `cost-state`, `last-prompt`, `file-history-snapshot`,
+bookkeeping `system` subtypes and non-enqueue `queue-operation`s) may be ignored. Every
+conversation-carrying record (`user`, `assistant`, `attachment`, top-level `toolUseResult`,
+conversation `system` records and `queue-operation` enqueues) is hashed by its normalized content
+(object keys in sorted order, never per-copy uuids). Any malformed line or unknown record type
+means keep. Each transcript's whole-file SHA-256 digest is recorded during the scan.
+
+Two kinds are listed:
 
 - **All in** (a copy): session A begins with the same record as session B, is strictly shorter
   than B, and its records appear in B in the same order (a subsequence, counting repeats). Two
   sessions of equal length are never copies of each other. The holder named is the longest such
   session, which is never listed itself. Two sessions that went on separately from one handover
   note each hold turns the other lacks, so neither is a copy.
-- **Handed over:** the opening user message of session N (ignoring leading internal records such
-  as `isMeta` or `/clear`) is a handover note — either a `## Source session` section whose `ID:`
-  line names session O, or Switch's file-based opening (`Read the handover file at "…"` for a
-  saved handover in `claude-switch/handover` named after O) — and O has no record timestamped
-  after that message. A handover note pasted later into an unrelated chat does not count. N is the
-  holder. A session that is a copy is listed as that only.
+- **Handed over:** the opening human message of session N (ignoring leading internal records such
+  as `isMeta` or `/clear`, while counting image-only, document-only and queued human attachment
+  openers so a later pasted note can never take the slot) is a handover note — either a
+  `## Source session` section whose `ID:` line names session O, or Switch's file-based opening
+  (`Read the handover file at "…"` for a saved handover in `claude-switch/handover` named after O)
+  — every conversation turn of O carries a usable timestamp, and O has no turn timestamped after
+  that message. N is the holder. A session that is a copy is listed as that only.
 
-A running session, an oversized transcript and a transcript changed in the last 15 minutes are
-never listed. Rows are keyed by owning account and transcript path, not by list index; copies come
-first and no row is ticked by default. A row that is pinned, open in a tab or running in a tab is
-shown with that reason and cannot be ticked. **Delete** (not the default button; Enter and Escape
-cancel) moves the ticked sessions on a background `Job` via `delete::delete_to_bin`, re-checking
-each row under the launch lock: the list has not swapped the session to another account's file,
-the transcript is unchanged since the scan (size, mtime and file identity), it has not been
-touched for 15 minutes, its holder still exists, and every item can go to the Recycle Bin (never
-falling back to a permanent delete, including for long paths inside a session folder). When the
-worker finishes, it removes the moved entries' marks and summaries and reports in one toast how
-many went, or in one notice which were kept and why. `--demo` lists made-up findings and deletes
-nothing.
+A running session, a session open in a live tab (sleeping tabs stay listed but disabled), a
+session whose id exists at more than one distinct physical path across accounts (tracked before
+deduplicating in the session index and re-checked across all accounts), a candidate whose sibling
+`<id>/` folder holds any file not present byte-identical at the same relative path in the holder's
+folder, an oversized transcript, and a transcript changed in the last 15 minutes are never listed.
+If any account's `projects` folder cannot be read to verify uniqueness, the scan keeps everything.
+Rows are keyed by owning account and transcript path, not by list index; copies come first and no
+row is ticked by default. Open dialogs update live when running state or tabs change. A row that
+is pinned or in a sleeping tab is shown with that reason and cannot be ticked. A session that is
+the holder for another ticked row cannot be recycled in the same batch: pressing **Delete**
+unticks any conflicting holder with an inline notice and deletes nothing until reviewed again (the
+worker also refuses such a holder as defense in depth).
+
+**Delete** (not the default button; Enter and Escape cancel) moves the ticked sessions on a
+background `Job` via `delete::delete_to_bin`, which leaves the list's own Delete unchanged (the
+2026-12-07 long-path rule still applies only to the list's Delete). Under the launch lock, each
+row is checked for saved pins, live tabs, account-path swaps and cross-account id ambiguity, then
+checked against `Bin::check_recycle_only`; right after the bin check and immediately before moving,
+`still_holds` re-reads the candidate's full SHA-256 digest, the holder's scanned-prefix SHA-256
+digest, the 15-minute quiet window and the sibling folder byte-for-byte match. On Windows,
+`RecycleBin::recycle_only` refuses long paths and uses COM `IFileOperation` with
+`FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING |
+FOFX_EARLYFAILURE` plus an `IFileOperationProgressSink` that aborts in `PreDeleteItem` unless
+`TSF_DELETE_RECYCLE_IF_POSSIBLE` is set and checks in `PostDeleteItem` that a Recycle Bin
+`IShellItem` was returned (never falling back to permanent deletion; note that COM itself does not
+provide a filesystem-level transaction against a concurrent Recycle Bin policy toggle between
+`PreDeleteItem` and the move, so `FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOF_NO_UI` and the
+`PostDeleteItem` check enforce fail-closed behavior). When the worker finishes, it removes the
+moved entries' marks and summaries and reports in one toast how many went, or in one notice which
+were kept and why. `--demo` lists made-up findings and deletes nothing.
 
 ## Background notices and notification area
 

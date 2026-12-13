@@ -1,6 +1,7 @@
 use super::*;
-use crate::util::testing::{TempDir, put};
+use crate::util::testing::{TempDir, config_with, put};
 use serde_json::json;
+use std::io::Write as _;
 use std::time::{Duration, SystemTime};
 
 const HOUR: u64 = 60 * 60 * 1000;
@@ -21,12 +22,13 @@ fn transcript(id: &str, modified_ms: u64, turns: &[(&str, &str)], uuid_tag: &str
     let mut t = Transcript {
         id: id.into(),
         key: key("main", id),
-        stamp: Stamp::synthetic(turns.len() as u64, modified_ms),
+        modified_ms,
+        digest: Digest { bytes: turns.len() as u64, sha256: [0; 32] },
         ..Transcript::default()
     };
     for (k, (role, text)) in turns.iter().enumerate() {
         let at = format!("2026-12-01T10:{k:02}:00.000Z");
-        t.add(&record(role, json!(text), &format!("{uuid_tag}-{k}"), &at));
+        assert!(t.add(&record(role, json!(text), &format!("{uuid_tag}-{k}"), &at)));
     }
     t
 }
@@ -35,8 +37,26 @@ fn none() -> HashSet<String> {
     HashSet::new()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 const BASE: [(&str, &str); 4] =
     [("user", "fix the build"), ("assistant", "done"), ("user", "and tests"), ("assistant", "ok")];
+
+#[test]
+fn sha256_matches_standard_test_vectors() {
+    let mut h = Sha256::new();
+    assert_eq!(hex(&h.finish()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    h = Sha256::new();
+    h.update(b"abc");
+    assert_eq!(hex(&h.finish()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let mut streamed = Sha256::new();
+    let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    streamed.update(&msg[..17]);
+    streamed.update(&msg[17..]);
+    assert_eq!(hex(&streamed.finish()), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
 
 #[test]
 fn a_shorter_session_held_whole_by_a_longer_one_that_begins_the_same_is_a_copy() {
@@ -51,13 +71,12 @@ fn a_shorter_session_held_whole_by_a_longer_one_that_begins_the_same_is_a_copy()
             holder: "long".into(),
             holder_key: key("main", "long"),
             kind: Kind::Copy,
-            stamp: Stamp::synthetic(2, NOW - 3 * HOUR),
-            holder_stamp: Stamp::synthetic(4, NOW - 2 * HOUR),
+            digest: Digest { bytes: 2, sha256: [0; 32] },
+            holder_digest: Digest { bytes: 4, sha256: [0; 32] },
         }]
     );
 }
 
-/// Review of PR #46, 3: equal-length sessions are never copies, whichever changed later.
 #[test]
 fn equal_length_sessions_are_never_copies_whichever_changed_later() {
     let first = transcript("first", NOW - 3 * HOUR, &BASE, "a");
@@ -66,19 +85,16 @@ fn equal_length_sessions_are_never_copies_whichever_changed_later() {
     assert!(find(&[first, later], &none(), NOW).is_empty());
 }
 
-/// Review of PR #46, 3: turns must appear in the same order as a subsequence, counting repeats.
 #[test]
 fn reordered_or_unmatched_repeated_turns_are_not_copies() {
     let holder = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
     let swapped = transcript("swapped", NOW - 3 * HOUR, &[BASE[0], BASE[3], BASE[1]], "b");
     assert!(find(&[holder, swapped], &none(), NOW).is_empty());
 
-    // A repeated turn in the candidate requires the holder to contain it twice in order.
     let holder_once = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
     let repeated = transcript("repeat", NOW - 3 * HOUR, &[BASE[0], BASE[1], BASE[1]], "b");
     assert!(find(&[holder_once, repeated], &none(), NOW).is_empty());
 
-    // When the holder genuinely contains the repeats in order and is strictly longer, it matches.
     let holder_twice = transcript("holder", NOW - 2 * HOUR, &[BASE[0], BASE[1], BASE[0], BASE[1]], "a");
     let subseq = transcript("part", NOW - 3 * HOUR, &[BASE[0], BASE[1], BASE[0]], "b");
     let found = find(&[holder_twice, subseq], &none(), NOW);
@@ -124,38 +140,136 @@ fn running_and_recently_changed_sessions_are_never_listed() {
 
 #[test]
 fn content_is_matched_whatever_its_keys_order_and_uuids() {
-    let mut a = Transcript {
-        id: "a".into(),
-        key: key("main", "a"),
-        stamp: Stamp::synthetic(2, NOW - 3 * HOUR),
-        ..Transcript::default()
-    };
-    let mut b = Transcript {
-        id: "b".into(),
-        key: key("main", "b"),
-        stamp: Stamp::synthetic(3, NOW - 2 * HOUR),
-        ..Transcript::default()
-    };
+    let mut a =
+        Transcript { id: "a".into(), key: key("main", "a"), modified_ms: NOW - 3 * HOUR, ..Transcript::default() };
+    let mut b =
+        Transcript { id: "b".into(), key: key("main", "b"), modified_ms: NOW - 2 * HOUR, ..Transcript::default() };
     let block: Value =
         serde_json::from_str(r#"[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]"#).unwrap();
     let swapped: Value =
         serde_json::from_str(r#"[{"name":"Bash","input":{"command":"ls"},"id":"t1","type":"tool_use"}]"#).unwrap();
-    a.add(&record("user", json!("list"), "1", "2026-12-01T10:00:00Z"));
-    a.add(&record("assistant", block, "2", "2026-12-01T10:01:00Z"));
-    b.add(&record("user", json!("list"), "9", "2026-12-01T10:00:00Z"));
-    b.add(&record("assistant", swapped, "8", "2026-12-01T10:01:00Z"));
-    b.add(&record("user", json!("more"), "7", "2026-12-01T10:02:00Z"));
-    // A role changes the record: the same text as the assistant's is another turn.
-    let mut c = Transcript {
-        id: "c".into(),
-        key: key("main", "c"),
-        stamp: Stamp::synthetic(1, NOW - 3 * HOUR),
-        ..Transcript::default()
-    };
-    c.add(&record("assistant", json!("list"), "5", "2026-12-01T10:00:00Z"));
+    assert!(a.add(&record("user", json!("list"), "1", "2026-12-01T10:00:00Z")));
+    assert!(a.add(&record("assistant", block, "2", "2026-12-01T10:01:00Z")));
+    assert!(b.add(&record("user", json!("list"), "9", "2026-12-01T10:00:00Z")));
+    assert!(b.add(&record("assistant", swapped, "8", "2026-12-01T10:01:00Z")));
+    assert!(b.add(&record("user", json!("more"), "7", "2026-12-01T10:02:00Z")));
+    let mut c =
+        Transcript { id: "c".into(), key: key("main", "c"), modified_ms: NOW - 3 * HOUR, ..Transcript::default() };
+    assert!(c.add(&record("assistant", json!("list"), "5", "2026-12-01T10:00:00Z")));
     let found = find(&[a, b, c], &none(), NOW);
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].id.as_str(), found[0].holder.as_str(), found[0].kind), ("a", "b", Kind::Copy));
+}
+
+/// Finding 2: a difference in top-level `toolUseResult`, queued human `attachment`,
+/// `queue-operation` enqueue, or conversation `system` record prevents a copy match.
+#[test]
+fn tool_use_result_or_attachment_only_differences_keep_the_candidate() {
+    // 1. Top-level `toolUseResult` differs while `message.content` is identical.
+    let mut holder = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
+    let mut cand = transcript("cand", NOW - 3 * HOUR, &BASE[..2], "b");
+    let mut tr_holder = record(
+        "user",
+        json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+        "a4",
+        "2026-12-01T10:04:00Z",
+    );
+    tr_holder["toolUseResult"] = json!({"status": "completed", "result": "holder-only"});
+    let mut tr_cand = record(
+        "user",
+        json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+        "b2",
+        "2026-12-01T10:04:00Z",
+    );
+    tr_cand["toolUseResult"] = json!({"status": "completed", "result": "candidate-unique-patch"});
+    assert!(holder.add(&tr_holder));
+    assert!(cand.add(&tr_cand));
+    assert!(find(&[holder, cand], &none(), NOW).is_empty(), "toolUseResult mismatch must keep candidate");
+
+    // 2. Candidate holds a queued human prompt stored as an `attachment` that holder lacks.
+    let holder = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
+    let mut cand_att = transcript("cand-att", NOW - 3 * HOUR, &BASE[..2], "b");
+    assert!(cand_att.add(&json!({
+        "type": "attachment",
+        "timestamp": "2026-12-01T10:02:30Z",
+        "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "also check edge case"}
+    })));
+    assert!(find(&[holder.clone(), cand_att], &none(), NOW).is_empty(), "queued human attachment must not be ignored");
+
+    // 3. Candidate holds a `queue-operation` enqueue that holder lacks.
+    let mut cand_q = transcript("cand-q", NOW - 3 * HOUR, &BASE[..2], "b");
+    assert!(cand_q.add(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "timestamp": "2026-12-01T10:02:30Z",
+        "content": "queued work"
+    })));
+    assert!(find(&[holder, cand_q], &none(), NOW).is_empty(), "enqueue record must not be ignored");
+}
+
+/// Finding 2: any malformed JSON line or unknown record type makes `read` return `None` (keep).
+#[test]
+fn malformed_lines_and_unknown_record_types_keep_the_candidate() {
+    let (t, long, short) = pair("dup-malformed");
+    // Malformed line appended to short -> skipped by read and kept.
+    let mut bad = std::fs::read_to_string(&short).unwrap();
+    bad.push_str("{broken json\n");
+    put(&short, &bad);
+    old(&short);
+    assert!(read("short", FileKey { account: "main".into(), file: short.clone() }).is_none());
+    let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
+    let later = crate::modified_ms(&long) + QUIET_MS + 1000;
+    assert!(scan(&entries, &none(), later).is_empty());
+
+    // Unknown record type -> skipped by read and kept.
+    let unknown_file = t.0.join("unknown.jsonl");
+    let mut text = lines("u", 2);
+    text.push_str("{\"type\":\"mystery-record\",\"payload\":\"keep me\"}\n");
+    put(&unknown_file, &text);
+    old(&unknown_file);
+    assert!(read("unknown", FileKey { account: "main".into(), file: unknown_file.clone() }).is_none());
+
+    // Unknown system subtype -> skipped and kept.
+    let unknown_sys = t.0.join("unknown-sys.jsonl");
+    let mut text = lines("s", 2);
+    text.push_str("{\"type\":\"system\",\"subtype\":\"brand_new_event\",\"content\":\"keep\"}\n");
+    put(&unknown_sys, &text);
+    old(&unknown_sys);
+    assert!(read("unknown-sys", FileKey { account: "main".into(), file: unknown_sys }).is_none());
+}
+
+/// Finding 2: a candidate whose sibling `<id>/` folder holds any file is kept unless every file
+/// exists byte-identical at the same relative path in the holder's `<holder>/` folder.
+#[test]
+fn non_empty_sibling_folder_keeps_candidate_unless_byte_identical_in_holder() {
+    let (t, long, short) = pair("dup-sibling");
+    let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
+    let later = crate::modified_ms(&long) + QUIET_MS + 1000;
+
+    let short_dir = t.0.join("short");
+    let long_dir = t.0.join("long");
+
+    // Empty subdirectory only -> still covered.
+    std::fs::create_dir_all(short_dir.join("subagents")).unwrap();
+    assert_eq!(scan(&entries, &none(), later).len(), 1);
+
+    // Non-empty file in candidate's folder, absent from holder's -> kept.
+    put(&short_dir.join("subagents").join("agent-1.jsonl"), "subagent transcript\n");
+    assert!(scan(&entries, &none(), later).is_empty(), "unique subagent file must keep candidate");
+
+    // Same relative path in holder's folder, but 1 byte different -> kept.
+    put(&long_dir.join("subagents").join("agent-1.jsonl"), "subagent transcripT\n");
+    assert!(scan(&entries, &none(), later).is_empty(), "non-identical sibling file must keep candidate");
+
+    // Byte-identical at the same relative path -> allowed.
+    put(&long_dir.join("subagents").join("agent-1.jsonl"), "subagent transcript\n");
+    let found = scan(&entries, &none(), later);
+    assert_eq!(found.len(), 1);
+    assert_eq!(still_holds(&found[0], later), Ok(()));
+
+    // A new unique file appears in candidate's folder after scan -> `still_holds` refuses.
+    put(&short_dir.join("tool-results").join("extra.txt"), "output");
+    assert_eq!(still_holds(&found[0], later), Err(Kept::FolderHasUniqueFiles));
 }
 
 const ORIGINAL: &str = "11111111-0000-4000-8000-000000000001";
@@ -171,78 +285,119 @@ fn opened_with(id: &str, first: Value, at: &str) -> Transcript {
     let mut new = Transcript {
         id: id.into(),
         key: key("main", id),
-        stamp: Stamp::synthetic(2, NOW - 4 * HOUR),
+        modified_ms: NOW - 4 * HOUR,
+        digest: Digest { bytes: 2, sha256: [0; 32] },
         ..Transcript::default()
     };
-    new.add(&record("user", first, "n", at));
-    new.add(&record("assistant", json!("read"), "m", "2026-12-01T10:31:00Z"));
+    assert!(new.add(&record("user", first, "n", at)));
+    assert!(new.add(&record("assistant", json!("read"), "m", "2026-12-01T10:31:00Z")));
     new
 }
 
 #[test]
 fn an_original_with_no_turn_after_the_note_that_names_it_is_handed_over() {
     let original = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
-    // Its note at 10:30, after the original's last turn (10:03).
     let new = opened_with("new", json!([{"type": "text", "text": note_for(ORIGINAL)}]), "2026-12-01T10:30:00Z");
     let found = find(&[original, new], &none(), NOW);
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].id.as_str(), found[0].holder.as_str(), found[0].kind), (ORIGINAL, "new", Kind::HandedOver));
-    assert_eq!((found[0].stamp.bytes, found[0].holder_stamp.bytes), (4, 2));
 }
 
 #[test]
 fn an_original_that_went_on_after_the_note_is_kept() {
     let original = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
-    // The note at 10:02: the original's turns at 10:03 came after it.
     let new = opened_with("new", json!(note_for(ORIGINAL)), "2026-12-01T10:02:00Z");
     assert!(find(&[original, new], &none(), NOW).is_empty());
 }
 
-/// Review of PR #46, 4: only the opening user message can be a handover note.
+/// Finding 4: an original with any undated conversation turn is kept, because that turn might
+/// have come after the handover note.
+#[test]
+fn an_undated_original_turn_disqualifies_handed_over() {
+    let mut original = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
+    // Append a user turn with no timestamp at all.
+    assert!(
+        original.add(&json!({"type": "user", "uuid": "u-no-ts", "message": {"role": "user", "content": "later edit"}}))
+    );
+    assert!(original.has_undated_turn);
+    let new = opened_with("new", json!(note_for(ORIGINAL)), "2026-12-01T10:30:00Z");
+    assert!(find(&[original, new], &none(), NOW).is_empty());
+}
+
 #[test]
 fn a_note_pasted_later_into_an_unrelated_chat_is_not_a_handover() {
     let original = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
     let mut other =
         transcript("other", NOW - 4 * HOUR, &[("user", "unrelated question"), ("assistant", "an answer")], "b");
-    other.add(&record("user", json!(note_for(ORIGINAL)), "n", "2026-12-01T10:30:00Z"));
+    assert!(other.add(&record("user", json!(note_for(ORIGINAL)), "n", "2026-12-01T10:30:00Z")));
     assert!(other.note.is_none());
     assert!(find(&[original.clone(), other], &none(), NOW).is_empty());
 
-    // A "Read the handover file at …" prompt sent later in an unrelated chat does not count either.
     let path = format!(r"C:\Users\u\AppData\Roaming\claude-switch\handover\{ORIGINAL}-00000000180000000001.md");
     let ask =
         format!("Read the handover file at \"{path}\" in full before doing anything else. Then continue from it.");
     let mut later_file =
         transcript("later-file", NOW - 4 * HOUR, &[("user", "unrelated question"), ("assistant", "ok")], "c");
-    later_file.add(&record("user", json!(ask), "n", "2026-12-01T10:30:00Z"));
+    assert!(later_file.add(&record("user", json!(ask), "n", "2026-12-01T10:30:00Z")));
     assert!(later_file.note.is_none());
     assert!(find(&[original.clone(), later_file], &none(), NOW).is_empty());
 
-    // An assistant turn before the first user turn also stops a later pasted note from counting.
-    let mut led = Transcript {
-        id: "led".into(),
-        key: key("main", "led"),
-        stamp: Stamp::synthetic(2, NOW - 4 * HOUR),
-        ..Transcript::default()
-    };
-    led.add(&record("assistant", json!("a title"), "t", "2026-12-01T10:00:00Z"));
-    led.add(&record("user", json!(note_for(ORIGINAL)), "n", "2026-12-01T10:30:00Z"));
+    let mut led =
+        Transcript { id: "led".into(), key: key("main", "led"), modified_ms: NOW - 4 * HOUR, ..Transcript::default() };
+    assert!(led.add(&record("assistant", json!("a title"), "t", "2026-12-01T10:00:00Z")));
+    assert!(led.add(&record("user", json!(note_for(ORIGINAL)), "n", "2026-12-01T10:30:00Z")));
     assert!(find(&[original, led], &none(), NOW).is_empty());
 
-    // A meta user record is not a human prompt.
     let mut meta = Transcript {
         id: "meta".into(),
         key: key("main", "meta"),
-        stamp: Stamp::synthetic(1, NOW - 4 * HOUR),
+        modified_ms: NOW - 4 * HOUR,
         ..Transcript::default()
     };
-    meta.add(&json!({"type": "user", "isMeta": true, "uuid": "m", "timestamp": "2026-12-01T10:30:00Z",
-        "message": {"role": "user", "content": note_for(ORIGINAL)}}));
+    assert!(meta.add(&json!({"type": "user", "isMeta": true, "uuid": "m", "timestamp": "2026-12-01T10:30:00Z",
+        "message": {"role": "user", "content": note_for(ORIGINAL)}})));
     assert!(meta.note.is_none());
 }
 
-/// Review of PR #46, 4: recognise the file-based opening form, including after `/clear` preamble
-/// records and with a real `compact::save` path.
+/// Finding 4: an image-only or attachment opener closes the opening slot so a handover note
+/// pasted in a later turn never counts as a handover.
+#[test]
+fn an_image_or_attachment_only_opener_blocks_a_later_pasted_handover_note() {
+    let original = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
+
+    // Image-only opening prompt followed by a pasted handover note later in the chat.
+    let mut img_chat =
+        Transcript { id: "img".into(), key: key("main", "img"), modified_ms: NOW - 4 * HOUR, ..Transcript::default() };
+    let img = json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]);
+    assert!(img_chat.add(&record("user", img, "i0", "2026-12-01T10:05:00Z")));
+    assert!(img_chat.add(&record("user", json!(note_for(ORIGINAL)), "i1", "2026-12-01T10:30:00Z")));
+    assert!(img_chat.note.is_none(), "image-only opener must close the opening slot");
+    assert!(find(&[original.clone(), img_chat], &none(), NOW).is_empty());
+
+    // Document-only opening prompt followed by a pasted handover note later.
+    let mut doc_chat =
+        Transcript { id: "doc".into(), key: key("main", "doc"), modified_ms: NOW - 4 * HOUR, ..Transcript::default() };
+    let doc =
+        json!([{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA=="}}]);
+    assert!(doc_chat.add(&record("user", doc, "d0", "2026-12-01T10:05:00Z")));
+    assert!(doc_chat.add(&record("user", json!(note_for(ORIGINAL)), "d1", "2026-12-01T10:30:00Z")));
+    assert!(doc_chat.note.is_none(), "document-only opener must close the opening slot");
+    assert!(find(&[original.clone(), doc_chat], &none(), NOW).is_empty());
+
+    // Queued human attachment opener (2.1.332 format with origin.kind = "human") followed by a
+    // pasted handover note later.
+    let mut att_chat =
+        Transcript { id: "att".into(), key: key("main", "att"), modified_ms: NOW - 4 * HOUR, ..Transcript::default() };
+    assert!(att_chat.add(&json!({
+        "type": "attachment",
+        "timestamp": "2026-12-01T10:05:00Z",
+        "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"}, "prompt": "queued first prompt"}
+    })));
+    assert!(att_chat.add(&record("user", json!(note_for(ORIGINAL)), "a1", "2026-12-01T10:30:00Z")));
+    assert!(att_chat.note.is_none(), "queued attachment opener must close the opening slot");
+    assert!(find(&[original, att_chat], &none(), NOW).is_empty());
+}
+
 #[test]
 fn the_read_handover_file_opening_form_names_its_session() {
     let original = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
@@ -252,28 +407,22 @@ fn the_read_handover_file_opening_form_names_its_session() {
         "Read the handover file at \"{}\" in full before doing anything else. Then continue from it.",
         saved.display()
     );
-    // Real in-place handovers can have an isMeta caveat and /clear command before the first prompt.
-    let mut new = Transcript {
-        id: "new".into(),
-        key: key("main", "new"),
-        stamp: Stamp::synthetic(4, NOW - 4 * HOUR),
-        ..Transcript::default()
-    };
-    new.add(&json!({"type": "user", "isMeta": true, "uuid": "c0", "timestamp": "2026-12-01T10:29:58Z",
-        "message": {"role": "user", "content": "<local-command-caveat>caveat</local-command-caveat>"}}));
-    new.add(&record("user", json!("<command-name>/clear</command-name>"), "c1", "2026-12-01T10:29:59Z"));
+    let mut new =
+        Transcript { id: "new".into(), key: key("main", "new"), modified_ms: NOW - 4 * HOUR, ..Transcript::default() };
+    assert!(new.add(&json!({"type": "user", "isMeta": true, "uuid": "c0", "timestamp": "2026-12-01T10:29:58Z",
+        "message": {"role": "user", "content": "<local-command-caveat>caveat</local-command-caveat>"}})));
+    assert!(new.add(&record("user", json!("<command-name>/clear</command-name>"), "c1", "2026-12-01T10:29:59Z")));
     let reminder = json!([
         {"type": "text", "text": "<system-reminder>x</system-reminder>"},
         {"type": "text", "text": ask}
     ]);
-    new.add(&record("user", reminder, "n", "2026-12-01T10:30:00Z"));
-    new.add(&record("assistant", json!("read"), "m", "2026-12-01T10:31:00Z"));
+    assert!(new.add(&record("user", reminder, "n", "2026-12-01T10:30:00Z")));
+    assert!(new.add(&record("assistant", json!("read"), "m", "2026-12-01T10:31:00Z")));
 
     let found = find(&[original, new], &none(), NOW);
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].id.as_str(), found[0].holder.as_str(), found[0].kind), (ORIGINAL, "new", Kind::HandedOver));
 
-    // Both Windows and Unix saved handover paths work; non-Switch or malformed paths do not.
     let ask_for = |file: &str| {
         note_text_names(&format!(
             "Read the handover file at \"{file}\" in full before doing anything else. Then continue from it."
@@ -294,16 +443,8 @@ fn the_read_handover_file_opening_form_names_its_session() {
         ask_for(&format!(r"C:\Users\u\AppData\Roaming\claude-switch\handover\{ORIGINAL}-00000000180000000001.txt")),
         None
     );
-    assert_eq!(
-        note_text_names(&format!("See this: Read the handover file at \"{}\" in full", saved.display())),
-        None,
-        "not the opening words"
-    );
-    assert_eq!(
-        note_text_names(&format!("Read the handover file at \"{}\"", saved.display())),
-        None,
-        "missing the expected Switch wording"
-    );
+    assert_eq!(note_text_names(&format!("See this: Read the handover file at \"{}\" in full", saved.display())), None);
+    assert_eq!(note_text_names(&format!("Read the handover file at \"{}\"", saved.display())), None);
 }
 
 #[test]
@@ -312,7 +453,6 @@ fn a_note_in_a_tool_result_or_without_its_heading_names_nothing() {
     assert_eq!(note_names(&result), None);
     assert_eq!(note_names(&json!(format!("ID: {ORIGINAL}"))), None);
     assert_eq!(note_names(&json!(note_for(ORIGINAL))), Some(ORIGINAL.into()));
-    // An ID line past the section is not its.
     assert_eq!(note_names(&json!(format!("## Source session\n\nName: x\n\n## Next\n\nID: {ORIGINAL}"))), None);
 }
 
@@ -323,16 +463,70 @@ fn a_running_original_is_not_listed_as_handed_over() {
     assert!(find(&[original, new], &HashSet::from([ORIGINAL.to_owned()]), NOW).is_empty());
 }
 
+/// Finding 3: two unlinked accounts holding distinct files with the same session id are detected
+/// before deduplication in `ScanCache` and `ambiguous_transcript_ids`, and treated as "keep".
 #[test]
-fn ambiguous_original_ids_across_accounts_are_kept() {
-    let main_copy = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "a");
-    let mut work_copy = transcript(ORIGINAL, NOW - 5 * HOUR, &BASE, "b");
-    work_copy.key = key("work", ORIGINAL);
-    let new = opened_with("new", json!(note_for(ORIGINAL)), "2026-12-01T10:30:00Z");
-    assert!(find(&[main_copy, work_copy, new], &none(), NOW).is_empty());
+fn same_id_in_two_accounts_is_flagged_ambiguous_before_dedup_and_kept() {
+    let t = TempDir::new("dup-two-accounts");
+    let roots = t.roots();
+    let cfg = config_with(&roots, &[("work", "Work")]);
+    let main_proj = cfg.accounts[0].cli_dir.join("projects").join("C--work");
+    let work_proj = cfg.accounts[1].cli_dir.join("projects").join("C--work");
+    let main_file = main_proj.join(format!("{ORIGINAL}.jsonl"));
+    let work_file = work_proj.join(format!("{ORIGINAL}.jsonl"));
+    let handover_file = main_proj.join("22222222-0000-4000-8000-000000000002.jsonl");
+
+    let mut orig_a = lines("a", 2);
+    orig_a.push_str(&format!(
+        "{{\"type\":\"custom-title\",\"customTitle\":\"Main\",\"cwd\":\"C:\\\\work\",\"sessionId\":\"{ORIGINAL}\"}}\n"
+    ));
+    let mut orig_b = lines("b", 4);
+    orig_b.push_str(&format!(
+        "{{\"type\":\"custom-title\",\"customTitle\":\"Work\",\"cwd\":\"C:\\\\work\",\"sessionId\":\"{ORIGINAL}\"}}\n"
+    ));
+    let handover_line = format!(
+        "{}\n",
+        json!({
+            "type": "user",
+            "uuid": "h1",
+            "sessionId": "22222222-0000-4000-8000-000000000002",
+            "cwd": "C:\\work",
+            "timestamp": "2026-12-01T10:30:00Z",
+            "message": {"role": "user", "content": note_for(ORIGINAL)}
+        })
+    );
+    put(&main_file, &orig_a);
+    put(&work_file, &orig_b);
+    put(&handover_file, &handover_line);
+    // Make work's file slightly newer so `ScanCache::scan` deduplicates `ORIGINAL` to work's file!
+    let f_main = File::options().write(true).open(&main_file).unwrap();
+    f_main.set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+    let f_work = File::options().write(true).open(&work_file).unwrap();
+    f_work.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+    old(&handover_file);
+
+    let mut cache = crate::sessions::ScanCache::default();
+    let sessions = cache.scan(&roots, &cfg);
+    // Deduplication left only 1 entry for ORIGINAL (work's), but `ambiguous_ids` caught both!
+    assert_eq!(sessions.iter().filter(|s| s.id == ORIGINAL).count(), 1);
+    assert!(cache.ambiguous_ids().contains(ORIGINAL), "ScanCache must track ambiguity before dedup");
+
+    let (ambiguous, partial) = crate::sessions::ambiguous_transcript_ids(&cfg);
+    assert!(!partial);
+    assert!(ambiguous.contains(ORIGINAL));
+
+    // Even when `scan_cancel` is only handed the deduplicated `sessions` list, passing `ambiguous`
+    // keeps `ORIGINAL` out of both `Copy` and `HandedOver`.
+    let entries: Vec<Entry> = sessions
+        .iter()
+        .map(|s| Entry { id: s.id.clone(), key: FileKey { account: "work".into(), file: s.file.clone() } })
+        .collect();
+    let later = crate::modified_ms(&handover_file) + QUIET_MS + 1000;
+    let found = scan_cancel(&entries, &none(), &ambiguous, later, || false).unwrap();
+    assert!(found.is_empty(), "ambiguous id must never be listed: {found:?}");
 }
 
-/// A transcript with `n` of the base turns and lines that are not records.
+/// A transcript with `n` of the base turns plus allow-listed bookkeeping records.
 fn lines(tag: &str, n: usize) -> String {
     let mut out = String::from("{\"type\":\"summary\",\"summary\":\"x\"}\n");
     for (k, (role, text)) in BASE.iter().take(n).enumerate() {
@@ -341,13 +535,14 @@ fn lines(tag: &str, n: usize) -> String {
         out.push('\n');
         out.push_str("{\"type\":\"progress\",\"data\":{}}\n");
     }
-    out.push_str("not json\n");
+    out.push_str("{\"type\":\"cost-state\",\"costUSD\":0.1}\n");
+    out.push_str("{\"type\":\"system\",\"subtype\":\"turn_duration\",\"durationMs\":5}\n");
     out
 }
 
 /// The file's time set an hour ago.
 fn old(file: &Path) {
-    let f = std::fs::File::options().write(true).open(file).unwrap();
+    let f = File::options().write(true).open(file).unwrap();
     f.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
 }
 
@@ -368,14 +563,15 @@ fn entry(id: &str, account: &str, file: &Path) -> Entry {
 }
 
 #[test]
-fn scan_reads_the_files_and_skips_other_records() {
+fn scan_reads_the_files_and_skips_allowlisted_bookkeeping() {
     let (_t, long, short) = pair("duplicates-scan");
     let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
     let read_long = read("long", FileKey { account: "main".into(), file: long.clone() }).unwrap();
     assert_eq!(read_long.turns.len(), 4);
     assert!(read_long.last_turn_ms.is_some());
-    assert_eq!(read_long.stamp, stamp(&long).unwrap());
-    // Just written by the clock of the scan: too fresh to list.
+    assert!(!read_long.has_undated_turn);
+    assert_eq!(read_long.digest, file_digest(&long, MAX_TRANSCRIPT).unwrap().0);
+
     assert!(scan(&entries, &none(), crate::modified_ms(&long)).is_empty());
     let later = crate::modified_ms(&long) + QUIET_MS + 1000;
     let found = scan(&entries, &none(), later);
@@ -386,7 +582,6 @@ fn scan_reads_the_files_and_skips_other_records() {
     );
 }
 
-/// Review of PR #46, 5: a transcript over the size limit is skipped and kept.
 #[test]
 fn a_transcript_over_the_size_limit_is_skipped_and_kept() {
     let (t, long, short) = pair("duplicates-limit");
@@ -396,7 +591,6 @@ fn a_transcript_over_the_size_limit_is_skipped_and_kept() {
     let size = std::fs::metadata(&short).unwrap().len();
     assert!(read_within("short", skey.clone(), size - 1, || false).is_none());
     assert!(read_within("long", lkey.clone(), 16, || false).is_none());
-    // With a limit between short and long: the longer one is skipped, so the shorter is kept.
     let all: Vec<Transcript> = [("long", lkey), ("short", skey)]
         .into_iter()
         .filter_map(|(id, key)| read_within(id, key, size, || false))
@@ -404,56 +598,63 @@ fn a_transcript_over_the_size_limit_is_skipped_and_kept() {
     assert_eq!(all.len(), 1);
     let later = crate::modified_ms(&long) + QUIET_MS + 1000;
     assert!(find(&all, &none(), later).is_empty());
-    // A folder is no transcript.
     assert!(read_within("dir", FileKey { account: "main".into(), file: t.0.clone() }, 1 << 30, || false).is_none());
 }
 
-/// Review of PR #46, 1: Delete checks again that the file is unchanged, quiet for 15 minutes,
-/// and its holder still exists.
+/// Finding 1: `still_holds` compares full content SHA-256 of the candidate and scanned-prefix
+/// SHA-256 of the holder, catching a same-size edit with the old mtime restored and a holder
+/// rewritten in place (even if it grew larger).
 #[test]
-fn still_holds_keeps_a_changed_fresh_or_unheld_session() {
-    let (t, long, short) = pair("duplicates-check");
+fn still_holds_rejects_same_size_edit_with_old_mtime_and_rewritten_holder() {
+    let (t, long, short) = pair("duplicates-digest");
     let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
     let later = crate::modified_ms(&long) + QUIET_MS + 1000;
     let found = scan(&entries, &none(), later).remove(0);
     assert_eq!(still_holds(&found, later), Ok(()));
 
-    // Appending a new turn to the holder still lets the shorter copy go (the holder still exists).
-    let mut long_file = std::fs::OpenOptions::new().append(true).open(&long).unwrap();
-    use std::io::Write as _;
-    writeln!(long_file, "{}", record("user", json!("follow-up"), "a4", "2026-12-01T10:05:00Z")).unwrap();
-    drop(long_file);
+    // Appending a new turn to the holder keeps its scanned prefix byte-identical -> still ok.
+    let mut long_append = File::options().append(true).open(&long).unwrap();
+    writeln!(long_append, "{}", record("user", json!("follow-up"), "a4", "2026-12-01T10:05:00Z")).unwrap();
+    drop(long_append);
     assert_eq!(still_holds(&found, later), Ok(()));
 
-    // Changing the duplicate itself refuses deletion.
-    let mut text = std::fs::read_to_string(&short).unwrap();
-    text.push_str("more\n");
-    put(&short, &text);
-    assert_eq!(still_holds(&found, later), Err(Kept::Changed));
+    // Same-size edit on the candidate with the exact old mtime restored -> caught by SHA-256!
+    let orig_mtime = std::fs::metadata(&short).unwrap().modified().unwrap();
+    let orig_bytes = std::fs::read(&short).unwrap();
+    let mut edited = orig_bytes.clone();
+    let pos = edited.windows(4).position(|w| w == b"done").unwrap();
+    edited[pos..pos + 4].copy_from_slice(b"DONE");
+    assert_eq!(edited.len(), orig_bytes.len());
+    std::fs::write(&short, &edited).unwrap();
+    File::options().write(true).open(&short).unwrap().set_modified(orig_mtime).unwrap();
+    assert_eq!(still_holds(&found, later), Err(Kept::Changed), "same-size edit with old mtime must be caught");
 
-    // Scanning again while fresh: kept for the 15 minutes, allowed once quiet.
+    // Restore candidate bytes and mtime so we can test holder rewrite next.
+    std::fs::write(&short, &orig_bytes).unwrap();
+    File::options().write(true).open(&short).unwrap().set_modified(orig_mtime).unwrap();
+    assert_eq!(still_holds(&found, later), Ok(()));
+
+    // Rewrite the holder in place with different content that is LARGER than before -> caught!
+    let mut rewritten = lines("z", 4);
+    rewritten.push_str(&format!(
+        "{}\n",
+        record("user", json!("extra padding to make it longer"), "z9", "2026-12-01T10:09:00Z")
+    ));
+    assert!(rewritten.len() as u64 > found.holder_digest.bytes);
+    put(&long, &rewritten);
+    assert_eq!(still_holds(&found, later), Err(Kept::HolderMissing), "rewritten holder must be caught even if larger");
+
+    // Restore holder for fresh/missing tests.
     let now = crate::modified_ms(&short);
     let fresh = scan(&entries, &none(), now + QUIET_MS + 1000).pop().expect("listed once quiet");
     assert_eq!(still_holds(&fresh, now), Err(Kept::Fresh));
     assert_eq!(still_holds(&fresh, now + QUIET_MS - 1), Err(Kept::Fresh));
     assert_eq!(still_holds(&fresh, now + QUIET_MS), Ok(()));
 
-    // Missing duplicate file -> kept.
     let mut missing_dup = fresh.clone();
     missing_dup.key.file = t.0.join("gone.jsonl");
     assert_eq!(still_holds(&missing_dup, now + QUIET_MS), Err(Kept::Changed));
 
-    // Truncating the holder -> kept.
-    std::fs::write(&long, "x").unwrap();
-    assert_eq!(still_holds(&fresh, now + QUIET_MS), Err(Kept::HolderMissing));
-
-    // Deleting the holder -> kept.
     std::fs::remove_file(&long).unwrap();
     assert_eq!(still_holds(&fresh, now + QUIET_MS), Err(Kept::HolderMissing));
-
-    // A session pointing at itself as holder -> kept.
-    let mut self_held = fresh.clone();
-    self_held.holder_key = fresh.key.clone();
-    self_held.holder_stamp = fresh.stamp;
-    assert_eq!(still_holds(&self_held, now + QUIET_MS), Err(Kept::HolderMissing));
 }

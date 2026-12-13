@@ -1,8 +1,9 @@
-//! "Clean up duplicates…": the sessions whose every turn another session holds
-//! (`claude_switch_core::duplicates`), listed with the session that holds each, then the ticked
-//! ones sent to the Recycle Bin off the window's thread (`claude_switch_core::delete::delete_to_bin`),
-//! which checks each again. Both the scan and the delete run in background [`Job`]s. See
-//! DESIGN.md, "Clean up duplicates".
+//! "Clean up duplicates…": sessions whose every conversation record another surviving session
+//! provably holds (`claude_switch_core::duplicates`), listed with the session that holds each,
+//! then the ticked ones moved to the Recycle Bin off the window's thread
+//! (`claude_switch_core::delete::delete_to_bin`), which checks the bin, re-reads both content
+//! digests and sibling folders right before moving, and never falls back to a permanent delete.
+//! Both the scan and the delete run in background [`Job`]s. See DESIGN.md, "Clean up duplicates".
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -72,7 +73,7 @@ struct Row {
     active_ms: u64,
     holder: String,
     found: Found,
-    /// Why it cannot be deleted now (pinned, open in a tab, running): shown, never ticked.
+    /// Why it cannot be deleted now (pinned, sleeping tab, running): shown, never ticked.
     block: Option<&'static str>,
 }
 
@@ -83,7 +84,7 @@ struct DeleteItem {
     title: String,
     found: Found,
     moved_to: Option<String>,
-    /// Already refused on the window thread before spawning (running in a tab, pinned, or list
+    /// Already refused on the window thread before spawning (live tab, running, pinned, or list
     /// moved to another account's file).
     preflight_kept: Option<String>,
 }
@@ -118,6 +119,8 @@ pub struct DuplicatesDialog {
     ticked: HashSet<RowKey>,
     /// Keyboard highlight, keyed by `(account, path)`.
     highlight: Option<RowKey>,
+    /// Inline reason shown when a Delete click is stopped (e.g. a holder ticked with its copy).
+    notice: Option<String>,
     scroll: usize,
     rows_in_view: usize,
     /// The exact `(account, path)` painted for each visible hit slot `ROW + slot`.
@@ -145,6 +148,31 @@ pub(crate) fn account_of(config: &Config, file: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Canonical path when the file exists on disk, else the path itself (for comparing holder keys
+/// across symlinks/junctions).
+fn physical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Collects every ticked row whose key (or physical path) is the holder of another ticked row in
+/// the same batch.
+fn conflicting_holder_keys(rows: &[Row], ticked: &HashSet<RowKey>) -> Vec<(RowKey, String)> {
+    let mut held_keys: HashSet<&RowKey> = HashSet::new();
+    let mut held_paths: HashSet<PathBuf> = HashSet::new();
+    for r in rows {
+        if ticked.contains(&r.key) {
+            held_keys.insert(&r.found.holder_key);
+            held_paths.insert(physical_path(&r.found.holder_key.file));
+        }
+    }
+    rows.iter()
+        .filter(|r| {
+            ticked.contains(&r.key) && (held_keys.contains(&r.key) || held_paths.contains(&physical_path(&r.key.file)))
+        })
+        .map(|r| (r.key.clone(), r.title.clone()))
+        .collect()
+}
+
 impl AppState {
     /// The stable `(account, path)` key for `session`.
     pub(crate) fn row_key(&self, session: &Session) -> RowKey {
@@ -153,6 +181,69 @@ impl AppState {
 
     fn session_by_key(&self, key: &RowKey) -> Option<&Session> {
         self.sessions.iter().find(|s| self.row_key(s) == *key)
+    }
+
+    /// Lowercase session ids currently running anywhere: external pid records plus live tabs of
+    /// this window (excluding sleeping tabs).
+    pub(crate) fn live_running_ids(&self) -> HashSet<String> {
+        let mut out: HashSet<String> = self.running_ids.iter().map(|id| id.to_ascii_lowercase()).collect();
+        for t in &self.tabs.list {
+            let live = t.term.running()
+                || t.lost.is_some()
+                || t.stream.as_ref().is_some_and(|st| !st.ended)
+                || (self.source.is_demo() && t.term.ended.is_none() && t.memory.asleep().is_none());
+            if !live {
+                continue;
+            }
+            for id in [
+                t.session.as_deref(),
+                t.resume_id.as_deref(),
+                t.last_verified.as_deref(),
+                t.stream.as_ref().and_then(|st| st.session.session()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.insert(id.to_ascii_lowercase());
+            }
+        }
+        out
+    }
+
+    /// Updates an open duplicates dialog when running state, tabs, or ambiguity change: drops
+    /// sessions that are now running or open in a live tab, and refreshes disabled reasons
+    /// (keeping sleeping tabs listed but disabled).
+    pub(crate) fn sync_duplicates_dialog(&mut self) {
+        if !matches!(self.dialog, Some(Dialog::Duplicates(_))) {
+            return;
+        }
+        let live = self.live_running_ids();
+        let ambiguous = self.ambiguous_ids.clone();
+        let blocks: Vec<(RowKey, Option<&'static str>)> = match &self.dialog {
+            Some(Dialog::Duplicates(d)) => match &d.rows {
+                Some(rows) => rows.iter().map(|r| (r.key.clone(), self.delete_block(&r.id))).collect(),
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(Dialog::Duplicates(d)) = &mut self.dialog else { return };
+        let Some(rows) = &mut d.rows else { return };
+        rows.retain(|r| {
+            let low = r.id.to_ascii_lowercase();
+            !live.contains(&low) && !ambiguous.contains(&low)
+        });
+        for row in rows.iter_mut() {
+            if let Some((_, block)) = blocks.iter().find(|(k, _)| k == &row.key) {
+                row.block = *block;
+            }
+        }
+        let tickable: HashSet<&RowKey> = rows.iter().filter(|r| r.block.is_none()).map(|r| &r.key).collect();
+        d.ticked.retain(|k| tickable.contains(k));
+        if let Some(hl) = &d.highlight
+            && !rows.iter().any(|r| &r.key == hl)
+        {
+            d.highlight = None;
+        }
     }
 
     /// Opens the dialog and starts the scan on a background [`Job`] (at once in the demo).
@@ -170,6 +261,7 @@ impl AppState {
             rows: None,
             ticked: HashSet::new(),
             highlight: None,
+            notice: None,
             scroll: 0,
             rows_in_view: 8,
             drawn_keys: Vec::new(),
@@ -180,10 +272,20 @@ impl AppState {
         };
         let entries: Vec<Entry> =
             self.sessions.iter().map(|s| Entry { id: s.id.clone(), key: self.row_key(s) }).collect();
-        let running: HashSet<String> = self.running_ids.iter().map(|id| id.to_ascii_lowercase()).collect();
+        let running = self.live_running_ids();
+        let known_ambiguous = self.ambiguous_ids.clone();
+        let config = self.config.clone();
         let now = crate::list::now_ms();
         match Job::start(self.wake_fn(), move |cancel, _| {
-            duplicates::scan_cancel(&entries, &running, now, || cancel.cancelled()).unwrap_or_default()
+            let (disk_ambiguous, partial) = claude_switch_core::sessions::ambiguous_transcript_ids(&config);
+            if partial {
+                // An account's projects folder could not be read: uniqueness across accounts cannot
+                // be verified, so keep everything rather than risk a false match.
+                return Vec::new();
+            }
+            let mut ambiguous = known_ambiguous;
+            ambiguous.extend(disk_ambiguous);
+            duplicates::scan_cancel(&entries, &running, &ambiguous, now, || cancel.cancelled()).unwrap_or_default()
         }) {
             Ok(job) => self.duplicates.scan = Some((generation, job)),
             Err(e) => {
@@ -199,9 +301,14 @@ impl AppState {
         if d.generation != generation || d.rows.is_some() {
             return;
         }
+        let live = self.live_running_ids();
         let mut rows: Vec<Row> = found
             .into_iter()
             .filter_map(|f| {
+                let low = f.id.to_ascii_lowercase();
+                if live.contains(&low) || self.ambiguous_ids.contains(&low) {
+                    return None;
+                }
                 // Match by exact (account, path) key so a refresh cannot rebind a row to another
                 // account's file that shares the same session id.
                 let s = self.session_by_key(&f.key).filter(|s| s.id == f.id)?;
@@ -233,6 +340,7 @@ impl AppState {
             d.rows = Some(rows);
             // No row is ticked by default: the user explicitly chooses what goes to the Recycle Bin.
             d.ticked.clear();
+            d.notice = None;
         }
     }
 
@@ -246,12 +354,18 @@ impl AppState {
         }
         let Source::Real(roots) = &self.source else { return };
         let roots = roots.clone();
+        let live = self.live_running_ids();
         let count = rows.len();
         let items: Vec<DeleteItem> = rows
             .into_iter()
             .map(|row| {
+                let low = row.id.to_ascii_lowercase();
                 let swapped = self.by_id.get(&row.id).is_some_and(|&i| self.row_key(&self.sessions[i]) != row.key);
-                let preflight_kept = if swapped {
+                let preflight_kept = if live.contains(&low) {
+                    Some("It is open in a running tab or process. Close it first.".into())
+                } else if self.ambiguous_ids.contains(&low) {
+                    Some("another account holds a transcript with the same session id. Kept.".into())
+                } else if swapped {
                     Some("the list refreshed and this session now points to another account's file. Scan again.".into())
                 } else if self.session_by_key(&row.key).is_none() {
                     Some("it is no longer in the list. Scan again.".into())
@@ -355,19 +469,46 @@ impl AppState {
     }
 }
 
-/// Runs off the window's thread: re-verifies every ticked item under the launch lock and moves it
-/// only to the Recycle Bin (never falling back to a permanent delete).
+/// Runs off the window's thread: refuses any item that is a holder of another item in the batch,
+/// re-checks cross-account uniqueness and saved pins, checks the Recycle Bin, then re-reads both
+/// content digests and sibling folders right before moving via `delete_to_bin`.
 fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: Vec<DeleteItem>) -> DeleteReport {
+    let mut held_keys: HashSet<RowKey> = HashSet::new();
+    let mut held_paths: HashSet<PathBuf> = HashSet::new();
+    for item in &items {
+        if item.preflight_kept.is_none() {
+            held_keys.insert(item.found.holder_key.clone());
+            held_paths.insert(physical_path(&item.found.holder_key.file));
+        }
+    }
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
         if let Some(why) = item.preflight_kept {
             outcomes.push(DeleteOutcome::Kept { title: item.title, why });
             continue;
         }
-        let now_ms = crate::list::now_ms();
-        let check = || {
+        if held_keys.contains(&item.key) || held_paths.contains(&physical_path(&item.key.file)) {
+            outcomes.push(DeleteOutcome::Kept {
+                title: item.title,
+                why: "it is the holder for another session in this batch. Delete the copy first, then scan again."
+                    .into(),
+            });
+            continue;
+        }
+        let also = || {
             crate::delete::saved_pin_check(&roots, &item.id, item.moved_to.as_deref())?;
-            duplicates::still_holds(&item.found, now_ms).map_err(|k| k.text().to_owned())
+            let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_transcript_ids(&config);
+            if partial {
+                return Err("could not verify all accounts' project folders. Nothing was deleted.".into());
+            }
+            if ambiguous.contains(&item.id.to_ascii_lowercase()) {
+                return Err("another account holds a transcript with the same session id. Kept.".into());
+            }
+            Ok(())
+        };
+        // Runs after the Recycle Bin preflight check and immediately before recycling.
+        let verify = |_plan: &claude_switch_core::delete::Plan| {
+            duplicates::still_holds(&item.found, crate::list::now_ms()).map_err(|k| k.text().to_owned())
         };
         match claude_switch_core::delete::delete_to_bin(
             &roots,
@@ -375,7 +516,8 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             &item.id,
             &item.key.file,
             recycle.as_ref(),
-            check,
+            also,
+            verify,
         ) {
             Ok(outcome) => {
                 let folder_error =
@@ -417,8 +559,8 @@ fn demo_found(st: &AppState) -> Vec<Found> {
             holder: newest.id.clone(),
             holder_key: holder_key.clone(),
             kind: Kind::Copy,
-            stamp: duplicates::Stamp::default(),
-            holder_stamp: duplicates::Stamp::default(),
+            digest: duplicates::Digest::default(),
+            holder_digest: duplicates::Digest::default(),
         });
         out.push(Found {
             id: before.id.clone(),
@@ -426,8 +568,8 @@ fn demo_found(st: &AppState) -> Vec<Found> {
             holder: newest.id.clone(),
             holder_key,
             kind: Kind::HandedOver,
-            stamp: duplicates::Stamp::default(),
-            holder_stamp: duplicates::Stamp::default(),
+            digest: duplicates::Digest::default(),
+            holder_digest: duplicates::Digest::default(),
         });
         if out.len() >= 6 {
             break;
@@ -455,6 +597,7 @@ impl DuplicatesDialog {
         if allowed && !self.ticked.remove(key) {
             self.ticked.insert(key.clone());
         }
+        self.notice = None;
         self.highlight = Some(key.clone());
     }
 
@@ -519,11 +662,17 @@ impl DuplicatesDialog {
             }
         }
         p.restore(clip);
-        let note = "\u{201c}All in\u{201d}: every turn appears in order in a longer session. \u{201c}Handed over\u{201d}: \
-                    a handover opening the other session names it, with no turn after. Running sessions, oversized \
-                    transcripts and files changed in the last 15 minutes are left out. Nothing is ticked by default; \
-                    ticked ones move to the Recycle Bin only.";
-        p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, note, pal.muted);
+        let (note, ink) = match &self.notice {
+            Some(msg) => (msg.as_str(), pal.warn),
+            None => (
+                "\u{201c}All in\u{201d}: every conversation record appears in order in a longer session. \
+                 \u{201c}Handed over\u{201d}: an opening handover names it, with every turn before. Running \
+                 sessions, live tabs, oversized or unverifiable transcripts and files changed in the last \
+                 15 minutes are left out. Nothing is ticked by default; ticked ones move to the Recycle Bin only.",
+                pal.muted,
+            ),
+        };
+        p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, note, ink);
         let disabled: &[u32] = if ticked == 0 { &[OK] } else { &[] };
         d.footer_disabled(p, footer, &[("Delete", false, OK), ("Cancel", true, CANCEL)], disabled);
     }
@@ -533,6 +682,23 @@ impl DuplicatesDialog {
         match id {
             CANCEL => st.duplicates.cancel_scan(),
             OK => {
+                if let Some(rows) = &self.rows {
+                    let conflicts = conflicting_holder_keys(rows, &self.ticked);
+                    if !conflicts.is_empty() {
+                        let mut names = Vec::with_capacity(conflicts.len());
+                        for (key, title) in conflicts {
+                            self.ticked.remove(&key);
+                            names.push(format!("\u{201c}{title}\u{201d}"));
+                        }
+                        self.notice = Some(format!(
+                            "Unticked {} because it holds another ticked session in this batch. \
+                             Review what is ticked and press Delete again.",
+                            names.join(", ")
+                        ));
+                        st.dialog = Some(Dialog::Duplicates(self));
+                        return;
+                    }
+                }
                 let picked = self.take_ticked_rows();
                 if picked.is_empty() {
                     st.dialog = Some(Dialog::Duplicates(self));

@@ -273,6 +273,8 @@ pub struct AppState {
     pub scan_job: Option<Job<Scan>>,
     pub running_job: Option<Job<crate::source::ActivityScan>>,
     pub running_ids: HashSet<String>,
+    /// Lowercase session ids seen at more than one distinct physical path across accounts.
+    pub ambiguous_ids: HashSet<String>,
     /// Each session's last verified account from the launch history, by lowercase id, with the
     /// history file's stamp and the accounts known when it was read (`list::row_account`).
     pub last_accounts: crate::list::LastAccounts,
@@ -444,6 +446,7 @@ impl AppState {
             scan_job: None,
             running_job: None,
             running_ids: HashSet::new(),
+            ambiguous_ids: HashSet::new(),
             last_accounts: Default::default(),
             scanned: false,
             last_scan: None,
@@ -657,6 +660,7 @@ impl AppState {
         self.cancel_related();
         self.grouping.related_index = scan.related;
         self.running = scan.running;
+        self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();

@@ -1,4 +1,6 @@
 use super::*;
+use crate::tabs::NewTab;
+use crate::term::Term;
 use crate::view::chat::readme_shots::{self, Size};
 use crate::winfile::WindowFile;
 use claude_switch_core::delete::{Bin, FolderBin};
@@ -33,7 +35,7 @@ fn finish_jobs(st: &mut AppState) {
     }
 }
 
-/// Findings 6 & 7: palette command id stays 251, and no row is ticked by default.
+/// Palette command id stays 251, and no row is ticked by default.
 #[test]
 fn the_demo_lists_nothing_ticked_by_default_and_deletes_nothing() {
     assert_eq!(COMMAND, 251);
@@ -50,7 +52,6 @@ fn the_demo_lists_nothing_ticked_by_default_and_deletes_nothing() {
     let copies_first = rows.iter().position(|r| r.found.kind == Kind::HandedOver).unwrap();
     assert!(rows[copies_first..].iter().all(|r| r.found.kind == Kind::HandedOver), "copies are listed first");
 
-    // A row ticks and unticks by its (account, path) key.
     let key = rows[copies_first].key.clone();
     d.toggle_key(&key);
     assert_eq!(d.ticked_count(), 1);
@@ -70,7 +71,6 @@ fn a_blocked_row_is_never_ticked_and_delete_waits_for_a_tick() {
     let id = d.rows.as_ref().unwrap()[0].id.clone();
     let file = st.sessions[st.by_id[&id]].file.clone();
     st.marks.pin(&id, &file, true);
-    // Asked again with it pinned.
     st.ask_duplicates();
     let mut d = dialog(&mut st);
     let at = d.rows.as_ref().unwrap().iter().position(|r| r.id == id).unwrap();
@@ -83,24 +83,22 @@ fn a_blocked_row_is_never_ticked_and_delete_waits_for_a_tick() {
     assert!(matches!(st.dialog, Some(Dialog::Duplicates(_))), "nothing ticked: Delete does nothing");
 }
 
-/// Finding 5: closing and reopening the dialog during a scan drops the old generation's result.
 #[test]
 fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
     let mut st = demo();
+    let idle: Vec<&Session> = st.sessions.iter().filter(|s| st.delete_block(&s.id).is_none()).take(2).collect();
     let stale = vec![Found {
-        id: st.sessions[1].id.clone(),
-        key: st.row_key(&st.sessions[1]),
-        holder: st.sessions[2].id.clone(),
-        holder_key: st.row_key(&st.sessions[2]),
+        id: idle[0].id.clone(),
+        key: st.row_key(idle[0]),
+        holder: idle[1].id.clone(),
+        holder_key: st.row_key(idle[1]),
         kind: Kind::Copy,
-        stamp: duplicates::Stamp::default(),
-        holder_stamp: duplicates::Stamp::default(),
+        digest: duplicates::Digest::default(),
+        holder_digest: duplicates::Digest::default(),
     }];
-    // Closed dialog drops any result.
     st.duplicates_found(1, stale.clone());
     assert!(st.dialog.is_none());
 
-    // Simulate open (gen 1) -> close -> reopen (gen 2) while gen 1's scan finishes late.
     st.duplicates.generation = 1;
     let gen1 = st.duplicates.generation;
     st.duplicates.generation = 2;
@@ -110,6 +108,7 @@ fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
         rows: None,
         ticked: HashSet::new(),
         highlight: None,
+        notice: None,
         scroll: 0,
         rows_in_view: 8,
         drawn_keys: Vec::new(),
@@ -159,12 +158,17 @@ fn put_old(path: &Path, lines: &[serde_json::Value]) {
 }
 
 fn turn(role: &str, text: &str, uuid: &str) -> serde_json::Value {
-    serde_json::json!({"type": role, "uuid": uuid, "timestamp": "2026-12-01T10:00:00Z",
+    turn_at(role, text, uuid, "2026-12-01T10:00:00Z")
+}
+
+fn turn_at(role: &str, text: &str, uuid: &str, at: &str) -> serde_json::Value {
+    serde_json::json!({"type": role, "uuid": uuid, "timestamp": at,
         "message": {"role": role, "content": text}})
 }
 
 const LONG: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 const COPY: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+const HANDOVER: &str = "cccccccc-0000-4000-8000-000000000003";
 
 struct Fixture {
     root: PathBuf,
@@ -209,8 +213,13 @@ fn fixture(tag: &str) -> Fixture {
     Fixture { root, roots, st, bin, long, copy }
 }
 
-/// Findings 2 & 6: nothing is ticked by default; after ticking, Delete runs on a background
-/// worker thread, moves only the ticked copy to the bin, and reports back.
+fn live_term() -> Term {
+    let mut t = Term::empty((8, 4));
+    t.program = Some(Arc::new(claude_switch_stream::fake::Fake::new()));
+    assert!(t.running());
+    t
+}
+
 #[test]
 fn delete_runs_in_the_background_and_moves_only_the_ticked_copy() {
     let mut f = fixture("cs-dup-bg");
@@ -227,7 +236,6 @@ fn delete_runs_in_the_background_and_moves_only_the_ticked_copy() {
     d.toggle_key(&key);
     assert_eq!(d.ticked_count(), 1);
     d.click(&mut f.st, Instant::now(), OK);
-    // Delete was handed off to a background Job rather than completing on the window thread.
     assert!(f.st.duplicates.deleting(), "delete runs on a background job");
     assert!(f.st.by_id.contains_key(COPY), "list waits for the worker to report back");
 
@@ -239,53 +247,83 @@ fn delete_runs_in_the_background_and_moves_only_the_ticked_copy() {
     assert!(f.st.toasts.find(|t| t == "Moved 1 session(s) to the Recycle Bin").is_some());
 }
 
-/// Finding 1: a session file that changed after the scan is kept and reported when Delete runs.
+/// Finding 1: a same-size edit with the old mtime restored and a holder rewritten in place (even
+/// larger) are both caught by the pre-recycle content digest verification.
 #[test]
-fn a_file_changed_after_the_scan_is_kept_at_delete() {
-    let mut f = fixture("cs-dup-changed");
+fn a_same_size_edit_with_old_mtime_or_rewritten_holder_is_kept_at_delete() {
+    // 1. Same-size edit with restored mtime on the candidate.
+    let mut f = fixture("cs-dup-samesize");
     f.st.ask_duplicates();
     finish_jobs(&mut f.st);
     let mut d = dialog(&mut f.st);
     let key = d.rows.as_ref().unwrap()[0].key.clone();
     d.toggle_key(&key);
 
-    // Append a new turn to the copy after the list was built (still stamped old, so size changed).
-    put_old(&f.copy, &[turn("user", "fix it", "8"), turn("assistant", "done", "9"), turn("user", "new thought", "10")]);
+    let orig_mtime = std::fs::metadata(&f.copy).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&f.copy).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"done").unwrap();
+    bytes[at..at + 4].copy_from_slice(b"DONE");
+    std::fs::write(&f.copy, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&f.copy).unwrap().set_modified(orig_mtime).unwrap();
 
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
-    assert!(f.copy.is_file(), "changed file must be kept");
+    assert!(f.copy.is_file(), "same-size edited file must be kept");
     assert!(f.bin.moved().is_empty());
-    assert!(f.st.by_id.contains_key(COPY));
     let info = f.st.info.as_ref().expect("warning notice");
-    assert_eq!(info.title(), "Not every duplicate was deleted");
-    assert!(info.message().contains("changed since the list was made"), "{}", info.message());
-}
+    assert!(info.message().contains("contents changed"), "{}", info.message());
 
-/// Finding 1: if the longer session that holds the copy disappears before Delete, keep the copy.
-#[test]
-fn a_copy_whose_holder_disappeared_before_delete_is_kept() {
-    let mut f = fixture("cs-dup-no-holder");
+    // 2. Holder rewritten in place with different, longer content.
+    let mut f = fixture("cs-dup-holder-rw");
     f.st.ask_duplicates();
     finish_jobs(&mut f.st);
     let mut d = dialog(&mut f.st);
     let key = d.rows.as_ref().unwrap()[0].key.clone();
     d.toggle_key(&key);
 
-    std::fs::remove_file(&f.long).unwrap();
+    put_old(
+        &f.long,
+        &[
+            turn("user", "completely different chat", "z1"),
+            turn("assistant", "different answer", "z2"),
+            turn("user", "extra long content so it is strictly larger than before", "z3"),
+        ],
+    );
 
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
-    assert!(f.copy.is_file(), "copy must be kept when its holder is gone");
+    assert!(f.copy.is_file(), "copy must be kept when holder prefix was rewritten");
     assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("holds its turns"), "{}", info.message());
 }
 
-/// Finding 1: a refresh that points a session id at another account's file never deletes that
-/// other account's file, whether the refresh lands before or after the scan result arrives.
+/// Finding 2: if a unique file appears in the candidate's sibling folder before Delete, keep it.
 #[test]
-fn a_refresh_pointing_at_another_accounts_file_never_deletes_it() {
+fn a_copy_with_a_non_empty_sibling_folder_is_kept_at_delete() {
+    let mut f = fixture("cs-dup-sibling");
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let key = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&key);
+
+    let sub = f.copy.parent().unwrap().join(COPY).join("subagents").join("agent-1.jsonl");
+    std::fs::create_dir_all(sub.parent().unwrap()).unwrap();
+    std::fs::write(&sub, "{\"type\":\"user\"}\n").unwrap();
+
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    assert!(f.copy.is_file() && sub.is_file(), "candidate with unique sibling file must be kept");
+    assert!(f.bin.moved().is_empty());
+    let info = f.st.info.as_ref().expect("warning notice");
+    assert!(info.message().contains("own folder holds files"), "{}", info.message());
+}
+
+/// Findings 1 & 3: a second account holding a file with the same id makes the id ambiguous (kept),
+/// and a refresh swapping a row to another account's file never deletes that other account's file.
+#[test]
+fn a_refresh_pointing_at_another_accounts_file_or_same_id_in_two_accounts_never_deletes_it() {
     let mut f = fixture("cs-dup-account");
     let work_cli = f.roots.accounts_dir().join("work").join("cli");
     f.st.config.accounts.push(Account {
@@ -296,18 +334,8 @@ fn a_refresh_pointing_at_another_accounts_file_never_deletes_it() {
         cli_dir: work_cli.clone(),
         desktop_dir: f.roots.accounts_dir().join("work").join("desktop"),
     });
-    let work_copy = work_cli.join("projects").join("C--work-dup").join(format!("{COPY}.jsonl"));
-    put_old(
-        &work_copy,
-        &[
-            turn("user", "work prompt", "w1"),
-            turn("assistant", "work reply", "w2"),
-            turn("user", "keep me", "w3"),
-            turn("assistant", "important", "w4"),
-        ],
-    );
 
-    // Case 1: scan finishes against main's copy, then a refresh swaps COPY to work's file before Delete.
+    // Scan while only main holds COPY.
     f.st.ask_duplicates();
     finish_jobs(&mut f.st);
     let mut d = dialog(&mut f.st);
@@ -315,48 +343,156 @@ fn a_refresh_pointing_at_another_accounts_file_never_deletes_it() {
     assert_eq!(key.account, "main");
     d.toggle_key(&key);
 
-    // Simulate a refresh that replaced COPY in st.sessions with work's transcript.
+    // Before Delete: work also gets a file with the same id COPY, and refresh points st.sessions at work.
+    let work_copy = work_cli.join("projects").join("C--work-dup").join(format!("{COPY}.jsonl"));
+    put_old(
+        &work_copy,
+        &[turn("user", "work prompt", "w1"), turn("assistant", "work reply", "w2"), turn("user", "keep", "w3")],
+    );
     f.st.sessions[1] = make_session(&f.st, COPY, &work_copy);
     f.st.by_id = f.st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
 
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
-    assert!(work_copy.is_file(), "work's file must never be deleted");
-    assert!(f.copy.is_file(), "main's file is kept too once the row no longer matches the list");
+    assert!(work_copy.is_file() && f.copy.is_file(), "neither account's file may be deleted");
     assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("another account's file"), "{}", info.message());
 
-    // Case 2: a scan result referencing main's copy arrives after st.sessions already points to work.
-    f.st.duplicates.generation += 1;
-    let generation = f.st.duplicates.generation;
-    f.st.dialog = Some(Dialog::Duplicates(Box::new(DuplicatesDialog {
-        generation,
-        rows: None,
-        ticked: HashSet::new(),
-        highlight: None,
-        scroll: 0,
-        rows_in_view: 8,
-        drawn_keys: Vec::new(),
-    })));
-    f.st.duplicates_found(
-        generation,
-        vec![Found {
-            id: COPY.into(),
-            key: RowKey { account: "main".into(), file: f.copy.clone() },
-            holder: LONG.into(),
-            holder_key: RowKey { account: "main".into(), file: f.long.clone() },
-            kind: Kind::Copy,
-            stamp: duplicates::stamp(&f.copy).unwrap(),
-            holder_stamp: duplicates::stamp(&f.long).unwrap(),
-        }],
-    );
+    // Scanning again with both accounts holding COPY finds nothing (ambiguous id -> keep).
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
     let d = dialog(&mut f.st);
-    assert!(d.rows.as_ref().unwrap().is_empty(), "stale finding for main's file must not bind to work's session");
+    assert!(d.rows.as_ref().unwrap().is_empty(), "same id in two accounts must be kept");
 }
 
-/// Finding 2: anything that cannot go to the Recycle Bin (including a drive with no bin or a
-/// folder holding a path too long for it) is refused and reported, never deleted permanently.
+/// Finding 5: when a copy (COPY -> LONG) and its holder (LONG -> HANDOVER) are both ticked in the
+/// same batch, the holder is unticked with a clear reason and nothing is recycled on that click;
+/// pressing Delete again recycles only the copy and leaves the holder intact.
+#[test]
+fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
+    let mut f = fixture("cs-dup-holder-batch");
+    let handover = f.long.parent().unwrap().join(format!("{HANDOVER}.jsonl"));
+    let note =
+        format!("# Handover\n\n## Source session\n\nName: Long\nID: {LONG}\nFolder: C:\\work\n\n## Latest task list\n");
+    put_old(
+        &handover,
+        &[
+            turn_at("user", &note, "h1", "2026-12-01T10:30:00Z"),
+            turn_at("assistant", "read it", "h2", "2026-12-01T10:31:00Z"),
+        ],
+    );
+    f.st.sessions.push(make_session(&f.st, HANDOVER, &handover));
+    f.st.by_id = f.st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    f.st.rebuild_view();
+
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let rows = d.rows.as_ref().unwrap();
+    assert_eq!(rows.len(), 2, "COPY (copy of LONG) and LONG (handed over to HANDOVER)");
+    let copy_key = rows.iter().find(|r| r.id == COPY).unwrap().key.clone();
+    let long_key = rows.iter().find(|r| r.id == LONG).unwrap().key.clone();
+
+    // Tick both COPY and its holder LONG, then press Delete.
+    d.toggle_key(&copy_key);
+    d.toggle_key(&long_key);
+    assert_eq!(d.ticked_count(), 2);
+    d.click(&mut f.st, Instant::now(), OK);
+
+    // Dialog stays open, LONG is unticked with a clear notice, and nothing started deleting.
+    assert!(!f.st.duplicates.deleting(), "conflicting batch must not start deleting");
+    assert!(f.copy.is_file() && f.long.is_file() && handover.is_file());
+    let d = dialog(&mut f.st);
+    assert!(d.ticked.contains(&copy_key), "copy stays ticked");
+    assert!(!d.ticked.contains(&long_key), "holder was unticked");
+    assert!(d.notice.as_deref().is_some_and(|n| n.contains("holds another ticked session")), "{:?}", d.notice);
+
+    // Pressing Delete again now moves only COPY and keeps LONG alive.
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    assert!(!f.copy.exists() && f.long.is_file() && handover.is_file());
+    assert_eq!(f.bin.moved().len(), 1);
+}
+
+/// Finding 7: a session open in a live tab is dropped when applying results, dropped when running
+/// state changes, and refused at Delete; a sleeping tab stays listed but disabled.
+#[test]
+fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
+    // 1. Live tab open during scan/apply -> dropped completely from the dialog.
+    let mut f = fixture("cs-dup-live-tab");
+    let tab_id = f.st.tabs.open(
+        NewTab { label: "live".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
+        live_term(),
+    );
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let d = dialog(&mut f.st);
+    assert!(d.rows.as_ref().unwrap().is_empty(), "live tab must never be listed");
+
+    // 2. Put the tab to sleep (program ended, asleep mark set) -> stays listed, disabled, untickable.
+    {
+        let t = f.st.tabs.get_mut(tab_id).unwrap();
+        t.term = Term::empty((8, 4));
+        t.memory.put_asleep_for_move(COPY.into(), "main".into());
+    }
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let rows = d.rows.as_ref().unwrap();
+    assert_eq!(rows.len(), 1, "sleeping tab stays listed");
+    assert_eq!(rows[0].block, Some("Open in a tab"), "sleeping tab is disabled");
+    let key = rows[0].key.clone();
+    d.toggle_key(&key);
+    assert_eq!(d.ticked_count(), 0, "sleeping tab cannot be ticked");
+
+    // 3. Running state changes while dialog is open -> live tab row is dropped immediately.
+    f.st.tabs.close(tab_id);
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    assert_eq!(
+        match &f.st.dialog {
+            Some(Dialog::Duplicates(d)) => d.rows.as_ref().map(Vec::len),
+            _ => None,
+        },
+        Some(1)
+    );
+    let live_id = f.st.tabs.open(
+        NewTab { label: "live2".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
+        live_term(),
+    );
+    f.st.index_running();
+    assert_eq!(
+        match &f.st.dialog {
+            Some(Dialog::Duplicates(d)) => d.rows.as_ref().map(Vec::len),
+            _ => None,
+        },
+        Some(0),
+        "opening a live tab drops the row when running state updates"
+    );
+
+    // 4. Even if Delete is clicked after a live tab opens without syncing, Delete refuses it.
+    f.st.tabs.close(live_id);
+    f.st.dialog = None;
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let key = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&key);
+    f.st.tabs.open(
+        NewTab { label: "race".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
+        live_term(),
+    );
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    assert!(f.copy.is_file(), "live tab must be refused at Delete");
+    assert!(f.bin.moved().is_empty());
+    let info = f.st.info.as_ref().expect("warning notice");
+    assert!(info.message().contains("running tab"), "{}", info.message());
+}
+
+/// Finding 6: anything that cannot go to the Recycle Bin (no bin on the drive, or a folder holding
+/// a path too long for it on Windows) is refused and reported, never deleted permanently.
 #[test]
 fn anything_that_cannot_go_to_the_recycle_bin_is_refused_and_reported() {
     struct NoRecycle(FolderBin);
@@ -387,22 +523,28 @@ fn anything_that_cannot_go_to_the_recycle_bin_is_refused_and_reported() {
 
     #[cfg(windows)]
     {
-        let mut f = fixture("cs-dup-toolong");
-        let deep = f.copy.parent().unwrap().join(COPY).join("x".repeat(70)).join("tool-results");
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(deep.join("r.txt"), "keep").unwrap();
         struct Checked(FolderBin);
         impl Bin for Checked {
             fn recycle(&self, path: &Path) -> io::Result<()> {
                 self.0.recycle(path)
             }
-            fn check(&self, paths: &[&Path]) -> io::Result<()> {
-                claude_switch_core::delete::RecycleBin.check(paths)
+            fn check_recycle_only(&self, paths: &[&Path]) -> io::Result<()> {
+                claude_switch_core::delete::RecycleBin.check_recycle_only(paths)
+            }
+            fn recycle_only(&self, path: &Path) -> io::Result<()> {
+                claude_switch_core::delete::RecycleBin.check_recycle_only(&[path])?;
+                self.0.recycle(path)
             }
         }
+
+        let mut f = fixture("cs-dup-toolong");
+        // Empty deep nested directory (no unique files, so sibling folder check passes, testing
+        // the Recycle Bin too-long path refusal directly).
+        let deep = f.copy.parent().unwrap().join(COPY).join("x".repeat(70)).join("tool-results");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(claude_switch_core::delete::too_long_for_bin(&f.copy.parent().unwrap().join(COPY)));
         let bin = Arc::new(Checked(FolderBin::new(f.root.join("bin"), f.root.clone())));
         f.st.recycle = bin.clone();
-        assert!(claude_switch_core::delete::too_long_for_bin(&f.copy.parent().unwrap().join(COPY)));
 
         f.st.ask_duplicates();
         finish_jobs(&mut f.st);
@@ -413,7 +555,7 @@ fn anything_that_cannot_go_to_the_recycle_bin_is_refused_and_reported() {
         finish_jobs(&mut f.st);
 
         assert!(f.copy.is_file(), "transcript must stay when its folder cannot go to the Recycle Bin");
-        assert!(deep.join("r.txt").is_file(), "long-path folder must never be permanently deleted");
+        assert!(deep.is_dir(), "long-path folder must never be permanently deleted");
         assert!(bin.0.moved().is_empty());
         let info = f.st.info.as_ref().expect("warning notice");
         assert!(info.message().contains("too long for the Recycle Bin"), "{}", info.message());

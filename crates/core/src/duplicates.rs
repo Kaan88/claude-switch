@@ -1,45 +1,92 @@
-//! "Clean up duplicates…": sessions whose every turn another session also holds.
+//! "Clean up duplicates…": sessions whose every conversation record another surviving session
+//! provably holds.
 //!
 //! Copies still collect (Open a copy, forks, `--fork-session`, account copies from before
-//! `account_copy`). A session is read as the ordered list of its `user` and `assistant`
-//! records, each by its content (its role and `message.content`, never its uuid, which a copy
-//! changes). Two kinds are found:
+//! `account_copy`). Every non-blank line of a transcript is parsed: only an explicit allow-list of
+//! bookkeeping records may be ignored; every conversation-carrying record (`user`, `assistant`,
+//! `attachment`, `toolUseResult`, conversation `system` records, `queue-operation` enqueues) is
+//! compared by normalized content (sorted object keys, never per-copy envelope ids). Any malformed
+//! line, unknown record type, oversized file, unreadable file, mid-read edit, ambiguous session id
+//! across accounts, or sibling folder holding any file not byte-identical in the holder's folder
+//! means **keep**.
+//!
+//! Two kinds are found:
 //!
 //! - **Copy:** session A begins with the same record as session B, is strictly shorter, and its
 //!   records appear in B in the same order (a subsequence, counting repeats). Two sessions of
-//!   equal length are not copies of each other, whichever changed later. Two sessions that went
-//!   on separately from one handover note hold turns the other lacks, so neither is one.
-//! - **Handed over:** the opening user message of session N is a handover note that names
-//!   session O (`## Source session` with `ID: O`, or `"Read the handover file at …"` for a saved
-//!   file named after O in Switch's `handover` folder), and O has no turn after that message.
-//!   A note pasted into a later turn of an unrelated chat never counts.
+//!   equal length are never copies of each other.
+//! - **Handed over:** the opening human message of session N is a handover note naming session O
+//!   (`## Source session` with `ID: O`, or `"Read the handover file at …"` for a saved file named
+//!   after O in Switch's `handover` folder), every conversation turn of O carries a usable
+//!   timestamp, and O has no turn after that message. An image or attachment opening message
+//!   closes the opening slot so a note pasted later in an unrelated chat never counts.
 //!
-//! A running session, a transcript changed in the last [`QUIET_MS`], a transcript larger than
-//! [`MAX_TRANSCRIPT`], or one that cannot be read whole without changing is never listed. Callers
-//! run [`scan`] / [`scan_cancel`] off the window's thread and check each row again with
-//! [`still_holds`] when Delete is pressed.
+//! At Delete time, after the Recycle Bin preflight check and right before recycling, [`still_holds`]
+//! re-reads the candidate's full content digest, the holder's scanned prefix digest, the 15-minute
+//! quiet window, and the sibling folder match. Any mismatch or error keeps the session.
 
-use std::collections::hash_map::DefaultHasher;
+mod sha256;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use sha256::Sha256;
+
 /// A transcript changed this recently may still be written to: it is left out.
 pub const QUIET_MS: u64 = 15 * 60 * 1000;
 
-/// A transcript larger than this is not read for the list: it is skipped and kept.
+/// A transcript (or sibling folder file) larger than this is skipped and kept.
 pub const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
+
+/// Allow-listed bookkeeping record types that carry no conversation data and may be ignored.
+/// Every other record type is either compared as conversation data or rejected as unknown (keep).
+const BOOKKEEPING: &[&str] = &[
+    "progress",
+    "summary",
+    "custom-title",
+    "ai-title",
+    "agent-name",
+    "agent-setting",
+    "cost-state",
+    "last-prompt",
+    "data-flow-records",
+    "data-flow-incomplete",
+    "atis-latch",
+    "session-owner",
+    "mode",
+    "permission-mode",
+    "tools-used",
+    "file-history-snapshot",
+    "pr-link",
+    "artifact-comment-monitor",
+    "artifact-autoreact-ledger",
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "derived-from",
+    "relocated",
+    "frame-link",
+    "bridge-session",
+];
+
+/// Allow-listed `system` record subtypes that carry only bookkeeping.
+const BOOKKEEPING_SYSTEM: &[&str] =
+    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
+
+/// Known conversation-relevant `system` record subtypes (compared, never silently ignored).
+const CONVERSATION_SYSTEM: &[&str] =
+    &["compact_boundary", "microcompact_boundary", "task_notification", "api_error", "permission_retry"];
 
 /// What a listed session is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Every turn of it appears in the holder in the same order, and the holder has more turns.
+    /// Every conversation record of it appears in the holder in the same order, and the holder has more.
     Copy,
-    /// A handover note opening the holder names it, and it has no turn after the note.
+    /// A handover note opening the holder names it, and every turn of it predates the note.
     HandedOver,
 }
 
@@ -57,38 +104,11 @@ pub struct Entry {
     pub key: FileKey,
 }
 
-/// A file's identity, size and modification time, as the scan read it.
+/// Byte count and SHA-256 content digest of a scanned file (or scanned prefix for a holder).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stamp {
+pub struct Digest {
     pub bytes: u64,
-    /// Milliseconds since 1970; 0 when unknown.
-    pub modified_ms: u64,
-    /// Exact handle stamp (filesystem identity, size and sub-millisecond mtime) for files read
-    /// from disk; `None` for synthetic transcripts built in memory.
-    exact: Option<crate::sessions::Stamp>,
-}
-
-impl Stamp {
-    fn from_file(file: &File) -> Option<Self> {
-        let exact = crate::sessions::Stamp::of_file(file)?;
-        Some(Self { bytes: exact.size(), modified_ms: exact.modified_ms(), exact: Some(exact) })
-    }
-
-    /// A stamp for synthetic in-memory transcripts in tests.
-    #[cfg(test)]
-    pub(crate) fn synthetic(bytes: u64, modified_ms: u64) -> Self {
-        Self { bytes, modified_ms, exact: None }
-    }
-}
-
-/// The file's [`Stamp`] now; `None` when it is missing, a link, a folder, or cannot be opened.
-pub fn stamp(file: &Path) -> Option<Stamp> {
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
-    }
-    let opened = File::open(file).ok()?;
-    Stamp::from_file(&opened)
+    pub sha256: [u8; 32],
 }
 
 /// A session that can go, and the session that holds it.
@@ -101,36 +121,42 @@ pub struct Found {
     /// The holder's owning account and transcript path as scanned.
     pub holder_key: FileKey,
     pub kind: Kind,
-    /// The duplicate's file stamp at the scan ([`still_holds`]).
-    pub stamp: Stamp,
-    /// The holder's file stamp at the scan.
-    pub holder_stamp: Stamp,
+    /// Whole-file content digest of the candidate at scan time ([`still_holds`]).
+    pub digest: Digest,
+    /// Scanned-prefix content digest of the holder at scan time ([`still_holds`]).
+    pub holder_digest: Digest,
 }
 
 /// Why a listed session is kept when Delete is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kept {
-    /// Its size, modification time or file identity changed since the scan, or it cannot be read.
+    /// Its bytes no longer match the scanned digest, or it cannot be read cleanly.
     Changed,
     /// It was changed in the last [`QUIET_MS`].
     Fresh,
-    /// The longer session that holds it is gone, shrank, or was replaced since the scan.
+    /// The longer session that holds it is gone, unreadable, or its scanned prefix changed.
     HolderMissing,
+    /// Its sibling folder holds a file not present byte-identical in the holder's folder.
+    FolderHasUniqueFiles,
 }
 
 impl Kept {
     /// One clause for "… was kept: …".
     pub fn text(self) -> &'static str {
         match self {
-            Kept::Changed => "it changed since the list was made. Scan again.",
+            Kept::Changed => "its contents changed since the list was made. Scan again.",
             Kept::Fresh => "it was changed in the last 15 minutes. Scan again later.",
-            Kept::HolderMissing => "the session that holds its turns is no longer there as scanned. Scan again.",
+            Kept::HolderMissing => {
+                "the session that holds its turns is gone or changed since the list was made. Scan again."
+            }
+            Kept::FolderHasUniqueFiles => {
+                "its own folder holds files not identical in the holder's folder. Scan again."
+            }
         }
     }
 }
 
-/// A handover note found in a transcript's opening prompt: the session it names and when it was
-/// written.
+/// A handover note found in a transcript's opening human message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub original: String,
@@ -143,20 +169,25 @@ pub struct Transcript {
     pub id: String,
     /// The owning account and file path as read.
     pub key: FileKey,
-    /// The file's identity, size and modification time as read.
-    pub stamp: Stamp,
-    /// The `user` and `assistant` records, in file order, each as a hash of its content.
-    pub turns: Vec<u64>,
-    /// The newest timestamp of those records.
+    /// The file's modification time, milliseconds since 1970; 0 when unknown.
+    pub modified_ms: u64,
+    /// Byte count and SHA-256 of the whole file as scanned.
+    pub digest: Digest,
+    /// Every conversation-carrying record, in file order, as a 128-bit normalized content hash.
+    pub turns: Vec<[u8; 16]>,
+    /// The newest usable timestamp among its conversation records.
     pub last_turn_ms: Option<i64>,
-    /// The handover note in its opening user message, when that is one.
+    /// True if any conversation record lacked a usable timestamp (disqualifies `HandedOver`).
+    pub has_undated_turn: bool,
+    /// The handover note in its opening human message, when that is one.
     pub note: Option<Note>,
-    /// True once the session's opening user prompt (or an assistant turn) has been seen.
+    /// True once the session's opening human message (or an assistant turn) has been seen.
     opening_seen: bool,
 }
 
 /// Reads one transcript whole, up to [`MAX_TRANSCRIPT`], refusing links, folders, oversized files,
-/// read errors and files that change while being read. `None` keeps the session out of the list.
+/// read errors, malformed lines, unknown record types, and files that change while being read.
+/// `None` keeps the session out of the list.
 pub fn read(id: &str, key: FileKey) -> Option<Transcript> {
     read_within(id, key, MAX_TRANSCRIPT, || false)
 }
@@ -171,11 +202,12 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
         return None;
     }
     let f = File::open(&key.file).ok()?;
-    let before = Stamp::from_file(&f)?;
-    if before.bytes > max {
+    let before = crate::sessions::Stamp::of_file(&f)?;
+    if before.size() > max {
         return None;
     }
-    let mut t = Transcript { id: id.to_owned(), key, stamp: before, ..Transcript::default() };
+    let mut t = Transcript { id: id.to_owned(), key, modified_ms: before.modified_ms(), ..Transcript::default() };
+    let mut hasher = Sha256::new();
     let mut reader = BufReader::new((&f).take(max.saturating_add(1)));
     let mut line = Vec::new();
     let mut total = 0u64;
@@ -192,64 +224,181 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
         if total > max {
             return None;
         }
-        // Cheap test first: progress and summary lines need no JSON parse.
-        if !contains(&line, b"\"message\"") {
+        hasher.update(&line);
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-        t.add(&v);
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else { return None };
+        if !v.is_object() || !t.add(&v) {
+            return None;
+        }
     }
-    // Written to or replaced while it was read: discard rather than risk a partial view.
-    let same_handle = Stamp::from_file(&f) == Some(before);
-    let same_path = stamp(&t.key.file) == Some(before);
-    (same_handle && same_path).then_some(t)
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+    // Written to or replaced while it was read: discard rather than risk an inconsistent view.
+    let same_handle = crate::sessions::Stamp::of_file(&f) == Some(before);
+    let path_meta = std::fs::symlink_metadata(&t.key.file).ok()?;
+    if !path_meta.is_file() || path_meta.file_type().is_symlink() {
+        return None;
+    }
+    let reopened = File::open(&t.key.file).ok()?;
+    let same_path = crate::sessions::Stamp::of_file(&reopened) == Some(before);
+    if !same_handle || !same_path || total != before.size() {
+        return None;
+    }
+    t.digest = Digest { bytes: total, sha256: hasher.finish() };
+    Some(t)
 }
 
 impl Transcript {
-    /// Takes one record of the transcript; records other than `user` and `assistant` are skipped.
-    pub fn add(&mut self, v: &Value) {
-        let role = v["type"].as_str().unwrap_or("");
-        if role != "user" && role != "assistant" {
-            return;
+    /// Takes one parsed JSON object record of a transcript.
+    ///
+    /// Returns `true` if the record is allow-listed bookkeeping or a recognized conversation
+    /// record, and `false` if it is malformed or of an unknown type (in which case callers keep
+    /// the session).
+    pub fn add(&mut self, v: &Value) -> bool {
+        let Some(kind) = v.get("type").and_then(Value::as_str) else { return false };
+        if is_bookkeeping(kind, v) {
+            return true;
         }
-        let content = &v["message"]["content"];
-        if content.is_null() {
-            return;
-        }
-        let mut h = DefaultHasher::new();
-        role.hash(&mut h);
-        hash_value(content, &mut h);
-        self.turns.push(h.finish());
+        let turn_hash = match kind {
+            "user" | "assistant" => {
+                let content = &v["message"]["content"];
+                let tool_result = &v["toolUseResult"];
+                if content.is_null() && tool_result.is_null() {
+                    return false;
+                }
+                let mut h = Sha256::new();
+                hash_tag(&mut h, "msg", kind);
+                hash_value(&v["message"]["role"], &mut h);
+                hash_value(content, &mut h);
+                hash_value(tool_result, &mut h);
+                hash_value(&v["isMeta"], &mut h);
+                hash_value(&v["isSidechain"], &mut h);
+                hash_value(&v["isCompactSummary"], &mut h);
+                hash_value(&v["isApiErrorMessage"], &mut h);
+                hash_value(&v["origin"], &mut h);
+                hash_value(&v["turnOrigin"], &mut h);
+                hash_value(&v["error"], &mut h);
+                h.finish_128()
+            }
+            "attachment" => {
+                let att = &v["attachment"];
+                if att.is_null() {
+                    return false;
+                }
+                let mut h = Sha256::new();
+                hash_tag(&mut h, "att", kind);
+                hash_value(att, &mut h);
+                hash_value(&v["isMeta"], &mut h);
+                hash_value(&v["isSidechain"], &mut h);
+                hash_value(&v["origin"], &mut h);
+                hash_value(&v["renderedRole"], &mut h);
+                h.finish_128()
+            }
+            "system" => {
+                let Some(sub) = v["subtype"].as_str().filter(|s| CONVERSATION_SYSTEM.contains(s)) else {
+                    return false;
+                };
+                let mut h = Sha256::new();
+                hash_tag(&mut h, "sys", sub);
+                hash_value(&v["content"], &mut h);
+                hash_value(&v["level"], &mut h);
+                hash_value(&v["compactMetadata"], &mut h);
+                hash_value(&v["error"], &mut h);
+                hash_value(&v["task_id"], &mut h);
+                hash_value(&v["status"], &mut h);
+                hash_value(&v["summary"], &mut h);
+                hash_value(&v["result"], &mut h);
+                hash_value(&v["isApiErrorMessage"], &mut h);
+                h.finish_128()
+            }
+            "queue-operation" => {
+                if v["operation"].as_str() != Some("enqueue") {
+                    return false;
+                }
+                let mut h = Sha256::new();
+                hash_tag(&mut h, "qop", "enqueue");
+                hash_value(&v["content"], &mut h);
+                h.finish_128()
+            }
+            _ => return false,
+        };
+
+        self.turns.push(turn_hash);
         let at = v["timestamp"].as_str().and_then(crate::transcript::timestamp_ms);
         if let Some(at) = at {
             self.last_turn_ms = Some(self.last_turn_ms.map_or(at, |l| l.max(at)));
+        } else {
+            self.has_undated_turn = true;
         }
-        // Only the session's opening user message can be its handover note. Internal records
-        // (`isMeta`, `/clear`, tool results) before the first human prompt are skipped; once a
-        // real user message or an assistant turn is seen, no later message can count.
-        if self.opening_seen {
-            return;
+
+        if !self.opening_seen {
+            self.check_opening(kind, v, at);
         }
-        if role == "assistant" {
-            self.opening_seen = true;
-            return;
-        }
-        if !crate::prompt_clean::main_user(v) {
-            return;
-        }
-        let texts = prompt_texts(content);
-        if texts.is_empty() {
-            return;
-        }
-        self.opening_seen = true;
-        if let (Some(original), Some(at_ms)) = (texts.iter().find_map(|t| note_text_names(t)), at) {
-            self.note = Some(Note { original, at_ms });
+        true
+    }
+
+    /// Checks whether this record closes the session's opening slot (and if so, whether it is a
+    /// handover note). Every human opener counts — including image-only or attachment-only user
+    /// messages and queued human attachment prompts — as does an assistant turn.
+    fn check_opening(&mut self, kind: &str, v: &Value, at: Option<i64>) {
+        match kind {
+            "assistant" => self.opening_seen = true,
+            "user" => {
+                if !crate::prompt_clean::main_user(v) {
+                    return;
+                }
+                let content = &v["message"]["content"];
+                let texts = prompt_texts(content);
+                if texts.is_empty() && !has_human_attachment_block(content) {
+                    return;
+                }
+                self.opening_seen = true;
+                if let (Some(original), Some(at_ms)) = (texts.iter().find_map(|t| note_text_names(t)), at) {
+                    self.note = Some(Note { original, at_ms });
+                }
+            }
+            "attachment" => {
+                let prompt = crate::prompt_clean::queued_human(v).or_else(|| {
+                    let att = &v["attachment"];
+                    let not_system_origin = att["origin"].is_null() || att["origin"]["kind"] == "human";
+                    (att["type"] == "queued_command"
+                        && att["commandMode"] == "prompt"
+                        && not_system_origin
+                        && !crate::prompt_clean::incoming_origin(v)
+                        && ["isMeta", "isSidechain", "isCompactSummary", "isApiErrorMessage"]
+                            .iter()
+                            .all(|k| v[*k] != true))
+                    .then(|| &att["prompt"])
+                });
+                let Some(prompt) = prompt else { return };
+                let texts = prompt_texts(prompt);
+                if texts.is_empty() && !has_human_attachment_block(prompt) {
+                    return;
+                }
+                self.opening_seen = true;
+                if let (Some(original), Some(at_ms)) = (texts.iter().find_map(|t| note_text_names(t)), at) {
+                    self.note = Some(Note { original, at_ms });
+                }
+            }
+            _ => {}
         }
     }
+}
+
+fn is_bookkeeping(kind: &str, v: &Value) -> bool {
+    match kind {
+        "system" => v["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
+        "queue-operation" => matches!(v["operation"].as_str(), Some("remove" | "dequeue" | "popAll")),
+        _ => BOOKKEEPING.contains(&kind),
+    }
+}
+
+/// True when a user message's `content` holds a non-text human attachment block (e.g. an image or
+/// document) and is not a `tool_result` wrapper.
+fn has_human_attachment_block(content: &Value) -> bool {
+    let Some(blocks) = content.as_array() else { return false };
+    let is_tool_result = blocks.iter().any(|b| b["type"] == "tool_result");
+    !is_tool_result && blocks.iter().any(|b| b["type"].as_str().is_some_and(|t| t != "text"))
 }
 
 /// Human-visible text blocks of a user message: runtime reminders and Switch's own over-notice
@@ -271,26 +420,44 @@ fn prompt_texts(content: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Hashes a JSON value with its objects' keys in sorted order, so that two copies written
-/// with their keys in another order still match.
-fn hash_value(v: &Value, h: &mut DefaultHasher) {
+fn hash_str(h: &mut Sha256, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_tag(h: &mut Sha256, domain: &str, kind: &str) {
+    hash_str(h, domain);
+    hash_str(h, kind);
+}
+
+/// Hashes a JSON value with its objects' keys in sorted order, so two copies written with keys in
+/// another order still match.
+fn hash_value(v: &Value, h: &mut Sha256) {
     match v {
-        Value::Null => 0u8.hash(h),
-        Value::Bool(b) => (1u8, b).hash(h),
-        Value::Number(n) => (2u8, n.to_string()).hash(h),
-        Value::String(s) => (3u8, s).hash(h),
+        Value::Null => h.update(&[0]),
+        Value::Bool(b) => h.update(&[1, u8::from(*b)]),
+        Value::Number(n) => {
+            h.update(&[2]);
+            hash_str(h, &n.to_string());
+        }
+        Value::String(s) => {
+            h.update(&[3]);
+            hash_str(h, s);
+        }
         Value::Array(a) => {
-            (4u8, a.len()).hash(h);
+            h.update(&[4]);
+            h.update(&(a.len() as u64).to_le_bytes());
             for item in a {
                 hash_value(item, h);
             }
         }
         Value::Object(o) => {
-            (5u8, o.len()).hash(h);
+            h.update(&[5]);
+            h.update(&(o.len() as u64).to_le_bytes());
             let mut keys: Vec<&String> = o.keys().collect();
             keys.sort();
             for k in keys {
-                k.hash(h);
+                hash_str(h, k);
                 hash_value(&o[k], h);
             }
         }
@@ -298,7 +465,7 @@ fn hash_value(v: &Value, h: &mut DefaultHasher) {
 }
 
 /// Whether `part` is an ordered subsequence of `whole` (counting repeats).
-fn subsequence(part: &[u64], whole: &[u64]) -> bool {
+fn subsequence(part: &[[u8; 16]], whole: &[[u8; 16]]) -> bool {
     let mut rest = whole;
     for want in part {
         let Some(at) = rest.iter().position(|h| h == want) else { return false };
@@ -348,33 +515,57 @@ fn saved_handover_names(raw_path: &str) -> Option<String> {
     (time.len() == 20 && time.bytes().all(|b| b.is_ascii_digit()) && plain_id(id)).then(|| id.to_owned())
 }
 
-/// Whether `t` may be listed: not running, and not changed in the last [`QUIET_MS`].
-fn quiet(t: &Transcript, running: &HashSet<String>, now_ms: u64) -> bool {
-    t.stamp.modified_ms != 0
-        && t.stamp.modified_ms.saturating_add(QUIET_MS) <= now_ms
-        && !running.contains(&t.id.to_ascii_lowercase())
+/// Whether `t` may be listed: not running, not ambiguous, and not changed in the last [`QUIET_MS`].
+fn quiet(t: &Transcript, running: &HashSet<String>, ambiguous: &HashSet<String>, now_ms: u64) -> bool {
+    let id = t.id.to_ascii_lowercase();
+    t.modified_ms != 0
+        && t.modified_ms.saturating_add(QUIET_MS) <= now_ms
+        && !running.contains(&id)
+        && !ambiguous.contains(&id)
 }
 
 /// The sessions that can go, each with the session that holds it. `running` holds the running
 /// sessions' ids in lower case. A session is listed once: as a copy if it is one, else as
 /// handed over.
 pub fn find(all: &[Transcript], running: &HashSet<String>, now_ms: u64) -> Vec<Found> {
-    let mut by_first: HashMap<u64, Vec<usize>> = HashMap::new();
+    find_with_ambiguous(all, running, &HashSet::new(), now_ms)
+}
+
+/// As [`find`], additionally treating every lowercase session id in `ambiguous` (ids that exist at
+/// more than one distinct physical path across accounts) as "keep".
+pub fn find_with_ambiguous(
+    all: &[Transcript],
+    running: &HashSet<String>,
+    ambiguous: &HashSet<String>,
+    now_ms: u64,
+) -> Vec<Found> {
+    let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, t) in all.iter().enumerate() {
+        by_id.entry(t.id.to_ascii_lowercase()).or_default().push(i);
+    }
+    let mut all_ambiguous = ambiguous.clone();
+    for (id, indices) in &by_id {
+        if indices.len() > 1 {
+            all_ambiguous.insert(id.clone());
+        }
+    }
+
+    let mut by_first: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
     for (i, t) in all.iter().enumerate() {
         if let Some(&first) = t.turns.first() {
             by_first.entry(first).or_default().push(i);
         }
     }
-    // Longest holder first; break ties deterministically by earlier change, id, then file key.
+    // Longest holder first; break ties deterministically by earlier change, id, then account.
     let rank = |i: usize| {
         let t = &all[i];
-        (std::cmp::Reverse(t.turns.len()), t.stamp.modified_ms, t.id.as_str(), t.key.account.as_str())
+        (std::cmp::Reverse(t.turns.len()), t.modified_ms, t.id.as_str(), t.key.account.as_str())
     };
     let mut out = Vec::new();
     let mut listed = HashSet::new();
     for (a, t) in all.iter().enumerate() {
         let Some(first) = t.turns.first() else { continue };
-        if !quiet(t, running, now_ms) {
+        if !quiet(t, running, &all_ambiguous, now_ms) {
             continue;
         }
         let holder = by_first[first]
@@ -387,15 +578,15 @@ pub fn find(all: &[Transcript], running: &HashSet<String>, now_ms: u64) -> Vec<F
             out.push(between(&all[a], &all[b], Kind::Copy));
         }
     }
-    let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, t) in all.iter().enumerate() {
-        by_id.entry(t.id.to_ascii_lowercase()).or_default().push(i);
-    }
+
     let mut handed = HashSet::new();
     for n in all {
         let Some(note) = &n.note else { continue };
-        let Some(matches) = by_id.get(&note.original.to_ascii_lowercase()) else { continue };
-        // If two accounts each hold a separate file with this id, do not guess which was handed over.
+        let original_key = note.original.to_ascii_lowercase();
+        if all_ambiguous.contains(&original_key) {
+            continue;
+        }
+        let Some(matches) = by_id.get(&original_key) else { continue };
         if matches.len() != 1 {
             continue;
         }
@@ -404,8 +595,11 @@ pub fn find(all: &[Transcript], running: &HashSet<String>, now_ms: u64) -> Vec<F
         if original.id.eq_ignore_ascii_case(&n.id) || listed.contains(&o) || !handed.insert(o) {
             continue;
         }
-        let ended = original.last_turn_ms.is_some_and(|last| last <= note.at_ms);
-        if ended && quiet(original, running, now_ms) {
+        // Every conversation turn in the original must have a usable timestamp <= the note time.
+        let ended = !original.has_undated_turn
+            && !original.turns.is_empty()
+            && original.last_turn_ms.is_some_and(|last| last <= note.at_ms);
+        if ended && quiet(original, running, &all_ambiguous, now_ms) {
             out.push(between(original, n, Kind::HandedOver));
         } else {
             handed.remove(&o);
@@ -421,39 +615,214 @@ fn between(t: &Transcript, holder: &Transcript, kind: Kind) -> Found {
         holder: holder.id.clone(),
         holder_key: holder.key.clone(),
         kind,
-        stamp: t.stamp,
-        holder_stamp: holder.stamp,
+        digest: t.digest,
+        holder_digest: holder.digest,
     }
 }
 
-/// Checks at Delete time that a scan finding still holds:
-/// - the duplicate's file is still the exact same file (size, mtime and identity unchanged),
-/// - it has not been touched in the last [`QUIET_MS`],
-/// - the holder's transcript still exists (same file on disk, non-empty, not shrunk, not the
-///   duplicate itself).
-///
-/// When in doubt, returns `Err` so the caller keeps the session.
-pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
-    let Some(now) = stamp(&found.key.file) else {
-        return Err(Kept::Changed);
+fn sibling_folder(transcript: &Path) -> Option<PathBuf> {
+    let stem = transcript.file_stem()?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(transcript.parent()?.join(stem))
+}
+
+/// True iff `candidate`'s sibling folder `<id>/` either does not exist, contains no files, or
+/// every file inside it exists byte-identical at the same relative path inside `holder`'s sibling
+/// folder (with no symlinks, unreadable entries or files over [`MAX_TRANSCRIPT`]).
+pub fn sibling_folder_covered(candidate: &Path, holder: &Path) -> bool {
+    let Some(cand_dir) = sibling_folder(candidate) else { return false };
+    let meta = match std::fs::symlink_metadata(&cand_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(m) => m,
     };
-    if now != found.stamp {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Some(hold_dir) = sibling_folder(holder) else { return false };
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&cand_dir), std::fs::canonicalize(&hold_dir))
+        && a == b
+    {
+        return false;
+    }
+    walk_folder_matches(&cand_dir, &cand_dir, &hold_dir)
+}
+
+fn walk_folder_matches(cand_root: &Path, dir: &Path, hold_root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.is_dir() {
+            if !walk_folder_matches(cand_root, &path, hold_root) {
+                return false;
+            }
+        } else if meta.is_file() {
+            let Ok(rel) = path.strip_prefix(cand_root) else { return false };
+            if !holder_file_matches(&path, meta.len(), hold_root, rel) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn holder_file_matches(cand_file: &Path, cand_len: u64, hold_root: &Path, rel: &Path) -> bool {
+    if cand_len > MAX_TRANSCRIPT {
+        return false;
+    }
+    // Verify `hold_root` and every intermediate component of `rel` is a real non-symlink dir.
+    let Ok(root_meta) = std::fs::symlink_metadata(hold_root) else { return false };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let mut cur = hold_root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return false;
+    }
+    for comp in &components[..components.len() - 1] {
+        cur.push(comp);
+        let Ok(m) = std::fs::symlink_metadata(&cur) else { return false };
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return false;
+        }
+    }
+    cur.push(components[components.len() - 1]);
+    let Ok(hold_meta) = std::fs::symlink_metadata(&cur) else { return false };
+    if hold_meta.file_type().is_symlink() || !hold_meta.is_file() || hold_meta.len() != cand_len {
+        return false;
+    }
+    files_byte_identical(cand_file, &cur, cand_len)
+}
+
+fn files_byte_identical(a: &Path, b: &Path, expected_len: u64) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else { return false };
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let Ok(na) = read_chunk(&mut fa, &mut buf_a) else { return false };
+        let Ok(nb) = read_chunk(&mut fb, &mut buf_b) else { return false };
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return read_total == expected_len;
+        }
+        read_total = read_total.saturating_add(na as u64);
+        if read_total > expected_len {
+            return false;
+        }
+    }
+}
+
+fn read_chunk(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Computes the exact whole-file SHA-256 digest of `file` (refusing symlinks, folders, read errors,
+/// and any file exceeding `max` bytes).
+pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut f = File::open(file).ok()?;
+    let before = crate::sessions::Stamp::of_file(&f)?;
+    if before.size() > max {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let after = crate::sessions::Stamp::of_file(&f)?;
+    if after != before || total != before.size() {
+        return None;
+    }
+    Some((Digest { bytes: total, sha256: hasher.finish() }, after.modified_ms()))
+}
+
+/// Computes the SHA-256 digest of the first `prefix_len` bytes of `file` (refusing symlinks,
+/// folders, shorter files and read errors).
+pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
+    if prefix_len == 0 || prefix_len > MAX_TRANSCRIPT {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut f = File::open(file).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = prefix_len;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = f.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Some(Digest { bytes: prefix_len, sha256: hasher.finish() })
+}
+
+/// Checks right before recycling (after the Recycle Bin preflight) that a scan finding still holds:
+/// - the candidate's whole file re-hashes to the exact scanned SHA-256 and byte length,
+/// - the candidate has not been touched in the last [`QUIET_MS`],
+/// - the holder still exists as a distinct regular file and its scanned prefix re-hashes to the
+///   exact scanned SHA-256,
+/// - every file in the candidate's sibling folder (if any) still exists byte-identical in the
+///   holder's sibling folder.
+///
+/// On any mismatch or read error, returns `Err` so the caller keeps the session.
+pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
+    if found.digest.bytes == 0 || found.digest.bytes > MAX_TRANSCRIPT {
         return Err(Kept::Changed);
     }
-    if now.modified_ms == 0 || now.modified_ms.saturating_add(QUIET_MS) > now_ms {
+    let Some((cand_digest, modified_ms)) = file_digest(&found.key.file, found.digest.bytes) else {
+        return Err(Kept::Changed);
+    };
+    if cand_digest != found.digest {
+        return Err(Kept::Changed);
+    }
+    if modified_ms == 0 || modified_ms.saturating_add(QUIET_MS) > now_ms {
         return Err(Kept::Fresh);
     }
-    let Some(holder_now) = stamp(&found.holder_key.file) else {
+    let Some(holder_prefix) = prefix_digest(&found.holder_key.file, found.holder_digest.bytes) else {
         return Err(Kept::HolderMissing);
     };
-    if holder_now.bytes == 0 || holder_now.bytes < found.holder_stamp.bytes {
-        return Err(Kept::HolderMissing);
-    }
-    if let (Some(was), Some(is)) = (found.holder_stamp.exact, holder_now.exact)
-        && was.identity().is_some()
-        && is.identity().is_some()
-        && was.identity() != is.identity()
-    {
+    if holder_prefix != found.holder_digest {
         return Err(Kept::HolderMissing);
     }
     let Ok(dup_real) = std::fs::canonicalize(&found.key.file) else {
@@ -465,18 +834,24 @@ pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
     if dup_real == holder_real {
         return Err(Kept::HolderMissing);
     }
+    if !sibling_folder_covered(&found.key.file, &found.holder_key.file) {
+        return Err(Kept::FolderHasUniqueFiles);
+    }
     Ok(())
 }
 
 /// Reads every transcript within [`MAX_TRANSCRIPT`] and finds what can go.
 pub fn scan(entries: &[Entry], running: &HashSet<String>, now_ms: u64) -> Vec<Found> {
-    scan_cancel(entries, running, now_ms, || false).unwrap_or_default()
+    scan_cancel(entries, running, &HashSet::new(), now_ms, || false).unwrap_or_default()
 }
 
-/// As [`scan`], stopping early and returning `None` when `cancelled()` turns true.
+/// As [`scan`], also treating `ambiguous` ids as keep, filtering out candidates whose sibling
+/// folder holds any file not byte-identical in the holder's folder, and stopping early when
+/// `cancelled()` turns true.
 pub fn scan_cancel(
     entries: &[Entry],
     running: &HashSet<String>,
+    ambiguous: &HashSet<String>,
     now_ms: u64,
     cancelled: impl Fn() -> bool,
 ) -> Option<Vec<Found>> {
@@ -492,7 +867,16 @@ pub fn scan_cancel(
     if cancelled() {
         return None;
     }
-    Some(find(&all, running, now_ms))
+    let mut found = Vec::new();
+    for f in find_with_ambiguous(&all, running, ambiguous, now_ms) {
+        if cancelled() {
+            return None;
+        }
+        if sibling_folder_covered(&f.key.file, &f.holder_key.file) {
+            found.push(f);
+        }
+    }
+    Some(found)
 }
 
 #[cfg(test)]

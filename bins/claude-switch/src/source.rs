@@ -35,6 +35,8 @@ pub struct Scan {
     pub related: Arc<RelatedIndex>,
     /// The scan could not read some folder it found: a session missing from it may still exist.
     pub partial: bool,
+    /// Lowercase session ids seen at more than one distinct physical path before deduplication.
+    pub ambiguous_ids: HashSet<String>,
 }
 
 impl Scan {
@@ -106,6 +108,7 @@ impl Source {
                     sessions.iter().filter_map(|s| Some((s.id.clone(), cache.transcript_stamp(&s.file)?))).collect();
                 Scan {
                     partial: cache.partial(),
+                    ambiguous_ids: cache.ambiguous_ids().clone(),
                     sessions,
                     projects,
                     transcript_stamps,

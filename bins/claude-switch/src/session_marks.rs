@@ -66,6 +66,7 @@ impl AppState {
     pub fn index_running(&mut self) {
         self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
         crate::keytrace::time("identify_tabs", || self.identify_tabs());
+        self.sync_duplicates_dialog();
     }
 
     fn update_running(
@@ -82,12 +83,17 @@ impl AppState {
         // The Claude Code version of a tab's new process, and one whose record was not written
         // yet at the last look (`cc_update::versions`).
         self.cc_note_versions();
-        if running_changed || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity() || tab.lost_unsettled())
+        let changed = if running_changed
+            || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity() || tab.lost_unsettled())
         {
             identify(self) || running_changed
         } else {
             false
+        };
+        if changed {
+            self.sync_duplicates_dialog();
         }
+        changed
     }
 
     pub fn apply_activity(&mut self, mut activity: ActivityScan) -> bool {

@@ -279,6 +279,7 @@ pub fn scan(roots: &Roots, config: &Config) -> Vec<Session> {
 fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mut ScanCache) -> Vec<Session> {
     let _ = roots;
     let mut found: HashMap<String, (Session, TitleFrom)> = HashMap::new();
+    let mut paths_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut seen = HashSet::new();
     for account in &config.accounts {
         let projects = account.cli_dir.join("projects");
@@ -309,7 +310,11 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
                 if !file.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
-                let Some((s, from)) = cached.transcript(file.path(), next) else { continue };
+                let path = file.path();
+                if let Some(stem_id) = transcript_id(&path) {
+                    paths_by_id.entry(stem_id.to_ascii_lowercase()).or_default().push(path.clone());
+                }
+                let Some((s, from)) = cached.transcript(path, next) else { continue };
                 if crate::naming::is_private_folder(&s.cwd) {
                     continue;
                 }
@@ -322,6 +327,7 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
             }
         }
     }
+    next.set_ambiguous_ids(collect_ambiguous(paths_by_id));
 
     // The desktop records, oldest activity first so that a newer record of the same transcript wins.
     let mut records: Vec<(String, Value)> = Vec::new();
@@ -372,6 +378,99 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
         found.into_values().map(|(s, _)| s).filter(|s| !crate::naming::is_private_folder(&s.cwd)).collect();
     sessions.sort_by(|a, b| b.last_active_ms.cmp(&a.last_active_ms).then_with(|| a.id.cmp(&b.id)));
     sessions
+}
+
+/// Lowercase session ids that map to more than one distinct physical transcript file across
+/// `paths_by_id`. When `canonicalize` fails on a candidate, it is treated as distinct (fail-closed).
+fn collect_ambiguous(paths_by_id: HashMap<String, Vec<PathBuf>>) -> HashSet<String> {
+    let mut ambiguous = HashSet::new();
+    for (id, paths) in paths_by_id {
+        if paths.len() <= 1 {
+            continue;
+        }
+        let mut physical = HashSet::new();
+        let mut uncertain = false;
+        for path in paths {
+            match std::fs::canonicalize(&path) {
+                Ok(real) => {
+                    physical.insert(real);
+                }
+                Err(_) => {
+                    uncertain = true;
+                }
+            }
+        }
+        if uncertain || physical.len() > 1 {
+            ambiguous.insert(id);
+        }
+    }
+    ambiguous
+}
+
+/// Scans every account's `projects` folder (deduplicating shared links) and returns all lowercase
+/// session ids that exist at more than one distinct physical transcript path, together with a
+/// `partial` flag when any existing folder could not be read.
+pub fn ambiguous_transcript_ids(config: &Config) -> (HashSet<String>, bool) {
+    let mut paths_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut partial = false;
+    for account in &config.accounts {
+        let projects = account.cli_dir.join("projects");
+        match std::fs::symlink_metadata(&projects) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let Ok(canonical) = std::fs::canonicalize(&projects) else {
+            partial = true;
+            continue;
+        };
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let folders = match std::fs::read_dir(&projects) {
+            Ok(folders) => folders,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    partial = true;
+                }
+                continue;
+            }
+        };
+        for folder in folders {
+            let Ok(folder) = folder else {
+                partial = true;
+                continue;
+            };
+            if folder.file_name() == "subagents"
+                || crate::naming::is_private_project(&folder.file_name())
+                || !folder.path().is_dir()
+            {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(folder.path()) else {
+                partial = true;
+                continue;
+            };
+            for file in files {
+                let Ok(file) = file else {
+                    partial = true;
+                    continue;
+                };
+                if !file.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let path = file.path();
+                if let Some(stem_id) = transcript_id(&path) {
+                    paths_by_id.entry(stem_id.to_ascii_lowercase()).or_default().push(path);
+                }
+            }
+        }
+    }
+    (collect_ambiguous(paths_by_id), partial)
 }
 
 /// One transcript read alone (head and tail only, see `docs/DESIGN.md`), without desktop records.
