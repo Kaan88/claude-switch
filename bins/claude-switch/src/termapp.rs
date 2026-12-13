@@ -143,15 +143,24 @@ impl AppState {
                 pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&l, &self.source.home()));
             }
         }
+        let selected = crate::cc_update::own::program_for_with_wake(&l.program, Some(Box::new(self.stream_wake())));
+        if let Some(program) = selected {
+            l.program = program?;
+        }
         #[cfg(all(test, windows))]
-        if RESTORE_TEST_PROCESS.with(|flag| flag.replace(false)) {
+        let substitute = RESTORE_TEST_PROCESS.with(|flag| flag.replace(false));
+        #[cfg(not(all(test, windows)))]
+        let substitute = false;
+        if substitute {
             // Everything up to the spawn describes a real fresh Claude tab. Substitute
             // only the child; no Claude installation or user profile is needed.
             l.program =
                 std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
             l.args = vec!["/d".into(), "/c".into(), "exit".into(), "0".into()];
         }
-        l.program = crate::run::native_program(&l.program)?;
+        if substitute || !crate::cc_update::own::is_own(&l.program) {
+            l.program = crate::run::native_program(&l.program)?;
+        }
         let managed = pane.is_some() && !signing_in && self.auto_handover_env(&mut l);
         let hooks = managed && self.rollover_hooks_env(&mut l);
         if hooks && let Some(session) = session {

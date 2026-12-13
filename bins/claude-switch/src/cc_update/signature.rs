@@ -3,6 +3,11 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents};
 
+const FINGERPRINT: [u8; 20] = [
+    0x31, 0xdd, 0xde, 0x24, 0xdd, 0xfa, 0xb6, 0x79, 0xf4, 0x2d, 0x7b, 0xd2, 0xba, 0xa9, 0x29, 0xff, 0x1a, 0x7e, 0xca,
+    0xce,
+];
+
 // RSA-4096 primary key from https://downloads.claude.ai/keys/claude-code.asc.
 // Fingerprint 31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE, independently pinned in
 // https://code.claude.com/docs/en/setup#verify-the-manifest-signature.
@@ -67,6 +72,8 @@ pub fn verify(manifest: &[u8], armor: &[u8]) -> Option<()> {
     let [4, 0, 1, 10, hi, lo, ..] = body else { return None };
     let hashed_end = 6 + usize::from(u16::from_be_bytes([*hi, *lo]));
     let (hashed, after_hashed) = body.split_at_checked(hashed_end)?;
+    check_hashed_subpackets(&hashed[6..])?;
+    // Skip the unhashed subpackets, including the unauthenticated issuer key ID.
     let [hi, lo, unhashed @ ..] = after_hashed else { return None };
     let unsigned_len = usize::from(u16::from_be_bytes([*hi, *lo]));
     let [_, _, hi, lo, mpi @ ..] = unhashed.get(unsigned_len..)? else { return None };
@@ -86,8 +93,64 @@ pub fn verify(manifest: &[u8], armor: &[u8]) -> Option<()> {
         .ok()
 }
 
+fn check_hashed_subpackets(mut packets: &[u8]) -> Option<()> {
+    // RFC 9580 §5.2.3.7: length counts the type octet and the payload.
+    while let Some((&first, rest)) = packets.split_first() {
+        let (length, rest) = match first {
+            0..=191 => (usize::from(first), rest),
+            192..=254 => {
+                let (&second, rest) = rest.split_first()?;
+                let length = (usize::from(first) - 192) * 256 + usize::from(second) + 192;
+                (length, rest)
+            }
+            255 => {
+                let (length, rest) = rest.split_first_chunk::<4>()?;
+                (usize::try_from(u32::from_be_bytes(*length)).ok()?, rest)
+            }
+        };
+        let (packet, remaining) = rest.split_at_checked(length)?;
+        let (&kind, data) = packet.split_first()?;
+        match kind & 0x7f {
+            // Signature creation time is four bytes. The pinned key needs no time-based lookup.
+            2 if data.len() == 4 => {}
+            2 => return None,
+            33 if data.split_first() == Some((&4, FINGERPRINT.as_slice())) => {}
+            33 => return None,
+            _ if kind & 0x80 != 0 => return None,
+            _ => {}
+        }
+        packets = remaining;
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{FINGERPRINT, check_hashed_subpackets};
+
+    #[test]
+    fn accepts_only_supported_critical_hashed_subpackets_and_the_pinned_issuer() {
+        assert!(check_hashed_subpackets(&[1, 100]).is_some());
+        assert!(check_hashed_subpackets(&[1, 0x80 | 100]).is_none());
+        assert!(check_hashed_subpackets(&[5, 0x80 | 2, 1, 2, 3, 4]).is_some());
+        let mut issuer = vec![22, 0x80 | 33, 4];
+        issuer.extend(FINGERPRINT);
+        assert!(check_hashed_subpackets(&issuer).is_some());
+        issuer[3] ^= 1;
+        assert!(check_hashed_subpackets(&issuer).is_none());
+    }
+
+    #[test]
+    fn validates_all_three_lengths_and_rejects_malformed_hashed_entries() {
+        let mut valid = vec![192, 0];
+        valid.extend([100; 192]);
+        valid.extend([255, 0, 0, 0, 1, 100]);
+        assert!(check_hashed_subpackets(&valid).is_some());
+        for bad in [&[0][..], &[2, 100], &[192], &[255, 0, 0, 0], &[255, 255, 255, 255, 255, 100], &[2, 2, 0]] {
+            assert!(check_hashed_subpackets(bad).is_none(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn accepts_anthropics_release_signature_and_rejects_changed_bytes() {
         // Public, signed 2.1.340 metadata. No executable or network access in this test.

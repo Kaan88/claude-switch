@@ -176,6 +176,56 @@ fn restoring_a_fresh_row_launches_a_pty_and_delivers_its_draft_to_the_new_pane()
 }
 
 #[test]
+#[cfg(windows)]
+fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
+    use crate::cc_update::own;
+
+    let Fixture { _scratch: _keep, file, .. } = fixture("cs-restore-version-probe");
+    let mut app = AppState::new(app_source(&file), None, Default::default());
+    let own = own::Own::at(app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
+    let finish = own::hold_version_probe_for_test(&program);
+    app.config.updates.claude_code = false;
+    app.config.updates.own_copy = true;
+    app.cc_follow_own();
+
+    let draft = crate::view::chat::Draft { text: "keep this draft".into(), ..Default::default() };
+    let fresh = Entry {
+        id: String::new(),
+        cwd: file.parent().unwrap().to_owned(),
+        draft: Some(draft.clone()),
+        active: true,
+        chat: Some(true),
+        ..row(A)
+    };
+    std::fs::write(&file, encode([fresh])).unwrap();
+    app.load_tab_restore();
+    app.scanned = true;
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.started && app.restore.probe_retry.is_some());
+    assert_eq!(app.restore.pending.len(), 1);
+    assert!(app.restore.failures.is_empty());
+    assert!(app.tabs.shown().is_none());
+    assert!(!app.drain_stream_tabs(Instant::now()));
+    assert_eq!(app.restore.pending.len(), 1);
+
+    app.dialog = Some(crate::dialogs::Dialog::About);
+    std::thread::spawn(finish).join().unwrap();
+    assert!(!app.drain_stream_tabs(Instant::now()));
+    app.dialog = None;
+    assert!(app.cc_after_event(Instant::now()));
+    assert!(app.restore.pending.is_empty() && !app.restore.started);
+    let tab = app.tabs.shown().unwrap();
+    assert!(tab.term.pty.is_some());
+    assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    own::follow(None, false);
+}
+
+#[test]
 fn overflow_snapshot_opens_with_every_draft_and_can_be_replaced_again() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-overflow");
     let draft = crate::view::chat::Draft { text: "é".repeat(4 * 1024 * 1024), ..Default::default() };

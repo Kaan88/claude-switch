@@ -3463,7 +3463,9 @@ The startup update can create this copy even when Claude Code is absent from the
   [Anthropic's key file](https://downloads.claude.ai/keys/claude-code.asc) against fingerprint
   `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE` from the
   [signature verification guide](https://code.claude.com/docs/en/setup#verify-the-manifest-signature).
-  A missing, unsupported or invalid signature stops the download. It streams the asset into a staging folder under
+  Malformed hashed subpackets, unsupported critical types and an issuer fingerprint that
+  differs from the pin stop verification. A missing, unsupported or invalid signature stops
+  the download. Switch streams the asset into a staging folder under
   `claude-code/versions`, checks its size and SHA-256, then requires the staged program to exit
   successfully and report the expected version to `--version`. The probe uses the release folder
   for its home, config and temporary files and turns off self-updates. The OS and architecture must have a recognized Windows,
@@ -3477,7 +3479,8 @@ The startup update can create this copy even when Claude Code is absent from the
   back while that lookup runs. The system launcher restore checks the same settings before
   making its trial copy and again before linking it into place. Startup cleanup takes the
   install lock and retries removal of orphaned releases while retaining the active release,
-  previous release and releases in use. The installer holds this lock from staging through publication.
+  previous release and releases in use. Cleanup runs outside the compatibility lookup's
+  deadline. The installer holds the lock from staging through publication.
 - **Launching.** Terminal and JSON tabs, reopened tabs, handovers and other Claude Code calls
   resolve the same private release. A missing or broken copy or an unsupported platform stops
   the launch with a reason. A missing or broken copy also gets reinstall instructions. Only a
@@ -3485,6 +3488,7 @@ The startup update can create this copy even when Claude Code is absent from the
   startup install. With startup updates off, the existing checked copy remains selected. Switch
   resolves the binary and its environment when a deferred JSON tab starts. Version probes
   run on workers, with results cached by the executable's path, modification time and size.
+  Terminal restore keeps its pending row and resumes the batch when its probe finishes.
   Switch starts this copy with `DISABLE_AUTOUPDATER=1`, including headless requests, and leaves the system installation, shell profiles
   and persistent PATH alone.
 

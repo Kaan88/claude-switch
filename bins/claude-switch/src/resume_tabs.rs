@@ -164,6 +164,8 @@ pub struct Restore {
     baseline: Option<String>,
     pending: VecDeque<Entry>,
     waiting: Option<Entry>,
+    /// The first pending row waits for its private executable. The flag records prior approval.
+    probe_retry: Option<(crate::cc_update::own::VerificationPending, bool)>,
     /// Rows that could not be reopened and held a draft (`keep_draft`): saved beside the open
     /// tabs until they reopen or the offer is dismissed.
     kept: Vec<Entry>,
@@ -955,6 +957,7 @@ impl AppState {
         }
         self.restore.pending.clear();
         self.restore.waiting = None;
+        self.restore.probe_retry = None;
         if reset_all {
             self.restore.kept.clear();
             self.autosave.forget_carried();
@@ -1026,7 +1029,9 @@ impl AppState {
     }
 
     fn next_restore_tab(&mut self, now: Instant) {
+        let mut confirmed = self.restore.probe_retry.take().is_some_and(|(_, approved)| approved);
         while let Some(entry) = self.restore.pending.pop_front() {
+            let approved = std::mem::take(&mut confirmed);
             if self.autosave.unread {
                 self.restore.answered_unread.insert(entry.answer_key());
             }
@@ -1035,12 +1040,15 @@ impl AppState {
                 continue;
             }
             if entry.fresh() {
-                self.restore_fresh(&entry);
+                if let Some(probe) = self.restore_fresh(&entry) {
+                    self.wait_for_restore_probe(entry, probe, false);
+                    return;
+                }
                 continue;
             }
             match self.check_restore(&entry) {
                 Ok(session) => {
-                    if let Some((title, text)) = self.resume_warning(&session, &entry.account, App::Cli) {
+                    if !approved && let Some((title, text)) = self.resume_warning(&session, &entry.account, App::Cli) {
                         if let Some(r) =
                             self.source.running_now(&self.config).into_iter().find(|r| r.session_id == entry.id)
                         {
@@ -1052,7 +1060,10 @@ impl AppState {
                             Some(Dialog::Confirm { title, text, ok: "Continue".into(), then: Pending::RestoreTab });
                         return;
                     }
-                    self.try_restore(&entry, &session);
+                    if let Some(probe) = self.try_restore(&entry, &session) {
+                        self.wait_for_restore_probe(entry, probe, approved);
+                        return;
+                    }
                 }
                 Err(reason) => self.restore_failed(&entry, &reason),
             }
@@ -1073,11 +1084,38 @@ impl AppState {
         }
     }
 
+    fn wait_for_restore_probe(
+        &mut self,
+        entry: Entry,
+        probe: crate::cc_update::own::VerificationPending,
+        approved: bool,
+    ) {
+        self.restore.pending.push_front(entry);
+        self.restore.probe_retry = Some((probe, approved));
+    }
+
+    pub(crate) fn continue_restore_after_version_probe(&mut self, now: Instant) -> bool {
+        if !self.restore.probe_retry.as_ref().is_some_and(|(probe, _)| probe.finished())
+            || self.quit
+            || !self.nothing_over()
+            || self.picture_overlay()
+        {
+            return false;
+        }
+        self.next_restore_tab(now);
+        self.restore.probe_retry.is_none()
+    }
+
     pub fn confirm_restore_tab(&mut self, now: Instant, proceed: bool) {
         if let Some(entry) = self.restore.waiting.take() {
             if proceed {
                 match self.check_restore(&entry) {
-                    Ok(session) => self.try_restore(&entry, &session),
+                    Ok(session) => {
+                        if let Some(probe) = self.try_restore(&entry, &session) {
+                            self.wait_for_restore_probe(entry, probe, true);
+                            return;
+                        }
+                    }
                     Err(reason) => self.restore_failed(&entry, &reason),
                 }
             } else {
@@ -1108,7 +1146,8 @@ impl AppState {
         Ok(session.clone())
     }
 
-    fn try_restore(&mut self, item: &Entry, session: &Session) {
+    /// Returns the probe when the private executable is still being verified.
+    fn try_restore(&mut self, item: &Entry, session: &Session) -> Option<crate::cc_update::own::VerificationPending> {
         // A JSON-mode tab follows its saved engine and starts when first shown (`stream_tab`).
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
         let result = self.prepare_resume(session, &item.account, App::Cli).and_then(|launch| {
@@ -1123,6 +1162,9 @@ impl AppState {
                 id.or_else(|| self.source.is_demo().then(|| self.fake_restored_tab(item, session)))
             }
             Ok((Err(e), _)) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                    return Some(probe);
+                }
                 self.restore_failed(item, &e.to_string());
                 None
             }
@@ -1145,6 +1187,7 @@ impl AppState {
         if item.active && id.is_some() {
             self.restore.active = id;
         }
+        None
     }
 
     /// What a reopened tab gets back beside its session: the draft in Chat's message box (only
@@ -1181,7 +1224,7 @@ impl AppState {
 
     /// A new conversation that had only a draft: a new session starts in its folder as its
     /// account, as from New session, and the draft goes back into its box. Nothing is sent.
-    fn restore_fresh(&mut self, item: &Entry) {
+    fn restore_fresh(&mut self, item: &Entry) -> Option<crate::cc_update::own::VerificationPending> {
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
         let started = self
             .source
@@ -1191,6 +1234,9 @@ impl AppState {
         let id = match started {
             Ok((Ok(id), _)) => id,
             Ok((Err(e), _)) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                    return Some(probe);
+                }
                 self.restore_fresh_failed(item, &e.to_string());
                 None
             }
@@ -1202,6 +1248,7 @@ impl AppState {
         if let Some(id) = id {
             self.fresh_opened(id, item);
         }
+        None
     }
 
     /// The new session's tab is open: its draft, layout and panes go back, and it is the active

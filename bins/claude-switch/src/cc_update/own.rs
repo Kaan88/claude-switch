@@ -203,12 +203,10 @@ impl Own {
                     hint(why)
                 })?;
         }
-        let actual = probe.result.get().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Switch is checking its Claude Code. Try again when the check finishes.",
-            )
-        })?;
+        let actual = probe
+            .result
+            .get()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, VerificationPending(probe.clone())))?;
         require_version(actual, &release.version).map_err(hint)?;
         Ok(program)
     }
@@ -252,6 +250,33 @@ fn is_link(meta: &fs::Metadata) -> bool {
 }
 
 type Wake = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct VerificationPending(Arc<Probe>);
+
+impl VerificationPending {
+    pub(crate) fn finished(&self) -> bool {
+        self.0.result.get().is_some()
+    }
+}
+
+impl std::fmt::Debug for VerificationPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerificationPending")
+    }
+}
+
+impl std::fmt::Display for VerificationPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Switch is checking its Claude Code. Try again when the check finishes.")
+    }
+}
+
+impl std::error::Error for VerificationPending {}
+
+pub(crate) fn verification_pending(error: &io::Error) -> Option<VerificationPending> {
+    error.get_ref()?.downcast_ref::<VerificationPending>().cloned()
+}
 
 #[derive(PartialEq, Eq)]
 struct ProbeStamp {
@@ -324,6 +349,13 @@ pub fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Re
     let (stamp, probe, _) = probe_for(program)?;
     probe.run(&stamp, limit);
     require_version(probe.result.get().expect("completed probe"), expected)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn hold_version_probe_for_test(program: &Path) -> impl FnOnce() + use<> {
+    let (stamp, probe, new) = probe_for(program).unwrap();
+    assert!(new);
+    move || probe.run(&stamp, lookup::VERSION_LIMIT)
 }
 
 pub fn platform() -> Option<&'static str> {

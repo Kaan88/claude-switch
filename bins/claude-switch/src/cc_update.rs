@@ -245,6 +245,8 @@ pub struct CcUpdate {
     /// The missing program that may be put back (the notice's button), and the put-back running.
     missing: Option<lookup::Missing>,
     putting_back: Option<PutBack>,
+    /// Housekeeping deferred until this startup's install has finished.
+    release_cleanup: Option<own::Own>,
     /// The start-up update off: the lookup that only reads, holding nothing back.
     kept: Option<Job<lookup::Answer>>,
     /// This start's check is of Switch's own copy (`own`), not of the system's Claude Code.
@@ -374,9 +376,11 @@ impl AppState {
             return;
         }
         let Some(seams) = self.cc_seams() else { return };
+        self.cc_update.release_cleanup = self.source.roots().map(own::Own::at);
         self.cc_update.own = seams.own.is_some();
         if self.cc_update.own && own::platform().is_none() {
             self.cc_update.outcome = Some(own::UNSUPPORTED.into());
+            self.cc_clean_releases();
             return;
         }
         let private = seams.own.as_ref().map(|own| own.target.snapshot().map_err(|e| e.to_string()));
@@ -405,14 +409,9 @@ impl AppState {
         let wake = self.wake_fn();
         self.cc_update.attempt =
             Some(Attempt { prefs: self.config.updates.clone(), seams, private, permit: Arc::new(Mutex::new(true)) });
-        let cleanup = self.source.roots().map(own::Own::at);
-        let job = Job::start(wake, move |_, progress| {
-            if let Some(target) = cleanup {
-                target.cleanup_at_start();
-            }
-            lookup::run(&ask, || progress.report(1, 1))
-        });
+        let job = Job::start(wake, move |_, progress| lookup::run(&ask, || progress.report(1, 1)));
         if !install {
+            self.cc_clean_releases();
             // Read only, nothing held: the tabs open on the installed version at once.
             match job {
                 Ok(job) => self.cc_update.kept = Some(job),
@@ -422,7 +421,18 @@ impl AppState {
         }
         match job {
             Ok(job) => self.cc_update.phase = Phase::Looking { job, started: now, listed: false, guard, cancel },
-            Err(e) => self.cc_told(format!("the lookup could not start ({e})")),
+            Err(e) => {
+                self.cc_clean_releases();
+                self.cc_told(format!("the lookup could not start ({e})"));
+            }
+        }
+    }
+
+    fn cc_clean_releases(&mut self) {
+        if let Some(target) = self.cc_update.release_cleanup.take() {
+            let _ = std::thread::Builder::new()
+                .name("claude-release-cleanup".into())
+                .spawn(move || target.cleanup_at_start());
         }
     }
 
@@ -560,8 +570,10 @@ impl AppState {
     /// once what was over the window has closed (a dialog closes only on such an event, so
     /// nothing polls for it). Nothing but a flag is looked at when none waits.
     pub(crate) fn cc_after_event(&mut self, now: Instant) -> bool {
+        // A version probe can finish while Settings or another dialog is open.
+        let restored = self.continue_restore_after_version_probe(now);
         // The welcome of a first start comes before a New session asked for meanwhile.
-        self.welcome_on_first_start() || (self.cc_update.new_session_after && self.cc_after_check(now))
+        restored | (self.welcome_on_first_start() || (self.cc_update.new_session_after && self.cc_after_check(now)))
     }
 
     fn cc_bar_seconds(&self, now: Instant) -> Option<u64> {
@@ -1023,6 +1035,7 @@ impl AppState {
     /// The check has ended: the tabs open (by themselves, or as Reopen asked meanwhile), then a
     /// New session asked meanwhile opens over them.
     pub(crate) fn cc_release(&mut self, now: Instant) {
+        self.cc_clean_releases();
         if self.cc_update.kept.is_none() {
             self.cc_update.attempt = None;
         }

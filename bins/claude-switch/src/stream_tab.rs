@@ -984,7 +984,7 @@ impl AppState {
                 self.show_closed_request(id);
                 true
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if crate::cc_update::own::verification_pending(&e).is_some() => {
                 if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
                     waiting.checking = true;
                 }
@@ -1055,7 +1055,7 @@ impl AppState {
         let active = self.tabs.active;
         // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
         // answered no to the trust question or the start failed: then Send asks again.
-        let mut redraw = false;
+        let mut redraw = self.continue_restore_after_version_probe(now);
         let checking: Vec<_> = self
             .tabs
             .list
@@ -1172,7 +1172,7 @@ impl AppState {
     }
 
     /// The wake a stream tab's reader thread sends (once per batch of lines, until they are read).
-    fn stream_wake(&self) -> impl Fn() + Send + Sync + 'static {
+    pub(crate) fn stream_wake(&self) -> impl Fn() + Send + Sync + 'static {
         let proxy = self.proxy.clone();
         move || {
             if let Some(p) = &proxy
