@@ -206,7 +206,7 @@ fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
     app.scanned = true;
     crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
     app.begin_tab_restore(Instant::now());
-    assert!(app.restore.started && app.restore.probe_retry.is_some());
+    assert!(app.restore.started && app.restore.pause.is_some());
     assert_eq!(app.restore.pending.len(), 1);
     assert!(app.restore.failures.is_empty());
     assert!(app.tabs.shown().is_none());
@@ -1739,6 +1739,64 @@ fn files_left_aside_are_offered_while_the_saved_tabs_cannot_be_read_and_once_eac
     app.autosave_tick(now);
     assert!(!left.exists());
     assert_eq!(saved(&file).len(), 3);
+}
+
+#[test]
+fn a_reread_requires_a_new_restore_warning_if_the_approved_session_or_account_changes() {
+    use super::super::RestorePause;
+    use crate::dialogs::{Dialog, Pending};
+    use mdshared_app::job::Job;
+
+    for (id, account, owner) in [(B, "work", "main"), (A, "main", "work")] {
+        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-restore-approval-reread");
+        let approved = Entry { account: "work".into(), ..row(A) };
+        let left = file.with_file_name("terminal-tabs-window-7-1.json");
+        std::fs::write(&left, encode([approved.clone()])).unwrap();
+        std::fs::write(left.with_extension("json.lock"), "").unwrap();
+        std::fs::create_dir(&file).unwrap();
+        app.load_tab_restore();
+        assert!(app.autosave.unread);
+        assert_eq!(app.restore.pending.front(), Some(&approved));
+
+        // The orphan was approved and its launch paused. Recover the main file while it waits.
+        app.restore.started = true;
+        app.restore.approved.insert(approved.target());
+        let (finish, settling) = std::sync::mpsc::channel();
+        app.restore.pause = Some(RestorePause::Records(
+            Job::start(
+                || {},
+                move |_, _| {
+                    settling.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+            )
+            .unwrap(),
+        ));
+        std::fs::remove_dir(&file).unwrap();
+        let replacement = Entry { account: account.into(), ..row(id) };
+        std::fs::write(&file, encode([replacement.clone()])).unwrap();
+        let now = Instant::now();
+        app.autosave_reread(now, true);
+        assert_eq!(app.restore.pending.front(), Some(&replacement));
+
+        // Use the demo launch path so the only possible result before confirmation is a warning.
+        app.source = Source::Demo;
+        let mut scan = crate::demo::scan(&app.config);
+        scan.sessions[0].id = id.into();
+        scan.sessions[0].desktop_account = Some(owner.into());
+        app.apply_scan(scan);
+        finish.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !app.continue_paused_restore(now) {
+            assert!(Instant::now() < until, "the restore never resumed");
+            std::thread::yield_now();
+        }
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.restore.waiting, Some(replacement));
+        let Some(Dialog::Confirm { title, then: Pending::RestoreTab, .. }) = app.dialog else {
+            panic!("the replacement row needs its own account confirmation");
+        };
+        assert_eq!(title, format!("Open as {}?", if account == "work" { "Work" } else { "Main" }));
+    }
 }
 
 #[test]

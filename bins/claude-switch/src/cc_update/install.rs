@@ -119,13 +119,7 @@ fn run_own(plan: &Plan, own: &OwnPlan, cancel: &Cancel, progress: &Progress, sha
             return Err("the update was cancelled".into());
         }
         shared.writing.store(true, Ordering::Relaxed);
-        own.target.publish(&own.before, own.good_current, stage, &plan.version)?;
-        drop(permission);
-        #[cfg(not(test))]
-        own.target.cleanup(processes(PROGRAM));
-        #[cfg(test)]
-        own.target.cleanup(Some(Vec::new()));
-        Ok(())
+        own.target.publish(&own.before, own.good_current, stage, &plan.version)
     };
     let busy = (plan.running)();
     if !busy.is_empty() {

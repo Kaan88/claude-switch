@@ -1451,7 +1451,6 @@ fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_cop
     let mut app = own_window(&dir, "2.1.341", Arc::new(fake_release));
     until_released(&mut app);
     assert!(second.is_file());
-    assert!(!first.exists());
     assert_eq!(std::fs::read(&system).unwrap(), system_bytes);
     assert!(calls(&system_dir).is_empty());
 }

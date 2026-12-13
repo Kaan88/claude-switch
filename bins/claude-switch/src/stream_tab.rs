@@ -1055,7 +1055,7 @@ impl AppState {
         let active = self.tabs.active;
         // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
         // answered no to the trust question or the start failed: then Send asks again.
-        let mut redraw = self.continue_restore_after_version_probe(now);
+        let mut redraw = self.continue_paused_restore(now);
         let checking: Vec<_> = self
             .tabs
             .list

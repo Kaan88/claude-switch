@@ -571,7 +571,7 @@ impl AppState {
     /// nothing polls for it). Nothing but a flag is looked at when none waits.
     pub(crate) fn cc_after_event(&mut self, now: Instant) -> bool {
         // A version probe can finish while Settings or another dialog is open.
-        let restored = self.continue_restore_after_version_probe(now);
+        let restored = self.continue_paused_restore(now);
         // The welcome of a first start comes before a New session asked for meanwhile.
         restored | (self.welcome_on_first_start() || (self.cc_update.new_session_after && self.cc_after_check(now)))
     }
