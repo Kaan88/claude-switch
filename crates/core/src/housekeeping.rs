@@ -274,7 +274,51 @@ pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<Stri
 /// Tracks the inputs read by cleanup, so the writer can reject an out-of-date scan without
 /// repeating discovery on the shared queue.
 #[derive(Default)]
-pub struct PresenceInputs(BTreeMap<PathBuf, Option<(std::time::SystemTime, u64)>>);
+pub struct PresenceInputs {
+    stamps: BTreeMap<PathBuf, Option<(std::time::SystemTime, u64)>>,
+    #[cfg(windows)]
+    directories: Vec<(PathBuf, DirectoryChanges)>,
+}
+
+// Some Windows filesystems return an unchanged directory mtime after a new entry appears.
+// Keep the notification armed from before enumeration through the commit check.
+#[cfg(windows)]
+struct DirectoryChanges(usize);
+
+#[cfg(windows)]
+impl DirectoryChanges {
+    fn watch(path: &Path) -> io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FindFirstChangeNotificationW,
+        };
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the path is NUL-terminated and the returned notification is owned by Self.
+        let handle = unsafe {
+            FindFirstChangeNotificationW(name.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME)
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle as usize))
+    }
+
+    fn unchanged(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: self owns the notification and a zero timeout only polls it.
+        (unsafe { WaitForSingleObject(self.0 as _, 0) }) == WAIT_TIMEOUT
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DirectoryChanges {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner of the notification handle.
+        unsafe { windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0 as _) };
+    }
+}
 
 fn input_stamp(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
     match std::fs::symlink_metadata(path) {
@@ -286,14 +330,24 @@ fn input_stamp(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> 
 
 impl PresenceInputs {
     pub fn watch(&mut self, path: &Path) -> io::Result<()> {
-        if !self.0.contains_key(path) {
-            self.0.insert(path.to_owned(), input_stamp(path)?);
+        if !self.stamps.contains_key(path) {
+            #[cfg(windows)]
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
+                self.directories.push((path.to_owned(), DirectoryChanges::watch(path)?));
+            }
+            self.stamps.insert(path.to_owned(), input_stamp(path)?);
         }
         Ok(())
     }
 
     pub fn verify(&self) -> Result<(), String> {
-        for (path, before) in &self.0 {
+        #[cfg(windows)]
+        for (path, watch) in &self.directories {
+            if !watch.unchanged() {
+                return Err(format!("{} changed during discovery. Look again before removing marks.", path.display()));
+            }
+        }
+        for (path, before) in &self.stamps {
             if !input_stamp(path).is_ok_and(|now| &now == before) {
                 return Err(format!("{} changed during discovery. Look again before removing marks.", path.display()));
             }

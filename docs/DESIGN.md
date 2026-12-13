@@ -4154,7 +4154,9 @@ The Housekeeping worker checks transcripts and running sessions, including retai
 linked projects and saved Import sessions sources. An incomplete check keeps the selection.
 The shared writer locks and reads the current marks document, checks for changes to the scanned
 inputs and recorded transcript paths, and removes only exact entries that still match the
-selection. Pending window edits stay in memory. The result counts entries removed from disk.
+selection. On Windows, directory change notifications detect new or moved files even when a
+directory timestamp is unchanged. Pending window edits stay in memory. The result counts entries
+removed from disk.
 **Look again** reads everything afresh.
 
 ## Background notices and notification area
