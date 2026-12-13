@@ -1203,7 +1203,7 @@ impl Worker {
             };
             // A task whose `run` call is not in this transcript (carried from the session left,
             // or known only from a `result` call) takes the call kept for its job.
-            crate::worker_calls::fill(&mut tasks);
+            crate::worker_calls::fill(&mut tasks, self.session.as_deref());
             // A task without its own start ends by time: look again then.
             let task_expiry = tasks.iter().filter_map(|t| t.expires_ms).min();
             self.monitor_expiry = self.monitor_expiry.into_iter().chain(task_expiry).min();

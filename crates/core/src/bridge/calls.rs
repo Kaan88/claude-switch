@@ -1,9 +1,11 @@
-//! What each worker job's `run` call named (its worker, label, effort and folder), kept per job id
-//! in Switch's own `worker-calls.json`. Only the `run` call's input says these, and a session that
-//! follows a handover holds no `run` call: it knows the job from the session it left, or only from
-//! a later `result` call. The left transcript may be gone by then (the original of a handover goes
-//! to the Recycle Bin), so the call is written down the first time a transcript shows it, and read
-//! back by job id. A missing or unreadable file is an empty store: it is only a cache.
+//! What each worker job's `run` call named (its worker, label, effort and folder), kept per
+//! session and job id in Switch's own `worker-calls.json`. Only the `run` call's input says these,
+//! and a session that follows a handover holds no `run` call: it knows the job from the session it
+//! left, or only from a later `result` call. The left transcript may be gone by then (the original
+//! of a handover goes to the Recycle Bin), so the call is written down the first time a transcript
+//! shows it, and read back only for that session and the sessions that follow it by handover
+//! (`marks.json`), never for an unrelated session that happens to mention the same job id. A
+//! missing or unreadable file is an empty store: it is only a cache.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,16 +15,24 @@ use serde_json::{Value, json};
 
 use super::{MAX_PATH, WorkerCall, plain};
 use crate::Roots;
+use crate::marks::Marks;
 use crate::util::str_field;
 
-/// The jobs kept: the newest by when their call was first seen. A job runs a few hours at most, so
-/// this is many days of work.
+/// The entries kept: the newest by when each call was first seen. A job runs a few hours at most,
+/// so this is many days of work.
 pub const KEPT: usize = 500;
 
-/// The calls by job id, with when each was first seen (ms since 1970).
+/// How many handover hops are followed when matching a session to an earlier session's job.
+const FOLLOWS: usize = 16;
+
+/// The calls by `(session_id_lowercase, job_id)`, with when each was first seen (ms since 1970).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Calls {
-    calls: BTreeMap<String, (u64, Arc<WorkerCall>)>,
+    calls: BTreeMap<(String, String), (u64, Arc<WorkerCall>)>,
+}
+
+fn session_id(s: &str) -> Option<String> {
+    crate::launch::validate_session_id(s).ok().map(|_| s.to_ascii_lowercase())
 }
 
 impl Calls {
@@ -33,75 +43,114 @@ impl Calls {
     pub fn load(path: &Path) -> Self {
         let Ok(bytes) = crate::read_bounded(path, crate::APP_FILE_LIMIT) else { return Self::default() };
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return Self::default() };
-        if v["version"].as_u64() != Some(1) {
+        if v["version"].as_u64() != Some(2) {
             return Self::default();
         }
         let mut calls = Self::default();
-        for (job, c) in v["jobs"].as_object().into_iter().flatten() {
-            if super::job_id(&format!("{job}.json")).is_none() {
-                continue;
+        for (session, jobs) in v["sessions"].as_object().into_iter().flatten() {
+            let Some(session) = session_id(session) else { continue };
+            for (job, c) in jobs.as_object().into_iter().flatten() {
+                if super::job_id(&format!("{job}.json")).is_none() {
+                    continue;
+                }
+                let field = |key, max| str_field(c, key).map(|s| plain(s, max)).filter(|s| !s.is_empty());
+                let call = WorkerCall {
+                    label: field("label", 200),
+                    worker: field("worker", 200),
+                    effort: field("effort", 200),
+                    directory: field("directory", MAX_PATH),
+                };
+                if call == WorkerCall::default() {
+                    continue;
+                }
+                calls.calls.insert((session.clone(), job.clone()), (c["seenMs"].as_u64().unwrap_or(0), Arc::new(call)));
             }
-            let field = |key, max| str_field(c, key).map(|s| plain(s, max)).filter(|s| !s.is_empty());
-            let call = WorkerCall {
-                label: field("label", 200),
-                worker: field("worker", 200),
-                effort: field("effort", 200),
-                directory: field("directory", MAX_PATH),
-            };
-            calls.calls.insert(job.clone(), (c["seenMs"].as_u64().unwrap_or(0), Arc::new(call)));
         }
         calls.trim();
         calls
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), crate::Refusal> {
-        let jobs: serde_json::Map<_, _> = self
-            .calls
-            .iter()
-            .map(|(job, (seen, c))| {
-                let mut entry = json!({ "seenMs": seen });
-                for (key, value) in
-                    [("label", &c.label), ("worker", &c.worker), ("effort", &c.effort), ("directory", &c.directory)]
-                {
-                    if let Some(value) = value {
-                        entry[key] = json!(value);
-                    }
+    /// Saves `self` to `path` under the cross-process lock (`lock_beside`), merging in any entries
+    /// another window wrote before this save.
+    pub fn save(&mut self, path: &Path) -> Result<(), crate::Refusal> {
+        let _lock = crate::util::lock_beside(path)?;
+        self.merge(Self::load(path));
+        self.write_locked(path)
+    }
+
+    /// Merges `additions` (what this window just read) onto what is on disk under the cross-process
+    /// lock (`lock_beside`), writes the combined store, and returns it. Refused while another
+    /// window holds the lock; nothing is written then.
+    pub fn save_additions(path: &Path, additions: &Self) -> Result<Self, crate::Refusal> {
+        let _lock = crate::util::lock_beside(path)?;
+        let mut merged = additions.clone();
+        merged.merge(Self::load(path));
+        merged.write_locked(path)?;
+        Ok(merged)
+    }
+
+    fn write_locked(&self, path: &Path) -> Result<(), crate::Refusal> {
+        let mut sessions = serde_json::Map::new();
+        for ((session, job), (seen, c)) in &self.calls {
+            let mut entry = json!({ "seenMs": seen });
+            for (key, value) in
+                [("label", &c.label), ("worker", &c.worker), ("effort", &c.effort), ("directory", &c.directory)]
+            {
+                if let Some(value) = value {
+                    entry[key] = json!(value);
                 }
-                (job.clone(), entry)
-            })
-            .collect();
-        crate::util::write_private(path, &crate::util::json_bytes(path, &json!({ "version": 1, "jobs": jobs }))?)
+            }
+            let jobs = sessions
+                .entry(session.clone())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .expect("object");
+            jobs.insert(job.clone(), entry);
+        }
+        crate::util::write_private(
+            path,
+            &crate::util::json_bytes(path, &json!({ "version": 2, "sessions": sessions }))?,
+        )
     }
 
-    pub fn get(&self, job: &str) -> Option<Arc<WorkerCall>> {
-        self.calls.get(job).map(|(_, call)| call.clone())
+    pub fn get(&self, session: &str, job: &str) -> Option<Arc<WorkerCall>> {
+        let session = session_id(session)?;
+        self.calls.get(&(session, job.to_owned())).map(|(_, call)| call.clone())
     }
 
-    /// Keeps `call` for `job`, first seen at `now_ms`. True when that changed what is kept: a job
-    /// not kept before, or a call that now says something else (the newest reading wins). An
-    /// empty call is not kept: it would say nothing.
-    pub fn remember(&mut self, job: &str, call: &Arc<WorkerCall>, now_ms: u64) -> bool {
+    /// The call kept for `job` in the first matching session of `sessions` (typically [`lineage`]:
+    /// the pane's own session, then each handover parent in turn).
+    pub fn get_for(&self, sessions: &[String], job: &str) -> Option<Arc<WorkerCall>> {
+        sessions.iter().find_map(|session| self.get(session, job))
+    }
+
+    /// Keeps `call` for `(session, job)`, first seen at `now_ms`. True when that changed what is
+    /// kept: a pair not kept before, or a call that now says something else (the newest reading
+    /// wins). An empty call or an invalid session/job id is not kept.
+    pub fn remember(&mut self, session: &str, job: &str, call: &Arc<WorkerCall>, now_ms: u64) -> bool {
         if **call == WorkerCall::default() || super::job_id(&format!("{job}.json")).is_none() {
             return false;
         }
-        match self.calls.get_mut(job) {
+        let Some(session) = session_id(session) else { return false };
+        let key = (session, job.to_owned());
+        match self.calls.get_mut(&key) {
             Some((_, kept)) if kept == call => false,
             Some((_, kept)) => {
                 *kept = call.clone();
                 true
             }
             None => {
-                self.calls.insert(job.to_owned(), (now_ms, call.clone()));
+                self.calls.insert(key.clone(), (now_ms, call.clone()));
                 self.trim();
-                self.calls.contains_key(job)
+                self.calls.contains_key(&key)
             }
         }
     }
 
     /// Takes in what another window kept that this one has not.
     pub fn merge(&mut self, other: Self) {
-        for (job, entry) in other.calls {
-            self.calls.entry(job).or_insert(entry);
+        for (key, entry) in other.calls {
+            self.calls.entry(key).or_insert(entry);
         }
         self.trim();
     }
@@ -118,12 +167,34 @@ impl Calls {
         if self.calls.len() <= KEPT {
             return;
         }
-        let mut seen: Vec<(u64, String)> = self.calls.iter().map(|(job, (at, _))| (*at, job.clone())).collect();
+        let mut seen: Vec<(u64, (String, String))> =
+            self.calls.iter().map(|(key, (at, _))| (*at, key.clone())).collect();
         seen.sort_unstable();
-        for (_, job) in seen.into_iter().take(self.calls.len() - KEPT) {
-            self.calls.remove(&job);
+        for (_, key) in seen.into_iter().take(self.calls.len() - KEPT) {
+            self.calls.remove(&key);
         }
     }
+}
+
+/// The session and the sessions it follows by handover (`parentSessionId` in `marks`), newest
+/// first, lowercased. Empty when `session` is missing or not a session UUID; capped and cycle-safe.
+pub fn lineage(session: Option<&str>, marks: &Marks) -> Vec<String> {
+    let Some(first) = session else { return Vec::new() };
+    let Some(first_lower) = session_id(first) else { return Vec::new() };
+    let mut ids = vec![first_lower];
+    let mut current = first;
+    while ids.len() <= FOLLOWS {
+        let Some(parent) = marks.parent(current).or_else(|| marks.parent(&current.to_ascii_lowercase())) else {
+            break;
+        };
+        let lower = parent.to_ascii_lowercase();
+        if ids.contains(&lower) {
+            break;
+        }
+        ids.push(lower);
+        current = parent;
+    }
+    ids
 }
 
 /// What the bridge's own state file says of a job (the same as its `list`): its label, worker and
@@ -140,6 +211,11 @@ mod tests {
     use super::*;
     use crate::util::testing::{TempDir, put};
 
+    const S1: &str = "11111111-1111-4111-8111-111111111111";
+    const S2: &str = "22222222-2222-4222-8222-222222222222";
+    const S3: &str = "33333333-3333-4333-8333-333333333333";
+    const S9: &str = "99999999-9999-4999-8999-999999999999";
+
     fn call(worker: &str, effort: Option<&str>) -> Arc<WorkerCall> {
         Arc::new(WorkerCall {
             label: Some("card fixes".into()),
@@ -154,16 +230,65 @@ mod tests {
         let t = TempDir::new("worker-calls");
         let path = t.0.join("worker-calls.json");
         let mut calls = Calls::default();
-        assert!(calls.remember("job_k3x_2-card-fixes", &call("flash", Some("high")), 10));
-        assert!(!calls.remember("job_k3x_2-card-fixes", &call("flash", Some("high")), 20), "the same call again");
-        assert!(calls.remember("job_k3x_2-card-fixes", &call("deep", None), 30), "a newer reading wins");
-        assert!(!calls.remember("not a job", &call("flash", None), 10));
-        assert!(!calls.remember("job_k3x_3", &Arc::new(WorkerCall::default()), 10), "an empty call says nothing");
+        assert!(calls.remember(S1, "job_k3x_2-card-fixes", &call("flash", Some("high")), 10));
+        assert!(!calls.remember(S1, "job_k3x_2-card-fixes", &call("flash", Some("high")), 20), "the same call again");
+        assert!(
+            calls.remember(&S1.to_uppercase(), "job_k3x_2-card-fixes", &call("deep", None), 30),
+            "a newer reading wins"
+        );
+        assert!(!calls.remember("not-a-session", "job_k3x_2-card-fixes", &call("flash", None), 10));
+        assert!(!calls.remember(S1, "not a job", &call("flash", None), 10));
+        assert!(!calls.remember(S1, "job_k3x_3", &Arc::new(WorkerCall::default()), 10), "an empty call says nothing");
         calls.save(&path).unwrap();
         let back = Calls::load(&path);
         assert_eq!(back, calls);
-        assert_eq!(back.get("job_k3x_2-card-fixes"), Some(call("deep", None)));
-        assert_eq!(back.get("job_k3x_4"), None);
+        assert_eq!(back.get(S1, "job_k3x_2-card-fixes"), Some(call("deep", None)));
+        assert_eq!(back.get(S9, "job_k3x_2-card-fixes"), None);
+        assert_eq!(back.get(S1, "job_k3x_4"), None);
+    }
+
+    #[test]
+    fn saved_details_apply_only_to_the_same_session_or_its_handover() {
+        let mut calls = Calls::default();
+        let first = call("deep", Some("high"));
+        let other = call("flash", Some("low"));
+        assert!(calls.remember(S1, "job_ab_1-review", &first, 10));
+
+        let mut marks = Marks::default();
+        assert!(marks.set_parent(S2, S1));
+        assert!(marks.set_parent(S3, S2));
+
+        assert_eq!(calls.get_for(&lineage(Some(S1), &marks), "job_ab_1-review"), Some(first.clone()));
+        assert_eq!(calls.get_for(&lineage(Some(S2), &marks), "job_ab_1-review"), Some(first.clone()));
+        assert_eq!(calls.get_for(&lineage(Some(S3), &marks), "job_ab_1-review"), Some(first.clone()));
+        assert_eq!(
+            calls.get_for(&lineage(Some(S9), &marks), "job_ab_1-review"),
+            None,
+            "unrelated session gets nothing"
+        );
+        assert_eq!(calls.get_for(&lineage(None, &marks), "job_ab_1-review"), None);
+
+        // An unrelated session reusing the same job id keeps its own details without overwriting S1's.
+        assert!(calls.remember(S9, "job_ab_1-review", &other, 20));
+        assert_eq!(calls.get_for(&lineage(Some(S2), &marks), "job_ab_1-review"), Some(first));
+        assert_eq!(calls.get_for(&lineage(Some(S9), &marks), "job_ab_1-review"), Some(other));
+    }
+
+    #[test]
+    fn saving_refuses_while_another_window_holds_the_lock() {
+        let t = TempDir::new("worker-calls-locked");
+        let path = t.0.join("worker-calls.json");
+        let mut calls = Calls::default();
+        calls.remember(S1, "job_a_1", &call("deep", Some("high")), 10);
+
+        let lock = crate::util::lock_beside(&path).unwrap();
+        assert!(calls.save(&path).is_err(), "save must not bypass lock_beside");
+        assert!(Calls::save_additions(&path, &calls).is_err(), "save_additions must not bypass lock_beside");
+        assert!(!path.exists(), "nothing was written while locked");
+        drop(lock);
+
+        calls.save(&path).unwrap();
+        assert_eq!(Calls::load(&path), calls);
     }
 
     #[test]
@@ -173,26 +298,31 @@ mod tests {
         assert!(Calls::load(&path).is_empty(), "no file");
         put(&path, "not json");
         assert!(Calls::load(&path).is_empty());
-        put(&path, r#"{"version":2,"jobs":{"job_a_1":{"worker":"x"}}}"#);
-        assert!(Calls::load(&path).is_empty(), "another version");
-        put(&path, r#"{"version":1,"jobs":{"../x":{"worker":"x"},"job_a_1":{"worker":"x\ny","seenMs":5}}}"#);
+        put(&path, r#"{"version":1,"jobs":{"job_a_1":{"worker":"x"}}}"#);
+        assert!(Calls::load(&path).is_empty(), "older unscoped version is ignored");
+        put(
+            &path,
+            &format!(
+                r#"{{"version":2,"sessions":{{"not-a-uuid":{{"job_a_1":{{"worker":"x"}}}},"{S1}":{{"../x":{{"worker":"x"}},"job_a_1":{{"worker":"x\ny","seenMs":5}},"job_a_2":{{"seenMs":6}}}}}}}}"#
+            ),
+        );
         let calls = Calls::load(&path);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls.get("job_a_1").unwrap().worker.as_deref(), Some("x y"), "one line, as drawn");
+        assert_eq!(calls.get(S1, "job_a_1").unwrap().worker.as_deref(), Some("x y"), "one line, as drawn");
     }
 
     #[test]
     fn the_oldest_go_first_and_a_merge_keeps_both_windows_calls() {
         let mut calls = Calls::default();
         for n in 0..KEPT + 5 {
-            calls.remember(&format!("job_a_{n}"), &call("flash", None), n as u64);
+            calls.remember(S1, &format!("job_a_{n}"), &call("flash", None), n as u64);
         }
         assert_eq!(calls.len(), KEPT);
-        assert!(calls.get("job_a_4").is_none() && calls.get("job_a_5").is_some());
+        assert!(calls.get(S1, "job_a_4").is_none() && calls.get(S1, "job_a_5").is_some());
         let mut other = Calls::default();
-        other.remember("job_b_1", &call("deep", None), u64::MAX);
+        other.remember(S2, "job_b_1", &call("deep", None), u64::MAX);
         calls.merge(other);
-        assert!(calls.get("job_b_1").is_some());
+        assert!(calls.get(S2, "job_b_1").is_some());
         assert_eq!(calls.len(), KEPT);
     }
 

@@ -154,14 +154,17 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   2026-12-13 on `todo/mcp-worker-handover`): a worker job started before a handover showed in the
   new session's panel without its worker, label and effort, which only the `run` call's input
   names. Now the left transcript's `run` call comes with the carried task (`CarriedMcp::worker_call`,
-  the in-place handover and `/clear`), and every `run` call a pane reads is kept by job id in
-  Switch's own `worker-calls.json` (newest 500; `bridge::calls`, `worker_calls.rs`), so a task known
-  only from a `result` call (the new-tab handover, or after the original went to the Recycle Bin)
-  takes the kept call; a job never read anywhere takes the bridge state file's label, worker and
-  folder (no effort there, so the worker's default shows). Checked: tests for the carry with the
-  left transcript deleted, the store's file, trimming, merge and bad entries, the bridge-file
-  fallback, and the fill across two windows' stores. Not seen in the running app with a real
-  workers job across a live handover in either mode.
+  the in-place handover and `/clear`), and every `run` call a pane reads is kept by session and job
+  id in Switch's own `worker-calls.json` (newest 500, saved under `lock_beside` and reloaded when
+  the file changes or a job is missing; `bridge::calls`, `worker_calls.rs`), so a task known only
+  from a `result` call (the new-tab handover, or after the original went to the Recycle Bin) takes
+  the call kept for its session or handover ancestors (`marks.json`), never an unrelated session's;
+  a job never read anywhere takes the bridge state file's label, worker and folder (no effort there,
+  so the worker's default shows). Checked: tests for the carry with the left transcript deleted, the
+  store's file, lock refusal and retry, reload on file change or missing job, session/handover
+  scoping, trimming, merge and bad entries, the bridge-file fallback, and the fill across two
+  windows' stores. Not seen in the running app with a real workers job across a live handover in
+  either mode.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project

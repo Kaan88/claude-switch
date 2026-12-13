@@ -174,7 +174,7 @@ fn main() {
         }
     };
     if let Source::Real(roots) = &source {
-        worker_calls::init(claude_switch_core::bridge::calls::Calls::path(roots));
+        worker_calls::init(roots.clone());
     }
     // Claim the handover channel before restoring anything: only the window that holds it is the
     // main one. A window started for a handover gives it to the holder instead.
