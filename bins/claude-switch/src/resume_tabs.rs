@@ -87,6 +87,30 @@ struct Entry {
 
 type RestoreTarget = (String, String);
 
+/// The exact resume authorized by Open, a saved row, or a running tab going to sleep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeApproval {
+    pub(crate) session: String,
+    pub(crate) account: String,
+    pub(crate) owner: Option<String>,
+    /// The account login observed when an explicit waiting launch was prepared.
+    pub(crate) login: Option<claude_switch_core::accounts::LiveUuid>,
+    /// The transcript owner for which the user explicitly accepted a fallback.
+    pub(crate) fallback_for: Option<String>,
+}
+
+impl ResumeApproval {
+    pub(crate) fn new(session: &str, account: &str, owner: Option<&str>) -> Self {
+        Self {
+            session: session.into(),
+            account: account.into(),
+            owner: owner.map(str::to_owned),
+            login: None,
+            fallback_for: None,
+        }
+    }
+}
+
 pub(crate) enum RestorePause {
     Version(crate::cc_update::own::VerificationPending),
     Records(Job<()>),
@@ -616,26 +640,109 @@ impl AppState {
     pub fn start_launch(
         &mut self,
         launch: &Launch,
-        note: Option<(&str, &str)>,
+        approval: Option<ResumeApproval>,
         account: Option<&str>,
         in_tab: bool,
     ) -> Result<Started, Refusal> {
-        let session = note.map(|(id, _)| id);
-        if in_tab && let Some(opened) = self.try_open_stream_tab(launch, session, account) {
+        let session = approval.as_ref().map(|approved| approved.session.as_str());
+        if in_tab && let Some(opened) = self.try_open_stream_tab(launch, session, account, approval.as_ref()) {
             return Ok((opened.map(Some), Ok(())));
         }
-        let reservation =
-            note.map(|(id, account)| self.source.reserve_now(&self.config, id, account)).transpose()?.flatten();
+        let reservation = approval
+            .as_ref()
+            .map(|approved| {
+                self.reserve_resume(
+                    &approved.session,
+                    &approved.account,
+                    approved.owner.as_deref(),
+                    Some(approved),
+                    true,
+                )
+            })
+            .transpose()?
+            .flatten();
         let started = if in_tab && !self.source.is_demo() {
             self.open_terminal_tab(launch, session, account).map(Some)
         } else {
             self.source.run(launch).map(|()| None)
         };
+        if let (Ok(Some(id)), Some(approved)) = (&started, approval)
+            && let Some(tab) = self.tabs.get_mut(*id)
+        {
+            tab.expected_owner.clone_from(&approved.owner);
+            tab.resume_approval = Some(approved);
+        }
         if !in_tab && !self.source.is_demo() && started.is_ok() {
             self.restore.external_owners.launched(launch, account, Instant::now());
         }
         let history = reservation.map(|r| r.finish(started.is_ok())).transpose().map(drop);
         Ok((started, history))
+    }
+
+    /// The final gate for a waiting tab in either engine. A trust or version wait never holds this reservation.
+    pub(crate) fn reserve_tab_resume(
+        &self,
+        tab: &crate::tabs::Tab,
+        session: &str,
+        launch_account: Option<&str>,
+        resume: bool,
+    ) -> Result<Option<claude_switch_core::launch::Reservation>, Refusal> {
+        let Some(account) = launch_account
+            .filter(|account| tab.account.as_deref() == Some(*account))
+            .filter(|_| tab.session.as_deref() == Some(session) && tab.resume_id.as_deref() == Some(session))
+        else {
+            return Err(Refusal::Invalid(
+                "The waiting tab no longer matches its launch. Open the session again to confirm.".into(),
+            ));
+        };
+        self.reserve_resume(session, account, tab.expected_owner.as_deref(), tab.resume_approval.as_ref(), resume)
+    }
+
+    fn reserve_resume(
+        &self,
+        session: &str,
+        account: &str,
+        owner: Option<&str>,
+        approval: Option<&ResumeApproval>,
+        resume: bool,
+    ) -> Result<Option<claude_switch_core::launch::Reservation>, Refusal> {
+        let changed =
+            || Refusal::Invalid("The approved session or account changed. Open the session again to confirm.".into());
+        let approved = approval
+            .filter(|a| a.session == session && a.account == account && a.owner.as_deref() == owner)
+            .ok_or_else(changed)?;
+        if let Some(fallback_for) = approved.fallback_for.as_deref()
+            && (self.by_id.get(session).and_then(|&i| self.sessions[i].owner_uuid.as_deref()) != Some(fallback_for)
+                || self.resume_login_uuid(account)?
+                    != claude_switch_core::accounts::LiveUuid::Known(approved.owner.clone()))
+        {
+            return Err(changed());
+        }
+        if owner.is_some() || approved.fallback_for.is_some() {
+            self.source.check_resume_owner(&self.config, account, owner)?;
+        }
+        if let Some(login) = approved.login.as_ref()
+            && (login == &claude_switch_core::accounts::LiveUuid::TooLarge
+                || &self.resume_login_uuid(account)? != login)
+        {
+            return Err(Refusal::Invalid(
+                "The account is no longer signed in with the approved login. Open the session again to confirm.".into(),
+            ));
+        }
+        if resume { self.source.reserve_now(&self.config, session, account) } else { Ok(None) }
+    }
+
+    pub(crate) fn resume_login_uuid(&self, slug: &str) -> Result<claude_switch_core::accounts::LiveUuid, Refusal> {
+        let account = claude_switch_core::account(&self.config, slug)?;
+        let stamp = self.status_stamps.get(slug).copied();
+        let cached = self.statuses.get(slug).and_then(|status| status.account_uuid.as_deref());
+        Ok(self.source.live_account_uuid(account, stamp, cached))
+    }
+
+    pub(crate) fn bind_resume_login(&self, approval: &mut ResumeApproval) {
+        if approval.owner.is_none() && approval.fallback_for.is_none() && approval.login.is_none() {
+            approval.login = self.resume_login_uuid(&approval.account).ok();
+        }
     }
 
     /// Which session each terminal tab's Claude Code runs, from the running records
@@ -1201,7 +1308,14 @@ impl AppState {
         // A paused restore retries here with the saved owner, so the login is read again before launch.
         let result = self
             .prepare_resume_for_owner(session, &item.account, App::Cli, item.expected_owner.as_deref())
-            .and_then(|launch| self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true));
+            .and_then(|launch| {
+                self.start_launch(
+                    &launch,
+                    Some(ResumeApproval::new(&item.id, &item.account, item.expected_owner.as_deref())),
+                    Some(&item.account),
+                    true,
+                )
+            });
         self.streams.restoring = None;
         let id = match result {
             Ok((Ok(id), history)) => {

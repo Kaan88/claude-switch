@@ -255,10 +255,10 @@ impl Source {
         }
     }
 
-    pub fn check_resume_owner(&self, c: &Config, account: &str, expected_owner: &str) -> Result<(), Refusal> {
+    pub fn check_resume_owner(&self, c: &Config, account: &str, expected_owner: Option<&str>) -> Result<(), Refusal> {
         match self {
             Source::Real(roots) => {
-                launch::check_cli_login(roots, claude_switch_core::account(c, account)?, Some(expected_owner))
+                launch::check_cli_login(roots, claude_switch_core::account(c, account)?, expected_owner)
             }
             Source::Demo => Ok(()),
         }

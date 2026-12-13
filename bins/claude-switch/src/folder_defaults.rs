@@ -620,6 +620,7 @@ mod tests {
                 json: false,
                 folder: None,
                 automatic: true,
+                fallback: None,
             },
             true,
         );
@@ -700,7 +701,7 @@ mod tests {
             Some(Dialog::Confirm {
                 title,
                 text,
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: false, folder: None },
+                then: Pending::OpenFallback { id: target, account, app: App::Cli, folder: None, .. },
                 ..
             }) => {
                 assert_eq!((target, account.as_str()), (id, "main"));

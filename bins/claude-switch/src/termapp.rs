@@ -157,6 +157,8 @@ impl AppState {
             l.program =
                 std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
             l.args = vec!["/d".into(), "/c".into(), "exit".into(), "0".into()];
+            #[cfg(all(test, windows))]
+            RESTORE_TEST_CWD.with(|cwd| cwd.replace(l.cwd.clone()));
         }
         if substitute || !crate::cc_update::own::is_own(&l.program) {
             l.program = crate::run::native_program(&l.program)?;
@@ -179,23 +181,33 @@ impl AppState {
         l: &Launch,
         session: &str,
         account: &str,
-    ) -> io::Result<()> {
+    ) -> Result<(), claude_switch_core::Refusal> {
+        use claude_switch_core::Refusal;
         let mut l = l.clone();
         if l.cwd.is_none() {
             // The demo's launches name no folder; the session ran in the tab's.
             l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
         }
-        let (l, pane, managed, hooks) = self.tab_launch(&l, Some(session), Some(account))?;
-        let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
+        let (l, pane, managed, hooks) =
+            self.tab_launch(&l, Some(session), Some(account)).map_err(|e| Refusal::Io(e.to_string()))?;
+        let Some(mut pane) = pane else {
+            return Err(Refusal::Invalid("The session's transcript was not found.".into()));
+        };
         let offset = pane.launch_transcript_offset();
         pane.launched_at(session, offset);
-        let term = Term::spawn(&term::command(&l), self.grid, self.term_wake())?;
+        let Some(tab) = self.tabs.get(id) else { return Ok(()) };
+        let reservation = self.reserve_tab_resume(tab, session, Some(account), true)?;
+        let term = Term::spawn(&term::command(&l), self.grid, self.term_wake());
+        if let Some(reservation) = reservation
+            && let Err(error) = reservation.finish(term.is_ok())
+        {
+            self.error("Could not finish the launch record", error.to_string());
+        }
+        let term = term.map_err(|e| Refusal::Io(e.to_string()))?;
         let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
-        if let Some(old) = &tab.pane {
+        if let Some(old) = &mut tab.pane {
             pane.restore_chat_layout(old.chat.enabled);
-            if let Some(draft) = old.chat.draft() {
-                pane.chat.restore_draft(draft);
-            }
+            pane.chat.take_composer_from(&mut old.chat);
         }
         tab.term = term;
         tab.program_title.clear();
@@ -205,6 +217,9 @@ impl AppState {
         tab.resume_id = Some(session.to_owned());
         tab.attention.clear_transcript();
         tab.pane = Some(pane);
+        if let Some(folders) = tab.open_folders.take() {
+            self.finish_open_folders(account, folders);
+        }
         self.show_closed_request(id);
         Ok(())
     }
@@ -212,7 +227,7 @@ impl AppState {
     /// Opens a tab that runs `l` and shows it.
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         // Settings › Chat on JSON: a Chat-layout session opens as a stream tab (`stream_tab`).
-        if let Some(opened) = self.try_open_stream_tab(l, session, account) {
+        if let Some(opened) = self.try_open_stream_tab(l, session, account, None) {
             return opened;
         }
         self.open_terminal_tab(l, session, account)
@@ -991,6 +1006,7 @@ impl AppState {
 #[cfg(all(test, windows))]
 thread_local! {
     pub(crate) static RESTORE_TEST_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static RESTORE_TEST_CWD: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 mod paint;

@@ -2505,7 +2505,7 @@ fn a_one_off_json_opening_that_cannot_be_one_opens_through_the_terminal_and_says
     app.marks_read_only = true;
     app.streams.json_once = Some(JsonOnce::Asked);
     // `try_open_stream_tab` alone: `open_tab` would go on to start a terminal.
-    assert!(app.try_open_stream_tab(&l, Some(&session), Some("main")).is_none());
+    assert!(app.try_open_stream_tab(&l, Some(&session), Some("main"), None).is_none());
     assert_eq!(app.streams.json_once, Some(JsonOnce::Terminal(MARKS_READ_ONLY)));
 }
 

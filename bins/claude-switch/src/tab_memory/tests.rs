@@ -12,6 +12,7 @@ fn waking_an_owner_selected_tab_refuses_a_changed_login() {
     let scratch = crate::testing::Scratch::created("wake-owner-mismatch");
     let (mut app, login) = crate::testing::owner_session(&scratch, ID);
     let session = app.sessions[app.by_id[ID]].clone();
+    app.win_file.chat_default = true;
     app.config.chat.engine = Some(ChatEngine::Json);
     app.config.chat.trust(&session.cwd);
     app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
@@ -20,6 +21,7 @@ fn waking_an_owner_selected_tab_refuses_a_changed_login() {
     let id = app.open_tab(&launch, Some(ID), Some("work")).unwrap();
     let tab = app.tabs.get_mut(id).unwrap();
     tab.expected_owner = Some("u-work".into());
+    tab.resume_approval = Some(crate::resume_tabs::ResumeApproval::new(ID, "work", Some("u-work")));
     tab.memory.put_asleep_for_move(ID.into(), "work".into());
 
     std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
@@ -68,12 +70,17 @@ fn moving_to_json_retries_automatically_after_the_reservation_cooldown() {
     assert!(app.streams.spawned.is_none());
     assert!(!app.wake_wanted(now), "the ordinary wake backoff still applies");
 
+    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().chat.add_test_picture();
+    assert!(!app.wake_wanted(now + Duration::from_secs(3)), "the launch record is still recent");
+    assert!(app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat.holds_pictures());
+
     let at = claude_switch_core::usage::now_ms().saturating_sub(21_000);
     std::fs::write(history, serde_json::json!({(ID): {"account": "work", "at": at}}).to_string()).unwrap();
-    assert!(app.wake_wanted(now + Duration::from_secs(3)));
+    assert!(app.wake_wanted(now + Duration::from_secs(7)));
     let tab = app.tabs.get(id).unwrap();
     assert!(tab.memory.asleep().is_none() && tab.term.program.is_some());
     assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    assert!(tab.pane.as_ref().unwrap().chat.holds_pictures());
 }
 
 #[test]

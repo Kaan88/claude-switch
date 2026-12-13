@@ -13,7 +13,7 @@
 //! (owner, Q3), because `-p` skips Claude Code's.
 
 use crate::dialogs::{Dialog, Pending};
-use crate::resume_tabs::RestorePause;
+use crate::resume_tabs::{RestorePause, ResumeApproval};
 use crate::state::AppState;
 use crate::tabs::NewTab;
 use crate::term::Term;
@@ -182,12 +182,21 @@ pub struct Waiting {
     pub asked: bool,
     /// The session this tab must reserve at spawn time when resuming.
     resume: Option<String>,
+    account: Option<String>,
     /// Verification or running-record settling is in progress on a worker.
     pause: Option<RestorePause>,
     settled: bool,
-    pub(crate) open_folders: Option<crate::actions::OpenFolders>,
     /// Retry state for a wake whose spawn may still be refused.
     wake: Option<crate::tab_memory::Asleep>,
+    /// The replacement pane is installed only once the new process is running.
+    relaunch: Option<StreamRelaunch>,
+}
+
+struct StreamRelaunch {
+    pane: crate::view::Pane,
+    managed: bool,
+    hooks: bool,
+    offset: u64,
 }
 
 /// After a reset: the new session's transcript must name the old one in `derived-from`.
@@ -337,10 +346,11 @@ impl StreamTab {
                 folder,
                 asked: false,
                 resume: None,
+                account: None,
                 pause: None,
                 settled: false,
-                open_folders: None,
                 wake: None,
+                relaunch: None,
             })),
             derived: None,
             owner_recorded: None,
@@ -612,6 +622,7 @@ impl AppState {
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
+        approval: Option<&ResumeApproval>,
     ) -> Option<io::Result<u64>> {
         let restoring = self.streams.restoring.take();
         let once = restoring.is_none() && self.streams.json_once == Some(JsonOnce::Asked);
@@ -624,7 +635,7 @@ impl AppState {
         if once {
             self.streams.json_once = Some(JsonOnce::Opened);
         }
-        let opened = self.open_stream_tab(l, session, account, restoring.is_some(), once);
+        let opened = self.open_stream_tab(l, session, account, approval, restoring.is_some(), once);
         self.sync_duplicates_dialog();
         Some(opened)
     }
@@ -634,6 +645,7 @@ impl AppState {
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
+        approval: Option<&ResumeApproval>,
         restored: bool,
         once: bool,
     ) -> io::Result<u64> {
@@ -651,8 +663,15 @@ impl AppState {
             session: Some(built.id.clone()),
             account: account.map(str::to_owned),
         };
+        let mut approved =
+            approval.cloned().or_else(|| account.map(|account| ResumeApproval::new(&built.id, account, None)));
+        if let Some(approved) = &mut approved {
+            self.bind_resume_login(approved);
+        }
         let tab_id = self.tabs.open(new, Term::empty(self.grid));
         if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.resume_approval = approved;
+            tab.expected_owner = tab.resume_approval.as_ref().and_then(|a| a.owner.clone());
             tab.cwd = built.cwd.clone();
             tab.folder = built.cwd.clone();
             tab.pane = Some(built.pane);
@@ -691,26 +710,11 @@ impl AppState {
 
     fn relaunch_stream_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
         let mut built = self.build_stream(l, Some(session), Some(account))?;
-        let grid = self.grid;
         let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
-        let mut pane = built.pane;
-        if let Some(old) = &tab.pane {
-            pane.restore_chat_layout(old.chat.enabled);
-            if let Some(draft) = old.chat.draft() {
-                pane.chat.restore_draft(draft);
-            }
-        }
-        tab.term = Term::empty(grid);
-        tab.program_title.clear();
         let (managed, hooks, offset, _) = built.auto;
-        tab.auto = tab.auto.relaunched(managed, hooks);
-        tab.auto.attach(session, || offset, None, false);
-        tab.session = Some(session.to_owned());
-        tab.resume_id = Some(session.to_owned());
-        tab.attention.clear_transcript();
-        tab.pane = Some(pane);
         if let Some(waiting) = built.stream.waiting.as_mut() {
             waiting.wake = tab.memory.take_asleep();
+            waiting.relaunch = Some(StreamRelaunch { pane: built.pane, managed, hooks, offset });
         }
         tab.stream = Some(built.stream);
         self.start_stream_tab(id, Instant::now());
@@ -769,6 +773,7 @@ impl AppState {
         let auto = (managed, hooks, offset, resumed.is_some());
         if let Some(waiting) = tab.waiting.as_mut() {
             waiting.resume = resumed;
+            waiting.account = account.map(str::to_owned);
         }
         Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: stream.cwd.clone(), auto })
     }
@@ -998,37 +1003,27 @@ impl AppState {
                 return false;
             }
         };
-        if let Some(owner) = tab.expected_owner.as_deref()
-            && let Err(refusal) = self.source.check_resume_owner(&self.config, &account, owner)
-        {
-            self.set_waiting_asked(id, None);
-            self.error("Could not start JSON mode", refusal.to_string());
-            return false;
-        }
-        let reservation = waiting
-            .resume
-            .as_deref()
-            .map(|session| self.source.reserve_now(&self.config, session, &account))
-            .transpose();
-        let reservation = match reservation {
-            Ok(reservation) => reservation.flatten(),
-            Err(refusal) => {
-                if matches!(refusal, Refusal::Unverified(_))
-                    && !waiting.settled
-                    && let Some(pause) = self.settle_restore_records()
-                {
-                    self.pause_stream_start(id, pause);
-                } else if let Some(wake) =
-                    self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()?.wake.take())
-                {
-                    self.requeue_stream_wake(id, wake, now, refusal);
-                } else {
-                    self.set_waiting_asked(id, Some(START_FAILED));
-                    self.error("Could not start JSON mode", refusal.to_string());
+        let Some(session) = waiting.resume.as_deref().or(tab.session.as_deref()) else { return false };
+        let reservation =
+            match self.reserve_tab_resume(tab, session, waiting.account.as_deref(), waiting.resume.is_some()) {
+                Ok(reservation) => reservation,
+                Err(refusal) => {
+                    if matches!(refusal, Refusal::Unverified(_))
+                        && !waiting.settled
+                        && let Some(pause) = self.settle_restore_records()
+                    {
+                        self.pause_stream_start(id, pause);
+                    } else if let Some(wake) =
+                        self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()?.wake.take())
+                    {
+                        self.requeue_stream_wake(id, wake, now, refusal);
+                    } else {
+                        self.set_waiting_asked(id, Some(START_FAILED));
+                        self.error("Could not start JSON mode", refusal.to_string());
+                    }
+                    return false;
                 }
-                return false;
-            }
-        };
+            };
         let spawned = self.spawn_stream(spawn);
         if let Some(reservation) = reservation
             && let Err(error) = reservation.finish(spawned.is_ok())
@@ -1036,14 +1031,29 @@ impl AppState {
             self.error("Could not finish the launch record", error.to_string());
         }
         let closed_requests = self.closed_requests();
+        let grid = self.grid;
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         match spawned {
             Ok(link) => {
+                if let Some(StreamRelaunch { mut pane, managed, hooks, offset }) =
+                    tab.stream.as_mut().and_then(|s| s.waiting.as_mut()?.relaunch.take())
+                {
+                    if let Some(old) = &mut tab.pane {
+                        pane.restore_chat_layout(old.chat.enabled);
+                        pane.chat.take_composer_from(&mut old.chat);
+                    }
+                    tab.pane = Some(pane);
+                    tab.term = Term::empty(grid);
+                    tab.program_title.clear();
+                    tab.auto = tab.auto.relaunched(managed, hooks);
+                    if let Some(session) = tab.resume_id.as_deref() {
+                        tab.auto.attach(session, || offset, None, false);
+                    }
+                    tab.attention.clear_transcript();
+                }
                 tab.term.program = Some(link.clone());
                 tab.term.started_ms = claude_switch_core::usage::now_ms() as i64;
-                let mut open_folders = None;
                 if let Some(st) = tab.stream.as_mut() {
-                    open_folders = st.waiting.as_mut().and_then(|w| w.open_folders.take());
                     st.suggestions = suggestions;
                     st.closed_requests = closed_requests;
                     st.begin(link, now);
@@ -1053,7 +1063,7 @@ impl AppState {
                 if let Some(pane) = tab.pane.as_mut() {
                     pane.chat.clear_json_refusal();
                 }
-                if let Some(folders) = open_folders {
+                if let Some(folders) = tab.open_folders.take() {
                     self.finish_open_folders(&account, folders);
                 }
                 self.show_closed_request(id);

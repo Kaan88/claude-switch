@@ -74,6 +74,18 @@ pub enum Pending {
         /// picked folder, `Some(None)` = home folder), discarded if this confirmation is cancelled.
         folder: Option<Option<std::path::PathBuf>>,
     },
+    OpenFallback {
+        id: String,
+        account: String,
+        app: App,
+        folder: Option<Option<std::path::PathBuf>>,
+        owner: String,
+        login: claude_switch_core::accounts::LiveUuid,
+    },
+    ApproveWaitingResume {
+        tab: u64,
+        approval: crate::resume_tabs::ResumeApproval,
+    },
     /// Open a session in JSON mode for this opening, as an account (`AppState::open_json`).
     OpenJson {
         id: String,
@@ -809,6 +821,10 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::Open { id, account, app, automatic, folder }) => {
                 st.resume_deferred_open(now, &id, &account, app, automatic, folder)
             }
+            (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {
+                st.open_fallback(now, &id, &account, app, folder, (owner, login))
+            }
+            (OK, Pending::ApproveWaitingResume { tab, approval }) => st.approve_waiting_resume(now, tab, approval),
             (OK, Pending::OpenJson { id, account }) => st.open_json_now(now, &id, &account),
             (OK, Pending::Copy { id, account, delete, automatic, folder }) => {
                 st.resume_deferred_copy(now, &id, &account, delete, automatic, folder)

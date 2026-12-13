@@ -277,6 +277,10 @@ fn startup_restore_checks_the_saved_owner_again_after_private_version_verificati
 }
 
 fn restore_waiting_json_tab(app: &mut AppState, draft: Option<crate::view::chat::Draft>) -> u64 {
+    restore_json_with_owner(app, draft, Some("u-work"))
+}
+
+fn restore_json_with_owner(app: &mut AppState, draft: Option<crate::view::chat::Draft>, owner: Option<&str>) -> u64 {
     let session = app.sessions[app.by_id[A]].clone();
     app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
     app.config.chat.trust(&session.cwd);
@@ -286,11 +290,136 @@ fn restore_waiting_json_tab(app: &mut AppState, draft: Option<crate::view::chat:
         chat: Some(true),
         draft,
         engine: Some(crate::stream_tab::SavedEngine::Json),
-        expected_owner: Some("u-work".into()),
+        expected_owner: owner.map(str::to_owned),
         ..row(A)
     };
     assert!(app.try_restore(&saved, &session).is_none());
     app.tabs.active.unwrap()
+}
+
+#[test]
+fn plain_open_binds_a_legacy_waiting_tab_before_trust_can_start_it() {
+    use crate::dialogs::{self, Dialog, Pending};
+
+    let scratch = crate::testing::Scratch::created("cs-bind-legacy-waiting-json");
+    let (mut app, login) = crate::testing::owner_session(&scratch, A);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let tab = restore_json_with_owner(&mut app, None, None);
+    app.config.chat.trusted_folders.clear();
+    app.show_sessions();
+    app.select(A);
+    let now = Instant::now();
+    app.command(now, crate::actions::OPEN_LAST, None);
+    assert_eq!(app.tabs.active, Some(tab));
+    assert_eq!(app.tabs.get(tab).unwrap().expected_owner.as_deref(), Some("u-work"));
+    app.drain_stream_tabs(now);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+
+    std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    assert!(app.streams.spawned.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));
+}
+
+#[test]
+fn the_resume_gate_refuses_a_changed_owner_when_shown_focused_or_retried() {
+    for route in ["show", "open", "retry"] {
+        let scratch = crate::testing::Scratch::created("cs-waiting-resume-gate");
+        let (mut app, login) = crate::testing::owner_session(&scratch, A);
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let tab = restore_waiting_json_tab(&mut app, None);
+        app.show_sessions();
+        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+        let now = Instant::now();
+        match route {
+            "show" => app.show_tab(tab),
+            "open" => app.open(now, A, "work".into(), claude_switch_core::App::Cli),
+            _ => assert!(!app.start_stream_tab(tab, now)),
+        }
+        app.drain_stream_tabs(now);
+        assert!(app.streams.spawned.is_none(), "{route}");
+        if route == "open" {
+            assert!(matches!(
+                app.dialog,
+                Some(crate::dialogs::Dialog::Confirm {
+                    then: crate::dialogs::Pending::ApproveWaitingResume { .. },
+                    ..
+                })
+            ));
+        } else {
+            assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"), "{route}");
+        }
+        let history = claude_switch_core::launch::history_file(app.source.roots().unwrap());
+        assert!(!history.exists(), "{route} must not leave a reservation");
+    }
+}
+
+#[test]
+fn plain_open_asks_before_rebinding_a_waiting_tabs_approved_owner() {
+    use crate::dialogs::{self, Dialog, Pending};
+    use crate::resume_tabs::ResumeApproval;
+
+    let scratch = crate::testing::Scratch::created("cs-rebind-waiting-owner");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let tab = restore_json_with_owner(&mut app, None, None);
+    let waiting = app.tabs.get_mut(tab).unwrap();
+    waiting.expected_owner = Some("u-older".into());
+    waiting.resume_approval = Some(ResumeApproval::new(A, "work", Some("u-older")));
+    app.show_sessions();
+    app.select(A);
+    let now = Instant::now();
+    app.command(now, crate::actions::OPEN_LAST, None);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::ApproveWaitingResume { .. }, .. })));
+    assert_ne!(app.tabs.active, Some(tab));
+    assert!(app.streams.spawned.is_none());
+
+    dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    app.drain_stream_tabs(now);
+    assert_eq!(app.tabs.active, Some(tab));
+    assert_eq!(app.tabs.get(tab).unwrap().expected_owner.as_deref(), Some("u-work"));
+    assert!(app.streams.spawned.is_some());
+}
+
+#[test]
+fn an_unverified_owner_cannot_start_a_waiting_fallback_without_its_exact_approval() {
+    use crate::dialogs::{self, Dialog, Pending};
+    use claude_switch_core::{App, accounts};
+
+    let scratch = crate::testing::Scratch::created("cs-waiting-fallback-approval");
+    let (mut app, login) = crate::testing::owner_session(&scratch, A);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let tab = restore_json_with_owner(&mut app, None, None);
+    let cwd = app.sessions[app.by_id[A]].cwd.clone();
+    app.remember_folder_open(&cwd, "work", App::Cli);
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-fallback"}}"#).unwrap();
+    let main = claude_switch_core::account(&app.config, "main").unwrap();
+    let config = accounts::claude_json(app.source.roots().unwrap(), main);
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&main.cli_dir).unwrap();
+    std::fs::write(main.cli_dir.join(".credentials.json"), "").unwrap();
+    std::fs::File::create(config).unwrap().set_len(33 * 1024 * 1024).unwrap();
+    app.show_sessions();
+    app.select(A);
+    let now = Instant::now();
+    app.command(now, crate::actions::OPEN_LAST, None);
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::OpenFallback { .. }, .. })));
+    assert_ne!(app.tabs.active, Some(tab));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    app.show_tab(tab);
+    app.drain_stream_tabs(now);
+    assert!(app.streams.spawned.is_none(), "showing the tab does not grant the cancelled approval");
+
+    app.command(now, crate::actions::OPEN_LAST, None);
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-replacement"}}"#).unwrap();
+    dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    app.drain_stream_tabs(now);
+    assert!(app.streams.spawned.is_none(), "approval cannot carry over to a different login");
+
+    app.command(now, crate::actions::OPEN_LAST, None);
+    dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    app.drain_stream_tabs(now);
+    assert!(app.streams.spawned.is_some());
 }
 
 fn write_running_session(app: &AppState) -> std::path::PathBuf {

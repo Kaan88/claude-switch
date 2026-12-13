@@ -443,6 +443,44 @@ fn a_refused_json_resume_saves_its_chosen_folder_only_after_a_successful_spawn()
 }
 
 #[test]
+#[cfg(windows)]
+fn switching_a_waiting_resume_keeps_the_chosen_folder_and_checks_the_owner() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-waiting-folder-engine-switch");
+    let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+    let old = app.sessions[app.by_id[ID]].cwd.clone();
+    std::fs::remove_dir(&old).unwrap();
+    let chosen = scratch.join("replacement");
+    std::fs::create_dir_all(&chosen).unwrap();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    app.gone_folder_choice = Some((ID.into(), Some(chosen.clone())));
+    let now = Instant::now();
+    app.open_now(now, ID, "work", App::Cli, true, true);
+    let tab = app.tabs.active.unwrap();
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    assert!(app.move_for_layout(tab, false, now));
+    app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(!app.wake_tab(tab, now), "a terminal wake must refuse the changed login too");
+    assert!(app.tabs.get(tab).unwrap().term.pty.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, old);
+
+    std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(tab, now));
+    assert!(app.tabs.get(tab).unwrap().term.pty.is_some());
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()), Some(chosen.clone()));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, chosen);
+}
+
+#[test]
 fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
     let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
@@ -453,6 +491,7 @@ fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening(
         json: false,
         folder: None,
         automatic: false,
+        fallback: None,
     };
     app.opening = Some((intent.clone(), true));
     app.refused_unverified(Refusal::Unverified("The record of running process 7 could not be read.".into()));
@@ -493,6 +532,7 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
         json: false,
         folder: Some(folder),
         automatic: false,
+        fallback: None,
     };
     app.dialog = Some(Dialog::About);
     app.open_settled(Instant::now(), intent.clone());
@@ -516,6 +556,7 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
         json: false,
         folder: None,
         automatic: false,
+        fallback: None,
     });
     assert!(app.release_held_open(Instant::now()));
     assert!(app.held_open.is_empty());

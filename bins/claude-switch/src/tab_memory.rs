@@ -348,6 +348,10 @@ impl AppState {
         }
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return false };
+        if tab.resume_approval.as_ref().is_none_or(|a| a.session != session || a.account != account) {
+            tab.resume_approval =
+                Some(crate::resume_tabs::ResumeApproval::new(&session, &account, tab.expected_owner.as_deref()));
+        }
         let mut asleep = Asleep {
             session,
             account,
@@ -553,7 +557,7 @@ impl AppState {
         asleep.failed = Some(now);
         let since = *asleep.failing_since.get_or_insert(now);
         let asleep = asleep.clone();
-        let expected_owner = tab.expected_owner.clone();
+        let pending_cwd = tab.open_folders.as_ref().and(tab.cwd.clone());
         let refused = |refusal: claude_switch_core::Refusal| match refusal {
             // The ended process may still be on its way out: said only if it lasts.
             claude_switch_core::Refusal::AlreadyRunning(_) if now.saturating_duration_since(since) < STILL_RUNNING => {
@@ -567,16 +571,21 @@ impl AppState {
         let session = self.by_id.get(&asleep.session).and_then(|&i| self.sessions.get(i)).cloned();
         let result = match session {
             None => Err(Some("its session is no longer listed".to_owned())),
-            Some(session) => {
-                let prepared = if asleep.moving {
-                    self.prepare_resume_moved(&session, &asleep.account, expected_owner.as_deref())
+            Some(mut session) => {
+                let prepared = if let Some(folder) = pending_cwd.as_ref().filter(|folder| !folder.is_dir()) {
+                    Err(claude_switch_core::Refusal::Invalid(format!(
+                        "The chosen folder {} is unavailable. Choose a folder before opening again.",
+                        folder.display()
+                    )))
                 } else {
-                    self.prepare_resume_for_owner(
-                        &session,
-                        &asleep.account,
-                        claude_switch_core::App::Cli,
-                        expected_owner.as_deref(),
-                    )
+                    if let Some(folder) = pending_cwd {
+                        session.cwd = folder;
+                    }
+                    if asleep.moving {
+                        self.prepare_resume_moved(&session, &asleep.account, None)
+                    } else {
+                        self.prepare_resume(&session, &asleep.account, claude_switch_core::App::Cli)
+                    }
                 };
                 prepared.map_err(refused).and_then(|mut launch| {
                     launch.args.extend(asleep.carry.iter().cloned());
@@ -589,14 +598,7 @@ impl AppState {
                             Ok(())
                         };
                     }
-                    // As every launch of a session: checked and noted under the launch lock.
-                    let reservation =
-                        self.source.reserve_now(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
-                    let started = self.relaunch_terminal_tab(id, &launch, &asleep.session, &asleep.account);
-                    if let Some(Err(error)) = reservation.map(|r| r.finish(started.is_ok())) {
-                        self.error("Could not finish the launch record", error.to_string());
-                    }
-                    started.map_err(|e| Some(e.to_string()))
+                    self.relaunch_terminal_tab(id, &launch, &asleep.session, &asleep.account).map_err(refused)
                 })
             }
         };
