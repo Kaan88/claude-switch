@@ -153,7 +153,7 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
     let mut st = demo_state();
     let now = Instant::now();
     st.ask_new_session();
-    dialogs::text_input(&mut st, r"C:\made-up\missing");
+    dialogs::text_input(&mut st, &crate::testing::native(r"C:\made-up\missing"));
     dialogs::key(&mut st, now, &KeyName::Enter, Mods::default(), None);
     assert!(picker(&st).error.is_some());
     assert!(st.toasts.is_empty());
@@ -347,7 +347,9 @@ fn typing_narrows_the_list_and_enter_takes_the_first_match() {
 
 #[test]
 fn typing_from_the_list_goes_on_filtering_and_a_typed_path_is_left_for_enter_to_start() {
-    let mut st = state_with(&[r"C:\work\app\sub".to_string(), r"C:\work\app".to_string()]);
+    let app = crate::testing::native(r"C:\work\app");
+    let sub = crate::testing::native(r"C:\work\app\sub");
+    let mut st = state_with(&[sub, app.clone()]);
     dialogs::text_input(&mut st, "ap");
     press(&mut st, KeyName::Down);
     assert_eq!(picker(&st).focus, LIST);
@@ -356,7 +358,7 @@ fn typing_from_the_list_goes_on_filtering_and_a_typed_path_is_left_for_enter_to_
 
     st.dialog = None;
     st.ask_new_session();
-    dialogs::text_input(&mut st, r"C:\work\app");
+    dialogs::text_input(&mut st, &app);
     assert_eq!(listed(&st).len(), 2);
     assert!(highlighted(&st).is_none());
     press(&mut st, KeyName::Enter);
@@ -479,7 +481,7 @@ fn only_a_missing_full_path_under_an_existing_folder_may_be_created() {
 fn start_on_a_missing_folder_in_the_demo_only_says_so() {
     let mut st = state_with(&numbered(3));
     if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
-        picker.field.set_text(r"C:\work\not-there-yet");
+        picker.field.set_text(&crate::testing::native(r"C:\work\not-there-yet"));
     }
     let mut dialog = st.dialog.take();
     if let Some(Dialog::NewSession(picker)) = &mut dialog {
