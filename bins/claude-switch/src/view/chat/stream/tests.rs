@@ -3054,3 +3054,23 @@ fn a_json_tab_says_once_when_its_claude_ai_connectors_are_missing() {
     drain(&mut app);
     assert_eq!(notice(&mut app), Some(CONNECTORS), "the shown notice is worded again");
 }
+
+#[test]
+fn shell_mode_with_a_card_refuses_before_a_json_send() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    fake.take_sent();
+    let tab = tab(&mut app);
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    let paste = "one\ntwo\nthree\nfour";
+    chat.paste_card(paste.into());
+    chat.editor.move_to(0, false);
+    chat.editor.insert("!");
+    assert!(chat.shell_from_text());
+    AppState::chat_send(tab, Instant::now(), false);
+    assert!(fake.take_sent().is_empty());
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, Some(super::super::submission::PASTE_IN_COMMAND));
+    assert_eq!(chat.card_count(), 1);
+    assert_eq!(chat.draft_text(), paste);
+}

@@ -322,6 +322,10 @@ impl AppState {
         if let Some(pane) = tab.pane.as_mut() {
             let chat = &mut pane.chat;
             chat.commands.open = false;
+            if from_editor && chat.pasted() {
+                chat.refused(super::submission::PASTE_IN_COMMAND, None);
+                return true;
+            }
             let line = line.trim_matches(' ');
             if from_editor && !chat.editor_locked() && chat.editor.text != line {
                 chat.recall.end();
@@ -351,6 +355,10 @@ impl AppState {
             && super::submission::effort_step::level_line(line).is_some();
         if from_editor || !panel_choice {
             chat.commands.open = false;
+        }
+        if from_editor && chat.pasted() {
+            chat.refused(super::submission::PASTE_IN_COMMAND, None);
+            return None;
         }
         if from_editor && !chat.editor_locked() && chat.editor.text != line {
             chat.recall.end();
@@ -466,11 +474,36 @@ impl Chat {
             self.retry = None;
             return;
         }
-        let line = commands::fill(&cmd.name, &self.editor.text);
-        let at = line.len();
+        let draft = self.editor.text.as_str();
+        let name_end = draft
+            .strip_prefix('/')
+            .map_or(draft.len(), |name| name.find(char::is_whitespace).map_or(draft.len(), |at| at + 1));
+        let end = self.editor.pastes.first_key_value().map_or(name_end, |(&at, _)| at.min(name_end));
+        let suffix = if end == draft.len() { " " } else { "" };
+        let command = format!("/{}{suffix}", cmd.name);
         self.recall.end();
-        self.editor.set(line);
-        self.editor.move_to(at, false);
+        self.editor.swap(0..end, &command);
+        self.editor.move_to(self.editor.text.len(), false);
         self.commands.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_completion_keeps_the_card_and_its_suffix() {
+        let mut chat = Chat::default();
+        chat.commands.catalog = vec![commands::Command { name: "compact".into(), description: String::new() }];
+        chat.editor.insert("/comp ");
+        let paste = "one\r\ntwo\r\nthree\r\nfour";
+        chat.paste_card(paste.into());
+        chat.editor.insert(" trailing ");
+        chat.fill_suggestion(0);
+        assert_eq!(chat.draft_text(), format!("/compact {paste} trailing "));
+        assert_eq!(chat.card_count(), 1);
+        assert!(chat.undo_or_redo(false));
+        assert_eq!(chat.draft_text(), format!("/comp {paste} trailing "));
     }
 }

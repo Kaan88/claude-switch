@@ -792,6 +792,15 @@ impl AppState {
         allow_clipboard_loss: bool,
         released: Option<Queue>,
     ) {
+        if let Some(chat) = tab.pane.as_mut().map(|pane| &mut pane.chat)
+            && chat.pasted()
+            && (chat.shell_mode || chat.editor.text.trim_start().starts_with(['!', '/']))
+        {
+            if !chat.locked() && chat.shell_from_text() {
+                return chat.refused(super::shell::BANG, None);
+            }
+            return chat.refused(PASTE_IN_COMMAND, None);
+        }
         // `/effort <level>` is never pasted (Send anyway, Send now, a held draft let go): Claude Code
         // would save the level as the account's default. It goes for this session only, as the
         // effort menu's (owner, 2026-12-02).
@@ -865,11 +874,6 @@ impl AppState {
                 chat.refused(REMOVE_ATTACHMENTS, None);
                 return;
             }
-            // A shell command is one line of text: a pasted card would be Claude Code's marker in it.
-            if chat.pasted() {
-                chat.refused(PASTE_IN_COMMAND, None);
-                return;
-            }
             shell_text = format!("!{}", chat.editor.text);
             shell_text.as_str()
         } else {
@@ -886,10 +890,6 @@ impl AppState {
         }
         // A command over several lines takes no attachments: their paths or markers would go in
         // front of the command, and it would no longer be one.
-        if !chat.shell_mode && text.trim_start().starts_with('/') && chat.pasted() {
-            chat.refused(PASTE_IN_COMMAND, None);
-            return;
-        }
         if !chat.shell_mode && slash_with_lines(text) && !chat.chips.is_empty() {
             chat.refused(REMOVE_ATTACHMENTS, None);
             return;

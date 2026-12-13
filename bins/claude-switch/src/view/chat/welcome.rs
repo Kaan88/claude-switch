@@ -160,6 +160,9 @@ impl Chat {
         }
         match start {
             Start::Command(at) => {
+                if self.pasted() {
+                    return self.refused(super::submission::PASTE_IN_COMMAND, None);
+                }
                 let Some(command) = self.commands.catalog.get(at) else { return };
                 let line = format!("/{} ", command.name);
                 self.recall.end();

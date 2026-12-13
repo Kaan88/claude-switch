@@ -28,7 +28,12 @@ pub(super) const MARK_LABEL: &str = "Pasted text";
 /// it are not counted: Claude Code's own measure leaves them out.
 pub(super) fn long(text: &str) -> bool {
     let text = text.trim_matches(['\n', '\r']);
-    text.encode_utf16().count() > MAX_CHARS || text.matches('\n').count() > MAX_BREAKS
+    text.encode_utf16().count() > MAX_CHARS || line_breaks(text) > MAX_BREAKS
+}
+
+/// CRLF counts as one break. Lone CR and LF each count as one as well.
+pub(super) fn line_breaks(text: &str) -> usize {
+    text.match_indices(['\r', '\n']).filter(|&(at, ending)| ending == "\n" || !text[at + 1..].starts_with('\n')).count()
 }
 
 /// A long paste kept as a card.
@@ -46,9 +51,15 @@ pub(super) struct Paste {
 impl Paste {
     pub(super) fn new(text: impl Into<Arc<str>>) -> Self {
         let text: Arc<str> = text.into();
-        let first: String =
-            text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").chars().take(80).collect();
-        let lines = text.lines().count().max(1);
+        let first: String = text
+            .split(['\r', '\n'])
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect();
+        let lines = (line_breaks(&text) + usize::from(!text.ends_with(['\r', '\n']))).max(1);
         let detail = if lines > 1 { format!("{MARK_LABEL} · {lines} lines") } else { MARK_LABEL.to_owned() };
         Paste { text, first, lines, detail }
     }
@@ -253,39 +264,48 @@ impl Chat {
         let Some(session) = session.filter(|_| model.agent.is_none()) else { return };
         let generation = model.chat.generation;
         let mut last = self.paste_terminal_offset.filter(|(g, _)| *g == generation).map(|(_, at)| at);
-        let mut waiting_for_terminal = false;
+        let mut terminal_paired = None;
+        let mut expired_at = None;
         self.pastes_pending.retain(|sent| {
             if sent.generation != generation || sent.session.as_deref().is_some_and(|s| s != session) {
                 return true;
             }
             let terminal = matches!(sent.source, PasteSource::Terminal);
-            if terminal && waiting_for_terminal {
-                return true;
-            }
             let floor = if terminal { sent.floor.max(last.map_or(0, |at| at.saturating_add(1))) } else { sent.floor };
+            // Another terminal send may match the prompt that closed the previous window.
+            let floor = if terminal { floor.max(expired_at.unwrap_or(0)) } else { floor };
             let from = ItemId { offset: floor, block: 0 };
-            let found = model.items.range(from..).find_map(|(id, item)| {
-                let ItemKind::Prompt { text, uuid, pastes, pictures, synthetic: false, .. } = &item.kind else {
-                    return None;
+            for (id, item) in model.items.range(from..) {
+                let ItemKind::Prompt { text, uuid, pastes, pictures, synthetic: false, queued } = &item.kind else {
+                    continue;
                 };
-                if let PasteSource::Json(sent) = &sent.source
-                    && !uuid.as_ref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(sent))
+                if let PasteSource::Json(sent_uuid) = &sent.source
+                    && !uuid.as_ref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(sent_uuid))
                 {
-                    return None;
+                    continue;
                 }
-                pastes::placed(text, pastes, &sent.text, &sent.pastes, pictures.len()).map(|ranges| (id.offset, ranges))
-            });
-            if let Some((offset, ranges)) = found {
-                if terminal {
-                    last = Some(offset);
+                if let Some(ranges) = pastes::placed(text, pastes, &sent.text, &sent.pastes, pictures.len()) {
+                    if terminal {
+                        last = Some(id.offset);
+                        terminal_paired = Some(sent.id);
+                    }
+                    self.pastes_paired.push((id.offset, ranges));
+                    return false;
                 }
-                self.pastes_paired.push((offset, ranges));
-                false
-            } else {
-                waiting_for_terminal |= terminal;
-                true
+                // A terminal send can appear in the running turn’s queue or start the next turn.
+                // Once that turn’s prompt is present, a still-unmatched send has missed its window.
+                if terminal && !queued && expired_at != Some(id.offset) {
+                    expired_at = Some(id.offset);
+                    return false;
+                }
             }
+            true
         });
+        // A newer queued send can be recorded before the next turn starts. Its reservation
+        // closes the window for older terminal sends still waiting for a match.
+        if let Some(paired) = terminal_paired {
+            self.pastes_pending.retain(|sent| !matches!(sent.source, PasteSource::Terminal) || sent.id > paired);
+        }
         self.paste_terminal_offset = last.map(|at| (generation, at));
     }
 

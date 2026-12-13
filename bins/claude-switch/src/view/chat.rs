@@ -621,15 +621,14 @@ impl Chat {
         }
         // Drafts waiting apart stay apart, behind any already waiting.
         self.outbox.restore_unsent(draft.unsent);
-        let (old, new) = (self.editor.text.clone(), draft.text);
-        let text = match (old.is_empty(), new.is_empty()) {
-            (_, true) => old,
-            (true, false) => new,
-            (false, false) => format!("{old}\n\n{new}"),
-        };
-        self.editor.set(text);
         let end = self.editor.text.len();
-        self.editor.move_to(end, false);
+        if draft.text.is_empty() {
+            self.editor.move_to(end, false);
+        } else {
+            self.recall.end();
+            let suffix = if end == 0 { draft.text } else { format!("\n\n{}", draft.text) };
+            self.editor.swap(end..end, &suffix);
+        }
         self.chips.extend(draft.files.into_iter().map(Chip::Path));
         true
     }

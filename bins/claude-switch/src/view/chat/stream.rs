@@ -687,6 +687,9 @@ pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) 
     let Tab { stream, pane, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
     let chat = &mut pane.chat;
+    if from_editor && chat.pasted() {
+        return chat.refused(super::submission::PASTE_IN_COMMAND, None);
+    }
     let name = line.trim_start_matches('/').split_whitespace().next().unwrap_or("");
     let offered = (!st.session.slash_commands.is_empty()).then_some(st.session.slash_commands.as_slice());
     match super::commands::json_command(name, offered) {

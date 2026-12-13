@@ -1887,3 +1887,91 @@ fn identical_terminal_sends_reserve_distinct_offsets_and_cancelled_sends_claim_n
     assert_eq!(chat.take_paired_pastes(), [(160, first()), (140, second())]);
     assert!(chat.pastes_pending.is_empty());
 }
+
+#[test]
+fn appending_a_recovered_draft_preserves_the_live_card_and_its_bytes() {
+    let mut chat = Chat::default();
+    let paste = "  one\r\ntwo\r\nthree\r\nfour\t";
+    chat.paste_card(paste.into());
+    let recovered = "\u{fffc} recovered\r\n";
+    assert!(chat.append_draft(super::Draft { text: recovered.into(), files: vec![], shell: false, unsent: vec![] }));
+    let (_, expected) = chat.send_draft().unwrap();
+    assert_eq!(super::pasted::sent(&expected).unwrap().0, format!("{paste}\n\n{recovered}"));
+    assert_eq!(chat.card_count(), 1);
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.draft_text(), paste);
+}
+
+#[test]
+fn trimming_slash_arguments_refuses_before_rewriting_the_draft() {
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    let paste = "one\ntwo\nthree\nfour";
+    chat.editor.insert("/compact ");
+    chat.paste_card(paste.into());
+    chat.editor.insert(" ");
+    let line = chat.editor.text.clone();
+    assert!(crate::state::AppState::prepare_slash(tab, Instant::now(), &line, true).is_none());
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, Some(super::submission::PASTE_IN_COMMAND));
+    assert_eq!(chat.card_count(), 1);
+    assert_eq!(chat.draft_text(), format!("/compact {paste} "));
+}
+
+#[test]
+fn a_lone_cr_or_mixed_breaks_make_a_card_without_rewriting_the_bytes() {
+    for paste in ["one\rtwo\rthree\rfour", "one\r\ntwo\nthree\rfour"] {
+        let mut chat = Chat::default();
+        chat.paste_from(false, || Some(paste.into()), |_| Ok(None));
+        assert_eq!(chat.cards().next().unwrap().1.summary(), ("one", 4));
+        assert_eq!(chat.draft_text(), paste);
+        assert_eq!(chat.send_draft().unwrap().0, format!("\x1b[200~{paste}\x1b[201~").as_bytes());
+    }
+    assert!(!super::pasted::long("one\r\ntwo\r\nthree"));
+}
+
+#[test]
+fn an_unmatched_terminal_card_expires_and_later_cards_still_pair() {
+    use super::pasted::PasteSource;
+    use crate::view::model::{Model, Source};
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+    for (queued, intervening_prompt) in [(false, false), (true, false), (false, true)] {
+        let mut chat = Chat::default();
+        let mut model = Model::new(Source::File(Default::default()), Default::default(), || {});
+        let note = |chat: &mut Chat, text: &str| {
+            let ranges = std::iter::once(0..text.len()).collect();
+            chat.note_pastes(text.into(), ranges, Some("session"), 0, 50, PasteSource::Terminal);
+        };
+        let put = |model: &mut Model, offset, text: &str, queued| {
+            model.items.insert(
+                ItemId { offset, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Prompt {
+                        text: text.into(),
+                        uuid: None,
+                        pastes: vec![],
+                        pictures: vec![],
+                        synthetic: false,
+                        queued,
+                    },
+                },
+            );
+        };
+        note(&mut chat, "missing");
+        chat.pair_pastes(&model, Some("session"));
+        assert_eq!(chat.pastes_pending.len(), 1);
+        note(&mut chat, "present");
+        if intervening_prompt {
+            put(&mut model, 90, "other", false);
+        }
+        put(&mut model, 100, "present", queued);
+        chat.pair_pastes(&model, Some("session"));
+        assert_eq!(chat.take_paired_pastes(), [(100, std::iter::once(0..7).collect())]);
+        assert!(chat.pastes_pending.is_empty());
+        put(&mut model, 120, "missing", false);
+        chat.pair_pastes(&model, Some("session"));
+        assert!(chat.take_paired_pastes().is_empty());
+    }
+}

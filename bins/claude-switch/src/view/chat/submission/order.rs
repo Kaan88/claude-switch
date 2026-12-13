@@ -197,6 +197,9 @@ impl AppState {
     /// Only user commands enter the queue. A handover or rename keeps its own checks and timing.
     pub(in crate::view::chat) fn submit_user_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if from_editor && chat.pasted() {
+            return chat.refused(super::PASTE_IN_COMMAND, None);
+        }
         if tab.stream.is_none()
             && (chat.outbox.has_pending_send() || chat.effort_step.is_some())
             && (!from_editor || !chat.editor_locked())

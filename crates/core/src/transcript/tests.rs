@@ -1607,3 +1607,34 @@ fn a_tail_rewound_to_a_window_skips_the_record_cut_at_its_start() {
         assert_eq!(seen, expected, "from {at}");
     }
 }
+
+#[test]
+fn wrapped_html_and_xml_are_user_prompts_with_exact_paste_ranges() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let html = "  <html>\r\n<body>\r\n</body>\r\n</html>\t";
+    let xml = "<?xml version=\"1.0\"?>\n<root>\n<x/>\n</root>";
+    let wrap = |text| format!("<pasted_content id=\"19\">\n{text}\n</pasted_content id=\"19\">");
+    fs::write(
+        &path,
+        [
+            prompt(&wrap(html)),
+            record(json!({"type":"attachment","attachment":{"type":"queued_command","prompt":wrap(xml),
+            "commandMode":"prompt","origin":{"kind":"human"}}})),
+            prompt("<internal>ignore</internal>"),
+            prompt("<pasted_content_other>ignored</pasted_content_other>"),
+            prompt("<pasted_content id=\"3\">incomplete"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let reader = Reader::open(&path, 4096).unwrap();
+    let prompts: Vec<_> = reader
+        .items()
+        .filter_map(|(_, item)| match &item.kind {
+            ItemKind::Prompt { text, pastes, queued, .. } => Some((text.as_str(), &text[pastes[0].clone()], *queued)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, [(html, html, false), (xml, xml, true)]);
+}

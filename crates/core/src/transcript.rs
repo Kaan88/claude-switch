@@ -1717,16 +1717,18 @@ pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
 
 /// A prompt's text as recorded, when it is one (see `prompt_text`). A long paste is recorded wrapped
 /// as `<pasted_content id="N">\n…\n</pasted_content id="N">` (2.1.332, `recorder compat`'s
-/// `queued-text`); it is judged without the tags, and keeps them for [`prompt_join`], which takes
-/// them out and notes where each paste stands.
+/// `queued-text`); an opening wrapper identifies user text even when its contents start with a tag.
 fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     // What Switch put in front of the message is not the user's text.
     let text = crate::goal::without_over_notice(text);
-    match unwrap_pastes(text) {
-        Cow::Borrowed(text) => prompt_text(text).map(Cow::Borrowed),
-        Cow::Owned(plain) => (plain.trim().is_empty() || prompt_text(&plain).is_some()).then_some(Cow::Borrowed(text)),
+    if text.contains(PASTE_OPEN) {
+        let (plain, ranges) = split_pastes(text);
+        if !ranges.is_empty() && (paste_tag(text.trim_start(), PASTE_OPEN) || prompt_text(&plain).is_some()) {
+            return Some(Cow::Borrowed(text));
+        }
     }
+    prompt_text(text).map(Cow::Borrowed)
 }
 
 /// A prompt's blocks as one text, a line break between them, with the paste tags taken out; and
@@ -1757,17 +1759,24 @@ pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
 const PASTE_OPEN: &str = "<pasted_content";
 const PASTE_CLOSE: &str = "</pasted_content";
 
+fn paste_tag(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('>') || tail.starts_with(char::is_whitespace))
+}
+
 /// [`unwrap_pastes`], with where each paste's text stands in the result (byte ranges, in order).
 /// The line break Claude Code writes inside each tag goes with the tags.
 pub(crate) fn split_pastes(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let mut out = String::with_capacity(text.len());
     let mut ranges = Vec::new();
     let mut rest = text;
-    while let Some(at) = rest.find(PASTE_OPEN) {
+    while let Some((at, _)) = rest.match_indices(PASTE_OPEN).find(|&(at, _)| paste_tag(&rest[at..], PASTE_OPEN)) {
         let after = &rest[at..];
         let Some(open_end) = after.find('>') else { break };
         let inner = &after[open_end + 1..];
-        let Some(close) = inner.find(PASTE_CLOSE) else { break };
+        let Some((close, _)) = inner.match_indices(PASTE_CLOSE).find(|&(at, _)| paste_tag(&inner[at..], PASTE_CLOSE))
+        else {
+            break;
+        };
         let Some(close_end) = inner[close..].find('>') else { break };
         out.push_str(&rest[..at]);
         let body = inner[..close].strip_prefix('\n').unwrap_or(&inner[..close]);
