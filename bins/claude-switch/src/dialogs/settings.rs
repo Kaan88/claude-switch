@@ -1162,6 +1162,7 @@ mod tests {
                 cc_updates::SET_APP_AT_START,
                 cc_updates::CHECK_APP,
                 cc_updates::SET_AT_START,
+                cc_updates::SET_OWN_COPY,
                 cc_updates::FOUND,
                 cc_updates::SET_BASE,
                 cc_updates::SAVE_BASE,

@@ -170,7 +170,12 @@ fn command(launch: &Launch, path: &OsString, pathext: &OsString) -> io::Result<C
     Ok(command_for(launch, &native_on_path(&launch.program, path)?))
 }
 
+/// The program to start for `program`: Claude Code uses Switch's own checked copy
+/// when that is selected (`cc_update::own`); anything else is looked up on the PATH.
 pub fn native_program(program: &Path) -> io::Result<PathBuf> {
+    if let Some(own) = crate::cc_update::own::program_for(program) {
+        return own;
+    }
     native_on_path(program, &std::env::var_os("PATH").unwrap_or_default())
 }
 
@@ -320,6 +325,10 @@ pub fn command_for(launch: &Launch, program: &Path) -> Command {
     }
     for (k, v) in &launch.env {
         cmd.env(k, v);
+    }
+    if crate::cc_update::own::is_own(program) {
+        let (name, value) = crate::cc_update::own::NO_SELF_UPDATE;
+        cmd.env(name, value);
     }
     cmd
 }

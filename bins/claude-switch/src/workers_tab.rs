@@ -553,7 +553,7 @@ pub(crate) fn pieces(roots: &claude_switch_core::Roots) -> claude_switch_core::h
         claude_switch_core::helpers::count_workers(&file.unwrap_or_default());
     claude_switch_core::helpers::Pieces {
         workers: roots.primary_cli_dir().join("mcp-servers").join("workers").is_dir(),
-        node: crate::compact_runner::native_program("node").is_some(),
+        node: crate::compact_runner::on_path("node").is_some(),
         codex: std::env::var_os("PATH").is_some_and(|path| {
             std::env::split_paths(&path)
                 .any(|dir| ["codex.exe", "codex.cmd", "codex"].iter().any(|n| dir.join(n).is_file()))

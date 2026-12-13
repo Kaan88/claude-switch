@@ -7,3 +7,5 @@ tools/fixtures/** -text
 crates/core/src/bridge/fixtures/** -text
 crates/core/src/transcript/fixtures/** -text
 crates/stream/fixtures/** -text
+# Anthropic's signature covers the manifest's exact bytes.
+bins/claude-switch/src/cc_update/fixtures/** -text

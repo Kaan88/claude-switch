@@ -106,9 +106,15 @@ pub fn extras(found: Option<&Found>) -> Vec<Extra> {
 
 /// What is installed, looked for on a worker thread (`PATH` walks, the plugin's discovery and the
 /// desktop app's signature check).
-fn detect(roots: &claude_switch_core::Roots, account: Option<PathBuf>) -> Found {
+fn detect(roots: &claude_switch_core::Roots, account: Option<PathBuf>, worker: bool) -> Found {
     let native = roots.home.join(".local").join("bin").join(CLAUDE_PROGRAM);
-    let claude = crate::compact_runner::native_program("claude").or_else(|| native.is_file().then_some(native));
+    let name = std::path::Path::new("claude");
+    let private =
+        if worker { crate::cc_update::own::program_for_worker(name) } else { crate::cc_update::own::program_for(name) };
+    let claude = match private {
+        Some(result) => result.ok(),
+        None => crate::compact_runner::on_path("claude").or_else(|| native.is_file().then_some(native)),
+    };
     let primary = roots.primary_cli_dir();
     Found {
         claude,
@@ -147,9 +153,9 @@ impl Welcome {
             return Welcome { step: 1, found: Some(found), job: None };
         };
         let account = st.config.accounts.iter().find(|a| a.slug == st.config.current).map(|a| a.cli_dir.clone());
-        let job = mdshared_app::job::Job::start(st.wake_fn(), move |_, _| detect(&roots, account)).ok();
+        let job = mdshared_app::job::Job::start(st.wake_fn(), move |_, _| detect(&roots, account, true)).ok();
         // A worker that could not start: look here once rather than never.
-        let found = job.is_none().then(|| detect(st.source.roots().expect("real source"), None));
+        let found = job.is_none().then(|| detect(st.source.roots().expect("real source"), None, false));
         Welcome { step: 1, found, job }
     }
 
@@ -209,13 +215,18 @@ impl Welcome {
             let claude = match self.found.as_ref().map(|f| &f.claude) {
                 None => "Looking…".to_owned(),
                 Some(Some(path)) => format!("Found: {}", path.display()),
+                Some(None) if config.updates.own_copy && crate::cc_update::own::platform().is_none() => {
+                    crate::cc_update::own::UNSUPPORTED.into()
+                }
+                Some(None) if config.updates.own_copy => crate::cc_update::own::REINSTALL.into(),
                 Some(None) => format!(
                     "Not found. Switch opens your sessions in it. {}, run: {}",
                     if cfg!(windows) { "In PowerShell" } else { "In a terminal" },
                     crate::cc_update::INSTALL_LINE
                 ),
             };
-            let copy = (claude_found == Some(false)).then_some(("Copy the install line", COPY_INSTALL));
+            let copy = (claude_found == Some(false) && !config.updates.own_copy)
+                .then_some(("Copy the install line", COPY_INSTALL));
             // A path has no spaces to break at.
             row(p, d, claude_found, "Claude Code CLI", &claude, copy, Wrap::Anywhere);
             let names: Vec<String> = config

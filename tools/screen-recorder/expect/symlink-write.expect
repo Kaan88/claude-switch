@@ -1,15 +1,16 @@
 # What Chat reads from scripts/symlink-write.txt. The keys are explained in the README and in
 # bins/claude-switch/src/view/chat/question/screens/compat.rs.
 # The prompt names the file by its path from the work folder and warns where it really goes; the
-# card shows it whole, the warning marked.
+# card shows it whole, the warning marked. Where the warning wraps depends on the path's length
+# ("via a | symlink" or "via | a symlink"), so the expectation allows a wrap on either side of "a".
 [write]
 kind = permission
 title = Do you want to create note.md?
 choices = Yes*| No
 highlight = Yes
 attention = yes
-request = Create file | linked*note.md | This will modify *via a symlink*| 1 1*
-warning = This will modify *note.md*via a symlink
+request = Create file | linked*note.md | This will modify *via* a *symlink*| 1 1*
+warning = This will modify *note.md*via* a *symlink
 
 # Shorter than the prompt: its top is off the screen, so the card cannot show it whole.
 [short]
@@ -23,7 +24,7 @@ warning = -
 [regrown]
 kind = permission
 title = Do you want to create note.md?
-warning = This will modify *note.md*via a symlink
+warning = This will modify *note.md*via* a *symlink
 
 [declined]
 kind = idle
