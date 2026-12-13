@@ -167,7 +167,7 @@ fn open_link(url: &str, saved: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn open_link(_: &str, _: &Path, _: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>) -> Result<(), String> {
+fn open_link(_: &str, _: &Path) -> Result<(), String> {
     Err("The ChatGPT app link opens on Windows only.".into())
 }
 

@@ -217,7 +217,7 @@ impl AppState {
                 if mdshared_ui::platform::set_clipboard_text(&self.shell_notice.full_text()) {
                     self.toast("Copied".into(), std::time::Instant::now());
                 } else {
-                    self.error("Could not copy", "The clipboard did not take the text.".into());
+                    self.toast("Could not copy: the clipboard did not take the text".into(), std::time::Instant::now());
                 }
             }
             Target::ShellClose => self.shell_notice = Default::default(),
