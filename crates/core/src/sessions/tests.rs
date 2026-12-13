@@ -497,21 +497,17 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
     // is reconstructed and read; assert the exact cut offset inside `accountUuid`.
     let cut = folder.join("cut-owner.jsonl");
     let rec = owner("u-cut-boundary");
-    let uuid_start_in_rec = rec.find("u-cut-boundary").unwrap();
-    let uuid_mid_in_rec = uuid_start_in_rec + 5;
-    let rec_after_cut = rec.len() - uuid_mid_in_rec;
+    let value_start_in_rec = rec.find("u-cut-boundary").unwrap();
+    let rec_after_cut = rec.len() - (value_start_in_rec + 5);
     let shell_len = assistant("").len();
     let pad_len = CHUNK as usize - rec_after_cut - shell_len - 1;
     let tail_pad = assistant(&"z".repeat(pad_len));
     let prefix = format!("{}\n{}\n", user("hi"), assistant(&"y".repeat(2 * CHUNK as usize)));
     let body = format!("{prefix}{rec}\n{tail_pad}\n");
     let cut_offset = body.len() - CHUNK as usize - 1;
-    let uuid_start = prefix.len() + uuid_start_in_rec;
-    let uuid_end = uuid_start + "u-cut-boundary".len();
-    assert!(
-        (uuid_start..uuid_end).contains(&cut_offset),
-        "cut {cut_offset} must land inside accountUuid ({uuid_start}..{uuid_end})"
-    );
+    let value_start = prefix.len() + value_start_in_rec;
+    let value_end = value_start + "u-cut-boundary".len();
+    assert!((value_start..value_end).contains(&cut_offset), "chunk boundary must split the fixture owner value");
     put(&cut, &body);
     assert_eq!(read_transcript(&cut).unwrap().owner_uuid.as_deref(), Some("u-cut-boundary"));
 
