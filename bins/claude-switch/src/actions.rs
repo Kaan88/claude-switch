@@ -2,6 +2,10 @@
 //! warning), new sessions, and the command palette's entries.
 
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 use claude_switch_core::{App, Launch, Place, Refusal};
@@ -34,6 +38,36 @@ pub(crate) struct OpenIntent {
     /// True for an automatic plain Open (owner → folder default), so retries re-resolve live.
     pub(crate) automatic: bool,
     pub(crate) approval: Option<ResumeApproval>,
+}
+
+/// Carries the approved transcript owner to the handoff worker while the index keeps polling.
+#[derive(Clone)]
+pub(crate) struct DesktopApproval {
+    pub(crate) session: String,
+    account: String,
+    owner: Option<String>,
+    changed: Arc<AtomicBool>,
+}
+
+impl DesktopApproval {
+    fn new(approval: ResumeApproval) -> Self {
+        Self {
+            session: approval.session,
+            account: approval.account,
+            owner: approval.transcript_owner,
+            changed: Arc::default(),
+        }
+    }
+
+    pub(crate) fn observe_owner(&self, owner: Option<&str>) {
+        if self.owner.as_deref() != owner {
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
+    fn owner_changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
 }
 
 /// Folder changes to save after a resumed session has a process.
@@ -1118,7 +1152,7 @@ impl AppState {
             return;
         }
         if self.resume_login_uuid(account).as_ref() != Ok(&login)
-            || login == claude_switch_core::accounts::LiveUuid::TooLarge
+            || login == claude_switch_core::accounts::LiveUuid::Unknown
         {
             self.warn(
                 "Confirm the account",
@@ -1456,7 +1490,7 @@ impl AppState {
                     return Err(());
                 }
             };
-            self.start_desktop_handoff(l.clone(), approval.map(|a| (a.session, a.account)), done, stamp);
+            self.start_desktop_handoff(l.clone(), approval.map(DesktopApproval::new), done, stamp);
             self.desktop_folder_open = self
                 .desktop_job
                 .as_ref()
@@ -1515,16 +1549,17 @@ impl AppState {
     fn start_desktop_handoff(
         &mut self,
         launch: Launch,
-        note: Option<(String, String)>,
+        approval: Option<DesktopApproval>,
         done: String,
         stamp: Option<(claude_switch_core::Account, claude_switch_core::accounts::ProfileStamp)>,
     ) {
         let source = self.source.clone();
         let config = self.config.clone();
+        self.desktop_approval = approval.clone();
         match mdshared_app::job::Job::start(self.wake_fn(), move |cancel, _| {
-            let reservation = note
+            let reservation = approval
                 .as_ref()
-                .map(|(id, account)| source.reserve(&config, id, account))
+                .map(|a| source.reserve(&config, &a.session, &a.account))
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .flatten();
@@ -1533,7 +1568,9 @@ impl AppState {
                     .roots()
                     .is_some_and(|roots| claude_switch_core::accounts::profile_stamp(roots, account) != *expected)
             });
-            let result = if changed {
+            let result = if approval.as_ref().is_some_and(DesktopApproval::owner_changed) {
+                Err(std::io::Error::other("The session's owner changed. Open the session again to confirm."))
+            } else if changed {
                 Err(std::io::Error::other("The Claude Code profile changed. Open the session again to confirm."))
             } else if crate::run::needs_terminal(&launch) {
                 crate::run::run_unseen(&launch, || cancel.cancelled())
@@ -1558,7 +1595,10 @@ impl AppState {
             }
         }) {
             Ok(job) => self.desktop_job = Some(job),
-            Err(error) => self.error("Could not start desktop handoff", error.to_string()),
+            Err(error) => {
+                self.desktop_approval = None;
+                self.error("Could not start desktop handoff", error.to_string());
+            }
         }
     }
 
@@ -1566,6 +1606,7 @@ impl AppState {
         if !self.desktop_job.as_ref().is_some_and(|job| !job.running()) {
             return false;
         }
+        self.desktop_approval = None;
         let folder = self.desktop_folder_open.take();
         match self.desktop_job.take().and_then(|job| job.take()) {
             Some(Ok(done)) => {
@@ -1605,56 +1646,67 @@ impl AppState {
     /// in JSON mode" (CLI only): a one-off JSON opening as [`Self::open_json_now`]'s, whatever
     /// Settings › Chat says, and not remembered; the folder default keeps only account and app.
     pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path, json: bool) {
-        let (slug, folder) = (account.to_owned(), cwd.to_owned());
+        let (retry_account, retry_folder) = (account.to_owned(), cwd.to_owned());
         if app == App::Cli
-            && self.defer_for_profiles(Some(account), move |st, now| st.new_session_now(now, app, &slug, &folder, json))
+            && self.defer_for_profiles(Some(account), move |st, now| {
+                st.new_session_now(now, app, &retry_account, &retry_folder, json)
+            })
         {
             return;
         }
-        let json = json && app == App::Cli;
-        match self.source.new_session(&self.config, account, app, cwd) {
-            Ok(mut l) => {
-                if app == App::Cli && !self.cli_in_tabs() && !self.source.is_demo() {
-                    match crate::compact_open::session_id() {
-                        Ok(id) => l.args.extend(["--session-id".into(), id]),
-                        Err(error) => return self.error("Not started", error),
-                    }
-                }
-                let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into());
-                let where_ = crate::folder_defaults::app_label(app);
-                let name = self.account_name(account);
-                let desktop = app == App::Desktop;
-                let done = if desktop {
-                    format!("Opened Desktop as {name}")
-                } else {
-                    format!("Started a new session in {folder} as {name} in {where_}")
-                };
-                // The desktop app asks for its own folder: nothing is remembered for `cwd`.
-                let at = (!desktop).then_some((cwd, app, false));
-                let started = if json {
-                    let refused = self.json_once_refused();
-                    let done = match refused {
-                        None => format!("Started a new session in {folder} as {name} in JSON mode"),
-                        Some(why) => format!("{done} (not in JSON mode: {why})"),
-                    };
-                    self.start_json_once(now, refused, |st| {
-                        st.start_with_result(now, &l, None, Some(account), done, at)
-                    })
-                } else {
-                    self.start_with_result(now, &l, None, Some(account), done, at)
-                };
-                if let Ok(tab) = started
-                    && !desktop
-                {
-                    let session = tab.and_then(|id| self.tabs.get(id)?.session.clone()).unwrap_or_default();
-                    self.save_open_folders(
-                        tab,
-                        account,
-                        OpenFolders { session, picked: None, default: Some((cwd.to_owned(), app, false)) },
-                    );
+        let approval = (app == App::Cli).then(|| self.resume_approval("", account, None));
+        let l = match self.source.new_session(&self.config, account, app, cwd) {
+            Ok(l) => l,
+            Err(r) => return self.refused("Not started", r),
+        };
+        let slug = account;
+        let account = account.to_owned();
+        let cwd = cwd.to_owned();
+        let start = move |st: &mut Self, now| {
+            let mut l = l;
+            let account = account.as_str();
+            let cwd = cwd.as_path();
+            let json = json && app == App::Cli;
+            if app == App::Cli && !st.cli_in_tabs() && !st.source.is_demo() {
+                match crate::compact_open::session_id() {
+                    Ok(id) => l.args.extend(["--session-id".into(), id]),
+                    Err(error) => return st.error("Not started", error),
                 }
             }
-            Err(r) => self.refused("Not started", r),
+            let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into());
+            let where_ = crate::folder_defaults::app_label(app);
+            let name = st.account_name(account);
+            let desktop = app == App::Desktop;
+            let done = if desktop {
+                format!("Opened Desktop as {name}")
+            } else {
+                format!("Started a new session in {folder} as {name} in {where_}")
+            };
+            // The desktop app asks for its own folder: nothing is remembered for `cwd`.
+            let at = (!desktop).then_some((cwd, app, false));
+            let started = if json {
+                let refused = st.json_once_refused();
+                let done = match refused {
+                    None => format!("Started a new session in {folder} as {name} in JSON mode"),
+                    Some(why) => format!("{done} (not in JSON mode: {why})"),
+                };
+                st.start_json_once(now, refused, |st| st.start_with_result(now, &l, approval, Some(account), done, at))
+            } else {
+                st.start_with_result(now, &l, approval, Some(account), done, at)
+            };
+            if let Ok(tab) = started
+                && !desktop
+            {
+                let session = tab.and_then(|id| st.tabs.get(id)?.session.clone()).unwrap_or_default();
+                st.save_open_folders(
+                    tab,
+                    account,
+                    OpenFolders { session, picked: None, default: Some((cwd.to_owned(), app, false)) },
+                );
+            }
+        };
+        if app != App::Cli || !self.defer_for_profiles(Some(slug), start.clone()) {
+            start(self, now);
         }
     }
 

@@ -67,7 +67,7 @@ impl AppState {
                 Ok((_, claude_switch_core::accounts::LiveUuid::Known(Some(uuid)))) if uuid == owner => {
                     return Some(LiveOpen::Ready(a.slug.clone(), app, true));
                 }
-                Err(_) | Ok((_, claude_switch_core::accounts::LiveUuid::TooLarge)) => unverified.push(a.name.clone()),
+                Err(_) | Ok((_, claude_switch_core::accounts::LiveUuid::Unknown)) => unverified.push(a.name.clone()),
                 Ok(_) => {}
             }
         }
@@ -667,6 +667,25 @@ mod tests {
 
         assert_eq!(st.sessions[st.by_id[&id]].owner_uuid.as_deref(), Some("u-work"));
         assert_eq!(st.session_open(&id), Some(("work".into(), App::Cli)));
+    }
+
+    #[test]
+    fn a_truncated_profile_requires_confirmation_before_open_uses_the_folder_default() {
+        let (mut app, _scratch, id) = real_owner_app("open-owner-truncated-json", Some("u-work"));
+        let cwd = app.sessions[app.by_id[&id]].cwd.clone();
+        app.remember_folder_open(&cwd, "main", App::Cli);
+        let work = claude_switch_core::account(&app.config, "work").unwrap();
+        let login = claude_switch_core::accounts::claude_json(app.source.roots().unwrap(), work);
+        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-work""#).unwrap();
+        let now = Instant::now();
+        app.select(&id);
+        app.command(now, crate::actions::OPEN_LAST, None);
+        app.settle_profile_jobs(now);
+        assert!(matches!(app.dialog,
+            Some(Dialog::Confirm { then: Pending::OpenFallback { id: target, account, .. }, .. })
+            if target == id && account == "main"
+        ));
+        assert!(app.tabs.is_empty());
     }
 
     /// Review round 3 finding 4: an unchanged `.claude.json` larger than 32 MiB uses the scan's

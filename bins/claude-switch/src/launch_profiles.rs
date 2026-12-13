@@ -39,6 +39,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_json_session_starts_after_its_own_profile_sync_refreshes_the_same_login() {
+        let (_scratch, mut app, login, cwd) = fixture("cs-new-session-profile-sync");
+        app.config.settings_share.set_separate("work", false);
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        let profile = accounts::claude_json(app.source.roots().unwrap(), main);
+        std::fs::write(profile, r#"{"verbose":true}"#).unwrap();
+        app.config.chat.trust(&cwd);
+        let now = Instant::now();
+        app.new_session_now(now, App::Cli, "work", &cwd, false);
+        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
+        assert_eq!(synced["verbose"], true);
+        assert!(app.launch_profiles.busy());
+        assert!(app.streams.spawned.is_none());
+        app.settle_profile_jobs(now);
+        assert!(app.streams.spawned.is_some());
+        let approval = app.tabs.shown().unwrap().resume_approval.as_ref().unwrap();
+        assert_eq!(approval.login, LiveUuid::Known(Some("u-work".into())));
+    }
+
+    #[test]
     fn a_profile_result_cannot_start_a_tab_after_its_stamp_changes_again() {
         let (_scratch, mut app, login, _) = fixture("cs-profile-result-stamp");
         let now = Instant::now();

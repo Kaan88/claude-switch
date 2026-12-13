@@ -4063,17 +4063,19 @@ the actual launch directory. It cannot change the approved login, session, or co
 | Entry point | What is bound | Where it is checked |
 | --- | --- | --- |
 | Open | Resumed session, indexed owner, resolved account and login, launch folder, pending default | Resolve ownership on Open. Recheck after the warning, folder picker, or running-record retry and at spawn. Ask before using an unverified fallback. |
-| Open as…, Open in CLI/Desktop, and one-off JSON | Resumed session, indexed owner, requested account and login, launch folder. One-off JSON leaves the default alone. | Recheck when confirming, focusing a waiting tab, and spawning. A changed target or login requires another approval. |
-| Open a copy, including delete after copy | New session and source session, indexed source owner, selected account and login, chosen launch folder and pending default | Confirm the exact source owner and login, including for a fallback. Check the source again at spawn, even after trust or private Claude Code verification. A fork does not reserve the original session. |
-| New CLI session | New session, account and login, launch folder and applicable default | Bind before a deferred start. When the first transcript owner matches the login that started the child, it becomes the owner for subsequent resumes. |
-| Startup restore | Saved session and copy source if present, account, owner, login, withdrawn approval, chosen folder and pending default | A withdrawn or stale approval requires confirmation. A paused batch carries the same approval until spawn. |
+| Open as…, Open in CLI, and one-off JSON | Resumed session, indexed owner, requested account and login, launch folder. One-off JSON leaves the default alone. | Recheck when confirming, focusing a waiting tab, and spawning. A changed target or login requires another approval. |
+| Desktop handoff | Resumed session, indexed owner, account, approved login and profile stamp, applicable folder default | The worker checks for an indexed owner change and verifies the profile stamp after taking the reservation. A refusal releases the reservation and leaves the default unsaved. |
+| Open a copy, including delete after copy | New session and source session, indexed source owner, selected account and login, chosen launch folder and pending default | Confirm the exact source owner and login, including for a fallback. Check the source again at spawn, even after trust or private Claude Code verification. A fork does not reserve the original session. Once either engine starts the copy, the approval refers only to the copy. |
+| New CLI session | New session, account and login, launch folder and applicable default | Bind before launch preparation. If settings sync changes the profile stamp, wait for a worker refresh and recheck the same login. The first transcript owner becomes the owner for subsequent resumes if it matches the starting login, including while the tab is asleep between engines. |
+| Startup restore | Saved session and copy source if present, account, owner, login, withdrawn approval, chosen folder and pending default | A withdrawn or stale approval requires confirmation. A paused batch carries the same approval until spawn. A saved fresh draft binds its login before preparation and keeps it through private Claude Code verification and profile refresh. |
 | Wake and engine switch | The tab's bound launch identity and folder work. A new tab retains its original launch. | Recheck before either engine spawns. An existing session needs a resume reservation at spawn. An unstarted new session keeps its launch arguments and composer. |
 | Retry, including running-record settling | The waiting opening's approval, folder and pending default | Retry with the same approval, repeating account selection and asking again if its result changed. No reservation is held while waiting. |
 | Folder trust | The waiting tab and its launch folder, with its existing identity and default | Trust sends the tab through the same spawn check. It does not renew an approval. |
 | Private Claude Code verification and profile refresh | The original waiting action, including its account, owner, login, folder and default once approved | Completion only makes the action eligible to retry. Recheck the current profile stamp and identity before spawn, using the currently shown tab for delayed JSON starts. |
 
-The window thread checks profile metadata only. A worker reads `.claude.json` and caches the CLI
-login status and trusted project paths together with the profile stamp, without reading credentials.
+For approval and trust checks, the window thread checks profile metadata. A worker reads
+`.claude.json` and caches the CLI login status and trusted project paths together with the profile
+stamp, without reading credentials. A malformed or truncated profile leaves the login unknown.
 On a stale or missing result, the opening waits for the worker. A stamp change invalidates both
 login and trust information. The final spawn check compares the current stamp with the worker's
 result. The demo reads no profile data.

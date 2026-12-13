@@ -211,6 +211,9 @@ impl AppState {
             pane.chat.take_composer_from(&mut old.chat);
         }
         tab.term = term;
+        if let Some(approval) = &mut tab.resume_approval {
+            approval.copy_started();
+        }
         tab.program_title.clear();
         tab.auto = tab.auto.relaunched(managed, hooks);
         tab.auto.attach(session, || offset, None, false);

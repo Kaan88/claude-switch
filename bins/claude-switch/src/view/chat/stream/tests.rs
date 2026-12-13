@@ -922,6 +922,60 @@ fn a_new_json_tab_wakes_after_its_first_owner_record_matches_the_starting_login(
     );
 }
 
+#[test]
+#[cfg(windows)]
+fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
+    use claude_switch_core::{App, config::ChatEngine};
+
+    let scratch = crate::testing::Scratch::created("cs-first-owner-during-engine-switch");
+    let (mut app, _) = crate::testing::owner_session(&scratch, SID);
+    let cwd = app.sessions[app.by_id[SID]].cwd.clone();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    let fake = Arc::new(Fake::new());
+    app.streams.fake = Some(fake.clone());
+    let now = Instant::now();
+    app.new_session_now(now, App::Cli, "work", &cwd, false);
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    let (id, session) = (t.id, t.session.clone().unwrap());
+    let path = t.pane.as_ref().unwrap().transcript_source.find_file().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let prompt = serde_json::json!({"type":"user", "cwd":cwd, "entrypoint":"sdk-cli",
+        "message":{"role":"user","content":"one"}});
+    std::fs::write(&path, format!("{prompt}\n")).unwrap();
+    let mut cache = claude_switch_core::sessions::ScanCache::default();
+    app.apply_scan(app.source.scan(&app.config, &mut cache));
+    assert!(app.by_id.contains_key(&session));
+    assert_eq!(app.indexed_owner(&session), None);
+    let t = tab(&mut app);
+    t.apply_live_identity(Some(&session));
+    let pane = t.pane.as_mut().unwrap();
+    let sample = std::fs::metadata(&path).unwrap();
+    pane.model.loaded = true;
+    pane.model.chat.pending = None;
+    pane.model.chat.sample = Some((sample.len(), sample.modified().unwrap()));
+    pane.chat.identity_unverified = false;
+    pane.chat.awaiting_transcript = false;
+    assert_eq!(app.sleep_hold(id, now), None);
+    assert!(app.move_for_layout(id, false, now));
+    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    app.finish_leaving(now);
+    assert!(app.tabs.get(id).unwrap().memory.asleep().is_some());
+    assert!(fake.was_left());
+
+    std::fs::write(path, format!("{prompt}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n")).unwrap();
+    app.apply_scan(app.source.scan(&app.config, &mut cache));
+    assert_eq!(app.indexed_owner(&session), Some("u-work"));
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(id, now));
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.term.pty.is_some());
+    assert_eq!(t.resume_approval.as_ref().unwrap().transcript_owner.as_deref(), Some("u-work"));
+}
+
 fn switch_during_turn() -> (AppState, Arc<Fake>, u64) {
     let (mut app, fake, id) = resting_app();
     fake.push(&format!(r#"{{"type":"system","subtype":"init","session_id":"{SID}","user_message_uuids":["first"]}}"#));

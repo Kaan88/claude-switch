@@ -674,6 +674,12 @@ impl AppState {
         };
         let approved =
             approval.cloned().or_else(|| account.map(|account| self.resume_approval(&built.id, account, None)));
+        let approved = approved.map(|mut approval| {
+            if approval.session.is_empty() {
+                approval.session.clone_from(&built.id);
+            }
+            approval
+        });
         let tab_id = self.tabs.open(new, Term::empty(self.grid));
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.resume_approval = approved;

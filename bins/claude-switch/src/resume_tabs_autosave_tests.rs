@@ -489,6 +489,52 @@ fn accepting_a_fallback_copy_rechecks_the_source_and_login_from_the_question() {
 
 #[cfg(windows)]
 #[test]
+fn a_copy_first_started_in_terminal_saves_an_approval_for_the_copy_alone() {
+    use crate::dialogs::{self, Dialog, Pending};
+
+    let scratch = crate::testing::Scratch::created("cs-copy-first-starts-terminal");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    let now = Instant::now();
+    app.copy_now_then(now, A, "work", false, true, true);
+    let tab = app.tabs.shown().unwrap();
+    let id = tab.id;
+    let copy = tab.session.clone().unwrap();
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(_), .. })));
+    assert_eq!(tab.resume_approval.as_ref().unwrap().source.as_deref(), Some(A));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+
+    assert!(app.move_for_layout(id, false, now));
+    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(id, now));
+    let original = app.sessions[app.by_id[A]].file.clone();
+    let cwd = &app.sessions[app.by_id[A]].cwd;
+    let prompt = serde_json::json!({"type":"user", "cwd":cwd, "entrypoint":"cli",
+        "message":{"role":"user","content":"copy"}});
+    std::fs::write(original.with_file_name(format!("{copy}.jsonl")), format!("{prompt}\n")).unwrap();
+    assert!(app.tabs.get(id).unwrap().term.pty.is_some());
+    let saved = decode(&super::super::encode(super::super::rows(&app.tabs, false)));
+    let row = saved.iter().find(|row| row.id == copy).unwrap();
+    let approval = match &row.approval {
+        Some(super::super::SavedApproval::Approved(approval)) => approval,
+        other => panic!("missing saved copy approval: {other:?}"),
+    };
+    assert_eq!(approval.session, copy);
+    assert!(approval.source.is_none() && approval.transcript_owner.is_none());
+
+    app.tabs.close(id);
+    std::fs::remove_file(original).unwrap();
+    let scan = app.source.scan(&app.config, &mut claude_switch_core::sessions::ScanCache::default());
+    app.apply_scan(scan);
+    assert!(!app.by_id.contains_key(A));
+    assert_eq!(app.check_restore(row).unwrap().id, copy);
+}
+
+#[cfg(windows)]
+#[test]
 fn a_fork_waiting_for_verification_rechecks_the_source_transcript_owner() {
     use crate::cc_update::own;
     use std::io::Write as _;
@@ -864,6 +910,41 @@ fn a_drain_checks_the_newly_selected_tab_after_resuming_restore() {
     assert!(app.drain_stream_tabs(Instant::now()));
     assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == waiting));
     own::follow(None, false);
+}
+
+#[test]
+#[cfg(windows)]
+fn a_fresh_terminal_draft_keeps_its_login_approval_during_version_verification() {
+    use crate::cc_update::own;
+
+    let scratch = crate::testing::Scratch::created("cs-fresh-restore-approved-login");
+    let (mut app, login) = crate::testing::owner_session(&scratch, A);
+    let finish = hold_private_version_probe(&mut app);
+    let draft = crate::view::chat::Draft { text: "Draft for the original login".into(), ..Default::default() };
+    app.restore.pending = [Entry {
+        id: String::new(),
+        account: "work".into(),
+        cwd: app.sessions[app.by_id[A]].cwd.clone(),
+        active: true,
+        engine: Some(crate::stream_tab::SavedEngine::Terminal),
+        draft: Some(draft.clone()),
+        ..row(B)
+    }]
+    .into();
+    let now = Instant::now();
+    app.begin_tab_restore(now);
+    assert!(matches!(app.restore.pause, Some(super::super::RestorePause::Version(_))));
+    std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-new-login"}}"#).unwrap();
+    std::thread::spawn(finish).join().unwrap();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.continue_paused_restore(now));
+    app.settle_profile_jobs(now);
+    app.continue_profile_restore(now);
+    let unspawned = crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.replace(false));
+    own::follow(None, false);
+    assert!(unspawned && app.tabs.is_empty());
+    assert_eq!(app.restore.kept[0].draft.as_ref(), Some(&draft));
+    assert!(app.toasts.find(|t| t.contains("approved login")).is_some());
 }
 
 #[test]

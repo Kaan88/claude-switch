@@ -300,7 +300,7 @@ pub fn check_cli_status(
     live: &crate::accounts::LiveUuid,
 ) -> Result<(), Refusal> {
     use crate::accounts::LiveUuid;
-    if *live == LiveUuid::TooLarge {
+    if *live == LiveUuid::Unknown {
         return Err(Refusal::Invalid(format!(
             "Could not verify the login for {}. Refresh and try again.",
             account.name

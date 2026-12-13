@@ -109,7 +109,7 @@ pub fn read_launch_profile(roots: &Roots, account: &Account) -> Option<LaunchPro
         if matches!(stamp, ProfileStamp::Present(..)) {
             return None;
         }
-        let login = if stamp == ProfileStamp::Missing { LiveUuid::Known(None) } else { LiveUuid::TooLarge };
+        let login = if stamp == ProfileStamp::Missing { LiveUuid::Known(None) } else { LiveUuid::Unknown };
         return Some(LaunchProfile { stamp, status, login, trust: TrustedPaths::default() });
     };
     let stamp = stamp_profile(&file, account);
@@ -123,10 +123,7 @@ pub fn read_launch_profile(roots: &Roots, account: &Account) -> Option<LaunchPro
         return None;
     }
     let Some(fields) = fields else {
-        // Preserve the unverified fallback question for an unreadable, oversized profile.
-        let large = matches!(stamp, ProfileStamp::Present(file, _) if file.size() > CLAUDE_JSON_LIMIT as u64);
-        let login = if large || stamp == ProfileStamp::Unreadable { LiveUuid::TooLarge } else { LiveUuid::Known(None) };
-        return Some(LaunchProfile { stamp, status, login, trust: TrustedPaths::default() });
+        return Some(LaunchProfile { stamp, status, login: LiveUuid::Unknown, trust: TrustedPaths::default() });
     };
     if let Some(oauth) = fields.oauth.filter(serde_json::Value::is_object)
         && has_saved_login(roots, &account.cli_dir)
@@ -160,7 +157,7 @@ fn assume_login(keychain: Result<bool, crate::keychain::ReadError>) -> bool {
     keychain.unwrap_or(true)
 }
 
-/// Distinguishes a damaged large profile from ordinary signed-out or empty settings.
+/// Cap for the standalone folder trust lookup.
 const CLAUDE_JSON_LIMIT: usize = 4 * crate::APP_FILE_LIMIT;
 
 /// Result of checking an account's live `oauthAccount.accountUuid`.
@@ -168,8 +165,8 @@ const CLAUDE_JSON_LIMIT: usize = 4 * crate::APP_FILE_LIMIT;
 pub enum LiveUuid {
     /// Verified from the recorded profile version.
     Known(Option<String>),
-    /// A large or inaccessible profile could not be verified.
-    TooLarge,
+    /// The profile could not be verified.
+    Unknown,
 }
 
 /// The account's CLI OAuth UUID, for standalone callers. The window uses stamped worker results.

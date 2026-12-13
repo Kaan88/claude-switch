@@ -155,7 +155,7 @@ impl SavedApproval {
             return Some(Self::Withdrawn);
         }
         match &tab.resume_approval {
-            Some(a) if a.matches(session, account, tab.expected_owner.as_deref()) && a.login != LiveUuid::TooLarge => {
+            Some(a) if a.matches(session, account, tab.expected_owner.as_deref()) && a.login != LiveUuid::Unknown => {
                 Some(Self::Approved(a.clone()))
             }
             Some(_) => Some(Self::Withdrawn),
@@ -817,7 +817,7 @@ impl AppState {
         account: Option<&str>,
         in_tab: bool,
     ) -> Result<Started, Refusal> {
-        let session = approval.as_ref().map(|approved| approved.session.as_str());
+        let session = approval.as_ref().map(|approved| approved.session.as_str()).filter(|id| !id.is_empty());
         if in_tab && let Some(opened) = self.try_open_stream_tab(launch, session, account, approval.as_ref()) {
             return Ok((opened.map(Some), Ok(())));
         }
@@ -830,7 +830,7 @@ impl AppState {
                     &approved.account,
                     approved.owner.as_deref(),
                     Some(approved),
-                    !fork,
+                    !fork && !approved.session.is_empty(),
                 )
             })
             .transpose()?
@@ -903,7 +903,7 @@ impl AppState {
             return Err(Refusal::Invalid("The session's owner changed. Open the session again to confirm.".into()));
         }
         let live = self.resume_login_uuid(&approved.account)?;
-        if live == LiveUuid::TooLarge || approved.login == LiveUuid::TooLarge {
+        if live == LiveUuid::Unknown || approved.login == LiveUuid::Unknown {
             return Err(Refusal::Invalid(format!(
                 "Could not verify the approved login for {}. Refresh and try again.",
                 self.account_name(&approved.account)
@@ -928,13 +928,26 @@ impl AppState {
     }
 
     pub(crate) fn follow_started_owners(&mut self) {
+        if let Some(approval) = &self.desktop_approval {
+            approval.observe_owner(self.indexed_owner(&approval.session));
+        }
         for tab in &mut self.tabs.list {
-            if tab.waiting_to_resume() || tab.resume_withdrawn || !tab.any_running() {
+            let running = !tab.waiting_to_resume() && tab.any_running();
+            let asleep = tab.memory.asleep().filter(|asleep| asleep.has_started());
+            if tab.resume_withdrawn || !(running || asleep.is_some()) {
                 continue;
             }
             if let Some(session) = tab.resume_id.as_deref().filter(|id| tab.session.as_deref() == Some(*id))
-                && let Some(approval) =
-                    tab.resume_approval.as_mut().filter(|a| tab.account.as_deref() == Some(a.account.as_str()))
+                && let Some(approval) = tab.resume_approval.as_mut().filter(|a| {
+                    tab.account.as_deref() == Some(a.account.as_str())
+                        && (running
+                            || asleep.is_some_and(|asleep| {
+                                asleep.session == session
+                                    && asleep.account == a.account
+                                    && a.session == session
+                                    && a.source.is_none()
+                            }))
+                })
             {
                 let owner = self.by_id.get(session).and_then(|&i| self.sessions[i].owner_uuid.as_deref());
                 approval.follow_running_session(session, owner);
@@ -949,7 +962,7 @@ impl AppState {
             account: account.into(),
             owner: owner.map(str::to_owned),
             transcript_owner: self.indexed_owner(session).map(str::to_owned),
-            login: self.resume_login_uuid(account).unwrap_or(LiveUuid::TooLarge),
+            login: self.resume_login_uuid(account).unwrap_or(LiveUuid::Unknown),
             fallback_for: None,
         }
     }
@@ -1414,8 +1427,7 @@ impl AppState {
                 continue;
             }
             if entry.fresh() {
-                if let Some(probe) = self.restore_fresh(&entry) {
-                    self.pause_restore(entry, RestorePause::Version(probe));
+                if self.restore_fresh(entry) {
                     return;
                 }
                 continue;
@@ -1707,31 +1719,46 @@ impl AppState {
 
     /// A new conversation that had only a draft: a new session starts in its folder as its
     /// account, as from New session, and the draft goes back into its box. Nothing is sent.
-    fn restore_fresh(&mut self, item: &Entry) -> Option<crate::cc_update::own::VerificationPending> {
+    fn restore_fresh(&mut self, mut item: Entry) -> bool {
+        let approval =
+            item.approval.get_or_insert_with(|| SavedApproval::Approved(self.resume_approval("", &item.account, None)));
+        let SavedApproval::Approved(approval) = approval else {
+            self.restore_fresh_failed(&item, "the previous approval was withdrawn");
+            return false;
+        };
+        if let Err(error) = self.check_resume_approval(approval) {
+            self.restore_fresh_failed(&item, &error.to_string());
+            return false;
+        }
+        let launch = self.source.new_session(&self.config, &item.account, App::Cli, &item.cwd);
+        if launch.is_ok() && !self.profiles_ready(Some(&item.account)) {
+            self.restore.pending.push_front(item);
+            self.restore.profile_wait = true;
+            return true;
+        }
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
-        let started = self
-            .source
-            .new_session(&self.config, &item.account, App::Cli, &item.cwd)
-            .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true));
+        let started =
+            launch.and_then(|launch| self.start_launch(&launch, Some(approval.clone()), Some(&item.account), true));
         self.streams.restoring = None;
         let id = match started {
             Ok((Ok(id), _)) => id,
             Ok((Err(e), _)) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
-                    return Some(probe);
+                    self.pause_restore(item, RestorePause::Version(probe));
+                    return true;
                 }
-                self.restore_fresh_failed(item, &e.to_string());
+                self.restore_fresh_failed(&item, &e.to_string());
                 None
             }
             Err(e) => {
-                self.restore_fresh_failed(item, &e.to_string());
+                self.restore_fresh_failed(&item, &e.to_string());
                 None
             }
         };
         if let Some(id) = id {
-            self.fresh_opened(id, item);
+            self.fresh_opened(id, &item);
         }
-        None
+        false
     }
 
     /// The new session's tab is open: its draft, layout and panes go back, and it is the active
@@ -1751,7 +1778,10 @@ impl AppState {
 
     fn restore_fresh_failed(&mut self, item: &Entry, reason: &str) {
         let folder = claude_switch_core::sessions::folder_name(&item.cwd);
-        let kept = if self.keep_draft(item, reason) { "; its draft is kept" } else { "" };
+        let mut draft = item.clone();
+        // A later manual restore is a new attempt. Only automatic retries in this batch retain the approval.
+        draft.approval = None;
+        let kept = if self.keep_draft(&draft, reason) { "; its draft is kept" } else { "" };
         self.restore.failures.push(format!("new session in {folder} with a draft ({reason}{kept})"));
     }
 

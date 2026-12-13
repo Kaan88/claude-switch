@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn desktop_handoff_refuses_an_owner_change_indexed_before_reservation() {
+    use std::io::Write as _;
+
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-desktop-handoff-owner");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let approval = app.resume_approval(ID, "work", Some("u-work"));
+    app.check_resume_approval(&approval).unwrap();
+    let approval = DesktopApproval::new(approval);
+    app.desktop_approval = Some(approval.clone());
+    let work = claude_switch_core::account(&app.config, "work").unwrap().clone();
+    let stamp = app.launch_profile_stamp(&work).unwrap();
+
+    let path = app.sessions[app.by_id[ID]].file.clone();
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        r#"{{"type":"session-owner","accountUuid":"u-new-owner"}}"#
+    )
+    .unwrap();
+    let files =
+        [(ID.into(), (path, app.grouping.transcript_stamps[ID], app.grouping.transcript_tails.get(ID).copied()))]
+            .into();
+    let activity = app.source.activity(&app.config, files, [ID.into()].into(), false);
+    assert!(app.apply_activity(activity));
+    assert_eq!(app.indexed_owner(ID), Some("u-new-owner"));
+    assert_eq!(app.launch_profile_stamp(&work).unwrap(), stamp);
+
+    let cwd = &app.sessions[app.by_id[ID]].cwd;
+    let mut launch = claude_switch_core::launch::shell(cwd);
+    launch.program = scratch.join("must-not-start");
+    app.start_desktop_handoff(launch, Some(approval), "Started".into(), Some((work, stamp)));
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    while !app.take_desktop_job(Instant::now()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
+    let reservation = app.source.reserve_now(&app.config, ID, "work").unwrap().unwrap();
+    reservation.finish(false).unwrap();
+}
+
+#[test]
 fn archive_row_explains_each_block_and_does_not_block_unarchiving() {
     for (pinned, running, hint) in
         [(false, false, ""), (true, false, "Pinned"), (false, true, "Running"), (true, true, "Pinned and running")]

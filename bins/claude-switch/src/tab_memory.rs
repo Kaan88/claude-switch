@@ -97,6 +97,10 @@ const LEAVE_STEP: Duration = Duration::from_secs(1);
 const LEAVE_ECHO: Duration = Duration::from_secs(3);
 
 impl Asleep {
+    /// An unstarted launch being moved has no transcript of its own yet.
+    pub(crate) fn has_started(&self) -> bool {
+        self.fresh_launch.is_none()
+    }
     #[cfg(test)]
     pub(crate) fn for_test(failing_since: Instant) -> Self {
         Self {
