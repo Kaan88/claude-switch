@@ -8,6 +8,8 @@ Recorded 2026-12-14. Three independent studies of whether Switch can use [Magic 
 | [zai-study-2026-12-14.md](zai-study-2026-12-14.md) | z.ai | Magic Context `3d8d306` (0.49.139), Thalamus `ab61562`, Switch `6758021` |
 | [chatgpt-study-2026-12-14.md](chatgpt-study-2026-12-14.md) | ChatGPT | Magic Context `85f5b007` (0.49.138), Thalamus `ab61562d`, Switch `ab888625` |
 
+**The owner's goal (2026-12-14):** not the best possible context, but fewer tokens: get as much work as possible out of the Claude plan's usage limits. Read every suggestion below with that in mind.
+
 The studies are kept as delivered; this page is the comparison, one check made afterwards, and the suggestions that came out of it. Nothing here is decided or scheduled.
 
 ## Where all three agree
@@ -50,3 +52,31 @@ Not worth it now: the four detail tiers with importance scores, the dreamer that
 ## Larger options, for later
 
 In the outside studies' order of preference: (a) Magic Context memories in the handover (read-only, fail-soft); (b) a first-class OpenCode + Magic Context tab, reached from "In OpenCode"; (c) answering Claude Code's own compaction with Switch's summary through a mod (`session.compact`), which would keep the session id: check the mods documentation first; (d) Magic Context's MCP tools in Claude Code tabs (point 3 under "Where they differ"), if they run without Thalamus; (e) a Switch adapter to `ck-mc` once the 0.50 contracts ship; (f) watch Thalamus and Magic Context 0.50; do not clone the proxy, write to `context.db`, or hold login tokens.
+
+## Other tools and native options
+
+Looked at 2026-12-14 (web search and the projects' pages; not run here).
+
+**Memory plugins for Claude Code** (hooks only, no proxy):
+
+- [claude-mem](https://github.com/thedotmack/claude-mem) (v17.4, the largest): hooks every lifecycle event and tool call; a second "observer" agent turns tool activity into short observations and writes a summary at session end; SQLite (`~/.claude-mem/claude-mem.db`) plus Chroma for semantic search. A new session gets a compact index of the project's observations at start and fetches details through MCP tools (`search` about 50-100 tokens per result, `get_observations` about 500-1,000).
+- [cc-memory](https://github.com/skymanbp/cc-memory) (v2.19, small): one observation per tool call, memories extracted at every boundary including PreCompact, written by reconcile (skip, reinforce, merge, supersede, insert; nothing deleted). A `PROGRESS.md` handoff (current request, done, in flight, blocked, todos, files, transcript pointer) rewritten at PreCompact and patched at every Stop. A **directive ledger**: each thing the user demanded is one row with a status; restating it bumps a count, closing it needs evidence, and the Stop hook can refuse to end a turn while one is idle (advisory after two refusals). Injection at SessionStart under per-layer budgets, capped at 10,000 characters; at most 3 memories recalled per prompt above a relevance floor.
+- [Mem0's plugin](https://mem0.ai/library/coding-agents/claude-code-memory) and [memem](https://github.com/TT-Wang/memem) (Markdown notes, SQLite FTS5): the same pattern. Mem0 notes PreCompact fires too early to see the summary, so it hooks SessionStart after compaction.
+- Claude Code's own Auto Memory (since 2.1.59).
+
+**How other harnesses compact** ([comparison by pi's author](https://gist.github.com/badlogic/cd2ef65b0697c4dbe2d13fbecb0a0a5f), late 2025):
+
+- Codex CLI: at a token limit, the history becomes the summary plus up to about 20k tokens of the user's recent messages verbatim; the summary is introduced as written by another model to build on; it warns that repeated compactions lose accuracy.
+- OpenCode: prunes old tool output separately before summarising (protects the last 40k tokens of tool output, prunes only when more than 20k are prunable); adds "Continue if you have next steps" after an automatic compaction.
+- Amp: [dropped automatic compaction for "handoff"](https://tessl.io/blog/amp-retires-compaction-for-a-cleaner-handoff-in-the-coding-agent-context-race): the user names a goal and a second model writes the first message of a fresh thread, which is what Switch compact is. [agent-handoff](https://github.com/HaoPan036/agent-handoff) does the same as an editable Markdown file.
+
+**What Switch could build natively** (besides the six suggestions above):
+
+1. **A directive ledger across the session** (cc-memory): the user's demands as entries with a status, carried into every handover verbatim; the summariser only adds or closes entries. A sharper form of suggestion 3, aimed at instructions lost after a few rollovers. Small to medium.
+2. **A running progress note** (cc-memory's `PROGRESS.md`): Switch's agent mode already has a Stop hook; at each turn end a short progress file (done, in progress, blocked, next) is updated, so at rollover most of the handover exists already. Pairs with suggestion 1. Medium-small.
+3. **Project memory shared across sessions and accounts** (claude-mem, kept simple): decisions and standing instructions from each handover go into a per-project file that the next handover (or a SessionStart hook, capped at about 10K characters) includes. Needs dates and retirement against stale entries. Medium.
+4. **Recent user messages verbatim within a budget** (Codex): Switch already keeps every prompt (each cut at 4,000 characters); cap the total for very long sessions. Small.
+5. **Say where the summary came from** (Codex): one line at the top of the handover that another model wrote it from the earlier session and it should be checked against the files. Trivial.
+6. **Trim old tool output before summarising** (OpenCode): only matters once suggestion 4 keeps a tail of tool output; keep the recent ones, cut older ones to head and tail. Small.
+
+Suggested first batch: 1 and 5 with suggestions 3 and 4 (the next session stops forgetting what was asked); then 2 with suggestion 1 (fast rollovers); 3 after that.
