@@ -47,7 +47,7 @@ fn sleeping_tab(app: &mut AppState, cli: &Path, cwd: &Path) -> (u64, u32) {
 const CLAUDE: &str = if cfg!(windows) { "claude.exe" } else { "claude" };
 
 fn record(pid: u32, cwd: &Path) -> Running {
-    Running { session_id: A.into(), pid, app: App::Cli, account: "main".into(), cwd: cwd.to_owned() }
+    Running { session_id: A.into(), pid, app: App::Cli, account: "main".into(), cwd: cwd.to_owned(), version: None }
 }
 
 #[test]
@@ -129,7 +129,14 @@ fn a_recheck_reads_only_the_tabs_own_records_without_waiting_and_merges_them() {
     // The tab's own record.
     let own = serde_json::json!({"pid": pid, "sessionId": A, "cwd": cwd, "entrypoint": "cli"}).to_string();
     std::fs::write(sessions.join(format!("{pid}.json")), &own).unwrap();
-    let other = Running { session_id: "other".into(), pid: 7, app: App::Cli, account: "main".into(), cwd: cwd.clone() };
+    let other = Running {
+        session_id: "other".into(),
+        pid: 7,
+        app: App::Cli,
+        account: "main".into(),
+        cwd: cwd.clone(),
+        version: None,
+    };
     app.running = vec![other.clone()];
     let reads = lists_read();
 
@@ -155,6 +162,7 @@ fn merged_records_replace_those_of_the_same_processes_in_a_scans_order() {
         app: App::Cli,
         account: account.into(),
         cwd: Default::default(),
+        version: None,
     };
     let mut running = vec![at("a", 3, "main"), at("old", 5, "main"), at("w", 1, "work")];
     super::merge_running(&mut running, &[5, 9], vec![at("new", 5, "main"), at("x", 9, "alt")]);

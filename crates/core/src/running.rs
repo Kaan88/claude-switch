@@ -58,10 +58,13 @@ fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf
     out
 }
 
-/// The content of the session file of process `pid` (from its name), when it names a session. A file
-/// of a live process that does not is read again up to `retries` times ([`RETRIES`] for a scan
-/// that may wait), calling `wait` before each.
+/// The content of the session file of process `pid` (from its name), when its process exists and
+/// the file names a session. A file of a live process that does not is read again up to `retries`
+/// times ([`RETRIES`] for a scan that may wait), calling `wait` before each.
 fn read_entry(path: &Path, pid: u32, retries: u32, mut wait: impl FnMut()) -> Option<Value> {
+    if pid_state(pid) == Some(false) {
+        return None;
+    }
     let read = || {
         read_json(path).filter(|v| {
             v.get("pid").is_none_or(|p| p.as_u64() == Some(pid.into()))
@@ -180,6 +183,15 @@ pub fn live_folders(roots: &Roots, config: &Config) -> (Vec<PathBuf>, bool) {
 
 /// The first thing that could not be read is returned as a sentence; `None` when the scan is complete.
 fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, PathBuf)>, Option<String>) {
+    scan_folders_with(roots, config, look, |_| {})
+}
+
+fn scan_folders_with(
+    roots: &Roots,
+    config: &Config,
+    look: Look,
+    mut before_entry: impl FnMut(&Path),
+) -> (Vec<(Running, PathBuf)>, Option<String>) {
     let mut out: Vec<(Running, PathBuf)> = Vec::new();
     let mut gap: Option<String> = None;
     let mut note = |text: String| {
@@ -238,6 +250,12 @@ fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, Pa
             }
             let stem_pid = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok());
             let Some(stem_pid) = stem_pid else { continue };
+            before_entry(&path);
+            // Check whether the process exists before touching its file: a record moved aside or
+            // removed during the scan belongs to an ended process and must not leave a gap.
+            if pid_state(stem_pid) == Some(false) {
+                continue;
+            }
             let wait = || {
                 if matches!(look, Look::Wait) {
                     std::thread::sleep(RETRY_PAUSE);
@@ -278,6 +296,7 @@ fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, Pa
                 app,
                 account: owner.map_or_else(|| slug.clone(), |a| a.slug.clone()),
                 cwd: str_field(&v, "cwd").map(PathBuf::from).unwrap_or_default(),
+                version: str_field(&v, "version").map(str::to_owned),
             };
             out.push((running, canonical.clone()));
         }
@@ -286,10 +305,45 @@ fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, Pa
     (out, gap)
 }
 
+/// The lock path for cleaning up ended records in `dir`: [`crate::util::lock_beside`] takes
+/// `.switch-ended.lock` inside `dir`, so only one cleanup works in a folder at a time.
+fn cleanup_lock(dir: &Path) -> PathBuf {
+    dir.join(".switch-ended")
+}
+
+/// The `sessions` folder of a configured account when it is the account's own real folder under
+/// `roots.home`: never an unconfigured folder, and never reached through a symbolic link or
+/// junction below `roots.home`. Returned under the resolved home so [`crate::util::lock_beside`]
+/// works even when the home folder itself is a link.
+fn own_sessions_folder(roots: &Roots, account: &Account) -> Option<PathBuf> {
+    let expected =
+        if account.primary { roots.primary_cli_dir() } else { roots.accounts_dir().join(&account.slug).join("cli") };
+    if account.cli_dir != expected {
+        return None;
+    }
+    let rel = expected.join("sessions").strip_prefix(&roots.home).ok()?.to_path_buf();
+    let mut cur = crate::util::resolve_profile(&roots.home);
+    for component in rel.components() {
+        let std::path::Component::Normal(part) = component else { return None };
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if !meta.is_dir() || crate::util::reparse(&meta) {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
 /// Removes the records Claude Code left behind when its process ended without cleaning up: each
-/// `<cli_dir>/sessions/<pid>.json` (in every CLI folder [`scan`] reads) whose process is gone, and,
-/// when the record names a process of its own (`"pid"`), that one too. Gives how many it removed.
-/// Never fails: what cannot be read or removed is kept.
+/// `<cli_dir>/sessions/<pid>.json` in a configured account's own CLI folder whose process is gone,
+/// and, when the record names a process of its own (`"pid"`), that one too. Gives how many it
+/// removed. Never fails: what cannot be read or removed is kept.
+///
+/// Only configured accounts' own folders under `roots.home` are cleaned, never unconfigured
+/// folders or links (symlinks or junctions), and one cleanup runs per folder at a time (under a
+/// lock file, skipping a folder another scan is already cleaning). Each record is moved aside
+/// under a unique temporary name before removal, so two scans overlapping with pid reuse cannot
+/// delete a new session's record.
 ///
 /// [`scan`] already counts such a record as not running, and also one whose pid now belongs to
 /// another program (started after the record was last written). That one is kept here while the
@@ -297,13 +351,17 @@ fn scan_folders(roots: &Roots, config: &Config, look: Look) -> (Vec<(Running, Pa
 /// clock ([`record_pid_state`]), so it cannot prove that a live process did not write the record.
 /// A record whose process may still be alive is never removed.
 pub fn remove_ended(roots: &Roots, config: &Config) -> usize {
-    let mut complete = true;
     let mut seen = HashSet::new();
     let mut removed = 0;
-    for (cli_dir, _) in cli_dirs(roots, config, &mut complete) {
-        let dir = cli_dir.join("sessions");
+    for account in &config.accounts {
+        let Some(dir) = own_sessions_folder(roots, account) else { continue };
         let Ok(canonical) = std::fs::canonicalize(&dir) else { continue };
         if !seen.insert(canonical) {
+            continue;
+        }
+        let Ok(_lock) = crate::util::lock_beside(&cleanup_lock(&dir)) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { continue };
+        if !meta.is_dir() || crate::util::reparse(&meta) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -323,13 +381,14 @@ pub fn remove_ended(roots: &Roots, config: &Config) -> usize {
 }
 
 /// Removes `path`, the record of process `pid`, when that process has ended (and the process the
-/// record names, if another): true when removed. It is first moved aside and removed only when
-/// the moved file is the one judged (same length and time): a new process given the pid in the
-/// meantime may have written its own record there, which is then put back.
+/// record names, if another): true when removed. It is first moved aside under a unique temporary
+/// name and removed only when the moved file is the one judged (same length and time): a new
+/// process given the pid in the meantime may have written its own record there, which is then put
+/// back.
 fn remove_if_ended(path: &Path, pid: u32) -> bool {
     let gone = |pid: u32| pid_state(pid) == Some(false);
     let Ok(judged) = std::fs::symlink_metadata(path) else { return false };
-    if !judged.is_file() || !gone(pid) {
+    if !judged.is_file() || crate::util::reparse(&judged) || !gone(pid) {
         return false;
     }
     if let Some(named) = read_json(path).and_then(|v| v.get("pid").cloned())
@@ -341,17 +400,33 @@ fn remove_if_ended(path: &Path, pid: u32) -> bool {
     remove_unchanged(path, &judged)
 }
 
-/// Removes `path` if it is still the file `judged` described: moved aside first, so that a record
-/// written there after the judging is not lost.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoveStep {
+    AfterRename,
+    BeforeRemove,
+}
+
+/// Removes `path` if it is still the file `judged` described: moved aside first under a unique
+/// temporary name, so that a record written there after the judging is not lost and another
+/// cleanup cannot share the aside path.
 fn remove_unchanged(path: &Path, judged: &std::fs::Metadata) -> bool {
-    let aside = path.with_extension("json.ended");
+    remove_unchanged_with(path, judged, |_| {})
+}
+
+fn remove_unchanged_with(path: &Path, judged: &std::fs::Metadata, mut on_step: impl FnMut(RemoveStep)) -> bool {
+    let aside = crate::util::temp_beside(path);
     if std::fs::rename(path, &aside).is_err() {
         return false;
     }
+    on_step(RemoveStep::AfterRename);
     let unchanged = std::fs::symlink_metadata(&aside).is_ok_and(|moved| {
-        moved.is_file() && moved.len() == judged.len() && moved.modified().ok() == judged.modified().ok()
+        moved.is_file()
+            && !crate::util::reparse(&moved)
+            && moved.len() == judged.len()
+            && judged.modified().ok().is_some_and(|t| moved.modified().ok() == Some(t))
     });
     if unchanged {
+        on_step(RemoveStep::BeforeRemove);
         return std::fs::remove_file(&aside).is_ok();
     }
     // Written again since it was judged: put back, unless a newer record took its place.
@@ -375,10 +450,7 @@ fn pid_state(pid: u32) -> Option<bool> {
 
 #[cfg(windows)]
 fn record_pid_state(pid: u32, path: &Path) -> Option<bool> {
-    use std::os::windows::fs::MetadataExt as _;
-    let last_write = std::fs::metadata(path).ok()?.last_write_time();
-    (last_write != 0).then_some(())?;
-    windows_pid_state(pid, Some(last_write))
+    windows_pid_state(pid, Some(path))
 }
 
 /// Whether the process that wrote the record runs: the pid runs and started before the record
@@ -412,7 +484,8 @@ fn record_pid_state(pid: u32, path: &Path) -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn windows_pid_state(pid: u32, record_time: Option<u64>) -> Option<bool> {
+fn windows_pid_state(pid: u32, record: Option<&Path>) -> Option<bool> {
+    use std::os::windows::fs::MetadataExt as _;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
         WAIT_TIMEOUT,
@@ -421,14 +494,25 @@ fn windows_pid_state(pid: u32, record_time: Option<u64>) -> Option<bool> {
         GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         WaitForSingleObject,
     };
-    fn matches_record(handle: HANDLE, record_time: Option<u64>) -> Option<bool> {
-        let Some(record_time) = record_time else { return Some(true) };
+    fn matches_record(handle: HANDLE, record: Option<&Path>) -> Option<bool> {
+        let Some(path) = record else { return Some(true) };
+        let last_write = match std::fs::metadata(path) {
+            Ok(meta) => {
+                let t = meta.last_write_time();
+                (t != 0).then_some(t)?
+            }
+            Err(_) => {
+                // The process may have removed its record and exited since the liveness check above.
+                // SAFETY: `handle` is live; without SYNCHRONIZE, WaitForSingleObject fails and gives None.
+                return (unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0).then_some(false);
+            }
+        };
         let (mut creation, mut exit, mut kernel, mut user) =
             (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         // SAFETY: the process handle is live and each distinct FILETIME is writable until return.
         let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
         let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-        (ok && created != 0).then_some(created <= record_time)
+        (ok && created != 0).then_some(created <= last_write)
     }
     const STILL_ACTIVE: u32 = 259;
     if pid == 0 {
@@ -440,7 +524,7 @@ fn windows_pid_state(pid: u32, record_time: Option<u64>) -> Option<bool> {
         // A process handle is signalled once the process has ended, whatever its exit code.
         // SAFETY: `handle` was opened above with the right to wait on it; a zero timeout returns at once.
         let alive = match unsafe { WaitForSingleObject(handle, 0) } {
-            WAIT_TIMEOUT => matches_record(handle, record_time),
+            WAIT_TIMEOUT => matches_record(handle, record),
             WAIT_OBJECT_0 => Some(false),
             _ => None,
         };
@@ -465,7 +549,7 @@ fn windows_pid_state(pid: u32, record_time: Option<u64>) -> Option<bool> {
     // SAFETY: `handle` is a valid process handle opened above and `code` is a live u32 to write to.
     let ok = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
     let alive = match (ok, code) {
-        (true, STILL_ACTIVE) => matches_record(handle, record_time),
+        (true, STILL_ACTIVE) => matches_record(handle, record),
         (true, _) => Some(false),
         _ => None,
     };
@@ -610,19 +694,16 @@ mod tests {
         let work = config.accounts[1].cli_dir.join("sessions");
         let unconfigured = roots.accounts_dir().join("removed").join("cli").join("sessions");
         let record = |pid: u32| json!({"pid":pid,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string();
-        let ended = [
-            main.join(format!("{DEAD}.json")),
-            work.join(format!("{}.json", DEAD - 1)),
-            unconfigured.join(format!("{DEAD}.json")),
-        ];
+        let ended = [main.join(format!("{DEAD}.json")), work.join(format!("{}.json", DEAD - 1))];
         put(&ended[0], &record(DEAD));
         put(&ended[1], "{");
-        put(&ended[2], &json!({"sessionId":"x"}).to_string());
         let kept = [
             // A live process's record, a half-written one, and one written before it started.
             main.join(format!("{me}.json")),
             work.join(format!("{me}.json")),
             unconfigured.join(format!("{me}.json")),
+            // An unconfigured folder is not a configured account's own: left alone.
+            unconfigured.join(format!("{DEAD}.json")),
             // Its file name's process is gone, but it names a live one.
             main.join(format!("{}.json", DEAD - 2)),
             // Not records.
@@ -633,13 +714,19 @@ mod tests {
         put(&kept[1], "{\"pid\":");
         put(&kept[2], &record(me));
         written_at(&kept[2], std::time::UNIX_EPOCH);
-        put(&kept[3], &record(me));
-        put(&kept[4], &record(DEAD));
-        put(&kept[5], "x");
+        put(&kept[3], &json!({"sessionId":"x"}).to_string());
+        put(&kept[4], &record(me));
+        put(&kept[5], &record(DEAD));
+        put(&kept[6], "x");
         std::fs::create_dir_all(main.join(format!("{}.json", DEAD - 3))).unwrap();
-        assert_eq!(remove_ended(&roots, &config), 3);
+        assert_eq!(remove_ended(&roots, &config), 2);
         for path in &ended {
-            assert!(!path.exists() && !path.with_extension("json.ended").exists(), "{}", path.display());
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for dir in [&main, &work] {
+            let leftover =
+                std::fs::read_dir(dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+            assert!(!leftover, "no temporary files left in {}", dir.display());
         }
         for path in &kept {
             assert!(path.is_file(), "{}", path.display());
@@ -677,10 +764,166 @@ mod tests {
         put(&path, &new);
         assert!(!remove_unchanged(&path, &judged));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), new, "put back");
-        assert!(!path.with_extension("json.ended").exists());
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1, "no temporary file left");
         let judged = std::fs::symlink_metadata(&path).unwrap();
         assert!(remove_unchanged(&path, &judged));
-        assert!(!path.exists() && !path.with_extension("json.ended").exists());
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0, "record and temporary file both gone");
+    }
+
+    #[test]
+    fn concurrent_cleanup_skips_a_locked_folder() {
+        let t = TempDir::new("run-remove-lock");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let main = roots.primary_cli_dir().join("sessions");
+        let work = config.accounts[1].cli_dir.join("sessions");
+        let main_rec = main.join(format!("{DEAD}.json"));
+        let work_rec = work.join(format!("{DEAD}.json"));
+        put(&main_rec, &json!({"pid":DEAD}).to_string());
+        put(&work_rec, &json!({"pid":DEAD}).to_string());
+
+        let lock = crate::util::lock_beside(&cleanup_lock(&main)).unwrap();
+        assert_eq!(remove_ended(&roots, &config), 1, "only the unlocked folder is cleaned");
+        assert!(main_rec.is_file(), "locked folder left untouched");
+        assert!(!work_rec.exists(), "unlocked folder cleaned");
+        drop(lock);
+
+        assert_eq!(remove_ended(&roots, &config), 1, "cleaned once the lock is free");
+        assert!(!main_rec.exists());
+    }
+
+    #[test]
+    fn overlapping_removals_with_pid_reuse_do_not_delete_the_new_record() {
+        let t = TempDir::new("run-remove-unique-aside");
+        let path = t.0.join(format!("{DEAD}.json"));
+        put(&path, &json!({"pid":DEAD}).to_string());
+        written_at(&path, std::time::UNIX_EPOCH);
+        let judged = std::fs::symlink_metadata(&path).unwrap();
+        let new = json!({"pid":DEAD,"sessionId":"00000000-0000-4000-a000-00000000000c"}).to_string();
+
+        // Interleave two cleaners that judged the same old record: cleaner 1 moves it aside and
+        // confirms it unchanged; before cleaner 1 deletes its aside, a new session reuses the pid
+        // and writes `new`, and cleaner 2 moves `new` aside. With unique temporary names cleaner 1
+        // deletes only its own aside, and cleaner 2 puts `new` back.
+        let (first_ready_tx, first_ready_rx) = std::sync::mpsc::channel();
+        let (second_renamed_tx, second_renamed_rx) = std::sync::mpsc::channel();
+        let (first_done_tx, first_done_rx) = std::sync::mpsc::channel();
+
+        let (p1, j1) = (path.clone(), judged.clone());
+        let first = std::thread::spawn(move || {
+            let removed = remove_unchanged_with(&p1, &j1, |step| {
+                if step == RemoveStep::BeforeRemove {
+                    first_ready_tx.send(()).unwrap();
+                    second_renamed_rx.recv().unwrap();
+                }
+            });
+            first_done_tx.send(()).unwrap();
+            removed
+        });
+
+        first_ready_rx.recv().unwrap();
+        put(&path, &new);
+        let second = remove_unchanged_with(&path, &judged, |step| {
+            if step == RemoveStep::AfterRename {
+                second_renamed_tx.send(()).unwrap();
+                first_done_rx.recv().unwrap();
+            }
+        });
+
+        assert!(first.join().unwrap(), "the old ended record was removed");
+        assert!(!second, "the new session's record was kept");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), new, "new session record survived");
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1, "no temporary files left behind");
+    }
+
+    #[test]
+    fn remove_ended_cleans_only_configured_accounts_own_folders_and_never_follows_links() {
+        let link_dir = |link: &Path, target: &Path| {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            #[cfg(windows)]
+            crate::share::junction::create(link, target).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, link).unwrap();
+        };
+        let t = TempDir::new("run-remove-links");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work"), ("linked", "Linked")]);
+
+        // 1. Main's `sessions` folder is a link/junction into a backup.
+        let backup_sessions = t.0.join("backup").join("sessions");
+        let backup_main_rec = backup_sessions.join(format!("{DEAD}.json"));
+        put(&backup_main_rec, &json!({"pid":DEAD}).to_string());
+        let main_sessions_link = roots.primary_cli_dir().join("sessions");
+        link_dir(&main_sessions_link, &backup_sessions);
+
+        // 2. A configured account's `cli` folder is a link/junction into a backup.
+        let backup_cli = t.0.join("backup").join("linked-cli");
+        let backup_cli_rec = backup_cli.join("sessions").join(format!("{DEAD}.json"));
+        put(&backup_cli_rec, &json!({"pid":DEAD}).to_string());
+        let linked_cli_link = config.accounts[2].cli_dir.clone();
+        link_dir(&linked_cli_link, &backup_cli);
+
+        // 3. An unconfigured backup folder under `.claude-accounts`.
+        let unconfigured_rec =
+            roots.accounts_dir().join("backup-copy").join("cli").join("sessions").join(format!("{DEAD}.json"));
+        put(&unconfigured_rec, &json!({"pid":DEAD}).to_string());
+
+        // 4. A configured account's own real `sessions` folder: its plain ended record is removed,
+        //    while a symlinked record inside it (when the OS permits file symlinks) is left alone.
+        let work_sessions = config.accounts[1].cli_dir.join("sessions");
+        let work_rec = work_sessions.join(format!("{DEAD}.json"));
+        put(&work_rec, &json!({"pid":DEAD}).to_string());
+        let backup_file = t.0.join("backup").join("kept.json");
+        put(&backup_file, &json!({"pid":DEAD - 1}).to_string());
+        let linked_rec = work_sessions.join(format!("{}.json", DEAD - 1));
+        #[cfg(windows)]
+        let file_link_made = std::os::windows::fs::symlink_file(&backup_file, &linked_rec).is_ok();
+        #[cfg(unix)]
+        let file_link_made = std::os::unix::fs::symlink(&backup_file, &linked_rec).is_ok();
+
+        assert_eq!(remove_ended(&roots, &config), 1);
+        assert!(!work_rec.exists(), "configured account's own ended record is removed");
+        assert!(backup_main_rec.is_file(), "sessions symlink/junction into backup is untouched");
+        assert!(backup_cli_rec.is_file(), "cli symlink/junction into backup is untouched");
+        assert!(unconfigured_rec.is_file(), "unconfigured folder under accounts_dir is untouched");
+        assert!(backup_file.is_file(), "backup file target is untouched");
+        if file_link_made {
+            assert!(std::fs::symlink_metadata(&linked_rec).is_ok(), "symlinked record is untouched");
+        }
+
+        let _ = std::fs::remove_dir(&main_sessions_link);
+        let _ = std::fs::remove_dir(&linked_cli_link);
+    }
+
+    #[test]
+    fn a_dead_record_moved_during_a_scan_does_not_block_open() {
+        let t = TempDir::new("run-moved-during-scan");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let sessions = roots.primary_cli_dir().join("sessions");
+        let dead_path = sessions.join(format!("{DEAD}.json"));
+        put(&dead_path, &json!({"pid":DEAD,"sessionId":"00000000-0000-4000-a000-000000000001"}).to_string());
+
+        // Process existence is checked before reading the file: a dead pid's valid record is not
+        // read as an entry.
+        assert!(read_entry(&dead_path, DEAD, 0, || {}).is_none());
+
+        // When a concurrent cleanup moves the dead record aside between listing the folder and
+        // reading the entry, the scan stays complete (does not block Open) and does not retry.
+        let mut moved = false;
+        let start = std::time::Instant::now();
+        let (running, gap) = scan_folders_with(&roots, &config, Look::Wait, |path| {
+            moved = true;
+            let _ = std::fs::rename(path, path.with_extension("moved"));
+        });
+        assert!(moved);
+        assert_eq!((running, gap), (Vec::new(), None));
+        assert!(start.elapsed() < RETRY_PAUSE, "not waited on");
+
+        // Missing file for a dead process is still reported as ended, never unknown.
+        let missing = sessions.join(format!("{}.json", DEAD - 1));
+        assert_eq!(record_pid_state(DEAD, &missing), Some(false));
+        assert!(read_entry(&missing, DEAD, RETRIES, || panic!("dead pid must not wait")).is_none());
     }
 
     fn written_at(path: &Path, at: std::time::SystemTime) {

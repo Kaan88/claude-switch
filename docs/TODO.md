@@ -154,17 +154,20 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   `todo/ended-records`): Claude Code leaves `sessions/<pid>.json` behind when its process ends
   without cleaning up. Every reader goes through `running::scan_folders` (the session list, the
   account checks `cc_config::refuse_if_running`, the Open refusals and archive check in
-  `launch::history`, the tab identity checks; the version read in `cc_update/versions.rs` reads only
-  the records of processes the scan found running); a readable record already counted only while its
-  pid ran and started before the record was written. An unreadable record, or one naming no
-  session, now does the same instead of leaving the scan incomplete (which refused Open and the
-  account changes) or being waited for. Each full scan removes the records whose process is gone
-  (`running::remove_ended`, the item's first choice, as the housekeeping page does not list them):
-  moved aside and removed only when unchanged; a record whose pid now belongs to another program
-  is kept until that program ends (Linux start times move with the clock), and so is any whose
-  process may run or cannot be read (a pid whose start time cannot be read still leaves the scan
-  incomplete, as before). Tested with temp-folder fixtures on Linux; the Windows and
-  macOS halves by CI only; not seen against the owner's real `sessions` folders.
+  `launch::history`, the tab identity checks, and `cc_update/versions.rs`, which now takes
+  `"version"` straight from `Running::version` as read with the session id instead of re-reading or
+  caching by pid); a readable record already counted only while its pid ran and started before the
+  record was written, and whether the process exists is now checked before reading the record file
+  or its metadata so a record moved aside during a scan never blocks Open. An unreadable record, or
+  one naming no session, does the same instead of leaving the scan incomplete (which refused Open
+  and the account changes) or being waited for. Each full scan removes the records whose process is
+  gone (`running::remove_ended`, the item's first choice, as the housekeeping page does not list
+  them) in configured accounts' own folders only without following any symbolic link or junction,
+  one cleanup per folder at a time under a lock file (`.switch-ended.lock`), moving each aside
+  under a unique temporary name and removing it only when unchanged; a record whose pid now belongs
+  to another program is kept until that program ends (Linux start times move with the clock), and
+  so is any whose process may run or cannot be read (a pid whose start time cannot be read still
+  leaves the scan incomplete, as before). Tested with temp-folder fixtures on Windows and Linux.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project
