@@ -26,6 +26,21 @@ pub(super) const MANUAL: u8 = u8::MAX;
 pub(super) const OFFER_CAP: usize = 20;
 
 impl Restore {
+    pub(super) fn paused_row(&self) -> Option<&Entry> {
+        if let Some(super::RestorePause::Version(row, _)) = &self.pause { Some(row) } else { None }
+    }
+
+    /// The paused row is already owned by the batch. Keep other rows from a reread in order.
+    pub(super) fn without_paused(&self, mut rows: Vec<Entry>) -> Vec<Entry> {
+        if let Some(paused) = self.paused_row() {
+            let key = paused.answer_key();
+            if let Some(index) = rows.iter().position(|row| row.id == paused.id && row.answer_key() == key) {
+                rows.remove(index);
+            }
+        }
+        rows
+    }
+
     pub(super) fn retry_count(&self) -> usize {
         if self.deferred.is_empty() { self.kept.len() } else { self.deferred.len() }.min(OFFER_CAP)
     }
@@ -99,8 +114,9 @@ impl AppState {
         let ignored = u8::from(self.offer_waits() && !own.is_empty());
         let offer = self
             .restore
-            .pending
-            .iter()
+            .paused_row()
+            .into_iter()
+            .chain(&self.restore.pending)
             .map(|row| Entry { offered: row.offered.saturating_add(ignored), ..row.clone() });
         let rest = self
             .restore

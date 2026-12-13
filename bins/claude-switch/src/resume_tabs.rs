@@ -85,7 +85,7 @@ struct Entry {
 type RestoreTarget = (String, String);
 
 enum RestorePause {
-    Version(crate::cc_update::own::VerificationPending),
+    Version(Box<Entry>, crate::cc_update::own::VerificationPending),
     Records(Job<()>),
 }
 
@@ -173,6 +173,8 @@ pub struct Restore {
     pending: VecDeque<Entry>,
     waiting: Option<Entry>,
     pause: Option<RestorePause>,
+    /// A terminal restore batch skips private executables whose verification timed out.
+    pub(crate) timed_out_programs: HashSet<PathBuf>,
     /// The session and account named in a confirmation during this batch.
     approved: HashSet<RestoreTarget>,
     /// A running-record check already got its off-thread settling pass for this target.
@@ -747,7 +749,12 @@ impl AppState {
         if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
             // Only failed update-forced reopens are offered for manual recovery in this mode.
             if let Some(text) = self.restore.baseline.as_deref() {
-                let retry = decode(text).into_iter().filter(|row| row.offered == offer::UPDATE_RETRY).collect();
+                let retry = self
+                    .restore
+                    .without_paused(decode(text).into())
+                    .into_iter()
+                    .filter(|row| row.offered == offer::UPDATE_RETRY)
+                    .collect();
                 self.restore.deferred = autosave::union(retry, std::mem::take(&mut self.restore.deferred)).into();
             }
             file.iter().flat_map(|file| side::orphans(file)).for_each(|(_, left)| left.remove());
@@ -798,8 +805,9 @@ impl AppState {
                 autosave::union(std::mem::take(&mut self.restore.pending).into(), decode(&text)).into();
             self.autosave.adopt(left);
         }
-        self.restore.pending =
-            offer::partition(std::mem::take(&mut self.restore.pending).into(), &mut self.restore.deferred).into();
+        let pending = std::mem::take(&mut self.restore.pending);
+        let pending = self.restore.without_paused(pending.into());
+        self.restore.pending = offer::partition(pending, &mut self.restore.deferred).into();
     }
 
     /// Whether the running poll should read the process list for [`Self::identify_tabs`]: a
@@ -961,7 +969,8 @@ impl AppState {
         self.autosave_drain();
         let reset_all = all || self.restore.pending.is_empty() && self.restore.retry_count() == 0;
         if self.autosave.unread {
-            self.restore.answered_unread.extend(self.restore.pending.iter().map(Entry::answer_key));
+            let paused = self.restore.paused_row().map(Entry::answer_key);
+            self.restore.answered_unread.extend(self.restore.pending.iter().map(Entry::answer_key).chain(paused));
         }
         if all {
             self.restore.deferred.clear();
@@ -1039,6 +1048,7 @@ impl AppState {
         if !self.scanned || self.restore.started || self.restore.pending.is_empty() {
             return;
         }
+        self.restore.timed_out_programs.clear();
         self.restore.initial = self.tabs.active;
         self.restore.started = true;
         self.next_restore_tab(now);
@@ -1055,7 +1065,7 @@ impl AppState {
             }
             if entry.fresh() {
                 if let Some(probe) = self.restore_fresh(&entry) {
-                    self.pause_restore(entry, RestorePause::Version(probe));
+                    self.restore.pause = Some(RestorePause::Version(Box::new(entry), probe));
                     return;
                 }
                 continue;
@@ -1102,27 +1112,31 @@ impl AppState {
     }
 
     fn pause_restore(&mut self, entry: Entry, pause: RestorePause) {
-        self.restore.pending.push_front(entry);
+        if matches!(pause, RestorePause::Records(_)) {
+            self.restore.pending.push_front(entry);
+        }
         self.restore.pause = Some(pause);
     }
 
     pub(crate) fn continue_paused_restore(&mut self, now: Instant) -> bool {
-        if self.restore.pause.is_none() || self.quit || !self.nothing_over() || self.picture_overlay() {
+        if self.quit || !self.nothing_over() || self.picture_overlay() {
             return false;
         }
-        let ready = match &self.restore.pause {
-            Some(RestorePause::Version(probe)) => probe.finished(),
-            Some(RestorePause::Records(job)) => job.take().is_some() || !job.running(),
-            None => false,
+        let Some(pause) = &self.restore.pause else { return false };
+        let ready = match pause {
+            RestorePause::Version(_, probe) => probe.finished(),
+            RestorePause::Records(job) => job.take().is_some() || !job.running(),
         };
         if !ready {
             return false;
         }
-        if let Some(RestorePause::Version(probe)) = self.restore.pause.take()
-            && let Some(why) = probe.timeout()
-            && let Some(entry) = self.restore.pending.pop_front()
-        {
-            self.restore_failed(&entry, why);
+        if let Some(RestorePause::Version(entry, probe)) = self.restore.pause.take() {
+            if let Some(why) = probe.timeout() {
+                self.restore.timed_out_programs.insert(probe.program().to_owned());
+                self.restore_failed(&entry, why);
+            } else {
+                self.restore.pending.push_front(*entry);
+            }
         }
         self.next_restore_tab(now);
         true
@@ -1185,7 +1199,10 @@ impl AppState {
             }
             Ok((Err(e), _)) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
-                    return Some(RestorePause::Version(probe));
+                    return Some(RestorePause::Version(Box::new(item.clone()), probe));
+                }
+                if let Some(program) = crate::cc_update::own::timed_out_program(&e) {
+                    self.restore.timed_out_programs.insert(program.to_owned());
                 }
                 self.restore_failed(item, &e.to_string());
                 None
@@ -1270,7 +1287,12 @@ impl AppState {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
                     return Some(probe);
                 }
-                self.restore_fresh_failed(item, &e.to_string());
+                if let Some(program) = crate::cc_update::own::timed_out_program(&e) {
+                    self.restore.timed_out_programs.insert(program.to_owned());
+                    self.restore_failed(item, &e.to_string());
+                } else {
+                    self.restore_fresh_failed(item, &e.to_string());
+                }
                 None
             }
             Err(e) => {

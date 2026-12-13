@@ -209,11 +209,19 @@ impl Own {
         Ok(program)
     }
 
-    fn launch_program(&self, wake: Option<Wake>, wait: bool) -> io::Result<PathBuf> {
+    fn launch_program(
+        &self,
+        wake: Option<Wake>,
+        wait: bool,
+        batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+    ) -> io::Result<PathBuf> {
         let hint = |why| io::Error::other(format!("{why}. {REINSTALL}"));
         let snapshot = self.snapshot().map_err(|e| hint(format!("Switch's copy could not be read ({e})")))?;
         let release = snapshot.current.ok_or_else(|| hint("Switch's checked Claude Code is missing".to_owned()))?;
         let program = self.checked_path(&release).map_err(hint)?;
+        if batch_timeouts.is_some_and(|paths| paths.contains(&program)) {
+            return Err(VerificationTimeout::error(&program));
+        }
         let (stamp, probe, new) = probe_for(&program).map_err(hint)?;
         if let Some(wake) = wake {
             *probe.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
@@ -232,12 +240,11 @@ impl Own {
                     hint(why)
                 })?;
         }
-        let actual = probe
-            .result
-            .get()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, VerificationPending(probe.clone())))?;
+        let actual = probe.result.get().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, VerificationPending(probe.clone(), program.clone()))
+        })?;
         require_version(actual, &release.version).map_err(|error| match error {
-            ProbeError::HashTimeout => io::Error::new(io::ErrorKind::TimedOut, HASH_TIMEOUT),
+            ProbeError::HashTimeout => VerificationTimeout::error(&program),
             ProbeError::Failed(why) => hint(why),
         })?;
         Ok(program)
@@ -284,7 +291,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
 type Wake = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
-pub(crate) struct VerificationPending(Arc<Probe>);
+pub(crate) struct VerificationPending(Arc<Probe>, PathBuf);
 
 impl VerificationPending {
     pub(crate) fn finished(&self) -> bool {
@@ -293,6 +300,10 @@ impl VerificationPending {
 
     pub(crate) fn timeout(&self) -> Option<&'static str> {
         matches!(self.0.result.get(), Some(Err(ProbeError::HashTimeout))).then_some(HASH_TIMEOUT)
+    }
+
+    pub(crate) fn program(&self) -> &Path {
+        &self.1
     }
 }
 
@@ -309,6 +320,27 @@ impl std::fmt::Display for VerificationPending {
 }
 
 impl std::error::Error for VerificationPending {}
+
+#[derive(Debug)]
+struct VerificationTimeout(PathBuf);
+
+impl VerificationTimeout {
+    fn error(program: &Path) -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, Self(program.to_owned()))
+    }
+}
+
+impl std::fmt::Display for VerificationTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(HASH_TIMEOUT)
+    }
+}
+
+impl std::error::Error for VerificationTimeout {}
+
+pub(crate) fn timed_out_program(error: &io::Error) -> Option<&Path> {
+    Some(&error.get_ref()?.downcast_ref::<VerificationTimeout>()?.0)
+}
 
 pub(crate) fn verification_pending(error: &io::Error) -> Option<VerificationPending> {
     error.get_ref()?.downcast_ref::<VerificationPending>().cloned()
@@ -477,6 +509,13 @@ pub(crate) fn hold_version_probe_for_test(program: &Path, version: Version) -> i
     let (stamp, probe, new) = probe_for(program).unwrap();
     assert!(new);
     move || probe.run(&stamp, &version, lookup::VERSION_LIMIT)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn hold_hash_timeout_for_test(program: &Path) -> impl FnOnce() + use<> {
+    let (_, probe, new) = probe_for(program).unwrap();
+    assert!(new);
+    move || probe.result.set(Err(ProbeError::HashTimeout)).unwrap()
 }
 
 pub fn platform() -> Option<&'static str> {
@@ -726,23 +765,32 @@ pub fn in_use() -> Option<Own> {
 
 /// Some(Err) means the launch must stop. None leaves other programs to their usual resolver.
 pub fn program_for(program: &Path) -> Option<io::Result<PathBuf>> {
-    program_for_with_wake(program, None)
+    program_for_with_wake(program, None, None)
 }
 
 /// For command-line entry points and background workers.
 pub fn program_for_worker(program: &Path) -> Option<io::Result<PathBuf>> {
-    selected_program(program, None, true)
+    selected_program(program, None, true, None)
 }
 
-pub fn program_for_with_wake(program: &Path, wake: Option<Wake>) -> Option<io::Result<PathBuf>> {
-    selected_program(program, wake, false)
+pub fn program_for_with_wake(
+    program: &Path,
+    wake: Option<Wake>,
+    batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<io::Result<PathBuf>> {
+    selected_program(program, wake, false, batch_timeouts)
 }
 
-fn selected_program(program: &Path, wake: Option<Wake>, wait: bool) -> Option<io::Result<PathBuf>> {
+fn selected_program(
+    program: &Path,
+    wake: Option<Wake>,
+    wait: bool,
+    batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<io::Result<PathBuf>> {
     let (own, enabled) = selection()?;
     (enabled && crate::term::is_claude_program(program) || owns_path(&own, program)).then(|| {
         platform().ok_or_else(|| io::Error::other(UNSUPPORTED))?;
-        own.launch_program(wake, wait)
+        own.launch_program(wake, wait, batch_timeouts)
     })
 }
 
@@ -768,7 +816,7 @@ pub(crate) fn guard_spawn(program: &Path) -> io::Result<()> {
     let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
     match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
         Some(Ok(_)) => Ok(()),
-        Some(Err(ProbeError::HashTimeout)) => Err(io::Error::new(io::ErrorKind::TimedOut, HASH_TIMEOUT)),
+        Some(Err(ProbeError::HashTimeout)) => Err(VerificationTimeout::error(program)),
         Some(Err(ProbeError::Failed(why))) => Err(hint(why.clone())),
         None => Err(hint("Switch's Claude Code has not been verified for this launch".into())),
     }

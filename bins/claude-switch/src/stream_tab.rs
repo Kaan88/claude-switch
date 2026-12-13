@@ -160,7 +160,7 @@ pub(crate) fn spawn_now(spawn: &Spawn, suggestions: bool) -> Spawn {
 
 pub(crate) fn resolve_spawn(mut spawn: Spawn, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Spawn> {
     use crate::cc_update::own;
-    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake))) {
+    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake)), None) {
         spawn.program = program?;
         let (name, value) = own::NO_SELF_UPDATE;
         spawn.env.retain(|(key, _)| !key.eq_ignore_ascii_case(name));

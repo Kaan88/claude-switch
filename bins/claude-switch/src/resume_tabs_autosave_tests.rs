@@ -177,25 +177,32 @@ fn restoring_a_fresh_row_launches_a_pty_and_delivers_its_draft_to_the_new_pane()
     assert_eq!(chat.draft(), Some(draft));
 }
 
-#[test]
 #[cfg(windows)]
-fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
+fn private_restore_fixture(name: &str) -> (Fixture, std::path::PathBuf, mdshared_app::update::Version) {
     use crate::cc_update::own;
-
-    let Fixture { _scratch: _keep, file, .. } = fixture("cs-restore-version-probe");
-    let mut app = AppState::new(app_source(&file), None, Default::default());
-    let own = own::Own::at(app.source.roots().unwrap());
+    let mut fixture = fixture(name);
+    fixture.app = AppState::new(app_source(&fixture.file), None, Default::default());
+    let own = own::Own::at(fixture.app.source.roots().unwrap());
     let stage = own.stage().unwrap();
     let program = own::Own::staged_program(&stage);
     std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
     let version = "2.1.340".parse().unwrap();
     own::record_for_test(&program, &version).unwrap();
     own.publish(&Default::default(), false, stage, &version).unwrap();
-    let finish = own::hold_version_probe_for_test(&program, version);
-    app.config.updates.claude_code = false;
-    app.config.updates.own_copy = true;
-    app.cc_follow_own();
+    fixture.app.config.updates.claude_code = false;
+    fixture.app.config.updates.own_copy = true;
+    fixture.app.cc_follow_own();
+    (fixture, program, version)
+}
 
+#[test]
+#[cfg(windows)]
+fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
+    use crate::cc_update::own;
+
+    let (Fixture { _scratch: _keep, mut app, file }, program, version) =
+        private_restore_fixture("cs-restore-version-probe");
+    let finish = own::hold_version_probe_for_test(&program, version);
     let draft = crate::view::chat::Draft { text: "keep this draft".into(), ..Default::default() };
     let fresh = Entry {
         id: String::new(),
@@ -205,17 +212,17 @@ fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
         chat: Some(true),
         ..row(A)
     };
-    std::fs::write(&file, encode([fresh])).unwrap();
+    std::fs::write(&file, encode([fresh.clone()])).unwrap();
     app.load_tab_restore();
     app.scanned = true;
     crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
     app.begin_tab_restore(Instant::now());
     assert!(app.restore.started && app.restore.pause.is_some());
-    assert_eq!(app.restore.pending.len(), 1);
+    assert_eq!(app.rows_to_save(vec![]), std::slice::from_ref(&fresh));
     assert!(app.restore.failures.is_empty());
     assert!(app.tabs.shown().is_none());
     assert!(!app.drain_stream_tabs(Instant::now()));
-    assert_eq!(app.restore.pending.len(), 1);
+    assert_eq!(app.rows_to_save(vec![]), std::slice::from_ref(&fresh));
 
     app.dialog = Some(crate::dialogs::Dialog::About);
     std::thread::spawn(finish).join().unwrap();
@@ -226,6 +233,77 @@ fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
     let tab = app.tabs.shown().unwrap();
     assert!(tab.term.pty.is_some());
     assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    own::follow(None, false);
+}
+
+#[cfg(windows)]
+fn fresh_terminal(file: &std::path::Path, draft: &str) -> Entry {
+    Entry {
+        id: String::new(),
+        cwd: file.parent().unwrap().to_owned(),
+        draft: Some(crate::view::chat::Draft { text: draft.into(), ..Default::default() }),
+        engine: Some(crate::stream_tab::SavedEngine::Terminal),
+        ..row(A)
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_reread_during_verification_only_defers_the_timed_out_row() {
+    use crate::cc_update::own;
+
+    let (Fixture { _scratch: _keep, mut app, file }, program, _) = private_restore_fixture("cs-reread-hash");
+    let time_out = own::hold_hash_timeout_for_test(&program);
+    let fresh = fresh_terminal(&file, "keep the paused tab's draft");
+    app.restore.pending.push_back(fresh.clone());
+    app.scanned = true;
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pause.is_some());
+
+    let opencode = Entry::opencode(file.parent().unwrap().to_owned(), false);
+    std::fs::write(&file, encode([opencode.clone(), fresh.clone()])).unwrap();
+    app.restore.load_snapshot_retrying(&file).unwrap();
+    app.offer_loaded();
+    assert_eq!(app.restore.pending.front(), Some(&opencode));
+    assert_eq!(app.rows_to_save(vec![]), [fresh.clone(), opencode.clone()]);
+
+    app.source = Source::Demo;
+    time_out();
+    assert!(app.continue_paused_restore(Instant::now()));
+    let reopened: Vec<_> = app.tabs.list.iter().filter_map(|tab| tab.opencode.as_deref()).collect();
+    assert_eq!(reopened, [opencode.cwd.as_path()]);
+    assert_eq!(app.restore.kept, [fresh]);
+    own::follow(None, false);
+}
+
+#[test]
+#[cfg(windows)]
+fn terminal_restore_shares_one_hash_timeout_and_rechecks_on_the_next_retry() {
+    use crate::cc_update::own;
+
+    let (Fixture { _scratch: _keep, mut app, file }, program, version) = private_restore_fixture("cs-batch-hash");
+    let time_out = own::hold_hash_timeout_for_test(&program);
+    let first = fresh_terminal(&file, "first draft");
+    let second = fresh_terminal(&file, "second draft");
+    app.restore.pending = [first.clone(), second.clone()].into();
+    app.scanned = true;
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pause.is_some());
+
+    time_out();
+    assert!(app.continue_paused_restore(Instant::now()));
+    assert!(!app.restore.started && app.restore.pause.is_none(), "the batch waits on no second hash");
+    assert_eq!(app.restore.kept, [first, second]);
+    assert!(app.tabs.list.is_empty());
+
+    // A fresh probe can reserve the same executable, and the explicit retry waits for it.
+    let finish = own::hold_version_probe_for_test(&program, version);
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pause.is_some());
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    finish();
+    assert!(app.continue_paused_restore(Instant::now()));
+    assert!(app.tabs.list.iter().any(|tab| tab.term.pty.is_some()));
     own::follow(None, false);
 }
 
