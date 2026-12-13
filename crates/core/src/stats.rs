@@ -161,7 +161,7 @@ pub fn collect(input: impl io::Read, cancelled: impl Fn() -> bool) -> io::Result
         }
         stats.pictures += pictures;
         if kind == LineKind::User {
-            let chars = prompts(message).map(|s| s.chars().count() as u64).sum::<u64>();
+            let chars = prompts(kind, message).map(|s| s.chars().count() as u64).sum::<u64>();
             user_chars += chars;
             stats.turns += usize::from(prompt || chars != 0);
         } else {

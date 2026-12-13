@@ -46,11 +46,52 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
             start = stop;
         }
     };
-    while let Some(open) = text[offset..].find("<system-reminder") {
-        let open = offset + open;
-        keep(offset, open);
-        let Some(close) = text[open..].find("</system-reminder>") else { return result };
-        offset = open + close + "</system-reminder>".len();
+    // Reminders can span text blocks. Paste tags only protect text within their own block.
+    let blocks = std::iter::once(0).chain(ends.iter().copied()).zip(ends.iter().copied());
+    let mut wrappers = blocks
+        .clone()
+        .flat_map(|(start, end)| {
+            crate::transcript::paste_wrappers(&text[start..end])
+                .map(move |(span, _)| start + span.start..start + span.end)
+        })
+        .peekable();
+    let mut literals = blocks
+        .flat_map(|(start, end)| {
+            crate::transcript::literal_paste_tags(&text[start..end])
+                .map(move |span| start + span.start..start + span.end)
+        })
+        .peekable();
+    let mut protected = |at| {
+        while wrappers.peek().is_some_and(|span| span.end <= at) {
+            wrappers.next();
+        }
+        while literals.peek().is_some_and(|span| span.end <= at) {
+            literals.next();
+        }
+        wrappers.peek().is_some_and(|span| span.contains(&at)) || literals.peek().is_some_and(|span| span.contains(&at))
+    };
+    const TAG: &str = "system-reminder";
+    let mut depth = 0;
+    for (at, _) in text.match_indices(TAG) {
+        let tail = &text[at + TAG.len()..];
+        if text[..at].ends_with('<') && reminder_opens(tail) && !protected(at - 1) {
+            if depth == 0 {
+                keep(offset, at - 1);
+            }
+            depth += 1;
+        } else if depth > 0
+            && text[..at].ends_with("</")
+            && let Some(rest) = tail.trim_ascii_start().strip_prefix('>')
+            && !protected(at - 2)
+        {
+            depth -= 1;
+            if depth == 0 {
+                offset = text.len() - rest.len();
+            }
+        }
+    }
+    if depth != 0 {
+        return result;
     }
     keep(offset, text.len());
     for block in &mut result {
@@ -63,39 +104,80 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
     result
 }
 
+/// The text after the tag name must finish an opening tag. Quotes can enclose a greater-than sign.
+fn reminder_opens(tail: &str) -> bool {
+    match tail.as_bytes().first() {
+        Some(b'>') => return true,
+        Some(byte) if byte.is_ascii_whitespace() => {}
+        _ => return false,
+    }
+    let mut quote = None;
+    for (at, byte) in tail.bytes().enumerate() {
+        match (quote, byte) {
+            // Stop at another tag even if this one has an unterminated quote.
+            (_, b'<') => return false,
+            (Some(open), byte) if open == byte => quote = None,
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'>') => return !tail[..at].trim_ascii_end().ends_with('/'),
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn user_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
     strip_blocks(blocks).into_iter().filter(|text| {
         let text = text.trim_start();
-        !text.is_empty()
-            && ![
-                "<local-command-",
-                "<command/>",
-                "<command>",
-                "<command-name>",
-                "<command-message>",
-                "<command-args>",
-                "<task-notification>",
-                "<teammate-message",
-                "<tool-result",
-                "<tool_result",
-                "<ide_opened_file",
-                "<ide_selection",
-            ]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+        !text.is_empty() && !internal_prefix(text)
     })
 }
 
+/// Tags that introduce Claude Code’s own records.
+pub(crate) fn internal_prefix(text: &str) -> bool {
+    [
+        "<local-command-",
+        "<command/>",
+        "<command>",
+        "<command-name>",
+        "<command-message>",
+        "<command-args>",
+        "<task-notification>",
+        "<teammate-message",
+        "<tool-result",
+        "<tool_result",
+        "<ide_opened_file",
+        "<ide_selection",
+        "<system-reminder",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
 /// Index, naming, search and stats do not treat other blocks of an internal record as prompts.
-pub(crate) fn prompt_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
+pub(crate) fn prompt_blocks<'a>(
+    blocks: impl IntoIterator<Item = &'a str>,
+    envelope: crate::transcript::PasteEnvelope,
+) -> impl Iterator<Item = String> {
     let mut cleaned = strip_blocks(blocks);
     for block in &mut cleaned {
-        if let std::borrow::Cow::Owned(text) = crate::transcript::unwrap_pastes(block) {
-            *block = text;
+        let leading = block.trim_start();
+        if internal_prefix(leading) {
+            cleaned.clear();
+            break;
         }
-    }
-    if cleaned.iter().any(|block| block.trim_start().starts_with('<')) {
-        cleaned.clear();
+        match crate::transcript::unwrap_pastes(block, envelope) {
+            std::borrow::Cow::Owned(text) => *block = text,
+            std::borrow::Cow::Borrowed(_)
+                if leading.starts_with('<') && crate::transcript::prompt_text(block).is_none() =>
+            {
+                cleaned.clear();
+                break;
+            }
+            std::borrow::Cow::Borrowed(_) => {}
+        }
     }
     cleaned.into_iter().filter(|block| !block.trim().is_empty())
 }

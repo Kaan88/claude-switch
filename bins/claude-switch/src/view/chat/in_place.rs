@@ -3170,7 +3170,11 @@ Continue.",
         let prompt = st.tabs.get(tab).unwrap().in_place.as_ref().unwrap().prompt.clone();
         assert_eq!(prompt, "## Goal\n\nKeep going.\nNext line.\n");
         assert!(super::super::submission::send_bytes(&[], &prompt).is_some(), "the gate takes it");
-        assert!(super::super::submission::send_bytes(&[], text).is_none(), "as it would not the original");
+        assert_eq!(
+            super::super::submission::send_bytes(&[], text).unwrap(),
+            format!("\x1b[200~{text}\x1b[201~").as_bytes(),
+            "the gate also takes the original bytes"
+        );
 
         // Through the gate: sent as the first message, and done.
         let mut r = Real::new("crlf");

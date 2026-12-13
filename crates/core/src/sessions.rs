@@ -203,7 +203,9 @@ fn prompt_text(v: &Value) -> Option<String> {
     if !crate::prompt_clean::main_user(v) {
         return None;
     }
-    let clean = crate::prompt_clean::prompt_blocks(texts(v)).collect::<Vec<_>>().join(" ");
+    let clean = crate::prompt_clean::prompt_blocks(texts(v), crate::transcript::PasteEnvelope::User)
+        .collect::<Vec<_>>()
+        .join(" ");
     (!clean.trim().is_empty()).then_some(clean)
 }
 

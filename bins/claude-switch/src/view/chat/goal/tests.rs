@@ -2127,7 +2127,7 @@ fn review_notice_precedes_file_arguments_and_is_spent_only_on_enter() {
     f.send("read this");
     let writes = f.writes();
     let paste = String::from_utf8_lossy(&writes[0]);
-    assert!(paste.starts_with(&format!("\x1b[200~{}\r\r", goal::OVER_NOTICE)), "{paste:?}");
+    assert!(paste.starts_with(&format!("\x1b[200~{}\n\n", goal::OVER_NOTICE)), "{paste:?}");
     assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     f.show(crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER);
     f.pass(SECOND / 10);

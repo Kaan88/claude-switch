@@ -138,7 +138,10 @@ mod tests {
     #[test]
     fn the_log_keeps_names_never_content_and_only_the_last_lines() {
         let mut log = Log::default();
-        log.outgoing(&Outgoing::Say { uuid: "u".into(), content: Content::Text("a secret prompt".into()) }, 40);
+        log.outgoing(
+            &Outgoing::Say { uuid: "u".into(), content: Content::Text("a secret prompt".into()), pastes: Vec::new() },
+            40,
+        );
         log.incoming(&parse(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cat secret"}}}"#), 120);
         let text = log.text();
         assert!(!text.contains("secret"), "{text}");

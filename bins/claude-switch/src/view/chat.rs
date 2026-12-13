@@ -14,6 +14,7 @@ mod layout;
 pub(crate) mod limit_wait;
 pub(crate) mod mcp_warning;
 mod paint;
+mod pasted;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
@@ -40,6 +41,7 @@ mod terminal_card;
 mod undo;
 mod welcome;
 
+pub(in crate::view) use clipboard::copy_text as copy_draft_text;
 pub(crate) use commands::handover_plugin_installed;
 pub(crate) use commands::valid_name as valid_command_name;
 pub(crate) use drawer_panes::shell_grid;
@@ -49,6 +51,7 @@ pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
+pub(in crate::view) use pasted::line_breaks;
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 pub use shortcuts::MenuMode;
@@ -400,6 +403,9 @@ pub struct Chat {
     editor_words: Option<std::ops::Range<usize>>,
     chips: Vec<Chip>,
     chip_page: usize,
+    /// The box is over a subagent's conversation, and sends to that agent: a long paste stays
+    /// text there (no cards; `question::agent_send`).
+    pub(super) agent_box: bool,
     /// The draft is a command for Claude Code's shell mode (`!`, `shell.rs`).
     shell_mode: bool,
     recall: recall::Recall,
@@ -560,14 +566,11 @@ impl Chat {
                 _ => None,
             })
             .collect();
-        let text = &self.editor.text;
+        // A card's paste goes back where its mark stands: a draft saves text and files only.
+        let text = self.draft_text();
         let unsent = self.outbox.unsent();
-        (!text.is_empty() || !files.is_empty() || self.shell_mode || !unsent.is_empty()).then(|| Draft {
-            text: text.clone(),
-            files,
-            shell: self.shell_mode,
-            unsent,
-        })
+        let some = !text.is_empty() || !files.is_empty() || self.shell_mode || !unsent.is_empty();
+        some.then_some(Draft { text, files, shell: self.shell_mode, unsent })
     }
 
     /// The box holds a picture that only lives in memory (pasted, or still loading): a [`Draft`]
@@ -628,15 +631,14 @@ impl Chat {
         }
         // Drafts waiting apart stay apart, behind any already waiting.
         self.outbox.restore_unsent(draft.unsent);
-        let (old, new) = (self.editor.text.clone(), draft.text);
-        let text = match (old.is_empty(), new.is_empty()) {
-            (_, true) => old,
-            (true, false) => new,
-            (false, false) => format!("{old}\n\n{new}"),
-        };
-        self.editor.set(text);
         let end = self.editor.text.len();
-        self.editor.move_to(end, false);
+        if draft.text.is_empty() {
+            self.editor.move_to(end, false);
+        } else {
+            self.recall.end();
+            let suffix = if end == 0 { draft.text } else { format!("\n\n{}", draft.text) };
+            self.editor.swap(end..end, &suffix);
+        }
         self.chips.extend(draft.files.into_iter().map(Chip::Path));
         true
     }

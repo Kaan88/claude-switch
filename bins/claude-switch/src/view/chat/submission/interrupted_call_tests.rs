@@ -64,7 +64,7 @@ fn message(text: &str) -> Vec<Vec<u8>> {
 }
 
 fn paste(text: &str) -> Vec<Vec<u8>> {
-    vec![format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r")).into_bytes()]
+    vec![format!("\x1b[200~{text}\x1b[201~").into_bytes()]
 }
 
 /// The report's screen with `text` on its input and the cursor after it.

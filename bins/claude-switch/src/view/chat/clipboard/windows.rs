@@ -22,9 +22,10 @@ use super::{
 use formats::{Entry, PreparedBlock};
 
 const BITMAP: u32 = 2;
+const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
 const DIB: u32 = 8;
 const DIB_V5: u32 = 17;
-const BUSY: &str = "The clipboard is busy. Try again in a moment.";
+
 const WRITE: &str = "Chat couldn’t put the picture on the clipboard.";
 const CHANGED: &str = "The clipboard changed while staging pictures. Check the terminal. Draft kept.";
 const MAX_BACKUP_BYTES: usize = 192 * 1024 * 1024;
@@ -91,7 +92,27 @@ impl Open {
     fn new(owner: Option<&Owner>) -> Result<Self, &'static str> {
         let hwnd = owner.map_or(null_mut(), |o| o.0);
         // SAFETY: `hwnd` is either null for reading or our live, thread-local window.
-        if unsafe { OpenClipboard(hwnd) } == 0 { Err(BUSY) } else { Ok(Self) }
+        if unsafe { OpenClipboard(hwnd) } == 0 { Err(super::BUSY) } else { Ok(Self) }
+    }
+
+    fn html(&self) -> Option<Vec<u8>> {
+        // SAFETY: The format name is NUL-terminated and this guard holds the clipboard open.
+        let id = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+        if !self.available(id) {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(id) };
+        if handle.is_null() {
+            return None;
+        }
+        formats::with_global(handle, |ptr| {
+            // SAFETY: The block is locked for the duration of this closure.
+            let size = unsafe { GlobalSize(handle) }.min(mdshared_ui::cf_html::MAX_BYTES + 1);
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            (end <= mdshared_ui::cf_html::MAX_BYTES).then(|| bytes[..end].to_vec())
+        })
+        .flatten()
     }
 
     fn available(&self, id: u32) -> bool {
@@ -184,10 +205,50 @@ impl Drop for Open {
     }
 }
 
+/// Takes text and its optional HTML from the same clipboard open.
+pub(in crate::view::chat) fn text(read_html: bool) -> Result<Option<String>, &'static str> {
+    let open = Open::new(None)?;
+    // SAFETY: The clipboard is open on this thread. The OS owns the text handle.
+    let handle = unsafe { GetClipboardData(UNICODE_TEXT) };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    let text = formats::with_global(handle, |ptr| {
+        // SAFETY: The locked clipboard block contains up to this many UTF-16 code units.
+        let count = unsafe { GlobalSize(handle) } / size_of::<u16>();
+        let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count) };
+        decode_text(units)
+    })
+    .filter(|text| !text.is_empty());
+    let Some(text) = text else { return Ok(None) };
+    Ok(Some(super::super::rich_paste::pasted(text, move || {
+        let html = if read_html { open.html() } else { None };
+        drop(open);
+        mdshared_ui::cf_html::fragment(&html?)
+    })))
+}
+
+/// Publishes the draft's original line endings to CF_UNICODETEXT.
+pub(in crate::view) fn copy_text(text: &str) -> Result<(), &'static str> {
+    let mut entry = Entry::bytes(UNICODE_TEXT, &encode_text(text)).ok_or(super::COPY_FAILED)?;
+    let owner = Owner::new()?;
+    let open = Open::new(Some(&owner))?;
+    if open.empty() && entry.publish() { Ok(()) } else { Err(super::COPY_FAILED) }
+}
+
+fn encode_text(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+fn decode_text(units: &[u16]) -> String {
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
 /// Put text on the clipboard with a single attempt to open it.
 pub(crate) fn try_copy_text(text: &str) -> Result<(), &'static str> {
     if STAGING.load(Ordering::Acquire) {
-        return Err(BUSY);
+        return Err(super::BUSY);
     }
     const TEXT_ERROR: &str = "Could not copy text to the clipboard.";
     let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
@@ -202,7 +263,7 @@ pub(in crate::view::chat) fn picture(
     wake: Option<crate::view::Wake>,
 ) -> Result<Option<LoadingPicture>, &'static str> {
     if STAGING.load(Ordering::Acquire) {
-        return Err(BUSY);
+        return Err(super::BUSY);
     }
     // SAFETY: The registered name is static and NUL terminated.
     let png_id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
@@ -380,7 +441,7 @@ impl Lease {
         } else {
             // A second Switch window must not take our staged image as its backup.
             if open.available(session.marker) && !unsafe { GetClipboardOwner() }.is_null() {
-                return Err(ShowError::Other(BUSY));
+                return Err(ShowError::Other(super::BUSY));
             }
             self.saved = Some(open.save().for_send(allow_loss)?);
         }
@@ -524,6 +585,23 @@ fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copying_draft_text_keeps_lf_and_mixed_endings_in_native_clipboard_data() {
+        for text in ["a\nb\n", "\r\n\u{e000}\tb\rc\n"] {
+            let bytes = super::encode_text(text);
+            let units: Vec<_> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+            assert_eq!(units.last(), Some(&0));
+            assert_eq!(super::decode_text(&units), text);
+        }
+    }
+
+    #[test]
+    fn unicode_clipboard_text_keeps_crlf_tabs_and_private_use() {
+        let text = "\r\n\u{e000}\t\r\n";
+        let block: Vec<_> = text.encode_utf16().chain([0, 42]).collect();
+        assert_eq!(super::decode_text(&block), text);
+    }
+
     use super::*;
 
     #[test]

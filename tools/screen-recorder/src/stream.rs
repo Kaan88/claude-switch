@@ -447,7 +447,7 @@ impl Run {
         if label != "-" {
             self.labels.insert(label.to_owned(), id.clone());
         }
-        let line = wire::encode(&Outgoing::Say { uuid: id, content });
+        let line = wire::encode(&Outgoing::Say { uuid: id, content, pastes: Vec::new() });
         let Some(Value::Object(extra)) = extra else { return self.write(&line) };
         let mut message: Value = serde_json::from_str(&line).map_err(|e| format!("say: {e}"))?;
         if let Value::Object(m) = &mut message {

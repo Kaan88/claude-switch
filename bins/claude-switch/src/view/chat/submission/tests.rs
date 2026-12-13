@@ -399,6 +399,83 @@ fn several_lines_show_as_typed_or_as_the_paste_marker() {
 }
 
 #[test]
+fn each_paste_of_a_message_shows_as_its_own_marker_where_it_was_sent() {
+    let apart = super::screen::PASTES_APART;
+    let paste = "l1\nl2\nl3\nl4";
+    let long = "x".repeat(900);
+    let input = |text: &str| {
+        let mut screen = Screen::new(100, 20, 0);
+        screen.feed(format!("❯ {}", text.replace('\n', "\r\n  ")).as_bytes());
+        screen
+    };
+    // What was sent, in parts: a typed line and two cards; two cards alone; a card, typed text
+    // and a card; a card alone; long typed text and a card.
+    let two = format!("Look at this:{apart}{paste}{apart}{apart}{long}{apart}");
+    let two_alone = format!("{apart}{paste}{apart}{apart}{long}{apart}");
+    let mixed = format!("{apart}{paste}{apart} and then{apart}{long}{apart}");
+    let alone = format!("{apart}{paste}{apart}");
+    let long_typed = format!("t1\nt2\nt3\nt4{apart}{paste}{apart}");
+    let shows = |shown: &str, expected: &str| screen::shows_lines(&input(shown), expected);
+
+    // As Claude Code 2.1.346 shows two pastes after a typed line, or two cards alone.
+    assert!(shows("Look at this:[Pasted text #1 +3 lines][Pasted text #2]", &two));
+    assert!(shows("[Pasted text #1 +3 lines][Pasted text #2]", &two_alone));
+    // A marker may wrap onto the next row anywhere: at one of its spaces, inside
+    // "[Pasted text #", mid-word, or between digits.
+    assert!(shows("Look at this:[Pasted text #1 +3\nlines][Pasted text #2]", &two));
+    assert!(shows("Look at this:[Pasted\ntext #1 +3 lines][Pasted text #2]", &two));
+    assert!(shows("Look at this:[Pas\nted text #\n1 +3 lin\nes][Pasted text #2]", &two));
+    assert!(shows("Look at this:[\nPasted text #1 +3\nli\nnes]\n[Pasted text\n#2]", &two));
+    // A card, typed text, a card: each marker where its paste was sent.
+    assert!(shows("[Pasted text #1 +3 lines] and then[Pasted text #2]", &mixed));
+    assert!(shows("[Pasted text #1 +3 lines] and\n  then[Pasted text #2]", &mixed), "the typed text wraps too");
+    // A message that is only a paste.
+    assert!(shows("[Pasted text #1 +3 lines]", &alone));
+    assert!(shows("[Pasted\ntext #1 +3\nlines]", &alone));
+    // Long typed text (>2 breaks) may also collapse to its own marker, unlike short typed text.
+    assert!(shows("[Pasted text #1 +3 lines][Pasted text #2 +3 lines]", &long_typed));
+    assert!(shows("t1\nt2\nt3\nt4[Pasted text #1 +3 lines]", &long_typed));
+    assert!(
+        !shows("[Pasted text #1 +5 lines][Pasted text #2 +3 lines][Pasted text #3]", &two),
+        "short typed text never matches a third paste marker"
+    );
+    assert!(
+        !shows("[Pasted text #1 +5 lines][Pasted text #2 +3 lines][Pasted text #3]", &mixed),
+        "short text between cards never matches a marker"
+    );
+    // A newer version that shows a paste as it is, not as its marker.
+    assert!(shows("Look at this:l1\nl2\nl3\nl4[Pasted text #2]", &two));
+    assert!(shows(&format!("Look at this:l1\nl2\nl3\nl4{long}"), &two));
+    // The wrong count of cards: one of two, three for two, two for one, or a card missing.
+    assert!(!shows("Look at this:[Pasted text #1 +3 lines]", &two), "one marker for two cards");
+    assert!(!shows("Look at this:[Pasted text #1 +3 lines][Pasted text #2][Pasted text #3]", &two));
+    assert!(!shows("[Pasted text #1 +3 lines]", &two_alone), "one marker for two cards alone");
+    assert!(!shows("[Pasted text #1 +3 lines][Pasted text #2][Pasted text #3]", &two_alone));
+    assert!(!shows("[Pasted text #1 +3 lines][Pasted text #2]", &alone), "a card alone, a second marker");
+    assert!(!shows("[Pasted text #1 +3 lines]", &long_typed), "one marker for long typed + card");
+    assert!(!shows("[Pasted text #1 +3 lines] and then", &mixed));
+    assert!(!shows("[Pasted text #2]", &mixed));
+    // Other words, missing spaces, or no marker that reads as one.
+    assert!(!shows("Look at that:[Pasted text #1 +3 lines][Pasted text #2]", &two));
+    assert!(!shows("Look atthis:[Pasted text #1 +3 lines][Pasted text #2]", &two));
+    assert!(!shows("Look at this:[Pastedtext #1 +3 lines][Pasted text #2]", &two));
+    assert!(!shows("Look at this:[Pasted text #1 +3 lines] and later[Pasted text #2]", &mixed));
+    assert!(!shows("Look at this:[Pasted text #x +3 lines][Pasted text #2]", &two));
+    assert!(!shows("Look at this:[Pasted text #1 +3 lines][Pasted text]", &two));
+    assert!(!shows("Look at this:[Pasted text #1 3 lines][Pasted text #2]", &two));
+    assert!(!shows("Look at this: Pasted text #1 +3 lines][Pasted text #2]", &two));
+    // A marker's line count is Claude Code's to say: one line, or the singular.
+    assert!(shows("[Pasted text #1 +1 line]", &alone));
+    assert!(shows("[Pasted text #1]", &alone));
+    // The demo's echo is such an input, and a message without cards reads as before.
+    assert_eq!(screen::as_shown(&two), "Look at this:\n[Pasted text #1 +3 lines]\n[Pasted text #2]");
+    assert_eq!(screen::as_shown(&alone), "\n[Pasted text #1 +3 lines]");
+    assert!(shows(&screen::as_shown(&two), &two) && shows(&screen::as_shown(&mixed), &mixed));
+    assert_eq!(screen::as_shown("plain\ntext"), "plain\ntext");
+    assert!(screen::shows_lines(&input("a\nb"), "a\nb") && !screen::shows_lines(&input("a\nc"), "a\nb"));
+}
+
+#[test]
 fn a_draft_of_several_lines_does_not_read_as_a_wrapped_rename() {
     // `/rename Foo⏎bar`: Claude Code indents the second line as it does a wrapped row, but the
     // first row breaks where `bar` would have fitted after it.

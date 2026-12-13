@@ -943,6 +943,10 @@ impl AppState {
         match action {
             ui::Release::Miss => false,
             ui::Release::Handled => true,
+            ui::Release::ClipboardError(error) => {
+                self.toast(error.into(), cx.now());
+                true
+            }
             ui::Release::Stop(turn) => {
                 self.stop_conversation(cx, Some(turn));
                 true
