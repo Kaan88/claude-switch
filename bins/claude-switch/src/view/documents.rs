@@ -8,7 +8,7 @@ use super::links::{MAX_MARKDOWN, NamedFile};
 
 pub(super) enum Document {
     Markdown(String),
-    Text(String),
+    Text(Arc<str>),
     Picture(Arc<Image>),
 }
 
@@ -47,7 +47,7 @@ pub(super) fn read(file: &NamedFile) -> io::Result<Document> {
     if clipped {
         text.push_str("\n… preview capped at 1 MiB …");
     }
-    Ok(Document::Text(text))
+    Ok(Document::Text(Arc::from(text)))
 }
 
 pub(super) fn tail(file: &NamedFile) -> io::Result<Vec<String>> {
@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(lines.len(), 8);
         assert_eq!(lines[0], "line 4 <b>literal</b>");
         assert_eq!(lines[7], "line 11 <b>literal</b>");
-        assert!(matches!(read(&file).unwrap(), Document::Text(s) if s == text));
+        assert!(matches!(read(&file).unwrap(), Document::Text(s) if s.as_ref() == text));
         assert!(logs.named("shell", "../unrelated.output", None).is_none());
     }
 

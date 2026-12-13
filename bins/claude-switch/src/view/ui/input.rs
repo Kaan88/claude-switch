@@ -368,8 +368,8 @@ impl Ui {
             Action::Picture(id, index) => self.overlay = Some(Overlay::open(m, id, index)),
             Action::Pasted(id, index) => {
                 let card = self.rows.iter().find(|r| r.id == Id::Message(id)).and_then(|r| r.pastes.get(index));
-                if let Some(card) = card.cloned() {
-                    self.open_pasted(card.detail(), card.text);
+                if let Some(card) = card {
+                    self.open_pasted(card.detail().to_owned(), std::sync::Arc::clone(&card.text));
                 }
             }
             Action::File(file) => self.open_markdown(file, m),
@@ -400,7 +400,7 @@ impl Ui {
                 if let Some(source) = self.message_source(&Id::Message(id))
                     && platform::set_clipboard_text(source)
                 {
-                    self.copied = Some(source.to_owned());
+                    self.copied = Some(Arc::from(source));
                 }
             }
             Action::Rewind(id) => return Release::Rewind(id),
@@ -434,7 +434,7 @@ impl Ui {
     }
 
     /// A long paste of a sent message, as plain text in the viewer with Copy.
-    pub(in crate::view) fn open_pasted(&mut self, subtitle: String, text: String) {
+    pub(in crate::view) fn open_pasted(&mut self, subtitle: String, text: std::sync::Arc<str>) {
         if self.detail_side().is_some() {
             self.show(Page::Conversation);
         }
@@ -1346,7 +1346,7 @@ mod tests {
             ui.hits.iter().find(|(_, a)| *a == Action::CopyMessage(id)).unwrap().0.w
         };
         let copy = draw(&mut ui);
-        ui.copied = Some(ui.message_source(&Id::Message(id)).unwrap().to_owned());
+        ui.copied = Some(Arc::from(ui.message_source(&Id::Message(id)).unwrap()));
         assert!(draw(&mut ui) > copy, "the button now reads Copied");
     }
 

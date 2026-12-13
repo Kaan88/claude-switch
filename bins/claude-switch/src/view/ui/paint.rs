@@ -243,7 +243,7 @@ impl Ui {
                         p.text(Face::Ui, 11.5, head.x + 16.0, cy, lang, pal.muted, (head.w - 110.0).max(0.0));
                         let w = p.measure(Face::Ui, 11.5, word) + 34.0;
                         let r = Rect::new(head.right() - w - 6.0, cy - 11.0, w, 22.0);
-                        let hot = frame_hit(r, Action::CopyCode(code.to_owned()));
+                        let hot = frame_hit(r, Action::CopyCode(code.into()));
                         if hot {
                             p.rbox(r, 5.0, pal.hover);
                         }
@@ -262,7 +262,7 @@ impl Ui {
                     if block.height < 30.0 || geo.tw < 120.0 + label || intersection(r, body).is_none() {
                         continue;
                     }
-                    let hot = frame_hit(r, Action::CopyCode(code.to_owned()));
+                    let hot = frame_hit(r, Action::CopyCode(code.into()));
                     p.rbox(r, 4.0, if hot { pal.hover } else { pal.bar });
                     p.text_center(Face::Ui, 11.5, r, word, pal.muted);
                 }
@@ -377,7 +377,7 @@ fn paint_paste_card(
     let x = icon.right() + 9.0;
     let w = (r.right() - x - 8.0).max(0.0);
     p.text(Face::Semibold, 12.0, x, r.y + 15.0, &card.first, pal.text, w);
-    p.text(Face::Ui, 11.0, x, r.y + 31.0, &card.detail(), pal.muted, w);
+    p.text(Face::Ui, 11.0, x, r.y + 31.0, card.detail(), pal.muted, w);
 }
 
 /// Pictures as thumbnails from `(x, y)` in `width`: each keeps its aspect within its slot, framed

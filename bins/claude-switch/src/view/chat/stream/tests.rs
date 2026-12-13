@@ -176,7 +176,7 @@ fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
     answer_initialize(&mut app, &fake);
     let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
     chat.editor.insert("Look at this:");
-    chat.chips.push(crate::view::chat::Chip::Paste("l1\nl2\tx\nl3\nl4".into()));
+    chat.paste_card("\nl1\nl2\tx\nl3\nl4\n\n".into());
     AppState::chat_send(tab(&mut app), Instant::now(), false);
     drain(&mut app);
     let sent: Vec<_> = fake
@@ -187,9 +187,35 @@ fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
             _ => None,
         })
         .collect();
-    // Claude Code wraps it in its tags where it stands (`inline_pastes`, 2.1.346).
-    assert_eq!(sent, [("Look at this:\n\nl1\nl2 x\nl3\nl4".to_owned(), vec!["l1\nl2 x\nl3\nl4".to_owned()])]);
-    assert!(tab(&mut app).pane.as_ref().unwrap().chat.chips.is_empty());
+    // The message is the draft as it stands: the paste exactly as it was pasted (its tab, its
+    // blank lines), where its mark stands; Claude Code wraps it in its tags there
+    // (`inline_pastes`, 2.1.346).
+    let paste = "\nl1\nl2\tx\nl3\nl4\n\n";
+    assert_eq!(sent, [(format!("Look at this:{paste}"), vec![paste.to_owned()])]);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert!(chat.chips.is_empty() && !chat.pasted(), "sent: the box is empty");
+
+    // Replacing a selection in the middle of typed text sends the exact same draft byte for byte
+    // as a terminal tab would.
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.editor.set("before OLD after".into());
+    chat.editor.move_to("before ".len(), false);
+    chat.editor.move_to("before OLD".len(), true);
+    let mid = "\n\np1\np2\np3\np4\n\n";
+    assert!(chat.paste_card(mid.into()));
+    let term_text = chat.draft_text();
+    assert_eq!(term_text, format!("before {mid} after"));
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    drain(&mut app);
+    let sent: Vec<_> = fake
+        .take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Say { content: Content::Text(t), pastes, .. } => Some((t, pastes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [(term_text, vec![mid.to_owned()])]);
 }
 
 #[test]

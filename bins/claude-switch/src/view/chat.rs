@@ -242,8 +242,6 @@ enum Chip {
     Clipboard(clipboard::Picture),
     Loading(clipboard::LoadingPicture),
     PictureFailed,
-    /// A long paste, shown as a card above the text and sent after it (`pasted.rs`).
-    Paste(String),
 }
 
 impl Chip {
@@ -259,7 +257,7 @@ impl Chip {
             Self::Clipboard(picture) => Some(picture.bytes()),
             Self::Loading(picture) => Some(picture.bytes),
             Self::PictureFailed => Some(0),
-            Self::Path(_) | Self::Paste(_) => None,
+            Self::Path(_) => None,
         }
     }
 }
@@ -401,6 +399,14 @@ pub struct Chat {
     editor_words: Option<std::ops::Range<usize>>,
     chips: Vec<Chip>,
     chip_page: usize,
+    /// The box is over a subagent's conversation, and sends to that agent: a long paste stays
+    /// text there (no cards; `question::agent_send`).
+    pub(super) agent_box: bool,
+    /// Messages sent with cards whose transcript record is not read yet (`pasted.rs`).
+    pastes_pending: Vec<pasted::SentPastes>,
+    /// Their records, paired with the transcript's prompts: the offset and the pasted ranges,
+    /// for the caller to keep (`claude_switch_core::pastes::Records`).
+    pastes_paired: Vec<(u64, Vec<std::ops::Range<usize>>)>,
     /// The draft is a command for Claude Code's shell mode (`!`, `shell.rs`).
     shell_mode: bool,
     recall: recall::Recall,
@@ -548,8 +554,8 @@ impl Chat {
                 _ => None,
             })
             .collect();
-        // A paste kept as a card goes back into the text: a draft saves text and files only.
-        let text = pasted::joined(&self.editor.text, &self.chips);
+        // A card's paste goes back where its mark stands: a draft saves text and files only.
+        let text = self.draft_text();
         let unsent = self.outbox.unsent();
         let some = !text.is_empty() || !files.is_empty() || self.shell_mode || !unsent.is_empty();
         some.then_some(Draft { text, files, shell: self.shell_mode, unsent })
@@ -1048,6 +1054,7 @@ impl Chat {
         self.forget_queued();
         // Messages entered into the old session's turns: their offsets are another file's.
         self.forget_entered();
+        self.pastes_pending.clear();
         self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;

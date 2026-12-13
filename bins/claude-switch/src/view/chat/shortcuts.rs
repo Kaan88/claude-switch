@@ -112,7 +112,9 @@ impl AppState {
             (MenuMode::Editor, GOAL) => return self.goal_dialog(id),
             _ => {}
         }
-        let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
+        let pane = self.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+        let chat = &mut pane.chat;
+        chat.agent_box = pane.model.agent.is_some();
         match mode {
             MenuMode::Goal => {}
             MenuMode::Editor => {

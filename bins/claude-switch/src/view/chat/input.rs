@@ -86,9 +86,11 @@ pub enum Control {
     /// The composer's `!` mark: back from shell mode to a message.
     ShellMode,
     Remove(usize),
-    /// A long paste's card: its text in the viewer, or back into the box as text.
+    /// A long paste's card in the draft, by its number among the cards: its text in the viewer,
+    /// back into the text field, or taken out.
     OpenPaste(usize),
     Unpaste(usize),
+    RemovePaste(usize),
     MoreChips,
     Question(super::question::Hit),
     /// A start under a new session's message box: it fills the box and sends nothing.
@@ -216,7 +218,9 @@ impl AppState {
         if !self.chat_takes_input() {
             return false;
         }
-        let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
+        let pane = self.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+        let chat = &mut pane.chat;
+        chat.agent_box = pane.model.agent.is_some();
         if chat.hold_shell_key() {
             return true;
         }
@@ -497,6 +501,7 @@ impl AppState {
                 tab.goal_sending = None;
             }
             let chat = &mut pane.chat;
+            chat.agent_box = pane.model.agent.is_some();
             if pane.model.error.is_some() {
                 chat.invalidate(&pane.model.chat);
             } else if pane.model.session_id().is_some() {
@@ -571,6 +576,21 @@ impl AppState {
             }
             redraw |= shown
                 && (changed || catalog || suggested || reported || advanced || collected || recalled || queued || room);
+        }
+        let mut paired = Vec::new();
+        for tab in &mut self.tabs.list {
+            let Some(pane) = &mut tab.pane else { continue };
+            let session = pane.pinned_id().map(str::to_owned);
+            pane.chat.pair_pastes(&pane.model, session.as_deref());
+            let found = pane.chat.take_paired_pastes();
+            if !found.is_empty() {
+                paired.push((Some(tab.id) == active, session, found));
+            }
+        }
+        for (shown, session, found) in paired {
+            if self.record_pastes(session.as_deref(), found) && shown {
+                redraw = true;
+            }
         }
         redraw
     }
@@ -1195,13 +1215,15 @@ impl AppState {
             Control::Remove(i) if i < chat.chips.len() && !chat.editor_locked() => {
                 chat.remove_chip(i);
             }
-            Control::Unpaste(i) if i < chat.chips.len() && !chat.editor_locked() => {
+            Control::Unpaste(i) if i < chat.card_count() && !chat.editor_locked() => {
                 chat.unpaste(i);
             }
+            Control::RemovePaste(i) if i < chat.card_count() && !chat.editor_locked() => {
+                chat.remove_card(i);
+            }
             Control::OpenPaste(i) => {
-                if let Some(Chip::Paste(text)) = chat.chips.get(i) {
-                    let detail = super::pasted::detail(super::pasted::summary(text).1);
-                    pane.ui.open_pasted(detail, text.clone());
+                if let Some((detail, text)) = chat.card_text(i) {
+                    pane.ui.open_pasted(detail, text);
                 }
             }
             Control::MoreChips => chat.chip_page = (chat.chip_page + 1) % chat.attachment_pages(),
@@ -1314,6 +1336,8 @@ impl Chat {
     /// only without modifiers. Returns whether the draft changed.
     pub(super) fn editor_key(&mut self, model: &Model, name: Option<&KeyName>, mods: Mods, text: Option<&str>) -> bool {
         let shortcut = mods.ctrl && !mods.alt;
+        // Over a subagent's conversation the box sends to that agent, which takes text only.
+        self.agent_box = model.agent.is_some();
         match name {
             Some(KeyName::Char('c' | 'C')) if shortcut => {
                 self.editor_copy(false);
@@ -1461,30 +1485,24 @@ impl Chat {
         self.recall.cancel_load();
     }
 
-    /// Pasted text into the box: a long one as a card above the text (`pasted.rs`), as Claude
-    /// Code would show it as its marker; a command or a shell line keeps it as text.
+    /// Pasted text into the box: a long one as a card where it is pasted, in place of the
+    /// selection (`pasted.rs`), as Claude Code would show it as its marker; a command, a shell
+    /// line or a subagent's box keep it as text.
     fn paste_text(&mut self, text: &str) {
         self.recall.end();
-        if self.takes_plain_paste() || !super::pasted::long(text) {
+        if self.takes_plain_paste() || self.agent_box || !super::pasted::long(text) {
+            self.editor.paste(text);
+            return;
+        }
+        let kept = super::pasted::kept(text);
+        if kept.trim_matches(['\n', '\r']).is_empty() || !self.paste_card(kept) {
             self.editor.paste(text);
             return;
         }
         self.clear_clipboard_offer();
-        self.chips.push(Chip::Paste(super::pasted::card_text(text)));
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
         self.retry = None;
-    }
-
-    /// "Show in text field": the card's text back into the box, after what it holds.
-    pub(super) fn unpaste(&mut self, i: usize) {
-        let Some(Chip::Paste(text)) = self.chips.get(i) else { return };
-        let text = text.clone();
-        self.remove_chip(i);
-        let end = self.editor.text.len();
-        self.editor.move_to(end, false);
-        let gap = if self.editor.text.trim().is_empty() { "" } else { "\n\n" };
-        self.editor.paste(&format!("{gap}{text}"));
     }
 
     fn add_picture(&mut self, picture: Chip, room: usize) -> Result<(), &'static str> {
@@ -1529,7 +1547,7 @@ impl Chat {
         self.clear_clipboard_offer();
         self.chips.remove(i);
         self.chip_page = self.chip_page.min(self.attachment_pages() - 1);
-        if self.chips.is_empty() && self.error.is_some_and(submission::attachment_error) {
+        if self.chips.is_empty() && !self.pasted() && self.error.is_some_and(submission::attachment_error) {
             self.error = None;
         }
     }
@@ -1540,6 +1558,10 @@ impl Chat {
         let changed = if redo { self.editor.redo() } else { self.editor.undo() };
         if changed {
             self.recall.end();
+            self.chip_page = self.chip_page.min(self.attachment_pages() - 1);
+            if self.chips.is_empty() && !self.pasted() && self.error.is_some_and(submission::attachment_error) {
+                self.error = None;
+            }
         }
         changed
     }
@@ -1552,11 +1574,28 @@ impl Chat {
     /// it. Returns whether the draft changed.
     pub(super) fn editor_copy_to(&mut self, cut: bool, set_clipboard: impl FnOnce(&str) -> bool) -> bool {
         let selection = self.editor.selection();
-        if selection.is_empty() || !set_clipboard(&self.editor.text[selection]) || !cut {
+        let copied = self.selected_text();
+        if selection.is_empty() || !set_clipboard(&copied) || !cut {
             return false;
         }
         self.recall.end();
         self.editor.delete_selection()
+    }
+
+    /// What the box's selection copies: its text, each card's paste in place of its mark.
+    pub(super) fn selected_text(&self) -> String {
+        let text = &self.editor.text[self.editor.selection()];
+        if !super::pasted::has_mark(text) {
+            return text.to_owned();
+        }
+        let mut out = String::new();
+        for c in text.chars() {
+            match super::pasted::is_mark(c).then(|| self.editor.pastes.get(c)).flatten() {
+                Some(paste) => out.push_str(&paste.text),
+                None => out.push(c),
+            }
+        }
+        out
     }
 
     pub(super) fn editor_point(&self, x: f32, y: f32) -> (f32, f32) {

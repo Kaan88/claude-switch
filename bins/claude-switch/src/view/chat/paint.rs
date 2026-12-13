@@ -96,7 +96,7 @@ impl AppState {
         let (panel, drawer, chips, notice) = (
             !chat.side_hidden,
             chat.drawer != Drawer::Closed,
-            !chat.chips.is_empty(),
+            !chat.chips.is_empty() || chat.pasted(),
             if chat.notice(&pane.model.chat).is_none() {
                 0.0
             } else if chat.notice_h > 0.0 {

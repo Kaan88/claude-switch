@@ -2,6 +2,7 @@
 //! scans on worker threads, the filtered and grouped list, the selection and its preview.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -265,6 +266,10 @@ pub struct AppState {
     pub splitter: Splitter,
     /// The selected session's conversation in the details, read-only.
     pub details_reader: Option<crate::view::reader::Reader>,
+    /// Which parts of the messages Switch sent from the message box were long pastes
+    /// (`claude_switch_core::pastes`), shared with every conversation view; `sent-pastes.json`.
+    pub sent_pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
+    sent_pastes_file: Option<PathBuf>,
     /// When the shown details conversation and the Workers tab are read again.
     pub feed_poll: Option<Instant>,
     /// The workers bridge's jobs (the Workers tab).
@@ -379,6 +384,16 @@ impl AppState {
         if !win_file.split.is_empty() {
             splitter.apply_setting(&win_file.split);
         }
+        // Which parts of the messages sent from the message box were long pastes
+        // (`claude_switch_core::pastes`): read once at start, kept for the run.
+        let (sent_pastes, sent_pastes_file) = match &source {
+            Source::Real(roots) => {
+                let file = claude_switch_core::pastes::Records::path(roots);
+                (claude_switch_core::pastes::Records::load(&file), Some(file))
+            }
+            Source::Demo => (Default::default(), None),
+        };
+        let sent_pastes = std::sync::Arc::new(std::sync::Mutex::new(sent_pastes));
         let mut s = AppState {
             source,
             config_baseline: config.clone(),
@@ -442,6 +457,8 @@ impl AppState {
             accounts_dd: Dropdown::new(Vec::<(String, String)>::new(), 0),
             splitter,
             details_reader: None,
+            sent_pastes,
+            sent_pastes_file,
             feed_poll: None,
             workers: Default::default(),
             helper_probes: Vec::new(),
@@ -775,10 +792,49 @@ impl AppState {
         }
         let wake = self.wake_fn();
         self.details_reader = if self.source.is_demo() {
-            crate::view::reader::Reader::demo(id, &session.file, &session.title, wake).ok()
+            crate::view::reader::Reader::demo(
+                id,
+                &session.file,
+                &session.title,
+                std::sync::Arc::clone(&self.sent_pastes),
+                wake,
+            )
+            .ok()
         } else {
-            Some(crate::view::reader::Reader::new(id, session.file.clone(), session.cwd.clone(), wake))
+            Some(crate::view::reader::Reader::new(
+                id,
+                session.file.clone(),
+                session.cwd.clone(),
+                std::sync::Arc::clone(&self.sent_pastes),
+                wake,
+            ))
         };
+    }
+
+    /// A message sent from the message box with cards has its record in the transcript: the
+    /// ranges of the prompt at `offset` of `session` that were pasted are kept, and the file is
+    /// written off the window's thread.
+    pub(crate) fn record_pastes(
+        &mut self,
+        session: Option<&str>,
+        paired: Vec<(u64, Vec<std::ops::Range<usize>>)>,
+    ) -> bool {
+        let (Some(session), false) = (session, paired.is_empty()) else { return false };
+        {
+            let mut records = self.sent_pastes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = crate::list::now_ms();
+            for (offset, ranges) in paired {
+                records.record(session, offset, &ranges, now);
+            }
+        }
+        if let Some(file) = self.sent_pastes_file.clone() {
+            let records = std::sync::Arc::clone(&self.sent_pastes);
+            std::thread::spawn(move || {
+                let records = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = records.save(&file);
+            });
+        }
+        true
     }
 
     /// Whether the details panel (with the selected session's counts) is on screen.

@@ -41,7 +41,7 @@ impl FieldBasis {
             something: !chat.editor.text.trim().is_empty() || !chat.chips.is_empty(),
             queues: queues(chat),
             shell: chat.shell_mode,
-            chips: chat.chips.len(),
+            chips: chat.chips.len() + chat.card_count(),
             locked: chat.locked(),
             next_prompt: chat.popups.next_prompt.is_some(),
         }
@@ -218,6 +218,14 @@ const PILL_FONT: f32 = 11.5;
 const CHIPS_PER_PAGE: usize = 3;
 /// A long paste's card in the box at its widest, and its link back into the text.
 const PASTE_CARD_W: f32 = 270.0;
+
+/// The bytes a piece of a row takes in the draft: a card's mark is one character.
+fn piece_len(piece: &editor::Piece<'_>) -> usize {
+    match piece {
+        editor::Piece::Text(text) => text.len(),
+        editor::Piece::Card(_) => 3,
+    }
+}
 const SHOW_IN_FIELD: &str = "Show in text field ›";
 const SEND_WITHOUT_BACKUP: &str = "Send anyway (some of your clipboard cannot be put back)";
 
@@ -331,7 +339,7 @@ impl Chat {
     }
 
     pub(super) fn attachment_pages(&self) -> usize {
-        self.chips.len().div_ceil(CHIPS_PER_PAGE).max(1)
+        (self.chips.len() + self.card_count()).div_ceil(CHIPS_PER_PAGE).max(1)
     }
 }
 
@@ -503,8 +511,12 @@ impl Draw<'_> {
         }
     }
 
+    /// The strip above the text: the draft's long pastes as cards, in the order of the text,
+    /// then the attached files and pictures. Each by its place in the strip.
     fn attachments(&mut self, p: &mut Painter, chat: &Chat) {
-        if chat.chips.is_empty() {
+        let cards: Vec<&super::pasted::Paste> = chat.cards().map(|(_, paste)| paste).collect();
+        let chips = chat.chips.len();
+        if cards.is_empty() && chips == 0 {
             return;
         }
         let r = chat.layout.attachments;
@@ -512,17 +524,19 @@ impl Draw<'_> {
         let pages = chat.attachment_pages();
         let more = if pages > 1 { 62.0 } else { 0.0 };
         let slot = ((r.right() - x - more) / CHIPS_PER_PAGE as f32 - 6.0).clamp(0.0, 150.0);
-        let page_end = chat.chips.len().min((chat.chip_page + 1) * CHIPS_PER_PAGE);
-        for (i, chip) in chat.chips.iter().enumerate().skip(chat.chip_page * CHIPS_PER_PAGE).take(CHIPS_PER_PAGE) {
-            if let Chip::Paste(text) = chip {
+        let page_end = (cards.len() + chips).min((chat.chip_page + 1) * CHIPS_PER_PAGE);
+        for i in chat.chip_page * CHIPS_PER_PAGE..page_end {
+            if let Some(paste) = cards.get(i) {
                 // Wider than a file's chip, as far as the chips after it on the page leave room.
                 let after = (page_end - i - 1) as f32 * (slot + 6.0);
                 let w = (r.right() - more - x - after - 6.0).min(PASTE_CARD_W).max(slot);
                 let card = Rect::new(x, r.y + 1.0, w, 42.0);
-                self.paste_card(p, chat, card, i, text);
+                self.paste_card(p, chat, card, i, paste);
                 x = card.right() + 6.0;
                 continue;
             }
+            let i = i - cards.len();
+            let chip = &chat.chips[i];
             if chip.picture_bytes().is_some() {
                 let card = Rect::new(x, r.y + 1.0, slot.min(65.0), 42.0);
                 p.rbox(card, 5.0, self.pal.bar);
@@ -568,8 +582,9 @@ impl Draw<'_> {
     }
 
     /// A long paste's card (`pasted.rs`): its first line and size, a click shows it in the viewer;
-    /// "Show in text field ›" puts it back into the box as text, × removes it.
-    fn paste_card(&mut self, p: &mut Painter, chat: &Chat, card: Rect, i: usize, text: &str) {
+    /// "Show in text field ›" puts its text back in place of it, × takes it out. The first line
+    /// and the count of lines were made with the card: nothing of a big paste is read here.
+    fn paste_card(&mut self, p: &mut Painter, chat: &Chat, card: Rect, i: usize, paste: &super::pasted::Paste) {
         let open = Target::Chat(Control::OpenPaste(i));
         p.rbox(card, 6.0, if self.hover == Some(open) { self.pal.hover } else { self.pal.bar });
         self.hits.push((card, open));
@@ -579,18 +594,17 @@ impl Draw<'_> {
         let editable = !chat.editor_locked();
         let x = icon.right() + 8.0;
         let right = card.right() - if editable { 20.0 } else { 7.0 };
-        let (first, lines) = super::pasted::summary(text);
+        let (first, _) = paste.summary();
         p.text(Face::Semibold, 11.5, x, card.y + 14.0, first, self.pal.text, (right - x).max(0.0));
-        let detail = super::pasted::detail(lines);
         let row = card.y + 29.0;
         if !editable {
-            p.text(Face::Ui, 10.5, x, row, &detail, self.pal.muted, (right - x).max(0.0));
+            p.text(Face::Ui, 10.5, x, row, paste.detail(), self.pal.muted, (right - x).max(0.0));
             return;
         }
         let link_w = p.measure(Face::Ui, 10.5, SHOW_IN_FIELD);
         let room = card.right() - 7.0 - x - link_w - 8.0;
         // As much of "Pasted text · N lines" as leaves the link its room.
-        let shown = [detail.as_str(), "Pasted text"].into_iter().find(|d| p.measure(Face::Ui, 10.5, d) <= room);
+        let shown = [paste.detail(), "Pasted text"].into_iter().find(|d| p.measure(Face::Ui, 10.5, d) <= room);
         let link_x = match shown {
             Some(d) => {
                 p.text(Face::Ui, 10.5, x, row, d, self.pal.muted, room);
@@ -603,7 +617,7 @@ impl Draw<'_> {
         let ink = if self.hover == Some(unpaste) { self.pal.text } else { self.pal.accent };
         p.text(Face::Ui, 10.5, link.x, row, SHOW_IN_FIELD, ink, link.w);
         self.hits.push((link, unpaste));
-        self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::Remove(i), false);
+        self.hit(p, Rect::new(card.right() - 17.0, card.y, 17.0, 17.0), "×", Control::RemovePaste(i), false);
     }
 
     fn editor(&mut self, p: &mut Painter, chat: &mut Chat) {
@@ -654,7 +668,7 @@ impl Draw<'_> {
         for (i, row) in ed.rows.iter().enumerate().skip(ed.scroll).take(ed.visible) {
             let y = e.y + FIRST_ROW + (i - ed.scroll) as f32 * editor::LINE;
             let span = &ed.text[row.clone()];
-            let mut before = |at| p.measure(editor::FACE, editor::TEXT_SIZE, &ed.text[row.start..at]);
+            let before = |at| ed.stop_in(i, at).unwrap_or(0.0);
             let start = selection.start.max(row.start);
             let end = selection.end.min(row.end);
             let selected = (end > start).then(|| (before(start), before(end)));
@@ -662,16 +676,40 @@ impl Draw<'_> {
             if let Some((a, b)) = selected {
                 p.fill(Rect::new(x + a, y - 10.0, b - a, 20.0), self.pal.on);
             }
-            let painted;
-            let span = if editor::hyphen(&ed.text, row) {
-                painted = format!("{span}-");
-                &painted
-            } else {
-                span
-            };
-            if !span.is_empty() {
-                // Rows are wrapped by summed advances; shaping the row whole may differ by a hair.
-                p.text(editor::FACE, editor::TEXT_SIZE, x, y, span, self.pal.text, width + 8.0);
+            // The row's text, and a card's mark as its pill where it stands. A display hyphen
+            // joins the last text of the row; a row that ends in a card gets one after it.
+            let hyphen = editor::hyphen(&ed.text, row);
+            let mut pieces = editor::pieces(span, ed.mark_width());
+            let joined = hyphen && matches!(pieces.last(), Some(editor::Piece::Text(text)) if !text.is_empty());
+            let joined = if joined { pieces.pop() } else { None };
+            let mut at = row.start;
+            for piece in &pieces {
+                let from = at;
+                at += piece_len(piece);
+                match piece {
+                    editor::Piece::Text(text) if !text.is_empty() => {
+                        // Rows are wrapped by summed advances; shaping the row whole may differ by a hair.
+                        p.text(editor::FACE, editor::TEXT_SIZE, x + before(from), y, text, self.pal.text, width + 8.0);
+                    }
+                    editor::Piece::Card(w) => {
+                        let pill = Rect::new(x + before(from), y - 9.0, *w, 18.0);
+                        p.rbox(pill, 5.0, self.pal.bar);
+                        p.text_center(
+                            editor::MARK_FACE,
+                            editor::MARK_SIZE,
+                            pill,
+                            super::pasted::MARK_LABEL,
+                            self.pal.text,
+                        );
+                    }
+                    editor::Piece::Text(_) => {}
+                }
+            }
+            if let Some(editor::Piece::Text(text)) = joined {
+                let text = format!("{text}-");
+                p.text(editor::FACE, editor::TEXT_SIZE, x + before(at), y, &text, self.pal.text, width + 8.0);
+            } else if hyphen {
+                p.text(editor::FACE, editor::TEXT_SIZE, x + before(at), y, "-", self.pal.text, width + 8.0);
             }
             if let Some(at) = caret {
                 p.fill(Rect::new(x + at, y - 9.0, p.px(), 18.0), self.pal.accent);
@@ -862,7 +900,7 @@ impl Draw<'_> {
         let enabled = !chat.locked();
         let armed =
             enabled && chat.recovery_notice().is_none() && matches!(chat.last_gate, Some(Gate::Ready | Gate::Running));
-        let something = !chat.editor.text.trim().is_empty() || !chat.chips.is_empty();
+        let something = !chat.editor.text.trim().is_empty() || !chat.chips.is_empty() || chat.pasted();
         let hot = enabled && self.hover == Some(target);
         let ground = look::raised(pal);
         let (fill, ink) = if armed && something {

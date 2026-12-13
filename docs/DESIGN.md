@@ -1065,7 +1065,7 @@ synthetic records). Anything else stays hidden rather than shown wrongly:
 | Shown as | Record |
 | --- | --- |
 | Thought | an assistant `thinking` block `{thinking, signature}` with text; about half have none (omitted thinking) and are not shown; thoughts sit inside a tool group without counting as calls. With `"thinkingDisplay":"updates"` on the record, the terminal shows the block's text as an answer line ("· …"), so Chat shows it as answer text |
-| Prompt | a long paste is recorded inside `<pasted_content id="N">` tags, which are taken out (2.1.332); where each paste stood is kept as a byte range (`pastes`), so the message can show it as a card ("Long pastes as cards", 2.1.346 records several in one message, each in its own tags); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
+| Prompt | a long paste is recorded inside `<pasted_content id="N">` tags, which are taken out (2.1.332); where each tag stood is kept as a byte range (`pastes`), so Switch can align its own record of sent paste cards with the transcript ("Long pastes as cards", 2.1.346 records several in one message, each in its own tags); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
 | Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Both body sources drop the trailing advisory starting at the blank line before `<artifact-content-authored-by-others/>` |
 | Message from an agent | 2.1.330: a `user` record with `isMeta: true`, `turnOrigin: "peer"`, `origin.kind: "peer"`, and `origin.senderTaskId`, with an `<agent-message>` envelope in `message.content`. Show the nonempty `origin.body` and use `origin.name` if recorded. Ordinary mid-turn agent messages in attachments stay hidden |
 | Monitor event | 2.1.332: a task notification (next row) with `<summary>Monitor event: "…"</summary>` naming the monitor and an `<event>` holding its text |
@@ -5143,28 +5143,37 @@ picture. The context menu shows both keys beside Paste and Paste as plain text.
 
 **Long pastes as cards** (owner, 2026-12-13, as ChatGPT does). A paste Claude Code would show as
 its own marker (`[Pasted text #n +m lines]`: more than 800 UTF-16 units or more than two line
-breaks, 2.1.346 measured; `view/chat/pasted.rs`) waits as a card above the text instead of going
-into it, so the draft stays short. The card shows an icon, the paste's first line cut short,
-"Pasted text · N lines", **Show in text field ›** (the text back into the box after what it holds,
-one undo step) and ×; a click on the card shows it in the viewer. Rich paste converts first, and
-the card holds the converted Markdown. A paste into a command (`/`) or a shell line stays text, and
-a command refuses a draft that has a card ("Show it in the text field, or remove it"). A saved or
-queued-apart draft keeps its cards as text after what was typed (a draft saves text and files only).
-Sending: the terminal gets what was typed (with the attached paths) as one bracketed paste, then each
-card as a bracketed paste of its own, in the same write. Claude Code shows them as
-`typed[Pasted text #1 +m lines]` and records each paste in its own tags after the typed text; the
-Enter waits until the input shows what was typed (or its marker) followed by one marker for each
-card, a marker that wrapped at a space included, or the whole text as typed when a later version
-shows a paste as it is. A JSON tab sends the text with each card after a blank line and names each
-in `inline_pastes`, and Claude Code records it in the same tags where it stands (2.1.346, seen).
-Sent messages show each paste as the same card above the typed text, in Chat and the Session view
-(`ui::rows::PasteCard`): a click opens it in the viewer titled "Pasted text" with Copy, the bubble's
-Copy gives the whole message, and Find searches inside the cards and marks the card that holds a
-hit. A paste the message starts with is shown as text, not as a card: Chat sends what was typed as
-a bracketed paste too, and Claude Code records a long one in the same tags, so a message of more
-than two lines typed in Chat starts with a paste (as do messages from before the cards). Up in the
-box brings a message with cards back as text, its pastes in it; the text a rewind puts back is
-Claude Code's own (not seen with cards yet).
+breaks, 2.1.346 measured; `view/chat/pasted.rs`) goes in at the caret, replacing any selected text,
+as a single private-use mark character drawn as a compact "Pasted text" pill inside the box and as
+a card sharing the attachment strip above the text. The paste is kept verbatim as the box keeps text
+(line breaks as `\n`, tabs kept, no other control characters, nothing trimmed — leading and trailing
+blank lines stay). The card caches its first non-blank line, line count and label once on creation
+and stores its text in an `Arc<str>`, so redraws, opening in the viewer and Copy never recount or
+copy large pastes. **Show in text field ›** replaces the mark in place with the exact pasted text as
+one undo step that Ctrl+Z reverses exactly (bringing the card back in place), and × removes the mark
+as one undo step; Copy/Cut over a mark expands its text. Rich paste converts first, and the card
+holds the converted Markdown. A paste into a command (`/`), a shell line (`!`), or the subagent
+composer stays plain text (no cards there); a command refuses a draft that holds a card ("Show it in
+the text field, or remove it"). A saved or queued-apart draft expands each card back into text at
+its mark's position (a draft saves text and files only).
+Sending: both terminal tabs and JSON tabs send the exact same draft, byte for byte, with each paste
+where its mark stood and nothing trimmed. In a terminal tab each typed segment (with attached paths
+before it) and each card goes as its own bracketed paste in order, in one write; Enter waits until
+the input shows every segment in order, matching each card's marker separately (allowing a wrap at
+any point inside `[Pasted text #n +m lines]`, rejecting wrong card counts and never matching short
+typed text to a marker, while also accepting a paste shown verbatim). A JSON tab sends the same
+composed text and names each card's exact text in `inline_pastes`.
+When Switch sends a message with paste cards it pairs it with the prompt written to the transcript
+(`crates/core/src/pastes.rs`, `sent-pastes.json` beside `config.json`, storing only session IDs,
+prompt offsets and byte-range pairs — no text, bounded to 500 sessions and 200 prompts each). Chat,
+the Session view and the Sessions details reader decide sent-message cards strictly from that
+record, never by guessing from `<pasted_content>` tags: a paste-only message shows as a card, the
+same paste renders identically with or without a caption, typed multi-line messages stay plain text,
+and older messages with no record show as plain text as before. Clicking a sent card opens its
+shared `Arc<str>` in the viewer titled "Pasted text" with Copy, the bubble's Copy gives the full
+message, and Find searches inside cards directly without copying them. Up in the box brings a
+message with cards back as text; the text a rewind puts back is Claude Code's own (not seen with
+cards yet).
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
 the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new
@@ -5215,7 +5224,8 @@ control characters, and writes the text as bracketed paste followed by one app-g
 message of several lines gets its Enter only once newer output shows it on the input line: the rows
 from the `❯` row to the cursor equal the text (whitespace and wrapping aside), or the input is the
 CLI's `[Pasted text #n +m lines]` marker (after all the pictures' markers when there are any), or,
-for a draft with paste cards, what was typed followed by one marker for each card.
+for a draft with paste cards, each typed segment and each card's marker in order (allowing a wrap
+anywhere inside a marker).
 Five seconds without that keep the draft, press no Enter and ask to check the terminal. A slash command's line
 may wrap onto more rows; one refused only because the prompt is not quiet yet waits up to three
 seconds for it and then runs by itself. Ordinary

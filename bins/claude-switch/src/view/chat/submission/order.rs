@@ -48,7 +48,8 @@ impl Outbox {
     /// text): what the saved tab and a relaunch keep of the queue, each apart (`Draft::unsent`).
     pub(in crate::view::chat) fn unsent(&self) -> Vec<crate::view::chat::Draft> {
         let draft = |text: &str, chips: &[Chip], shell: bool| crate::view::chat::Draft {
-            text: crate::view::chat::pasted::joined(text, chips),
+            // A queued draft keeps its cards as text, where they stood.
+            text: text.to_owned(),
             files: chips
                 .iter()
                 .filter_map(|chip| match chip {
@@ -177,7 +178,7 @@ impl Chat {
     }
 
     pub(super) fn enqueue_draft(&mut self) {
-        let text = std::mem::take(&mut self.editor.text);
+        let text = self.draft_text();
         self.enqueue_text(text, Action::Message);
     }
 

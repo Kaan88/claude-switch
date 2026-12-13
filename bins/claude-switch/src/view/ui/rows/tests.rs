@@ -913,7 +913,9 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
 }
 
 #[test]
-fn a_sent_messages_pastes_are_cards_above_what_was_typed_and_copy_gives_it_all() {
+fn a_sent_messages_pastes_are_cards_where_switch_recorded_them_and_copy_gives_it_all() {
+    use claude_switch_core::pastes::Records;
+    use std::sync::{Arc, Mutex};
     let demo = crate::demo::Transcript::new().unwrap();
     let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
     // As Claude Code 2.1.346 records a typed line and two pastes, the tags taken out.
@@ -924,23 +926,26 @@ fn a_sent_messages_pastes_are_cards_above_what_was_typed_and_copy_gives_it_all()
     let a = typed.len() + 2;
     let b = a + first.len() + 3;
     let pastes = vec![a..a + first.len(), b..b + 5];
-    let only = "a lone paste\nof two lines".to_owned();
+    let only = "a lone paste\nof two lines";
+    // Typed in Chat with line breaks: Claude Code records it in tags too, though nothing was pasted.
+    let lines = "one\ntwo\nthree\nfour";
+    let prompt = |text: String, pastes: Vec<std::ops::Range<usize>>| {
+        item(ItemKind::Prompt { text, pastes, pictures: vec![], synthetic: false, queued: false })
+    };
+    let one = |r: std::ops::Range<usize>| std::iter::once(r).collect::<Vec<_>>();
     model.items = [
-        item(ItemKind::Prompt { text: text.clone(), pastes, pictures: vec![], synthetic: false, queued: false }),
-        item(ItemKind::Prompt {
-            text: only.clone(),
-            pastes: std::iter::once(0..only.len()).collect(),
-            pictures: vec![],
-            synthetic: false,
-            queued: false,
-        }),
+        (id(10), prompt(text.clone(), pastes.clone())),
+        (id(20), prompt(only.to_owned(), one(0..only.len()))),
+        (id(30), prompt(format!("{lines}\n"), one(0..lines.len()))),
     ]
     .into_iter()
-    .enumerate()
-    .map(|(i, item)| (id(i as u64), item))
     .collect();
     model.groups = super::super::super::model::group(&model.items);
-    let project = |chat| {
+    // What Switch recorded: the two pastes of the first message, and the whole of the second.
+    let records = Arc::new(Mutex::new(Records::default()));
+    records.lock().unwrap().record("Session-S", 10, &pastes, 1);
+    records.lock().unwrap().record("session-s", 20, &one(0..only.len()), 2);
+    let project = |chat: bool, records: &Arc<Mutex<Records>>, session: &str| {
         let mut rows = Rows {
             list: vec![],
             previous: BTreeMap::new(),
@@ -951,46 +956,65 @@ fn a_sent_messages_pastes_are_cards_above_what_was_typed_and_copy_gives_it_all()
             chat,
             offer: None,
             awaiting: None,
-            actions: MessageActions::of(&model, chat),
+            actions: MessageActions::of(&model, chat).with_pastes(Some(records), Some(session)),
             cells: cells(),
         };
         rows.conversation(&model, &BTreeSet::new(), &BTreeSet::new(), None);
         rows.list
     };
-    let rows = project(true);
+    let rows = project(true, &records, "session-s");
     let row = &rows[0];
     assert_eq!(row.body.as_ref().unwrap().raw(), typed, "only what was typed is the bubble's text");
     let cards: Vec<_> = row.pastes.iter().map(|c| (c.first.as_str(), c.lines, c.detail())).collect();
     assert_eq!(
         cards,
-        [
-            ("first line of the log", 41, "Pasted text · 41 lines".to_owned()),
-            ("m", 3, "Pasted text · 3 lines".to_owned())
-        ]
+        [("first line of the log", 41, "Pasted text · 41 lines"), ("m", 3, "Pasted text · 3 lines")],
+        "the same paste, with or without a caption"
     );
-    assert_eq!(row.copy_source(), Some(text.as_str()), "Copy gives the message as sent");
-    assert_eq!(row.geo.ty, rows[1].geo.ty + 2.0 * (PASTE_H + PASTE_GAP), "the text is under the cards");
+    assert_eq!((row.pastes[0].text.as_ref(), row.pastes[1].text.as_ref()), (first.as_str(), "m\nm\nm"));
+    assert_eq!(row.copy_source(), Some(text.as_str()), "Copy gives the message as it was recorded");
+    assert_eq!(row.geo.ty, rows[2].geo.ty + 2.0 * (PASTE_H + PASTE_GAP), "the text is under the cards");
     assert!(row.geo.w >= PASTE_W, "the bubble fits a card");
-    // A message that starts with a paste: Chat's own typed text as Claude Code records a long
-    // one, so it is the text and no card.
-    assert!(rows[1].pastes.is_empty() && rows[1].body.as_ref().unwrap().raw() == only);
-    assert_eq!(rows[1].copy_source(), Some(only.as_str()));
-    // The Session view shows the same cards.
-    let session = project(false);
-    assert_eq!(session[0].pastes.len(), 2);
+    // A message that is only a paste: one card, no text under it.
+    let alone = &rows[1];
+    assert!(alone.body.is_none() && alone.pastes.len() == 1);
+    assert_eq!((alone.pastes[0].lines, alone.pastes[0].detail()), (2, "Pasted text · 2 lines"));
+    assert_eq!(alone.copy_source(), Some(only));
+    assert_eq!(alone.geo.ty, rows[2].geo.ty + PASTE_H, "no gap under a last card with no text");
+    // Typed with line breaks, tags and all: no record, so no card.
+    let long = &rows[2];
+    assert!(long.pastes.is_empty() && long.body.as_ref().unwrap().raw() == format!("{lines}\n"));
+    // Find reads the cards' text in place, without copying it.
+    assert_eq!(row.find_len(), typed.len() + 1 + first.len() + 1 + 5);
+    let searched: String = row.find_chars().map(|(_, c)| c).collect();
+    assert_eq!((searched.starts_with(typed), searched.ends_with("\nm\nm\nm")), (true, true));
+    assert!(alone.find_chars().next().is_some_and(|(at, c)| (at, c) == (0, '\n')));
+    // The Session view shows the same cards; another session's record is not this one's.
+    let session = project(false, &records, "session-s");
+    assert_eq!((session[0].pastes.len(), session[1].pastes.len()), (2, 1));
     assert_eq!(session[0].body.as_ref().unwrap().raw(), typed);
+    let other = project(true, &records, "another");
+    assert!(other.iter().all(|row| row.pastes.is_empty()));
+    // A message Switch never recorded (sent before the record, or typed in the terminal) shows
+    // as it did before the cards: its text, tags and all.
+    let none = project(true, &Arc::new(Mutex::new(Records::default())), "session-s");
+    assert!(none.iter().all(|row| row.pastes.is_empty()));
+    assert_eq!(none[1].body.as_ref().unwrap().raw(), only);
+    assert_eq!(none[0].body.as_ref().unwrap().raw(), text);
 }
 
 #[test]
-fn the_typed_text_is_what_is_left_around_the_pastes() {
-    let one = |r: std::ops::Range<usize>| -> Vec<std::ops::Range<usize>> { std::iter::once(r).collect() };
-    let kept: Vec<_> =
-        card_pastes("PASTE then\n\nMORE", &[0..5, 12..16]).into_iter().map(|r| (r.start, r.end)).collect();
-    assert_eq!(kept, [(12, 16)], "a paste the message starts with is no card");
-    assert!(card_pastes("  \nPASTE", &one(3..8)).is_empty());
+fn the_typed_text_is_what_stands_around_the_pastes() {
+    let one = |r: std::ops::Range<usize>| -> Vec<std::ops::Range<usize>> { vec![r] };
+    // The line breaks Claude Code puts between text and a paste go with the paste; the user's
+    // own line breaks around them too, as the bubble shows the text in paragraphs.
     assert_eq!(typed_text("a\n\nPASTE\n\nb", &one(3..8)), "a\n\nb");
+    assert_eq!(typed_text("aPASTEb", &one(1..6)), "a\n\nb");
     assert_eq!(typed_text("PASTE", &one(0..5)), "");
     assert_eq!(typed_text("  keep  \nPASTE", &one(9..14)), "  keep  ");
+    assert_eq!(typed_text("PASTE\nafter", &one(0..5)), "after");
+    assert_eq!(typed_text("P1\nP2\nx", &[0..2, 3..5]), "x");
     // A range that does not fit the text leaves the rest as it is.
     assert_eq!(typed_text("abc", &one(1..9)), "abc");
+    assert_eq!(typed_text("abc", &one(std::ops::Range { start: 2, end: 1 })), "abc");
 }

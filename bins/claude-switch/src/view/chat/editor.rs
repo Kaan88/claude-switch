@@ -1,4 +1,6 @@
-//! Composer-only wrapping and pointer geometry. Display hyphens never enter the draft.
+//! Composer-only wrapping and pointer geometry. Display hyphens never enter the draft. A long
+//! paste is a card: one mark character of the draft, drawn as a small pill (`pasted.rs`), so
+//! wrapping, the caret, clicks and selection treat it as one character.
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut, Range};
 
@@ -12,11 +14,21 @@ pub(super) const LINE: f32 = 21.0;
 pub(super) const TEXT_SIZE: f32 = 15.0;
 /// The draft is set in the interface face, as the messages are.
 pub(super) const FACE: Face = Face::Ui;
+/// A card's pill: its text's face and size, and the room left around the text.
+pub(super) const MARK_FACE: Face = Face::Semibold;
+pub(super) const MARK_SIZE: f32 = 12.0;
+const MARK_PAD: f32 = 14.0;
+/// Past this many cards in one draft, the cards nothing can bring back are let go.
+const MOST_CARDS: usize = 256;
 
 #[derive(Default)]
 pub(super) struct ComposerEditor {
     inner: Editor,
     stops: Vec<(Range<usize>, Vec<f32>)>,
+    /// How wide the pill of a card's mark is drawn, for the width the rows were last wrapped at.
+    mark: f32,
+    /// The draft's long pastes, each a card standing in the text by its mark (`pasted.rs`).
+    pub pastes: super::pasted::Pastes,
     metrics: Option<(f32, f32, usize)>,
     row_hint: Option<usize>,
     /// Undo and redo; it outlives `set`, which replaces the rest.
@@ -45,7 +57,14 @@ impl ComposerEditor {
         let changed_width = self.metrics.is_none_or(|(w, hy, _)| (w, hy) != (width, hyphen));
         if self.inner.rows.is_empty() || changed_width {
             let mut advances = HashMap::new();
+            // A card's mark takes the width of its pill, as far as the row is wide.
+            let mark = (p.measure(MARK_FACE, MARK_SIZE, super::pasted::MARK_LABEL) + MARK_PAD)
+                .min((width - hyphen).max(hyphen));
+            self.mark = mark;
             self.inner.rows = wrap(&self.inner.text, width, hyphen, |c| {
+                if super::pasted::is_mark(c) {
+                    return mark;
+                }
                 *advances.entry(c).or_insert_with(|| {
                     let mut utf8 = [0; 4];
                     p.measure(FACE, TEXT_SIZE, if c == '\t' { " " } else { c.encode_utf8(&mut utf8) })
@@ -79,13 +98,108 @@ impl ComposerEditor {
             .iter()
             .skip(self.inner.scroll)
             .take(self.inner.visible)
-            .map(|row| (row.clone(), p.caret_stops(FACE, TEXT_SIZE, &self.inner.text[row.clone()])))
+            .map(|row| {
+                // A mark is drawn as a pill: the stops of the row with a stand-in character in
+                // its place, widened there by what the pill adds.
+                let (stand_in, marks) = stand_in(&self.inner.text[row.clone()]);
+                let mut stops = p.caret_stops(FACE, TEXT_SIZE, &stand_in);
+                if !marks.is_empty() {
+                    let wider: Vec<f32> = marks.iter().map(|&m| self.mark - (stops[m + 1] - stops[m])).collect();
+                    let (mut shift, mut next) = (0.0, 0);
+                    for (i, stop) in stops.iter_mut().enumerate() {
+                        while marks.get(next).is_some_and(|&m| i > m) {
+                            shift += wider[next];
+                            next += 1;
+                        }
+                        *stop += shift;
+                    }
+                }
+                (row.clone(), stops)
+            })
             .collect();
+    }
+
+    /// How far into the text the byte `at` of the row `row_index` is drawn.
+    pub fn stop_in(&self, row_index: usize, at: usize) -> Option<f32> {
+        let line = row_index.checked_sub(self.inner.scroll)?;
+        let row = self.inner.rows.get(row_index)?;
+        let (_, stops) = self.stops.get(line).filter(|(range, _)| range == row)?;
+        let col = self.inner.text.get(row.start..at)?.chars().count();
+        stops.get(col).copied()
+    }
+
+    /// The width a card's pill is drawn with.
+    pub fn mark_width(&self) -> f32 {
+        self.mark
+    }
+
+    /// A card's `mark` in place of the selection, at the caret, as a paste goes in: one undo
+    /// step, never joined to typing.
+    pub fn paste_mark(&mut self, mark: char) {
+        let before = self.snapshot();
+        self.inner.insert(&mark.to_string());
+        self.relaid();
+        self.record(before, Kind::Other, "");
+        self.history.close_step();
+        self.forget_orphans();
+    }
+
+    /// `text` in place of the bytes of `range`: a card shown in the text field, or taken out.
+    /// One undo step; the caret ends after `text`.
+    pub fn swap(&mut self, range: Range<usize>, text: &str) {
+        let before = self.snapshot();
+        self.inner.move_to(range.start, false);
+        self.inner.move_to(range.end.min(self.inner.text.len()), true);
+        self.inner.insert(text);
+        self.relaid();
+        self.record(before, Kind::Other, "");
+        self.history.close_step();
+    }
+
+    fn relaid(&mut self) {
+        self.row_hint = None;
+        self.metrics = None;
+    }
+
+    /// Strips every card mark from text coming from outside the box (a recalled prompt, a saved
+    /// draft, a rewind's): external text can never stand for a card in this draft's history.
+    fn strip_marks(text: String) -> String {
+        if !text.chars().any(super::pasted::is_mark) {
+            return text;
+        }
+        text.chars().filter(|&c| !super::pasted::is_mark(c)).collect()
+    }
+
+    /// Keeps only marks that correspond to cards held by this draft (when restoring a snapshot).
+    pub fn own_marks(&self, text: String) -> String {
+        if !text.chars().any(super::pasted::is_mark) {
+            return text;
+        }
+        text.chars().filter(|&c| !super::pasted::is_mark(c) || self.pastes.get(c).is_some()).collect()
+    }
+
+    /// Cards whose marks neither undo nor redo can bring back are let go once a draft has held
+    /// many: their numbers are used again.
+    fn forget_orphans(&mut self) {
+        if self.pastes.len() <= MOST_CARDS || self.history.can_undo() || self.history.can_redo() {
+            return;
+        }
+        self.forget_all_orphans();
+    }
+
+    fn forget_all_orphans(&mut self) {
+        let text = std::mem::take(&mut self.inner.text);
+        let gone: Vec<usize> = self.pastes.numbers().filter(|&n| !text.contains(super::pasted::mark(n))).collect();
+        self.inner.text = text;
+        for n in gone {
+            self.pastes.forget(n);
+        }
     }
 
     /// Replaces the draft (a completion, a recalled prompt, a filled chip): one undo step.
     pub fn set(&mut self, text: String) {
         let before = self.snapshot();
+        let text = Self::strip_marks(text);
         self.replace(Snapshot { caret: 0, anchor: 0, text });
         self.record(before, Kind::Other, "");
     }
@@ -93,6 +207,7 @@ impl ComposerEditor {
     /// Offers `text` without touching the draft: one Ctrl+Z brings it, Ctrl+Y the draft back.
     pub fn keep_as_undo(&mut self, text: String) {
         let draft = self.snapshot();
+        let text = Self::strip_marks(text);
         let end = text.len();
         self.history.record(Snapshot { caret: end, anchor: end, text }, &draft, Kind::Other, "");
     }
@@ -112,9 +227,10 @@ impl ComposerEditor {
     /// Shows `draft` with its caret and selection; the history is kept and not written.
     fn replace(&mut self, draft: Snapshot) {
         let history = std::mem::take(&mut self.history);
-        *self = Self { history, ..Self::default() };
+        let pastes = std::mem::take(&mut self.pastes);
+        *self = Self { history, pastes, ..Self::default() };
         let len = draft.text.len();
-        self.inner.set(draft.text);
+        self.inner.set(self.own_marks(draft.text));
         self.inner.move_to(draft.anchor.min(len), false);
         self.inner.move_to(draft.caret.min(len), true);
     }
@@ -138,9 +254,11 @@ impl ComposerEditor {
         true
     }
 
-    /// A message was sent: the next draft starts a new history.
+    /// A message was sent: the next draft starts a new history, and the cards of the last are
+    /// not brought back.
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.forget_all_orphans();
     }
 
     /// Pasted text: one undo step, never joined to typing.
@@ -421,9 +539,51 @@ fn word(text: &str, mut at: usize) -> Range<usize> {
 }
 
 pub(super) fn hyphen(text: &str, row: &Range<usize>) -> bool {
+    // A row that breaks at a card's mark does not cut a word.
     !row.is_empty()
-        && text[..row.end].chars().next_back().is_some_and(|c| !c.is_whitespace())
-        && text[row.end..].chars().next().is_some_and(|c| !c.is_whitespace())
+        && text[..row.end].chars().next_back().is_some_and(word_char)
+        && text[row.end..].chars().next().is_some_and(word_char)
+}
+
+fn word_char(c: char) -> bool {
+    !c.is_whitespace() && !super::pasted::is_mark(c)
+}
+
+/// `span` with each of its marks replaced by a stand-in character, and where they stand (in
+/// characters): its stops are those of `span`, with a pill's width at each mark.
+fn stand_in(span: &str) -> (String, Vec<usize>) {
+    let mut text = String::with_capacity(span.len());
+    let mut marks = Vec::new();
+    for (count, c) in span.chars().enumerate() {
+        if super::pasted::is_mark(c) {
+            marks.push(count);
+            text.push('0');
+        } else {
+            text.push(c);
+        }
+    }
+    (text, marks)
+}
+
+/// What a row of the draft draws, in order: its text between the cards, and each card's mark.
+pub(super) enum Piece<'a> {
+    Text(&'a str),
+    /// A card's mark: a pill this wide.
+    Card(f32),
+}
+
+pub(super) fn pieces(span: &str, mark: f32) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for (at, c) in span.char_indices() {
+        if super::pasted::is_mark(c) {
+            pieces.push(Piece::Text(&span[start..at]));
+            pieces.push(Piece::Card(mark));
+            start = at + c.len_utf8();
+        }
+    }
+    pieces.push(Piece::Text(&span[start..]));
+    pieces
 }
 
 fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f32) -> Vec<Range<usize>> {
@@ -444,9 +604,17 @@ fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f3
                 used = 0.0;
             }
             used += advance(c);
+        } else if super::pasted::is_mark(c) {
+            let w = advance(c);
+            if start < at && used + w > width {
+                rows.push(start..at);
+                start = at;
+                used = 0.0;
+            }
+            used += w;
         } else {
             let mut len = advance(c);
-            while let Some((_, next)) = chars.next_if(|(_, c)| !c.is_whitespace()) {
+            while let Some((_, next)) = chars.next_if(|(_, c)| word_char(*c)) {
                 len += advance(next);
             }
             let end = chars.peek().map_or(text.len(), |(i, _)| *i);
@@ -497,13 +665,16 @@ fn in_fence(before: &str) -> bool {
 }
 
 /// Text as the editor keeps it: `\r\n` and a lone `\r` as `\n`, tabs kept, other control
-/// characters dropped.
+/// characters dropped, and the characters that stand for a card dropped too (only a paste into
+/// the box makes one).
 fn typed(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+    if !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t') || super::pasted::is_mark(c)) {
         return std::borrow::Cow::Borrowed(text);
     }
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    std::borrow::Cow::Owned(text.chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect())
+    std::borrow::Cow::Owned(
+        text.chars().filter(|&c| !super::pasted::is_mark(c) && (!c.is_control() || matches!(c, '\n' | '\t'))).collect(),
+    )
 }
 
 #[cfg(test)]
@@ -666,5 +837,29 @@ mod tests {
         e.extend_words(&first, 92., 6.);
         assert_eq!(&e.text[e.selection()], "three");
         assert!(!e.extend_words(&first, 99., 6.), "nothing changed");
+    }
+
+    #[test]
+    fn card_marks_keep_their_char_positions_wrap_as_pills_and_resolve_stops_when_scrolled() {
+        let span = "abc\u{e000}de\u{e001}f";
+        let (plain, marks) = stand_in(span);
+        assert_eq!(plain, "abc0de0f");
+        assert_eq!(marks, [3, 6], "mark indices are character indices in the row");
+        let rows = wrap("Look:\u{e000}tail", 6.0, 1.0, |c| if super::super::pasted::is_mark(c) { 4.0 } else { 1.0 });
+        assert_eq!(
+            rows.iter().map(|r| &"Look:\u{e000}tail"[r.clone()]).collect::<Vec<_>>(),
+            ["Look:", "\u{e000}", "tail"]
+        );
+        assert!(!hyphen("Look:\u{e000}tail", &rows[0]));
+        assert!(!hyphen("Look:\u{e000}tail", &rows[1]));
+        // Scrolled rows still resolve their stops by absolute row index.
+        let mut e = ComposerEditor::default();
+        e.set("row0\nrow1\nrow2".into());
+        e.rows = vec![0..4, 5..9, 10..14];
+        e.scroll = 1;
+        e.stops = vec![(5..9, vec![0., 10., 20., 30., 40.]), (10..14, vec![0., 10., 20., 30., 40.])];
+        assert_eq!(e.stop_in(0, 0), None);
+        assert_eq!(e.stop_in(1, 7), Some(20.));
+        assert_eq!(e.stop_in(2, 13), Some(30.));
     }
 }

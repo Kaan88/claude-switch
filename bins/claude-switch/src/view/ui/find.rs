@@ -129,7 +129,7 @@ impl Ui {
             return;
         }
         let due = if !query_same {
-            let size: usize = self.rows.iter().map(|r| find_text(r).len()).sum();
+            let size: usize = self.rows.iter().map(|r| r.find_len()).sum();
             if size <= c.small { now } else { c.edited.unwrap_or(now) + TYPING }
         } else {
             c.last.map_or(now, |last| last + STREAMING)
@@ -142,7 +142,7 @@ impl Ui {
         let query = c.find.field.text().to_owned();
         let matcher = if query_same { c.find.compiled() } else { c.find.compile() };
         if matcher.is_some() && c.built != Some(self.rows_gen) {
-            c.texts = self.rows.iter().map(|r| find_text(r).chars().collect()).collect();
+            c.texts = self.rows.iter().map(|r| r.find_chars().map(|(_, c)| c).collect()).collect();
             c.built = Some(self.rows_gen);
         }
         // The current match, to keep when only the conversation changed: its row and place in it.
@@ -165,14 +165,12 @@ impl Ui {
                     continue;
                 }
                 let Some(row) = self.rows.get(i) else { continue };
-                let text = find_text(row);
-                let text = &*text;
-                let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+                // Positions of the characters searched are the text's own; a mismatch is skipped, never indexed.
+                let starts: Vec<usize> = row.find_chars().map(|(at, _)| at).collect();
                 let first = hits.len();
                 for &(a, b) in &found {
-                    // Positions of the characters searched are the text's own; a mismatch is skipped, never indexed.
                     let Some(&start) = starts.get(a) else { continue };
-                    let end = starts.get(b + 1).copied().unwrap_or(text.len());
+                    let end = starts.get(b + 1).copied().unwrap_or_else(|| row.find_len());
                     hits.push(Hit { start: Point::new(i as u64, start), end: Point::new(i as u64, end) });
                 }
                 if hits.len() == first {
@@ -347,21 +345,6 @@ impl Ui {
         self.cache = None;
         true
     }
-}
-
-/// The text Find searches in a row: what it shows, then each paste of a sent message (a line
-/// break before each), so a word in a paste is found and marked on its card.
-pub(super) fn find_text(row: &super::rows::Row) -> std::borrow::Cow<'_, str> {
-    let shown = row.body.as_ref().map_or("", |b| b.text());
-    if row.pastes.is_empty() {
-        return shown.into();
-    }
-    let mut text = shown.to_owned();
-    for card in &row.pastes {
-        text.push('\n');
-        text.push_str(&card.text);
-    }
-    text.into()
 }
 
 /// The card of `row` whose paste holds the byte `col` of its [`find_text`].

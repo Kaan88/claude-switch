@@ -2593,6 +2593,52 @@ fn a_read_outside_the_project_is_a_card_with_or_without_its_call_in_the_transcri
 /// (`agent-message`): ↓, ↓ to the agent, Enter to show it, the message, Enter; each key only once
 /// the screen shows what the one before led to. Back then returns Claude Code to the main session
 /// through the same list, and one Esc there gives the input its keys again.
+/// A long paste is text in a subagent's box and goes to the agent whole: an agent's input takes
+/// no cards, and a draft that holds one from the main session is sent as its text.
+#[test]
+fn a_long_paste_to_the_shown_agent_goes_as_text() {
+    use screens::recorded::*;
+    let now = Instant::now();
+    let mut f = Fixture::idle();
+    f.agent("Count slowly");
+    // Over a subagent's conversation a long paste stays text.
+    {
+        let pane = f.tab().pane.as_mut().unwrap();
+        pane.model.agent = Some("a-Count slowly".into());
+        let chat = &mut pane.chat;
+        chat.agent_box = true;
+        chat.editor.set(String::new());
+        chat.paste_from(false, || Some("first\nsecond\nthird\nfourth".into()), |_| Ok(None));
+        assert!(!chat.pasted() && chat.editor.text == "first\nsecond\nthird\nfourth");
+        assert_eq!(chat.attachment_pages(), 1, "nothing in the strip");
+    }
+    f.show(AGENT_MESSAGE_IDLE, now);
+    f.app.progress_chat_tabs(now + STEP, true);
+    f.writes();
+    // A card pasted while the main session showed stays in the draft: it goes to the agent as
+    // its text, where it stood.
+    let long = "Reply with the word kilo\nwhen you are done\nand say\nhow many lines\nthis is.";
+    f.chat().agent_box = false;
+    f.chat().editor.set("Reply with the word kilo".into());
+    f.chat().editor.move_to("Reply with the word kilo".len(), false);
+    f.chat().paste_from(false, || Some("\nwhen you are done\nand say\nhow many lines\nthis is.".into()), |_| Ok(None));
+    assert!(f.chat().pasted());
+    AppState::chat_send(f.tab(), now, false);
+    assert_eq!(f.writes(), [down(1)], "↓ gives the list the keys: nothing is refused as an attachment");
+    assert!(f.chat().error.is_none() && f.chat().waiting().is_some());
+    advance(f.tab(), now, true);
+    f.show(AGENT_MESSAGE_LIST, now);
+    advance(f.tab(), now, true);
+    f.show(AGENT_MESSAGE_HIGHLIGHTED, now);
+    advance(f.tab(), now, true);
+    // The agent shows: the message is pasted whole, as one text.
+    f.writes();
+    f.show(AGENT_MESSAGE_VIEWING, now);
+    advance(f.tab(), now, true);
+    assert_eq!(f.writes(), [format!("\x1b[200~{}\x1b[201~", long.replace('\n', "\r")).into_bytes()]);
+    assert_eq!(f.chat().draft_text(), long);
+}
+
 #[test]
 fn a_message_to_the_shown_agent_goes_through_the_agent_list() {
     use screens::recorded::*;

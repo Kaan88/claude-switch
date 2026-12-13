@@ -306,21 +306,31 @@ fn a_message_of_several_lines_keeps_its_breaks_and_waits_for_the_input_line() {
 }
 
 #[test]
-fn a_long_paste_goes_after_the_text_and_enter_waits_for_its_marker() {
+fn a_long_paste_goes_where_it_stood_and_enter_waits_for_its_marker() {
     let mut f = Fixture::new("pasted", discover);
     let root = f.root.clone();
     f.transcript(A, &root);
     f.tab().apply_live_identity(Some(A));
     f.chat().demo_progress = true;
     let now = Instant::now();
-    f.chat().chips.push(Chip::Paste("l1\nl2\nl3\nl4".into()));
-    assert_eq!(f.send("Look at this:", now), None);
+    f.chat().editor.set("Look at this: and this".into());
+    // Pasted over a selection in the middle of the draft.
+    f.chat().editor.move_to("Look at this:".len(), false);
+    f.chat().editor.move_to("Look at this: and this".len(), true);
+    f.chat().paste_card("\nl1\nl2\nl3\nl4\n".into());
+    f.chat().last_output = Some(now - QUIET);
+    f.chat().writes.clear();
+    AppState::chat_send(f.tab(), now, false);
+    assert_eq!(f.chat().error, None);
     let writes = std::mem::take(&mut f.chat().writes);
-    assert_eq!(writes, [b"\x1b[200~Look at this:\x1b[201~\x1b[200~l1\rl2\rl3\rl4\x1b[201~".to_vec()]);
+    assert_eq!(
+        writes,
+        [[b"\x1b[200~Look at this:\x1b[201~".to_vec(), b"\x1b[200~\rl1\rl2\rl3\rl4\r\x1b[201~".to_vec()].concat()]
+    );
     assert!(f.chat().waiting().is_some(), "Enter waits for the input to show the paste's marker");
     assert!(AppState::advance_submission(f.tab(), now, true));
     assert_eq!(f.chat().writes, [b"\r".to_vec()]);
-    assert!(f.chat().waiting().is_none() && f.chat().chips.is_empty());
+    assert!(f.chat().waiting().is_none() && !f.chat().pasted() && f.chat().editor.text.is_empty());
 }
 
 #[test]

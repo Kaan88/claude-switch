@@ -152,20 +152,24 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 
 - **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13; done 2026-12-13 on
   `todo/paste-cards`): a paste Claude Code would show as its marker (more than 800 UTF-16 units or
-  more than two line breaks, measured on 2.1.346) waits in the box as a card above the text, with
-  its first line, "Pasted text · N lines", Show in text field ›, × and a click that opens it in the
-  viewer. It is sent after the typed text as a bracketed paste of its own (the echo wait reads
-  `typed[Pasted text #1 +m lines]`), or in a JSON tab named in `inline_pastes`; either way Claude
-  Code records it in its own tags, and the sent message shows the same card in Chat and the Session
-  view (viewer with Copy, Copy gives all, Find searches inside cards). Decided: several pastes are
-  several cards; rich paste converts first; pictures and files sit beside cards; a command or shell
-  line keeps a paste as text; a saved draft keeps cards as text; a message that starts with a paste
-  shows it as text (Chat's own typed text of more than two lines is recorded that way). DESIGN.md
-  "Long pastes as cards". Checked: unit tests (threshold, bytes, echo reading with wrapped markers,
-  the JSON line, rows, Find, the demo send), Claude Code 2.1.346 in a terminal by hand (markers,
-  transcript tags, `inline_pastes`), offscreen shots (`chat_shots`, state `pasted`). Not seen: the
-  running app on Windows or macOS against a real Claude Code, and a rewind's text for a message
-  with cards.
+  more than two line breaks, measured on 2.1.346) goes in at the caret, replacing any selection, as
+  a mark in the box and a card sharing the attachment strip above the text (first line, cached
+  "Pasted text · N lines", Show in text field › as one exact undo step, ×, click to view without
+  copying). Both terminal and JSON tabs send the exact same draft byte for byte in position without
+  trimming (terminal: each typed segment and card as its own bracketed paste, echo matching each
+  card's marker separately with wraps anywhere and exact counts; JSON: composed text with
+  `inline_pastes`). Switch records each sent message's pasted byte ranges in `sent-pastes.json`
+  (no text stored) and displays sent cards strictly from that record in Chat, Session view and
+  details (paste-only messages show as cards; older messages with no record stay plain text).
+  Decided: several pastes stay in draft order; rich paste converts first; pictures and files share
+  the strip; commands, shell lines and the subagent composer keep long pastes as plain text; saved
+  drafts expand cards in place; Find searches inside cards without copying. DESIGN.md "Long pastes
+  as cards". Checked: unit tests (threshold, cursor/selection replacement, byte-exact terminal and
+  JSON sends, exact undo of Show in text field, subagent send, sent-paste record & display, wrapped
+  markers and wrong counts, zero-copy viewer & Find), Claude Code 2.1.346 in a terminal by hand
+  (markers, transcript tags, `inline_pastes`), offscreen shots (`chat_shots`, state `pasted`). Not
+  seen: the running app on Windows or macOS against a real Claude Code, and a rewind's text for a
+  message with cards.
 
 - **Session records of ended processes** (owner, 2026-12-13; done 2026-12-13 on
   `todo/ended-records`): Claude Code leaves `sessions/<pid>.json` behind when its process ends

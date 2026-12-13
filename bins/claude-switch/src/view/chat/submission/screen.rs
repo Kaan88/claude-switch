@@ -565,18 +565,65 @@ pub(in crate::view::chat) fn shows_some_input(screen: &Screen) -> bool {
     input_rows(screen).is_some()
 }
 
-/// `[Pasted text #n +m lines]`, as the whole input.
+/// `[Pasted text #n]` or `[Pasted text #n +m lines]`, as the whole input (allowing a line wrap
+/// anywhere inside the marker).
 fn paste_marker(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix(PASTE_MARKER) else { return false };
-    let digits = |s: &str| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit());
-    // A long single line: `[Pasted text #1]` (2.1.332, `recorder compat`'s `queued-text`).
-    if rest.strip_suffix(']').is_some_and(digits) {
-        return true;
+    consume_paste_marker(text.trim()) == Some("")
+}
+
+/// Matches a literal marker fragment at the start of `s`, allowing a `\n` wrap at any character
+/// boundary and allowing a space in `lit` to appear as a space or as a `\n` wrap.
+fn consume_marker_lit<'a>(mut s: &'a str, lit: &str) -> Option<&'a str> {
+    for b in lit.bytes() {
+        if b == b' ' {
+            if let Some(rest) = s.strip_prefix(' ') {
+                s = rest.trim_start_matches('\n');
+            } else {
+                let rest = s.strip_prefix('\n')?;
+                s = rest.trim_start_matches([' ', '\n']);
+            }
+        } else {
+            s = s.trim_start_matches('\n');
+            if s.as_bytes().first() != Some(&b) {
+                return None;
+            }
+            s = &s[1..];
+        }
     }
-    let Some((n, rest)) = rest.split_once(" +") else { return false };
-    let lines = rest.strip_suffix(" lines]").or_else(|| rest.strip_suffix(" line]"));
-    let digits = |s: &str| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit());
-    digits(n) && lines.is_some_and(digits)
+    Some(s)
+}
+
+/// Matches 1 to 9 ASCII digits at the start of `s`, allowing a `\n` wrap before or between digits.
+fn consume_marker_digits(mut s: &str) -> Option<&str> {
+    s = s.trim_start_matches('\n');
+    let mut count = 0;
+    while count < 9 {
+        let next = s.trim_start_matches('\n');
+        if next.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            s = &next[1..];
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    (count > 0).then_some(s)
+}
+
+/// Consumes one Claude Code paste marker (`[Pasted text #n]` or `[Pasted text #n +m lines]`) at
+/// the start of `s`, returning the unread tail. A line wrap (`\n`) may fall at any point inside
+/// the marker (including inside `[Pasted text #` or mid-word).
+fn consume_paste_marker(s: &str) -> Option<&str> {
+    let s = s.strip_prefix('[')?;
+    let s = consume_marker_lit(s, "Pasted text #")?;
+    let s = consume_marker_digits(s)?;
+    if let Some(rest) = s.trim_start_matches('\n').strip_prefix(']') {
+        return Some(rest);
+    }
+    let s = consume_marker_lit(s, " +")?;
+    let s = consume_marker_digits(s)?;
+    let s = consume_marker_lit(s, " line")?;
+    let s = s.trim_start_matches('\n').strip_prefix('s').unwrap_or(s);
+    s.trim_start_matches('\n').strip_prefix(']')
 }
 
 /// The input shows `expected`, a text of several lines: as typed (wrapping and indents aside) or
@@ -597,65 +644,110 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 }
 
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
-    if let Some((typed, pastes)) = sent_apart(expected) {
-        return shows_pastes(shown, typed, &pastes, allow_paste_marker);
+    if expected.contains(PASTES_APART) {
+        return shows_parts(shown, expected, allow_paste_marker);
     }
     allow_paste_marker && !expected.trim().is_empty() && paste_marker(shown.trim()) || rows_match(shown, expected)
 }
 
-/// Between two pastes of one write: a message with long pastes goes as what was typed, then each
-/// paste as a bracketed paste of its own (`submission::message_bytes`), and the text the echo waits
-/// for keeps them apart by this.
+/// Before and after each long paste of a draft with cards (`submission::message_bytes`): the
+/// message goes as what was typed and each paste in bracketed pastes of their own, and the text
+/// the echo waits for keeps the parts apart by this. Every second part is a paste.
 pub(in crate::view::chat) const PASTES_APART: &str = "\x1b[201~\x1b[200~";
 
-/// What was typed and the pastes after it, for a message sent with pastes apart.
-pub(in crate::view::chat) fn sent_apart(expected: &str) -> Option<(&str, Vec<&str>)> {
-    let mut parts = expected.split(PASTES_APART);
-    let typed = parts.next()?;
-    let pastes: Vec<&str> = parts.collect();
-    (!pastes.is_empty()).then_some((typed, pastes))
+/// The input shows a message sent in parts, one after the other: what was typed as typed, and
+/// each long paste as Claude Code's own marker, `[Pasted text #n +m lines]` (2.1.346, measured:
+/// `typed[Pasted text #1][Pasted text #2 +4 lines]`). Each card's marker is matched separately,
+/// allowing a wrap at any point inside it. Only a paste card or a typed part long enough to
+/// collapse (`pasted::long`) may match a marker; a paste Claude Code shows verbatim is accepted
+/// as well.
+fn shows_parts(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
+    let parts: Vec<(&str, bool)> = expected
+        .split(PASTES_APART)
+        .enumerate()
+        .filter_map(|(i, part)| {
+            let is_paste = i % 2 == 1;
+            if !is_paste && part.trim().is_empty() {
+                return None;
+            }
+            let may_be_marker = allow_paste_marker && (is_paste || super::super::pasted::long(part));
+            Some((part, may_be_marker))
+        })
+        .collect();
+    let mut failed = std::collections::HashSet::new();
+    parts_shown(shown, &parts, &mut failed)
 }
 
-/// The input as Claude Code shows a message sent with pastes apart: what was typed (or its own
-/// marker), then each paste's marker right after it, `[Pasted text #n +m lines]` (2.1.346,
-/// measured: `typed[Pasted text #1][Pasted text #2 +4 lines]`). A marker may wrap onto the next
-/// row at one of its spaces. A paste Claude Code shows as it is (a newer version's size for its
-/// marker) is taken as well: the whole text, the pastes right after what was typed.
-fn shows_pastes(shown: &str, typed: &str, pastes: &[&str], allow_paste_marker: bool) -> bool {
-    let mut rest = shown.trim_end();
-    let mut markers = true;
-    for _ in pastes {
-        let Some(at) = rest.rfind(PASTE_MARKER) else {
-            markers = false;
-            break;
-        };
-        let marker: Vec<&str> = rest[at..].split('\n').map(str::trim).collect();
-        if !paste_marker(&marker.join(" ")) {
-            markers = false;
-            break;
-        }
-        rest = rest[..at].trim_end();
-    }
-    let typed_shown = if typed.trim().is_empty() {
-        rest.trim().is_empty()
-    } else {
-        allow_paste_marker && paste_marker(rest.trim()) || rows_match(rest, typed)
+fn parts_shown(shown: &str, parts: &[(&str, bool)], failed: &mut std::collections::HashSet<(usize, usize)>) -> bool {
+    let Some(&(part, may_be_marker)) = parts.first() else {
+        return shown.trim().is_empty();
     };
-    markers && typed_shown || rows_match(shown, &[typed].iter().chain(pastes).copied().collect::<String>())
+    let key = (shown.len(), parts.len());
+    if failed.contains(&key) {
+        return false;
+    }
+    let rest = &parts[1..];
+    if may_be_marker
+        && let Some(tail) = consume_paste_marker(shown.trim_start())
+        && parts_shown(tail, rest, failed)
+    {
+        return true;
+    }
+    if let Some(tail) = consume_text(shown, part)
+        && parts_shown(tail, rest, failed)
+    {
+        return true;
+    }
+    failed.insert(key);
+    false
 }
 
-/// The input as Claude Code draws a message sent with pastes apart, one marker a row: what the
-/// demo echoes.
+/// Matches `expected` (trimmed) at the start of `shown`, returning the unread tail. Characters
+/// within a visible row match verbatim (including spaces); a `\n` in `shown` may break at
+/// whitespace (dropped by wrapping), at a line break of `expected`, or mid-word in a narrow box.
+fn consume_text<'a>(shown: &'a str, expected: &str) -> Option<&'a str> {
+    let mut exp = expected.trim();
+    let mut s = shown.trim_start();
+    while !exp.is_empty() {
+        if s.starts_with('\n') {
+            s = s.trim_start_matches('\n');
+            exp = exp.trim_start();
+            continue;
+        }
+        let ec = exp.chars().next()?;
+        if ec == '\n' {
+            return None;
+        }
+        let sc = s.chars().next()?;
+        if sc != ec {
+            return None;
+        }
+        exp = &exp[ec.len_utf8()..];
+        s = &s[sc.len_utf8()..];
+    }
+    Some(s)
+}
+
+/// The input as Claude Code shows a message sent in parts, one marker a row: what the demo
+/// echoes.
 pub(in crate::view::chat) fn as_shown(expected: &str) -> String {
-    let Some((typed, pastes)) = sent_apart(expected) else { return expected.to_owned() };
-    let mut out = typed.to_owned();
-    for (n, paste) in pastes.iter().enumerate() {
-        let breaks = paste.matches('\n').count();
+    if !expected.contains(PASTES_APART) {
+        return expected.to_owned();
+    }
+    let mut out = String::new();
+    let mut n = 0;
+    for (i, part) in expected.split(PASTES_APART).enumerate() {
+        if i % 2 == 0 {
+            out.push_str(part);
+            continue;
+        }
+        n += 1;
+        let breaks = part.matches('\n').count();
         out.push('\n');
         out.push_str(&if breaks > 0 {
-            format!("{PASTE_MARKER}{} +{breaks} lines]", n + 1)
+            format!("{PASTE_MARKER}{n} +{breaks} lines]")
         } else {
-            format!("{PASTE_MARKER}{}]", n + 1)
+            format!("{PASTE_MARKER}{n}]")
         });
     }
     out

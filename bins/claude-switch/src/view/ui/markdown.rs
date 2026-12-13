@@ -40,7 +40,7 @@ impl Markdown {
     }
 
     /// A paste of a message the user sent, as plain text, with Copy in the header.
-    pub fn pasted(title: String, subtitle: String, text: String) -> Self {
+    pub fn pasted(title: String, subtitle: String, text: std::sync::Arc<str>) -> Self {
         let line_count = text.bytes().filter(|b| *b == b'\n').count().saturating_add(1);
         Self { copy: true, line_count, ..Self::with(None, title, subtitle, Some(Ok(Document::Text(text)))) }
     }
@@ -305,11 +305,13 @@ impl Ui {
         if pane.copy
             && let Some(Ok(Document::Text(text))) = &pane.source
         {
-            let word = if self.copied.as_deref() == Some(text.as_str()) { "Copied" } else { "Copy" };
+            let copied =
+                self.copied.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, text) || c.as_ref() == text.as_ref());
+            let word = if copied { "Copied" } else { "Copy" };
             let w = (p.measure(Face::Semibold, 12.0, word) + 18.0).ceil();
             let r = Rect::new(end - w - 6.0, close.y, w, close.h);
             if r.x > area.x + 90.0 {
-                self.button(p, pal, r, word, Action::CopyCode(text.clone()), false);
+                self.button(p, pal, r, word, Action::CopyCode(std::sync::Arc::clone(text)), false);
                 end = r.x;
             }
         }
