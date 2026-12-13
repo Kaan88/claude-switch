@@ -965,15 +965,16 @@ link shows its label in the accent colour; hovering shows the destination (`Ui::
 `Target::SentLink`). A bare web address can be linked too. Inline code and fenced code blocks
 use the answers' renderer on the bubble's colour. A fence may have at most one info word, such
 as `rust`; the bubble reserves a header above the code for its language and Copy button. Paragraphs
-keep their typed line ends (outside parsed code blocks, including fences inside lists or quotes)
-and fit their widest line, with 4 px for a code span's background
+keep their typed line ends (only at parsed prose soft breaks, never inside code blocks, multiline
+inline code spans or quotes) and fit their widest line, with 4 px for a code span's background
 (32 px more when a quote's or a table's box would otherwise wrap its text). A fenced block uses
 the available width. A fence inside a quote or a list item is read as the parser reads it, behind
 the `>` or the item's indent, and renders as code too. After parsing, single-word `__name__`
-emphasis runs with no whitespace (`__init__`, `__init_subclass__`, `__bold__`) are turned back
-into literal text from the parsed spans' source positions without forcing the rest of the message
-to plain text (so code, links and URLs are untouched by construction), while `**bold**`, `_a_` and
-`__two words__` stay emphasis. The bubble ends at the last line, code box,
+emphasis runs whose original source between delimiters is a plain identifier (`__init__`,
+`__init_subclass__`, `__bold__`, `___x___`) are turned back into literal text from the parsed
+spans' source positions without forcing the rest of the message to plain text (so code, links and
+URLs are untouched by construction), while `**bold**`, `_a_`, `__*x*__` and `__two words__` stay
+emphasis. The bubble ends at the last line, code box,
 table, quote or rule, without the gap below it, and starts at a first heading's text, without the
 room above a heading.
 
