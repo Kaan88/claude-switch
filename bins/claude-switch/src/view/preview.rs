@@ -346,6 +346,7 @@ struct AlignWork {
     steps: usize,
     link_target_steps: usize,
     stack_visits: usize,
+    delim_inspections: usize,
 }
 
 /// Whether `doc` matches `source` without losing typed text (and with no un-restored single-word
@@ -370,15 +371,23 @@ fn align_and_dunders_work(source: &str, doc: &Document) -> Option<(Vec<usize>, A
 
 #[cfg(not(test))]
 fn align_and_dunders_inner(source: &str, doc: &Document) -> Option<(Vec<usize>, ())> {
-    let (mut steps, mut link_steps, mut stack_visits) = (0usize, 0usize, 0usize);
-    align_and_dunders_core(source, doc, &mut steps, &mut link_steps, &mut stack_visits).map(|escape| (escape, ()))
+    let (mut steps, mut link_steps, mut stack_visits, mut delim_inspections) = (0usize, 0usize, 0usize, 0usize);
+    align_and_dunders_core(source, doc, &mut steps, &mut link_steps, &mut stack_visits, &mut delim_inspections)
+        .map(|escape| (escape, ()))
 }
 
 #[cfg(test)]
 fn align_and_dunders_inner(source: &str, doc: &Document) -> Option<(Vec<usize>, AlignWork)> {
     let mut work = AlignWork::default();
-    align_and_dunders_core(source, doc, &mut work.steps, &mut work.link_target_steps, &mut work.stack_visits)
-        .map(|escape| (escape, work))
+    align_and_dunders_core(
+        source,
+        doc,
+        &mut work.steps,
+        &mut work.link_target_steps,
+        &mut work.stack_visits,
+        &mut work.delim_inspections,
+    )
+    .map(|escape| (escape, work))
 }
 
 fn align_and_dunders_core(
@@ -387,6 +396,7 @@ fn align_and_dunders_core(
     steps: &mut usize,
     link_steps: &mut usize,
     stack_visits: &mut usize,
+    delim_inspections: &mut usize,
 ) -> Option<Vec<usize>> {
     let Stripped { raw, bytes: raw_bytes, marks, .. } = without_fences_inner(source, doc)?;
     let (shown, shown_bytes): (Vec<char>, Vec<usize>) = doc.text.char_indices().map(|(b, c)| (c, b)).unzip();
@@ -418,6 +428,8 @@ fn align_and_dunders_core(
 
     let mut open_stack: Vec<OpenEmph> = Vec::new();
     let mut active_strong = 0usize;
+    let mut rejected_nested_open_end = 0usize;
+    let (mut nested_word_end, mut nested_trail_end) = (0usize, 0usize);
     let mut matched: Vec<MatchedEmph> = Vec::new();
     let mut nested_ranges: Vec<Range<usize>> = Vec::new();
     let (mut i, mut j, mut next_emph) = (0usize, 0usize, 0usize);
@@ -450,6 +462,7 @@ fn align_and_dunders_core(
                     None => break,
                 }
             }
+            *delim_inspections += top.width;
             if raw.get(i..i + top.width).is_some_and(|s| s.iter().all(|&c| c == top.delim)) {
                 let close_ok = marks[i..i + top.width].iter().all(|&m| m == Mark::Emphasis);
                 let span = doc.spans[top.span_idx];
@@ -492,6 +505,7 @@ fn align_and_dunders_core(
                 }
             }
             let width = if doc.spans[span_idx].kind == SpanKind::Strong { 2 } else { 1 };
+            *delim_inspections += width;
             let &delim = raw.get(i).filter(|&&c| matches!(c, '*' | '_'))?;
             if !raw.get(i..i + width).is_some_and(|s| s.iter().all(|&c| c == delim)) {
                 return None;
@@ -515,30 +529,51 @@ fn align_and_dunders_core(
         }
         // 3. Nested `Strong` inside an already-open `Strong` is flattened by `mdview-core`
         // (`parse.rs:1841`), leaving no inner `Span` for `**__init__**` or `__one __init__ two__`.
+        // Wait out synthetic whitespace in `shown` before testing the opener. Every suffix of a
+        // rejected opener leads to the same word while `j` is here, so skip rechecking that run.
         if active_strong > 0
+            && i >= rejected_nested_open_end
             && raw.get(i..i + 2) == Some(&['_', '_'])
-            && shown.get(j) != Some(&'_')
+            && shown.get(j).is_some_and(|c| *c != '_' && !c.is_whitespace())
             && !i.checked_sub(1).is_some_and(|p| raw[p].is_alphanumeric())
         {
-            let lead = raw[i..].iter().take_while(|&&c| c == '_').count();
+            let lead = raw[i..]
+                .iter()
+                .take_while(|&&c| {
+                    *delim_inspections += 1;
+                    c == '_'
+                })
+                .count();
             let word_start = i + lead;
-            let mut k = word_start;
-            while k < raw.len() && (raw[k].is_alphanumeric() || raw[k] == '_') {
-                k += 1;
+            rejected_nested_open_end = word_start;
+            // Another opener within the same word can reuse its end and trailing underscores.
+            if word_start >= nested_trail_end {
+                nested_word_end = word_start;
+                nested_trail_end = word_start;
+                while let Some(&c) = raw.get(nested_trail_end) {
+                    *delim_inspections += 1;
+                    if c.is_alphanumeric() {
+                        nested_word_end = nested_trail_end + 1;
+                    } else if c != '_' {
+                        break;
+                    }
+                    nested_trail_end += 1;
+                }
             }
-            let trail = raw[word_start..k].iter().rev().take_while(|&&c| c == '_').count();
-            let word_end = k - trail;
-            let inner = &raw[word_start..word_end];
-            if lead >= 2
-                && trail >= 2
+            let inner = &raw[word_start..nested_word_end];
+            if nested_trail_end - nested_word_end >= 2
                 && !inner.is_empty()
-                && inner.iter().any(|c| c.is_alphanumeric())
-                && shown.get(j..j + inner.len()) == Some(inner)
+                && shown.get(j..j + inner.len()).is_some_and(|text| {
+                    text.iter().zip(inner).all(|(a, b)| {
+                        *delim_inspections += 1;
+                        a == b
+                    })
+                })
             {
                 nested_ranges.push(i..word_start);
-                nested_ranges.push(word_end..k);
-                *steps += k - i;
-                i = k;
+                nested_ranges.push(nested_word_end..nested_trail_end);
+                *steps += nested_trail_end - i;
+                i = nested_trail_end;
                 j += inner.len();
                 continue;
             }
@@ -1891,6 +1926,30 @@ mod tests {
         );
         assert!(work.steps <= bound, "alignment steps {} exceeded linear bound {bound}", work.steps);
         assert!(Preview::sent(&raw, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).is_some());
+    }
+
+    #[test]
+    fn long_underscore_run_inside_bold_stays_linear() {
+        // 30,000 opening and 30,000 closing underscores around two words inside `**...**` stays
+        // within MAX_SENT (64 KiB) and must inspect each character only a bounded number of times.
+        let run = "_".repeat(30_000);
+        let raw = format!("**a {run}two words{run} b**");
+        assert!(raw.len() <= MAX_SENT);
+        let source = typed_lines(&raw);
+        let doc = safe_document(&source);
+        let (escape, work) = align_and_dunders_work(&source, &doc).unwrap();
+        assert!(escape.is_empty());
+        let bound = 4 * source.len();
+        assert!(
+            (run.len()..=bound).contains(&work.delim_inspections),
+            "delimiter inspections {} fell outside {}..={bound}",
+            work.delim_inspections,
+            run.len()
+        );
+        assert!(work.steps <= bound, "alignment steps {} exceeded linear bound {bound}", work.steps);
+        assert_eq!(shown(&raw).as_deref(), Some("a two words b"));
+        // A real nested dunder after a multi-word bold opener is still restored.
+        assert_eq!(shown("**a __two __init__ words__ b**").as_deref(), Some("a two __init__ words b"));
     }
 
     #[test]
