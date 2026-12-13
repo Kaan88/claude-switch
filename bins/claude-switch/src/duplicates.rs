@@ -36,14 +36,14 @@ pub struct State {
     scan: Option<DuplicateScan>,
     /// A hide batch running off the window's thread.
     deleting: Option<Job<HideReport>>,
-    restoring: Option<Job<(Result<(), Refusal>, HiddenRows)>>,
+    editing_hidden: Option<(HiddenAction, HiddenJob)>,
     hidden: Option<HiddenRows>,
 }
 
 impl State {
-    /// True while a hide or restore job is still moving files off the window's thread.
+    /// True while a hidden duplicate operation is still running.
     pub fn changing(&self) -> bool {
-        self.deleting.is_some() || self.restoring.is_some()
+        self.deleting.is_some() || self.editing_hidden.is_some()
     }
 
     /// Cancels any running transcript scan (the dialog closed or a new scan started).
@@ -100,7 +100,24 @@ struct HideReport {
 
 pub(crate) type HiddenRows = Result<Vec<hidden::Entry>, String>;
 type DuplicateScan = (u64, Job<(Vec<Scanned>, HiddenRows)>);
+type HiddenJob = Job<(Result<(), Refusal>, HiddenRows)>;
 const SHOW_HIDDEN: u32 = 3;
+const FORGET: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HiddenAction {
+    Restore,
+    Forget,
+}
+
+impl HiddenAction {
+    fn error_title(self) -> &'static str {
+        match self {
+            Self::Restore => "Could not restore duplicate",
+            Self::Forget => "Could not forget the record",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PhysicalPaths {
@@ -473,24 +490,34 @@ impl AppState {
                 changed = true;
             } else if !job.running() {
                 self.duplicates.deleting = None;
-                self.error("Duplicates not hidden", "The duplicate delete worker stopped unexpectedly.".into());
+                self.error("Duplicates not hidden", "The duplicate hide worker stopped unexpectedly.".into());
                 changed = true;
             }
         }
-        if let Some(job) = &self.duplicates.restoring
+        if let Some((action, job)) = &self.duplicates.editing_hidden
             && !job.running()
         {
+            let action = *action;
             let result = job.take();
-            self.duplicates.restoring = None;
+            self.duplicates.editing_hidden = None;
             if let Some((result, entries)) = result {
                 self.apply_hidden_duplicates(entries);
-                self.refresh(now);
+                if action == HiddenAction::Restore {
+                    self.refresh(now);
+                }
                 match result {
-                    Ok(()) => self.toast("Duplicate restored".into(), now),
-                    Err(e) => self.warn("Could not restore duplicate", e.to_string()),
+                    Ok(()) => self.toast(
+                        match action {
+                            HiddenAction::Restore => "Duplicate restored",
+                            HiddenAction::Forget => "Hidden duplicate record forgotten",
+                        }
+                        .into(),
+                        now,
+                    ),
+                    Err(e) => self.warn(action.error_title(), e.to_string()),
                 }
             } else {
-                self.warn("Could not check the restore result", "Refresh the hidden duplicates list.".into());
+                self.warn(action.error_title(), "The worker stopped. Refresh the hidden duplicates list.".into());
             }
             changed = true;
         }
@@ -504,18 +531,21 @@ impl AppState {
         }
     }
 
-    fn restore_hidden_duplicate(&mut self, record: Record) {
+    fn edit_hidden_duplicate(&mut self, record: Record, action: HiddenAction) {
         let Source::Real(roots) = &self.source else { return };
         if self.duplicates.changing() {
             return;
         }
         let (roots, config) = (roots.clone(), self.config.clone());
         match Job::start(self.wake_fn(), move |_, _| {
-            let result = hidden::restore(&roots, &config, &record);
+            let result = match action {
+                HiddenAction::Restore => hidden::restore(&roots, &config, &record),
+                HiddenAction::Forget => hidden::forget(&roots, &config, &record),
+            };
             (result, hidden::list(&roots, &config).map_err(|e| e.to_string()))
         }) {
-            Ok(job) => self.duplicates.restoring = Some(job),
-            Err(e) => self.error("Could not restore duplicate", e.to_string()),
+            Ok(job) => self.duplicates.editing_hidden = Some((action, job)),
+            Err(e) => self.error(action.error_title(), e.to_string()),
         }
     }
 
@@ -761,10 +791,15 @@ impl DuplicatesDialog {
                 p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, detail, pal.warn);
             }
             let disabled: &[u32] = if selected.is_some_and(|r| r.blocked.is_none()) { &[] } else { &[OK] };
+            let action = if selected.is_some_and(|r| r.can_forget) {
+                ("Forget this record", false, FORGET)
+            } else {
+                ("Restore", false, OK)
+            };
             d.footer_disabled(
                 p,
                 footer,
-                &[("Restore", false, OK), ("Found duplicates", false, SHOW_HIDDEN), ("Close", true, CANCEL)],
+                &[action, ("Found duplicates", false, SHOW_HIDDEN), ("Close", true, CANCEL)],
                 disabled,
             );
             return;
@@ -850,7 +885,13 @@ impl DuplicatesDialog {
             }
             OK if self.show_hidden => {
                 if let Some(row) = self.selected_hidden().filter(|r| r.blocked.is_none()) {
-                    st.restore_hidden_duplicate(row.record.clone());
+                    st.edit_hidden_duplicate(row.record.clone(), HiddenAction::Restore);
+                }
+                st.dialog = Some(Dialog::Duplicates(self));
+            }
+            FORGET if self.show_hidden => {
+                if let Some(row) = self.selected_hidden().filter(|r| r.can_forget) {
+                    st.edit_hidden_duplicate(row.record.clone(), HiddenAction::Forget);
                 }
                 st.dialog = Some(Dialog::Duplicates(self));
             }

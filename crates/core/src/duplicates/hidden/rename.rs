@@ -5,6 +5,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use super::is_reparse;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum FileIdentity {
+    Windows { volume: u64, id: [u8; 16] },
+    Unix { device: u64, inode: u64 },
+}
 
 pub(super) struct Directory {
     pub path: PathBuf,
@@ -78,6 +85,19 @@ impl Directory {
         Ok(file)
     }
 
+    pub fn plain_file_exists(&self, name: &str) -> io::Result<bool> {
+        #[cfg(windows)]
+        let meta = std::fs::symlink_metadata(self.path.join(name));
+        #[cfg(unix)]
+        let meta = self.open_file(name).and_then(|file| file.metadata());
+        match meta {
+            Ok(meta) if meta.is_file() && !is_reparse(&meta) => Ok(true),
+            Ok(_) => Err(io::Error::other("The transcript must be a plain file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     #[cfg(unix)]
     pub fn rename(&self, file: &File, from: &str, to: &str) -> io::Result<()> {
         use std::ffi::CString;
@@ -128,22 +148,36 @@ impl Directory {
 }
 
 #[cfg(unix)]
-pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
+pub(super) fn identity(file: &File) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = file.metadata()?;
-    Ok((meta.dev(), meta.ino()))
+    if meta.ino() == 0 {
+        return Err(io::Error::other("No reliable inode was returned"));
+    }
+    Ok(FileIdentity::Unix { device: meta.dev(), inode: meta.ino() })
 }
 
 #[cfg(windows)]
-pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
+pub(super) fn identity(file: &File) -> io::Result<FileIdentity> {
     use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
+    let mut info = FILE_ID_INFO::default();
     // SAFETY: the handle is live and info is writable for the duration of the call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
-    Ok((u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    if info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::other("No reliable 128-bit file ID was returned"));
+    }
+    Ok(FileIdentity::Windows { volume: info.VolumeSerialNumber, id: info.FileId.Identifier })
 }
 
 #[cfg(unix)]

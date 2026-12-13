@@ -4156,8 +4156,8 @@ Switch leaves the session's folder, marks and summaries in place.
 
 Before renaming anything, Switch writes a record to
 `<appdata>/claude-switch/hidden-duplicates.json`. Each record stores the canonical project
-directory, original and hidden filenames, verified byte count and ring SHA-256, holder
-session ID and hide time. The transcript stays in its own project directory as
+directory, original and hidden filenames, verified byte count and ring SHA-256, file identity,
+holder session ID and hide time. The transcript stays in its own project directory as
 `<uuid>.jsonl.switch-duplicate`. Windows renames the same open file that Switch verified
 while denying write and delete sharing. Open ancestor directories deny delete sharing
 to keep the checked path in place. The other supported systems use a no-overwrite
@@ -4171,12 +4171,18 @@ otherwise equivalent control with the hidden suffix. Both appeared when the seco
 was renamed back to `.jsonl`. **Hidden duplicates** in the same dialog
 reads only Switch's records. Select an entry and choose **Restore** to rename it back.
 Restore verifies the recorded file and requires a direct path under a configured projects
-root. It records the file identity before the rename and checks the destination identity
-and digest before clearing the record. A mismatch keeps the record and reports both
-paths. An occupied original name keeps both files. Unreachable paths stay listed for a
-later scan. On refresh, Switch clears interrupted-operation records under the shared lock
-when the hidden name is absent and the visible file matches the recorded digest and any
-recorded restore identity. Recorded hidden sessions count as present for mark pruning.
+root. It requires the identity recorded at Hide and checks the restored file's identity
+and digest before clearing the record. The identity is the volume serial and full 128-bit
+file ID on Windows, or the device and inode on Unix. Restore leaves the file and record
+in place if the saved identity is missing or cannot be verified before the move. A mismatch
+after the move keeps the record and reports both paths. An occupied original name keeps
+both files. Unreachable paths stay listed for a later scan.
+
+Refresh reads the index without taking a lock. An interrupted operation with the hidden name
+absent and the transcript visible stays listed. Choose **Forget this record** to remove
+that entry without touching the transcript. Index writes use a dedicated lock. Hide, Restore
+and Forget also share an operation lock, so Forget cannot remove a record while its file
+is being moved. Recorded hidden sessions count as present for mark pruning.
 When the hidden index cannot be read, Switch skips pruning for that scan.
 Ordinary session-list Delete uses its existing implementation.
 

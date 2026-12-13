@@ -269,6 +269,33 @@ fn hiding_runs_in_the_background_and_restore_works_from_the_hidden_list() {
 }
 
 #[test]
+fn interrupted_record_can_be_forgotten_from_the_hidden_list() {
+    let mut f = fixture("cs-dup-forget");
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let copy = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&copy);
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    let record = hidden::list(&f.roots, &f.st.config).unwrap().remove(0).record;
+    let hidden = record.project.join(&record.hidden);
+    std::fs::rename(&hidden, &f.copy).unwrap();
+    let original = std::fs::read(&f.copy).unwrap();
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
+    let mut d = dialog(&mut f.st);
+    assert!(d.key(&KeyName::Down));
+    assert!(d.selected_hidden().unwrap().can_forget);
+    d.click(&mut f.st, Instant::now(), FORGET);
+    finish_jobs(&mut f.st);
+    assert!(dialog(&mut f.st).hidden_entries().is_empty());
+    assert_eq!(std::fs::read(&f.copy).unwrap(), original);
+    assert!(!hidden.exists());
+}
+
+#[test]
 fn holder_conflicts_use_scan_paths_even_when_window_paths_are_unreachable() {
     let mut st = demo();
     st.ask_duplicates();

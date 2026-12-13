@@ -70,7 +70,7 @@ fn rename_that_exposes_changed_bytes_is_put_back() {
         hide_impl(&f.roots, &f.config, &f.found, f.now, || Ok(()), |hidden| put(hidden, "new bytes")).unwrap_err();
     assert!(err.to_string().contains("was put back"), "{err}");
     assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), "new bytes");
-    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+    assert!(list(&f.roots, &f.config).unwrap()[0].can_forget);
 }
 
 #[test]
@@ -96,7 +96,12 @@ fn only_records_authorize_restore_and_unreachable_projects_stay_listed() {
     assert!(rows[0].blocked.as_deref().unwrap().contains("Can't reach"));
     fs::rename(offline, dir).unwrap();
     assert!(list(&f.roots, &f.config).unwrap()[0].blocked.is_none());
-    save(&f.roots, &[]).unwrap();
+    assert!(forget(&f.roots, &f.config, &record).is_err());
+    update_records(&f.roots, |records| {
+        records.clear();
+        Ok(())
+    })
+    .unwrap();
     assert!(list(&f.roots, &f.config).unwrap().is_empty());
     assert!(restore(&f.roots, &f.config, &record).is_err());
     assert!(dir.join(record.hidden).is_file());
@@ -121,33 +126,97 @@ fn restoring_a_record_does_not_follow_a_replaced_project_directory() {
 }
 
 #[test]
-fn a_record_written_before_hide_can_be_retried() {
+fn interrupted_hide_requires_explicit_forget_and_leaves_the_transcript_alone() {
     let f = Fixture::new();
-    let first = f.hide();
-    fs::rename(first.project.join(&first.hidden), &f.found.key.file).unwrap();
-    put(&f.found.key.file, "different original");
-    assert_eq!(list(&f.roots, &f.config).unwrap()[0].record, first);
+    let record = f.hide();
+    let index_before = fs::read(index_path(&f.roots)).unwrap();
+    let hidden = record.project.join(&record.hidden);
+    // Simulate the original name on a different drive with identical bytes.
+    fs::rename(&hidden, hidden.with_extension("offline")).unwrap();
     put(&f.found.key.file, BODY);
-    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+    let rows = list(&f.roots, &f.config).unwrap();
+    assert_eq!(rows[0].record, record);
+    assert!(rows[0].can_forget);
+    let message = rows[0].blocked.as_deref().unwrap();
+    assert!(message.contains("Interrupted: the transcript is visible at") && message.contains(&record.original));
+    assert_eq!(fs::read(index_path(&f.roots)).unwrap(), index_before);
 
-    let second = f.hide();
-    fs::rename(second.project.join(&second.hidden), &f.found.key.file).unwrap();
-    let (_, modified) = super::super::file_digest(&f.found.key.file, 1000).unwrap();
-    assert!(hide(&f.roots, &f.config, &f.found, modified + super::super::QUIET_MS + 1000, || Ok(())).is_ok());
+    let err = hide(&f.roots, &f.config, &f.found, f.now, || Ok(())).unwrap_err();
+    assert!(err.to_string().contains("Open Hidden duplicates"));
+    {
+        let _operation = operation_lock(&f.roots).unwrap();
+        assert!(list(&f.roots, &f.config).unwrap()[0].can_forget);
+        assert!(forget(&f.roots, &f.config, &record).is_err());
+    }
+    forget(&f.roots, &f.config, &record).unwrap();
+    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), BODY);
+    assert_eq!(fs::read_to_string(hidden.with_extension("offline")).unwrap(), BODY);
 }
 
 #[test]
-fn a_restore_interrupted_after_the_rename_is_reconciled() {
+fn interrupted_restore_remains_listed_and_can_be_forgotten() {
     let f = Fixture::new();
     let record = f.hide();
     let interrupted = std::panic::catch_unwind(|| {
-        let _ = restore_impl(&f.roots, &f.config, &record, |_| panic!("interrupted after rename"));
+        let _ = restore_impl(&f.roots, &f.config, &record, rename::identity, |_| panic!("interrupted after rename"));
     });
     assert!(interrupted.is_err());
     assert_eq!(read_records(&f.roots).unwrap().len(), 1);
     assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), BODY);
-    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+    assert!(list(&f.roots, &f.config).unwrap()[0].can_forget);
+    forget(&f.roots, &f.config, &record).unwrap();
     assert!(read_records(&f.roots).unwrap().is_empty());
+}
+
+#[test]
+fn refresh_reads_while_the_launch_and_hidden_index_locks_are_held() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let _launch = crate::lock_app_file(&launch::history_file(&f.roots)).unwrap();
+    let _index = crate::lock_app_file(&index_path(&f.roots)).unwrap();
+    assert_eq!(list(&f.roots, &f.config).unwrap()[0].record, record);
+}
+
+#[test]
+fn restore_keeps_the_transcript_and_record_when_no_identity_was_saved() {
+    let f = Fixture::new();
+    let mut record = f.hide();
+    record.identity = None;
+    update_records(&f.roots, |records| {
+        records[0] = record.clone();
+        Ok(())
+    })
+    .unwrap();
+    let err = restore(&f.roots, &f.config, &record).unwrap_err();
+    assert!(err.to_string().contains("no verified file identity"), "{err}");
+    assert_eq!(read_records(&f.roots).unwrap(), vec![record.clone()]);
+    assert_eq!(fs::read_to_string(record.project.join(record.hidden)).unwrap(), BODY);
+    assert!(!f.found.key.file.exists());
+}
+
+#[test]
+fn restore_keeps_the_transcript_and_record_when_the_filesystem_cannot_supply_an_identity() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let unknown = |_: &fs::File| Err(io::Error::new(io::ErrorKind::Unsupported, "file IDs unavailable"));
+    let err = restore_impl(&f.roots, &f.config, &record, unknown, |_| panic!("rename must not run")).unwrap_err();
+    assert!(err.to_string().contains("Cannot verify the file identity"), "{err}");
+    assert_eq!(read_records(&f.roots).unwrap(), vec![record.clone()]);
+    assert_eq!(fs::read_to_string(record.project.join(record.hidden)).unwrap(), BODY);
+    assert!(!f.found.key.file.exists());
+}
+
+#[test]
+fn restore_refuses_a_byte_identical_replacement_of_the_hidden_file() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let hidden = record.project.join(&record.hidden);
+    fs::rename(&hidden, hidden.with_extension("moved")).unwrap();
+    put(&hidden, BODY);
+    assert!(restore(&f.roots, &f.config, &record).unwrap_err().to_string().contains("changed"));
+    assert_eq!(read_records(&f.roots).unwrap(), vec![record]);
+    assert!(!f.found.key.file.exists());
 }
 
 #[test]
@@ -156,7 +225,7 @@ fn restore_keeps_its_record_if_the_destination_changes() {
         let f = Fixture::new();
         let record = f.hide();
         let hidden = record.project.join(&record.hidden);
-        let err = restore_impl(&f.roots, &f.config, &record, |original| {
+        let err = restore_impl(&f.roots, &f.config, &record, rename::identity, |original| {
             if same_bytes {
                 // Preserve the checked inode/file ID while publishing a different file with the same bytes.
                 fs::rename(original, original.with_extension("moved")).unwrap();

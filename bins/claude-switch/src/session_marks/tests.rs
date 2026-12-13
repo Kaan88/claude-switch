@@ -33,6 +33,7 @@ fn hidden_sessions_and_unreadable_hidden_indexes_preserve_marks() {
     st.prune_marks(&Ok(vec![claude_switch_core::duplicates::hidden::Entry {
         record,
         blocked: Some("Can't reach the project folder".into()),
+        can_forget: false,
     }]));
     assert_eq!(st.marks.name(A), Some("Named duplicate"));
     assert!(st.marks.pinned(A));
