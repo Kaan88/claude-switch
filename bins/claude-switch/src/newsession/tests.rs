@@ -928,7 +928,7 @@ fn changing_controls_or_browsing_cancels_pending_check_and_browse_probes_off_thr
     let window = std::thread::current().id();
     if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
         picker.cancel_check();
-        picker.start_browse_probe_with(&st, scratch.to_path_buf(), move |p| {
+        picker.start_browse_probe_with(&mut st, scratch.to_path_buf(), move |p| {
             worker_tx.send(std::thread::current().id()).unwrap();
             let _ = browse_wait.recv();
             p.is_dir()

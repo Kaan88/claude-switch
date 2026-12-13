@@ -584,11 +584,11 @@ impl NewSession {
         }
     }
 
-    fn start_browse_probe_with<D>(&mut self, st: &AppState, candidate: PathBuf, is_dir: D)
+    fn start_browse_probe_with<D>(&mut self, st: &mut AppState, candidate: PathBuf, is_dir: D)
     where
         D: FnOnce(&Path) -> bool + Send + 'static,
     {
-        if let Ok(job) = Job::start(st.wake_fn(), move |cancel, _| {
+        match Job::start(st.wake_fn(), move |cancel, _| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if cancel.cancelled() {
                     return None;
@@ -597,7 +597,8 @@ impl NewSession {
             }))
             .unwrap_or(None)
         }) {
-            self.browsing = Some(job);
+            Ok(job) => self.browsing = Some(job),
+            Err(e) => st.error("Could not browse for a folder", e.to_string()),
         }
     }
 
