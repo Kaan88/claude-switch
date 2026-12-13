@@ -244,6 +244,8 @@ pub struct Running {
     pub account: String,
     /// The folder it runs in.
     pub cwd: PathBuf,
+    /// The Claude Code version named in the record (`"version"`), read together with the session id.
+    pub version: Option<String>,
 }
 
 /// Something to start. The core builds it; the window decides whether it runs in a terminal tab, an

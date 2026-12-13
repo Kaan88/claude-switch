@@ -1579,6 +1579,7 @@ fn a_lost_terminal_is_identified_when_its_record_comes_and_let_go_when_its_proce
         app: claude_switch_core::App::Cli,
         account: "main".into(),
         cwd: cwd.clone(),
+        version: None,
     };
     app.running = vec![record(B, pid + 4)];
     // Nothing is decided on a list read before the terminal ended, nor without one.
@@ -1648,6 +1649,7 @@ fn a_tab_that_never_got_its_session_is_written_down_with_what_was_compared() {
         app: claude_switch_core::App::Cli,
         account: "kweb".into(),
         cwd: std::path::PathBuf::from(crate::testing::native(r"C:\work\Sfera")),
+        version: None,
     }];
     let empty = crate::resume_tabs::process::Processes::default();
     let line = super::super::identity_line(t, 31908, &running, Some(&empty));

@@ -120,6 +120,10 @@ pub enum Target {
     Handovers,
     Info(u32),
     InfoClose,
+    /// The close of the shell failures' own bar.
+    ShellClose,
+    /// Copy all the shell failures (the bar shows only a few).
+    ShellCopy,
     /// A button of a background handover in the Sessions strip or the details pane, by its id.
     HandoverJob(u64, crate::handover_jobs::Act),
     /// A control of the open dialog, by the dialog's own number.
@@ -185,6 +189,10 @@ pub struct AppState {
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
     /// A launch refused because the running check could not read everything, for "Check again".
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
+    /// Failures of shell calls (`shell_open`), shown until dismissed, apart from `info`.
+    pub(crate) shell_notice: crate::actions::ShellNotice,
+    /// Where shell calls report; the app's queue, an isolated one in tests.
+    pub(crate) shell_queue: std::sync::Arc<crate::shell_open::Queue>,
     /// The opening being started, and whether the running check already settled for it.
     pub(crate) opening: Option<(crate::actions::OpenIntent, bool)>,
     /// An opening to try again once the running check settled, held while something is over
@@ -383,6 +391,8 @@ impl AppState {
             desktop_job: None,
             desktop_folder_open: None,
             check_again: None,
+            shell_notice: Default::default(),
+            shell_queue: crate::shell_open::global().clone(),
             gone_folder_choice: None,
             opening: None,
             held_open: Default::default(),

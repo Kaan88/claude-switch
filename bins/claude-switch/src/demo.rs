@@ -227,6 +227,7 @@ pub fn running() -> Vec<Running> {
             app: App::Cli,
             account: "main".into(),
             cwd: cli.cwd.clone(),
+            version: None,
         },
         Running {
             session_id: desk.id.clone(),
@@ -234,6 +235,7 @@ pub fn running() -> Vec<Running> {
             app: App::Desktop,
             account: "work".into(),
             cwd: desk.cwd.clone(),
+            version: None,
         },
     ]
 }
