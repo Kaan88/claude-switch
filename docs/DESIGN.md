@@ -4161,9 +4161,10 @@ holder session ID and hide time. The transcript stays in its own project directo
 `<uuid>.jsonl.switch-duplicate`. Windows renames the same open file that Switch verified
 while denying write and delete sharing. Open ancestor directories deny delete sharing
 to keep the checked path in place. The other supported systems use a no-overwrite
-rename. Switch hashes the renamed file and tries a no-overwrite rollback if the digest
-changed. If the original name is occupied during rollback, both names and the record remain
-available and the worker reports the path.
+rename. Switch checks the identity of the file at the hidden path before hashing it.
+If that identity still matches but the digest changed, Switch tries a no-overwrite
+rollback. An unverified identity or an occupied rollback destination leaves the names
+and record in place, and Switch reports both paths.
 
 Switch indexes only files ending in `.jsonl`. An isolated Claude Code 2.1.340
 `claude --resume` picker check showed the ordinary `.jsonl` control and excluded the
@@ -4179,8 +4180,9 @@ after the move keeps the record and reports both paths. An occupied original nam
 both files. Unreachable paths stay listed for a later scan.
 
 Refresh reads the index without taking a lock. An interrupted operation with the hidden name
-absent and the transcript visible stays listed. Choose **Forget this record** to remove
-that entry without touching the transcript. Index writes use a dedicated lock. Hide, Restore
+absent and a file at the original name stays listed. Switch calls it the visible transcript
+only after verifying both identity and digest. Choose **Forget this record** to remove
+that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
 and Forget also share an operation lock, so Forget cannot remove a record while its file
 is being moved. Recorded hidden sessions count as present for mark pruning.
 When the hidden index cannot be read, Switch skips pruning for that scan.

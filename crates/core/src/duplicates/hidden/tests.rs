@@ -70,7 +70,50 @@ fn rename_that_exposes_changed_bytes_is_put_back() {
         hide_impl(&f.roots, &f.config, &f.found, f.now, || Ok(()), |hidden| put(hidden, "new bytes")).unwrap_err();
     assert!(err.to_string().contains("was put back"), "{err}");
     assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), "new bytes");
-    assert!(list(&f.roots, &f.config).unwrap()[0].can_forget);
+    let rows = list(&f.roots, &f.config).unwrap();
+    assert!(rows[0].can_forget);
+    assert_eq!(
+        rows[0].blocked.as_deref().unwrap(),
+        format!("A file exists at {}; its identity has not been verified", f.found.key.file.display())
+    );
+}
+
+#[test]
+fn hide_leaves_both_names_alone_when_the_hidden_file_is_replaced_or_missing() {
+    for replace in [true, false] {
+        let f = Fixture::new();
+        let original = &f.found.key.file;
+        let name = original.file_name().unwrap().to_str().unwrap();
+        let hidden = original.with_file_name(format!("{name}{SUFFIX}"));
+        let moved = hidden.with_extension("moved");
+        let err = hide_impl(
+            &f.roots,
+            &f.config,
+            &f.found,
+            f.now,
+            || Ok(()),
+            |path| {
+                fs::rename(path, &moved).unwrap();
+                if replace {
+                    put(path, BODY);
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Could not verify the file identity"), "{err}");
+        assert!(err.contains(&hidden.display().to_string()) && err.contains(&original.display().to_string()), "{err}");
+        assert!(!original.exists());
+        if replace {
+            assert_eq!(fs::read_to_string(&hidden).unwrap(), BODY);
+        } else {
+            assert!(!hidden.exists());
+        }
+        assert_eq!(fs::read_to_string(moved).unwrap(), BODY);
+        let records = read_records(&f.roots).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].original, name);
+    }
 }
 
 #[test]
@@ -138,7 +181,7 @@ fn interrupted_hide_requires_explicit_forget_and_leaves_the_transcript_alone() {
     assert_eq!(rows[0].record, record);
     assert!(rows[0].can_forget);
     let message = rows[0].blocked.as_deref().unwrap();
-    assert!(message.contains("Interrupted: the transcript is visible at") && message.contains(&record.original));
+    assert_eq!(message, format!("A file exists at {}; its identity has not been verified", f.found.key.file.display()));
     assert_eq!(fs::read(index_path(&f.roots)).unwrap(), index_before);
 
     let err = hide(&f.roots, &f.config, &f.found, f.now, || Ok(())).unwrap_err();
@@ -164,7 +207,12 @@ fn interrupted_restore_remains_listed_and_can_be_forgotten() {
     assert!(interrupted.is_err());
     assert_eq!(read_records(&f.roots).unwrap().len(), 1);
     assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), BODY);
-    assert!(list(&f.roots, &f.config).unwrap()[0].can_forget);
+    let rows = list(&f.roots, &f.config).unwrap();
+    assert!(rows[0].can_forget);
+    assert_eq!(
+        rows[0].blocked.as_deref().unwrap(),
+        format!("Interrupted: the transcript is visible at {}", f.found.key.file.display())
+    );
     forget(&f.roots, &f.config, &record).unwrap();
     assert!(read_records(&f.roots).unwrap().is_empty());
 }

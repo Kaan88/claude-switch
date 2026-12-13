@@ -50,7 +50,7 @@ pub struct Entry {
     pub record: Record,
     /// Why Restore is currently unavailable.
     pub blocked: Option<String>,
-    /// The hidden name is absent and the transcript is visible under the original name.
+    /// The hidden name is absent and a plain file exists under the original name.
     pub can_forget: bool,
 }
 
@@ -126,9 +126,12 @@ fn vacant(dir: &Directory, name: &str) -> Result<(), Refusal> {
     }
 }
 
-fn matches_record(file: &fs::File, record: &Record) -> bool {
+fn identity_matches(file: &fs::File, record: &Record) -> bool {
     record.identity.as_ref().is_some_and(|expected| rename::identity(file).is_ok_and(|actual| &actual == expected))
-        && digest_matches(file, record)
+}
+
+fn matches_record(file: &fs::File, record: &Record) -> bool {
+    identity_matches(file, record) && digest_matches(file, record)
 }
 
 fn digest_matches(file: &fs::File, record: &Record) -> bool {
@@ -137,7 +140,8 @@ fn digest_matches(file: &fs::File, record: &Record) -> bool {
 
 const IDENTITY_MISSING: &str = "This record has no verified file identity. The transcript and its record were kept.";
 
-fn inspect(config: &Config, record: &Record) -> Result<Option<PathBuf>, Refusal> {
+// Return the checked directory for an interrupted row so the list can verify the visible file.
+fn inspect(config: &Config, record: &Record) -> Result<Option<Directory>, Refusal> {
     if !record.valid() {
         return Err(refused("Invalid hidden duplicate record"));
     }
@@ -148,9 +152,7 @@ fn inspect(config: &Config, record: &Record) -> Result<Option<PathBuf>, Refusal>
             record.identity.as_ref().ok_or_else(|| refused(IDENTITY_MISSING))?;
             Ok(None)
         }
-        Ok(false) if dir.plain_file_exists(&record.original).is_ok_and(|exists| exists) => {
-            Ok(Some(dir.path.join(&record.original)))
-        }
+        Ok(false) if dir.plain_file_exists(&record.original).is_ok_and(|exists| exists) => Ok(Some(dir)),
         Ok(false) => Err(refused(format!("Can't reach {}", dir.path.join(&record.hidden).display()))),
         Err(e) => Err(refused(format!("Can't reach {} ({e})", dir.path.join(&record.hidden).display()))),
     }
@@ -162,7 +164,15 @@ pub fn list(roots: &Roots, config: &Config) -> Result<Vec<Entry>, Refusal> {
         .map(|record| {
             let (blocked, can_forget) = match inspect(config, &record) {
                 Ok(None) => (None, false),
-                Ok(Some(path)) => (Some(format!("Interrupted: the transcript is visible at {}", path.display())), true),
+                Ok(Some(dir)) => {
+                    let path = dir.path.join(&record.original);
+                    let detail = if dir.open_file(&record.original).is_ok_and(|file| matches_record(&file, &record)) {
+                        format!("Interrupted: the transcript is visible at {}", path.display())
+                    } else {
+                        format!("A file exists at {}; its identity has not been verified", path.display())
+                    };
+                    (Some(detail), true)
+                }
                 Err(e) => (Some(e.to_string()), false),
             };
             Entry { record, blocked, can_forget }
@@ -260,20 +270,29 @@ fn hide_impl(
             )));
         }
         drop(file);
-        after_rename(&dir.path.join(&record.hidden));
+        let hidden_path = dir.path.join(&record.hidden);
+        let original_path = dir.path.join(original);
+        after_rename(&hidden_path);
 
-        let hidden = dir.open_file(&record.hidden);
-        if hidden.as_ref().is_ok_and(|f| matches_record(f, &record)) {
+        let hidden =
+            dir.open_file(&record.hidden).ok().filter(|file| identity_matches(file, &record)).ok_or_else(|| {
+                refused(format!(
+                    "Could not verify the file identity at {}. The recovery record was kept. Check that path and {}.",
+                    hidden_path.display(),
+                    original_path.display()
+                ))
+            })?;
+        if digest_matches(&hidden, &record) {
             return Ok(record);
         }
-        let rollback = hidden.and_then(|file| dir.rename(&file, &record.hidden, original));
-        match rollback {
+        match dir.rename(&hidden, &record.hidden, original) {
             Ok(()) => Err(refused(
                 "The transcript changed during hiding and was put back. Its record was kept in Hidden duplicates.",
             )),
             Err(e) => Err(refused(format!(
-                "Could not verify the hidden transcript or put it back ({e}). Its recovery record points to {}.",
-                dir.path.join(&record.hidden).display()
+                "Could not put the transcript back ({e}). The recovery record was kept. Check {} and {}.",
+                hidden_path.display(),
+                original_path.display()
             ))),
         }
     })
