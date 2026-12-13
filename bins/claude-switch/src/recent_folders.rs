@@ -136,8 +136,10 @@ fn look(folders: HashMap<String, PathBuf>) -> Seen {
 /// query; else those whose path holds every word of it, newest first; when none does, those it
 /// matches fuzzily, best first.
 pub fn matching(all: &[Folder], query: &str) -> Vec<usize> {
-    let query = query.trim().replace('/', "\\").to_lowercase();
-    let query = query.trim_end_matches('\\');
+    let query = query.trim().to_lowercase();
+    #[cfg(windows)]
+    let query = query.replace('/', "\\");
+    let query = query.trim_end_matches(std::path::MAIN_SEPARATOR);
     let words: Vec<&str> = query.split_whitespace().collect();
     let paths: Vec<String> = all.iter().map(|f| f.path.to_string_lossy().to_lowercase()).collect();
     let mut found: Vec<usize> = (0..all.len()).filter(|&i| words.iter().all(|w| paths[i].contains(w))).collect();

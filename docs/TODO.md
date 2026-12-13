@@ -67,9 +67,36 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 
 - **Remove hidden duplicates for good** (owner, follow-up to PR #46): add an explicit removal step for selected entries from Switch's hidden-duplicate records. Astra's recycling findings: after verification, the Recycle Bin takes a path and can recycle a file whose bytes or identity changed (including the old Linux/macOS path). Suffix-only startup recovery could rename someone else's file and follow a child junction outside the account's projects tree. An offline project drive could be skipped until restart. Stripping the Windows verbatim prefix could conflate a trailing-dot directory with a different project. Preserve record provenance, no-link traversal, retryable offline entries and exact project spelling. Keep files whenever the removal cannot be proved safe.
 
-- **A housekeeping page** (owner, 2026-12-13): one place that lists what is left behind, with sizes, and removes it on a click: git worktrees of the session folders' repositories (branch merged or not, uncommitted or unpushed work named, `git worktree remove` only when clean), folders that once were worktrees and are no longer registered, handover notes in `%APPDATA%\\claude-switch\\handover` whose sessions are gone, `marks.json` entries for sessions that no longer exist (67 of 258 on 2026-12-13), and build output (the cargo build folders under `D:\\cargo-build`, `E:\\cargo-target`) with the free space of each drive. Nothing is removed without the list shown first; worktrees with work in them are only listed.
+- **Safe removal in Housekeeping** (Astra reviews of d64b785a, 09a158ba, 9c18882f and 54918eb7): the page
+  is read-only. Build folders are
+  list-only until removal can preserve work in all three cases. A valid Cargo tag can remain in
+  a repurposed directory or sit beside tracked files with uncommitted edits. A target can
+  contain a symlink or junction. On Linux and macOS a target can be renamed during traversal,
+  and an empty replacement can be removed after the final identity check. A busy check before
+  traversal also leaves time for a tab to start working in the project.
+  Handover notes are also list-only. Import sessions can create a handover from a copied Claude
+  folder outside all account roots, so the transcript can still exist when an account scan finds
+  nothing. A replacement can have the original note's size and mtime, or arrive after the last
+  metadata check but before pathname deletion. Finally, `compact --open` saves an unmarked note
+  before attempting delivery, so a failed delivery can leave a never-opened note with no
+  `.unopened` marker. That pre-existing CLI behavior needs separate work.
+  Marks are list-only too. A transcript restored while the temporary marks file is being
+  flushed can lose its mark at rename. Importing from A and then B forgets A as a source, so a
+  transcript moved within A can be missed. A window can replay the deletion from its old merge
+  baseline over a mark restored in another window. Checking all discovery paths on the shared
+  writer lets a stalled import share block a later pin. Switch already prunes orphaned marks
+  after 90 days of observed absence.
+  Inventory now skips all index and worktree comparisons. Both `git ls-files` on a live
+  checkout and a cached diff for a missing checkout can refresh `sharedindex.*`. Git 2.45.0 can
+  fetch objects during rename detection on a staged delete/add pair in a partial clone even
+  with `--no-lazy-fetch`. A branch switch between a config check and `git status` can activate
+  an LFS clean filter through `includeIf.onbranch` and write an object. Any future removal
+  must also respect Cargo's extensionless config precedence when finding configured targets.
+
 - **Open resumes a session in the folder's account, not the one that owns it** (owner, 2026-12-11): "mdapps" (`52f1cea5`, `markdown-editor-ai`) was started as kaankasim (every `session-owner` record names that account), but the folder's `openDefault` is `main` (kaankasim88), so the plain Open resumed it as kaankasim88 and Claude Code asked "This session belongs to another account". Open picks `folders[..].openDefault`, else the selected account (DESIGN.md "Folder launch defaults and local archive"), and never reads the owner. **Open a copy** (`launch::fork`, `--fork-session`) does the same (owner, 2026-12-11). The mdapps transcript itself was fixed by hand on 2026-12-11 (its 22 `session-owner` records rewritten to kaankasim88). Fix: when the transcript's last `session-owner.accountUuid` is one of Switch's accounts (match each account's `.claude.json` `oauthAccount.accountUuid`), Open and Open a copy use that account; the folder default stays for new sessions and for sessions with no owner record; **Open as…** still chooses on purpose (Claude Code then asks, and `account_copy.rs` handles the copy). `account_copy.rs` already reads the owner (`facts`, `head_owner`).
-- **New Codex tab, like New OpenCode tab** (owner, 2026-12-09): today Codex CLI starts only from the handover preview's **In Codex CLI** (`bins/claude-switch/src/codex_open.rs`, `codex -C <folder> -- <note>`), while OpenCode also has the palette's **New OpenCode tab…** (the New session picker with the folder only, `NewSession::for_opencode` in `bins/claude-switch/src/newsession.rs`, `opencode_tab.rs`) and its tabs come back at startup (`resume_tabs.rs`, `{"kind":"opencode"}` with `--continue`). Add **New Codex tab…** the same way: the folder picker, then `codex -C <folder>` in a terminal tab of its own kind with the plain shell's sanitized environment, and decide whether saved Codex tabs reopen at startup (Codex has `codex resume --last`; check with `codex --help` first). DESIGN.md "OpenCode tabs".
+- **Warn when two accounts are signed in to the same login** (owner, 2026-12-14): Switch's "main" account was signed in as kaankasim88 until 2026-12-13 about 16:23, then as the same login as "idiot"; how it changed is not known (Switch's settings sync does not touch `oauthAccount`). Sessions started as kaankasim88 then opened as "main" and Claude Code said "This session belongs to another account", and #49 cannot help because no account in Switch has that owner any more. Show it in the account list and in Settings › Accounts when two accounts' `.claude.json` `oauthAccount.accountUuid` are equal (name both, say which login), and offer the account's sign-in.
+- **Name the owner when no account in Switch has it** (owner, 2026-12-14): when a session's last `session-owner.accountUuid` matches no current account, Open says which login started it ("Started as kaankasim88@gmail.com, which no account in Switch is signed in to") instead of leaving Claude Code's bare "another account" dialog. The address can come from the account's own `.claude.json` backups (`~/.claude/backups/.claude.json.backup.*`, `<config>/backups/`) or Switch's settings backups; remember uuid to address per account when Switch sees it. Offer: sign this account back in, open as another account (Claude Code then offers its copy), or Open as….
+- **Shell calls on the window thread** (owner, 2026-12-13: next release): the toolkit's `open_file` and `open_url`, the Recycle Bin deletes and the tray icon still call the shell on the window thread and can freeze Switch; move them off it as `shell_open.rs` did for the ChatGPT link.
 - **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above.
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner to check: whose notification it was, which account's window was open, and whether the new window is the first account's.
 
@@ -177,6 +204,28 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   Sent messages show as ordinary prompts after Claude Code’s paste wrappers are decoded. The
   separate sent-card entry names the preserved branch. See DESIGN.md “Long pastes as cards.”
 
+- **A housekeeping page** (owner, 2026-12-13; done 2026-12-13 on `todo/housekeeping`): Housekeeping… in the
+  main menu, the command palette and Settings › Sessions opens one dialog that looks in the background
+  (`core::housekeeping::scan`) and lists, with sizes: the git worktrees of the session folders' repositories, each
+  with its branch, whether it is merged into the main worktree's branch, and its commits on
+  no remote branch; folders under a repository's `.claude/worktrees` or beside its worktrees that still name it in
+  their `.git` file but are no longer registered; saved handover notes with their unopened-marker status;
+  `marks.json` entries whose session's transcript file is gone (none that waits for a pin or a handover
+  launch); and cargo build output with drive free space. Every section is list-only. Build and note
+  rows offer the exact path for manual review. The marks section lists the count and saved session
+  names or IDs and notes that Switch already prunes them after 90 days of observed absence.
+  Git 2.45.1 or later is required for the history and registration queries. Uncommitted work
+  is marked “not checked,” with a copyable manual status command for existing checkouts.
+  Build folders are configurable:
+  a new setting, Settings › Sessions › Build folders (`buildFolders`, `D:\cargo-build; E:\cargo-target` as the
+  example), names folders that hold cargo targets, and the page also finds each project's own `target`, a
+  `build.target-dir` from ancestor or Cargo home configs (extensionless `config` wins), along with
+  `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`. Only folders with cargo's `CACHEDIR.TAG` count.
+  Checked: core tests on temp git repositories (merged, unpushed and missing worktrees, former worktree folders,
+  build roots and cargo configs, notes, marks, and repository contents and timestamps), an app test
+  that lists saved orphaned marks and leaves files alone, and the demo's list rendered offscreen. Live checks on the
+  owner's folders, drives and `%APPDATA%\claude-switch` remain open. `sessions/<pid>.json` records
+  are left to the item "Session records of ended processes".
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13; done 2026-12-13 on
   `todo/clean-duplicates`): the archive menu and the palette (command id 251) open a dialog that
   scans transcripts within a 64 MiB limit off the window's thread (`claude_switch_core::duplicates`,
@@ -216,6 +265,16 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   (pictures in both themes looked at with `CS_SHOT_DIR`), fmt, clippy, the workspace tests. Not
   seen in the running app; a selection across rendered blocks copies the shown text, not the
   Markdown (as before).
+- **New Codex tab, like New OpenCode tab** (owner, 2026-12-09; done 2026-12-13 on
+  `todo/new-codex-tab`): the palette's **New Codex tab…** opens the New session picker with the
+  folder only (`NewSession::folder_only`, shared with New OpenCode tab) and starts
+  `codex --cd <folder>` in a terminal tab of its own kind (`Tab::codex` with its folder in
+  `Tab::folder`, the terminal glyph, no account, session or pane) with the plain shell's sanitized
+  environment, with folder validation/creation, `Offers::detect` and Codex spawn all off the window
+  thread (`codex_open.rs` `open_codex_tab`, `take_codex_openings`). **In Codex CLI** opens the same
+  kind of tab and marks the handover opened only once the tab attaches (returning to review on
+  failure). Saved Codex tabs do not reopen at startup because `codex resume --last` cannot tell
+  apart two Codex tabs in the same folder; DESIGN.md "Codex tabs".
 - **A checked Claude Code of Switch's own** (owner, 2026-12-09; done on `todo/checked-cc`):
   Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" is off by default.
   Switch downloads Anthropic's exact passed release into staging, checks size, SHA-256 and

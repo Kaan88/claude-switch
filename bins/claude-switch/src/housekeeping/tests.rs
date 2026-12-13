@@ -1,0 +1,294 @@
+use super::*;
+use crate::testing::Scratch;
+use crate::view::chat::readme_shots::{self, Size};
+use claude_switch_core::Roots;
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+#[test]
+fn powershell_paths_escape_straight_and_typographic_apostrophes() {
+    assert_eq!(powershell_path(r"D:\O’Brien\repo"), r"'D:\O’’Brien\repo'");
+    assert_eq!(powershell_path("a'b‘c’d‚e‛f"), "'a''b‘‘c’’d‚‚e‛‛f'");
+}
+
+#[test]
+fn inventory_shows_unknown_merge_status_and_unchecked_build_folders() {
+    let mut found = demo();
+    found.worktrees[0].base = None;
+    found.worktrees[0].merged = None;
+    found.builds_using_includes.insert(PathBuf::from("workspace-with-include"));
+    found.unchecked_default_builds.insert(PathBuf::from("linked-source"), "path goes through a link".into());
+    let all = texts(&list_lines(&found, &[], 0)).join("\n");
+    assert!(all.contains("Merge status unknown"), "{all}");
+    assert!(
+        all.contains("workspace-with-include | Configured build folder not checked (config uses include)"),
+        "{all}"
+    );
+    assert!(all.contains("linked-source | Default build folder not checked (path goes through a link)"), "{all}");
+}
+
+#[test]
+fn a_missing_folder_is_shown_as_unchecked_when_no_builds_were_found() {
+    let mut found = Found::default();
+    found.unchecked_default_builds.insert(PathBuf::from("removed-src"), "folder no longer exists".into());
+    let lines = list_lines(&found, &[], 0);
+    assert!(
+        texts(&lines).join("\n").contains("removed-src | Default build folder not checked (folder no longer exists)")
+    );
+    assert!(!lines.iter().any(|line| {
+        matches!(line, Line::Head { title, detail } if title == "Build output" && detail.contains("None found"))
+    }));
+}
+
+#[test]
+fn clipboard_completion_updates_the_matching_dialog_request() {
+    let mut st = readme_shots::window(true);
+    let mut d = open(&mut st);
+    d.copy = CopyState::Copying(2);
+    st.dialog = Some(Dialog::Housekeeping(d));
+    st.housekeeping_copied(1, Ok(()));
+    assert!(matches!(&st.dialog, Some(Dialog::Housekeeping(d)) if matches!(d.copy, CopyState::Copying(2))));
+    st.housekeeping_copied(2, Err("The clipboard is busy. Try again in a moment."));
+    assert!(matches!(&st.dialog, Some(Dialog::Housekeeping(d)) if matches!(d.copy, CopyState::Done(Err(_)))));
+}
+
+#[test]
+fn clipboard_writes_follow_click_order_across_dialogs() {
+    let mut st = readme_shots::window(true);
+    let (started, first_started) = mpsc::channel();
+    let (write, writes) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (complete, completions) = mpsc::channel();
+    let timeout = std::time::Duration::from_secs(5);
+    st.housekeeping_clipboard = Some(
+        start_clipboard_worker(move |text| {
+            if text == "A" {
+                started.send(()).unwrap();
+                blocked.recv_timeout(timeout).unwrap();
+            }
+            write.send(text.to_owned()).unwrap();
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let job = |text: &str, generation| {
+        let complete = complete.clone();
+        ClipboardJob {
+            text: text.to_owned(),
+            complete: Box::new(move |result| complete.send((generation, result)).unwrap()),
+        }
+    };
+    let mut first = open(&mut st);
+    assert!(st.queue_housekeeping_copy(job("A", first.generation)));
+    first_started.recv_timeout(timeout).unwrap();
+    assert!(!first.click(&mut st, CANCEL));
+    let second = open(&mut st);
+    assert!(st.queue_housekeeping_copy(job("B", second.generation)));
+    release.send(()).unwrap();
+    assert_eq!(writes.recv_timeout(timeout).unwrap(), "A");
+    assert_eq!(writes.recv_timeout(timeout).unwrap(), "B");
+    assert_eq!(completions.recv_timeout(timeout).unwrap(), (first.generation, Ok(())));
+    assert_eq!(completions.recv_timeout(timeout).unwrap(), (second.generation, Ok(())));
+}
+
+fn open(st: &mut AppState) -> Box<Housekeeping> {
+    st.ask_housekeeping();
+    let Some(Dialog::Housekeeping(d)) = st.dialog.take() else { panic!("no housekeeping page") };
+    d
+}
+
+/// The listed item whose title holds `text`.
+fn line_of(d: &Housekeeping, text: &str) -> usize {
+    d.lines
+        .iter()
+        .position(|l| matches!(l, Line::Item(i) if i.title.contains(text)))
+        .unwrap_or_else(|| panic!("no item {text}"))
+}
+
+fn texts(lines: &[Line]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| match l {
+            Line::Head { title, detail } => format!("{title} | {detail}"),
+            Line::Item(i) => format!("{} | {} | {:?}", i.title, i.detail, i.kept),
+            Line::Note { text, .. } => text.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn demo_lists_the_inventory_and_identifies_orphaned_marks() {
+    let mut st = readme_shots::window(true);
+    let mut d = open(&mut st);
+    assert!(!d.looking);
+    let all = texts(&d.lines).join("\n");
+    for want in [
+        "Git worktrees",
+        "Uncommitted work not checked",
+        "Folders that once were worktrees",
+        "Handover notes",
+        "Orphaned session marks",
+        "Build output",
+        "1 of 1",
+        "90 days",
+        "Tile cache review",
+        "12345678-0000-4000-8000-000000000001",
+        "free of",
+    ] {
+        assert!(all.contains(want), "{want} in\n{all}");
+    }
+    let worktree = d.item(line_of(&d, "branch cache")).unwrap();
+    assert_eq!(
+        worktree.kept.as_deref(),
+        Some(format!("git -C {} status", shell_path(&demo().worktrees[0].path)).as_str())
+    );
+    assert_eq!(d.item(line_of(&d, "Tile cache review")).unwrap().what, What::Info);
+    let generation = d.generation;
+    assert!(d.click(&mut st, AGAIN));
+    assert_ne!(generation, d.generation);
+    assert!(!d.key(&mut st, &KeyName::Enter), "Enter closes the inventory");
+}
+
+/// Draws the read-only inventory offscreen.
+#[test]
+fn the_page_offers_copy_but_no_action_on_orphaned_marks() {
+    for dark in [true, false] {
+        let mut st = readme_shots::window(dark);
+        let mut d = open(&mut st);
+        let note = line_of(&d, "20000000-note.md");
+        let mark = line_of(&d, "Tile cache review");
+        d.scroll = note.saturating_sub(1);
+        st.dialog = Some(Dialog::Housekeeping(d));
+        let size = Size { w: 1100.0, h: 760.0, scale: 1.5 };
+        readme_shots::settled_at(&mut st, Instant::now(), size);
+        assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(COPY_ROW + note as u32)));
+        assert!(!st.hits.iter().any(|(_, t)| *t == Target::Dialog(COPY_ROW + mark as u32)));
+        assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(AGAIN)));
+        assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(CANCEL)));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn put(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+const CARGO_TAG: &str =
+    "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
+/// Over temporary folders only: a repository with a clean worktree, a dirty one and a folder that
+/// was one, build folders, a saved note and an orphaned mark. The inventory leaves them in place.
+#[test]
+fn scanning_lists_saved_marks_without_writing_or_adopting_pending_edits() {
+    let root = Scratch::created("cs-housekeeping");
+    let root = std::fs::canonicalize(&*root).unwrap();
+    // Windows canonicalizes to the verbatim form (`\\?\C:\...`), which git cannot take as a path.
+    let root = match root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => root,
+    };
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    put(&root.join(".cargo/config.toml"), "build.target-dir = 'fixture-target'");
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    put(&main.join("README"), "repo");
+    put(&main.join("target/tracked.txt"), "original");
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "first"]);
+    for name in ["done", "busy-work", "was", "missing"] {
+        git(&main, &["worktree", "add", "-q", root.join(name).to_str().unwrap(), "-b", name]);
+    }
+    std::fs::remove_dir_all(root.join("missing")).unwrap();
+    put(&root.join("busy-work").join("draft.txt"), "uncommitted");
+    put(&root.join("done/target/CACHEDIR.TAG"), CARGO_TAG);
+    put(&root.join("done/target/tracked.txt"), "uncommitted work inside a Cargo-tagged target");
+    std::fs::remove_dir_all(main.join(".git").join("worktrees").join("was")).unwrap();
+    std::fs::remove_file(root.join("was").join("README")).unwrap();
+    let named = root.join("cargo-build");
+    put(&named.join("tiles").join("CACHEDIR.TAG"), CARGO_TAG);
+    put(&named.join("tiles").join("debug").join("tiles"), &"x".repeat(4096));
+
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    st.config.build_folders = vec![named.to_string_lossy().into_owned()];
+    let mut s = crate::demo::scan(&st.config).sessions[0].clone();
+    s.cwd = main.clone();
+    st.sessions = vec![s];
+    st.by_id = st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    let gone = "99999999-0000-4000-8000-000000000009";
+    let note = claude_switch_core::compact::save(&roots, gone, "the note").unwrap();
+    st.marks.rename(gone, &root.join("projects").join(format!("{gone}.jsonl")), "Deleted long ago");
+    let other = "99999999-0000-4000-8000-000000000010";
+    let other_file = root.join("projects").join(format!("{other}.jsonl"));
+    put(&other_file, "{}");
+    st.marks.rename(other, &other_file, "Saved name");
+    st.marks.save(&roots).unwrap();
+    st.marks.rename(other, &other_file, "Pending name");
+    let unsaved = "99999999-0000-4000-8000-000000000011";
+    st.marks.rename(unsaved, &root.join("unsaved.jsonl"), "In memory only");
+
+    let marks_file = roots.config_file().with_file_name("marks.json");
+    let saved = std::fs::read(&marks_file).unwrap();
+    let modified = std::fs::metadata(&marks_file).unwrap().modified().unwrap();
+    let mut d = open(&mut st);
+    let all = texts(&d.lines).join("\n");
+    assert!(all.contains("1 of 2 entries"), "{all}");
+    assert!(all.contains("Deleted long ago") && all.contains(gone), "{all}");
+    assert!(!all.contains("Pending name") && !all.contains("In memory only"));
+    assert!(d.click(&mut st, AGAIN));
+    assert!(!d.click(&mut st, CANCEL));
+    assert_eq!(std::fs::read(&marks_file).unwrap(), saved);
+    assert_eq!(std::fs::metadata(&marks_file).unwrap().modified().unwrap(), modified);
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "the note");
+    assert_eq!(st.marks.name(other), Some("Pending name"));
+    assert!(root.join("done/README").is_file());
+    assert!(root.join("was/.git").is_file());
+    assert!(main.join(".git/worktrees/missing/index").is_file());
+    assert!(named.join("tiles/debug/tiles").is_file());
+    assert_eq!(
+        std::fs::read_to_string(root.join("done/target/tracked.txt")).unwrap(),
+        "uncommitted work inside a Cargo-tagged target"
+    );
+}
+
+#[test]
+fn command_id_is_253() {
+    assert_eq!(COMMAND, 253);
+}
+
+#[test]
+fn reopening_drops_stale_scan_generation() {
+    let mut st = readme_shots::window(true);
+    let mut d = Box::new(Housekeeping::new());
+    st.housekeeping_gen = 1;
+    d.generation = 1;
+    d.looking = true;
+    // Reopen increments generation to 2.
+    st.housekeeping_gen = 2;
+    d.generation = 2;
+    let stale = Update { generation: 1, found: demo(), marks: Vec::new(), marks_total: 0 };
+    d.apply(stale);
+    assert!(d.looking);
+    assert!(d.lines.is_empty());
+    let fresh = Update { generation: 2, found: demo(), marks: Vec::new(), marks_total: 0 };
+    d.apply(fresh);
+    assert!(!d.looking);
+    assert!(!d.lines.is_empty());
+}

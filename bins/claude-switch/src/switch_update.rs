@@ -571,6 +571,8 @@ impl AppState {
             "Sessions are still being summarized for search by meaning (Cancel it in the sessions list)."
         } else if self.branch_jobs != 0 {
             "A branch is still being made."
+        } else if !self.codex_openings.is_empty() {
+            "A Codex tab is still starting."
         } else if self.opencode.job_pending() {
             "OpenCode is still being checked."
         } else if self.mcp_servers.changing() {

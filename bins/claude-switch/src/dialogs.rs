@@ -210,6 +210,8 @@ pub enum Dialog {
     Compact(Box<crate::compact_dialog::Compact>),
     /// "Import sessions…" (`import_dialog`).
     Import(Box<crate::import_dialog::ImportDialog>),
+    /// "Housekeeping…" (`housekeeping`).
+    Housekeeping(Box<crate::housekeeping::Housekeeping>),
     /// "Clean up duplicates…" (`duplicates`).
     Duplicates(Box<crate::duplicates::DuplicatesDialog>),
     Session(Box<Panel>),
@@ -230,7 +232,12 @@ pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
 
 /// The New session picker for a folder only, starting an OpenCode tab.
 pub(crate) fn new_opencode_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::for_opencode(st)))
+    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::OpenCode)))
+}
+
+/// The New session picker for a folder only, starting a Codex CLI tab.
+pub(crate) fn new_codex_dialog(st: &AppState) -> Dialog {
+    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Codex)))
 }
 
 /// What the goal dialog says before "Start goal": what Switch will do and how to stop it.
@@ -554,6 +561,7 @@ pub fn draw_with(
         Dialog::ArchiveReport(report) => report.draw(&mut d, p, window),
         Dialog::Compact(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Import(dialog) => dialog.draw(&mut d, p, w, h),
+        Dialog::Housekeeping(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Duplicates(dialog) => dialog.draw(&mut d, p, w, h),
         Dialog::Session(panel) => panel.draw(&mut d, p, window),
         Dialog::Settings(_) => {}
@@ -889,6 +897,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
                 st.open_next_import();
             }
         }
+        Dialog::Housekeeping(mut d) => {
+            if d.click(st, id) {
+                st.dialog = Some(Dialog::Housekeeping(d));
+            }
+        }
         Dialog::ArchiveReport(report) => report.click(st, id),
         Dialog::Duplicates(d) => d.click(st, now, id),
         Dialog::Session(panel) => panel.click(st, now, id, false),
@@ -1127,6 +1140,15 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
         Dialog::Import(d) => {
             if d.key(st, k, mods, text) {
                 st.dialog = Some(dialog);
+                return true;
+            }
+        }
+        Dialog::Housekeeping(d) => {
+            if !matches!(k, KeyName::Escape) {
+                // Its own Enter: Remove is never the default.
+                if d.key(st, k) {
+                    st.dialog = Some(dialog);
+                }
                 return true;
             }
         }

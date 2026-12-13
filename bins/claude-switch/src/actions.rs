@@ -78,6 +78,7 @@ const SET_GOAL: u32 = 249;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
+pub const NEW_CODEX: u32 = 252;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
 pub const SPLIT_DOWN: u32 = 245;
@@ -149,6 +150,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(crate::compact_dialog::COMMAND, "session.compact", crate::compact_dialog::LABEL),
     Command::new(NEW_SHELL, "tab.new_shell", "New shell tab").keys("Ctrl+Shift+T"),
     Command::new(NEW_OPENCODE, "tab.new_opencode", "New OpenCode tab…"),
+    Command::new(NEW_CODEX, "tab.new_codex", "New Codex tab…"),
     Command::new(NEXT_TAB, "tab.next", "Next tab").keys("Ctrl+Tab"),
     Command::new(PREV_TAB, "tab.previous", "Previous tab").keys("Ctrl+Shift+Tab"),
     Command::new(CLOSE_TAB, "tab.close", "Close terminal tab").keys("Ctrl+Shift+W"),
@@ -168,6 +170,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(WELCOME, "app.welcome", "Welcome…"),
     Command::new(ARCHIVE_OLD, "session.archive_old", "Archive older sessions…"),
     Command::new(crate::import_dialog::COMMAND, "session.import", crate::import_dialog::LABEL),
+    Command::new(crate::housekeeping::COMMAND, "app.housekeeping", crate::housekeeping::LABEL),
     Command::new(crate::duplicates::COMMAND, "session.clean_duplicates", crate::duplicates::LABEL),
 ];
 
@@ -220,6 +223,7 @@ impl AppState {
         match id {
             NEW_SESSION => self.ask_new_session(),
             crate::import_dialog::COMMAND => self.ask_import(),
+            crate::housekeeping::COMMAND => self.ask_housekeeping(),
             crate::duplicates::COMMAND => self.ask_duplicates(),
             crate::compact_dialog::COMMAND => {
                 if let Some(tab) = self.tabs.shown() {
@@ -272,6 +276,7 @@ impl AppState {
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
             NEW_OPENCODE => self.ask_new_opencode_tab(),
+            NEW_CODEX => self.ask_new_codex_tab(),
             FIND_TERMINAL => self.open_find(),
             SPLIT_RIGHT | SPLIT_DOWN => {
                 if let Some(t) = self.tabs.active {
@@ -1036,6 +1041,7 @@ impl AppState {
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
             Item::new(crate::import_dialog::COMMAND, crate::import_dialog::LABEL),
+            Item::new(crate::housekeeping::COMMAND, crate::housekeeping::LABEL),
             Item::new(PALETTE, "Command palette").hint(k(PALETTE)).sep(),
             Item::new(WELCOME, "Welcome…"),
             Item::new(ABOUT, "About"),

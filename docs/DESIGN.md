@@ -614,6 +614,32 @@ whether a later first message keeps that id could only be seen with a model requ
 relied on.
 A folder that is gone is listed in the "Tabs not reopened" notice.
 
+**Codex tabs.** The palette's **New Codex tab…** opens the same folder-only picker ("New Codex tab",
+`NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
+(`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
+install whose `codex.cmd` is on the path), the plain shell's sanitized environment and no Codex
+overrides, so the owner's own config applies, run as `codex --cd <folder>` with the same absolute
+folder as the process folder (a relative path typed in the picker resolves against the folder the
+picker shows, or is refused with "Type a full path." when none is shown, so it is never resolved
+against Switch's launch directory or applied twice by Codex). Folder validation, missing-folder
+probes and confirmed folder creation in the picker, `Offers::detect` for handover reviews, and
+checking the folder, finding `codex` and spawning its terminal (`codex_open::Opening`) all run on
+background threads so a hanging network share or slow `PATH` search cannot hold the window. Finished
+openings are collected with `Job::take` first, drain any early PTY output and post `Msg::Term` on
+attach, and take focus only when the user has not switched tabs or started a newer opening since
+(otherwise they attach in the background). The handover preview's **In Codex CLI** opens the same
+kind of tab in the source session's folder, beside the source's tab, with the note (or the request
+to read the saved file, as for Claude Code) after `--`, so a note that starts like an option is
+never read as one; the handover is marked opened only once the tab attaches, and a spawn failure
+returns the handover to review with the error while leaving it offered at startup.
+The tab is labelled “Codex · <folder>”, shows the OpenCode tab's terminal glyph (`Tab::codex`) and
+keeps its folder in `Tab::folder`; like an OpenCode tab it has no session id, account or pane,
+so it is never a list row and gets no Chat, Session view, live-record matching, send gate, usage or
+handover. A Codex tab is not saved in `terminal-tabs.json` and does not reopen at startup, as a
+shell tab: `codex resume --last` cannot tell apart two Codex tabs in the same folder, so restoring
+tabs that way could attach both to the same session or the wrong one. Codex keeps its own sessions;
+`codex resume` in the tab finds them.
+
 **Find in a terminal.** Ctrl+Shift+F while the terminal has the keyboard (Windows Terminal's key;
 Ctrl+F stays the program's), "Find in terminal" in the palette or "Find…" in the tab's menu opens a
 bar at the top right of the terminal shown; in Chat it opens the terminal drawer and sits over it.
@@ -4153,6 +4179,72 @@ When the in-place save of a moved pin fails (another window was writing marks.js
 original's delete is refused because the file still says it is pinned; the notice says the pin's
 move is not saved yet and to delete the original by hand afterwards, not "Unpin it first"
 (which the window, showing it unpinned, would contradict).
+
+## Housekeeping
+
+**Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
+what is left behind, with sizes (`claude_switch_core::housekeeping`,
+`bins/claude-switch/src/housekeeping.rs`). It is a read-only inventory. It never writes, moves or
+deletes files. Scans run off the window thread while the page says "Looking…". Each scan carries a
+generation number so reopening the page drops stale results. **Look again** starts a fresh scan.
+`--demo` lists made-up rows.
+
+What it lists, in sections:
+
+- **Git worktrees** of the session folders' repositories (found through `grouping::project`,
+  including repositories whose sessions are all in linked worktrees). The page runs `git version`
+  once per scan with repositories and reports “not checked” if Git is unavailable, older than
+  2.45.1, or its version is unrecognizable. On supported versions, `git worktree list --porcelain -z`
+  reads linked worktree registrations and their branch, HEAD, and lock state. `git merge-base
+  --is-ancestor` walks commit ancestry to tell whether the main branch contains the checkout's
+  commit. A detached main checkout leaves merge status unknown. `git rev-list --count <oid>
+  --not --remotes --` counts commits absent from remote-tracking
+  refs. These commands use a scrubbed Git environment, with lazy fetch, tracing and optional locks
+  disabled. They inspect registrations, refs and commits. The page never runs `git status`,
+  `git diff`, `git ls-files`, or any command that reads the index or compares checkout content.
+  All worktrees are list-only, including missing checkouts. Rows show activity, size and
+  “Uncommitted work not checked.” Existing checkouts offer a copyable `git -C <path> status`
+  command. Missing checkouts offer a `git worktree prune` dry-run command for reviewing registrations.
+- **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
+  record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
+  --porcelain` succeeds and confirms the folder is unregistered (on any git error, kept). Looked for
+  at the session folders (and above them), beside the repository's linked worktrees, and in Claude
+  Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
+  repository. **Every former worktree is list-only**. Git can no longer verify the work it
+  contains. The row offers a command to open the folder for manual inspection.
+- **Handover notes** are list-only. Each saved note (`handover/<id>-<stamp>.md`) has a size,
+  a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
+  link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
+  attempting delivery.
+- **Session marks**: a count of saved `marks.json` entries whose session is absent from the
+  session list and whose transcript was not found at its recorded path, in configured or
+  retained accounts, or in the saved Import sessions source. The section lists each session's
+  saved name or ID. It excludes entries without a recorded transcript and entries waiting for
+  a handover's new session. If an account or saved import source cannot be read, the page
+  reports the incomplete scan. Normal session refreshes prune marks after at least 90 days of
+  observed absence (see "Recent sessions and local marks").
+- **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
+  folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
+  Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
+  named folder, each folder directly in it, and each one's `target`. For each session folder,
+  the page lists every tagged `target` directory between that folder and its Git checkout root
+  or filesystem root, inclusive. If a component of the session path is a link or junction, its
+  default build folder is marked “not checked (path goes through a link).” A missing path or
+  a path that cannot be verified also gets a “not checked” row with the reason. The page checks
+  discovered repository and worktree roots.
+  The scan checks the nearest direct `build.target-dir` setting by walking up the config chain
+  and then consulting Cargo home. In each directory,
+  `config` takes precedence over `config.toml`. Relative config paths are resolved from the
+  config directory's parent. `CARGO_TARGET_DIR` overrides `CARGO_BUILD_TARGET_DIR`, and either
+  overrides the config. Relative environment paths are resolved from each invocation folder.
+  The inventory uses the directories and tags on disk. It never reads Cargo manifests or runs
+  Cargo. An `include` key makes the configured build folder “not checked (config uses include)”
+  for the folder whose config chain contains that key. Tagged `target` directories are still listed.
+  The section's heading gives each drive's
+  free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
+  to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
+  folder and its contents. One clipboard worker processes copy requests in click order across
+  dialog instances and sends each result to the generation that requested it.
 
 ## Clean up duplicates
 

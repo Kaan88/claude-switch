@@ -245,6 +245,19 @@ fn decode_text(units: &[u16]) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+/// Put text on the clipboard with a single attempt to open it.
+pub(crate) fn try_copy_text(text: &str) -> Result<(), &'static str> {
+    if STAGING.load(Ordering::Acquire) {
+        return Err(super::BUSY);
+    }
+    const TEXT_ERROR: &str = "Could not copy text to the clipboard.";
+    let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let mut text = Entry::bytes(13, &bytes).ok_or(TEXT_ERROR)?; // CF_UNICODETEXT
+    let owner = Owner::new().map_err(|_| TEXT_ERROR)?;
+    let open = Open::new(Some(&owner))?;
+    if open.empty() && text.publish() { Ok(()) } else { Err(TEXT_ERROR) }
+}
+
 pub(in crate::view::chat) fn picture(
     room: usize,
     wake: Option<crate::view::Wake>,

@@ -1,5 +1,7 @@
 //! Chat's conservative PTY input gate and per-tab state.
 mod clipboard;
+#[cfg(windows)]
+pub(crate) use clipboard::try_copy_text;
 mod commands;
 mod composer;
 mod drawer_panes;
