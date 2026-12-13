@@ -3457,11 +3457,16 @@ The startup update can create this copy even when Claude Code is absent from the
   those overrides.
 - **Download and activation.** Switch fetches the exact passed version over HTTPS from
   `downloads.claude.ai/claude-code-releases`, using the platform asset and SHA-256 in Anthropic's
-  versioned `manifest.json`. It streams the asset into a staging folder under
+  versioned `manifest.json`. Before reading checksums, Switch verifies the detached
+  `manifest.json.sig` with ring. Anthropic distributes an armored OpenPGP v4 binary-document
+  signature using RSA-4096 and SHA-512. Switch pins the public key bytes from
+  [Anthropic's key file](https://downloads.claude.ai/keys/claude-code.asc) against fingerprint
+  `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE` from the
+  [signature verification guide](https://code.claude.com/docs/en/setup#verify-the-manifest-signature).
+  A missing, unsupported or invalid signature stops the download. It streams the asset into a staging folder under
   `claude-code/versions`, checks its size and SHA-256, then requires the staged program to exit
   successfully and report the expected version to `--version`. The probe uses the release folder
-  for its home, config and temporary files and turns off self-updates. The release host's HTTPS
-  certificate authenticates the manifest. The OS and architecture must have a recognized Windows,
+  for its home, config and temporary files and turns off self-updates. The OS and architecture must have a recognized Windows,
   macOS or Linux asset.
 - **Publication.** After verifying the staged binary, Switch checks again that the version counts
   and atomically renames the new `active.json` over the old one. This file names the active release
@@ -3469,13 +3474,18 @@ The startup update can create this copy even when Claude Code is absent from the
   Publication requires the same active record that the job started with, so overlapping jobs
   cannot replace a newer selection. The job fixes the mode, target and update address before
   lookup. Changes to the Claude Code update settings cancel the pending update, even if changed
-  back while that lookup runs.
+  back while that lookup runs. The system launcher restore checks the same settings before
+  making its trial copy and again before linking it into place. Startup cleanup takes the
+  install lock and retries removal of orphaned releases while retaining the active release,
+  previous release and releases in use. The installer holds this lock from staging through publication.
 - **Launching.** Terminal and JSON tabs, reopened tabs, handovers and other Claude Code calls
   resolve the same private release. A missing or broken copy or an unsupported platform stops
   the launch with a reason. A missing or broken copy also gets reinstall instructions. Only a
   release selected by `active.json` counts, so the old private installer layout requires a fresh
   startup install. With startup updates off, the existing checked copy remains selected. Switch
-  starts this copy with `DISABLE_AUTOUPDATER=1` and leaves the system installation, shell profiles
+  resolves the binary and its environment when a deferred JSON tab starts. Version probes
+  run on workers, with results cached by the executable's path, modification time and size.
+  Switch starts this copy with `DISABLE_AUTOUPDATER=1`, including headless requests, and leaves the system installation, shell profiles
   and persistent PATH alone.
 
 ### The version each tab runs, and Claude Code's own updater

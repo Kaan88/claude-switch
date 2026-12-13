@@ -28,7 +28,7 @@ fn sleeping_tab(app: &mut AppState, cli: &Path, cwd: &Path) -> (u64, u32) {
     }
     #[cfg(not(windows))]
     {
-        launch.program = "/bin/sleep".into();
+        launch.program = "sleep".into();
         launch.args = vec!["30".into()];
     }
     let term = Term::spawn(&crate::term::command(&launch), (80, 24), || {}).unwrap();

@@ -992,26 +992,31 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
     let busy: install::Running = Arc::new(|| vec!["process 7".into()]);
     let idle: install::Running = Arc::new(Vec::new);
     let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.335"), v("2.1.336")]));
-    let why = install::put_back(&native, &versions, &v("2.1.335"), &busy, &counts).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &busy, &counts, (&Mutex::new(true), &|| true))
+        .unwrap_err();
     assert!(why.contains("Claude Code runs (process 7)"), "{why}");
     saying(&native, "2.1.333 (Claude Code)");
     let there = std::fs::read_to_string(&native).unwrap();
-    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts, (&Mutex::new(true), &|| true))
+        .unwrap_err();
     assert!(why.contains("is there again"), "{why}");
     assert_eq!(std::fs::read_to_string(&native).unwrap(), there, "never replaced");
     // A kept copy that does not answer as its version: nothing is moved, the trial copy goes.
     std::fs::remove_file(&native).unwrap();
     kept(&dir, "2.1.336", Some("2.1.330"));
-    let why = install::put_back(&native, &versions, &v("2.1.336"), &idle, &counts).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.336"), &idle, &counts, (&Mutex::new(true), &|| true))
+        .unwrap_err();
     assert!(why.contains("says it is 2.1.330"), "{why}");
     assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
     // At the click the list is read again: a version that no longer counts, or a list that cannot
     // be read, puts nothing back.
     let gone: install::Counting = Arc::new(|| Ok(vec![v("2.1.333")]));
-    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &gone).unwrap_err();
+    let why =
+        install::put_back(&native, &versions, &v("2.1.335"), &idle, &gone, (&Mutex::new(true), &|| true)).unwrap_err();
     assert!(why.contains("2.1.335 is no longer a version the compatibility check passes"), "{why}");
     let offline: install::Counting = Arc::new(|| Err("the update address did not answer in time".into()));
-    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &offline).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &offline, (&Mutex::new(true), &|| true))
+        .unwrap_err();
     assert!(why.contains("could not be read now"), "{why}");
     assert!(listing(&bin).is_empty(), "{:?}", listing(&bin));
     // A link left to a version file that is gone: a link cannot be put in its place, so the
@@ -1019,7 +1024,8 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(dir.join("gone").join("2.1.300"), &native).unwrap();
-        let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts).unwrap_err();
+        let why = install::put_back(&native, &versions, &v("2.1.335"), &idle, &counts, (&Mutex::new(true), &|| true))
+            .unwrap_err();
         assert!(why.contains("a link to a program that is gone"), "{why}");
         assert!(std::fs::symlink_metadata(&native).unwrap().file_type().is_symlink(), "left alone");
         std::fs::remove_file(&native).unwrap();
@@ -1032,10 +1038,46 @@ fn putting_back_refuses_while_claude_code_runs_or_once_a_program_is_there_and_le
         "echo 'came meanwhile' >\"$(dirname \"$0\")/claude\"\necho '2.1.337 (Claude Code)'\n",
     );
     let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.337")]));
-    let why = install::put_back(&native, &versions, &v("2.1.337"), &idle, &counts).unwrap_err();
+    let why = install::put_back(&native, &versions, &v("2.1.337"), &idle, &counts, (&Mutex::new(true), &|| true))
+        .unwrap_err();
     assert!(why.contains("is there again"), "{why}");
     assert_eq!(std::fs::read_to_string(&native).unwrap().trim(), "came meanwhile", "not replaced");
     assert_eq!(listing(&bin).len(), 1, "no trial copy left: {:?}", listing(&bin));
+}
+
+#[test]
+fn putting_back_checks_settings_before_copying_and_again_before_linking() {
+    let dir = Scratch::created("cs-cc-put-back-cancel");
+    kept(&dir, "2.1.335", Some("2.1.335"));
+    let bin = dir.join("bin");
+    let native = bin.join(PROGRAM);
+    let idle: install::Running = Arc::new(Vec::new);
+    let counts: install::Counting = Arc::new(|| Ok(vec![v("2.1.335")]));
+    for permitted_checks in [0, 1] {
+        let checks = std::cell::Cell::new(0);
+        let current = || {
+            let n = checks.get();
+            checks.set(n + 1);
+            n < permitted_checks
+        };
+        let why = install::put_back(
+            &native,
+            &dir.join("versions"),
+            &v("2.1.335"),
+            &idle,
+            &counts,
+            (&Mutex::new(true), &current),
+        )
+        .unwrap_err();
+        assert!(why.contains("settings changed"), "{why}");
+        assert_eq!(checks.get(), permitted_checks + 1);
+        assert!(!native.exists());
+        if permitted_checks == 0 {
+            assert!(!bin.exists());
+        } else {
+            assert!(listing(&bin).is_empty());
+        }
+    }
 }
 
 #[test]
@@ -1502,10 +1544,23 @@ fn a_missing_or_broken_own_copy_refuses_launches_with_a_reinstall_hint() {
     let program = current(&target);
     own::follow(Some(target.clone()), true);
     assert_eq!(launch().unwrap(), program);
+    let delayed = claude_switch_stream::child::Spawn {
+        program: preselected,
+        args: Vec::new(),
+        cwd: None,
+        env: vec![("DISABLE_AUTOUPDATER".into(), "0".into())],
+        env_remove: Vec::new(),
+    };
+    let resolved = crate::stream_tab::resolve_spawn(delayed, || {}).unwrap();
+    assert_eq!(resolved.program, program);
+    assert_eq!(resolved.env, [("DISABLE_AUTOUPDATER".into(), "1".into())]);
     assert!(own::is_own(&program));
     assert!(own::program_for(Path::new("node")).is_none());
     saying(&program, "2.1.334 (Claude Code)");
-    let error = launch().unwrap_err().to_string();
+    let error = wait(|| {
+        let err = launch().unwrap_err();
+        (err.kind() != std::io::ErrorKind::WouldBlock).then(|| err.to_string())
+    });
     assert!(error.contains("reported 2.1.334, expected 2.1.335") && error.contains(own::REINSTALL), "{error}");
     own::follow(Some(target), false);
     assert!(own::is_own(&program), "an already selected private path still disables self-updates");

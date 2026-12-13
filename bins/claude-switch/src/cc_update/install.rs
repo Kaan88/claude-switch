@@ -83,10 +83,14 @@ impl Plan {
     }
 
     fn confirm_settings(&self) -> std::sync::MutexGuard<'_, bool> {
-        let mut allowed = self.permitted();
-        *allowed = *allowed && (self.settings_current)();
-        allowed
+        confirm_settings(&self.permit, self.settings_current.as_ref())
     }
+}
+
+fn confirm_settings<'a>(permit: &'a Mutex<bool>, current: &dyn Fn() -> bool) -> std::sync::MutexGuard<'a, bool> {
+    let mut allowed = permit.lock().unwrap_or_else(|e| e.into_inner());
+    *allowed = *allowed && current();
+    allowed
 }
 
 fn run_own(plan: &Plan, own: &OwnPlan, cancel: &Cancel, progress: &Progress, shared: &Shared) -> Outcome {
@@ -99,6 +103,7 @@ fn run_own(plan: &Plan, own: &OwnPlan, cancel: &Cancel, progress: &Progress, sha
         if cancelled() {
             return Err("the update was cancelled".into());
         }
+        let _install_lock = own.target.install_lock()?;
         let stage = own.target.stage().map_err(|e| format!("could not make a staging folder ({e})"))?;
         let staged = super::own::Own::staged_program(&stage);
         *shared.line.lock().unwrap_or_else(|e| e.into_inner()) = "Downloading and verifying the release…".into();
@@ -114,7 +119,13 @@ fn run_own(plan: &Plan, own: &OwnPlan, cancel: &Cancel, progress: &Progress, sha
             return Err("the update was cancelled".into());
         }
         shared.writing.store(true, Ordering::Relaxed);
-        own.target.publish(&own.before, own.good_current, stage, &plan.version)
+        own.target.publish(&own.before, own.good_current, stage, &plan.version)?;
+        drop(permission);
+        #[cfg(not(test))]
+        own.target.cleanup(processes(PROGRAM));
+        #[cfg(test)]
+        own.target.cleanup(Some(Vec::new()));
+        Ok(())
     };
     let busy = (plan.running)();
     if !busy.is_empty() {
@@ -592,6 +603,7 @@ pub fn put_back(
     version: &Version,
     running: &Running,
     counting: &Counting,
+    settings: (&Mutex<bool>, &dyn Fn() -> bool),
 ) -> Result<Version, String> {
     let busy = running();
     if !busy.is_empty() {
@@ -613,18 +625,25 @@ pub fn put_back(
         return Err(format!("the installer no longer keeps {version}"));
     }
     let dir = native.parent().ok_or("the program's folder is unknown")?;
+    let confirm = || {
+        let allowed = confirm_settings(settings.0, settings.1);
+        if *allowed { Ok(allowed) } else { Err("the update settings changed".to_owned()) }
+    };
+    let allowed = confirm()?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be made ({e})", dir.display()))?;
     let stem = native.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = native.extension().map(|n| format!(".{}", n.to_string_lossy())).unwrap_or_default();
     let trial = dir.join(format!("{stem}-put-back-{}{ext}", claude_switch_core::usage::now_ms()));
     let result = (|| {
         std::fs::copy(&kept, &trial).map_err(|e| format!("the kept copy could not be copied ({e})"))?;
+        drop(allowed);
         match lookup::read_version(&trial, lookup::VERSION_LIMIT) {
             Ok(got) if got == *version => {}
             Ok(got) => return Err(format!("the kept copy says it is {got}, not {version}")),
             Err(why) => return Err(format!("the kept copy does not start ({why})")),
         }
         // A link, not a rename: it fails when a program has come meanwhile, and never replaces it.
+        let _allowed = confirm()?;
         match std::fs::hard_link(&trial, native) {
             Ok(()) => Ok(version.clone()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(there_again()),
@@ -708,7 +727,7 @@ pub const UNLISTED: &str = "processes that could not be listed";
 /// Every process with this file name, with its image file when it can be read; `None` when the
 /// processes could not be listed.
 #[cfg(windows)]
-fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
+pub(super) fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
     use std::os::windows::ffi::OsStringExt as _;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -758,7 +777,7 @@ fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
 /// directly as its version), and, as `None`, those named `name` whose file cannot be read
 /// (another user's). This process is left out. `None` when the process list cannot be read.
 #[cfg(unix)]
-fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
+pub(super) fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
     use claude_switch_core::procfs;
     let mine = std::process::id();
     let found = procfs::pids()
@@ -778,7 +797,7 @@ fn processes(name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn processes(_name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
+pub(super) fn processes(_name: &str) -> Option<Vec<(u32, Option<PathBuf>)>> {
     None
 }
 

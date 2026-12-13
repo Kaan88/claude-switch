@@ -3,8 +3,8 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use mdshared_app::update::Version;
 use serde_json::{Value, json};
@@ -96,6 +96,58 @@ impl Own {
         tempfile::Builder::new().prefix("release-").tempdir_in(versions)
     }
 
+    pub fn install_lock(&self) -> Result<impl Drop + use<>, String> {
+        if let Some(parent) = self.home.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        local_dir(&self.home, true).map_err(|e| e.to_string())?;
+        claude_switch_core::lock_app_file(&self.home.join("install")).map_err(|e| e.to_string())
+    }
+
+    pub fn cleanup_at_start(&self) {
+        if local_dir(&self.versions(), false).is_ok()
+            && let Ok(_lock) = self.install_lock()
+        {
+            self.cleanup(super::install::processes(super::install::PROGRAM));
+        }
+    }
+
+    /// Called with the install lock held. An unreadable process list or active record is
+    /// reason to keep the files. A failed removal can be retried at the next startup.
+    pub fn cleanup(&self, running: Option<Vec<(u32, Option<PathBuf>)>>) {
+        let Some(running) = running.and_then(|pids| {
+            pids.into_iter()
+                .map(|(_, image)| image.map(|path| fs::canonicalize(&path).unwrap_or(path)))
+                .collect::<Option<Vec<_>>>()
+        }) else {
+            return;
+        };
+        let Ok(snapshot) = self.snapshot() else { return };
+        if snapshot.bytes.is_some() && snapshot.current.is_none() {
+            return;
+        }
+        let versions = self.versions();
+        if local_dir(&versions, false).is_err() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&versions) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(release_folder)
+                || [&snapshot.current, &snapshot.previous].into_iter().flatten().any(|r| name == r.folder.as_str())
+            {
+                continue;
+            }
+            let dir = entry.path();
+            if local_dir(&dir, false).is_ok()
+                && let Ok(canonical) = fs::canonicalize(&dir)
+                && !running.iter().any(|image| image.starts_with(&canonical))
+            {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     pub fn staged_program(stage: &tempfile::TempDir) -> PathBuf {
         stage.path().join(PROGRAM)
     }
@@ -118,17 +170,6 @@ impl Own {
         claude_switch_core::replace_if_unchanged(&self.active(), before.bytes.as_deref(), next.to_string().as_bytes())
             .map_err(|e| format!("Switch's copy could not be activated ({e})"))?;
         let _ = stage.keep();
-        for old in [&before.current, &before.previous].into_iter().flatten() {
-            if previous.is_none_or(|kept| kept.folder != old.folder) {
-                let program = self.program(old);
-                if let Some(dir) = program.parent()
-                    && local_dir(dir, false).is_ok()
-                {
-                    let _ = fs::remove_file(&program);
-                    let _ = fs::remove_dir(dir);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -140,11 +181,35 @@ impl Own {
         Ok(program)
     }
 
-    fn launch_program(&self) -> Result<PathBuf, String> {
-        let snapshot = self.snapshot().map_err(|e| format!("Switch's copy could not be read ({e})"))?;
-        let release = snapshot.current.ok_or("Switch's checked Claude Code is missing")?;
-        let program = self.checked_path(&release)?;
-        verify_version(&program, &release.version, lookup::VERSION_LIMIT)?;
+    fn launch_program(&self, wake: Option<Wake>, wait: bool) -> io::Result<PathBuf> {
+        let hint = |why| io::Error::other(format!("{why}. {REINSTALL}"));
+        let snapshot = self.snapshot().map_err(|e| hint(format!("Switch's copy could not be read ({e})")))?;
+        let release = snapshot.current.ok_or_else(|| hint("Switch's checked Claude Code is missing".to_owned()))?;
+        let program = self.checked_path(&release).map_err(hint)?;
+        let (stamp, probe, new) = probe_for(&program).map_err(hint)?;
+        if let Some(wake) = wake {
+            *probe.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        }
+        if wait {
+            probe.run(&stamp, lookup::VERSION_LIMIT);
+        } else if new {
+            let worker = probe.clone();
+            std::thread::Builder::new()
+                .name("claude-version-probe".into())
+                .spawn(move || worker.run(&stamp, lookup::VERSION_LIMIT))
+                .map_err(|e| {
+                    let why = format!("the version check could not start ({e})");
+                    let _ = probe.result.set(Err(why.clone()));
+                    hint(why)
+                })?;
+        }
+        let actual = probe.result.get().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Switch is checking its Claude Code. Try again when the check finishes.",
+            )
+        })?;
+        require_version(actual, &release.version).map_err(hint)?;
         Ok(program)
     }
 }
@@ -152,12 +217,15 @@ impl Own {
 impl Release {
     fn parse(value: &Value) -> Option<Self> {
         let folder = value["folder"].as_str()?;
-        let id = folder.strip_prefix("release-")?;
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if !release_folder(folder) {
             return None;
         }
         Some(Self { folder: folder.into(), version: value["version"].as_str()?.parse().ok()? })
     }
+}
+
+fn release_folder(folder: &str) -> bool {
+    folder.strip_prefix("release-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 fn local_dir(path: &Path, create: bool) -> io::Result<()> {
@@ -183,16 +251,79 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, String> {
-    let meta = fs::symlink_metadata(program).map_err(|e| format!("Switch's Claude Code could not be opened ({e})"))?;
-    if !meta.is_file() || is_link(&meta) {
-        return Err("Switch's Claude Code is not a regular file".into());
+type Wake = Box<dyn Fn() + Send + Sync>;
+
+#[derive(PartialEq, Eq)]
+struct ProbeStamp {
+    program: PathBuf,
+    modified: SystemTime,
+    size: u64,
+}
+
+impl ProbeStamp {
+    fn read(program: &Path) -> Result<Self, String> {
+        let meta =
+            fs::symlink_metadata(program).map_err(|e| format!("Switch's Claude Code could not be opened ({e})"))?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err("Switch's Claude Code is not a regular file".into());
+        }
+        let modified = meta.modified().map_err(|e| format!("the release modification time could not be read ({e})"))?;
+        Ok(Self { program: program.into(), modified, size: meta.len() })
     }
-    let actual = lookup::read_own_version(program, limit)?;
-    if &actual != expected {
+}
+
+#[derive(Default)]
+struct Probe {
+    result: OnceLock<Result<Version, String>>,
+    wake: Mutex<Option<Wake>>,
+}
+
+impl Probe {
+    fn run(&self, stamp: &ProbeStamp, limit: Duration) {
+        self.result.get_or_init(|| {
+            let version = lookup::read_own_version(&stamp.program, limit)?;
+            if ProbeStamp::read(&stamp.program)? != *stamp {
+                return Err("Switch's Claude Code changed during verification".into());
+            }
+            Ok(version)
+        });
+        let wake = self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
+    static PROBES: Mutex<std::collections::VecDeque<(ProbeStamp, Arc<Probe>)>> =
+        Mutex::new(std::collections::VecDeque::new());
+    let stamp = ProbeStamp::read(program)?;
+    let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, probe)) = probes.iter().find(|(cached, _)| *cached == stamp) {
+        return Ok((stamp, probe.clone(), false));
+    }
+    let probe = Arc::new(Probe::default());
+    probes.retain(|(cached, _)| cached.program != program);
+    if probes.len() >= 16 {
+        probes.pop_front();
+    }
+    probes.push_back((ProbeStamp { program: program.into(), ..stamp }, probe.clone()));
+    Ok((stamp, probe, true))
+}
+
+fn require_version(actual: &Result<Version, String>, expected: &Version) -> Result<Version, String> {
+    let actual = actual.as_ref().map_err(Clone::clone)?;
+    if actual != expected {
         return Err(format!("Switch's Claude Code reported {actual}, expected {expected}"));
     }
-    Ok(actual)
+    Ok(actual.clone())
+}
+
+/// Blocking probe for lookup and installation workers. A subsequent launch reuses its result.
+pub fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, String> {
+    let (stamp, probe, _) = probe_for(program)?;
+    probe.run(&stamp, limit);
+    require_version(probe.result.get().expect("completed probe"), expected)
 }
 
 pub fn platform() -> Option<&'static str> {
@@ -235,6 +366,13 @@ pub fn download(version: &Version, path: &Path, cancelled: &dyn Fn() -> bool) ->
     let mut manifest =
         agent.get(format!("{base}/manifest.json")).call().map_err(|e| format!("release manifest: {e}"))?;
     let body = manifest.body_mut().with_config().limit(MAX_MANIFEST as u64).read_to_vec().map_err(|e| e.to_string())?;
+    let mut signature = agent
+        .get(format!("{base}/manifest.json.sig"))
+        .call()
+        .map_err(|e| format!("release manifest signature: {e}"))?;
+    let signature = signature.body_mut().with_config().limit(4096).read_to_vec().map_err(|e| e.to_string())?;
+    super::signature::verify(&body, &signature)
+        .ok_or("the release manifest signature did not match Anthropic's pinned key")?;
     let (checksum, size) = manifest_asset(&body, version, platform)?;
     if cancelled() {
         return Err("the download was cancelled".into());
@@ -339,10 +477,23 @@ pub fn in_use() -> Option<Own> {
 
 /// Some(Err) means the launch must stop. None leaves other programs to their usual resolver.
 pub fn program_for(program: &Path) -> Option<io::Result<PathBuf>> {
+    program_for_with_wake(program, None)
+}
+
+/// For command-line entry points and background workers.
+pub fn program_for_worker(program: &Path) -> Option<io::Result<PathBuf>> {
+    selected_program(program, None, true)
+}
+
+pub fn program_for_with_wake(program: &Path, wake: Option<Wake>) -> Option<io::Result<PathBuf>> {
+    selected_program(program, wake, false)
+}
+
+fn selected_program(program: &Path, wake: Option<Wake>, wait: bool) -> Option<io::Result<PathBuf>> {
     let (own, enabled) = selection()?;
     (enabled && crate::term::is_claude_program(program) || owns_path(&own, program)).then(|| {
         platform().ok_or_else(|| io::Error::other(UNSUPPORTED))?;
-        own.launch_program().map_err(|why| io::Error::other(format!("{why}. {REINSTALL}")))
+        own.launch_program(wake, wait)
     })
 }
 
@@ -355,6 +506,10 @@ fn owns_path(own: &Own, program: &Path) -> bool {
 
 pub fn is_own(program: &Path) -> bool {
     selection().is_some_and(|(own, _)| owns_path(&own, program))
+}
+
+pub fn headless(program: &Path) -> claude_switch_core::naming::Program<'_> {
+    claude_switch_core::naming::Program { path: program, env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] } }
 }
 
 #[cfg(test)]
@@ -395,5 +550,37 @@ mod tests {
         assert_eq!(own.program(&own.snapshot().unwrap().current.unwrap()), first);
         assert_eq!(fs::read(first).unwrap(), b"current");
         assert!(!second.exists());
+    }
+
+    #[test]
+    fn startup_cleanup_keeps_selected_running_and_staged_releases() {
+        let dir = crate::testing::Scratch::created("cs-cc-cleanup");
+        let own = Own { home: dir.join("own") };
+        let lock = own.install_lock().unwrap();
+        for version in ["2.1.339", "2.1.340"] {
+            let before = own.snapshot().unwrap();
+            let stage = own.stage().unwrap();
+            fs::write(Own::staged_program(&stage), b"verified").unwrap();
+            own.publish(&before, true, stage, &version.parse().unwrap()).unwrap();
+        }
+        let orphan = own.stage().unwrap().keep();
+        let running = own.stage().unwrap().keep();
+        let image = running.join(PROGRAM);
+        fs::write(&image, b"running").unwrap();
+        let stage = own.stage().unwrap();
+        own.cleanup_at_start();
+        assert!(orphan.exists());
+        assert!(stage.path().exists());
+        drop(stage);
+        drop(lock);
+        let _lock = own.install_lock().unwrap();
+        own.cleanup(Some(vec![(1, Some(image))]));
+        assert!(!orphan.exists());
+        assert!(running.exists());
+        let state = own.snapshot().unwrap();
+        assert!(own.program(&state.current.unwrap()).is_file());
+        assert!(own.program(&state.previous.unwrap()).is_file());
+        own.cleanup(Some(Vec::new()));
+        assert!(!running.exists());
     }
 }

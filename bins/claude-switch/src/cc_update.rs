@@ -38,6 +38,7 @@ mod install;
 mod list;
 mod lookup;
 pub mod own;
+mod signature;
 #[cfg(test)]
 mod tests;
 mod versions;
@@ -145,6 +146,12 @@ struct Attempt {
     permit: Arc<Mutex<bool>>,
 }
 
+struct PutBack {
+    job: Job<Result<Version, String>>,
+    prefs: claude_switch_core::config::UpdatePrefs,
+    permit: Arc<Mutex<bool>>,
+}
+
 impl Attempt {
     fn matches(&self, now: &claude_switch_core::config::UpdatePrefs) -> bool {
         same_update_settings(&self.prefs, now)
@@ -160,6 +167,15 @@ fn same_update_settings(
     now: &claude_switch_core::config::UpdatePrefs,
 ) -> bool {
     before.own_copy == now.own_copy && before.claude_code == now.claude_code && before.base == now.base
+}
+
+fn saved_settings_current(
+    saved: Option<&(claude_switch_core::Roots, claude_switch_core::config::UpdatePrefs)>,
+) -> bool {
+    saved.is_none_or(|(roots, expected)| {
+        let (saved, damaged) = claude_switch_core::config::load_checked(roots);
+        !damaged && same_update_settings(expected, &saved.updates)
+    })
 }
 
 #[derive(Default)]
@@ -228,7 +244,7 @@ pub struct CcUpdate {
     notices: VecDeque<Waiting>,
     /// The missing program that may be put back (the notice's button), and the put-back running.
     missing: Option<lookup::Missing>,
-    putting_back: Option<Job<Result<Version, String>>>,
+    putting_back: Option<PutBack>,
     /// The start-up update off: the lookup that only reads, holding nothing back.
     kept: Option<Job<lookup::Answer>>,
     /// This start's check is of Switch's own copy (`own`), not of the system's Claude Code.
@@ -389,7 +405,13 @@ impl AppState {
         let wake = self.wake_fn();
         self.cc_update.attempt =
             Some(Attempt { prefs: self.config.updates.clone(), seams, private, permit: Arc::new(Mutex::new(true)) });
-        let job = Job::start(wake, move |_, progress| lookup::run(&ask, || progress.report(1, 1)));
+        let cleanup = self.source.roots().map(own::Own::at);
+        let job = Job::start(wake, move |_, progress| {
+            if let Some(target) = cleanup {
+                target.cleanup_at_start();
+            }
+            lookup::run(&ask, || progress.report(1, 1))
+        });
         if !install {
             // Read only, nothing held: the tabs open on the installed version at once.
             match job {
@@ -405,6 +427,12 @@ impl AppState {
     }
 
     pub(crate) fn cc_update_settings_changed(&mut self) {
+        if let Some(restore) = &self.cc_update.putting_back
+            && !same_update_settings(&restore.prefs, &self.config.updates)
+        {
+            *restore.permit.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            restore.job.cancel();
+        }
         let Some(attempt) = &self.cc_update.attempt else { return };
         if attempt.matches(&self.config.updates) {
             return;
@@ -435,7 +463,7 @@ impl AppState {
     /// A finished lookup, install or put-back (on a wake); true when something changed.
     pub fn take_cc_update(&mut self, now: Instant) -> bool {
         self.cc_update_settings_changed();
-        if let Some(result) = self.cc_update.putting_back.as_ref().and_then(Job::take) {
+        if let Some(result) = self.cc_update.putting_back.as_ref().and_then(|restore| restore.job.take()) {
             self.cc_update.putting_back = None;
             self.cc_put_back_done(result);
             return true;
@@ -769,11 +797,23 @@ impl AppState {
         let running = seams.running;
         // At the click, the list is read again: a version withdrawn since is not put back.
         let counting = self.cc_counting(self.config.updates.base.clone(), seams.fetch, seams.remembered);
-        let job = Job::start(self.wake_fn(), move |_, _| {
-            install::put_back(&missing.native, &missing.versions, &version, &running, &counting)
+        let prefs = self.config.updates.clone();
+        let permit = Arc::new(Mutex::new(true));
+        let worker_permit = permit.clone();
+        let saved = self.source.roots().cloned().map(|roots| (roots, prefs.clone()));
+        let job = Job::start(self.wake_fn(), move |cancel, _| {
+            let settings_current = || !cancel.cancelled() && saved_settings_current(saved.as_ref());
+            install::put_back(
+                &missing.native,
+                &missing.versions,
+                &version,
+                &running,
+                &counting,
+                (&worker_permit, &settings_current),
+            )
         });
         match job {
-            Ok(job) => self.cc_update.putting_back = Some(job),
+            Ok(job) => self.cc_update.putting_back = Some(PutBack { job, prefs, permit }),
             Err(e) => {
                 self.cc_notice(Notice::Warn, "Claude Code was not put back", format!("It could not start ({e})."))
             }
@@ -856,12 +896,7 @@ impl AppState {
             stamp: self.cc_update.stamp.clone(),
             own,
             permit,
-            settings_current: Arc::new(move || {
-                saved.as_ref().is_none_or(|(roots, expected)| {
-                    let (saved, damaged) = claude_switch_core::config::load_checked(roots);
-                    !damaged && same_update_settings(expected, &saved.updates)
-                })
-            }),
+            settings_current: Arc::new(move || saved_settings_current(saved.as_ref())),
         };
         let theirs = shared.clone();
         let job = Job::start(self.wake_fn(), move |cancel, progress| install::run(&plan, cancel, progress, &theirs));

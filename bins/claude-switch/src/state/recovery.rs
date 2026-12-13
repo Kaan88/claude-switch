@@ -34,6 +34,9 @@ impl AppState {
             self.source.roots().map(crate::cc_update::own::Own::at),
             self.config.updates.own_copy,
         );
+        if self.config.updates.own_copy && !cfg!(test) {
+            let _ = crate::cc_update::own::program_for(std::path::Path::new("claude"));
+        }
     }
 
     /// Saves the settings on the writer thread (`save_queue`): the result (the settings as saved,

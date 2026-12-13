@@ -158,6 +158,19 @@ pub(crate) fn spawn_now(spawn: &Spawn, suggestions: bool) -> Spawn {
     spawn
 }
 
+pub(crate) fn resolve_spawn(mut spawn: Spawn, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Spawn> {
+    use crate::cc_update::own;
+    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake))) {
+        spawn.program = program?;
+        let (name, value) = own::NO_SELF_UPDATE;
+        spawn.env.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        spawn.env.push((name.into(), value.into()));
+    } else {
+        spawn.program = crate::run::native_program(&spawn.program)?;
+    }
+    Ok(spawn)
+}
+
 /// What starts a stream tab that has not started yet.
 pub struct Waiting {
     pub spawn: Spawn,
@@ -166,6 +179,8 @@ pub struct Waiting {
     /// The question was asked (or the start failed) and nothing starts it by itself: Send asks
     /// again.
     pub asked: bool,
+    /// A private executable's version probe is running off the window thread.
+    checking: bool,
 }
 
 /// After a reset: the new session's transcript must name the old one in `derived-from`.
@@ -310,7 +325,7 @@ impl StreamTab {
             exit_seen: None,
             leaving: None,
             next_check: None,
-            waiting: Some(Box::new(Waiting { spawn, folder, asked: false })),
+            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, checking: false })),
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
@@ -715,25 +730,11 @@ impl AppState {
         pane.launched_at(&id, offset);
         pane.chat.set_starting_effort(crate::view::chat::effort::starting(&stream, &self.source.home()));
         pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&stream, &self.source.home()));
-        // Tests over `fake` start no program, and need no Claude Code on the PATH.
-        #[cfg(test)]
-        let program = if self.streams.fake.is_some() {
-            stream.program.clone()
-        } else {
-            crate::run::native_program(&stream.program)?
-        };
-        #[cfg(not(test))]
-        let program = crate::run::native_program(&stream.program)?;
-        // Switch's own copy never updates itself (`cc_update::own`).
-        let own = crate::cc_update::own::is_own(&program).then_some(crate::cc_update::own::NO_SELF_UPDATE);
         let spawn = Spawn {
-            program,
+            program: stream.program.clone(),
             args: stream.args.clone(),
             cwd: stream.cwd.clone(),
-            env: json_env(
-                stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(own.map(|(k, v)| (k.into(), v.into()))),
-                |name| std::env::var_os(name).is_some(),
-            ),
+            env: stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             env_remove: claude_switch_core::launch::child_removals(&stream).collect(),
         };
         // The mark that keeps a JSON-born session in the list (its transcript says `sdk-cli`).
@@ -983,8 +984,15 @@ impl AppState {
                 self.show_closed_request(id);
                 true
             }
-            Err(_) => {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
+                    waiting.checking = true;
+                }
+                false
+            }
+            Err(e) => {
                 self.set_waiting_asked(id, Some(START_FAILED));
+                self.warn("Claude Code could not be started", e.to_string());
                 false
             }
         }
@@ -994,6 +1002,7 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
             waiting.asked = true;
+            waiting.checking = false;
         }
         if let (Some(notice), Some(pane)) = (notice, tab.pane.as_mut()) {
             pane.chat.stream_notice(notice);
@@ -1001,19 +1010,21 @@ impl AppState {
     }
 
     fn spawn_stream(&mut self, id: u64, suggestions: bool) -> io::Result<Arc<dyn Link + Sync>> {
-        let spawn = self
+        let mut spawn = self
             .tabs
             .get(id)
             .and_then(|t| t.stream.as_ref())
             .and_then(|st| st.waiting.as_ref())
             .map(|w| spawn_now(&w.spawn, suggestions))
             .ok_or_else(|| io::Error::other("started already"))?;
+        spawn.env = json_env(spawn.env, |name| std::env::var_os(name).is_some());
         #[cfg(test)]
         if let Some(fake) = &self.streams.fake {
             let fake = fake.clone();
             self.streams.spawned = Some(spawn);
             return Ok(fake);
         }
+        let spawn = resolve_spawn(spawn, self.stream_wake())?;
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
         Ok(Arc::new(child))
     }
@@ -1045,13 +1056,22 @@ impl AppState {
         // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
         // answered no to the trust question or the start failed: then Send asks again.
         let mut redraw = false;
+        let checking: Vec<_> = self
+            .tabs
+            .list
+            .iter()
+            .filter_map(|tab| tab.stream.as_ref()?.waiting.as_ref()?.checking.then_some(tab.id))
+            .collect();
+        for id in checking {
+            redraw |= self.start_stream_tab(id, now);
+        }
         if let Some(id) = active
             && self
                 .tabs
                 .get(id)
                 .and_then(|t| t.stream.as_ref())
                 .and_then(|st| st.waiting.as_ref())
-                .is_some_and(|w| !w.asked)
+                .is_some_and(|w| !w.asked && !w.checking)
         {
             redraw |= self.start_stream_tab(id, now) | self.dialog.is_some();
         }
