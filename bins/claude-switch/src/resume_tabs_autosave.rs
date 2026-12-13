@@ -524,7 +524,7 @@ impl AppState {
             return None;
         }
         if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
-            return Some("[]".into());
+            return Some(encode(self.update_retry_rows()));
         }
         // Offered and not yet answered, or being reopened: what is still to come stays saved
         // beside the tabs open now, so neither the offer nor a new tab is lost.

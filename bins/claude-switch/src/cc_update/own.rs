@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use mdshared_app::update::Version;
 use serde_json::{Value, json};
@@ -17,7 +17,35 @@ pub const REINSTALL: &str =
 pub const UNSUPPORTED: &str = "Switch's own Claude Code is unavailable on this platform.";
 const RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
 const MAX_MANIFEST: usize = 64 * 1024;
+const MAX_SIGNATURE: usize = 4096;
+const MANIFEST: &str = "manifest.json";
+const SIGNATURE: &str = "manifest.json.sig";
 const MAX_BINARY: u64 = 1024 * 1024 * 1024;
+/// The proof and executable may be on a slow disk. Leave the version probe its own allowance.
+pub(super) const HASH_LIMIT: Duration = Duration::from_secs(60);
+pub(super) const HASH_TIMEOUT: &str =
+    "Switch could not verify its Claude Code SHA-256 within the time limit. Try launching Claude Code again.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProbeError {
+    HashTimeout,
+    Failed(String),
+}
+
+impl From<String> for ProbeError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HashTimeout => HASH_TIMEOUT,
+            Self::Failed(why) => why,
+        })
+    }
+}
 
 #[cfg(not(test))]
 const PROGRAM: &str = super::install::PROGRAM;
@@ -181,33 +209,44 @@ impl Own {
         Ok(program)
     }
 
-    fn launch_program(&self, wake: Option<Wake>, wait: bool) -> io::Result<PathBuf> {
+    fn launch_program(
+        &self,
+        wake: Option<Wake>,
+        wait: bool,
+        batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+    ) -> io::Result<PathBuf> {
         let hint = |why| io::Error::other(format!("{why}. {REINSTALL}"));
         let snapshot = self.snapshot().map_err(|e| hint(format!("Switch's copy could not be read ({e})")))?;
         let release = snapshot.current.ok_or_else(|| hint("Switch's checked Claude Code is missing".to_owned()))?;
         let program = self.checked_path(&release).map_err(hint)?;
+        if batch_timeouts.is_some_and(|paths| paths.contains(&program)) {
+            return Err(VerificationTimeout::error(&program));
+        }
         let (stamp, probe, new) = probe_for(&program).map_err(hint)?;
         if let Some(wake) = wake {
             *probe.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         }
         if wait {
-            probe.run(&stamp, lookup::VERSION_LIMIT);
+            probe.run(&stamp, &release.version, lookup::VERSION_LIMIT);
         } else if new {
             let worker = probe.clone();
+            let version = release.version.clone();
             std::thread::Builder::new()
-                .name("claude-version-probe".into())
-                .spawn(move || worker.run(&stamp, lookup::VERSION_LIMIT))
+                .name("claude-release-probe".into())
+                .spawn(move || worker.run(&stamp, &version, lookup::VERSION_LIMIT))
                 .map_err(|e| {
                     let why = format!("the version check could not start ({e})");
-                    let _ = probe.result.set(Err(why.clone()));
+                    let _ = probe.result.set(Err(why.clone().into()));
                     hint(why)
                 })?;
         }
-        let actual = probe
-            .result
-            .get()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, VerificationPending(probe.clone())))?;
-        require_version(actual, &release.version).map_err(hint)?;
+        let actual = probe.result.get().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, VerificationPending(probe.clone(), program.clone()))
+        })?;
+        require_version(actual, &release.version).map_err(|error| match error {
+            ProbeError::HashTimeout => VerificationTimeout::error(&program),
+            ProbeError::Failed(why) => hint(why),
+        })?;
         Ok(program)
     }
 }
@@ -252,11 +291,19 @@ fn is_link(meta: &fs::Metadata) -> bool {
 type Wake = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
-pub(crate) struct VerificationPending(Arc<Probe>);
+pub(crate) struct VerificationPending(Arc<Probe>, PathBuf);
 
 impl VerificationPending {
     pub(crate) fn finished(&self) -> bool {
         self.0.result.get().is_some()
+    }
+
+    pub(crate) fn timeout(&self) -> Option<&'static str> {
+        matches!(self.0.result.get(), Some(Err(ProbeError::HashTimeout))).then_some(HASH_TIMEOUT)
+    }
+
+    pub(crate) fn program(&self) -> &Path {
+        &self.1
     }
 }
 
@@ -274,43 +321,144 @@ impl std::fmt::Display for VerificationPending {
 
 impl std::error::Error for VerificationPending {}
 
+#[derive(Debug)]
+struct VerificationTimeout(PathBuf);
+
+impl VerificationTimeout {
+    fn error(program: &Path) -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, Self(program.to_owned()))
+    }
+}
+
+impl std::fmt::Display for VerificationTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(HASH_TIMEOUT)
+    }
+}
+
+impl std::error::Error for VerificationTimeout {}
+
+pub(crate) fn timed_out_program(error: &io::Error) -> Option<&Path> {
+    Some(&error.get_ref()?.downcast_ref::<VerificationTimeout>()?.0)
+}
+
 pub(crate) fn verification_pending(error: &io::Error) -> Option<VerificationPending> {
     error.get_ref()?.downcast_ref::<VerificationPending>().cloned()
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProbeStamp {
     program: PathBuf,
-    modified: SystemTime,
-    size: u64,
+    binary: FileStamp,
+    manifest: FileStamp,
+    signature: FileStamp,
 }
 
 impl ProbeStamp {
     fn read(program: &Path) -> Result<Self, String> {
-        let meta =
-            fs::symlink_metadata(program).map_err(|e| format!("Switch's Claude Code could not be opened ({e})"))?;
-        if !meta.is_file() || is_link(&meta) {
-            return Err("Switch's Claude Code is not a regular file".into());
+        let dir = program.parent().ok_or("Switch's Claude Code has no release folder")?;
+        Ok(Self {
+            program: program.into(),
+            binary: FileStamp::at(program)?,
+            manifest: FileStamp::at(&dir.join(MANIFEST))?,
+            signature: FileStamp::at(&dir.join(SIGNATURE))?,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if Self::read(&self.program)? != *self {
+            return Err("Switch's Claude Code changed during verification".into());
         }
-        let modified = meta.modified().map_err(|e| format!("the release modification time could not be read ({e})"))?;
-        Ok(Self { program: program.into(), modified, size: meta.len() })
+        Ok(())
+    }
+}
+
+// A change time catches same-size edits whose modification time was reset. The core stamp
+// additionally tracks file identity, so replacement by rename invalidates the cached result.
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp(claude_switch_core::sessions::Stamp, i128);
+
+fn open_release_file(path: &Path) -> Result<File, String> {
+    let open = || -> io::Result<File> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err(io::Error::other("expected a regular release file"));
+        }
+        Ok(file)
+    };
+    open().map_err(|e| format!("Switch's Claude Code release file {} could not be opened ({e})", path.display()))
+}
+
+impl FileStamp {
+    fn at(path: &Path) -> Result<Self, String> {
+        Self::read(&open_release_file(path)?)
+    }
+
+    fn read(file: &File) -> Result<Self, String> {
+        let stamp = claude_switch_core::sessions::Stamp::of_file(file).ok_or("Could not read release file identity")?;
+        #[cfg(windows)]
+        let changed = {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+            };
+            let mut info = FILE_BASIC_INFO::default();
+            // SAFETY: file owns the handle and info is writable for the duration of the call.
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&mut info as *mut FILE_BASIC_INFO).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } == 0
+            {
+                return Err(format!("Could not read release file change time ({})", io::Error::last_os_error()));
+            }
+            i128::from(info.ChangeTime)
+        };
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())
+        };
+        #[cfg(not(any(unix, windows)))]
+        let changed = 0;
+        Ok(Self(stamp, changed))
     }
 }
 
 #[derive(Default)]
 struct Probe {
-    result: OnceLock<Result<Version, String>>,
+    result: OnceLock<Result<Version, ProbeError>>,
     wake: Mutex<Option<Wake>>,
 }
 
 impl Probe {
-    fn run(&self, stamp: &ProbeStamp, limit: Duration) {
+    fn run(&self, stamp: &ProbeStamp, expected: &Version, limit: Duration) {
         self.result.get_or_init(|| {
+            let proof_stamp = stamp.clone();
+            let expected_version = expected.clone();
+            hash_phase(HASH_LIMIT, move |until| verify_installed(&proof_stamp, &expected_version, until))?;
+            stamp.check()?;
             let version = lookup::read_own_version(&stamp.program, limit)?;
-            if ProbeStamp::read(&stamp.program)? != *stamp {
-                return Err("Switch's Claude Code changed during verification".into());
-            }
-            Ok(version)
+            stamp.check()?;
+            require_version(&Ok(version), expected)
         });
         let wake = self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(wake) = wake {
@@ -319,43 +467,55 @@ impl Probe {
     }
 }
 
+static PROBES: Mutex<std::collections::VecDeque<(ProbeStamp, Arc<Probe>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
 fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
-    static PROBES: Mutex<std::collections::VecDeque<(ProbeStamp, Arc<Probe>)>> =
-        Mutex::new(std::collections::VecDeque::new());
     let stamp = ProbeStamp::read(program)?;
     let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, probe)) = probes.iter().find(|(cached, _)| *cached == stamp) {
+    if let Some((_, probe)) = probes
+        .iter()
+        .find(|(cached, probe)| *cached == stamp && !matches!(probe.result.get(), Some(Err(ProbeError::HashTimeout))))
+    {
         return Ok((stamp, probe.clone(), false));
     }
+    // A timeout completes that attempt for its waiters. The next request gets a fresh probe.
     let probe = Arc::new(Probe::default());
     probes.retain(|(cached, _)| cached.program != program);
     if probes.len() >= 16 {
         probes.pop_front();
     }
-    probes.push_back((ProbeStamp { program: program.into(), ..stamp }, probe.clone()));
+    probes.push_back((stamp.clone(), probe.clone()));
     Ok((stamp, probe, true))
 }
 
-fn require_version(actual: &Result<Version, String>, expected: &Version) -> Result<Version, String> {
+fn require_version(actual: &Result<Version, ProbeError>, expected: &Version) -> Result<Version, ProbeError> {
     let actual = actual.as_ref().map_err(Clone::clone)?;
     if actual != expected {
-        return Err(format!("Switch's Claude Code reported {actual}, expected {expected}"));
+        return Err(format!("Switch's Claude Code reported {actual}, expected {expected}").into());
     }
     Ok(actual.clone())
 }
 
 /// Blocking probe for lookup and installation workers. A subsequent launch reuses its result.
-pub fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, String> {
+pub(super) fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, ProbeError> {
     let (stamp, probe, _) = probe_for(program)?;
-    probe.run(&stamp, limit);
+    probe.run(&stamp, expected, limit);
     require_version(probe.result.get().expect("completed probe"), expected)
 }
 
 #[cfg(all(test, windows))]
-pub(crate) fn hold_version_probe_for_test(program: &Path) -> impl FnOnce() + use<> {
+pub(crate) fn hold_version_probe_for_test(program: &Path, version: Version) -> impl FnOnce() + use<> {
     let (stamp, probe, new) = probe_for(program).unwrap();
     assert!(new);
-    move || probe.run(&stamp, lookup::VERSION_LIMIT)
+    move || probe.run(&stamp, &version, lookup::VERSION_LIMIT)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn hold_hash_timeout_for_test(program: &Path) -> impl FnOnce() + use<> {
+    let (_, probe, new) = probe_for(program).unwrap();
+    assert!(new);
+    move || probe.result.set(Err(ProbeError::HashTimeout)).unwrap()
 }
 
 pub fn platform() -> Option<&'static str> {
@@ -395,16 +555,13 @@ pub fn download(version: &Version, path: &Path, cancelled: &dyn Fn() -> bool) ->
         .build()
         .into();
     let base = format!("{RELEASES}/{version}");
-    let mut manifest =
-        agent.get(format!("{base}/manifest.json")).call().map_err(|e| format!("release manifest: {e}"))?;
+    let mut manifest = agent.get(format!("{base}/{MANIFEST}")).call().map_err(|e| format!("release manifest: {e}"))?;
     let body = manifest.body_mut().with_config().limit(MAX_MANIFEST as u64).read_to_vec().map_err(|e| e.to_string())?;
-    let mut signature = agent
-        .get(format!("{base}/manifest.json.sig"))
-        .call()
-        .map_err(|e| format!("release manifest signature: {e}"))?;
-    let signature = signature.body_mut().with_config().limit(4096).read_to_vec().map_err(|e| e.to_string())?;
-    super::signature::verify(&body, &signature)
-        .ok_or("the release manifest signature did not match Anthropic's pinned key")?;
+    let mut signature =
+        agent.get(format!("{base}/{SIGNATURE}")).call().map_err(|e| format!("release manifest signature: {e}"))?;
+    let signature =
+        signature.body_mut().with_config().limit(MAX_SIGNATURE as u64).read_to_vec().map_err(|e| e.to_string())?;
+    check_signature(&body, &signature)?;
     let (checksum, size) = manifest_asset(&body, version, platform)?;
     if cancelled() {
         return Err("the download was cancelled".into());
@@ -421,7 +578,106 @@ pub fn download(version: &Version, path: &Path, cancelled: &dyn Fn() -> bool) ->
         use std::os::unix::fs::PermissionsExt as _;
         file.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
-    file.sync_all().map_err(|e| e.to_string())
+    file.sync_all().map_err(|e| e.to_string())?;
+    save_proof(path, &body, &signature)
+}
+
+fn save_proof(program: &Path, manifest: &[u8], signature: &[u8]) -> Result<(), String> {
+    let dir = program.parent().ok_or("Switch's Claude Code has no release folder")?;
+    for (name, bytes) in [(MANIFEST, manifest), (SIGNATURE, signature)] {
+        let mut file = File::options().write(true).create_new(true).open(dir.join(name)).map_err(|e| e.to_string())?;
+        file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn check_signature(manifest: &[u8], signature: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    if signature == TEST_SIGNATURE {
+        return Ok(());
+    }
+    super::signature::verify(manifest, signature)
+        .ok_or_else(|| "the release manifest signature did not match Anthropic's pinned key".into())
+}
+
+fn read_proof(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    open_release_file(path)?.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err("the stored release metadata exceeds its size limit".into());
+    }
+    Ok(bytes)
+}
+
+/// A blocked filesystem read must not hold the lookup. The worker only reads files, and stops
+/// between chunks if a read returns after the deadline. Only the waiting caller can start Claude.
+fn hash_phase(
+    limit: Duration,
+    hash: impl FnOnce(Instant) -> Result<(), ProbeError> + Send + 'static,
+) -> Result<(), ProbeError> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (done, result) = sync_channel(1);
+    let until = Instant::now() + limit;
+    std::thread::Builder::new()
+        .name("claude-release-hash".into())
+        .spawn(move || {
+            let _ = done.send(hash(until));
+        })
+        .map_err(|e| format!("Claude Code hash verification could not start ({e})"))?;
+    match result.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(ProbeError::HashTimeout),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("Claude Code hash verification stopped unexpectedly".to_owned().into())
+        }
+    }
+}
+
+fn verify_installed(stamp: &ProbeStamp, version: &Version, until: Instant) -> Result<(), ProbeError> {
+    #[cfg(test)]
+    if TEST_HASH_TIMEOUT.lock().unwrap().take_if(|path| path == &stamp.program).is_some() {
+        return Err(ProbeError::HashTimeout);
+    }
+    let dir = stamp.program.parent().ok_or_else(|| "Switch's Claude Code has no release folder".to_owned())?;
+    let body = read_proof(&dir.join(MANIFEST), MAX_MANIFEST)?;
+    let signature = read_proof(&dir.join(SIGNATURE), MAX_SIGNATURE)?;
+    check_signature(&body, &signature)?;
+    let platform = platform().ok_or_else(|| UNSUPPORTED.to_owned())?;
+    let (checksum, size) = manifest_asset(&body, version, platform)?;
+    let mut executable = open_release_file(&stamp.program)?;
+    if FileStamp::read(&executable)? != stamp.binary {
+        return Err("Switch's Claude Code changed before verification".to_owned().into());
+    }
+    let expired = || Instant::now() >= until;
+    let result = verified_copy(&mut executable, &mut io::sink(), size, &checksum, &expired);
+    if expired() {
+        return Err(ProbeError::HashTimeout);
+    }
+    result.map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})").into())
+}
+
+#[cfg(test)]
+static TEST_HASH_TIMEOUT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn time_out_hash_once(program: PathBuf) {
+    assert!(TEST_HASH_TIMEOUT.lock().unwrap().replace(program).is_none());
+}
+
+#[cfg(test)]
+const TEST_SIGNATURE: &[u8] = b"synthetic release used only by tests";
+
+#[cfg(test)]
+pub(crate) fn record_for_test(program: &Path, version: &Version) -> Result<(), String> {
+    let bytes = fs::read(program).map_err(|e| e.to_string())?;
+    let checksum: String =
+        ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let platform = platform().ok_or(UNSUPPORTED)?;
+    let manifest = json!({
+        "version": version.to_string(),
+        "platforms": {platform: {"binary": super::install::PROGRAM, "checksum": checksum, "size": bytes.len()}},
+    });
+    save_proof(program, manifest.to_string().as_bytes(), TEST_SIGNATURE)
 }
 
 fn manifest_asset(body: &[u8], version: &Version, platform: &str) -> Result<(String, u64), String> {
@@ -509,23 +765,32 @@ pub fn in_use() -> Option<Own> {
 
 /// Some(Err) means the launch must stop. None leaves other programs to their usual resolver.
 pub fn program_for(program: &Path) -> Option<io::Result<PathBuf>> {
-    program_for_with_wake(program, None)
+    program_for_with_wake(program, None, None)
 }
 
 /// For command-line entry points and background workers.
 pub fn program_for_worker(program: &Path) -> Option<io::Result<PathBuf>> {
-    selected_program(program, None, true)
+    selected_program(program, None, true, None)
 }
 
-pub fn program_for_with_wake(program: &Path, wake: Option<Wake>) -> Option<io::Result<PathBuf>> {
-    selected_program(program, wake, false)
+pub fn program_for_with_wake(
+    program: &Path,
+    wake: Option<Wake>,
+    batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<io::Result<PathBuf>> {
+    selected_program(program, wake, false, batch_timeouts)
 }
 
-fn selected_program(program: &Path, wake: Option<Wake>, wait: bool) -> Option<io::Result<PathBuf>> {
+fn selected_program(
+    program: &Path,
+    wake: Option<Wake>,
+    wait: bool,
+    batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<io::Result<PathBuf>> {
     let (own, enabled) = selection()?;
     (enabled && crate::term::is_claude_program(program) || owns_path(&own, program)).then(|| {
         platform().ok_or_else(|| io::Error::other(UNSUPPORTED))?;
-        own.launch_program(wake, wait)
+        own.launch_program(wake, wait, batch_timeouts)
     })
 }
 
@@ -540,13 +805,47 @@ pub fn is_own(program: &Path) -> bool {
     selection().is_some_and(|(own, _)| owns_path(&own, program))
 }
 
-pub fn headless(program: &Path) -> claude_switch_core::naming::Program<'_> {
-    claude_switch_core::naming::Program { path: program, env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] } }
+/// The last check before executing a private path. Hashing belongs to the probe worker. If the
+/// executable or proof changed since then, the caller must resolve it again before launching.
+pub(crate) fn guard_spawn(program: &Path) -> io::Result<()> {
+    if !is_own(program) {
+        return Ok(());
+    }
+    let hint = |why| io::Error::other(format!("{why}. {REINSTALL}"));
+    let stamp = ProbeStamp::read(program).map_err(hint)?;
+    let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+    match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(ProbeError::HashTimeout)) => Err(VerificationTimeout::error(program)),
+        Some(Err(ProbeError::Failed(why))) => Err(hint(why.clone())),
+        None => Err(hint("Switch's Claude Code has not been verified for this launch".into())),
+    }
+}
+
+pub fn headless(program: &Path) -> Result<claude_switch_core::naming::Program<'_>, String> {
+    guard_spawn(program).map_err(|e| e.to_string())?;
+    Ok(claude_switch_core::naming::Program {
+        path: program,
+        env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] },
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_hash_returns_a_repairable_failure_with_its_own_deadline() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let error = hash_phase(Duration::from_millis(10), move |_| {
+            let _ = blocked.recv();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, ProbeError::HashTimeout);
+        drop(release);
+        assert_eq!(hash_phase(Duration::from_secs(5), |_| Ok(())), Ok(()));
+    }
 
     #[test]
     fn verifies_the_manifest_size_and_digest_before_the_binary_can_run() {

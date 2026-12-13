@@ -685,7 +685,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             if let Some(&mode) = crate::winfile::RestoreTabs::ALL.get(i) {
                 st.win_file.restore_tabs = mode;
                 if mode == crate::winfile::RestoreTabs::Never {
-                    st.dismiss_tab_restore();
+                    st.clear_tab_restore();
                 }
                 st.save_window();
             }

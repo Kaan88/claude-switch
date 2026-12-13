@@ -160,7 +160,7 @@ pub(crate) fn spawn_now(spawn: &Spawn, suggestions: bool) -> Spawn {
 
 pub(crate) fn resolve_spawn(mut spawn: Spawn, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Spawn> {
     use crate::cc_update::own;
-    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake))) {
+    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake)), None) {
         spawn.program = program?;
         let (name, value) = own::NO_SELF_UPDATE;
         spawn.env.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
@@ -180,7 +180,7 @@ pub struct Waiting {
     /// again.
     pub asked: bool,
     /// A private executable's version probe is running off the window thread.
-    checking: bool,
+    checking: Option<crate::cc_update::own::VerificationPending>,
 }
 
 /// After a reset: the new session's transcript must name the old one in `derived-from`.
@@ -325,7 +325,7 @@ impl StreamTab {
             exit_seen: None,
             leaving: None,
             next_check: None,
-            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, checking: false })),
+            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, checking: None })),
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
@@ -984,15 +984,15 @@ impl AppState {
                 self.show_closed_request(id);
                 true
             }
-            Err(e) if crate::cc_update::own::verification_pending(&e).is_some() => {
-                if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
-                    waiting.checking = true;
-                }
-                false
-            }
             Err(e) => {
-                self.set_waiting_asked(id, Some(START_FAILED));
-                self.warn("Claude Code could not be started", e.to_string());
+                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                    if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
+                        waiting.checking = Some(probe);
+                    }
+                } else {
+                    self.set_waiting_asked(id, Some(START_FAILED));
+                    self.warn("Claude Code could not be started", e.to_string());
+                }
                 false
             }
         }
@@ -1002,7 +1002,7 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
             waiting.asked = true;
-            waiting.checking = false;
+            waiting.checking = None;
         }
         if let (Some(notice), Some(pane)) = (notice, tab.pane.as_mut()) {
             pane.chat.stream_notice(notice);
@@ -1025,6 +1025,7 @@ impl AppState {
             return Ok(fake);
         }
         let spawn = resolve_spawn(spawn, self.stream_wake())?;
+        crate::cc_update::own::guard_spawn(&spawn.program)?;
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
         Ok(Arc::new(child))
     }
@@ -1060,10 +1061,19 @@ impl AppState {
             .tabs
             .list
             .iter()
-            .filter_map(|tab| tab.stream.as_ref()?.waiting.as_ref()?.checking.then_some(tab.id))
+            .filter_map(|tab| {
+                let probe = tab.stream.as_ref()?.waiting.as_ref()?.checking.as_ref()?;
+                probe.finished().then(|| (tab.id, probe.timeout()))
+            })
             .collect();
-        for id in checking {
-            redraw |= self.start_stream_tab(id, now);
+        for (id, timeout) in checking {
+            if let Some(why) = timeout {
+                self.set_waiting_asked(id, Some(START_FAILED));
+                self.warn("Claude Code could not be started", why.into());
+                redraw = true;
+            } else {
+                redraw |= self.start_stream_tab(id, now);
+            }
         }
         if let Some(id) = active
             && self
@@ -1071,7 +1081,7 @@ impl AppState {
                 .get(id)
                 .and_then(|t| t.stream.as_ref())
                 .and_then(|st| st.waiting.as_ref())
-                .is_some_and(|w| !w.asked && !w.checking)
+                .is_some_and(|w| !w.asked && w.checking.is_none())
         {
             redraw |= self.start_stream_tab(id, now) | self.dialog.is_some();
         }

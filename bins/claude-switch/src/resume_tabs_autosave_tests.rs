@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::super::{Entry, READ_FAILS, decode, saved_id};
 use super::*;
 use crate::source::Source;
@@ -175,23 +177,32 @@ fn restoring_a_fresh_row_launches_a_pty_and_delivers_its_draft_to_the_new_pane()
     assert_eq!(chat.draft(), Some(draft));
 }
 
+#[cfg(windows)]
+fn private_restore_fixture(name: &str) -> (Fixture, std::path::PathBuf, mdshared_app::update::Version) {
+    use crate::cc_update::own;
+    let mut fixture = fixture(name);
+    fixture.app = AppState::new(app_source(&fixture.file), None, Default::default());
+    let own = own::Own::at(fixture.app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    let version = "2.1.340".parse().unwrap();
+    own::record_for_test(&program, &version).unwrap();
+    own.publish(&Default::default(), false, stage, &version).unwrap();
+    fixture.app.config.updates.claude_code = false;
+    fixture.app.config.updates.own_copy = true;
+    fixture.app.cc_follow_own();
+    (fixture, program, version)
+}
+
 #[test]
 #[cfg(windows)]
 fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
     use crate::cc_update::own;
 
-    let Fixture { _scratch: _keep, file, .. } = fixture("cs-restore-version-probe");
-    let mut app = AppState::new(app_source(&file), None, Default::default());
-    let own = own::Own::at(app.source.roots().unwrap());
-    let stage = own.stage().unwrap();
-    let program = own::Own::staged_program(&stage);
-    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
-    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
-    let finish = own::hold_version_probe_for_test(&program);
-    app.config.updates.claude_code = false;
-    app.config.updates.own_copy = true;
-    app.cc_follow_own();
-
+    let (Fixture { _scratch: _keep, mut app, file }, program, version) =
+        private_restore_fixture("cs-restore-version-probe");
+    let finish = own::hold_version_probe_for_test(&program, version);
     let draft = crate::view::chat::Draft { text: "keep this draft".into(), ..Default::default() };
     let fresh = Entry {
         id: String::new(),
@@ -201,17 +212,17 @@ fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
         chat: Some(true),
         ..row(A)
     };
-    std::fs::write(&file, encode([fresh])).unwrap();
+    std::fs::write(&file, encode([fresh.clone()])).unwrap();
     app.load_tab_restore();
     app.scanned = true;
     crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
     app.begin_tab_restore(Instant::now());
     assert!(app.restore.started && app.restore.pause.is_some());
-    assert_eq!(app.restore.pending.len(), 1);
+    assert_eq!(app.rows_to_save(vec![]), std::slice::from_ref(&fresh));
     assert!(app.restore.failures.is_empty());
     assert!(app.tabs.shown().is_none());
     assert!(!app.drain_stream_tabs(Instant::now()));
-    assert_eq!(app.restore.pending.len(), 1);
+    assert_eq!(app.rows_to_save(vec![]), std::slice::from_ref(&fresh));
 
     app.dialog = Some(crate::dialogs::Dialog::About);
     std::thread::spawn(finish).join().unwrap();
@@ -222,6 +233,77 @@ fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
     let tab = app.tabs.shown().unwrap();
     assert!(tab.term.pty.is_some());
     assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    own::follow(None, false);
+}
+
+#[cfg(windows)]
+fn fresh_terminal(file: &std::path::Path, draft: &str) -> Entry {
+    Entry {
+        id: String::new(),
+        cwd: file.parent().unwrap().to_owned(),
+        draft: Some(crate::view::chat::Draft { text: draft.into(), ..Default::default() }),
+        engine: Some(crate::stream_tab::SavedEngine::Terminal),
+        ..row(A)
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_reread_during_verification_only_defers_the_timed_out_row() {
+    use crate::cc_update::own;
+
+    let (Fixture { _scratch: _keep, mut app, file }, program, _) = private_restore_fixture("cs-reread-hash");
+    let time_out = own::hold_hash_timeout_for_test(&program);
+    let fresh = fresh_terminal(&file, "keep the paused tab's draft");
+    app.restore.pending.push_back(fresh.clone());
+    app.scanned = true;
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pause.is_some());
+
+    let opencode = Entry::opencode(file.parent().unwrap().to_owned(), false);
+    std::fs::write(&file, encode([opencode.clone(), fresh.clone()])).unwrap();
+    app.restore.load_snapshot_retrying(&file).unwrap();
+    app.offer_loaded();
+    assert_eq!(app.restore.pending.front(), Some(&opencode));
+    assert_eq!(app.rows_to_save(vec![]), [fresh.clone(), opencode.clone()]);
+
+    app.source = Source::Demo;
+    time_out();
+    assert!(app.continue_paused_restore(Instant::now()));
+    let reopened: Vec<_> = app.tabs.list.iter().filter_map(|tab| tab.opencode.as_deref()).collect();
+    assert_eq!(reopened, [opencode.cwd.as_path()]);
+    assert_eq!(app.restore.kept, [fresh]);
+    own::follow(None, false);
+}
+
+#[test]
+#[cfg(windows)]
+fn terminal_restore_shares_one_hash_timeout_and_rechecks_on_the_next_retry() {
+    use crate::cc_update::own;
+
+    let (Fixture { _scratch: _keep, mut app, file }, program, version) = private_restore_fixture("cs-batch-hash");
+    let time_out = own::hold_hash_timeout_for_test(&program);
+    let first = fresh_terminal(&file, "first draft");
+    let second = fresh_terminal(&file, "second draft");
+    app.restore.pending = [first.clone(), second.clone()].into();
+    app.scanned = true;
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pause.is_some());
+
+    time_out();
+    assert!(app.continue_paused_restore(Instant::now()));
+    assert!(!app.restore.started && app.restore.pause.is_none(), "the batch waits on no second hash");
+    assert_eq!(app.restore.kept, [first, second]);
+    assert!(app.tabs.list.is_empty());
+
+    // A fresh probe can reserve the same executable, and the explicit retry waits for it.
+    let finish = own::hold_version_probe_for_test(&program, version);
+    app.begin_tab_restore(Instant::now());
+    assert!(app.restore.pause.is_some());
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    finish();
+    assert!(app.continue_paused_restore(Instant::now()));
+    assert!(app.tabs.list.iter().any(|tab| tab.term.pty.is_some()));
     own::follow(None, false);
 }
 
@@ -1373,6 +1455,80 @@ fn an_update_restart_saves_the_draft_and_layout_even_with_normal_reopen_off() {
 }
 
 #[test]
+fn an_update_reopen_failure_survives_when_ordinary_reopen_is_off() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-update-retry-never");
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    app.restore.after_update = true;
+    app.restore.pending = [row(A)].into();
+    app.scanned = true;
+    app.begin_tab_restore(Instant::now());
+    assert!(!app.restore.after_update);
+    assert_eq!(app.restore.retry_count(), 1);
+    assert!(app.autosave_tabs().unwrap());
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [A]);
+
+    let mut next = AppState::new(Source::Demo, None, app.win_file.clone());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    next.scanned = true;
+    assert!(next.restore.pending.is_empty(), "only manual retry is offered");
+    assert_eq!(next.restore.retry_count(), 1);
+    next.dismiss_tab_restore();
+    assert!(saved(&file).is_empty(), "explicit dismissal retires the failed row");
+}
+
+#[test]
+fn dismissing_an_update_recovery_batch_preserves_the_next_batch_and_its_draft() {
+    use super::super::offer::{OFFER_CAP, UPDATE_RETRY};
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-dismiss-update-batch");
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    let draft = crate::view::chat::Draft { text: "not in the first batch".into(), ..Default::default() };
+    let entries = || {
+        (0..=OFFER_CAP)
+            .map(|n| Entry {
+                offered: UPDATE_RETRY,
+                draft: (n == OFFER_CAP).then(|| draft.clone()),
+                ..row(&format!("{n:08x}-0000-0000-0000-000000000000"))
+            })
+            .collect::<VecDeque<_>>()
+    };
+    for already_saved in [false, true] {
+        if already_saved {
+            app.restore.deferred = entries();
+        } else {
+            app.restore.kept = entries().into();
+        }
+        assert_eq!(app.restore.retry_count(), OFFER_CAP);
+        app.dismiss_tab_restore();
+        assert_eq!(app.restore.retry_count(), 1);
+        assert_eq!(decode(&std::fs::read_to_string(&file).unwrap()), [entries().pop_back().unwrap()]);
+        app.clear_tab_restore();
+        assert!(saved(&file).is_empty());
+    }
+}
+
+#[test]
+fn an_interrupted_update_reopen_keeps_the_checkpoint_when_ordinary_reopen_is_off() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-interrupted-update-reopen");
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    app.restore.after_update = true;
+    app.scanned = true;
+    let draft = crate::view::chat::Draft { text: "keep the checkpoint draft".into(), ..Default::default() };
+    app.restore.pending = [Entry { draft: Some(draft.clone()), ..row(A) }, row(B)].into();
+    assert!(app.restore_tabs_if_always(Instant::now()));
+
+    // Start again from the pre-launch checkpoint, before any post-restore save.
+    let mut next = AppState::new(Source::Demo, None, app.win_file.clone());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert!(next.restore.pending.is_empty());
+    assert_eq!(next.restore.retry_count(), 2);
+    assert_eq!(next.restore.deferred[0].draft.as_ref(), Some(&draft));
+    assert_eq!(next.restore.deferred[1].id, B);
+}
+
+#[test]
 fn a_failed_reopen_never_drops_a_draft_silently() {
     let draft =
         |text: &str| crate::view::chat::Draft { text: text.into(), files: vec![], shell: false, unsent: vec![] };
@@ -1381,15 +1537,19 @@ fn a_failed_reopen_never_drops_a_draft_silently() {
     app.apply_scan(crate::demo::scan(&app.config));
     let gone = Entry { draft: Some(draft("typed, not sent")), active: true, ..row(A) };
     let plain = Entry { cwd: std::env::temp_dir(), ..row(B) };
-    app.restore.pending = [gone.clone(), plain].into();
+    app.restore.pending = [gone.clone(), plain.clone()].into();
     app.begin_tab_restore(Instant::now());
-    assert_eq!(app.restore.kept.len(), 1, "a row without a draft is not kept");
+    assert_eq!(app.restore.kept.len(), 2);
     let kept = &app.restore.kept[0];
     assert!(kept.fresh() && kept.draft == Some(draft("typed, not sent")) && kept.account == "main");
     let rows = app.rows_to_save(Vec::new());
-    assert_eq!(rows, std::slice::from_ref(kept), "saved beside the open tabs");
+    assert_eq!(rows[0], *kept);
+    let plain = Entry { offered: super::super::offer::MANUAL, ..plain };
+    assert_eq!(rows[1], plain, "the row without a draft is also saved for retry");
     let text = super::super::encode(rows);
     assert!(text.contains(r#""kind":"new""#) && text.contains("typed, not sent"), "{text}");
+    assert!(decode(&text).contains(&plain));
+    assert_eq!(app.restore.retry_count(), 2);
     // Dismissing the offer is what lets it go.
     app.dismiss_tab_restore();
     assert!(app.rows_to_save(Vec::new()).is_empty());

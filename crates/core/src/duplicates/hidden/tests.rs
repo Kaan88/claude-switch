@@ -40,8 +40,46 @@ impl Fixture {
     }
 
     fn hide(&self) -> Record {
-        hide(&self.roots, &self.config, &self.found, self.now, || Ok(())).unwrap()
+        #[cfg(windows)]
+        return hide(&self.roots, &self.config, &self.found, self.now, || Ok(())).unwrap();
+        #[cfg(unix)]
+        {
+            // A record left by an older Switch, so Restore remains covered on Unix.
+            let path = &self.found.key.file;
+            let project = path.parent().unwrap().to_owned();
+            let original = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let record = Record {
+                project,
+                hidden: format!("{original}{SUFFIX}"),
+                original,
+                bytes: self.found.digest.bytes,
+                sha256: self.found.digest.sha256,
+                holder: HOLDER.into(),
+                hidden_at_ms: self.now,
+                identity: Some(rename::identity(&fs::File::open(path).unwrap()).unwrap()),
+            };
+            update_records(&self.roots, |records| {
+                records.push(record.clone());
+                Ok(())
+            })
+            .unwrap();
+            fs::rename(path, record.project.join(&record.hidden)).unwrap();
+            record
+        }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn hide_refuses_while_the_original_name_can_still_be_changed() {
+    use std::io::Write as _;
+    let f = Fixture::new();
+    let mut writer = fs::OpenOptions::new().append(true).open(&f.found.key.file).unwrap();
+    let refusal = hide(&f.roots, &f.config, &f.found, f.now, || panic!("Hide must not start")).unwrap_err();
+    assert!(refusal.to_string().contains("cannot prevent changes"));
+    writer.write_all(b"new bytes").unwrap();
+    assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), format!("{BODY}new bytes"));
+    assert!(!index_path(&f.roots).exists());
 }
 
 #[test]
@@ -63,6 +101,7 @@ fn hides_and_restores_exact_bytes_without_moving_the_session_folder() {
     assert!(list(&f.roots, &f.config).unwrap().is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn hide_preserves_changed_bytes_and_the_recovery_record() {
     let f = Fixture::new();
@@ -70,31 +109,13 @@ fn hide_preserves_changed_bytes_and_the_recovery_record() {
         hide_impl(&f.roots, &f.config, &f.found, f.now, || Ok(()), |hidden| put(hidden, "new bytes")).unwrap_err();
     let rows = list(&f.roots, &f.config).unwrap();
     assert_eq!(rows.len(), 1);
-    #[cfg(windows)]
-    {
-        assert!(err.to_string().contains("was put back"), "{err}");
-        assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), "new bytes");
-        assert!(rows[0].can_forget);
-        assert_eq!(
-            rows[0].blocked.as_deref().unwrap(),
-            format!("A file exists at {}; its identity has not been verified", f.found.key.file.display())
-        );
-    }
-    #[cfg(unix)]
-    {
-        let original = &f.found.key.file;
-        let record = &rows[0].record;
-        let hidden = record.project.join(&record.hidden);
-        let message = err.to_string();
-        assert!(
-            message.contains(&hidden.display().to_string()) && message.contains(&original.display().to_string()),
-            "{err}"
-        );
-        assert!(!original.exists());
-        assert_eq!(fs::read_to_string(hidden).unwrap(), "new bytes");
-        assert!(!rows[0].can_forget);
-        assert!(rows[0].blocked.is_none());
-    }
+    assert!(err.to_string().contains("was put back"), "{err}");
+    assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), "new bytes");
+    assert!(rows[0].can_forget);
+    assert_eq!(
+        rows[0].blocked.as_deref().unwrap(),
+        format!("A file exists at {}; its identity has not been verified", f.found.key.file.display())
+    );
 }
 
 #[cfg(windows)]
@@ -133,6 +154,7 @@ fn refresh_shares_the_visible_file_and_rejects_a_digest_when_size_or_time_change
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn hide_leaves_both_names_alone_when_the_hidden_file_is_replaced_or_missing() {
     for replace in [true, false] {
@@ -239,8 +261,11 @@ fn interrupted_hide_requires_explicit_forget_and_leaves_the_transcript_alone() {
     assert_eq!(message, format!("A file exists at {}; its identity has not been verified", f.found.key.file.display()));
     assert_eq!(fs::read(index_path(&f.roots)).unwrap(), index_before);
 
-    let err = hide(&f.roots, &f.config, &f.found, f.now, || Ok(())).unwrap_err();
-    assert!(err.to_string().contains("Open Hidden duplicates"));
+    #[cfg(windows)]
+    {
+        let err = hide(&f.roots, &f.config, &f.found, f.now, || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("Open Hidden duplicates"));
+    }
     {
         let _operation = operation_lock(&f.roots).unwrap();
         assert!(list(&f.roots, &f.config).unwrap()[0].can_forget);

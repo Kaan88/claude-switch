@@ -691,7 +691,7 @@ impl AppState {
                 verify()?;
                 let program = crate::run::native_program(std::path::Path::new("claude")).map_err(|e| e.to_string())?;
                 let mut suggestions = naming::suggest(
-                    crate::cc_update::own::headless(&program),
+                    crate::cc_update::own::headless(&program)?,
                     &account,
                     &excerpts,
                     topics.as_deref(),

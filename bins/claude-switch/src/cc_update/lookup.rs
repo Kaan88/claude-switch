@@ -82,6 +82,8 @@ pub struct Answer {
     pub looked_up: bool,
     /// The installed version, or why it could not be read.
     pub installed: Result<Version, String>,
+    /// The private-copy check did not complete. The next launch may verify the same file again.
+    pub hash_timed_out: bool,
     /// The program the version was read from, and the one an install goes to: the one first on
     /// the PATH, or the native one when none is on the PATH.
     pub program: Option<PathBuf>,
@@ -128,7 +130,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         let reading = match (&known_version, program.clone()) {
             (None, Some(program)) => Some(scope.spawn(move || match &ask.own_version {
                 Some(expected) => super::own::verify_version(&program, expected, ask.version_limit),
-                None => read_version(&program, ask.version_limit),
+                None => read_version(&program, ask.version_limit).map_err(Into::into),
             })),
             _ => None,
         };
@@ -140,9 +142,11 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         listed();
         let installed = match (known_version, reading) {
             (Some(v), _) => Ok(v),
-            (None, Some(handle)) => handle.join().unwrap_or_else(|_| Err("reading it failed".into())),
-            (None, None) => Err(NOT_FOUND.into()),
+            (None, Some(handle)) => handle.join().unwrap_or_else(|_| Err("reading it failed".to_owned().into())),
+            (None, None) => Err(NOT_FOUND.to_owned().into()),
         };
+        let hash_timed_out = matches!(installed, Err(super::own::ProbeError::HashTimeout));
+        let installed = installed.map_err(|e| e.to_string());
         // Missing: none on the PATH, none in ~/.local/bin, but the native install's versions
         // folder is there. The offer must come from a list read now: a version may have been
         // withdrawn.
@@ -208,7 +212,9 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         if let (Ok(v), Some(stamp)) = (&installed, &stamp) {
             next.installed = Some((v.clone(), stamp.clone()));
         }
-        next.unreadable = if installed.is_err() { stamp_text } else { None };
+        if !hash_timed_out {
+            next.unreadable = if installed.is_err() { stamp_text } else { None };
+        }
         let shown = not_native.as_ref().map(|p| p.display().to_string());
         let tell_not_native = shown.is_some() && remembered.not_native != shown;
         next.not_native = shown;
@@ -235,6 +241,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             passed,
             looked_up,
             installed,
+            hash_timed_out,
             program,
             stamp,
             known,
@@ -357,6 +364,7 @@ fn version_command(command: &mut Command, limit: Duration) -> Result<Version, St
     command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     no_window(command);
     let mut child = spawn_written(command).map_err(|e| format!("claude --version could not start ({e})"))?;
+    let until = Instant::now() + limit;
     // Read on a thread of its own, its lines handed over as they come: after the program has
     // ended, the pipe may stay open for as long as another process holds its other end (one
     // started at the same moment elsewhere in Switch can inherit it), so it is not read to its end.
@@ -371,7 +379,6 @@ fn version_command(command: &mut Command, limit: Duration) -> Result<Version, St
             }
         });
     }
-    let until = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,

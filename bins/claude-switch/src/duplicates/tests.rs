@@ -3,7 +3,9 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::readme_shots::{self, Size};
 use crate::winfile::WindowFile;
-use claude_switch_core::{Account, Roots, Session};
+#[cfg(windows)]
+use claude_switch_core::Account;
+use claude_switch_core::{Roots, Session};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -184,6 +186,7 @@ const HANDOVER: &str = "cccccccc-0000-4000-8000-000000000003";
 
 struct Fixture {
     root: PathBuf,
+    #[cfg(windows)]
     roots: Roots,
     st: AppState,
     long: PathBuf,
@@ -222,7 +225,14 @@ fn fixture(tag: &str) -> Fixture {
     st.sessions = vec![make_session(&st, LONG, &long), make_session(&st, COPY, &copy)];
     st.by_id = st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
     st.rebuild_view();
-    Fixture { root, roots, st, long, copy }
+    Fixture {
+        root,
+        #[cfg(windows)]
+        roots,
+        st,
+        long,
+        copy,
+    }
 }
 
 fn live_term() -> Term {
@@ -232,6 +242,7 @@ fn live_term() -> Term {
     t
 }
 
+#[cfg(windows)]
 #[test]
 fn hiding_runs_in_the_background_and_restore_works_from_the_hidden_list() {
     let mut f = fixture("cs-dup-bg");
@@ -268,6 +279,7 @@ fn hiding_runs_in_the_background_and_restore_works_from_the_hidden_list() {
     assert!(hidden::list(&f.roots, &f.st.config).unwrap().is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn interrupted_record_can_be_forgotten_from_the_hidden_list() {
     let mut f = fixture("cs-dup-forget");
@@ -295,6 +307,77 @@ fn interrupted_record_can_be_forgotten_from_the_hidden_list() {
     assert!(!hidden.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_duplicates_are_listed_but_hide_cannot_be_selected() {
+    let mut f = fixture("cs-dup-unix-report");
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let row = &d.rows.as_ref().unwrap()[0];
+    assert_eq!(row.id, COPY);
+    assert_eq!(row.block, hidden::hide_unavailable());
+    let key = row.key.clone();
+    d.toggle_key(&key);
+    d.click(&mut f.st, Instant::now(), OK);
+    assert!(!f.st.duplicates.changing() && f.copy.is_file());
+}
+
+#[test]
+fn restore_and_forget_collect_the_result_before_running_clears() {
+    let mut st = demo();
+    for action in [HiddenAction::Restore, HiddenAction::Forget] {
+        let (woken_tx, woken_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let job = Job::start(
+            move || {
+                let _ = woken_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            },
+            |_, _| (Ok(()), Ok(Vec::new())),
+        )
+        .unwrap();
+        st.duplicates.editing_hidden = Some((action, job));
+        woken_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(st.duplicates.editing_hidden.as_ref().unwrap().1.running());
+        assert!(st.take_duplicates_jobs(Instant::now()));
+        assert!(!st.duplicates.changing());
+        release_tx.send(()).unwrap();
+    }
+}
+
+#[test]
+fn scan_and_hide_collect_both_reports_from_their_wake() {
+    let mut st = demo();
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let scan_wake = woke.clone();
+    let scan = Job::start(
+        move || {
+            let _ = scan_wake.send(());
+        },
+        |_, _| (vec![], Err("index unavailable".into())),
+    )
+    .unwrap();
+    let hide = Job::start(
+        move || {
+            let _ = woke.send(());
+        },
+        |_, _| HideReport { outcomes: vec![HideOutcome::Kept { title: "copy".into(), why: "changed on disk".into() }] },
+    )
+    .unwrap();
+    st.duplicates.scan = Some((st.duplicates.generation, scan));
+    st.duplicates.deleting = Some(hide);
+    for _ in 0..2 {
+        wakes.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+    assert!(st.take_duplicates_jobs(Instant::now()));
+    assert!(st.duplicates.scan.is_none());
+    assert!(!st.duplicates.changing());
+    assert_eq!(st.duplicates.hidden.as_ref().unwrap().as_ref().unwrap_err(), "index unavailable");
+    assert!(st.info.unwrap().message().contains("changed on disk"));
+}
+
 #[test]
 fn holder_conflicts_use_scan_paths_even_when_window_paths_are_unreachable() {
     let mut st = demo();
@@ -311,6 +394,7 @@ fn holder_conflicts_use_scan_paths_even_when_window_paths_are_unreachable() {
     assert_eq!(conflicting_holder_keys(rows, &ticked), vec![b]);
 }
 
+#[cfg(windows)]
 #[test]
 fn hide_worker_rechecks_paths_from_the_scan() {
     let mut f = fixture("cs-dup-path-changed");
@@ -331,6 +415,7 @@ fn hide_worker_rechecks_paths_from_the_scan() {
 
 /// Finding 1: a same-size edit with the old mtime restored and a holder rewritten in place (even
 /// larger) are both caught by the pre-recycle content digest verification.
+#[cfg(windows)]
 #[test]
 fn a_same_size_edit_with_old_mtime_or_rewritten_holder_is_kept_at_delete() {
     // 1. Same-size edit with restored mtime on the candidate.
@@ -379,6 +464,7 @@ fn a_same_size_edit_with_old_mtime_or_rewritten_holder_is_kept_at_delete() {
 }
 
 /// Finding 2: if a unique file appears in the candidate's sibling folder before Delete, keep it.
+#[cfg(windows)]
 #[test]
 fn a_copy_with_a_non_empty_sibling_folder_is_kept_at_delete() {
     let mut f = fixture("cs-dup-sibling");
@@ -401,6 +487,7 @@ fn a_copy_with_a_non_empty_sibling_folder_is_kept_at_delete() {
 
 /// Findings 1 & 3: a second account holding a file with the same id makes the id ambiguous (kept),
 /// and a refresh swapping a row to another account's file never deletes that other account's file.
+#[cfg(windows)]
 #[test]
 fn a_refresh_pointing_at_another_accounts_file_or_same_id_in_two_accounts_never_deletes_it() {
     let mut f = fixture("cs-dup-account");
@@ -486,6 +573,7 @@ fn a_handed_over_row_is_report_only_never_tickable_and_never_recycled() {
 /// A copy (COPY -> LONG) and its holder (LONG -> HANDOVER, both as Copy rows) cannot both be
 /// recycled in the same batch: the holder is unticked with a clear reason and nothing deletes
 /// until the user reviews and presses Delete again.
+#[cfg(windows)]
 #[test]
 fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     let mut f = fixture("cs-dup-holder-batch");
@@ -627,21 +715,24 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
         "opening a live tab drops the row when running state updates"
     );
 
-    // 4. Even if Delete is clicked after a live tab opens without syncing, Delete refuses it.
     f.st.tabs.close(live_id);
-    f.st.dialog = None;
-    f.st.ask_duplicates();
-    finish_jobs(&mut f.st);
-    let mut d = dialog(&mut f.st);
-    let key = d.rows.as_ref().unwrap()[0].key.clone();
-    d.toggle_key(&key);
-    f.st.tabs.open(
-        NewTab { label: "race".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
-        live_term(),
-    );
-    d.click(&mut f.st, Instant::now(), OK);
-    finish_jobs(&mut f.st);
-    assert!(f.copy.is_file(), "live tab must be refused at Delete");
-    let info = f.st.info.as_ref().expect("warning notice");
-    assert!(info.message().contains("running tab"), "{}", info.message());
+    #[cfg(windows)]
+    {
+        // A live tab can also open just before Hide without syncing the review first.
+        f.st.dialog = None;
+        f.st.ask_duplicates();
+        finish_jobs(&mut f.st);
+        let mut d = dialog(&mut f.st);
+        let key = d.rows.as_ref().unwrap()[0].key.clone();
+        d.toggle_key(&key);
+        f.st.tabs.open(
+            NewTab { label: "race".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
+            live_term(),
+        );
+        d.click(&mut f.st, Instant::now(), OK);
+        finish_jobs(&mut f.st);
+        assert!(f.copy.is_file(), "live tab must be refused at Hide");
+        let info = f.st.info.as_ref().expect("warning notice");
+        assert!(info.message().contains("running tab"), "{}", info.message());
+    }
 }
