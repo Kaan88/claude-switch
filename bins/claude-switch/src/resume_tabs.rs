@@ -825,8 +825,13 @@ impl AppState {
             return Err(Refusal::Invalid("The session's owner changed. Open the session again to confirm.".into()));
         }
         let live = self.resume_login_uuid(&approved.account)?;
-        if live == LiveUuid::TooLarge
-            || live != approved.login
+        if live == LiveUuid::TooLarge || approved.login == LiveUuid::TooLarge {
+            return Err(Refusal::Invalid(format!(
+                "Could not verify the approved login for {}. Refresh and try again.",
+                self.account_name(&approved.account)
+            )));
+        }
+        if live != approved.login
             || approved
                 .owner
                 .as_ref()

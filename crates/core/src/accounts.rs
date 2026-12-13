@@ -28,7 +28,8 @@ pub fn claude_json(roots: &Roots, account: &Account) -> PathBuf {
 /// trust record. `-p` skips the trust dialog and runs a folder's project hooks and MCP servers
 /// (docs/JSON-MODE.md, Stage 0), so a stream tab starts only in a trusted folder.
 pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path) -> Option<bool> {
-    let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
+    let bytes = crate::read_bounded(&claude_json(roots, account), CLAUDE_JSON_LIMIT).ok()?;
+    let json = crate::settings_sync::parse_object(&bytes)?;
     let projects = json.get("projects")?.as_object()?;
     let key = crate::config::path_key;
     let trusted: Vec<String> = projects
@@ -467,6 +468,26 @@ mod tests {
         assert_eq!(at(r"C:\Work"), Some(false));
         // Another spelling's case is the same folder on Windows and macOS, another one on Linux.
         assert_eq!(at(r"C:\work\repo"), Some(!cfg!(target_os = "linux")));
+    }
+
+    #[test]
+    fn folder_trust_asks_when_the_profile_is_too_large_for_the_window() {
+        use std::io::Read as _;
+        let t = TempDir::new("acc-trust-limit");
+        let roots = t.roots();
+        let main = crate::config::load(&roots).accounts.remove(0);
+        let folder = roots.home.join("project");
+        let path = claude_json(&roots, &main);
+        put(
+            &path,
+            &serde_json::json!({"projects": {folder.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
+        );
+        assert_eq!(folder_trusted(&roots, &main, &folder), Some(true));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // Trailing JSON whitespace leaves the trust entry valid.
+        std::io::copy(&mut std::io::repeat(b' ').take(CLAUDE_JSON_LIMIT as u64), &mut file).unwrap();
+        drop(file);
+        assert_eq!(folder_trusted(&roots, &main, &folder), None);
     }
 
     #[test]
