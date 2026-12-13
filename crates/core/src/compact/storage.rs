@@ -513,6 +513,51 @@ pub fn unopened_left(roots: &Roots) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(found)
 }
 
+/// What the note's delivery marker tells Housekeeping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoverMarker {
+    Unopened,
+    Absent,
+    Unreadable,
+}
+
+/// A saved handover note in the read-only Housekeeping inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoverNote {
+    pub path: PathBuf,
+    pub size: u64,
+    pub marker: HandoverMarker,
+}
+
+/// Finds saved handover notes independently of transcript discovery. An absent marker can
+/// suggest delivery, but the CLI also saves unmarked notes before attempting delivery.
+pub fn stored_notes(roots: &Roots) -> io::Result<Vec<HandoverNote>> {
+    let dir = match directory(roots, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if kept_id(roots, &path).is_none() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || reparse(&meta) {
+            continue;
+        }
+        let marker = match fs::symlink_metadata(path.with_extension(UNOPENED)) {
+            Ok(_) => HandoverMarker::Unopened,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => HandoverMarker::Absent,
+            Err(_) => HandoverMarker::Unreadable,
+        };
+        found.push(HandoverNote { path, size: meta.len(), marker });
+    }
+    found.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
 /// Publish a new Markdown file atomically; never replace any existing path.
 pub fn export(path: &Path, text: &str) -> io::Result<()> {
     crate::util::write_new_atomic(path, text.as_bytes()).map_err(io::Error::other)

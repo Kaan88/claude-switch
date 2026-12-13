@@ -26,7 +26,7 @@ pub trait Bin: Send + Sync {
 /// The size of a file, or of a folder with everything in it (links not followed).
 pub fn size_of(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
-    if meta.is_dir() && !meta.file_type().is_symlink() {
+    if meta.is_dir() && !is_link(&meta) {
         std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| size_of(&e.path())).sum()
     } else {
         meta.len()
@@ -130,10 +130,23 @@ pub const TOO_LONG: usize = 200;
 pub fn longest_path(path: &Path) -> usize {
     let own = path.as_os_str().to_string_lossy().encode_utf16().count();
     let Ok(meta) = std::fs::symlink_metadata(path) else { return own };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || is_link(&meta) {
         return own;
     }
     std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| longest_path(&e.path())).fold(own, usize::max)
+}
+
+/// Symlinks and Windows reparse points, including NTFS junctions.
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 /// Removes a file, or a folder with everything in it, without the Recycle Bin.

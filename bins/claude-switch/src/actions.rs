@@ -170,6 +170,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(WELCOME, "app.welcome", "Welcome…"),
     Command::new(ARCHIVE_OLD, "session.archive_old", "Archive older sessions…"),
     Command::new(crate::import_dialog::COMMAND, "session.import", crate::import_dialog::LABEL),
+    Command::new(crate::housekeeping::COMMAND, "app.housekeeping", crate::housekeeping::LABEL),
     Command::new(crate::duplicates::COMMAND, "session.clean_duplicates", crate::duplicates::LABEL),
 ];
 
@@ -222,6 +223,7 @@ impl AppState {
         match id {
             NEW_SESSION => self.ask_new_session(),
             crate::import_dialog::COMMAND => self.ask_import(),
+            crate::housekeeping::COMMAND => self.ask_housekeeping(),
             crate::duplicates::COMMAND => self.ask_duplicates(),
             crate::compact_dialog::COMMAND => {
                 if let Some(tab) = self.tabs.shown() {
@@ -1039,6 +1041,7 @@ impl AppState {
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
             Item::new(crate::import_dialog::COMMAND, crate::import_dialog::LABEL),
+            Item::new(crate::housekeeping::COMMAND, crate::housekeeping::LABEL),
             Item::new(PALETTE, "Command palette").hint(k(PALETTE)).sep(),
             Item::new(WELCOME, "Welcome…"),
             Item::new(ABOUT, "About"),
