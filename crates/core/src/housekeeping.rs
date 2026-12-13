@@ -291,7 +291,7 @@ fn key(path: &Path) -> String {
 /// is `/private/var`).
 fn canonical_as_far_as_it_goes(path: &Path) -> PathBuf {
     for parent in path.ancestors() {
-        if let Ok(canonical) = std::fs::canonicalize(parent) {
+        if let Some(canonical) = canonical(parent) {
             return match path.strip_prefix(parent) {
                 Ok(rest) if !rest.as_os_str().is_empty() => canonical.join(rest),
                 _ => canonical,
@@ -299,6 +299,16 @@ fn canonical_as_far_as_it_goes(path: &Path) -> PathBuf {
         }
     }
     path.to_owned()
+}
+
+/// `path` canonical, without the verbatim prefix Windows gives a drive path (`\\?\C:\...`): git
+/// cannot take that form as a path, and it does not compare with the paths git prints.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    let path = std::fs::canonicalize(path).ok()?;
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Some(PathBuf::from(rest)),
+        _ => Some(path),
+    }
 }
 
 /// Whether `outer` is `inner` or holds it.
@@ -347,7 +357,7 @@ fn marker(folder: &Path) -> Option<Marker> {
 fn own_marker(tree: &Path) -> Option<Marker> {
     let dot = tree.join(".git");
     let meta = std::fs::symlink_metadata(&dot).ok()?;
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let canonical = |p: &Path| canonical(p).unwrap_or_else(|| p.to_owned());
     if meta.is_dir() {
         return Some(Marker::Repo { main: canonical(tree) });
     }

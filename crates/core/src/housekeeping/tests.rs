@@ -33,7 +33,7 @@ fn repo(root: &Path) -> PathBuf {
     put(&main.join(".gitignore"), "target/\n");
     run(&main, &["add", "."]);
     run(&main, &["commit", "-q", "-m", "first"]);
-    std::fs::canonicalize(main).unwrap()
+    canonical(&main).unwrap()
 }
 
 fn cargo_output(dir: &Path) {
@@ -58,7 +58,7 @@ fn worktrees_are_listed_with_the_work_in_them() {
     let wt = |name: &str| {
         let path = t.0.join(name);
         run(&main, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
-        std::fs::canonicalize(path).unwrap()
+        canonical(&path).unwrap()
     };
     let (clean, dirty, ahead, gone, used) = (wt("clean"), wt("dirty"), wt("ahead"), wt("gone"), wt("used"));
     put(&dirty.join("notes.txt"), "not committed");
@@ -84,7 +84,11 @@ fn worktrees_are_listed_with_the_work_in_them() {
     let g = by_name(&found, "gone");
     assert!(g.gone && g.kept().is_none(), "a registration whose folder is gone can go");
     assert!(by_name(&found, "used").kept().unwrap().contains("running session"));
-    assert!(found.builds.iter().any(|b| b.path == clean.join("target")), "a worktree's target: {:?}", found.builds);
+    assert!(
+        found.builds.iter().any(|b| key(&b.path) == key(&clean.join("target"))),
+        "a worktree's target: {:?}",
+        found.builds
+    );
 }
 
 #[test]
@@ -160,12 +164,13 @@ fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
         &config,
         &HashSet::new(),
     );
-    let l = found.loose.iter().find(|l| l.path == beside).expect("found by its session");
+    let l = found.loose.iter().find(|l| key(&l.path) == key(&beside)).expect("found by its session");
     assert!(l.busy);
     let bin = FolderBin::new(t.0.join("bin"), t.0.clone());
     assert!(remove_loose(l, &[beside.join("src")], &bin).is_err());
     assert_eq!(remove_loose(l, &[], &bin), Ok(()));
-    assert_eq!(bin.moved(), vec![beside.clone()], "to the Recycle Bin, not deleted");
+    let moved: Vec<String> = bin.moved().iter().map(|p| key(p)).collect();
+    assert_eq!(moved, vec![key(&beside)], "to the Recycle Bin, not deleted");
     assert!(remove_loose(&Loose { path: kept.clone(), repo: None, size: 0, busy: false }, &[], &bin).is_err());
     assert!(kept.is_dir(), "a registered worktree is never taken as a left-over folder");
 }
@@ -218,13 +223,13 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     want.sort();
     assert_eq!(paths, want);
     assert!(found.builds.iter().all(|b| b.size >= 5000));
-    let ours = found.builds.iter().find(|b| b.path == project.join("target")).unwrap();
+    let ours = found.builds.iter().find(|b| key(&b.path) == key(&project.join("target"))).unwrap();
     assert!(ours.busy, "a session works in its project");
     assert!(remove_build(ours, &[project.join("src")]).is_err());
     assert!(project.join("target").is_dir());
     assert_eq!(found.drives.len(), 1, "one drive here: {:?}", found.drives);
     assert!(found.drives[0].total >= found.drives[0].free && found.drives[0].total > 0);
-    let tiles = found.builds.iter().find(|b| b.path == named.join("tiles")).unwrap();
+    let tiles = found.builds.iter().find(|b| key(&b.path) == key(&named.join("tiles"))).unwrap();
     assert_eq!(remove_build(tiles, &[]), Ok(()));
     assert!(!named.join("tiles").exists() && named.join("empty").is_dir(), "only the output goes");
     assert!(remove_build(tiles, &[]).is_err(), "it is no longer cargo's");
