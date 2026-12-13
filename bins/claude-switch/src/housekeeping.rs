@@ -2,14 +2,15 @@
 //! (`claude_switch_core::housekeeping`, DESIGN.md "Housekeeping"): linked git worktrees of the
 //! session folders' repositories, folders that once were worktrees, handover notes and
 //! `marks.json` entries of sessions that are gone, and cargo's build output with each drive's
-//! free space. A worktree with work in it is only listed. Looking and removing run off the
-//! window's thread; the marks are the window's own and are forgotten on it.
+//! free space. A worktree with work in it is only listed. Looking and removing (including marks,
+//! through `save_queue`) run off the window's thread.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use claude_switch_core::compact::LeftNote;
 use claude_switch_core::housekeeping::{self as hk, Build, Drive, Found, Loose, Places, Worktree, size_text};
+use claude_switch_core::marks::Marks;
 use mdshared_ui::check::{TICK, Tick, draw_tick};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::KeyName;
@@ -19,7 +20,7 @@ use crate::dialogs::{CANCEL, Dialog, Draw, OK};
 use crate::source::Source;
 use crate::state::{AppState, Msg, Target};
 
-pub const COMMAND: u32 = 251;
+pub const COMMAND: u32 = 253;
 pub const LABEL: &str = "Housekeeping…";
 const BACK: u32 = 44;
 const AGAIN: u32 = 45;
@@ -29,8 +30,9 @@ const ROW_H: f32 = 46.0;
 
 /// What a background job sends the window.
 pub enum Update {
-    Found(Box<Found>),
-    Removed(Vec<Outcome>),
+    CheckTabs(std::sync::mpsc::Sender<Vec<PathBuf>>),
+    Found { generation: u64, found: Box<Found>, marks: Vec<String>, marks_total: usize },
+    Removed { generation: u64, outcomes: Vec<Outcome>, marks_saved: Option<Box<(Marks, Marks)>> },
 }
 
 /// How one removal went.
@@ -85,9 +87,11 @@ enum Line {
 
 pub struct Housekeeping {
     phase: Phase,
+    generation: u64,
     found: Found,
     /// The `marks.json` sessions whose transcripts are gone, and how many entries it has.
     marks: Vec<String>,
+    marks_when_listed: Marks,
     marks_total: usize,
     /// The list: headings and items.
     lines: Vec<Line>,
@@ -119,16 +123,37 @@ impl AppState {
         self.dialog = Some(Dialog::Housekeeping(d));
     }
 
+    /// The folders that an open tab in this window works in.
+    fn tab_busy_folders(&self) -> Vec<PathBuf> {
+        self.tabs
+            .list
+            .iter()
+            .flat_map(|t| t.cwd.iter().chain(&t.folder).chain(t.panes.folders.iter().map(|(_, folder)| folder)))
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .collect()
+    }
+
     /// The folders that a running session or an open tab works in.
     fn busy_folders(&self) -> Vec<PathBuf> {
-        let tabs = self.tabs.list.iter().flat_map(|t| [t.cwd.clone(), t.folder.clone()]).flatten();
-        self.running.iter().map(|r| r.cwd.clone()).chain(tabs).filter(|p| !p.as_os_str().is_empty()).collect()
+        self.running
+            .iter()
+            .map(|r| r.cwd.clone())
+            .chain(self.tab_busy_folders())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
     }
 
     /// Looks, off the window's thread when there is one.
     fn housekeeping_look(&mut self, d: &mut Housekeeping) {
+        self.housekeeping_gen = self.housekeeping_gen.wrapping_add(1);
+        let generation = self.housekeeping_gen;
+        d.generation = generation;
         d.phase = Phase::Looking;
         d.outcomes.clear();
+        let marks_snapshot = self.marks.clone();
+        d.marks_when_listed = marks_snapshot.clone();
+        let marks_total = marks_snapshot.session_count();
         let update = match &self.source {
             Source::Real(roots) => {
                 let roots = roots.clone();
@@ -156,26 +181,54 @@ impl AppState {
                 let places = places.with_environment(&roots.home);
                 #[cfg(test)]
                 let places = Places { home: Some(roots.home.clone()), ..places };
-                self.housekeeping_run(move || Update::Found(Box::new(hk::scan(&places, &roots, &config, &known))))
+                self.housekeeping_run(generation, Phase::Looking, move || {
+                    let found = hk::scan(&places, &roots, &config, &known);
+                    let marks = if found.transcripts_complete {
+                        marks_snapshot.stale(&|id| found.present.contains(id))
+                    } else {
+                        Vec::new()
+                    };
+                    Update::Found { generation, found: Box::new(found), marks, marks_total }
+                })
             }
-            Source::Demo => Some(Update::Found(Box::new(demo()))),
+            Source::Demo => Some(Update::Found { generation, found: Box::new(demo()), marks: Vec::new(), marks_total }),
         };
         if let Some(update) = update {
-            d.apply(self, update);
+            d.apply(update);
         }
     }
 
     /// Runs `job` off the window's thread, its answer coming as a message; without a window
     /// (tests), here, its answer returned.
-    fn housekeeping_run(&mut self, job: impl FnOnce() -> Update + Send + 'static) -> Option<Update> {
+    fn housekeeping_run(
+        &self,
+        generation: u64,
+        phase: Phase,
+        job: impl FnOnce() -> Update + Send + 'static,
+    ) -> Option<Update> {
         let Some(proxy) = self.proxy.clone() else { return Some(job()) };
         std::thread::spawn(move || {
             let update = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| {
-                Update::Removed(vec![Outcome {
-                    what: "Housekeeping".into(),
-                    size: 0,
-                    result: Err("it stopped unexpectedly".into()),
-                }])
+                if phase == Phase::Looking {
+                    return Update::Found {
+                        generation,
+                        found: Box::new(Found {
+                            problems: vec!["The scan stopped unexpectedly".into()],
+                            ..Found::default()
+                        }),
+                        marks: Vec::new(),
+                        marks_total: 0,
+                    };
+                }
+                Update::Removed {
+                    generation,
+                    outcomes: vec![Outcome {
+                        what: "Housekeeping".into(),
+                        size: 0,
+                        result: Err("it stopped unexpectedly".into()),
+                    }],
+                    marks_saved: None,
+                }
             });
             if let Ok(proxy) = proxy.lock() {
                 proxy.send(Msg::Housekeeping(Box::new(update)));
@@ -185,14 +238,24 @@ impl AppState {
     }
 
     /// A background job's answer, for the open page (or a notice when it is closed).
-    pub fn housekeeping_update(&mut self, update: Update) {
+    pub fn housekeeping_update(&mut self, mut update: Update) {
+        if let Update::CheckTabs(reply) = update {
+            let _ = reply.send(self.tab_busy_folders());
+            return;
+        }
+        if let Update::Removed { marks_saved, .. } = &mut update
+            && let Some(saved) = marks_saved.take()
+        {
+            let (sent, saved) = *saved;
+            self.marks.adopt(&sent, saved);
+        }
         if let Some(Dialog::Housekeeping(mut d)) = self.dialog.take_if(|d| matches!(d, Dialog::Housekeeping(_))) {
-            let left = d.apply(self, update);
+            let left = d.apply(update);
             self.dialog = Some(Dialog::Housekeeping(d));
-            if let Some(Update::Removed(outcomes)) = left {
+            if let Some(Update::Removed { outcomes, .. }) = left {
                 self.housekeeping_notice(&outcomes);
             }
-        } else if let Update::Removed(outcomes) = update {
+        } else if let Update::Removed { outcomes, .. } = update {
             self.housekeeping_notice(&outcomes);
         }
     }
@@ -206,7 +269,8 @@ impl AppState {
         self.note("Housekeeping done", text);
     }
 
-    /// Removes what is ticked: the marks here, the rest off the window's thread.
+    /// Removes what is ticked off the window's thread, re-checking busy folders and transcripts
+    /// right before each item, and writing marks through `save_queue`.
     fn housekeeping_remove(&mut self, d: &mut Housekeeping) {
         let picked: Vec<What> = d.picked_items().map(|i| i.what).collect();
         d.phase = Phase::Removing;
@@ -221,51 +285,68 @@ impl AppState {
             return;
         }
         let Some(roots) = self.source.roots().cloned() else { return };
-        let present: HashSet<String> =
-            d.found.present.iter().cloned().chain(self.by_id.keys().map(|k| k.to_ascii_lowercase())).collect();
-        if picked.contains(&What::Marks) {
-            let what = "Marks of sessions that are gone".to_owned();
-            self.drain_marks();
-            let result = if self.marks_read_only {
-                Err("marks.json is read-only in this window".into())
-            } else {
-                let n = self.marks.forget_stale(&d.marks, &|id| present.contains(id));
-                match self.marks.save(&roots) {
-                    Ok(()) => {
-                        d.outcomes.push(Outcome {
-                            what: format!("{what} ({n} of {})", d.marks.len()),
-                            size: 0,
-                            result: Ok(()),
-                        });
-                        Ok(())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            };
-            if let Err(e) = result {
-                d.outcomes.push(Outcome { what, size: 0, result: Err(e) });
-            }
-        }
-        let busy = self.busy_folders();
+        let config = self.config.clone();
+        let known: HashSet<String> = self
+            .by_id
+            .keys()
+            .chain(self.tabs.list.iter().flat_map(|tab| tab.session.iter().chain(&tab.resume_id)))
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let tab_busy = self.tab_busy_folders();
+        let proxy = self.proxy.clone();
+        let generation = d.generation;
         let bin = self.recycle.clone();
         let found = d.found.clone();
+        let marks_read_only = self.marks_read_only;
+        let sent_marks = self.marks.clone();
+        let stale_marks = d.marks.clone();
+        let marks_when_listed = d.marks_when_listed.clone();
         let job = move || {
+            let fresh_busy = || -> Result<Vec<PathBuf>, String> {
+                let (running, gap) = claude_switch_core::running::scan_explained(&roots, &config);
+                if let Some(why) = gap {
+                    return Err(format!("could not check running sessions: {why}"));
+                }
+                let tabs = if let Some(proxy) = &proxy {
+                    let (reply, answer) = std::sync::mpsc::channel();
+                    proxy
+                        .lock()
+                        .map_err(|_| "could not check open tabs")?
+                        .send(Msg::Housekeeping(Box::new(Update::CheckTabs(reply))));
+                    answer.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "could not check open tabs")?
+                } else {
+                    tab_busy.clone()
+                };
+                running
+                    .into_iter()
+                    .map(|r| r.cwd)
+                    .chain(tabs)
+                    .map(|path| {
+                        if !path.is_absolute() {
+                            return Err("a running session or open tab has no known absolute folder".into());
+                        }
+                        std::fs::canonicalize(&path)
+                            .map_err(|e| format!("could not verify the open folder {}: {e}", path.display()))
+                    })
+                    .collect()
+            };
             let mut out = Vec::new();
+            let mut marks_saved = None;
             for what in picked {
                 match what {
                     What::Worktree(i) => {
                         let w = &found.worktrees[i];
-                        let r = hk::remove_worktree(w, &busy);
+                        let r = hk::remove_worktree(w, fresh_busy);
                         out.push(Outcome { what: format!("Worktree {}", w.path.display()), size: w.size, result: r });
                     }
                     What::Loose(i) => {
                         let l = &found.loose[i];
-                        let r = hk::remove_loose(l, &busy, bin.as_ref());
+                        let r = hk::remove_loose(l, fresh_busy, bin.as_ref());
                         out.push(Outcome { what: format!("Folder {}", l.path.display()), size: l.size, result: r });
                     }
                     What::Build(i) => {
                         let b = &found.builds[i];
-                        let r = hk::remove_build(b, &busy);
+                        let r = hk::remove_build(b, fresh_busy);
                         out.push(Outcome {
                             what: format!("Build output {}", b.path.display()),
                             size: b.size,
@@ -275,9 +356,11 @@ impl AppState {
                     What::Notes => {
                         let (mut n, mut size, mut errors) = (0, 0, Vec::new());
                         for note in &found.notes {
-                            match claude_switch_core::compact::remove_left_note(&roots, &note.path, &|id| {
-                                present.contains(id)
-                            }) {
+                            let result = fresh_present(&roots, &config, &known).and_then(|present| {
+                                claude_switch_core::compact::remove_left_note(&roots, note, &|id| present.contains(id))
+                                    .map_err(|e| e.to_string())
+                            });
+                            match result {
                                 Ok(()) => (n, size) = (n + 1, size + note.size),
                                 Err(e) => errors.push(format!("{}: {e}", name(&note.path))),
                             }
@@ -286,23 +369,101 @@ impl AppState {
                         let result = if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
                         out.push(Outcome { what, size, result });
                     }
-                    What::Marks => {}
+                    What::Marks => {
+                        let what = "Marks of sessions that are gone".to_owned();
+                        if marks_read_only {
+                            out.push(Outcome {
+                                what,
+                                size: 0,
+                                result: Err("marks.json is read-only in this window".into()),
+                            });
+                            continue;
+                        }
+                        let total_stale = stale_marks.len();
+                        let mut saving = sent_marks.clone();
+                        let roots_for_save = roots.clone();
+                        let ids_for_save = stale_marks.clone();
+                        let listed_for_save = marks_when_listed.clone();
+                        let config_for_save = config.clone();
+                        let known_for_save = known.clone();
+                        let ticket = crate::save_queue::submit(
+                            || {},
+                            move || {
+                                let res = saving.save_forgetting_stale(
+                                    &roots_for_save,
+                                    &listed_for_save,
+                                    &ids_for_save,
+                                    || fresh_present(&roots_for_save, &config_for_save, &known_for_save),
+                                );
+                                (saving, res)
+                            },
+                        );
+                        match ticket.wait() {
+                            Some((_, Ok(0))) => out.push(Outcome {
+                                what,
+                                size: 0,
+                                result: Err("the listed marks changed or their sessions are present".into()),
+                            }),
+                            Some((saved, Ok(n))) => {
+                                marks_saved = Some(Box::new((sent_marks.clone(), saved)));
+                                out.push(Outcome {
+                                    what: format!("{what} ({n} of {total_stale})"),
+                                    size: 0,
+                                    result: Ok(()),
+                                });
+                            }
+                            Some((_, Err(e))) => {
+                                out.push(Outcome { what, size: 0, result: Err(e.to_string()) });
+                            }
+                            None => {
+                                out.push(Outcome {
+                                    what,
+                                    size: 0,
+                                    result: Err("the marks writer stopped unexpectedly".into()),
+                                });
+                            }
+                        }
+                    }
                 }
             }
-            Update::Removed(out)
+            Update::Removed { generation, outcomes: out, marks_saved }
         };
-        if let Some(update) = self.housekeeping_run(job) {
-            d.apply(self, update);
+        if let Some(mut update) = self.housekeeping_run(generation, Phase::Removing, job) {
+            if let Update::Removed { marks_saved, .. } = &mut update
+                && let Some(saved) = marks_saved.take()
+            {
+                let (sent, saved) = *saved;
+                self.marks.adopt(&sent, saved);
+            }
+            d.apply(update);
         }
     }
+}
+
+fn fresh_present(
+    roots: &claude_switch_core::Roots,
+    config: &claude_switch_core::Config,
+    known: &HashSet<String>,
+) -> Result<HashSet<String>, String> {
+    let mut present =
+        hk::transcript_ids(config).map_err(|e| format!("could not read all accounts' transcripts: {e}"))?;
+    let (running, gap) = claude_switch_core::running::scan_explained(roots, config);
+    if let Some(why) = gap {
+        return Err(format!("could not check running sessions: {why}"));
+    }
+    present.extend(running.into_iter().map(|r| r.session_id.to_ascii_lowercase()));
+    present.extend(known.iter().cloned());
+    Ok(present)
 }
 
 impl Housekeeping {
     fn new() -> Self {
         Self {
             phase: Phase::Looking,
+            generation: 0,
             found: Found::default(),
             marks: Vec::new(),
+            marks_when_listed: Marks::default(),
             marks_total: 0,
             lines: Vec::new(),
             other: Vec::new(),
@@ -314,15 +475,20 @@ impl Housekeeping {
         }
     }
 
-    /// Takes a job's answer when it is the one this page waits for; otherwise gives it back.
-    fn apply(&mut self, st: &AppState, update: Update) -> Option<Update> {
+    /// Takes a job's answer when it is the one this page waits for; drops stale scans; otherwise
+    /// gives it back.
+    fn apply(&mut self, update: Update) -> Option<Update> {
         match update {
-            Update::Found(found) if self.phase == Phase::Looking => {
-                let marks = st.marks.stale(&|id| found.present.contains(id) || st.by_id.contains_key(id));
-                self.show(*found, marks, st.marks.session_count());
+            Update::Found { generation, found, marks, marks_total }
+                if self.phase == Phase::Looking && generation == self.generation =>
+            {
+                self.show(*found, marks, marks_total);
                 None
             }
-            Update::Removed(outcomes) if self.phase == Phase::Removing => {
+            Update::Found { .. } => None,
+            Update::Removed { generation, outcomes, .. }
+                if self.phase == Phase::Removing && generation == self.generation =>
+            {
                 self.outcomes.extend(outcomes);
                 self.done();
                 None
@@ -390,16 +556,15 @@ impl Housekeeping {
             detail: "Worktrees go through git; other folders as said; branches and transcripts stay.".into(),
         }];
         for item in self.picked_items() {
-            let how = match item.what {
-                What::Worktree(i) if self.found.worktrees[i].gone => "git forgets it (its folder is gone already)",
-                What::Worktree(_) => "git worktree remove; its branch stays",
-                What::Loose(_) => "to the Recycle Bin",
-                What::Build(_) => "deleted for good; cargo builds it again",
-                What::Notes => "deleted for good",
-                What::Marks => "removed from marks.json",
+            let (title, how) = match item.what {
+                What::Worktree(i) => (self.found.worktrees[i].path.display().to_string(), "git worktree remove"),
+                What::Loose(i) => (self.found.loose[i].path.display().to_string(), "to the Recycle Bin"),
+                What::Build(_) => (item.title.clone(), "deleted for good; cargo builds it again"),
+                What::Notes => (item.title.clone(), "deleted for good"),
+                What::Marks => (item.title.clone(), "removed from marks.json"),
             };
             let size = if item.size > 0 { format!("  ·  {}", size_text(item.size)) } else { String::new() };
-            lines.push(Line::Note { text: format!("{}  —  {how}{size}", item.title), error: false });
+            lines.push(Line::Note { text: format!("{title}  —  {how}{size}"), error: false });
         }
         self.other = lines;
         self.scroll = 0;
@@ -459,18 +624,25 @@ fn loose_item(i: usize, l: &Loose) -> Item {
         title: name(&l.path),
         detail: format!("{of}  ·  {}", l.path.display()),
         size: l.size,
-        kept: l.busy.then(|| "A running session or an open tab works in it".into()),
+        kept: l.error.clone().or_else(|| l.busy.then(|| "A running session or an open tab works in it".into())),
     }
 }
 
 fn build_item(i: usize, b: &Build) -> Item {
-    let of = b.project.as_deref().map_or_else(|| "in a build folder".to_owned(), |p| format!("output of {}", name(p)));
+    let of = match b.projects.as_slice() {
+        [] => "in a build folder".to_owned(),
+        [project] => format!("output of {}", name(project)),
+        projects => format!("output of {} projects", projects.len()),
+    };
     Item {
         what: What::Build(i),
         title: b.path.display().to_string(),
         detail: format!("{of}  ·  on {}", b.drive.display()),
         size: b.size,
-        kept: b.busy.then(|| "A running session or an open tab works in its project".into()),
+        kept: b
+            .error
+            .clone()
+            .or_else(|| b.busy.then(|| "A running session or an open tab works in its project".into())),
     }
 }
 
@@ -529,9 +701,11 @@ fn demo() -> Found {
         repo: p("src/tiles"),
         path: p(path),
         branch: Some(branch.into()),
+        head: String::new(),
         base: Some("main".into()),
         merged,
         changes,
+        ignored: 0,
         unpushed,
         locked: false,
         gone: false,
@@ -544,10 +718,17 @@ fn demo() -> Found {
             tree("src/tiles/.claude/worktrees/cache", "cache", true, 0, 0, 2_400_000_000),
             tree("src/tiles-eviction", "eviction", false, 2, 3, 310_000_000),
         ],
-        loose: vec![Loose { path: p("src/tiles-old"), repo: Some(p("src/tiles")), size: 1_100_000_000, busy: false }],
+        loose: vec![Loose {
+            path: p("src/tiles-old"),
+            repo: Some(p("src/tiles")),
+            size: 1_100_000_000,
+            busy: false,
+            error: None,
+        }],
         builds: vec![Build {
             path: drive.join("cargo-build").join("tiles"),
-            project: None,
+            projects: Vec::new(),
+            error: None,
             size: 14_800_000_000,
             drive: drive.clone(),
             busy: false,
@@ -558,6 +739,7 @@ fn demo() -> Found {
                 path: p(&format!("AppData/Roaming/claude-switch/handover/{k}0000000-note.md")),
                 session: format!("{k}0000000"),
                 size: 9_000,
+                modified: std::time::UNIX_EPOCH,
             })
             .collect(),
         ..Found::default()

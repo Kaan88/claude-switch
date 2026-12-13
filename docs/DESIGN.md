@@ -4082,46 +4082,61 @@ and removes nothing.
 
 What it lists, in sections:
 
-- **Git worktrees** of the session folders' repositories (each session's `cwd`, walked up to its
-  `.git`; a worktree's `.git` file leads to its main worktree). `git worktree list --porcelain` in
+- **Git worktrees** of the session folders' repositories (found through `grouping::project`, so a
+  repository whose sessions are all in linked worktrees is found too). `git worktree list --porcelain` in
   each repository gives the linked worktrees (never the main one). Each is read with git: its branch,
   merged or not into the main worktree's branch (`merge-base --is-ancestor`), commits that no remote
-  branch has (`rev-list --count HEAD --not --remotes`), uncommitted changes and untracked files
-  (`status --porcelain`, ignored files aside), locked, and whether its folder is gone (git still
-  lists it). Its size includes everything in it (its `target` too). A worktree **with work in it is
-  only listed**, with the reason instead of a tick: uncommitted changes, commits neither pushed nor
-  merged, a lock, a state git could not give, or a running session or open tab working in it.
+  branch has (`rev-list --count HEAD --not --remotes`), uncommitted changes, untracked files, and
+  ignored files other than a verified cargo `target/` (`status --porcelain --ignored=matching
+  --untracked-files=all -z`), locked, and
+  whether its folder is gone (git still lists it). Its size includes everything in it (its `target`
+  too). A worktree **with work in it is only listed**, with the reason instead of a tick: uncommitted
+  changes, ignored files other than its own cargo `target/`, commits neither pushed nor merged, a
+  lock, a state git could not give, or a running session or open tab working in it.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
-  record that is gone. Looked for at the session folders (and above them), beside the repository's
-  linked worktrees, and in Claude Code's own `<repo>/.claude/worktrees`; beside the worktrees only
-  those that belonged to that repository.
+  record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
+  --porcelain` succeeds and confirms the folder is unregistered (on any git error, kept). Looked for
+  at the session folders (and above them), beside the repository's linked worktrees, and in Claude
+  Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
+  repository. A folder with anything besides the stale `.git` marker is listed with the reason it
+  is kept: Git can no longer verify the work it contains.
 - **Handover notes** of sessions that are gone: kept notes (`handover/<id>-<stamp>.md`) whose
   session has no transcript in any account and is not in the list. A note still marked unopened
-  (waiting to be offered at a start) is never listed. One row for all of them.
+  (waiting to be offered at a start) is never listed. If any account's `projects` folder cannot be
+  read, no notes are listed or removed. One row for all of them.
 - **Session marks**: `marks.json` entries whose session has no transcript in any account and is
   not in the list, and whose recorded transcript path is gone from disk ("67 of 258 entries"). An
-  entry that records no transcript, or that waits for a handover's new session, is not listed.
+  entry that records no transcript, or that waits for a handover's new session, is not listed; if
+  any account's `projects` folder cannot be read, none are listed or removed.
   (These also expire by themselves after 90 days of absence: "Recent sessions and local marks".)
 - **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
-  folder. Found in the **Build folders** named in Settings › Sessions (`buildFolders` in
-  `config.json`; for example `D:\cargo-build; E:\cargo-target`): each named folder, each folder
-  directly in it, and each one's `target`. Also the session folders', repositories' and worktrees' own
-  `target`, the `build.target-dir` of their `.cargo/config.toml` and of `~/.cargo/config.toml`,
-  and `CARGO_TARGET_DIR`. The section's heading gives each drive's free space and size. Nothing is
-  hard-coded: with no Build folders named, the projects' own output is still found.
+  folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
+  Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
+  named folder, each folder directly in it, and each one's `target`. Also the session folders',
+  repositories' and worktrees' own `target`, the `build.target-dir` of their `.cargo/config.toml`
+  and of `~/.cargo/config.toml`, and `CARGO_TARGET_DIR`. The section's heading gives each drive's
+  free space and size. Nothing is hard-coded: with no Build folders named, the projects' own output
+  is still found.
 
 Each removable row has a tick; the footer's **Remove…** (with nothing ticked, greyed) shows a
-confirmation that names each ticked item and what happens to it. There **Back** is the default
-(Enter), and **Remove** acts:
+confirmation that shows the exact path of each ticked folder and what happens to it. Each scan carries a generation
+number so reopening the page during a scan drops stale results. There **Back** is the default
+(Enter), and **Remove** acts off the window's thread. It checks running sessions and requests
+the current tab folders before each folder removal. For notes and marks it checks transcripts and
+running session IDs again. A failed check keeps the item:
 
 - a worktree: `git worktree remove <path>`, never forced, so git itself refuses one with changes;
   its branch stays. One whose folder is gone is only forgotten by git. It is read again first, and
-  work found since the list (or a session started in it) keeps it.
-- a folder that once was a worktree: to the Recycle Bin (it may hold work git can no longer tell
-  of), through the same bin as Delete session; refused where the bin would delete it for good.
-- build output: deleted for good, since cargo builds it again; checked again to be cargo's first.
+  work or ignored files found since the list (or a session started in it) keeps it.
+- an empty former worktree: to the Recycle Bin, after `git worktree list --porcelain -z` in its
+  main repository confirms it is unregistered. Windows uses a recycle-only shell operation.
+- build output: deleted for good, since cargo builds it again; checked again to be cargo's first,
+  refusing any path that is or goes through a symlink or junction (every component checked), and
+  deleted with the standard library's no-follow walker (removes a link itself, never its target).
+  A cache containing a repository or unrecognized top-level files is kept.
 - handover notes: deleted, each checked again under the handover folder's lock.
-- marks: forgotten in this window and saved through the marks' merge, each checked again.
+- marks: checked and saved off the window's thread through `save_queue`, using the marks writer's
+  lock and merge. Entries another window changed are kept.
 
 Nothing in a folder that a running session (any account's `sessions/` record) or a tab of this
 window works in, or holds, is removed: such rows are only listed, and the check is made again at

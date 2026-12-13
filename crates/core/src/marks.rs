@@ -178,6 +178,27 @@ impl Marks {
         self.write_locked(&path)
     }
 
+    /// Rechecks the selected entries under the marks writer's lock before forgetting them.
+    pub fn save_forgetting_stale(
+        &mut self,
+        roots: &Roots,
+        listed: &Self,
+        ids: &[String],
+        present: impl FnOnce() -> Result<std::collections::HashSet<String>, String>,
+    ) -> Result<usize, Refusal> {
+        let path = path(roots);
+        let _lock = lock_beside(&path)?;
+        self.take_disk(&path)?;
+        let present = present().map_err(Refusal::Io)?;
+        let unchanged: Vec<_> =
+            ids.iter().filter(|id| self.data["sessions"][*id] == listed.data["sessions"][*id]).cloned().collect();
+        let count = self.forget_stale(&unchanged, &|id| present.contains(id));
+        if count != 0 {
+            self.write_locked(&path)?;
+        }
+        Ok(count)
+    }
+
     /// Takes in what a save made of `sent`, a copy of these marks handed to another thread:
     /// `saved` is that copy as the save left it (the file as it was then, with `sent`'s changes
     /// applied, written or not). Changes made here since `sent` was taken stay, and win over a

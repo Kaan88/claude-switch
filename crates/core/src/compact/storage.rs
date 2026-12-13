@@ -521,6 +521,8 @@ pub struct LeftNote {
     /// The session it was written from, in lower case.
     pub session: String,
     pub size: u64,
+    /// Last write time at scan, for detecting an edit before removal.
+    pub modified: std::time::SystemTime,
 }
 
 /// The kept handover notes whose session `present` does not know (no transcript of that id in any
@@ -541,8 +543,11 @@ pub fn left_notes(roots: &Roots, present: &dyn Fn(&str) -> bool) -> io::Result<V
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if meta.is_file() && !reparse(&meta) {
-            found.push(LeftNote { path, session: id, size: meta.len() });
+        if meta.is_file()
+            && !reparse(&meta)
+            && let Ok(modified) = meta.modified()
+        {
+            found.push(LeftNote { path, session: id, size: meta.len(), modified });
         }
     }
     found.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -551,12 +556,14 @@ pub fn left_notes(roots: &Roots, present: &dyn Fn(&str) -> bool) -> io::Result<V
 
 /// Deletes a note [`left_notes`] listed, checked again under the folder's lock: still a kept note
 /// of this app's handover folder, not marked unopened, its session still unknown to `present`.
-pub fn remove_left_note(roots: &Roots, path: &Path, present: &dyn Fn(&str) -> bool) -> io::Result<()> {
+pub fn remove_left_note(roots: &Roots, note: &LeftNote, present: &dyn Fn(&str) -> bool) -> io::Result<()> {
+    let path = &note.path;
     let Some(id) = kept_id(roots, path) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a kept handover note"));
     };
     let dir = directory(roots, false)?;
     let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(io::Error::other)?;
+    crate::housekeeping::check_path(path)?;
     if present(&id.to_ascii_lowercase()) {
         return Err(io::Error::other("its session is there again"));
     }
@@ -566,6 +573,9 @@ pub fn remove_left_note(roots: &Roots, path: &Path, present: &dyn Fn(&str) -> bo
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || reparse(&meta) {
         return Err(io::Error::other("it is not a regular file"));
+    }
+    if meta.len() != note.size || meta.modified()? != note.modified {
+        return Err(io::Error::other("the note changed since it was listed"));
     }
     fs::remove_file(path)
 }

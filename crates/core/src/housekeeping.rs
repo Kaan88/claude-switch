@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::delete::{Bin, remove_for_good, size_of};
+use crate::delete::{Bin, is_link, size_of};
 use crate::{Config, Roots};
 
 mod disk;
@@ -51,12 +51,16 @@ pub struct Worktree {
     pub path: PathBuf,
     /// The branch it has checked out; `None` when detached.
     pub branch: Option<String>,
+    /// The object Git listed for this checkout.
+    pub head: String,
     /// The branch of the main worktree, which "merged" is measured against.
     pub base: Option<String>,
     /// Its commit is in `base`.
     pub merged: bool,
     /// Uncommitted changes and untracked files (ignored files aside).
     pub changes: usize,
+    /// Ignored files other than cargo's own `target/`.
+    pub ignored: usize,
     /// Commits of its own that no remote branch has.
     pub unpushed: usize,
     pub locked: bool,
@@ -82,12 +86,12 @@ impl Worktree {
         if self.locked {
             return Some("Locked in git".into());
         }
-        if self.gone {
-            return None;
-        }
         let mut work = Vec::new();
         if self.changes > 0 {
             work.push(plural(self.changes, "uncommitted change"));
+        }
+        if self.ignored > 0 {
+            work.push(plural(self.ignored, "ignored file"));
         }
         if !self.merged && self.unpushed > 0 {
             work.push(format!("{} not pushed or merged", plural(self.unpushed, "commit")));
@@ -104,19 +108,21 @@ pub struct Loose {
     pub repo: Option<PathBuf>,
     pub size: u64,
     pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// A folder of cargo's build output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Build {
     pub path: PathBuf,
-    /// The folder whose output it is (a session folder, a repository or a worktree), when known.
-    pub project: Option<PathBuf>,
+    /// Projects whose output can be written here.
+    pub projects: Vec<PathBuf>,
     pub size: u64,
     /// The drive it is on ([`drive_of`]).
     pub drive: PathBuf,
     /// A running session or an open tab works in it or in its project.
     pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// What [`scan`] found.
@@ -130,6 +136,8 @@ pub struct Found {
     pub notes: Vec<crate::compact::LeftNote>,
     /// The session ids with a transcript (lower case): the ones the window knows and the ones on disk.
     pub present: HashSet<String>,
+    /// True when every account's `projects` folder was read without error.
+    pub transcripts_complete: bool,
     /// What could not be looked at, in words.
     pub problems: Vec<String>,
 }
@@ -142,32 +150,48 @@ fn plural(n: usize, what: &str) -> String {
 /// be read is said in [`Found::problems`].
 pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<String>) -> Found {
     let mut found = Found { present: known.iter().map(|id| id.to_ascii_lowercase()).collect(), ..Found::default() };
-    found.present.extend(transcript_ids(config));
+    match transcript_ids(config) {
+        Ok(ids) => {
+            found.present.extend(ids);
+            found.transcripts_complete = true;
+        }
+        Err(e) => found.problems.push(format!("Could not read all accounts' transcripts: {e}")),
+    }
     let busy = Busy::new(&places.busy);
     let home = places.home.as_deref();
 
-    // Each session folder's repository, and the folders that are no longer worktrees.
+    // Each session folder's repository (reusing `grouping::project`), and folders that are no longer worktrees.
     let mut repos: BTreeSet<PathBuf> = BTreeSet::new();
     let mut loose: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
     let mut seen = HashSet::new();
     let folders: Vec<&PathBuf> = places.folders.iter().filter(|f| seen.insert(key(f))).collect();
     for folder in &folders {
-        match marker(folder) {
-            Some(Marker::Repo { main }) => _ = repos.insert(main),
-            Some(Marker::Loose { tree, main }) if !holds_home(&tree, home) => {
+        if let Some(Marker::Loose { tree, main }) = loose_marker(folder) {
+            if !holds_home(&tree, home) {
                 if let Some(main) = &main {
                     repos.insert(main.clone());
                 }
                 loose.insert(tree, main);
             }
-            _ => {}
+            continue;
+        }
+        let proj = crate::grouping::project(folder);
+        if std::fs::symlink_metadata(proj.root.join(".git")).is_ok() {
+            repos.insert(canonical(&proj.root).unwrap_or(proj.root));
         }
     }
     let mut git_missing = false;
     let mut trees: Vec<PathBuf> = Vec::new();
+    let mut confirmed_repos: HashSet<String> = HashSet::new();
+    let mut registered_trees: HashSet<String> = HashSet::new();
     for main in &repos {
         match worktrees(main, &busy) {
             Ok(list) => {
+                confirmed_repos.insert(key(main));
+                registered_trees.insert(key(main));
+                for w in &list {
+                    registered_trees.insert(key(&w.path));
+                }
                 trees.extend(list.iter().filter(|w| !w.gone).map(|w| w.path.clone()));
                 // Where worktrees are kept: beside the linked ones, and Claude Code's own folder.
                 let mut parents: Vec<PathBuf> =
@@ -197,22 +221,34 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     }
     found.loose = loose
         .into_iter()
-        .map(|(path, repo)| Loose { busy: busy.holds(&path), size: size_of(&path), repo, path })
+        .filter(|(path, repo)| {
+            repo.as_deref().is_some_and(|r| confirmed_repos.contains(&key(r))) && !registered_trees.contains(&key(path))
+        })
+        .map(|(path, repo)| Loose {
+            busy: busy.holds(&path),
+            size: size_of(&path),
+            error: check_loose_contents(&path).err().map(|e| e.to_string()),
+            repo,
+            path,
+        })
         .collect();
 
     // Build output: the named folders, the projects' own `target`, and the `target-dir` cargo is told.
     let mut builds: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for root in &places.build_roots {
+        if std::fs::symlink_metadata(root).is_ok_and(|m| is_link(&m)) {
+            continue;
+        }
         if is_target(root) {
-            builds.push((root.clone(), None));
+            builds.push((normalize_lexical(root), None));
             continue;
         }
         for child in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let path = child.path();
             if is_target(&path) {
-                builds.push((path, None));
-            } else if is_target(&path.join("target")) {
-                builds.push((path.join("target"), Some(path)));
+                builds.push((normalize_lexical(&path), None));
+            } else if !std::fs::symlink_metadata(&path).is_ok_and(|m| is_link(&m)) && is_target(&path.join("target")) {
+                builds.push((normalize_lexical(&path.join("target")), Some(path)));
             }
         }
     }
@@ -221,28 +257,44 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     for project in &projects {
         let target = project.join("target");
         if is_target(&target) {
-            builds.push((target, Some(project.clone())));
+            builds.push((normalize_lexical(&target), Some(project.clone())));
         }
         if let Some(dir) = configured_target(project).filter(|d| is_target(d)) {
-            builds.push((dir, Some(project.clone())));
+            builds.push((normalize_lexical(&dir), Some(project.clone())));
         }
     }
     if let Some(home) = home
         && let Some(dir) = configured_target(home).filter(|d| is_target(d))
     {
-        builds.push((dir, None));
+        builds.extend(projects.iter().cloned().map(|p| (normalize_lexical(&dir), Some(p))));
+        builds.push((normalize_lexical(&dir), None));
     }
     if let Some(dir) = places.cargo_target_dir.as_ref().filter(|d| is_target(d)) {
-        builds.push((dir.clone(), None));
+        builds.extend(projects.iter().cloned().map(|p| (normalize_lexical(dir), Some(p))));
+        builds.push((normalize_lexical(dir), None));
     }
-    let mut seen = HashSet::new();
+    let mut seen = BTreeMap::new();
     for (path, project) in builds {
-        if !seen.insert(key(&path)) || holds_home(&path, home) {
+        if holds_home(&path, home) {
             continue;
         }
+        let id = key(&path);
+        if let Some(&index) = seen.get(&id) {
+            let build: &mut Build = &mut found.builds[index];
+            if let Some(project) = project.filter(|p| !build.projects.contains(p)) {
+                build.busy |= busy.holds(&project);
+                build.projects.push(project);
+            }
+            continue;
+        }
+        seen.insert(id, found.builds.len());
         let busy = busy.holds(&path) || project.as_deref().is_some_and(|p| busy.holds(p));
         let drive = drive_of(&path);
-        found.builds.push(Build { size: size_of(&path), drive, busy, project, path });
+        let (size, error) = match build_size(&path) {
+            Ok(size) => (size, None),
+            Err(e) => (0, Some(e.to_string())),
+        };
+        found.builds.push(Build { size, drive, busy, projects: project.into_iter().collect(), path, error });
     }
     let mut drives: Vec<PathBuf> =
         found.builds.iter().map(|b| b.drive.clone()).chain(places.build_roots.iter().map(|r| drive_of(r))).collect();
@@ -250,25 +302,50 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     drives.dedup();
     found.drives = drives.into_iter().filter_map(|root| space(&root)).collect();
 
-    let present = found.present.clone();
-    match crate::compact::left_notes(roots, &|id| present.contains(id)) {
-        Ok(notes) => found.notes = notes,
-        Err(e) => found.problems.push(format!("Handover notes: {e}")),
+    if found.transcripts_complete {
+        let present = found.present.clone();
+        match crate::compact::left_notes(roots, &|id| present.contains(id)) {
+            Ok(notes) => found.notes = notes,
+            Err(e) => found.problems.push(format!("Handover notes: {e}")),
+        }
     }
     found
 }
 
 /// The ids of every transcript in every account's `projects` folder, in lower case.
-pub fn transcript_ids(config: &Config) -> HashSet<String> {
+/// Returns an error if any account's `projects` folder (or a project subfolder) exists but cannot be read.
+pub fn transcript_ids(config: &Config) -> io::Result<HashSet<String>> {
     let mut ids = HashSet::new();
     let mut seen = HashSet::new();
     for account in &config.accounts {
         let projects = account.cli_dir.join("projects");
-        if !crate::sessions::first_visit(&mut seen, &projects) {
-            continue;
+        match std::fs::canonicalize(&projects) {
+            Ok(path) => {
+                if !seen.insert(path) {
+                    continue;
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&projects).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
-        for folder in std::fs::read_dir(&projects).into_iter().flatten().flatten() {
-            for file in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+        let entries = match std::fs::read_dir(&projects) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for folder in entries {
+            let folder = folder?;
+            if !folder.file_type()?.is_dir() {
+                continue;
+            }
+            let files = std::fs::read_dir(folder.path())?;
+            for file in files {
+                let file = file?;
                 let name = file.file_name();
                 if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) {
                     ids.insert(id.to_ascii_lowercase());
@@ -276,7 +353,7 @@ pub fn transcript_ids(config: &Config) -> HashSet<String> {
             }
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// Folders compared as the same folder: canonical where possible, in any case on Windows.
@@ -336,49 +413,43 @@ impl Busy {
     }
 }
 
-/// What a folder's `.git` says.
+/// What a folder's `.git` says when it is a left-over worktree folder.
 #[derive(Debug, PartialEq, Eq)]
 enum Marker {
-    /// In a repository (its main worktree) or one of its linked worktrees.
-    Repo { main: PathBuf },
     /// `tree` was a worktree; `main` is its repository's main worktree when that is still there.
     Loose { tree: PathBuf, main: Option<PathBuf> },
 }
 
-/// The marker of the nearest folder at or above `folder` that has a `.git`.
-fn marker(folder: &Path) -> Option<Marker> {
+/// The loose-worktree marker of the nearest folder at or above `folder` that has a `.git`.
+fn loose_marker(folder: &Path) -> Option<Marker> {
     if !folder.is_dir() {
         return None;
     }
     folder.ancestors().find(|tree| std::fs::symlink_metadata(tree.join(".git")).is_ok()).and_then(own_marker)
 }
 
-/// The marker of `tree`'s own `.git`, when it has one.
+/// `Some(Marker::Loose { .. })` when `tree`'s own `.git` is a file pointing to a
+/// `<main>/.git/worktrees/<name>` record that is confirmed missing (`NotFound`).
+/// Any other error reading `gitdir` (e.g. transiently unreadable) returns `None`.
 fn own_marker(tree: &Path) -> Option<Marker> {
     let dot = tree.join(".git");
     let meta = std::fs::symlink_metadata(&dot).ok()?;
-    let canonical = |p: &Path| canonical(p).unwrap_or_else(|| p.to_owned());
-    if meta.is_dir() {
-        return Some(Marker::Repo { main: canonical(tree) });
-    }
-    if !meta.is_file() {
+    if !meta.is_file() || is_link(&meta) {
         return None;
     }
     let text = String::from_utf8(crate::read_bounded(&dot, 4096).ok()?).ok()?;
     let gitdir = tree.join(text.trim().strip_prefix("gitdir:")?.trim());
-    if gitdir.is_dir() {
-        let common = match crate::read_bounded(&gitdir.join("commondir"), 4096) {
-            Ok(bytes) => gitdir.join(String::from_utf8(bytes).ok()?.trim()),
-            // A submodule's own git folder: its repository is itself.
-            Err(_) => return Some(Marker::Repo { main: canonical(tree) }),
-        };
-        let main = common.parent().filter(|_| common.file_name().is_some_and(|n| n == ".git"))?;
-        return Some(Marker::Repo { main: canonical(main) });
+    match std::fs::symlink_metadata(&gitdir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
     }
-    // `<main>/.git/worktrees/<name>`, gone.
+    // `<main>/.git/worktrees/<name>`, confirmed missing.
+    let canonical = |p: &Path| canonical(p).unwrap_or_else(|| p.to_owned());
     let common = gitdir.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees")).and_then(Path::parent)?;
-    let main =
-        common.parent().filter(|_| common.file_name().is_some_and(|n| n == ".git") && common.is_dir()).map(canonical);
+    let main = common
+        .parent()
+        .filter(|_| common.file_name().is_some_and(|n| n == ".git") && check_path(common).is_ok() && common.is_dir())
+        .map(canonical);
     Some(Marker::Loose { tree: tree.to_owned(), main })
 }
 
@@ -394,15 +465,15 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let out = command.output()?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if out.status.success() && out.stderr.is_empty() {
+        String::from_utf8(out.stdout).map_err(io::Error::other)
     } else {
         let said = String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("").to_owned();
         Err(io::Error::other(if said.is_empty() { format!("git ended with {}", out.status) } else { said }))
     }
 }
 
-/// One block of `git worktree list --porcelain`.
+/// One block of `git worktree list --porcelain -z`.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Listed {
     path: PathBuf,
@@ -412,11 +483,12 @@ struct Listed {
     prunable: bool,
 }
 
-fn parse_list(text: &str) -> Vec<Listed> {
+fn parse_list(text: &str) -> io::Result<Vec<Listed>> {
+    let text = text.strip_suffix("\0\0").ok_or_else(|| io::Error::other("invalid git worktree list"))?;
     let mut out = Vec::new();
-    for block in text.split("\n\n") {
+    for block in text.split("\0\0") {
         let mut l = Listed::default();
-        for line in block.lines() {
+        for line in block.split('\0') {
             let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
             match word {
                 "worktree" => l.path = PathBuf::from(rest),
@@ -427,56 +499,134 @@ fn parse_list(text: &str) -> Vec<Listed> {
                 _ => {}
             }
         }
-        if !l.path.as_os_str().is_empty() {
-            out.push(l);
+        if !l.path.is_absolute() {
+            return Err(io::Error::other("invalid path in git worktree list"));
         }
+        out.push(l);
     }
-    out
+    Ok(out)
+}
+
+fn listed_worktrees(repo: &Path) -> io::Result<Vec<Listed>> {
+    let listed = parse_list(&git(repo, &["worktree", "list", "--porcelain", "-z"])?)?;
+    if listed.first().is_none_or(|main| key(&main.path) != key(repo)) {
+        return Err(io::Error::other("git listed a different main worktree"));
+    }
+    Ok(listed)
 }
 
 /// The linked worktrees of the repository whose main worktree is `main`, each read.
 fn worktrees(main: &Path, busy: &Busy) -> io::Result<Vec<Worktree>> {
-    let mut listed = parse_list(&git(main, &["worktree", "list", "--porcelain"])?).into_iter();
+    let mut listed = listed_worktrees(main)?.into_iter();
     let Some(first) = listed.next() else { return Ok(Vec::new()) };
     let base = first.branch.clone();
-    Ok(listed.map(|l| read_worktree(&first.path, base.clone(), l, busy)).collect())
+    Ok(listed
+        .map(|l| {
+            let mut worktree = read_worktree(&first.path, base.clone(), l, busy);
+            if !worktree.gone && check_path(&worktree.path).is_ok() {
+                worktree.size = size_of(&worktree.path);
+            }
+            worktree
+        })
+        .collect())
 }
 
 fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> Worktree {
-    let gone = l.prunable || !l.path.is_dir();
+    let gone = std::fs::symlink_metadata(&l.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     let mut w = Worktree {
         repo: repo.to_owned(),
         busy: !gone && busy.holds(&l.path),
         path: l.path,
         branch: l.branch,
+        head: l.head,
         base,
         merged: false,
         changes: 0,
+        ignored: 0,
         unpushed: 0,
         locked: l.locked,
         gone,
         size: 0,
-        error: None,
+        error: (l.prunable && !gone).then(|| "Git marks this existing folder as prunable".into()),
     };
-    if gone {
+    if w.error.is_some() {
         return w;
     }
-    w.size = size_of(&w.path);
-    if let Err(e) = read_state(&mut w, &l.head) {
+    let state = if gone { read_commit_state(&mut w) } else { read_state(&mut w) };
+    if let Err(e) = state {
         w.error = Some(e.to_string());
     }
     w
 }
 
-/// Changes, merged and unpushed, read again.
-fn read_state(w: &mut Worktree, head: &str) -> io::Result<()> {
-    w.changes = git(&w.path, &["status", "--porcelain"])?.lines().filter(|l| !l.trim().is_empty()).count();
-    let head = if head.is_empty() { git(&w.path, &["rev-parse", "HEAD"])?.trim().to_owned() } else { head.to_owned() };
+/// Changes, ignored files, merged and unpushed, read again.
+fn read_state(w: &mut Worktree) -> io::Result<()> {
+    check_path(&w.path.join(".git"))?;
+    if key(&crate::grouping::project(&w.path).root) != key(&w.repo) {
+        return Err(io::Error::other("the folder no longer belongs to the listed repository"));
+    }
+    let tracked = git(&w.path, &["ls-files", "-v", "-z"])?;
+    if tracked.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
+        return Err(io::Error::other("git is skipping files or has unmerged entries"));
+    }
+    let status = git(
+        &w.path,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "-z",
+        ],
+    )?;
+    let mut entries = status.split('\0');
+    let (mut changes, mut ignored) = (0usize, 0usize);
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() && entries.clone().next().is_none() {
+            break;
+        }
+        let (code, rel) = entry
+            .get(..2)
+            .zip(entry.get(3..))
+            .filter(|_| entry.as_bytes().get(2) == Some(&b' '))
+            .ok_or_else(|| io::Error::other("invalid git status"))?;
+        if code == "!!" {
+            let trimmed = rel.trim_end_matches('/');
+            let target = w.path.join("target");
+            let is_own_target = trimmed == "target" && is_target(&target) && build_size(&target).is_ok();
+            if !is_own_target {
+                ignored += 1;
+            }
+        } else {
+            changes += 1;
+            if code.starts_with('R') || code.starts_with('C') || code.ends_with('R') || code.ends_with('C') {
+                entries.next().ok_or_else(|| io::Error::other("incomplete git status"))?;
+            }
+        }
+    }
+    w.changes = changes;
+    w.ignored = ignored;
+    let head = git(&w.path, &["rev-parse", "HEAD"])?;
+    let head = head.trim();
+    if head != w.head {
+        return Err(io::Error::other("the checkout changed while Git was reading it"));
+    }
+    read_commit_state(w)
+}
+
+fn read_commit_state(w: &mut Worktree) -> io::Result<()> {
+    let head = w.head.as_str();
+    if head.is_empty() {
+        return Err(io::Error::other("Git did not report the checkout's commit"));
+    }
     w.merged = match &w.base {
-        Some(base) => is_ancestor(&w.repo, &head, base)?,
+        Some(base) => is_ancestor(&w.repo, head, base)?,
         None => false,
     };
-    let count = git(&w.repo, &["rev-list", "--count", &head, "--not", "--remotes"])?;
+    let count = git(&w.repo, &["rev-list", "--count", head, "--not", "--remotes"])?;
     w.unpushed = count.trim().parse().map_err(|_| io::Error::other("git gave no count"))?;
     Ok(())
 }
@@ -499,10 +649,138 @@ fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
     }
 }
 
-/// A folder of cargo's build output: its `CACHEDIR.TAG` says cargo made it.
+/// Normalizes `.` and `..` lexically without following symlinks on disk.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    // Keep an unsafe or unreadable spelling so it can only be listed.
+    if has_link_component(path).unwrap_or(true) {
+        return path.to_owned();
+    }
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// True when `path` itself or a component traversed to reach it is a symlink or junction.
+fn has_link_component(path: &Path) -> io::Result<bool> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(io::Error::other("the path is not absolute"));
+    }
+    let mut cur = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return Err(io::Error::other("the path leaves its root"));
+                }
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if is_link(&meta) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Check the approved spelling, including components that a later `..` would cancel.
+pub fn check_path(path: &Path) -> io::Result<()> {
+    if has_link_component(path)? {
+        return Err(io::Error::other("the path is or goes through a link"));
+    }
+    Ok(())
+}
+
+fn check_loose_contents(path: &Path) -> io::Result<()> {
+    check_path(path)?;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        #[cfg(windows)]
+        if entry.path().as_os_str().to_string_lossy().encode_utf16().count() >= crate::delete::TOO_LONG {
+            return Err(io::Error::other("a path inside it is too long for the Recycle Bin"));
+        }
+        if entry.file_name() != ".git" {
+            return Err(io::Error::other("the former worktree still has files Git can no longer verify"));
+        }
+        check_path(&entry.path())?;
+    }
+    Ok(())
+}
+
+/// Reads the whole cache without following links. A cache tag does not authorize removing a
+/// repository or arbitrary files alongside Cargo's output.
+fn build_size(path: &Path) -> io::Result<u64> {
+    check_path(path)?;
+    let mut dirs = vec![path.to_owned()];
+    let mut size = 0u64;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let child = entry.path();
+            let name = entry.file_name();
+            let meta = std::fs::symlink_metadata(&child)?;
+            if name.eq_ignore_ascii_case(".git") {
+                return Err(io::Error::other("the build folder contains a Git repository"));
+            }
+            if is_link(&meta) {
+                size = size.saturating_add(meta.len());
+                continue;
+            }
+            if dir == path {
+                let name = name.to_str().ok_or_else(|| io::Error::other("an unreadable name in the build folder"))?;
+                let cargo_entry = if meta.is_dir() {
+                    matches!(name, "debug" | "release" | "doc" | "tmp")
+                        || child.join(".fingerprint").is_dir()
+                        || child.join("debug").join(".fingerprint").is_dir()
+                        || child.join("release").join(".fingerprint").is_dir()
+                } else {
+                    meta.is_file()
+                        && matches!(
+                            name,
+                            "CACHEDIR.TAG"
+                                | ".rustc_info.json"
+                                | ".future-incompat-report.json"
+                                | ".rustdoc_fingerprint.json"
+                                | ".cargo-lock"
+                        )
+                };
+                if !cargo_entry {
+                    return Err(io::Error::other(format!("unrecognized content in the build folder: {name}")));
+                }
+            }
+            if meta.is_dir() {
+                dirs.push(child);
+            } else if meta.is_file() {
+                size = size.saturating_add(meta.len());
+            } else {
+                return Err(io::Error::other("the build folder contains a special file"));
+            }
+        }
+    }
+    Ok(size)
+}
+
+/// A folder of cargo's build output: its `CACHEDIR.TAG` says cargo made it (and `dir` itself is
+/// not a symlink or junction).
 pub fn is_target(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-        && crate::read_bounded(&dir.join("CACHEDIR.TAG"), 4096).is_ok_and(|bytes| {
+    let tag_path = dir.join("CACHEDIR.TAG");
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
+        && std::fs::symlink_metadata(&tag_path).is_ok_and(|m| m.is_file() && !is_link(&m))
+        && crate::read_bounded(&tag_path, 4096).is_ok_and(|bytes| {
             let tag = String::from_utf8_lossy(&bytes);
             tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55") && tag.contains("cargo")
         })
@@ -541,32 +819,75 @@ fn target_dir_in(text: &str) -> Option<String> {
 
 /// Removes a clean worktree with `git worktree remove` (never forced), after reading it again:
 /// work found in it, a lock or a session in it refuse.
-pub fn remove_worktree(w: &Worktree, busy: &[PathBuf]) -> Result<(), String> {
-    let busy = Busy::new(busy);
-    let path = w.path.to_string_lossy().into_owned();
-    let listed = parse_list(&git(&w.repo, &["worktree", "list", "--porcelain"]).map_err(|e| e.to_string())?);
+pub fn remove_worktree(w: &Worktree, busy: impl FnOnce() -> Result<Vec<PathBuf>, String>) -> Result<(), String> {
+    let path = w.path.to_str().ok_or("the worktree path is not UTF-8")?;
+    check_path(&w.repo.join(".git")).map_err(|e| e.to_string())?;
+    let listed = listed_worktrees(&w.repo).map_err(|e| e.to_string())?;
     let base = listed.first().and_then(|l| l.branch.clone());
-    let Some(l) = listed.into_iter().skip(1).find(|l| key(&l.path) == key(&w.path)) else {
+    let Some(l) = listed.into_iter().skip(1).find(|l| l.path == w.path) else {
         return Err("git no longer lists it".into());
     };
-    let now = read_worktree(&w.repo, base, l, &busy);
+    if l.branch != w.branch || l.head != w.head {
+        return Err("its checkout changed since it was listed".into());
+    }
+    if w.gone {
+        if Busy::new(&busy()?).holds(&w.path) || l.locked {
+            return Err("the worktree is busy or locked".into());
+        }
+        check_path(w.path.parent().ok_or("the path has no parent")?).map_err(|e| e.to_string())?;
+        if !l.prunable || !std::fs::symlink_metadata(&w.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Err("the worktree is no longer confirmed gone".into());
+        }
+        let now = read_worktree(&w.repo, base, l, &Busy::new(&[]));
+        if let Some(why) = now.kept() {
+            return Err(why);
+        }
+        if !now.gone || !std::fs::symlink_metadata(&w.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Err("the worktree folder reappeared".into());
+        }
+        // Git can forget a missing worktree. The non-forced remove also refuses a dirty one.
+        return git(&w.repo, &["worktree", "remove", "--", path]).map(|_| ()).map_err(|e| e.to_string());
+    }
+    check_path(&w.path.join(".git")).map_err(|e| e.to_string())?;
+    let mut now = read_worktree(&w.repo, base, l, &Busy::new(&[]));
+    now.busy = Busy::new(&busy()?).holds(&w.path);
     if let Some(why) = now.kept() {
         return Err(why);
     }
-    git(&w.repo, &["worktree", "remove", &path]).map(|_| ()).map_err(|e| e.to_string())
+    if now.gone {
+        return Err("its folder disappeared since it was listed".into());
+    }
+    check_path(&w.path.join(".git")).map_err(|e| e.to_string())?;
+    git(&w.repo, &["worktree", "remove", "--", path]).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Moves a folder that once was a worktree to the Recycle Bin (it may hold work git can no longer
-/// tell of), after checking again that it is one and that nothing works in it.
-pub fn remove_loose(l: &Loose, busy: &[PathBuf], bin: &dyn Bin) -> Result<(), String> {
-    if !matches!(own_marker(&l.path), Some(Marker::Loose { .. })) {
+/// Recycles an empty former worktree after Git confirms it is unregistered.
+pub fn remove_loose(
+    l: &Loose,
+    busy: impl FnOnce() -> Result<Vec<PathBuf>, String>,
+    bin: &dyn Bin,
+) -> Result<(), String> {
+    check_loose_contents(&l.path).map_err(|e| e.to_string())?;
+    let Some(Marker::Loose { main: Some(repo), .. }) = own_marker(&l.path) else {
         return Err("it is no longer a left-over worktree folder".into());
-    }
-    if Busy::new(busy).holds(&l.path) {
-        return Err("a running session or an open tab works in it".into());
+    };
+    if l.repo.as_ref() != Some(&repo) {
+        return Err("its repository changed since it was listed".into());
     }
     bin.check(&[&l.path]).map_err(|e| e.to_string())?;
-    bin.recycle(&l.path).map_err(|e| e.to_string())?;
+    check_path(&repo.join(".git")).map_err(|e| e.to_string())?;
+    let listed = listed_worktrees(&repo).map_err(|e| format!("git could not confirm it is unregistered: {e}"))?;
+    if listed.iter().any(|w| key(&w.path) == key(&l.path)) {
+        return Err("git still lists it as a worktree".into());
+    }
+    if Busy::new(&busy()?).holds(&l.path) {
+        return Err("a running session or an open tab works in it".into());
+    }
+    check_loose_contents(&l.path).map_err(|e| e.to_string())?;
+    if !matches!(own_marker(&l.path), Some(Marker::Loose { main: Some(current), .. }) if current == repo) {
+        return Err("its worktree marker changed during removal checks".into());
+    }
+    bin.recycle_only(&l.path).map_err(|e| e.to_string())?;
     match l.path.try_exists() {
         Ok(false) => Ok(()),
         _ => Err("it is still there".into()),
@@ -574,16 +895,22 @@ pub fn remove_loose(l: &Loose, busy: &[PathBuf], bin: &dyn Bin) -> Result<(), St
 }
 
 /// Deletes cargo's build output for good (cargo builds it again), after checking again that it
-/// is cargo's and that nothing works in it or its project.
-pub fn remove_build(b: &Build, busy: &[PathBuf]) -> Result<(), String> {
+/// is cargo's, that no component of its path is a symlink or junction, and that nothing works in
+/// it or its project. Deletes with a walker that never follows links.
+pub fn remove_build(b: &Build, busy: impl FnOnce() -> Result<Vec<PathBuf>, String>) -> Result<(), String> {
+    check_path(&b.path).map_err(|e| e.to_string())?;
     if !is_target(&b.path) {
         return Err("it no longer holds cargo's build output".into());
     }
-    let busy = Busy::new(busy);
-    if busy.holds(&b.path) || b.project.as_deref().is_some_and(|p| busy.holds(p)) {
+    build_size(&b.path).map_err(|e| e.to_string())?;
+    let busy = Busy::new(&busy()?);
+    if busy.holds(&b.path) || b.projects.iter().any(|p| busy.holds(p)) {
         return Err("a running session or an open tab works in its project".into());
     }
-    remove_for_good(&b.path).map_err(|e| e.to_string())
+    // The standard library walks directories without following links, using handle-relative
+    // traversal on Windows and Unix to avoid following a link swapped in during the walk.
+    check_path(&b.path).map_err(|e| e.to_string())?;
+    std::fs::remove_dir_all(&b.path).map_err(|e| e.to_string())
 }
 
 /// "1.4 GB", "820 MB", "12 KB", "0 bytes".

@@ -152,6 +152,7 @@ fn what_is_ticked_is_removed_and_work_stays() {
     }
     put(&root.join("busy-work").join("draft.txt"), "uncommitted");
     std::fs::remove_dir_all(main.join(".git").join("worktrees").join("was")).unwrap();
+    std::fs::remove_file(root.join("was").join("README")).unwrap();
     let named = root.join("cargo-build");
     put(&named.join("tiles").join("CACHEDIR.TAG"), CARGO_TAG);
     put(&named.join("tiles").join("debug").join("tiles"), &"x".repeat(4096));
@@ -188,4 +189,98 @@ fn what_is_ticked_is_removed_and_work_stays() {
     assert_eq!(st.marks.session_count(), 0);
     assert!(root.join("busy-work").join("draft.txt").is_file(), "work stays");
     assert!(main.join("README").is_file());
+}
+
+#[test]
+fn command_id_is_253() {
+    assert_eq!(COMMAND, 253);
+}
+
+#[test]
+fn reopening_drops_stale_scan_generation() {
+    let mut st = readme_shots::window(true);
+    let mut d = Box::new(Housekeeping::new());
+    st.housekeeping_gen = 1;
+    d.generation = 1;
+    d.phase = Phase::Looking;
+    // Reopen increments generation to 2.
+    st.housekeeping_gen = 2;
+    d.generation = 2;
+    let stale = Update::Found { generation: 1, found: Box::new(demo()), marks: Vec::new(), marks_total: 0 };
+    assert!(d.apply(stale).is_none());
+    assert_eq!(d.phase, Phase::Looking, "stale scan must be dropped");
+    let fresh = Update::Found { generation: 2, found: Box::new(demo()), marks: Vec::new(), marks_total: 0 };
+    assert!(d.apply(fresh).is_none());
+    assert_eq!(d.phase, Phase::List, "matching generation applies");
+}
+
+#[test]
+fn marks_removal_runs_through_save_queue_off_window_thread() {
+    let root = Scratch::created("cs-hk-marks-queue");
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    let gone = "88888888-0000-4000-8000-000000000008";
+    st.marks.rename(gone, &root.join("projects").join(format!("{gone}.jsonl")), "Gone");
+    st.marks.save(&roots).unwrap();
+
+    crate::save_queue::set_threaded(true);
+    let mut d = open(&mut st);
+    let row = line_of(&d, "1 of 1 entries");
+    d.click(&mut st, ROW + row as u32);
+    d.click(&mut st, OK);
+    assert!(d.click(&mut st, OK), "Remove");
+    crate::save_queue::set_threaded(false);
+
+    assert_eq!(d.phase, Phase::Done);
+    assert!(d.outcomes.iter().all(|o| o.result.is_ok()), "{:?}", d.outcomes);
+    assert_eq!(st.marks.session_count(), 0);
+}
+
+#[test]
+fn remove_rechecks_running_sessions_and_transcripts_before_acting() {
+    let root = Scratch::created("cs-hk-recheck");
+    let root = std::fs::canonicalize(&*root).unwrap();
+    let root = match root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => root,
+    };
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    let main = root.join("repo");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    put(&main.join("README"), "repo");
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "first"]);
+    let wt = root.join("clean");
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "clean"]);
+
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    let mut s = crate::demo::scan(&st.config).sessions[0].clone();
+    s.cwd = main.clone();
+    st.sessions = vec![s];
+    st.by_id = st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    let gone = "77777777-0000-4000-8000-000000000007";
+    let note = claude_switch_core::compact::save(&roots, gone, "the note").unwrap();
+
+    let mut d = open(&mut st);
+    let wt_row = line_of(&d, "clean");
+    let note_row = line_of(&d, "1 note");
+    d.click(&mut st, ROW + wt_row as u32);
+    d.click(&mut st, ROW + note_row as u32);
+    d.click(&mut st, OK);
+
+    // Before Remove: a live session starts in `wt`, and the transcript for `gone` appears on disk.
+    let pid = std::process::id();
+    let cli_dir = &st.config.accounts[0].cli_dir;
+    put(
+        &cli_dir.join("sessions").join(format!("{pid}.json")),
+        &format!(r#"{{"pid":{pid},"sessionId":"{gone}","cwd":{}}}"#, serde_json::to_string(&wt).unwrap()),
+    );
+    put(&cli_dir.join("projects").join("-repo").join(format!("{gone}.jsonl")), "{}\n");
+
+    assert!(d.click(&mut st, OK), "Remove");
+    assert_eq!(d.phase, Phase::Done);
+    assert!(d.outcomes.iter().all(|o| o.result.is_err()), "both must be kept: {:?}", d.outcomes);
+    assert!(wt.is_dir(), "now-busy worktree stays");
+    assert!(note.is_file(), "note of now-present transcript stays");
 }

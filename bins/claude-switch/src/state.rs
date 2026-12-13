@@ -292,6 +292,8 @@ pub struct AppState {
     pub toasts: Stack<String>,
     pub info: Option<InfoBar>,
     pub dialog: Option<Dialog>,
+    /// Generation counter for housekeeping scans so stale results are dropped.
+    pub housekeeping_gen: u64,
     pub settings_category: Option<&'static str>,
     /// What Settings › Claude Code › Advanced read, and its search and account.
     pub cc_page: crate::dialogs::CcPage,
@@ -461,6 +463,7 @@ impl AppState {
             toasts: Stack::new(),
             info: None,
             dialog: None,
+            housekeeping_gen: 0,
             settings_category: None,
             cc_page: Default::default(),
             cc_status: Default::default(),
