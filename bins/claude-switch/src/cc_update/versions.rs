@@ -1,63 +1,30 @@
 //! The Claude Code version each tab runs: Claude Code writes it into its record of the running
-//! session (`<config folder>/sessions/<pid>.json`, `"version"`), read once per process. A tab that
-//! runs a version newer than the newest one the compatibility check passed (Claude Code updated
-//! itself, or was updated by hand) is said once per version: Chat may misread its screens. With
-//! the start-up update off, any version the check has not passed is said instead, once per
-//! version across starts (remembered in `claude-code-ok.json`).
-
-use std::collections::HashMap;
-use std::path::Path;
+//! session (`<config folder>/sessions/<pid>.json`, `"version"`), which `running::scan` already
+//! reads together with the session id (`Running::version`). Taking it from that record avoids
+//! re-reading the file or caching by pid alone, which would credit another session's version to
+//! the wrong tab if the system reused a process id. A tab that runs a version newer than the
+//! newest one the compatibility check passed (Claude Code updated itself, or was updated by hand)
+//! is said once per version: Chat may misread its screens. With the start-up update off, any
+//! version the check has not passed is said instead, once per version across starts (remembered
+//! in `claude-code-ok.json`).
 
 use mdshared_app::update::Version;
 
 use crate::state::AppState;
 use crate::tabs::Tab;
 
-/// The version in a running session's record, if it names one.
-pub fn session_version(cli_dir: &Path, pid: u32) -> Option<Version> {
-    let file = cli_dir.join("sessions").join(format!("{pid}.json"));
-    let bytes = claude_switch_core::read_bounded(&file, 256 * 1024).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    Version::parse(v.get("version")?.as_str()?).ok()
-}
-
-/// How many times a process's record is read before its version is taken as unknown: Claude Code
-/// writes the record a moment after it starts, so a first read may find none.
-const READS: u8 = 5;
-
-/// What was read, by process (the version, or none yet with the reads made), and the versions
-/// already warned of.
+/// Versions already warned of in this run.
 #[derive(Default)]
 pub struct Seen {
-    by_pid: HashMap<u32, (Option<Version>, u8)>,
     warned: Vec<Version>,
 }
 
 impl AppState {
-    /// The running CLI process of a tab, with its account's config folder.
-    fn cc_tab_process(&self, tab: &Tab) -> Option<(u32, std::path::PathBuf)> {
-        let id = tab.resume_id.as_deref()?;
-        let running = self.running.iter().find(|r| r.session_id == id && r.app == claude_switch_core::App::Cli)?;
-        let account = claude_switch_core::account(&self.config, &running.account).ok()?;
-        Some((running.pid, account.cli_dir.clone()))
-    }
-
-    /// Reads the version of each tab's process not read yet (at each look at the running
-    /// sessions; a record not written yet is read again, up to [`READS`] times), forgets
-    /// processes that ended, and warns of a version newer than the newest checked one.
+    /// Warns of any tab whose running-session record names a version newer than the newest
+    /// checked one (or, with the start-up update off, one that has not passed the check).
     pub fn cc_note_versions(&mut self) {
         if self.source.is_demo() {
             return;
-        }
-        let processes: Vec<(u32, std::path::PathBuf)> =
-            self.tabs.list.iter().filter_map(|tab| self.cc_tab_process(tab)).collect();
-        let seen = &mut self.cc_update.seen;
-        seen.by_pid.retain(|pid, _| self.running.iter().any(|r| r.pid == *pid));
-        for (pid, cli_dir) in processes {
-            let entry = seen.by_pid.entry(pid).or_insert((None, 0));
-            if entry.0.is_none() && entry.1 < READS {
-                *entry = (session_version(&cli_dir, pid), entry.1 + 1);
-            }
         }
         self.cc_warn_newer();
     }
@@ -135,11 +102,11 @@ impl AppState {
         true
     }
 
-    /// The version a tab's process runs, when read.
+    /// The version a tab's process runs, from the running-session record already read by the scan.
     pub fn cc_tab_version(&self, tab: &Tab) -> Option<Version> {
         let id = tab.resume_id.as_deref()?;
-        let pid = self.running.iter().find(|r| r.session_id == id)?.pid;
-        self.cc_update.seen.by_pid.get(&pid).and_then(|(v, _)| v.clone())
+        let running = self.running.iter().find(|r| r.session_id == id && r.app == claude_switch_core::App::Cli)?;
+        Version::parse(running.version.as_deref()?).ok()
     }
 
     /// The tab tip's line for its version: "Claude Code 2.1.333", and when it is newer than the
@@ -165,12 +132,5 @@ impl AppState {
         let parts: Vec<String> =
             counts.iter().map(|(v, n)| if *n > 1 { format!("{v} ×{n}") } else { v.to_string() }).collect();
         (!parts.is_empty()).then(|| parts.join(" · "))
-    }
-}
-
-#[cfg(test)]
-impl Seen {
-    pub fn put(&mut self, pid: u32, version: Option<Version>) {
-        self.by_pid.insert(pid, (version, 1));
     }
 }

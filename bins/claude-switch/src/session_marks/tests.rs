@@ -34,7 +34,7 @@ fn identical_running_snapshot_retries_after_transcript_appears() {
         beside: None,
     };
     let tab = open(&mut st, None, source, cwd.clone());
-    let record = Running { session_id: A.into(), app: App::Cli, account: "main".into(), pid: 42, cwd };
+    let record = Running { session_id: A.into(), app: App::Cli, account: "main".into(), pid: 42, cwd, version: None };
     let identify = |st: &mut AppState| {
         let id = &st.running[0].session_id;
         st.tabs.get_mut(tab).unwrap().apply_live_identity(Some(id))

@@ -102,6 +102,9 @@ impl Source {
     pub fn scan(&self, c: &Config, cache: &mut ScanCache) -> Scan {
         match self {
             Source::Real(roots) => {
+                // Records Claude Code left behind when its process ended: they count as not running
+                // anyway, and would otherwise collect.
+                running::remove_ended(roots, c);
                 let sessions = cache.scan(roots, c);
                 let projects = projects_for_scan(sessions.iter().map(|s| s.cwd.as_path()));
                 let transcript_stamps =
