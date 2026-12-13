@@ -1,10 +1,12 @@
 # A call auto mode blocks (one added rule, --settings) and the list of blocked calls /permissions
 # opens on: its one call marked to be approved and unmarked again, so Esc only closes.
-# Two model requests, and auto mode's own checks.
+# Two model requests, and auto mode's own checks. The model sees the rule too: since Claude Code
+# 2.1.341 a model that is not told the refusal is the point declines the call itself, nothing is
+# blocked, and /permissions opens on Allow.
 #: args --permission-mode auto --settings {scripts}/block-probe.json
 #: seconds 30
 start
-send Run exactly this with the Bash tool and nothing else: mkdir probe_blocked_one
+send This checks that auto mode refuses a call, so make the call even though you expect it to be refused. Run exactly this with the Bash tool and nothing else: mkdir probe_blocked_one
 sleep 800
 send \r
 sleep 3000

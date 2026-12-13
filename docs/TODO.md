@@ -11,7 +11,8 @@ Updated 2026-12-13. Read `DESIGN.md` first.
   top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
 - **Open pull requests:** Dependabot's cargo update (#44, superseding #41). **Open issues:** #40 and #42, Claude Code
   2.1.341 and 2.1.346 failing the daily check (readers fixed on `todo/cc-compat`; a live `cli-compat` run of
-  2.1.346 against that branch on 2026-12-13 read 222 of 227 states, and the two scripts left are under "Open").
+  2.1.346 against that branch on 2026-12-13 read 222 of 227 states; the two scripts left are changed there and wait
+  for another live run, which needs the owner's go-ahead).
 - **In a cloud session (Linux container, no Windows desktop):** `cargo build`, `cargo test --workspace`, clippy and
   fmt run there (the Linux port is in `main`); the Windows and macOS halves are checked by CI's other jobs, so push a
   branch, open a PR and let CI pass before merging. Not available there: the running app on the owner's PC, the
@@ -44,7 +45,6 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 
 ## Open
 
-- **The list of blocked calls in Claude Code 2.1.341 and later** (found 2026-12-13, live `cli-compat` run of 2.1.346 against `todo/cc-compat`, the owner's go-ahead): `blocked` stops at `wait Enter to approve` after `/permissions`, in any case, so `list`, `marked`, `unmarked` and `closed` are never recorded. It read 5 of 5 on 2.1.340 (runs of 2026-12-09) and stops the same way on 2.1.341 (2026-12-10). Either `/permissions` no longer opens on the blocked list or its hint changed. Read `blocked/aborted.txt` in the run's `cli-compat-2.1.346` artifact (not reachable from a cloud session), then fix the script or the reader (`attention.rs`, the blocked list's rows). In the same run `agents-below/agents_later` read as working once and again on its retry (the two agents finished before the second snapshot, with Haiku); it read 2 of 2 on a retry on 2026-12-11 with the same version, so it is timing, not a reader: a longer task for the agents would steady it.
 - **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13, two ChatGPT screenshots): a long paste in Chat's message box becomes a card above the text (an icon, the paste's first line cut short, "Pasted text" and a "Show in text field ›" link that puts it back into the box as text), so the draft stays short; it is sent as the full text, as now. In the conversation (Chat and the Session view) the sent message shows the same card beside the typed text, and a click opens the pasted text in the viewer pane (title "Pasted text", Copy, scrollable). Where each paste sits is known: Claude Code records a long paste inside `<pasted_content id="N">` tags, which Switch takes out today (DESIGN.md line ~1033, the Prompt row), so old messages get cards too; one card per tag. Decide: the size that makes a card (Claude Code's own marker, `[Pasted text #n +m lines]`, is the natural one); several pastes in one message; how the rich paste (`rich_paste.rs`, HTML to Markdown) and pictures sit beside cards; that sending through the terminal still pastes the text whole (`IN_PLACE_INLINE` and the echo wait); Rewind and Edit of a message with cards; search finds text inside a card. Code: `view/chat/input.rs`, `composer.rs`, `rich_paste.rs`, the sent bubble (`Preview::sent`) and the viewer.
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13): handovers no longer leave duplicates, but copies still collect (Open a copy, forks, `--fork-session`, account copies from before `account_copy.rs`). A manual scan on 2026-12-10 found 8: sessions whose every user and assistant record (matched by content, not uuid) is also in a longer session that begins the same. An action lists them first (name, folder, date, the session that holds it all), then sends the ticked ones to the Recycle Bin through `delete::delete` (transcript and its own folder). Never a running session, nothing changed in the last 15 minutes, and two sessions that went on separately from one handover note are not duplicates (each holds turns the other lacks). The same scan's other rule, an original with no turns after a handover note that names it, is a second category for older leftovers.
 - **A housekeeping page** (owner, 2026-12-13): one place that lists what is left behind, with sizes, and removes it on a click: git worktrees of the session folders' repositories (branch merged or not, uncommitted or unpushed work named, `git worktree remove` only when clean), folders that once were worktrees and are no longer registered, handover notes in `%APPDATA%\\claude-switch\\handover` whose sessions are gone, `marks.json` entries for sessions that no longer exist (67 of 258 on 2026-12-13), and build output (the cargo build folders under `D:\\cargo-build`, `E:\\cargo-target`) with the free space of each drive. Nothing is removed without the list shown first; worktrees with work in them are only listed.
@@ -174,7 +174,14 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   clipboard), `rewind-task`'s task files, and every script against the real recordings; the
   installed version stays at 2.1.340 until a live `cli-compat` run of the newest version passes.
   The owner's go-ahead came on 2026-12-13: that run, against this branch, read 222 of 227 states
-  and 35 of 37 scripts, all 96 JSON-mode names; `blocked` and `agents-below` are under "Open".
+  and 35 of 37 scripts, all 96 JSON-mode names. `blocked` stopped at `wait Enter to approve`
+  (as since 2.1.341; 5 of 5 on 2.1.340): its recording (the owner sent `blocked/aborted.txt`)
+  shows Haiku declining the call itself, quoting the auto-mode rule it now sees, so nothing was
+  blocked and `/permissions` opened on Allow. The prompt now says the refusal is what is checked,
+  and the rule in `block-probe.json` says the call is expected. `agents-below/agents_later` read
+  as working twice (it passed on a retry on 2026-12-11): Haiku ended the agents' two hundred
+  numbers before the second snapshot, so they count to five hundred now. Not checked: either
+  change, until the next live run.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project
