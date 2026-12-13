@@ -481,7 +481,7 @@ fn delete_to_bin_keeps_backup_and_reports_path_if_bin_nukes_without_confirming()
     let s = setup("delete-to-bin-nuke-transcript");
     let orig = std::fs::read(&s.transcript).unwrap();
     let bin = NukingBin { nuke_name: format!("{ID}.jsonl"), inner: s.bin() };
-    let Err(Refusal::Io(msg)) =
+    let Err(Refusal::RecycleUnconfirmed(msg)) =
         delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
     else {
         panic!("expected refusal")
