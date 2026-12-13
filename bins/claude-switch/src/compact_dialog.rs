@@ -8,7 +8,7 @@ use crate::compact_open::{self, names};
 use crate::compact_runner as runner;
 use crate::dialogs::{CANCEL, Dialog, OK};
 use crate::source::Source;
-use crate::state::{AppState, Target};
+use crate::state::{AppState, PollJob, Target, poll_job};
 use claude_switch_core::{Session, compact};
 pub use draw::draw_history_row;
 use editor::Editor;
@@ -97,6 +97,9 @@ pub struct Cache {
     pub auto: crate::auto_handover::Watcher,
     /// Imported sessions whose Hand over dialog opens next (`import_dialog`).
     pub imports: std::collections::VecDeque<crate::import_dialog::Queued>,
+    /// Codex CLI and the ChatGPT app, probed off the window thread (`codex_open::Offers`).
+    pub(crate) offers: Option<crate::codex_open::Offers>,
+    pub(crate) offers_job: Option<Job<crate::codex_open::Offers>>,
 }
 
 pub(crate) enum Update {
@@ -187,6 +190,8 @@ pub struct Compact {
     generating: bool,
     /// The handover was opened (in the CLI or OpenCode): closing does not keep it.
     acted: bool,
+    /// Queued background Codex opening id while "In Codex CLI" is starting (`codex_open`).
+    opening_codex: Option<u64>,
     /// A review that opened by itself ignores keys, and clicks that act, until then.
     settle_until: Option<Instant>,
     /// A review that opened by itself has the dialog focused, not its editor or name field:
@@ -350,6 +355,7 @@ impl AppState {
         if let Source::Real(roots) = &self.source {
             // A different window may have saved the default since this window opened.
             self.config.compact = claude_switch_core::config::load(roots).compact;
+            self.ensure_codex_offers();
         }
         let mut dialog = Compact::new(self, session, account);
         if history {
@@ -374,12 +380,53 @@ impl AppState {
         self.dialog = Some(Dialog::Compact(Box::new(dialog)));
     }
 
+    /// Probes whether Codex CLI and the ChatGPT app are installed on a background thread and
+    /// caches the answer for handover reviews (`take_compact_jobs`).
+    pub(crate) fn ensure_codex_offers(&mut self) {
+        if !self.source.is_demo() {
+            self.probe_codex_offers_with(crate::codex_open::Offers::detect);
+        }
+    }
+
+    pub(crate) fn probe_codex_offers_with<F>(&mut self, detect: F)
+    where
+        F: FnOnce() -> crate::codex_open::Offers + Send + 'static,
+    {
+        if self.compact.offers_job.is_some() {
+            return;
+        }
+        if let Ok(job) = Job::start(self.wake_fn(), move |_, _| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(detect)).unwrap_or_default()
+        }) {
+            self.compact.offers_job = Some(job);
+        }
+    }
+
     pub fn take_compact_jobs(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(job) = &self.compact.offers_job {
+            match poll_job(job) {
+                PollJob::Done(offers) => {
+                    self.compact.offers = Some(offers);
+                    self.compact.offers_job = None;
+                    if let Some(Dialog::Compact(dialog)) = &mut self.dialog {
+                        dialog.offers = offers;
+                    }
+                    for bg in &mut self.compact.jobs.list {
+                        bg.dialog.offers = offers;
+                    }
+                    changed = true;
+                }
+                PollJob::Panicked => {
+                    self.compact.offers_job = None;
+                }
+                PollJob::Pending => {}
+            }
+        }
         self.compact.retiring.retain(Job::running);
         let Some(Dialog::Compact(mut dialog)) = self.dialog.take_if(|d| matches!(d, Dialog::Compact(_))) else {
-            return false;
+            return changed;
         };
-        let mut changed = false;
         if let Some(job) = &dialog.job
             && !job.running()
         {
@@ -455,7 +502,7 @@ impl Compact {
             models: vec![CLAUDE_ENTRY.into()],
             model: 0,
             tried_opencode: false,
-            offers: if st.source.is_demo() { Default::default() } else { crate::codex_open::Offers::detect() },
+            offers: if st.source.is_demo() { Default::default() } else { st.compact.offers.unwrap_or_default() },
             claude_chosen: false,
             note: None,
             focus: Editor::default(),
@@ -478,6 +525,7 @@ impl Compact {
             open_in_at: None,
             generating: false,
             acted: false,
+            opening_codex: None,
             settle_until: None,
             unfocused: false,
             import: None,
@@ -922,18 +970,42 @@ impl Compact {
     }
 
     /// "In Codex CLI" / "In ChatGPT app": like In OpenCode, the original is never deleted here.
-    fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<(), String> {
+    /// Returns `true` when already opened synchronously (ChatGPT or demo Codex); `false` when a
+    /// real Codex opening was queued off the window thread (the review stays unmarked until the
+    /// tab attaches and returns with the error on failure).
+    fn open_elsewhere(&mut self, st: &mut AppState, now: Instant, chatgpt: bool) -> Result<bool, String> {
         let saved = self.keep_for_elsewhere(st)?;
         if chatgpt {
             let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
-            st.toast(crate::codex_open::chatgpt_toast(whole).into(), Instant::now());
-        } else {
-            st.continue_in_codex(&self.session, &self.preview.text, &saved)?;
+            st.toast(crate::codex_open::chatgpt_toast(whole).into(), now);
+            if self.delete_original {
+                st.toast(ELSEWHERE_KEEPS.into(), now);
+            }
+            return Ok(true);
         }
-        if self.delete_original {
-            st.toast(ELSEWHERE_KEEPS.into(), Instant::now());
+        if let Source::Real(roots) = &st.source {
+            // Keep this copy marked unopened until Codex actually starts and attaches; a crash or
+            // spawn failure leaves it offered for retry.
+            compact::mark_unopened(roots, &saved)
+                .map_err(|e| format!("Could not keep {} for recovery: {e}", saved.display()))?;
+            if self.arrived.as_ref() != Some(&saved)
+                && let Some(earlier) = self.arrived.replace(saved.clone())
+            {
+                let _ = compact::discard_unopened(roots, &earlier);
+            }
         }
-        Ok(())
+        match st.continue_in_codex(&self.session, &self.preview.text, &saved)? {
+            crate::codex_open::CodexStart::Demo(_) => {
+                if self.delete_original {
+                    st.toast(ELSEWHERE_KEEPS.into(), now);
+                }
+                Ok(true)
+            }
+            crate::codex_open::CodexStart::Queued(opening_id) => {
+                self.opening_codex = Some(opening_id);
+                Ok(false)
+            }
+        }
     }
 
     /// The new session name takes the mouse only where a click would focus it.
@@ -992,10 +1064,12 @@ impl Compact {
                     && self.choice.is_none()
                     && (if id == CODEX { self.offers.codex } else { self.offers.chatgpt }) =>
             {
-                match self.open_elsewhere(st, id == CHATGPT) {
-                    Ok(()) => {
+                match self.open_elsewhere(st, now, id == CHATGPT) {
+                    Ok(opened_now) => {
                         self.acted = true;
-                        self.opened(st);
+                        if opened_now {
+                            self.opened(st);
+                        }
                         return false;
                     }
                     Err(e) => self.error(e),
@@ -1236,9 +1310,10 @@ impl Compact {
         }
     }
 
-    /// Opened (in the CLI or OpenCode): the kept file is no longer offered at the next start, and
-    /// the copy saved on arrival goes when what was opened was kept as another (edited) file.
-    fn opened(&mut self, st: &AppState) {
+    /// Opened (in the CLI, OpenCode, Codex or ChatGPT): the kept file is no longer offered at the
+    /// next start, and the copy saved on arrival goes when what was opened was kept as another
+    /// (edited) file.
+    pub(crate) fn opened(&mut self, st: &AppState) {
         let Source::Real(roots) = &st.source else { return };
         // One that continues in its tab stays marked until its first message is taken
         // (`continue_in_place`): the tab's handover clears the mark, not this click.
@@ -1252,6 +1327,26 @@ impl Compact {
         {
             let _ = compact::discard_unopened(roots, &arrived);
         }
+    }
+
+    pub(crate) fn take_opening_codex(&mut self) -> Option<u64> {
+        self.opening_codex.take()
+    }
+
+    /// Background "In Codex CLI" failed: returns the dialog to review with the error so the user
+    /// can retry or choose another target.
+    pub(crate) fn codex_open_failed(&mut self, why: String) {
+        self.codex_open_cancelled();
+        self.error(why);
+    }
+
+    /// Background "In Codex CLI" did not attach (quitting or cancelled): makes the review parkable
+    /// and retryable again without marking it opened.
+    pub(crate) fn codex_open_cancelled(&mut self) {
+        self.acted = false;
+        self.opening_codex = None;
+        self.phase = Phase::Preview;
+        self.choice = None;
     }
 
     /// The review was discarded without opening it: the copy saved on arrival is deleted.
@@ -1293,6 +1388,11 @@ impl Compact {
     /// Shown again: rechecks where it continues, keeps the delete box as the user left it, and when it opened by itself (`settle_from`) lets keys settle first.
     pub(crate) fn reopened(&mut self, st: &AppState, settle_from: Option<Instant>) {
         self.check_in_place(st);
+        if !st.source.is_demo()
+            && let Some(offers) = st.compact.offers
+        {
+            self.offers = offers;
+        }
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
         self.unfocused = settle_from.is_some();
