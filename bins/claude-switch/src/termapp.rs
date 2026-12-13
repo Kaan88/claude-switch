@@ -244,7 +244,7 @@ impl AppState {
         let signing_in = claude_switch_core::launch::is_login(l);
         let mut approval = approval.or_else(|| {
             account
-                .filter(|_| !signing_in)
+                .filter(|_| !signing_in && term::is_claude_program(&l.program))
                 .map(|account| self.resume_approval(session.unwrap_or_default(), account, None))
         });
         let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;

@@ -93,6 +93,21 @@ mod tests {
             }
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_colored_non_claude_tab_does_not_need_a_launch_profile() {
+        let (_scratch, mut app, login, cwd) = fixture("cs-shell-without-launch-profile");
+        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-new-login"}}"#).unwrap();
+        let mut launch = claude_switch_core::launch::shell(&cwd);
+        launch.program = "cmd.exe".into();
+        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+        let id = app.open_tab(&launch, None, Some("work")).unwrap();
+        let tab = app.tabs.get(id).unwrap();
+        assert!(tab.term.pty.is_some());
+        assert!(tab.resume_approval.is_none());
+        assert!(!app.launch_profiles.busy());
+    }
 }
 
 #[derive(Default)]
