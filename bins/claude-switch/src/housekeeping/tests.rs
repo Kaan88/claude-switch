@@ -45,7 +45,7 @@ fn the_demo_lists_first_confirms_and_removes_nothing() {
     let dirty = line_of(&d, "tiles-eviction");
     assert!(!d.removable(dirty), "work in it: only listed");
     assert!(d.click(&mut st, ROW + dirty as u32));
-    assert!(d.picked.is_empty(), "it cannot be ticked");
+    assert!(!d.picked, "it cannot be ticked");
     assert!(d.click(&mut st, OK));
     assert_eq!(d.phase, Phase::List, "nothing ticked: no confirmation");
 
@@ -54,20 +54,23 @@ fn the_demo_lists_first_confirms_and_removes_nothing() {
     let build = line_of(&d, "cargo-build");
     assert!(!d.removable(build));
     d.click(&mut st, ROW + build as u32);
-    assert!(d.picked.is_empty());
-    d.toggle(line_of(&d, "3 notes"));
+    assert!(!d.picked);
+    let note = line_of(&d, "0000000-note.md");
+    d.toggle(note);
+    assert!(!d.picked);
+    d.toggle(line_of(&d, "1 of 1 entries"));
     assert!(d.click(&mut st, OK));
     assert_eq!(d.phase, Phase::Confirm);
     let confirm = texts(&d.other).join("\n");
-    assert!(confirm.contains("deleted for good"), "{confirm}");
+    assert!(confirm.contains("Remove 1 marks entry?"), "{confirm}");
     assert!(!confirm.contains("eviction") && !confirm.contains("cargo-build"), "only what is ticked: {confirm}");
     // Enter does not remove: it goes back, with the ticks kept.
     assert!(d.key(&mut st, &KeyName::Enter));
-    assert_eq!((d.phase, d.picked.len()), (Phase::List, 1));
+    assert_eq!((d.phase, d.picked), (Phase::List, true));
     d.click(&mut st, OK);
     assert!(d.click(&mut st, OK), "Remove");
     assert_eq!(d.phase, Phase::Done);
-    assert!(texts(&d.other).join("\n").contains("the demo removes nothing"));
+    assert!(texts(&d.other).join("\n").contains("The demo removes nothing"));
     assert!(!d.click(&mut st, CANCEL), "Close");
 }
 
@@ -80,13 +83,16 @@ fn the_page_draws_its_list_and_its_confirmation() {
     for dark in [true, false] {
         let mut st = readme_shots::window(dark);
         let mut d = open(&mut st);
-        let (cache, dirty) = (line_of(&d, "3 notes"), line_of(&d, "tiles-eviction"));
-        d.toggle(cache);
+        let marks = line_of(&d, "1 of 1 entries");
+        let note = line_of(&d, "20000000-note.md");
+        d.scroll = marks.saturating_sub(3);
+        d.toggle(marks);
         st.dialog = Some(Dialog::Housekeeping(d));
         let size = Size { w: 1100.0, h: 760.0, scale: 1.5 };
         let list = readme_shots::settled_at(&mut st, Instant::now(), size);
-        assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(ROW + cache as u32)), "a tick to press");
-        assert!(!st.hits.iter().any(|(_, t)| *t == Target::Dialog(ROW + dirty as u32)), "none for kept work");
+        assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(ROW + marks as u32)), "a tick to press");
+        assert!(!st.hits.iter().any(|(_, t)| *t == Target::Dialog(ROW + note as u32)), "no tick for a saved note");
+        assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(COPY_ROW + note as u32)), "the note path is copyable");
         let Some(Dialog::Housekeeping(mut d)) = st.dialog.take() else { panic!() };
         assert!(d.click(&mut st, OK));
         st.dialog = Some(Dialog::Housekeeping(d));
@@ -126,8 +132,7 @@ const CARGO_TAG: &str =
     "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
 
 /// Over temporary folders only: a repository with a clean worktree, a dirty one and a folder that
-/// was one; a named build folder; a note and a mark of a deleted session. Everything removable is
-/// ticked and removed; the dirty worktree stays, as does everything outside the fixture.
+/// was one, build folders, a saved note and two stale marks. Only the marks are removed.
 #[test]
 fn what_is_ticked_is_removed_and_work_stays() {
     let root = Scratch::created("cs-housekeeping");
@@ -167,12 +172,14 @@ fn what_is_ticked_is_removed_and_work_stays() {
     let gone = "99999999-0000-4000-8000-000000000009";
     let note = claude_switch_core::compact::save(&roots, gone, "the note").unwrap();
     st.marks.rename(gone, &root.join("projects").join(format!("{gone}.jsonl")), "Deleted long ago");
+    let other = "99999999-0000-4000-8000-000000000010";
+    st.marks.rename(other, &root.join("projects").join(format!("{other}.jsonl")), "Also gone");
 
     let mut d = open(&mut st);
     let all = texts(&d.lines).join("\n");
-    assert!(all.contains("1 of 1 entries"), "{all}");
+    assert!(all.contains("2 of 2 entries"), "{all}");
     let removable: Vec<usize> = (0..d.lines.len()).filter(|&at| d.removable(at)).collect();
-    assert_eq!(removable.len(), 2, "the notes and marks:\n{all}");
+    assert_eq!(removable.len(), 1, "only marks:\n{all}");
     for tree in ["done", "busy-work", "was", "missing"] {
         assert!(!d.removable(line_of(&d, tree)));
     }
@@ -181,14 +188,16 @@ fn what_is_ticked_is_removed_and_work_stays() {
         assert!(!d.removable(row));
         d.click(&mut st, ROW + row as u32);
     }
-    assert!(d.picked.is_empty());
+    d.click(&mut st, ROW + line_of(&d, &note.to_string_lossy()) as u32);
+    assert!(!d.picked);
     for at in removable {
         d.click(&mut st, ROW + at as u32);
     }
     d.click(&mut st, OK);
     assert!(d.click(&mut st, OK), "Remove");
-    assert_eq!(d.phase, Phase::Done, "{:?}", d.outcomes);
-    assert!(d.outcomes.iter().all(|o| o.result.is_ok()), "{:?}", d.outcomes);
+    assert_eq!(d.phase, Phase::Done, "{:?}", d.result);
+    assert_eq!(d.result, Ok(2));
+    assert_eq!(removed_text(&d.result), "2 marks entries removed.");
     assert!(root.join("done/README").is_file());
     assert!(root.join("was/.git").is_file());
     assert!(main.join(".git/worktrees/missing/index").is_file());
@@ -197,8 +206,7 @@ fn what_is_ticked_is_removed_and_work_stays() {
         std::fs::read_to_string(root.join("done/target/tracked.txt")).unwrap(),
         "uncommitted work inside a Cargo-tagged target"
     );
-    assert_eq!(d.outcomes.iter().map(|o| o.size).sum::<u64>(), "the note".len() as u64);
-    assert!(!note.exists());
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "the note");
     assert_eq!(st.marks.session_count(), 0);
     assert!(root.join("busy-work").join("draft.txt").is_file(), "work stays");
     assert!(main.join("README").is_file());
@@ -245,7 +253,7 @@ fn marks_removal_runs_through_save_queue_off_window_thread() {
     crate::save_queue::set_threaded(false);
 
     assert_eq!(d.phase, Phase::Done);
-    assert!(d.outcomes.iter().all(|o| o.result.is_ok()), "{:?}", d.outcomes);
+    assert_eq!(d.result, Ok(1));
     assert_eq!(st.marks.session_count(), 0);
 }
 
@@ -261,12 +269,13 @@ fn remove_rechecks_running_sessions_and_transcripts_before_acting() {
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     let gone = "77777777-0000-4000-8000-000000000007";
     let live = "88888888-0000-4000-8000-000000000008";
-    let note = claude_switch_core::compact::save(&roots, gone, "the note").unwrap();
-    let live_note = claude_switch_core::compact::save(&roots, live, "the live note").unwrap();
+    for id in [gone, live] {
+        st.marks.rename(id, &root.join("projects").join(format!("{id}.jsonl")), "Stale for now");
+    }
 
     let mut d = open(&mut st);
-    let note_row = line_of(&d, "2 notes");
-    d.click(&mut st, ROW + note_row as u32);
+    let row = line_of(&d, "2 of 2 entries");
+    d.click(&mut st, ROW + row as u32);
     d.click(&mut st, OK);
 
     // Before Remove, a session starts and a retained account gains the other transcript.
@@ -280,25 +289,25 @@ fn remove_rechecks_running_sessions_and_transcripts_before_acting() {
 
     assert!(d.click(&mut st, OK), "Remove");
     assert_eq!(d.phase, Phase::Done);
-    assert!(d.outcomes.iter().all(|o| o.result.is_err()), "both must be kept: {:?}", d.outcomes);
-    assert!(live_note.is_file(), "note of a running session stays");
-    assert!(note.is_file(), "note of now-present transcript stays");
+    assert!(d.result.is_err(), "{:?}", d.result);
+    assert_eq!(st.marks.session_count(), 2);
 }
 
 #[test]
-fn dangling_retained_accounts_root_keeps_the_note_selection() {
+fn dangling_retained_accounts_root_keeps_the_marks_selection() {
     let scratch = Scratch::created("cs-hk-dangling-accounts");
     let root = std::fs::canonicalize(&*scratch).unwrap();
     let root = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(PathBuf::from).unwrap_or(root);
     let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
     assert_eq!(st.config.accounts.len(), 1);
-    let first = claude_switch_core::compact::save(&roots, "77777777-0000-4000-8000-000000000007", "keep").unwrap();
-    let second = claude_switch_core::compact::save(&roots, "88888888-0000-4000-8000-000000000008", "keep too").unwrap();
+    for id in ["77777777-0000-4000-8000-000000000007", "88888888-0000-4000-8000-000000000008"] {
+        st.marks.rename(id, &root.join("projects").join(format!("{id}.jsonl")), "Keep");
+    }
     let mut page = open(&mut st);
-    let handover = line_of(&page, "2 notes");
-    assert!(page.removable(handover));
-    page.toggle(handover);
+    let row = line_of(&page, "2 of 2 entries");
+    assert!(page.removable(row));
+    page.toggle(row);
     page.click(&mut st, OK);
 
     let accounts = roots.accounts_dir();
@@ -318,8 +327,6 @@ fn dangling_retained_accounts_root_keeps_the_note_selection() {
 
     page.click(&mut st, OK);
     assert_eq!(page.phase, Phase::Done);
-    assert_eq!(page.outcomes.len(), 1);
-    assert_eq!(page.outcomes[0].size, 0);
-    assert!(page.outcomes[0].result.as_ref().unwrap_err().contains("retained accounts"));
-    assert!(first.is_file() && second.is_file());
+    assert!(page.result.as_ref().unwrap_err().contains("retained accounts"));
+    assert_eq!(st.marks.session_count(), 2);
 }

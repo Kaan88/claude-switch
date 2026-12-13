@@ -4074,9 +4074,9 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 ## Housekeeping
 
 **Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
-what is left behind, with sizes. Worktrees and Cargo build output are list-only. The page removes
-only opened handover notes whose transcripts are verified gone and exact verified marks entries
-after confirmation (`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
+what is left behind, with sizes. Worktrees, former worktrees, Cargo build output and handover
+notes are list-only. The page removes only exact verified marks entries after confirmation
+(`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
 Looking and removing run off the window's thread; the page says "Looking…" and "Removing…" meanwhile.
 If it is closed while a removal runs, a notice says afterwards how it went. `--demo` lists made-up rows
 and removes nothing.
@@ -4102,11 +4102,10 @@ What it lists, in sections:
   Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
   repository. **Every former worktree is list-only**. Git can no longer verify the work it
   contains. The row offers a command to open the folder for manual inspection.
-- **Handover notes** of sessions that are gone: kept notes (`handover/<id>-<stamp>.md`) whose
-  session has no transcript in any account and is not in the list. A note still marked unopened
-  (waiting to be offered at a start) is never listed. If any account's `projects` folder cannot be
-  verified, no notes are listed or removed. A dangling unopened marker also protects its note.
-  One row covers the eligible notes.
+- **Handover notes** are list-only. Each saved note (`handover/<id>-<stamp>.md`) has a size,
+  a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
+  link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
+  attempting delivery.
 - **Session marks**: `marks.json` entries whose session has no transcript in any account and is
   not in the list, and whose recorded transcript path is gone from disk ("67 of 258 entries"). An
   entry that records no transcript, or that waits for a handover's new session, is not listed; if
@@ -4122,20 +4121,16 @@ What it lists, in sections:
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
   folder and its contents.
 
-Only handover notes and marks have checkboxes. **Remove…** shows the selection before
-**Remove** runs off the window's thread. **Back** is the default on Enter. Each scan carries a
-generation number so reopening the page drops stale results. A failed check keeps the item:
+The verified stale marks group has the only checkbox. **Remove…** shows the selection before
+**Remove** saves off the window's thread. **Back** is the default on Enter. Each scan carries a
+generation number so reopening the page drops stale results.
 
-- handover notes: each is checked again under the handover folder's lock. A marker is considered
-  absent only when the filesystem returns NotFound without following links. An unopened marker
-  or a changed note keeps it.
-- marks: checked and saved through save_queue, using the marks writer's lock and merge. Only
-  the exact verified key can be removed. Entries changed since the scan are kept.
-
-Before removal the worker reloads the saved account list, includes retained account folders and
-checks linked project folders. An incomplete transcript scan, including a dangling retained-accounts
-root, keeps the entire selection. Notes and marks check again when each is processed.
-The results count bytes only for handover note files actually deleted.
+The marks writer holds its lock while merging current marks and checking sessions again. It
+reloads the saved account list, includes retained account folders and linked projects, and checks
+for running sessions. An incomplete check, including a dangling retained-accounts root, keeps
+the selection. It deletes only exact verified keys whose entries still match the displayed
+selection and whose recorded transcript paths are absent. The result counts individual entries
+removed.
 **Look again** reads everything afresh.
 
 ## Background notices and notification area

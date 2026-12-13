@@ -43,12 +43,18 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 
 ## Open
 
-- **Safe build-output removal in Housekeeping** (Astra review of d64b785a): build folders are
+- **Safe removal in Housekeeping** (Astra reviews of d64b785a and 09a158ba): build folders are
   list-only until removal can preserve work in all three cases. A valid Cargo tag can remain in
   a repurposed directory or sit beside tracked files with uncommitted edits. A target can
   contain a symlink or junction. On Linux and macOS a target can be renamed during traversal,
   and an empty replacement can be removed after the final identity check. A busy check before
   traversal also leaves time for a tab to start working in the project.
+  Handover notes are also list-only. Import sessions can create a handover from a copied Claude
+  folder outside all account roots, so the transcript can still exist when an account scan finds
+  nothing. A replacement can have the original note's size and mtime, or arrive after the last
+  metadata check but before pathname deletion. Finally, `compact --open` saves an unmarked note
+  before attempting delivery, so a failed delivery can leave a never-opened note with no
+  `.unopened` marker. That pre-existing CLI behavior needs separate work.
 
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13, two ChatGPT screenshots): a long paste in Chat's message box becomes a card above the text (an icon, the paste's first line cut short, "Pasted text" and a "Show in text field ›" link that puts it back into the box as text), so the draft stays short; it is sent as the full text, as now. In the conversation (Chat and the Session view) the sent message shows the same card beside the typed text, and a click opens the pasted text in the viewer pane (title "Pasted text", Copy, scrollable). Where each paste sits is known: Claude Code records a long paste inside `<pasted_content id="N">` tags, which Switch takes out today (DESIGN.md line ~1033, the Prompt row), so old messages get cards too; one card per tag. Decide: the size that makes a card (Claude Code's own marker, `[Pasted text #n +m lines]`, is the natural one); several pastes in one message; how the rich paste (`rich_paste.rs`, HTML to Markdown) and pictures sit beside cards; that sending through the terminal still pastes the text whole (`IN_PLACE_INLINE` and the echo wait); Rewind and Edit of a message with cards; search finds text inside a card. Code: `view/chat/input.rs`, `composer.rs`, `rich_paste.rs`, the sent bubble (`Preview::sent`) and the viewer.
@@ -162,20 +168,19 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   (`core::housekeeping::scan`) and lists, with sizes: the git worktrees of the session folders' repositories, each
   with its branch, whether it is merged into the main worktree's branch, its uncommitted changes and its commits on
   no remote branch; folders under a repository's `.claude/worktrees` or beside its worktrees that still name it in
-  their `.git` file but are no longer registered; handover notes whose session's transcript is gone (never one not
-  yet opened); `marks.json` entries whose session's transcript file is gone (none that waits for a pin or a handover
+  their `.git` file but are no longer registered; saved handover notes with their unopened-marker status;
+  `marks.json` entries whose session's transcript file is gone (none that waits for a pin or a handover
   launch); and cargo build output with drive free space. Git worktrees, missing registrations,
-  former worktree folders and Cargo build output are list-only. Build rows offer the exact
-  folder path for manual review. The page removes only opened handover notes whose transcripts
-  are verified gone and exact verified marks entries. Notes require an absent unopened marker
-  and a complete transcript scan, including retained accounts and linked projects. A dangling
-  retained-accounts root keeps the selection. Marks use the locked writer.
+  former worktree folders, Cargo build output and saved handover notes are list-only. Build and
+  note rows offer the exact path for manual review. The page removes only exact verified marks
+  entries under the writer lock, after checking transcripts, retained accounts, linked projects
+  and running sessions. A dangling retained-accounts root keeps the selection.
   Build folders are configurable:
   a new setting, Settings › Sessions › Build folders (`buildFolders`, `D:\cargo-build; E:\cargo-target` as the
   example), names folders that hold cargo targets, and the page also finds each project's own `target`, a
   `build.target-dir` in `.cargo/config.toml` and `CARGO_TARGET_DIR`; only folders with cargo's `CACHEDIR.TAG` count.
   Checked: core tests on temp git repositories (clean, dirty, unpushed and missing worktrees, former worktree folders,
-  build roots and cargo configs, notes, marks), an app test that removes notes and marks from a temp folder and keeps
+  build roots and cargo configs, notes, marks), an app test that removes only marks and keeps saved notes,
   worktrees and build folders, and the demo's list and confirmation as offscreen screenshots. Live checks on the
   owner's folders, drives and `%APPDATA%\claude-switch` remain open. `sessions/<pid>.json` records
   are left to the item "Session records of ended processes".

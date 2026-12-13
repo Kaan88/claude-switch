@@ -3,7 +3,7 @@
 //! [`scan`] only reads: the git worktrees of the session folders' repositories, folders that once
 //! were worktrees and are no longer registered, cargo build output (in the folders the owner named,
 //! the session folders' `target` folders and the `target-dir` cargo is told to use) with the free
-//! space of each drive, and the kept handover notes whose sessions are gone. Worktrees and build output are list-only.
+//! space of each drive, and saved handover notes. These inventories are list-only.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -125,7 +125,7 @@ pub struct Found {
     pub builds: Vec<Build>,
     /// The drives of the build output and of the named build folders, with their free space.
     pub drives: Vec<Drive>,
-    pub notes: Vec<crate::compact::LeftNote>,
+    pub notes: Vec<crate::compact::HandoverNote>,
     /// The session ids with a transcript (lower case): the ones the window knows and the ones on disk.
     pub present: HashSet<String>,
     /// True when every account's `projects` folder was read without error.
@@ -259,12 +259,9 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     drives.dedup();
     found.drives = drives.into_iter().filter_map(|root| space(&root)).collect();
 
-    if found.transcripts_complete {
-        let present = found.present.clone();
-        match crate::compact::left_notes(roots, &|id| present.contains(id)) {
-            Ok(notes) => found.notes = notes,
-            Err(e) => found.problems.push(format!("Handover notes: {e}")),
-        }
+    match crate::compact::stored_notes(roots) {
+        Ok(notes) => found.notes = notes,
+        Err(e) => found.problems.push(format!("Handover notes: {e}")),
     }
     found
 }
@@ -683,7 +680,7 @@ fn has_link_component(path: &Path) -> io::Result<bool> {
 }
 
 /// Check all components, including ones a later `..` would cancel.
-pub fn check_path(path: &Path) -> io::Result<()> {
+fn check_path(path: &Path) -> io::Result<()> {
     if has_link_component(path)? {
         return Err(io::Error::other("the path is or goes through a link"));
     }

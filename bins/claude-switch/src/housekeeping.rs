@@ -2,13 +2,12 @@
 //! (`claude_switch_core::housekeeping`, DESIGN.md "Housekeeping"): linked git worktrees of the
 //! session folders' repositories, folders that once were worktrees, handover notes and
 //! `marks.json` entries of sessions that are gone, and cargo's build output with each drive's
-//! free space. Worktrees and build folders are list-only. Looking and removing (including marks,
-//! through `save_queue`) run off the window's thread.
+//! free space. Only verified marks can be removed. Scanning and saving marks run off the window thread.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use claude_switch_core::compact::LeftNote;
+use claude_switch_core::compact::{HandoverMarker, HandoverNote};
 use claude_switch_core::housekeeping::{self as hk, Build, Drive, Found, Loose, Places, Worktree, size_text};
 use claude_switch_core::marks::Marks;
 use mdshared_ui::check::{TICK, Tick, draw_tick};
@@ -32,15 +31,7 @@ const COPY_ROW: u32 = 1 << 30;
 /// What a background job sends the window.
 pub enum Update {
     Found { generation: u64, found: Box<Found>, marks: Vec<String>, marks_total: usize },
-    Removed { generation: u64, outcomes: Vec<Outcome>, marks_saved: Option<Box<(Marks, Marks)>> },
-}
-
-/// How one removal went.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    pub what: String,
-    pub size: u64,
-    pub result: Result<(), String>,
+    Removed { generation: u64, result: Result<usize, String>, marks_saved: Option<Box<(Marks, Marks)>> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +46,7 @@ enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
     Listed,
-    BuildPath,
-    Notes,
+    CopyPath,
     Marks,
 }
 
@@ -87,20 +77,18 @@ enum Line {
 pub struct Housekeeping {
     phase: Phase,
     generation: u64,
-    found: Found,
     /// The `marks.json` sessions whose transcripts are gone, and how many entries it has.
     marks: Vec<String>,
     marks_when_listed: Marks,
-    marks_total: usize,
     /// The list: headings and items.
     lines: Vec<Line>,
     /// The confirmation's lines, then the results'.
     other: Vec<Line>,
-    picked: BTreeSet<usize>,
+    picked: bool,
     highlight: Option<usize>,
     scroll: usize,
     rows_in_view: usize,
-    outcomes: Vec<Outcome>,
+    result: Result<usize, String>,
 }
 
 fn name(path: &std::path::Path) -> String {
@@ -149,7 +137,6 @@ impl AppState {
         let generation = self.housekeeping_gen;
         d.generation = generation;
         d.phase = Phase::Looking;
-        d.outcomes.clear();
         let marks_snapshot = self.marks.clone();
         d.marks_when_listed = marks_snapshot.clone();
         let marks_total = marks_snapshot.session_count();
@@ -190,7 +177,9 @@ impl AppState {
                     Update::Found { generation, found: Box::new(found), marks, marks_total }
                 })
             }
-            Source::Demo => Some(Update::Found { generation, found: Box::new(demo()), marks: Vec::new(), marks_total }),
+            Source::Demo => {
+                Some(Update::Found { generation, found: Box::new(demo()), marks: vec!["demo".into()], marks_total: 1 })
+            }
         };
         if let Some(update) = update {
             d.apply(update);
@@ -221,11 +210,7 @@ impl AppState {
                 }
                 Update::Removed {
                     generation,
-                    outcomes: vec![Outcome {
-                        what: "Housekeeping".into(),
-                        size: 0,
-                        result: Err("it stopped unexpectedly".into()),
-                    }],
+                    result: Err("the marks removal stopped unexpectedly".into()),
                     marks_saved: None,
                 }
             });
@@ -247,36 +232,32 @@ impl AppState {
         if let Some(Dialog::Housekeeping(mut d)) = self.dialog.take_if(|d| matches!(d, Dialog::Housekeeping(_))) {
             let left = d.apply(update);
             self.dialog = Some(Dialog::Housekeeping(d));
-            if let Some(Update::Removed { outcomes, .. }) = left {
-                self.housekeeping_notice(&outcomes);
+            if let Some(Update::Removed { result, .. }) = left {
+                self.housekeeping_notice(&result);
             }
-        } else if let Update::Removed { outcomes, .. } = update {
-            self.housekeeping_notice(&outcomes);
+        } else if let Update::Removed { result, .. } = update {
+            self.housekeeping_notice(&result);
         }
     }
 
     /// How a removal went, when the page was closed before it ended.
-    fn housekeeping_notice(&mut self, outcomes: &[Outcome]) {
-        let kept = outcomes.iter().filter(|o| o.result.is_err()).count();
-        let freed: u64 = outcomes.iter().map(|o| o.size).sum();
-        let why = if kept > 0 { format!("; {kept} kept (Housekeeping… lists them again)") } else { String::new() };
-        let text = format!("{} removed, {} removed for good{why}.", outcomes.len() - kept, size_text(freed));
+    fn housekeeping_notice(&mut self, result: &Result<usize, String>) {
+        let mut text = removed_text(result);
+        if let Err(reason) = result {
+            text.push_str(&format!(" {reason}"));
+        }
         self.note("Housekeeping done", text);
     }
 
-    /// Removes ticked notes and marks off the window's thread, re-checking sessions and transcripts
-    /// right before each item, and writing marks through `save_queue`.
+    /// Rechecks and saves the selected marks off the window thread.
     fn housekeeping_remove(&mut self, d: &mut Housekeeping) {
-        let picked: Vec<What> = d.picked_items().map(|i| i.what).collect();
         d.phase = Phase::Removing;
-        d.outcomes.clear();
         if self.source.is_demo() {
-            d.outcomes.push(Outcome {
-                what: "Nothing".into(),
-                size: 0,
-                result: Err("the demo removes nothing".into()),
-            });
-            d.done();
+            d.done(Err("The demo removes nothing.".into()));
+            return;
+        }
+        if self.marks_read_only {
+            d.done(Err("marks.json is read-only in this window.".into()));
             return;
         }
         let Some(roots) = self.source.roots().cloned() else { return };
@@ -288,98 +269,27 @@ impl AppState {
             .map(|id| id.to_ascii_lowercase())
             .collect();
         let generation = d.generation;
-        let found = d.found.clone();
-        let marks_read_only = self.marks_read_only;
         let sent_marks = self.marks.clone();
         let stale_marks = d.marks.clone();
         let marks_when_listed = d.marks_when_listed.clone();
         let job = move || {
-            if let Err(why) = fresh_present(&roots, &config, &known) {
-                return Update::Removed {
-                    generation,
-                    outcomes: vec![Outcome { what: "Selected items".into(), size: 0, result: Err(why) }],
-                    marks_saved: None,
-                };
-            }
-            let mut out = Vec::new();
-            let mut marks_saved = None;
-            for what in picked {
-                match what {
-                    What::Listed | What::BuildPath => {}
-                    What::Notes => {
-                        let (mut n, mut size, mut errors) = (0, 0, Vec::new());
-                        for note in &found.notes {
-                            let result = fresh_present(&roots, &config, &known).and_then(|present| {
-                                claude_switch_core::compact::remove_left_note(&roots, note, &|id| present.contains(id))
-                                    .map_err(|e| e.to_string())
-                            });
-                            match result {
-                                Ok(()) => (n, size) = (n + 1, size + note.size),
-                                Err(e) => errors.push(format!("{}: {e}", name(&note.path))),
-                            }
-                        }
-                        let what = format!("Handover notes ({n} of {})", found.notes.len());
-                        let result = if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
-                        out.push(Outcome { what, size, result });
-                    }
-                    What::Marks => {
-                        let what = "Marks of sessions that are gone".to_owned();
-                        if marks_read_only {
-                            out.push(Outcome {
-                                what,
-                                size: 0,
-                                result: Err("marks.json is read-only in this window".into()),
-                            });
-                            continue;
-                        }
-                        let total_stale = stale_marks.len();
-                        let mut saving = sent_marks.clone();
-                        let roots_for_save = roots.clone();
-                        let ids_for_save = stale_marks.clone();
-                        let listed_for_save = marks_when_listed.clone();
-                        let config_for_save = config.clone();
-                        let known_for_save = known.clone();
-                        let ticket = crate::save_queue::submit(
-                            || {},
-                            move || {
-                                let res = saving.save_forgetting_stale(
-                                    &roots_for_save,
-                                    &listed_for_save,
-                                    &ids_for_save,
-                                    || fresh_present(&roots_for_save, &config_for_save, &known_for_save),
-                                );
-                                (saving, res)
-                            },
-                        );
-                        match ticket.wait() {
-                            Some((_, Ok(0))) => out.push(Outcome {
-                                what,
-                                size: 0,
-                                result: Err("the listed marks changed or their sessions are present".into()),
-                            }),
-                            Some((saved, Ok(n))) => {
-                                marks_saved = Some(Box::new((sent_marks.clone(), saved)));
-                                out.push(Outcome {
-                                    what: format!("{what} ({n} of {total_stale})"),
-                                    size: 0,
-                                    result: Ok(()),
-                                });
-                            }
-                            Some((_, Err(e))) => {
-                                out.push(Outcome { what, size: 0, result: Err(e.to_string()) });
-                            }
-                            None => {
-                                out.push(Outcome {
-                                    what,
-                                    size: 0,
-                                    result: Err("the marks writer stopped unexpectedly".into()),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            Update::Removed { generation, outcomes: out, marks_saved }
+            let mut saving = sent_marks.clone();
+            let ticket = crate::save_queue::submit(
+                || {},
+                move || {
+                    let result = saving.save_forgetting_stale(&roots, &marks_when_listed, &stale_marks, || {
+                        fresh_present(&roots, &config, &known)
+                    });
+                    result.map(|count| (count, saving))
+                },
+            );
+            let (result, marks_saved) = match ticket.wait() {
+                Some(Ok((0, _))) => (Err("The listed marks changed or their sessions are present.".into()), None),
+                Some(Ok((count, saved))) => (Ok(count), Some(Box::new((sent_marks, saved)))),
+                Some(Err(e)) => (Err(e.to_string()), None),
+                None => (Err("The marks writer stopped unexpectedly.".into()), None),
+            };
+            Update::Removed { generation, result, marks_saved }
         };
         if let Some(mut update) = self.housekeeping_run(generation, Phase::Removing, job) {
             if let Update::Removed { marks_saved, .. } = &mut update
@@ -391,6 +301,12 @@ impl AppState {
             d.apply(update);
         }
     }
+}
+
+fn removed_text(result: &Result<usize, String>) -> String {
+    let count = result.as_ref().copied().unwrap_or_default();
+    let entries = if count == 1 { "entry" } else { "entries" };
+    format!("{count} marks {entries} removed.")
 }
 
 fn fresh_present(
@@ -419,17 +335,15 @@ impl Housekeeping {
         Self {
             phase: Phase::Looking,
             generation: 0,
-            found: Found::default(),
             marks: Vec::new(),
             marks_when_listed: Marks::default(),
-            marks_total: 0,
             lines: Vec::new(),
             other: Vec::new(),
-            picked: BTreeSet::new(),
+            picked: false,
             highlight: None,
             scroll: 0,
             rows_in_view: 8,
-            outcomes: Vec::new(),
+            result: Ok(0),
         }
     }
 
@@ -444,11 +358,10 @@ impl Housekeeping {
                 None
             }
             Update::Found { .. } => None,
-            Update::Removed { generation, outcomes, .. }
+            Update::Removed { generation, result, .. }
                 if self.phase == Phase::Removing && generation == self.generation =>
             {
-                self.outcomes.extend(outcomes);
-                self.done();
+                self.done(result);
                 None
             }
             other => Some(other),
@@ -456,35 +369,23 @@ impl Housekeeping {
     }
 
     fn show(&mut self, found: Found, marks: Vec<String>, total: usize) {
-        self.found = found;
+        self.lines = list_lines(&found, &marks, total);
         self.marks = marks;
-        self.marks_total = total;
-        self.lines = list_lines(&self.found, &self.marks, self.marks_total);
-        self.picked.clear();
+        self.picked = false;
         self.highlight = None;
         self.scroll = 0;
         self.phase = Phase::List;
     }
 
-    fn done(&mut self) {
+    fn done(&mut self, result: Result<usize, String>) {
         self.phase = Phase::Done;
         self.scroll = 0;
         self.highlight = None;
-        self.other = self
-            .outcomes
-            .iter()
-            .map(|o| match &o.result {
-                Ok(()) if o.size > 0 => {
-                    Line::Note { text: format!("Removed  {}  ·  {}", o.what, size_text(o.size)), error: false }
-                }
-                Ok(()) => Line::Note { text: format!("Removed  {}", o.what), error: false },
-                Err(e) if o.size > 0 => Line::Note {
-                    text: format!("Partly removed  {}  ·  {}: {e}", o.what, size_text(o.size)),
-                    error: true,
-                },
-                Err(e) => Line::Note { text: format!("Kept  {}: {e}", o.what), error: true },
-            })
-            .collect();
+        self.other.clear();
+        if let Err(reason) = &result {
+            self.other.push(Line::Note { text: reason.clone(), error: true });
+        }
+        self.result = result;
     }
 
     fn item(&self, at: usize) -> Option<&Item> {
@@ -495,16 +396,12 @@ impl Housekeeping {
     }
 
     fn removable(&self, at: usize) -> bool {
-        self.item(at).is_some_and(|i| matches!(i.what, What::Notes | What::Marks))
-    }
-
-    fn picked_items(&self) -> impl Iterator<Item = &Item> {
-        self.picked.iter().filter(|&&at| self.removable(at)).filter_map(|&at| self.item(at))
+        self.item(at).is_some_and(|i| i.what == What::Marks)
     }
 
     fn toggle(&mut self, at: usize) {
-        if self.removable(at) && !self.picked.remove(&at) {
-            self.picked.insert(at);
+        if self.removable(at) {
+            self.picked = !self.picked;
         }
         if self.item(at).is_some() {
             self.highlight = Some(at);
@@ -513,20 +410,12 @@ impl Housekeeping {
 
     /// The confirmation: each ticked item and what happens to it.
     fn confirm(&mut self) {
-        let mut lines = vec![Line::Head {
-            title: "Selected handover notes and marks".into(),
-            detail: "Each entry is checked again before removal.".into(),
+        let count = self.marks.len();
+        let entries = if count == 1 { "entry" } else { "entries" };
+        self.other = vec![Line::Head {
+            title: format!("Remove {count} marks {entries}?"),
+            detail: "Each entry is checked again before marks.json is saved.".into(),
         }];
-        for item in self.picked_items() {
-            let (title, how) = match item.what {
-                What::Listed | What::BuildPath => continue,
-                What::Notes => (item.title.clone(), "deleted for good"),
-                What::Marks => (item.title.clone(), "removed from marks.json"),
-            };
-            let size = if item.size > 0 { format!("  ·  {}", size_text(item.size)) } else { String::new() };
-            lines.push(Line::Note { text: format!("{title}  —  {how}{size}"), error: false });
-        }
-        self.other = lines;
         self.scroll = 0;
         self.phase = Phase::Confirm;
     }
@@ -623,7 +512,7 @@ fn loose_item(l: &Loose) -> Item {
 
 fn build_item(b: &Build) -> Item {
     Item {
-        what: What::BuildPath,
+        what: What::CopyPath,
         title: b.path.display().to_string(),
         detail: format!("On {}", b.drive.display()),
         size: b.size,
@@ -631,20 +520,19 @@ fn build_item(b: &Build) -> Item {
     }
 }
 
-fn notes_item(notes: &[LeftNote]) -> Item {
-    let sessions: HashSet<&str> = notes.iter().map(|n| n.session.as_str()).collect();
-    let folder = notes.first().and_then(|n| n.path.parent()).map(|p| p.display().to_string()).unwrap_or_default();
+fn note_item(note: &HandoverNote) -> Item {
+    let status = match note.marker {
+        HandoverMarker::Unopened => "Marked unopened",
+        HandoverMarker::Absent => "No unopened marker · delivery unconfirmed",
+        HandoverMarker::Unreadable => "Unopened marker could not be checked",
+    };
     Item {
-        what: What::Notes,
-        title: format!("{} of {} sessions that are gone", plural(notes.len(), "note"), sessions.len()),
-        detail: folder,
-        size: notes.iter().map(|n| n.size).sum(),
-        kept: None,
+        what: What::CopyPath,
+        title: note.path.display().to_string(),
+        detail: status.into(),
+        size: note.size,
+        kept: Some("Saved handover note".into()),
     }
-}
-
-fn plural(n: usize, what: &str) -> String {
-    if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
 }
 
 fn list_lines(found: &Found, marks: &[String], total: usize) -> Vec<Line> {
@@ -653,8 +541,8 @@ fn list_lines(found: &Found, marks: &[String], total: usize) -> Vec<Line> {
     section(&mut lines, "Git worktrees", worktrees, "None besides the session folders' repositories", None);
     let loose = found.loose.iter().map(loose_item).collect();
     section(&mut lines, "Folders that once were worktrees", loose, "None", None);
-    let notes = if found.notes.is_empty() { Vec::new() } else { vec![notes_item(&found.notes)] };
-    section(&mut lines, "Handover notes", notes, "None of sessions that are gone", None);
+    let notes = found.notes.iter().map(note_item).collect();
+    section(&mut lines, "Handover notes", notes, "No saved notes", None);
     let marks = if marks.is_empty() {
         Vec::new()
     } else {
@@ -666,7 +554,8 @@ fn list_lines(found: &Found, marks: &[String], total: usize) -> Vec<Line> {
             kept: None,
         }]
     };
-    section(&mut lines, "Session marks", marks, &format!("All {total} entries name sessions that are there"), None);
+    let no_marks = if found.transcripts_complete { "No verified stale marks" } else { "Transcript check incomplete" };
+    section(&mut lines, "Session marks", marks, no_marks, None);
     let builds = found.builds.iter().map(build_item).collect();
     section(&mut lines, "Build output", builds, "None found", Some(drives_text(&found.drives)));
     if found.builds.is_empty() {
@@ -714,11 +603,10 @@ fn demo() -> Found {
         builds: vec![build],
         drives: vec![Drive { root: drive, free: 61_000_000_000, total: 512_000_000_000 }],
         notes: (0..3)
-            .map(|k| LeftNote {
+            .map(|k| HandoverNote {
                 path: p(&format!("AppData/Roaming/claude-switch/handover/{k}0000000-note.md")),
-                session: format!("{k}0000000"),
                 size: 9_000,
-                modified: std::time::UNIX_EPOCH,
+                marker: if k == 0 { HandoverMarker::Unopened } else { HandoverMarker::Absent },
             })
             .collect(),
         ..Found::default()
@@ -753,17 +641,9 @@ impl Housekeeping {
         let status = match self.phase {
             Phase::Looking => "Looking at worktrees, notes, marks and build output…".to_owned(),
             Phase::Removing => "Removing…".to_owned(),
-            Phase::List => {
-                let size: u64 = self.picked_items().map(|i| i.size).sum();
-                let ticked = self.picked.len();
-                let size = if size > 0 { format!("  ·  {}", size_text(size)) } else { String::new() };
-                format!("Select notes or marks to remove.  {ticked} selected{size}")
-            }
-            Phase::Confirm => "Removed only after you press Remove; each is checked again first.".to_owned(),
-            Phase::Done => {
-                let freed: u64 = self.outcomes.iter().map(|o| o.size).sum();
-                format!("{} removed for good", size_text(freed))
-            }
+            Phase::List => "Select stale marks to remove.".to_owned(),
+            Phase::Confirm => "Remove saves the verified changes to marks.json.".to_owned(),
+            Phase::Done => removed_text(&self.result),
         };
         p.text(Face::Ui, 12.0, x, card.y + 62.0, &status, pal.muted, width);
         let list = Rect::new(x, card.y + 80.0, width, rows as f32 * ROW_H);
@@ -794,7 +674,7 @@ impl Housekeeping {
                     let sw = if size.is_empty() { 0.0 } else { p.measure(Face::Ui, 12.0, &size) + 12.0 };
                     let tw = r.right() - 12.0 - sw - tx;
                     if self.removable(k) {
-                        let tick = Tick::new(self.picked.contains(&k));
+                        let tick = Tick::new(self.picked);
                         let tick = if self.highlight == Some(k) { tick.with_focus() } else { tick };
                         draw_tick(p, &pal, Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
                         d.hits.push((r, Target::Dialog(ROW + k as u32)));
@@ -806,7 +686,7 @@ impl Housekeeping {
                     p.text(Face::Ui, 12.0, tx, r.y + 35.0, &item.detail, pal.muted, r.right() - 12.0 - tx);
                     if let Some(why) = &item.kept {
                         let text = format!("Only listed: {why}");
-                        let copy = matches!(item.what, What::Listed | What::BuildPath);
+                        let copy = matches!(item.what, What::Listed | What::CopyPath);
                         let space = if copy { 112.0 } else { 12.0 };
                         p.text(Face::Ui, 12.0, tx, r.y + 52.0, &text, pal.warn, r.right() - space - tx);
                         if copy {
@@ -820,7 +700,7 @@ impl Housekeeping {
                                 12.0,
                                 button.x + 9.0,
                                 button.cy(),
-                                if item.what == What::BuildPath { "Copy path" } else { "Copy command" },
+                                if item.what == What::CopyPath { "Copy path" } else { "Copy command" },
                                 pal.text,
                                 button.w - 12.0,
                             );
@@ -835,7 +715,7 @@ impl Housekeeping {
         match self.phase {
             Phase::Looking | Phase::Removing => d.footer(p, footer, &[("Close", false, CANCEL)]),
             Phase::List => {
-                let disabled: &[u32] = if self.picked.is_empty() { &[OK] } else { &[] };
+                let disabled: &[u32] = if !self.picked { &[OK] } else { &[] };
                 let buttons = [("Remove…", true, OK), ("Look again", false, AGAIN), ("Close", false, CANCEL)];
                 d.footer_disabled(p, footer, &buttons, disabled);
             }
@@ -850,7 +730,7 @@ impl Housekeeping {
         match (self.phase, id) {
             (_, CANCEL) => return false,
             (Phase::List | Phase::Done, AGAIN) => st.housekeeping_look(self),
-            (Phase::List, OK) if !self.picked.is_empty() => self.confirm(),
+            (Phase::List, OK) if self.picked => self.confirm(),
             (Phase::List, id) if id >= COPY_ROW => {
                 if let Some(item) = self.item((id - COPY_ROW) as usize) {
                     match item.what {
@@ -859,10 +739,10 @@ impl Housekeeping {
                                 mdshared_ui::platform::set_clipboard_text(command);
                             }
                         }
-                        What::BuildPath => {
+                        What::CopyPath => {
                             mdshared_ui::platform::set_clipboard_text(&item.title);
                         }
-                        What::Notes | What::Marks => {}
+                        What::Marks => {}
                     }
                 }
             }
@@ -883,7 +763,7 @@ impl Housekeeping {
             KeyName::Escape => return false,
             KeyName::Enter => {
                 let id = match self.phase {
-                    Phase::List if !self.picked.is_empty() => OK,
+                    Phase::List if self.picked => OK,
                     Phase::List => return true,
                     Phase::Confirm => BACK,
                     Phase::Done => CANCEL,

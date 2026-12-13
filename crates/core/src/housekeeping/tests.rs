@@ -211,38 +211,28 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
 }
 
 #[test]
-fn handover_notes_of_gone_sessions_are_listed_and_removed_but_never_an_unopened_one() {
+fn saved_handover_notes_are_listed_with_their_marker_status() {
+    use crate::compact::HandoverMarker;
     let t = TempDir::new("hk-notes");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
     let here = "11111111-0000-4000-8000-000000000001";
-    let gone = "22222222-0000-4000-8000-000000000002";
     let waiting = "33333333-0000-4000-8000-000000000003";
     put(&config.accounts[0].cli_dir.join("projects").join("-repo").join(format!("{here}.jsonl")), "{}\n");
-    crate::compact::save(&roots, here, "kept").unwrap();
-    let note = crate::compact::save(&roots, gone, "left").unwrap();
-    crate::compact::save_unopened(&roots, waiting, "waits").unwrap();
+    let kept = crate::compact::save(&roots, here, "kept").unwrap();
+    let unopened = crate::compact::save_unopened(&roots, waiting, "waits").unwrap();
     let found = scan(&Places::default(), &roots, &config, &HashSet::new());
-    assert!(found.present.contains(here), "a transcript on disk counts");
-    assert_eq!(found.notes.iter().map(|n| n.session.as_str()).collect::<Vec<_>>(), vec![gone]);
-    assert_eq!(found.notes[0].size, 4);
-    let known: HashSet<String> = [gone.to_uppercase()].into();
-    assert!(scan(&Places::default(), &roots, &config, &known).notes.is_empty(), "a session the window lists");
-    let listed = &found.notes[0];
-    assert!(crate::compact::remove_left_note(&roots, listed, &|id| id == gone).is_err(), "it is back");
-    put(&note, "the user added more work");
-    assert!(crate::compact::remove_left_note(&roots, listed, &|_| false).is_err());
-    assert!(note.is_file());
-    let refreshed = scan(&Places::default(), &roots, &config, &HashSet::new());
-    assert_eq!(
-        crate::compact::remove_left_note(&roots, &refreshed.notes[0], &|_| false).map_err(|e| e.to_string()),
-        Ok(())
+    assert!(found.present.contains(here));
+    assert_eq!(found.notes.len(), 2);
+    assert!(
+        found.notes.iter().any(|note| note.path == kept && note.size == 4 && note.marker == HandoverMarker::Absent)
     );
-    assert!(!note.exists());
-    let unopened = crate::compact::unopened(&roots).unwrap();
-    let still_waiting = crate::compact::LeftNote { path: unopened[0].1.clone(), ..listed.clone() };
-    assert!(crate::compact::remove_left_note(&roots, &still_waiting, &|_| false).is_err());
-    assert!(unopened[0].1.is_file());
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|note| note.path == unopened && note.size == 5 && note.marker == HandoverMarker::Unopened)
+    );
 }
 
 #[test]
@@ -423,18 +413,18 @@ fn retained_accounts_and_linked_projects_are_checked() {
 }
 
 #[test]
-fn a_dangling_unopened_marker_keeps_a_handover_note() {
+fn a_dangling_unopened_marker_is_still_listed_as_unopened() {
     let t = TempDir::new("hk-unopened-link");
     let roots = t.roots();
     let id = "22222222-0000-4000-8000-000000000002";
     let note = crate::compact::save(&roots, id, "keep me").unwrap();
-    let listed = crate::compact::left_notes(&roots, &|_| false).unwrap().remove(0);
     let missing = t.0.join("missing");
     std::fs::create_dir(&missing).unwrap();
     make_dir_link(&note.with_extension("unopened"), &missing);
     std::fs::remove_dir(missing).unwrap();
-    assert!(crate::compact::left_notes(&roots, &|_| false).unwrap().is_empty());
-    assert!(crate::compact::remove_left_note(&roots, &listed, &|_| false).is_err());
+    let listed = crate::compact::stored_notes(&roots).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].marker, crate::compact::HandoverMarker::Unopened);
     assert!(note.is_file());
 }
 
@@ -472,6 +462,6 @@ fn unreadable_account_projects_is_treated_as_error_not_empty() {
     assert!(transcript_ids(&roots, &config).is_err());
     let found = scan(&Places::default(), &roots, &config, &HashSet::new());
     assert!(!found.transcripts_complete);
-    assert!(found.notes.is_empty(), "must not list notes when an account could not be read");
+    assert_eq!(found.notes.len(), 1, "read-only notes are independent of transcript discovery");
     assert!(!found.problems.is_empty());
 }

@@ -11,9 +11,9 @@ mod focus;
 mod storage;
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
 pub use storage::{
-    AUTO_PERCENT, AUTO_TOKENS, AutoHandover, DEFAULT_TOKENS, HardPoint, LeftNote, Preferences, discard_unopened,
-    export, left_notes, list, mark_opened, mark_unopened, provider, release_owner, remove_left_note, save,
-    save_unopened, unopened, unopened_left,
+    AUTO_PERCENT, AUTO_TOKENS, AutoHandover, DEFAULT_TOKENS, HandoverMarker, HandoverNote, HardPoint, Preferences,
+    discard_unopened, export, list, mark_opened, mark_unopened, provider, release_owner, save, save_unopened,
+    stored_notes, unopened, unopened_left,
 };
 
 pub const PART_CHARS: usize = 60_000;
