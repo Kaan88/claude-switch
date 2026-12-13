@@ -73,7 +73,7 @@ impl Real {
     }
 
     fn deleted(&self) {
-        assert_eq!(self.bin.moved().len(), 2, "the transcript and its folder");
+        assert_eq!(self.bin.moved().len(), 2, "the transcript and its folder: {:?}", self.info());
         assert!(!self.transcript.exists() && !self.folder.exists());
         assert!(!self.st.by_id.contains_key(ID) && self.st.by_id.contains_key(OTHER));
         assert_eq!(std::fs::read_to_string(&self.neighbour).unwrap(), "keep");

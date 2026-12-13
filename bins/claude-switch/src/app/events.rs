@@ -518,6 +518,7 @@ impl AppState {
                     | time("collect_marks", || self.collect_marks())
                     | time("collect_config", || self.collect_config())
                     | time("take_opencode_job", || self.take_opencode_job(cx.now()))
+                    | time("take_duplicates_jobs", || self.take_duplicates_jobs(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
                     | time("cc_after_event", || self.cc_after_event(cx.now()));
@@ -611,10 +612,6 @@ impl AppState {
                 self.branch_written(cx.now(), *job, written);
                 cx.request_redraw_all();
             }
-            Msg::DuplicatesFound(found) => {
-                self.duplicates_found(found);
-                cx.request_redraw_all();
-            }
             Msg::AttachPictures(id, files, chat) => {
                 if chat {
                     self.chat_attach(id, &files);
@@ -673,6 +670,10 @@ impl AppState {
             if job.running() {
                 return true;
             }
+        }
+        self.duplicates.cancel_scan();
+        if self.duplicates.deleting() {
+            return true;
         }
         self.finish_exit(cx);
         true

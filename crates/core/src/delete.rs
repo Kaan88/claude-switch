@@ -15,9 +15,10 @@ pub trait Bin: Send + Sync {
     fn recycle(&self, path: &Path) -> io::Result<()>;
 
     /// Before anything moves: whether these can go there without the shell asking to delete
-    /// them permanently instead (no Recycle Bin on the drive, too large for it). A deletion can
-    /// start from a timer (after a handover), where such a question would hold the window: the
-    /// session is then kept, with the reason (release review of 0.1.17, 4).
+    /// them permanently instead (no Recycle Bin on the drive, too large for it), or being removed
+    /// for good (a name too long for the Recycle Bin). A deletion can start from a timer (after a
+    /// handover) or run off the window's thread ("Clean up duplicates…"), where no question can be
+    /// answered: the session is then kept, with the reason (release review of 0.1.17, 4).
     fn check(&self, _paths: &[&Path]) -> io::Result<()> {
         Ok(())
     }
@@ -50,11 +51,11 @@ impl Bin for RecycleBin {
         if !plain.is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
         }
-        // The Recycle Bin takes no name near MAX_PATH: the shell asks to delete the item for good
-        // and then leaves the long names behind. Such an item is removed here instead, whole and
-        // without a question (owner, 2026-12-07).
-        if longest_path(path) >= TOO_LONG {
-            return remove_for_good(path);
+        // The Recycle Bin refuses names near MAX_PATH (it would ask to delete the item for good
+        // and then leave the long names behind). Such a session is kept and reported (review of
+        // PR #46, 2; it replaces the removal for good of 2026-12-07).
+        if too_long_for_bin(path) {
+            return Err(io::Error::other(TOO_LONG_KEPT));
         }
         // A list of paths, each ended by a NUL, the whole list by another.
         let mut from: Vec<u16> = plain.as_os_str().encode_wide().collect();
@@ -109,8 +110,10 @@ impl Bin for RecycleBin {
     fn check(&self, paths: &[&Path]) -> io::Result<()> {
         #[cfg(windows)]
         for path in paths {
+            // Not passed on: a name that long would be removed for good (`recycle`), which a
+            // deletion that asks here may not do.
             if longest_path(path) >= TOO_LONG {
-                continue; // removed without a question (`recycle`)
+                return Err(io::Error::other(TOO_LONG_KEPT));
             }
             if let Some(why) = windows_bin::refuses(&shell_path(path), size_of(path)) {
                 return Err(io::Error::other(why));
@@ -126,6 +129,24 @@ impl Bin for RecycleBin {
 /// for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
 pub const TOO_LONG: usize = 200;
 
+/// Why [`Bin::check`] keeps a session with a name that long: it could only be removed for good.
+pub const TOO_LONG_KEPT: &str = "its folder holds a name too long for the Recycle Bin";
+
+/// Whether `path`, or anything below it, has a name the Recycle Bin refuses ([`TOO_LONG`]).
+/// Nowhere but Windows has such a limit; the Recycle Bin keeps such a session ([`Bin::check`],
+/// and its `recycle` refuses it) rather than remove it for good.
+pub fn too_long_for_bin(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        longest_path(path) >= TOO_LONG
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// The longest full path in `path` and below it (links not followed).
 pub fn longest_path(path: &Path) -> usize {
     let own = path.as_os_str().to_string_lossy().encode_utf16().count();
@@ -134,16 +155,6 @@ pub fn longest_path(path: &Path) -> usize {
         return own;
     }
     std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| longest_path(&e.path())).fold(own, usize::max)
-}
-
-/// Removes a file, or a folder with everything in it, without the Recycle Bin.
-pub fn remove_for_good(path: &Path) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
 }
 
 /// What the shell would do with a file on its drive instead of moving it to the Recycle Bin:
@@ -297,6 +308,19 @@ pub struct Outcome {
     pub folder_error: Option<String>,
 }
 
+/// How [`delete_as`] treats items that cannot go to the Recycle Bin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Interactive single-session Delete from the list.
+    Interactive,
+    /// Started automatically by Switch (e.g. after a handover): asks [`Bin::check`] first and
+    /// tells the user they can delete from the list to be asked.
+    Unattended,
+    /// Background Recycle-Bin-only batch ("Clean up duplicates…"): asks [`Bin::check`] first and
+    /// does not send the user to the list for what it refuses.
+    BinOnly,
+}
+
 /// Deletes session `id` (transcript at `file`) into `bin`. Under the launch lock, the running
 /// check of every account is made again, then `also` (the window's own checks: pins, tabs);
 /// any of them refuses and nothing is moved. The transcript goes first: if it does not move,
@@ -309,7 +333,7 @@ pub fn delete(
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
 ) -> Result<Outcome, Refusal> {
-    delete_as(roots, config, id, file, bin, also, false)
+    delete_as(roots, config, id, file, bin, also, Mode::Interactive)
 }
 
 /// As [`delete`], started by Switch itself (after a handover, from a timer) rather than by the
@@ -323,7 +347,22 @@ pub fn delete_unattended(
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
 ) -> Result<Outcome, Refusal> {
-    delete_as(roots, config, id, file, bin, also, true)
+    delete_as(roots, config, id, file, bin, also, Mode::Unattended)
+}
+
+/// As [`delete`], for deletions that must never ask or fall back to deleting permanently
+/// ("Clean up duplicates…", run off the window's thread): what the bin refuses up front
+/// ([`Bin::check`]: no Recycle Bin on the drive, too large, a name too long for it) is kept, with
+/// the reason, before anything moves.
+pub fn delete_to_bin(
+    roots: &Roots,
+    config: &Config,
+    id: &str,
+    file: &Path,
+    bin: &dyn Bin,
+    also: impl FnOnce() -> Result<(), String>,
+) -> Result<Outcome, Refusal> {
+    delete_as(roots, config, id, file, bin, also, Mode::BinOnly)
 }
 
 fn delete_as(
@@ -333,17 +372,16 @@ fn delete_as(
     file: &Path,
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
-    unattended: bool,
+    mode: Mode,
 ) -> Result<Outcome, Refusal> {
     crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
         let plan = plan(file, id)?;
-        if unattended {
-            let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
+        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
+        if mode != Mode::Interactive {
             bin.check(&items).map_err(|e| {
-                Refusal::Io(format!(
-                    "It was kept: {e}, so it would be deleted for good. Delete it from the list to be asked. Nothing was deleted."
-                ))
+                let advice = if mode == Mode::BinOnly { "" } else { " Delete it from the list to be asked." };
+                Refusal::Io(format!("It was kept: {e}, so it would be deleted for good.{advice} Nothing was deleted."))
             })?;
         }
         recycle(bin, &plan.transcript).map_err(|e| {

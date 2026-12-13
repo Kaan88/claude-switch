@@ -208,17 +208,8 @@ impl AppState {
         // This window moved the pin to the session `id` was handed over to, but that save has not
         // gone through yet: as saved, `id` is still pinned. "Unpin it first" would be wrong
         // here (it shows unpinned), so the notice says what is really waiting (the 0.1.9 review).
-        let moved_to = self.marks.handed_over_to(id).filter(|to| self.marks.pinned(to)).map(str::to_owned);
-        let saved_pin = || {
-            let saved = claude_switch_core::marks::Marks::load(&roots).map_err(|e| e.to_string())?;
-            if !saved.pinned(id) {
-                return Ok(());
-            }
-            match moved_to.as_deref() {
-                Some(to) if !saved.pinned(to) => Err(PIN_NOT_SAVED.into()),
-                _ => Err(block_text("Pinned")),
-            }
-        };
+        let moved_to = self.moved_pin_target(id);
+        let saved_pin = || saved_pin_check(&roots, id, moved_to.as_deref());
         let delete =
             if unattended { claude_switch_core::delete::delete_unattended } else { claude_switch_core::delete::delete };
         let outcome = match delete(&roots, &self.config, id, &s.file, self.recycle.as_ref(), saved_pin) {
@@ -233,11 +224,30 @@ impl AppState {
         if let Some(link) = &outcome.plan.linked_folder {
             problems.push(format!("{} is a link and was left in place.", link.display()));
         }
+        problems.extend(self.forget_deleted_metadata(&roots, id, problems.is_empty()));
+        self.drop_session(id);
+        if problems.is_empty() { Deleted::Done } else { Deleted::Partly(problems.join(" ")) }
+    }
+
+    /// The session `id`'s pin was moved to in this window, if that target is pinned here.
+    pub(crate) fn moved_pin_target(&self, id: &str) -> Option<String> {
+        self.marks.handed_over_to(id).filter(|to| self.marks.pinned(to)).map(str::to_owned)
+    }
+
+    /// Removes a deleted session's marks, kept summary and closed-request notice. Returns any
+    /// cleanup errors to append to a partial-deletion notice.
+    pub(crate) fn forget_deleted_metadata(
+        &mut self,
+        roots: &claude_switch_core::Roots,
+        id: &str,
+        clear_closed_request: bool,
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
         self.drain_marks();
         if self.marks.forget(id) {
             if self.marks_read_only {
                 problems.push("its marks were not removed: marks.json is read-only in this window.".into());
-            } else if let Err(e) = self.marks.save(&roots) {
+            } else if let Err(e) = self.marks.save(roots) {
                 problems.push(format!("its marks were not removed yet ({e})."));
             }
         }
@@ -245,11 +255,32 @@ impl AppState {
             problems.push(format!("its kept summary was not removed ({e})."));
         }
         // Its "request declined because the tab was closed" notice goes with it, once the rest did.
-        if problems.is_empty() {
+        if clear_closed_request && problems.is_empty() {
             self.forget_closed_request(id);
         }
-        self.drop_session(id);
-        if problems.is_empty() { Deleted::Done } else { Deleted::Partly(problems.join(" ")) }
+        problems
+    }
+
+    /// Rebuilds the list indexes after removing one or more sessions from `self.sessions`, then
+    /// starts a rescan to confirm.
+    pub(crate) fn finish_dropped_sessions(&mut self, removed_ids: &[String], now: Instant) {
+        self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+        for id in removed_ids {
+            if !self.by_id.contains_key(id) {
+                self.archive_picks.remove(id);
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.selected = None;
+                    self.details_reader = None;
+                }
+            }
+        }
+        self.rebuild_threads();
+        self.rebuild_view();
+        if self.selected.is_none() {
+            self.select_first();
+        }
+        self.refresh(now);
     }
 
     /// Removes a deleted session's kept summary, in memory and in `meaning.json`.
@@ -338,7 +369,23 @@ fn copy_written(file: &std::path::Path, copy: &str) -> bool {
 /// Why an original whose pin moved in this window, but not yet in marks.json, is kept.
 const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another window was writing it), so as saved it is still pinned. Switch saves it again; delete the original by hand after that.";
 
-fn block_text(block: &str) -> String {
+/// Checks `marks.json` on disk so a pin set in another window refuses deletion.
+pub(crate) fn saved_pin_check(
+    roots: &claude_switch_core::Roots,
+    id: &str,
+    moved_to: Option<&str>,
+) -> Result<(), String> {
+    let saved = claude_switch_core::marks::Marks::load(roots).map_err(|e| e.to_string())?;
+    if !saved.pinned(id) {
+        return Ok(());
+    }
+    match moved_to {
+        Some(to) if !saved.pinned(to) => Err(PIN_NOT_SAVED.into()),
+        _ => Err(block_text("Pinned")),
+    }
+}
+
+pub(crate) fn block_text(block: &str) -> String {
     match block {
         "Running" => "It is running. Close it first.".into(),
         "Open in a tab" => "It is open in a tab. Close the tab first.".into(),

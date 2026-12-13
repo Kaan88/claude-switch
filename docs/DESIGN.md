@@ -3954,7 +3954,9 @@ are not touched; when the session has one, the confirmation says the desktop app
 it. The move uses the shell (`SHFileOperationW`, `FOF_ALLOWUNDO`, no confirmation and no error
 UI, with `FOF_WANTNUKEWARNING`: where the drive has no Recycle Bin or the file is too large for
 it, the shell asks before deleting permanently, and declining keeps it). Switch checks that each
-path is gone afterwards.
+path is gone afterwards. A session whose own folder holds a name too long for the Recycle Bin
+(near MAX_PATH) is kept with that reason, from every Delete; Switch never removes one for good
+(the review of "Clean up duplicates", 2026-12-13, which took back the removal of 2026-12-07).
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
 handover links) is removed through the marks' merge, so another window's changes elsewhere are
@@ -4040,29 +4042,38 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 Copies of a session still collect: Open a copy, forks and `--fork-session`, and account copies
 from before `account_copy.rs`. **Clean up duplicates…** (the session list's archive menu and the
 palette) lists them first and deletes only what the user ticks. The scan
-(`claude_switch_core::duplicates`) reads every listed session's whole transcript, so it runs off
-the window's thread while the dialog says "Scanning the transcripts…"; a result that comes after
-the dialog closed is dropped. Each transcript is read as the ordered list of its `user` and
-`assistant` records, each by a hash of its role and `message.content` (object keys in sorted
-order), never its uuid, which a copy changes. Two kinds are listed:
+(`claude_switch_core::duplicates`) reads each listed session's transcript within a 64 MiB limit
+(anything larger, or modified while being read, is skipped and kept), so it runs off the window's
+thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is tagged with a
+generation number, so closing or reopening the dialog drops any older scan's result. Each
+transcript is read as the ordered list of its `user` and `assistant` records, each by a hash of
+its role and `message.content` (object keys in sorted order), never its uuid, which a copy
+changes. Two kinds are listed:
 
-- **All in** (a copy): session A begins with the same record as session B, every record of A is
-  in B, and B has more records; with the same records, the later changed file is the copy. The
-  holder named is the longest such session, which is never listed itself. Two sessions that went
-  on separately from one handover note each hold turns the other lacks, so neither is a copy.
-- **Handed over:** a prompt of session N (its text, not a tool result) has a handover note's
-  `## Source session` section whose `ID:` line names session O, and O has no record timestamped
-  after that prompt. N is the holder. These are older leftovers from before a handover deleted
-  its original. A session that is a copy is listed as that only.
+- **All in** (a copy): session A begins with the same record as session B, is strictly shorter
+  than B, and its records appear in B in the same order (a subsequence, counting repeats). Two
+  sessions of equal length are never copies of each other. The holder named is the longest such
+  session, which is never listed itself. Two sessions that went on separately from one handover
+  note each hold turns the other lacks, so neither is a copy.
+- **Handed over:** the opening user message of session N (ignoring leading internal records such
+  as `isMeta` or `/clear`) is a handover note — either a `## Source session` section whose `ID:`
+  line names session O, or Switch's file-based opening (`Read the handover file at "…"` for a
+  saved handover in `claude-switch/handover` named after O) — and O has no record timestamped
+  after that message. A handover note pasted later into an unrelated chat does not count. N is the
+  holder. A session that is a copy is listed as that only.
 
-A running session and a transcript changed in the last 15 minutes are never listed. Each row
-gives the title, folder, last activity and the holder's title; copies come first and are ticked,
-handed-over originals are not (their holder keeps a summary, not the turns). A row that is
-pinned, open in a tab or running in a tab is shown with that reason and cannot be ticked.
-**Delete** (not the default button; Enter and Escape cancel) sends each ticked session through
-the list's own Delete ("Deleting a session": checked again, transcript and its own folder to the
-Recycle Bin, marks and summary removed), then says in one toast how many went, or in one notice
-which were kept and why. `--demo` lists made-up findings and deletes nothing.
+A running session, an oversized transcript and a transcript changed in the last 15 minutes are
+never listed. Rows are keyed by owning account and transcript path, not by list index; copies come
+first and no row is ticked by default. A row that is pinned, open in a tab or running in a tab is
+shown with that reason and cannot be ticked. **Delete** (not the default button; Enter and Escape
+cancel) moves the ticked sessions on a background `Job` via `delete::delete_to_bin`, re-checking
+each row under the launch lock: the list has not swapped the session to another account's file,
+the transcript is unchanged since the scan (size, mtime and file identity), it has not been
+touched for 15 minutes, its holder still exists, and every item can go to the Recycle Bin (never
+falling back to a permanent delete, including for long paths inside a session folder). When the
+worker finishes, it removes the moved entries' marks and summaries and reports in one toast how
+many went, or in one notice which were kept and why. `--demo` lists made-up findings and deletes
+nothing.
 
 ## Background notices and notification area
 

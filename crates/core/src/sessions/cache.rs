@@ -65,6 +65,17 @@ impl Stamp {
         let ms = if self.modified & 1 == 0 { (self.modified >> 1) / 1_000_000 } else { 0 };
         ms as u64
     }
+
+    /// Reads the handle stamp for `file`: its filesystem identity, size and precise modification
+    /// time.
+    pub(crate) fn of_file(file: &File) -> Option<Self> {
+        Self::read(file)
+    }
+
+    /// The file's filesystem identity (`(volume, index)` on Windows, `(dev, ino)` on Unix).
+    pub(crate) fn identity(self) -> Option<(u64, u64)> {
+        self.identity
+    }
 }
 
 /// The second sample must come from the same handle, not whatever now lives at its path.

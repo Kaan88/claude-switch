@@ -1,137 +1,350 @@
 //! "Clean up duplicates…": the sessions whose every turn another session holds
 //! (`claude_switch_core::duplicates`), listed with the session that holds each, then the ticked
-//! ones sent to the Recycle Bin one by one through the list's own Delete
-//! (`AppState::delete_session_as`), which checks each again. The scan reads whole transcripts,
-//! so it runs off the window's thread. See DESIGN.md, "Clean up duplicates".
+//! ones sent to the Recycle Bin off the window's thread (`claude_switch_core::delete::delete_to_bin`),
+//! which checks each again. Both the scan and the delete run in background [`Job`]s. See
+//! DESIGN.md, "Clean up duplicates".
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
-use claude_switch_core::duplicates::{self, Found, Kind};
+use claude_switch_core::delete::Bin;
+use claude_switch_core::duplicates::{self, Entry, FileKey, Found, Kind};
 use claude_switch_core::sessions::{folder_key, folder_name};
+use claude_switch_core::{Config, Roots, Session};
+use mdshared_app::job::Job;
 use mdshared_ui::check::{TICK, Tick, draw_tick};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
 
-use crate::delete::Deleted;
 use crate::dialogs::{CANCEL, Dialog, Draw, OK};
 use crate::source::Source;
-use crate::state::{AppState, Msg, Target};
+use crate::state::{AppState, Target};
 
 pub const COMMAND: u32 = 251;
 pub const LABEL: &str = "Clean up duplicates…";
-/// A listed session's row is `ROW` plus its place in the list.
+/// A visible row's hit id is `ROW` plus its slot in `DuplicatesDialog::drawn_keys`.
 const ROW: u32 = 1000;
 const ROW_H: f32 = 46.0;
 
-/// One session that can go.
+/// Identifies one listed row by its owning account and transcript path (never by list index).
+pub type RowKey = FileKey;
+
+/// Background workers and generation state for "Clean up duplicates…".
+#[derive(Default)]
+pub struct State {
+    /// Incremented whenever a scan starts; results from earlier generations are dropped.
+    generation: u64,
+    /// A transcript scan running off the window's thread, tagged with its generation.
+    scan: Option<(u64, Job<Vec<Found>>)>,
+    /// A delete batch running off the window's thread.
+    deleting: Option<Job<DeleteReport>>,
+}
+
+impl State {
+    /// True while a duplicate-delete batch is still moving files off the window's thread.
+    pub fn deleting(&self) -> bool {
+        self.deleting.is_some()
+    }
+
+    /// Cancels any running transcript scan (the dialog closed or a new scan started).
+    pub fn cancel_scan(&mut self) {
+        if let Some((_, job)) = self.scan.take() {
+            job.cancel();
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel_scan();
+    }
+}
+
+/// One session that can go, keyed by account and transcript path.
 struct Row {
+    key: RowKey,
     id: String,
     title: String,
     folder: PathBuf,
     active_ms: u64,
     holder: String,
-    kind: Kind,
+    found: Found,
     /// Why it cannot be deleted now (pinned, open in a tab, running): shown, never ticked.
     block: Option<&'static str>,
-    ticked: bool,
+}
+
+/// Input for one ticked row sent to the background delete worker.
+struct DeleteItem {
+    id: String,
+    key: RowKey,
+    title: String,
+    found: Found,
+    moved_to: Option<String>,
+    /// Already refused on the window thread before spawning (running in a tab, pinned, or list
+    /// moved to another account's file).
+    preflight_kept: Option<String>,
+}
+
+/// Result for one ticked row returned by the background delete worker.
+enum DeleteOutcome {
+    Moved {
+        id: String,
+        key: RowKey,
+        title: String,
+        folder_error: Option<(PathBuf, String)>,
+        linked_folder: Option<PathBuf>,
+    },
+    Kept {
+        title: String,
+        why: String,
+    },
+}
+
+/// Batch result sent back from the background delete worker to the window thread.
+struct DeleteReport {
+    roots: Roots,
+    outcomes: Vec<DeleteOutcome>,
 }
 
 pub struct DuplicatesDialog {
+    /// Scan generation this dialog is waiting for; stale results with another id are dropped.
+    generation: u64,
     /// `None` while the scan runs.
     rows: Option<Vec<Row>>,
-    highlight: Option<usize>,
+    /// Ticked rows, keyed by `(account, path)`. Always empty when the list arrives.
+    ticked: HashSet<RowKey>,
+    /// Keyboard highlight, keyed by `(account, path)`.
+    highlight: Option<RowKey>,
     scroll: usize,
     rows_in_view: usize,
+    /// The exact `(account, path)` painted for each visible hit slot `ROW + slot`.
+    drawn_keys: Vec<RowKey>,
+}
+
+/// The slug of the account whose `cli_dir` holds `file`, or empty when none matches.
+pub(crate) fn account_of(config: &Config, file: &Path) -> String {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    let f = norm(file);
+    config
+        .accounts
+        .iter()
+        .filter_map(|a| {
+            let dir = norm(&a.cli_dir);
+            let matched = !dir.is_empty() && f.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('\\'));
+            matched.then_some((dir.len(), a.slug.as_str()))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, slug)| slug.to_owned())
+        .unwrap_or_default()
 }
 
 impl AppState {
-    /// Opens the dialog and starts the scan: off the window's thread when there is one to
-    /// send the result back to, at once in the demo and in tests.
+    /// The stable `(account, path)` key for `session`.
+    pub(crate) fn row_key(&self, session: &Session) -> RowKey {
+        RowKey { account: account_of(&self.config, &session.file), file: session.file.clone() }
+    }
+
+    fn session_by_key(&self, key: &RowKey) -> Option<&Session> {
+        self.sessions.iter().find(|s| self.row_key(s) == *key)
+    }
+
+    /// Opens the dialog and starts the scan on a background [`Job`] (at once in the demo).
     pub fn ask_duplicates(&mut self) {
+        if self.duplicates.deleting() {
+            self.toast("Duplicate sessions are still being moved to the Recycle Bin.".into(), Instant::now());
+            return;
+        }
         self.show_sessions();
+        self.duplicates.cancel_scan();
+        self.duplicates.generation = self.duplicates.generation.wrapping_add(1);
+        let generation = self.duplicates.generation;
         self.dialog = Some(Dialog::Duplicates(Box::new(DuplicatesDialog {
+            generation,
             rows: None,
+            ticked: HashSet::new(),
             highlight: None,
             scroll: 0,
             rows_in_view: 8,
+            drawn_keys: Vec::new(),
         })));
         let Source::Real(_) = &self.source else {
             let found = demo_found(self);
-            return self.duplicates_found(found);
+            return self.duplicates_found(generation, found);
         };
-        let files: Vec<(String, PathBuf)> = self.sessions.iter().map(|s| (s.id.clone(), s.file.clone())).collect();
+        let entries: Vec<Entry> =
+            self.sessions.iter().map(|s| Entry { id: s.id.clone(), key: self.row_key(s) }).collect();
         let running: HashSet<String> = self.running_ids.iter().map(|id| id.to_ascii_lowercase()).collect();
         let now = crate::list::now_ms();
-        match self.proxy.clone() {
-            Some(proxy) => {
-                std::thread::spawn(move || {
-                    // Whatever happens, the dialog hears of it: a scan that stopped finds nothing.
-                    let found =
-                        std::panic::catch_unwind(|| duplicates::scan(&files, &running, now)).unwrap_or_default();
-                    if let Ok(proxy) = proxy.lock() {
-                        proxy.send(Msg::DuplicatesFound(found));
-                    }
-                });
-            }
-            None => {
-                let found = duplicates::scan(&files, &running, now);
-                self.duplicates_found(found);
+        match Job::start(self.wake_fn(), move |cancel, _| {
+            duplicates::scan_cancel(&entries, &running, now, || cancel.cancelled()).unwrap_or_default()
+        }) {
+            Ok(job) => self.duplicates.scan = Some((generation, job)),
+            Err(e) => {
+                self.dialog = None;
+                self.error("Could not scan for duplicates", e.to_string());
             }
         }
     }
 
-    /// The scan's result, for the open dialog that waits for it; dropped when it was closed.
-    pub fn duplicates_found(&mut self, found: Vec<Found>) {
+    /// Applies a scan result only when it belongs to the currently open dialog's generation.
+    pub fn duplicates_found(&mut self, generation: u64, found: Vec<Found>) {
         let Some(Dialog::Duplicates(d)) = &self.dialog else { return };
-        if d.rows.is_some() {
+        if d.generation != generation || d.rows.is_some() {
             return;
         }
         let mut rows: Vec<Row> = found
             .into_iter()
             .filter_map(|f| {
-                let s = &self.sessions[*self.by_id.get(&f.id)?];
-                let holder = &self.sessions[*self.by_id.get(&f.holder)?];
+                // Match by exact (account, path) key so a refresh cannot rebind a row to another
+                // account's file that shares the same session id.
+                let s = self.session_by_key(&f.key).filter(|s| s.id == f.id)?;
+                let holder = self.session_by_key(&f.holder_key).filter(|h| h.id == f.holder)?;
                 let block = self.delete_block(&s.id);
                 Some(Row {
+                    key: f.key.clone(),
                     id: s.id.clone(),
                     title: self.title_of(s).to_owned(),
                     folder: s.cwd.clone(),
                     active_ms: s.last_active_ms,
                     holder: self.title_of(holder).to_owned(),
-                    kind: f.kind,
+                    found: f,
                     block,
-                    // A copy's every turn is in its holder: ticked. A handed-over original's
-                    // holder has its summary only: the user ticks it.
-                    ticked: block.is_none() && f.kind == Kind::Copy,
                 })
             })
             .collect();
-        rows.sort_by(|a, b| (a.kind != Kind::Copy, b.active_ms).cmp(&(b.kind != Kind::Copy, a.active_ms)));
-        if let Some(Dialog::Duplicates(d)) = &mut self.dialog {
+        rows.sort_by(|a, b| {
+            (a.found.kind != Kind::Copy, std::cmp::Reverse(a.active_ms), &a.key.account, &a.key.file).cmp(&(
+                b.found.kind != Kind::Copy,
+                std::cmp::Reverse(b.active_ms),
+                &b.key.account,
+                &b.key.file,
+            ))
+        });
+        if let Some(Dialog::Duplicates(d)) = &mut self.dialog
+            && d.generation == generation
+        {
             d.rows = Some(rows);
+            // No row is ticked by default: the user explicitly chooses what goes to the Recycle Bin.
+            d.ticked.clear();
         }
     }
 
-    /// Delete: each ticked session through the list's own Delete, then one notice for all.
-    fn delete_duplicates(&mut self, now: Instant, ids: Vec<(String, String)>) {
-        let (mut done, mut demo) = (0, 0);
-        let mut problems = Vec::new();
-        for (id, title) in ids {
-            match self.delete_session_as(&id, false) {
-                Deleted::Done => done += 1,
-                Deleted::Demo => demo += 1,
-                Deleted::Partly(why) => {
-                    done += 1;
-                    problems.push(format!("\u{201c}{title}\u{201d} is in the Recycle Bin, but {why}"));
-                }
-                Deleted::Kept(why) => problems.push(format!("\u{201c}{title}\u{201d} was kept: {why}")),
+    /// Starts moving the ticked sessions to the Recycle Bin on a background worker thread.
+    fn start_delete_duplicates(&mut self, now: Instant, rows: Vec<Row>) {
+        if self.source.is_demo() {
+            return self.toast(format!("Demo: {} session(s) were not deleted", rows.len()), now);
+        }
+        if self.duplicates.deleting() {
+            return self.toast("Duplicate sessions are still being moved to the Recycle Bin.".into(), now);
+        }
+        let Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
+        let count = rows.len();
+        let items: Vec<DeleteItem> = rows
+            .into_iter()
+            .map(|row| {
+                let swapped = self.by_id.get(&row.id).is_some_and(|&i| self.row_key(&self.sessions[i]) != row.key);
+                let preflight_kept = if swapped {
+                    Some("the list refreshed and this session now points to another account's file. Scan again.".into())
+                } else if self.session_by_key(&row.key).is_none() {
+                    Some("it is no longer in the list. Scan again.".into())
+                } else {
+                    self.delete_block(&row.id).map(crate::delete::block_text)
+                };
+                let moved_to = self.moved_pin_target(&row.id);
+                DeleteItem { id: row.id, key: row.key, title: row.title, found: row.found, moved_to, preflight_kept }
+            })
+            .collect();
+        let config = self.config.clone();
+        let recycle = self.recycle.clone();
+        match Job::start(self.wake_fn(), move |_, _| run_delete_batch(roots, config, recycle, items)) {
+            Ok(job) => {
+                self.duplicates.deleting = Some(job);
+                self.toast(format!("Moving {count} session(s) to the Recycle Bin\u{2026}"), now);
+            }
+            Err(e) => self.error("Could not delete duplicates", e.to_string()),
+        }
+    }
+
+    /// Collects completed duplicate scan and delete background jobs. True when state changed.
+    pub fn take_duplicates_jobs(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some((generation, job)) = &self.duplicates.scan {
+            if let Some(found) = job.take() {
+                let generation = *generation;
+                self.duplicates.scan = None;
+                self.duplicates_found(generation, found);
+                changed = true;
+            } else if !job.running() {
+                let generation = *generation;
+                self.duplicates.scan = None;
+                self.duplicates_found(generation, Vec::new());
+                changed = true;
             }
         }
-        if demo > 0 {
-            return self.toast(format!("Demo: {demo} session(s) were not deleted"), now);
+        if let Some(job) = &self.duplicates.deleting {
+            if let Some(report) = job.take() {
+                self.duplicates.deleting = None;
+                self.finish_delete_duplicates(now, report);
+                changed = true;
+            } else if !job.running() {
+                self.duplicates.deleting = None;
+                self.error("Duplicates not deleted", "The duplicate delete worker stopped unexpectedly.".into());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Applies the background delete worker's results on the window thread and reports to the user.
+    fn finish_delete_duplicates(&mut self, now: Instant, report: DeleteReport) {
+        let mut done = 0usize;
+        let mut problems = Vec::new();
+        let mut removed_ids = Vec::new();
+        for outcome in report.outcomes {
+            match outcome {
+                DeleteOutcome::Kept { title, why } => {
+                    problems.push(format!("\u{201c}{title}\u{201d} was kept: {why}"));
+                }
+                DeleteOutcome::Moved { id, key, title, folder_error, linked_folder } => {
+                    done += 1;
+                    let mut item_problems = Vec::new();
+                    if let Some((folder, err)) = folder_error {
+                        item_problems.push(format!("its folder {} was not moved ({err}).", folder.display()));
+                    }
+                    if let Some(link) = linked_folder {
+                        item_problems.push(format!("{} is a link and was left in place.", link.display()));
+                    }
+                    // Drop only the exact (account, path) that was moved.
+                    let config = &self.config;
+                    self.sessions
+                        .retain(|s| RowKey { account: account_of(config, &s.file), file: s.file.clone() } != key);
+                    if !self.sessions.iter().any(|s| s.id == id) {
+                        item_problems.extend(self.forget_deleted_metadata(
+                            &report.roots,
+                            &id,
+                            item_problems.is_empty(),
+                        ));
+                    }
+                    removed_ids.push(id);
+                    if !item_problems.is_empty() {
+                        problems.push(format!(
+                            "\u{201c}{title}\u{201d} is in the Recycle Bin, but {}",
+                            item_problems.join(" ")
+                        ));
+                    }
+                }
+            }
+        }
+        if done > 0 {
+            self.finish_dropped_sessions(&removed_ids, now);
         }
         if problems.is_empty() {
             self.toast(format!("Moved {done} session(s) to the Recycle Bin"), now);
@@ -140,6 +353,45 @@ impl AppState {
             self.warn("Not every duplicate was deleted", format!("{lead}\n\n{}", problems.join("\n")));
         }
     }
+}
+
+/// Runs off the window's thread: re-verifies every ticked item under the launch lock and moves it
+/// only to the Recycle Bin (never falling back to a permanent delete).
+fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: Vec<DeleteItem>) -> DeleteReport {
+    let mut outcomes = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(why) = item.preflight_kept {
+            outcomes.push(DeleteOutcome::Kept { title: item.title, why });
+            continue;
+        }
+        let now_ms = crate::list::now_ms();
+        let check = || {
+            crate::delete::saved_pin_check(&roots, &item.id, item.moved_to.as_deref())?;
+            duplicates::still_holds(&item.found, now_ms).map_err(|k| k.text().to_owned())
+        };
+        match claude_switch_core::delete::delete_to_bin(
+            &roots,
+            &config,
+            &item.id,
+            &item.key.file,
+            recycle.as_ref(),
+            check,
+        ) {
+            Ok(outcome) => {
+                let folder_error =
+                    outcome.folder_error.map(|err| (outcome.plan.folder.unwrap_or_else(|| item.key.file.clone()), err));
+                outcomes.push(DeleteOutcome::Moved {
+                    id: item.id,
+                    key: item.key,
+                    title: item.title,
+                    folder_error,
+                    linked_folder: outcome.plan.linked_folder,
+                });
+            }
+            Err(e) => outcomes.push(DeleteOutcome::Kept { title: item.title, why: e.to_string() }),
+        }
+    }
+    DeleteReport { roots, outcomes }
 }
 
 /// The demo's findings: in each of the first folders with three sessions or more, its oldest
@@ -158,8 +410,25 @@ fn demo_found(st: &AppState) -> Vec<Found> {
         }
         same.sort_by_key(|o| std::cmp::Reverse(o.last_active_ms));
         let (newest, oldest, before) = (same[0], same[same.len() - 1], same[same.len() - 2]);
-        out.push(Found { id: oldest.id.clone(), holder: newest.id.clone(), kind: Kind::Copy });
-        out.push(Found { id: before.id.clone(), holder: newest.id.clone(), kind: Kind::HandedOver });
+        let holder_key = st.row_key(newest);
+        out.push(Found {
+            id: oldest.id.clone(),
+            key: st.row_key(oldest),
+            holder: newest.id.clone(),
+            holder_key: holder_key.clone(),
+            kind: Kind::Copy,
+            stamp: duplicates::Stamp::default(),
+            holder_stamp: duplicates::Stamp::default(),
+        });
+        out.push(Found {
+            id: before.id.clone(),
+            key: st.row_key(before),
+            holder: newest.id.clone(),
+            holder_key,
+            kind: Kind::HandedOver,
+            stamp: duplicates::Stamp::default(),
+            holder_stamp: duplicates::Stamp::default(),
+        });
         if out.len() >= 6 {
             break;
         }
@@ -168,17 +437,25 @@ fn demo_found(st: &AppState) -> Vec<Found> {
 }
 
 impl DuplicatesDialog {
-    fn ticked(&self) -> Vec<(String, String)> {
-        self.rows.iter().flatten().filter(|r| r.ticked).map(|r| (r.id.clone(), r.title.clone())).collect()
+    fn ticked_count(&self) -> usize {
+        self.rows.as_ref().map_or(0, |rows| rows.iter().filter(|r| self.ticked.contains(&r.key)).count())
     }
 
-    fn toggle(&mut self, at: usize) {
-        if let Some(r) = self.rows.as_mut().and_then(|rows| rows.get_mut(at))
-            && r.block.is_none()
-        {
-            r.ticked = !r.ticked;
+    fn take_ticked_rows(&mut self) -> Vec<Row> {
+        let Some(rows) = self.rows.take() else { return Vec::new() };
+        let (picked, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| self.ticked.contains(&r.key));
+        if picked.is_empty() {
+            self.rows = Some(rest);
         }
-        self.highlight = Some(at);
+        picked
+    }
+
+    fn toggle_key(&mut self, key: &RowKey) {
+        let allowed = self.rows.as_ref().is_some_and(|rows| rows.iter().any(|r| &r.key == key && r.block.is_none()));
+        if allowed && !self.ticked.remove(key) {
+            self.ticked.insert(key.clone());
+        }
+        self.highlight = Some(key.clone());
     }
 
     pub(crate) fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
@@ -191,71 +468,83 @@ impl DuplicatesDialog {
         d.title(p, card, "Clean up duplicates");
         let x = card.x + DIALOG_PAD;
         let width = card.w - 2.0 * DIALOG_PAD;
+        let ticked = self.ticked_count();
         let head = match &self.rows {
             None => "Scanning the transcripts\u{2026}".to_owned(),
             Some(r) if r.is_empty() => "No duplicates found.".to_owned(),
-            Some(r) => format!("{} found \u{b7} {} ticked", r.len(), r.iter().filter(|r| r.ticked).count()),
+            Some(r) => format!("{} found \u{b7} {ticked} ticked", r.len()),
         };
         p.text(Face::Semibold, 13.0, x, card.y + 66.0, &head, pal.text, width);
         let list = Rect::new(x, card.y + 82.0, width, rows as f32 * ROW_H);
         p.frame(list, 5.0, pal.field, pal.line);
         let clip = p.clip(list);
         let now = crate::list::now_ms();
-        let all = self.rows.as_deref().unwrap_or_default();
-        let max_scroll = all.len().saturating_sub(rows);
+        let total = self.rows.as_ref().map_or(0, Vec::len);
+        let max_scroll = total.saturating_sub(rows);
         self.scroll = self.scroll.min(max_scroll);
-        for (k, row) in all.iter().enumerate().skip(self.scroll).take(rows) {
-            let r = Rect::new(list.x, list.y + (k - self.scroll) as f32 * ROW_H, list.w, ROW_H);
-            let hot = d.hover == Some(Target::Dialog(ROW + k as u32));
-            if (hot && row.block.is_none()) || self.highlight == Some(k) {
-                p.rbox(r.inset(2.0), 4.0, pal.selection);
+        self.drawn_keys.clear();
+        if let Some(all) = &self.rows {
+            for (slot, row) in all.iter().skip(self.scroll).take(rows).enumerate() {
+                let r = Rect::new(list.x, list.y + slot as f32 * ROW_H, list.w, ROW_H);
+                let hit_id = ROW + slot as u32;
+                let hot = d.hover == Some(Target::Dialog(hit_id));
+                let highlighted = self.highlight.as_ref() == Some(&row.key);
+                let is_ticked = self.ticked.contains(&row.key);
+                if (hot && row.block.is_none()) || highlighted {
+                    p.rbox(r.inset(2.0), 4.0, pal.selection);
+                }
+                let tick = if row.block.is_some() { Tick::disabled(is_ticked) } else { Tick::new(is_ticked) };
+                let tick = if highlighted { tick.with_focus() } else { tick };
+                draw_tick(p, &pal, Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
+                let tx = r.x + 20.0 + TICK;
+                let tw = r.w - TICK - 32.0;
+                let title = match row.block {
+                    Some(block) => format!("{}  ({block})", row.title),
+                    None => row.title.clone(),
+                };
+                p.text(Face::Semibold, 13.0, tx, r.y + 17.0, &title, pal.text, tw);
+                let what = match row.found.kind {
+                    Kind::Copy => "all in",
+                    Kind::HandedOver => "handed over to",
+                };
+                let line = format!(
+                    "{}  \u{b7}  {}  \u{b7}  {what} \u{201c}{}\u{201d}",
+                    folder_name(&row.folder),
+                    crate::list::ago(now, row.active_ms),
+                    row.holder
+                );
+                p.text(Face::Ui, 12.0, tx, r.y + 35.0, &line, pal.muted, tw);
+                self.drawn_keys.push(row.key.clone());
+                d.hits.push((r, Target::Dialog(hit_id)));
             }
-            let tick = if row.block.is_some() { Tick::disabled(row.ticked) } else { Tick::new(row.ticked) };
-            let tick = if self.highlight == Some(k) { tick.with_focus() } else { tick };
-            draw_tick(p, &pal, Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
-            let tx = r.x + 20.0 + TICK;
-            let tw = r.w - TICK - 32.0;
-            let title = match row.block {
-                Some(block) => format!("{}  ({block})", row.title),
-                None => row.title.clone(),
-            };
-            p.text(Face::Semibold, 13.0, tx, r.y + 17.0, &title, pal.text, tw);
-            let what = match row.kind {
-                Kind::Copy => "all in",
-                Kind::HandedOver => "handed over to",
-            };
-            let line = format!(
-                "{}  \u{b7}  {}  \u{b7}  {what} \u{201c}{}\u{201d}",
-                folder_name(&row.folder),
-                crate::list::ago(now, row.active_ms),
-                row.holder
-            );
-            p.text(Face::Ui, 12.0, tx, r.y + 35.0, &line, pal.muted, tw);
-            d.hits.push((r, Target::Dialog(ROW + k as u32)));
         }
         p.restore(clip);
-        let note = "\u{201c}All in\u{201d}: every turn is in the other session. \u{201c}Handed over\u{201d}: a handover \
-                    note in the other session names it, with no turn after. Running sessions and those changed in \
-                    the last 15 minutes are left out. Ticked ones go to the Recycle Bin with their own folder.";
+        let note = "\u{201c}All in\u{201d}: every turn appears in order in a longer session. \u{201c}Handed over\u{201d}: \
+                    a handover opening the other session names it, with no turn after. Running sessions, oversized \
+                    transcripts and files changed in the last 15 minutes are left out. Nothing is ticked by default; \
+                    ticked ones move to the Recycle Bin only.";
         p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, note, pal.muted);
-        let disabled: &[u32] = if self.ticked().is_empty() { &[OK] } else { &[] };
+        let disabled: &[u32] = if ticked == 0 { &[OK] } else { &[] };
         d.footer_disabled(p, footer, &[("Delete", false, OK), ("Cancel", true, CANCEL)], disabled);
     }
 
     /// A click on `id`; the dialog stays unless it was Delete or Cancel.
     pub(crate) fn click(mut self: Box<Self>, st: &mut AppState, now: Instant, id: u32) {
         match id {
-            CANCEL => {}
+            CANCEL => st.duplicates.cancel_scan(),
             OK => {
-                let ids = self.ticked();
-                if ids.is_empty() {
+                let picked = self.take_ticked_rows();
+                if picked.is_empty() {
                     st.dialog = Some(Dialog::Duplicates(self));
                 } else {
-                    st.delete_duplicates(now, ids);
+                    st.duplicates.cancel_scan();
+                    st.start_delete_duplicates(now, picked);
                 }
             }
             id if id >= ROW => {
-                self.toggle((id - ROW) as usize);
+                if let Some(key) = self.drawn_keys.get((id - ROW) as usize).cloned() {
+                    self.toggle_key(&key);
+                }
                 st.dialog = Some(Dialog::Duplicates(self));
             }
             _ => st.dialog = Some(Dialog::Duplicates(self)),
@@ -267,17 +556,21 @@ impl DuplicatesDialog {
         let n = self.rows.as_ref().map_or(0, Vec::len);
         match key {
             KeyName::Space => {
-                if let Some(at) = self.highlight {
-                    self.toggle(at);
+                if let Some(k) = self.highlight.clone() {
+                    self.toggle_key(&k);
                 }
             }
             KeyName::Up | KeyName::Down if n > 0 => {
-                let at = match (self.highlight, key) {
-                    (None, _) => self.scroll,
+                let current =
+                    self.highlight.as_ref().and_then(|k| self.rows.as_ref()?.iter().position(|r| &r.key == k));
+                let at = match (current, key) {
+                    (None, _) => self.scroll.min(n - 1),
                     (Some(a), KeyName::Up) => a.saturating_sub(1),
                     (Some(a), _) => (a + 1).min(n - 1),
                 };
-                self.highlight = Some(at);
+                if let Some(row) = self.rows.as_ref().and_then(|rows| rows.get(at)) {
+                    self.highlight = Some(row.key.clone());
+                }
                 if at < self.scroll {
                     self.scroll = at;
                 } else if at >= self.scroll + self.rows_in_view {

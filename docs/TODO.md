@@ -151,17 +151,21 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 ## Completed follow-ups
 
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13; done 2026-12-13 on
-  `todo/clean-duplicates`): the archive menu and the palette open a dialog that scans every
-  transcript off the window's thread (`claude_switch_core::duplicates`) and lists two kinds with
-  their holder: "all in" (begins with the same record, every user and assistant record matched by
-  role and content, not uuid, is in a longer session; equal ones: the later changed file), ticked;
-  and "handed over" (a handover note's `ID:` names it and it has no turn after the note), not
-  ticked. Running sessions and files changed in the last 15 minutes are left out; pinned or open
-  rows show why and cannot be ticked. Delete sends each ticked one through `delete_session_as`.
-  DESIGN.md "Clean up duplicates". Checked: core fixture tests (copies, chains, two sessions from
-  one note, key order, running and fresh files, notes in tool results), the dialog in the demo, a
-  real deletion into a test bin, a drawn picture. Not seen: the running app on the owner's
-  sessions (the 8 found by hand on 2026-12-10).
+  `todo/clean-duplicates`): the archive menu and the palette (command id 251) open a dialog that
+  scans transcripts within a 64 MiB limit off the window's thread (`claude_switch_core::duplicates`,
+  tagged with a scan generation number) and lists two kinds with their holder: "all in" (begins
+  with the same record, strictly shorter, turns appear as an ordered subsequence counting repeats;
+  equal-length sessions are kept) and "handed over" (opening user message only, recognising both
+  `## Source session` / `ID:` and `"Read the handover file at …"`, with no turn after). Running
+  sessions, oversized transcripts and files changed in the last 15 minutes are left out; rows are
+  keyed by account and path, none ticked by default; pinned or open rows show why and cannot be
+  ticked. Delete runs on a background `Job` via `delete::delete_to_bin`, re-checking unchanged file
+  stamp, 15-minute quiet window, holder existence and Recycle Bin eligibility (never falling back to
+  permanent delete). DESIGN.md "Clean up duplicates". Checked: core and window tests covering
+  strict-shorter subsequence/repeats, equal-length/reordered/later-pasted negative cases, file-based
+  handovers, size limit, scan generation drops, account/path refresh swaps, changed/missing-holder
+  rechecks, background deletion and Recycle Bin refusal for too-long paths. Not seen: the running
+  app on the owner's sessions (the 8 found by hand on 2026-12-10).
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project

@@ -203,6 +203,51 @@ fn a_linked_session_folder_is_left_in_place_and_not_followed() {
     s.untouched();
 }
 
+/// Review of PR #46, 2: a session whose own folder holds a name the Recycle Bin refuses is
+/// kept by the deletions Switch runs unasked (`delete_to_bin`, `delete_unattended`), with the
+/// reason; it is never removed for good on their behalf.
+#[cfg(windows)]
+#[test]
+fn a_name_too_long_for_the_recycle_bin_is_kept_not_removed_for_good_when_switch_runs_the_deletion() {
+    /// The real bin's answer to `check` (never its `recycle`), and a folder for what moves.
+    struct Checked(FolderBin);
+    impl Bin for Checked {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.0.recycle(path)
+        }
+        fn check(&self, paths: &[&Path]) -> io::Result<()> {
+            RecycleBin.check(paths)
+        }
+    }
+    let s = setup("delete-too-long");
+    let deep = s.folder.join("x".repeat(70)).join("tool-results");
+    put(&deep.join("r.txt"), "result");
+    assert!(longest_path(&s.folder) >= TOO_LONG && longest_path(&deep) < 260);
+    assert!(too_long_for_bin(&s.folder) && !too_long_for_bin(&s.transcript));
+    let bin = Checked(s.bin());
+
+    let Err(Refusal::Io(why)) = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
+        panic!("refused")
+    };
+    assert!(why.contains("too long for the Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
+    let Err(Refusal::Io(why)) = delete_unattended(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
+        panic!("refused")
+    };
+    assert!(why.contains("too long for the Recycle Bin"), "{why}");
+    assert!(bin.0.moved().is_empty(), "nothing went to any bin");
+    assert!(s.transcript.is_file() && s.folder.is_dir());
+    assert_eq!(std::fs::read_to_string(deep.join("r.txt")).unwrap(), "result", "not removed for good");
+    s.untouched();
+
+    // The list's own Delete reaches the bin, which refuses it too, never deleting for good.
+    let err = RecycleBin.recycle(&s.folder).unwrap_err();
+    assert!(err.to_string().contains(TOO_LONG_KEPT), "{err}");
+    assert_eq!(std::fs::read_to_string(deep.join("r.txt")).unwrap(), "result", "still on disk");
+    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_err_and(|e| e.to_string().contains(TOO_LONG_KEPT)));
+    let short = setup("delete-short-enough");
+    assert!(RecycleBin.check(&[&short.transcript, &short.folder]).is_ok(), "a small session on a fixed drive");
+}
+
 /// Release review of 0.1.17, 4: what could not go to the Recycle Bin (none on the drive, too
 /// large) is kept with the reason, before anything moves, and no question is asked.
 #[test]
@@ -223,6 +268,15 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
         panic!("refused")
     };
     assert!(why.contains("no Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
+    // `delete_to_bin` (a deletion Switch runs unasked, off the window's thread) keeps it too, and
+    // does not send the user to the list for it.
+    let Err(Refusal::Io(why)) = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
+        panic!("refused")
+    };
+    assert!(
+        why.contains("no Recycle Bin") && why.contains("Nothing was deleted") && !why.contains("from the list"),
+        "{why}"
+    );
     assert!(bin.0.moved().is_empty() && s.transcript.is_file() && s.folder.is_dir());
     // The size counts the folder with everything in it.
     assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
@@ -233,17 +287,14 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
 }
 
 #[test]
-fn a_folder_with_names_too_long_for_the_recycle_bin_is_removed_whole() {
-    let root = std::env::temp_dir().join(format!("cs-long-{}", std::process::id()));
-    let deep = root.join("a".repeat(120)).join("b".repeat(120));
+fn longest_path_measures_nested_entries_without_removing_them() {
+    let t = TempDir::new("cs-long");
+    let deep = t.0.join("a".repeat(120)).join("b".repeat(120));
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::write(deep.join("tool-result.txt"), "x").unwrap();
-    assert!(super::longest_path(&root) >= super::TOO_LONG);
-    assert!(super::longest_path(&root.join("a".repeat(120))) >= super::TOO_LONG);
-    let short = std::env::temp_dir().join(format!("cs-short-{}", std::process::id()));
-    std::fs::create_dir_all(&short).unwrap();
-    assert!(super::longest_path(&short) < super::TOO_LONG);
-    std::fs::remove_dir(&short).unwrap();
-    super::remove_for_good(&root).unwrap();
-    assert!(!root.exists());
+    assert!(super::longest_path(&t.0) >= super::TOO_LONG);
+    assert!(super::longest_path(&t.0.join("a".repeat(120))) >= super::TOO_LONG);
+    let short = TempDir::new("cs-short");
+    std::fs::create_dir_all(&short.0).unwrap();
+    assert!(super::longest_path(&short.0) < super::TOO_LONG);
 }

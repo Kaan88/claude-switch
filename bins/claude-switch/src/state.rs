@@ -64,8 +64,6 @@ pub enum Msg {
     HandoverNotice(crate::compact_cli::Notice),
     /// A branch's transcript copy was written (or not) off the window's thread.
     BranchWritten(Box<crate::actions::BranchJob>, Result<(), String>),
-    /// The duplicates scan finished off the window's thread (`duplicates`).
-    DuplicatesFound(Vec<claude_switch_core::duplicates::Found>),
 }
 
 /// The height of a folder heading and of a session row in the list.
@@ -237,6 +235,8 @@ pub struct AppState {
     pub recycle: std::sync::Arc<dyn claude_switch_core::delete::Bin>,
     /// Copies whose original is deleted once the copy's transcript is written (`delete`).
     pub copy_deletes: Vec<crate::delete::AfterCopy>,
+    /// Background scan and delete workers for "Clean up duplicates…" (`duplicates`).
+    pub duplicates: crate::duplicates::State,
     pub naming_job: Option<Job<crate::session_panel::NameResults>>,
     pub meaning: crate::meaning::Meaning,
     pub sections: Sections,
@@ -418,6 +418,7 @@ impl AppState {
             archive_count: 0,
             recycle: crate::delete::default_bin(),
             copy_deletes: Vec::new(),
+            duplicates: Default::default(),
             naming_job: None,
             meaning: Default::default(),
             sections: Sections::new(400.0, ROW_H),

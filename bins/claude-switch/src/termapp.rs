@@ -362,6 +362,13 @@ impl AppState {
             );
             return false;
         }
+        if self.duplicates.deleting() {
+            self.error(
+                "Not closed yet",
+                "Duplicate sessions are still being moved to the Recycle Bin. Close again once it is done.".into(),
+            );
+            return false;
+        }
         let n = self.tabs.running();
         let handovers = self.handover_close_note();
         if n == 0 && handovers.is_none() {
