@@ -39,6 +39,8 @@ pub struct Ask {
     pub remembered: Option<PathBuf>,
     /// The `claude.exe` first on the PATH (`None`: none is).
     pub program: Option<PathBuf>,
+    /// A private release must still report the version recorded at publication.
+    pub own_version: Option<Version>,
     /// The native install's program (`~/.local/bin/claude.exe`) and the versions its installer
     /// keeps (`~/.local/share/claude/versions`); `None` in tests that do not need them.
     pub native: Option<PathBuf>,
@@ -120,10 +122,14 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         _ => None,
     };
     let stamp = program.as_deref().and_then(Stamp::of);
-    let known_version = stamp.as_ref().and_then(|s| remembered.installed_for(s)).cloned();
+    let known_version =
+        stamp.as_ref().filter(|_| ask.own_version.is_none()).and_then(|s| remembered.installed_for(s)).cloned();
     std::thread::scope(|scope| {
         let reading = match (&known_version, program.clone()) {
-            (None, Some(program)) => Some(scope.spawn(move || read_version(&program, ask.version_limit))),
+            (None, Some(program)) => Some(scope.spawn(move || match &ask.own_version {
+                Some(expected) => super::own::verify_version(&program, expected, ask.version_limit),
+                None => read_version(&program, ask.version_limit),
+            })),
             _ => None,
         };
         let remembered_list = remembered.fresh(&ask.base, ask.now_ms).map(<[Version]>::to_vec);
@@ -325,9 +331,32 @@ fn spawn_written(command: &mut Command) -> std::io::Result<std::process::Child> 
 /// `program --version`, ended after `limit`.
 pub fn read_version(program: &Path, limit: Duration) -> Result<Version, String> {
     let mut command = Command::new(program);
+    version_command(&mut command, limit)
+}
+
+pub fn read_own_version(program: &Path, limit: Duration) -> Result<Version, String> {
+    let dir = program.parent().ok_or("Switch's Claude Code has no release folder")?;
+    let mut command = Command::new(program);
+    command.env_clear().current_dir(dir);
+    if cfg!(windows) {
+        for key in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    for key in ["HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "PATH"]
+    {
+        command.env(key, dir);
+    }
+    command.env(super::own::NO_SELF_UPDATE.0, super::own::NO_SELF_UPDATE.1);
+    version_command(&mut command, limit)
+}
+
+fn version_command(command: &mut Command, limit: Duration) -> Result<Version, String> {
     command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    no_window(&mut command);
-    let mut child = spawn_written(&mut command).map_err(|e| format!("claude --version could not start ({e})"))?;
+    no_window(command);
+    let mut child = spawn_written(command).map_err(|e| format!("claude --version could not start ({e})"))?;
     // Read on a thread of its own, its lines handed over as they come: after the program has
     // ended, the pipe may stay open for as long as another process holds its other end (one
     // started at the same moment elsewhere in Switch can inherit it), so it is not read to its end.

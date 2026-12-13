@@ -20,6 +20,7 @@ impl AppState {
     /// The checked list follows the configured update address (read again when it changed).
     /// Whether the start-up update is on is read from the settings where it is used.
     pub(crate) fn cc_follow_base(&mut self) {
+        self.cc_update_settings_changed();
         if self.cc_update.checked_base() != self.config.updates.base {
             self.cc_read_checked();
         }
@@ -27,14 +28,12 @@ impl AppState {
     }
 
     /// Whether `claude` is Switch's own checked copy follows the setting at once (a tab started
-    /// from now on runs it, once it is there); it is installed at a start.
+    /// from now on requires it). It is installed at a start.
     pub(crate) fn cc_follow_own(&self) {
-        crate::cc_update::own::follow(match &self.source {
-            Source::Real(roots) if self.config.updates.own_copy => {
-                Some(crate::cc_update::own::Own::at(roots).program())
-            }
-            _ => None,
-        });
+        crate::cc_update::own::follow(
+            self.source.roots().map(crate::cc_update::own::Own::at),
+            self.config.updates.own_copy,
+        );
     }
 
     /// Saves the settings on the writer thread (`save_queue`): the result (the settings as saved,

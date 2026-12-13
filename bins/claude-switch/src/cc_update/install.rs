@@ -52,16 +52,18 @@ pub struct Plan {
     /// The program as the start's check read its version: a program changed since (Claude Code
     /// updated itself meanwhile, say) is not installed over, as that could be a downgrade.
     pub stamp: Option<Stamp>,
-    /// Switch's own copy (`super::own`): `program` is the copy, which may not be there yet.
     pub own: Option<OwnPlan>,
+    /// Held during publication (or when starting the system installer). False on a settings change.
+    pub permit: Arc<Mutex<bool>>,
+    /// Re-read the saved update settings before acting, in case another window saved them.
+    pub settings_current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// An install into Switch's own copy: which installer runs, the home it runs with, and the
-/// system's programs that must come out of it unchanged.
 pub struct OwnPlan {
-    pub installer: PathBuf,
-    pub home: PathBuf,
-    pub untouched: Vec<PathBuf>,
+    pub target: super::own::Own,
+    pub before: super::own::Snapshot,
+    pub good_current: bool,
+    pub download: super::own::Download,
 }
 
 impl Plan {
@@ -70,11 +72,58 @@ impl Plan {
         if !busy.is_empty() {
             return Err(Outcome::Busy(busy));
         }
-        // Switch's copy may be missing: then it must still be.
-        if (self.stamp.is_none() && self.own.is_none()) || Stamp::of(&self.program) != self.stamp {
+        if self.stamp.is_none() || Stamp::of(&self.program) != self.stamp {
             return Err(Outcome::Failed("Claude Code changed since this start's check; nothing was installed".into()));
         }
         Ok(())
+    }
+
+    fn permitted(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.permit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn confirm_settings(&self) -> std::sync::MutexGuard<'_, bool> {
+        let mut allowed = self.permitted();
+        *allowed = *allowed && (self.settings_current)();
+        allowed
+    }
+}
+
+fn run_own(plan: &Plan, own: &OwnPlan, cancel: &Cancel, progress: &Progress, shared: &Shared) -> Outcome {
+    let cancelled = || cancel.cancelled() || !*plan.permitted();
+    let install = || -> Result<(), String> {
+        if !*plan.confirm_settings() {
+            return Err("the update settings changed".into());
+        }
+        still_counts(&plan.version, &plan.counting)?;
+        if cancelled() {
+            return Err("the update was cancelled".into());
+        }
+        let stage = own.target.stage().map_err(|e| format!("could not make a staging folder ({e})"))?;
+        let staged = super::own::Own::staged_program(&stage);
+        *shared.line.lock().unwrap_or_else(|e| e.into_inner()) = "Downloading and verifying the release…".into();
+        progress.report(1, 1);
+        (own.download)(&plan.version, &staged, &cancelled)?;
+        if cancelled() {
+            return Err("the update was cancelled".into());
+        }
+        super::own::verify_version(&staged, &plan.version, lookup::VERSION_LIMIT)?;
+        still_counts(&plan.version, &plan.counting)?;
+        let permission = plan.confirm_settings();
+        if !*permission || cancel.cancelled() {
+            return Err("the update was cancelled".into());
+        }
+        shared.writing.store(true, Ordering::Relaxed);
+        own.target.publish(&own.before, own.good_current, stage, &plan.version)
+    };
+    let busy = (plan.running)();
+    if !busy.is_empty() {
+        return Outcome::Busy(busy);
+    }
+    match install() {
+        Ok(()) => Outcome::Installed(plan.version.clone()),
+        Err(_) if cancelled() => Outcome::Skipped,
+        Err(why) => Outcome::Failed(why),
     }
 }
 
@@ -83,6 +132,9 @@ impl Plan {
 /// or `cancel` is set while it has not begun replacing the program; then checks
 /// `program --version`.
 pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -> Outcome {
+    if let Some(own) = &plan.own {
+        return run_own(plan, own, cancel, progress, shared);
+    }
     let (program, version) = (&plan.program, &plan.version);
     if let Err(outcome) = plan.check_program() {
         return outcome;
@@ -98,24 +150,15 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
         return outcome;
     }
     let original = plan.stamp.clone();
-    let mut command = match &plan.own {
-        Some(own) => {
-            if let Err(e) = std::fs::create_dir_all(&own.home) {
-                return Outcome::Failed(format!("{} could not be made ({e})", own.home.display()));
-            }
-            let mut command = Command::new(&own.installer);
-            for name in super::own::INSTALLER_REMOVALS {
-                command.env_remove(name);
-            }
-            command.envs(super::own::installer_env(&own.home)).current_dir(&own.home);
-            command
-        }
-        None => Command::new(program),
-    };
-    let untouched: Vec<(&Path, Option<Stamp>)> =
-        plan.own.iter().flat_map(|own| &own.untouched).map(|p| (p.as_path(), Stamp::of(p))).collect();
+    let mut command = Command::new(program);
     command.arg("install").arg(version.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, job) = match tree::spawn(&mut command) {
+    let permission = plan.confirm_settings();
+    if !*permission || cancel.cancelled() {
+        return Outcome::Skipped;
+    }
+    let spawned = tree::spawn(&mut command);
+    drop(permission);
+    let (mut child, job) = match spawned {
         Ok(spawned) => spawned,
         Err(e) => return Outcome::Failed(format!("the installer could not start ({e})")),
     };
@@ -195,13 +238,6 @@ pub fn run(plan: &Plan, cancel: &Cancel, progress: &Progress, shared: &Shared) -
     if !status.success() {
         let said = if last.is_empty() { String::new() } else { format!(": {last}") };
         return Outcome::Failed(format!("claude install {version} ended with {status}{said}"));
-    }
-    // An installer that did not keep to the home it was given is said, whatever it installed.
-    if let Some((changed, _)) = untouched.iter().find(|(path, before)| Stamp::of(path) != *before) {
-        return Outcome::Failed(format!(
-            "the installer changed the system's Claude Code ({}) too, though it was given a home of its own",
-            changed.display()
-        ));
     }
     match lookup::read_version(program, lookup::VERSION_LIMIT) {
         Ok(now) if now == *version => Outcome::Installed(now),

@@ -150,23 +150,14 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 
 ## Completed follow-ups
 
-- **A checked Claude Code of Switch's own** (owner, 2026-12-09, an idea; done 2026-12-13 on
-  `todo/checked-cc`): Settings › Claude Code › Updates › "Run the tabs on Switch's own copy"
-  (`updates.ownCopy`, off by default until the owner chooses) makes the start-up update install
-  a passed version into `<settings folder>/claude-code` with `claude install <version>` run with
-  that folder as its home (`HOME`, `USERPROFILE`, the XDG folders; no `CLAUDE_CONFIG_DIR`), and
-  every `claude` Switch starts runs that copy (`run::native_program`,
-  `compact_runner::native_program`), with `DISABLE_AUTOUPDATER=1` so it never updates itself
-  into the real home. A missing copy runs the system's Claude Code; the system's program is
-  never installed over and an installer that changed it fails the install. The version checks
-  (`versions.rs`, `json_refusal`) already read each process's own version and needed no change.
-  Checked: tests against stand-in installers (`cc_update/tests.rs`, `cc_update/own.rs`): the
-  first install through the system's installer with the copy's home, the next update through the
-  copy's own, nothing run again when it is the newest, no installer or the update off, a stray
-  installer, the setting followed by a window and the env of the copy's processes. Not checked:
-  the real native installer with a moved home (not run here, as no Claude Code may be installed
-  on this machine), on Windows in particular (whether `claude install` honours `USERPROFILE` for
-  `.local\bin` and touches nothing else, such as the user's PATH), and the running app.
+- **A checked Claude Code of Switch's own** (owner, 2026-12-09; done on `todo/checked-cc`):
+  Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" is off by default.
+  Switch downloads Anthropic's exact passed release into staging, checks size, SHA-256 and
+  `--version`, then atomically selects it and keeps the previous good copy. A settings change
+  cancels the pending update. If the private copy is missing or broken, Claude tabs show a
+  reason and reinstall instructions. See DESIGN.md, "Switch's own checked copy", for the
+  native installer's documented behavior and the private installation.
+
 - **Session records of ended processes** (owner, 2026-12-13; done 2026-12-13 on
   `todo/ended-records`): Claude Code leaves `sessions/<pid>.json` behind when its process ends
   without cleaning up. Every reader goes through `running::scan_folders` (the session list, the

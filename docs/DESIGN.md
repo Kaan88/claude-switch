@@ -3414,7 +3414,8 @@ The owner may run a Claude Code of their own instead of only passed versions: a 
 days (2.1.337 to 2.1.339) on a check that failed for reasons of its own. With the start-up update
 off (`updates.claudeCode` false; help: "Your installed version; an unchecked one is warned about,
 never blocked."), nothing is installed and nothing waits: the tabs, Reopen and New session go at
-once. Switch runs whatever `claude` is installed (never a downgrade: it installs nothing at all).
+once. Switch runs the installed system `claude` by default. If Switch's own copy is selected,
+the private launch rules below apply.
 The same lookup still runs, on a job in the background and only reading (`lookup::Ask::install`
 false: a remembered list is not asked again for an install, and no running Claude Code is looked
 for), so the installed version, the passed versions, the tabs' tips and Settings stay known; a
@@ -3436,45 +3437,46 @@ changing the program).
 
 ### Switch's own checked copy (`cc_update/own.rs`; the owner's idea of 2026-12-09)
 
-Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" (`updates.ownCopy`, **off
-by default**: the owner has not chosen it as the default yet, and it means a second download of
-about 400 MB). On, the start-up update above installs into a folder of Switch's own,
-`<settings folder>/claude-code` (`%APPDATA%\claude-switch\claude-code` on Windows), and never
-into the system's Claude Code (`~/.local/bin`), which is neither updated nor changed:
+Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" (`updates.ownCopy`) is
+**off by default**. When selected, new Claude tabs require the checked copy in
+`<settings folder>/claude-code` (`%APPDATA%\claude-switch\claude-code` on Windows).
+The startup update can create this copy even when Claude Code is absent from the system.
 
-- **The install** is Claude Code's own native installer, `claude install <version>`, run with
-  that folder as its home: `HOME`, `USERPROFILE` and the XDG folders (`XDG_DATA_HOME`,
-  `XDG_STATE_HOME`, `XDG_BIN_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) point into it and
-  `CLAUDE_CONFIG_DIR` is taken away, so the installer puts its program in
-  `claude-code/.local/bin` and its kept versions in `claude-code/.local/share/claude/versions`.
-  The copy runs its own installer when it answers `--version`; while it is missing or does not
-  answer, the system's Claude Code runs the installer (the copy is Switch's, so it is installed
-  again from the newest passed version, never "put back"; there is no "not the native install"
-  or "missing program" notice for it). The system's program is stamped before the installer and
-  after it: an installer that changed it anyway makes the install count as failed, said in the
-  notice. Everything else is as above: only a version the check passed, read again from the
-  address right before the installer; never a downgrade of a copy that answers; nothing while a
-  process of the copy runs (by its file, or a file of its versions folder); the progress window
-  with "Skip this time"; `--version` must say the version after.
-- **The tabs** run the copy: `run::native_program` and `compact_runner::native_program` give the
-  copy for `claude` asked for by name (every launch names it so until it is started), so terminal
-  and JSON tabs, reopened tabs, handovers and their writer, Ask and the session panel's calls
-  all run it; another program is looked up on the PATH as before. The setting is followed at
-  once (in each window, and by `claude-switch compact`), the install at the next start.
-  **A missing copy** (the first start with the setting on, an install skipped or failed, no
-  Claude Code to run the installer, the folder deleted) runs the system's Claude Code, as with
-  the setting off; the start's notice, or Settings' row, says which one the tabs run. With no Claude Code at
-  all to run the installer, the notice says the copy needs one.
-- **It never updates itself**: every process of the copy is started with `DISABLE_AUTOUPDATER=1`
-  (`own::NO_SELF_UPDATE`, in `run::command_for`, `term::command` and the JSON tab's spawn): its
-  updater would install into the real home, the system's Claude Code.
-- **With the start-up update off**, nothing is installed: the tabs run the copy if it is there,
-  else the system's Claude Code, and Settings says so.
-- The version checks follow it without a change of their own: a tab's version is read from its
-  own process's session record, and JSON mode's refusal from the version its process reports.
-
-Rejected for now: downloading the binary from Claude Code's release bucket by hand (its address
-and manifest are the installer's business, not a published interface).
+- **Native installer findings.** `claude install --help` accepts a target (stable, latest, or
+  a version) and `--force`. It exposes no destination or shell-integration option.
+  [Anthropic's installation guide](https://code.claude.com/docs/en/troubleshoot-install#verify-your-path)
+  gives the launcher paths as `~/.local/bin/claude` on macOS/Linux and
+  `%USERPROFILE%\.local\bin\claude.exe` on Windows. It says the installer reports when PATH
+  needs updating and leaves those changes to the user. The official
+  [PowerShell bootstrap](https://claude.ai/install.ps1) downloads to
+  `%USERPROFILE%\.claude\downloads` and the [shell bootstrap](https://claude.ai/install.sh)
+  uses `$HOME/.claude/downloads`. Both verify the bootstrap binary against a release manifest
+  and call its `install` command for launcher and shell integration. The help and documentation
+  give no supported way to redirect that command's installer writes or guarantee profile and
+  registry isolation with `HOME`, `USERPROFILE` or XDG overrides. No install was run to test
+  those overrides.
+- **Download and activation.** Switch fetches the exact passed version over HTTPS from
+  `downloads.claude.ai/claude-code-releases`, using the platform asset and SHA-256 in Anthropic's
+  versioned `manifest.json`. It streams the asset into a staging folder under
+  `claude-code/versions`, checks its size and SHA-256, then requires the staged program to exit
+  successfully and report the expected version to `--version`. The probe uses the release folder
+  for its home, config and temporary files and turns off self-updates. The release host's HTTPS
+  certificate authenticates the manifest. The OS and architecture must have a recognized Windows,
+  macOS or Linux asset.
+- **Publication.** After verifying the staged binary, Switch checks again that the version counts
+  and atomically renames the new `active.json` over the old one. This file names the active release
+  and the previous good release. Failure or cancellation before publication discards staging.
+  Publication requires the same active record that the job started with, so overlapping jobs
+  cannot replace a newer selection. The job fixes the mode, target and update address before
+  lookup. Changes to the Claude Code update settings cancel the pending update, even if changed
+  back while that lookup runs.
+- **Launching.** Terminal and JSON tabs, reopened tabs, handovers and other Claude Code calls
+  resolve the same private release. A missing or broken copy or an unsupported platform stops
+  the launch with a reason. A missing or broken copy also gets reinstall instructions. Only a
+  release selected by `active.json` counts, so the old private installer layout requires a fresh
+  startup install. With startup updates off, the existing checked copy remains selected. Switch
+  starts this copy with `DISABLE_AUTOUPDATER=1` and leaves the system installation, shell profiles
+  and persistent PATH alone.
 
 ### The version each tab runs, and Claude Code's own updater
 

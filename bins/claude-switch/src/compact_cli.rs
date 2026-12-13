@@ -193,7 +193,7 @@ fn ready(options: &Options) -> Result<Ready, String> {
     })?;
     let config = config::load(&roots);
     // The handover's writer runs Switch's own checked Claude Code when the window's tabs do.
-    crate::cc_update::own::follow(config.updates.own_copy.then(|| crate::cc_update::own::Own::at(&roots).program()));
+    crate::cc_update::own::follow(Some(crate::cc_update::own::Own::at(&roots)), config.updates.own_copy);
     // `--model` asks for OpenCode by name; otherwise the chosen writer, which is Claude unless
     // the user opted into OpenCode.
     let model = options.model.clone().or_else(|| match config.helpers.handover_writer(&config.compact) {
@@ -552,7 +552,7 @@ impl Loaded {
 
 pub fn handoff(roots: &Roots, args: Handoff) -> Result<compact_open::NewHandover, String> {
     let config = config::load(roots);
-    crate::cc_update::own::follow(config.updates.own_copy.then(|| crate::cc_update::own::Own::at(roots).program()));
+    crate::cc_update::own::follow(Some(crate::cc_update::own::Own::at(roots)), config.updates.own_copy);
     load(roots, args)?.new_tab(roots, &config)
 }
 

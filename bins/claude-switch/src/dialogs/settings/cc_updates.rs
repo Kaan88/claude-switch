@@ -64,9 +64,10 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
                 "Your installed version; an unchecked one is warned about, never blocked."
             }),
         Row::toggle(SET_OWN_COPY, "Run the tabs on Switch's own copy", st.config.updates.own_copy).help(
-            if st.config.updates.own_copy {
-                "Installed in Switch's settings folder at a start; the system's Claude Code is left alone. Until it \
-                 is there, the system's runs."
+            if crate::cc_update::own::platform().is_none() {
+                crate::cc_update::own::UNSUPPORTED
+            } else if st.config.updates.own_copy {
+                "Installed in Switch's settings folder at startup. Claude tabs require this copy."
             } else {
                 "The system's Claude Code is updated and run."
             },
@@ -150,9 +151,12 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.cc_follow_base();
             st.save_config();
         }
+        (SET_OWN_COPY, Some(Value::Bool(true))) if crate::cc_update::own::platform().is_none() => {
+            st.toast(crate::cc_update::own::UNSUPPORTED.into(), std::time::Instant::now());
+        }
         (SET_OWN_COPY, Some(Value::Bool(on))) => {
             st.config.updates.own_copy = on;
-            // Tabs started from now on run the copy, once it is there; it is installed at a start.
+            // Tabs started from now on require the copy. It is installed at startup.
             st.cc_follow_base();
             st.save_config();
         }
@@ -167,6 +171,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                 Ok(base) => {
                     st.config.updates.base = base;
                     st.cc_update.typed_base = None;
+                    st.cc_follow_base();
                     st.save_config();
                     st.toast("Update address saved.".into(), std::time::Instant::now());
                 }
@@ -176,6 +181,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (RESET_BASE, None) => {
             st.config.updates.base = DEFAULT_UPDATE_BASE.into();
             st.cc_update.typed_base = None;
+            st.cc_follow_base();
             st.save_config();
         }
         _ => return,

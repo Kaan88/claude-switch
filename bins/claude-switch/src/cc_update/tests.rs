@@ -170,6 +170,7 @@ fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch,
         base,
         remembered: Some(dir.join("claude-code-ok.json")),
         program,
+        own_version: None,
         native: None,
         versions: None,
         fetch,
@@ -309,6 +310,8 @@ fn installing(program: &Path, version: &str, running: Vec<String>) -> (Job<Outco
         running: Arc::new(move || running.clone()),
         stamp: list::Stamp::of(program),
         own: None,
+        permit: Arc::new(Mutex::new(true)),
+        settings_current: Arc::new(|| true),
     };
     let shared = Arc::new(install::Shared::default());
     let theirs = shared.clone();
@@ -1046,6 +1049,8 @@ fn an_install_is_refused_when_the_program_changed_since_the_starts_check() {
         counting: Arc::new(|| panic!("a changed program is refused before reading the list")),
         stamp: list::Stamp::of(&program),
         own: None,
+        permit: Arc::new(Mutex::new(true)),
+        settings_current: Arc::new(|| true),
     };
     // Claude Code replaced itself meanwhile (a newer one, say): installing 2.1.335 could downgrade.
     std::thread::sleep(Duration::from_millis(50));
@@ -1331,162 +1336,181 @@ fn a_tabs_version_is_read_again_while_its_record_is_not_written_yet() {
     assert_eq!(app.cc_tab_version(app.tabs.get(tab).unwrap()), Some(v("2.1.335")));
 }
 
-/// A stand-in system `claude` in `dir` that says 2.1.333 and whose `install <version>` puts a
-/// program saying that version in its home's `.local/bin` (as the native installer does), writing
-/// the home it was given to `home.txt`.
-fn installing_into_its_home(dir: &Path) -> PathBuf {
-    let program = dir.join(PROGRAM);
-    let windows = [
-        "@echo off",
-        ">>\"%~dp0calls.txt\" echo %*",
-        "if \"%~1\"==\"--version\" goto version",
-        "if \"%~1\"==\"install\" goto install",
-        "exit /b 9",
-        ":version",
-        "echo 2.1.333 (Claude Code)",
-        "exit /b 0",
-        ":install",
-        ">\"%~dp0home.txt\" echo %USERPROFILE%",
-        "if not exist \"%USERPROFILE%\\.local\\bin\" mkdir \"%USERPROFILE%\\.local\\bin\"",
-        ">\"%USERPROFILE%\\.local\\bin\\claude.cmd\" echo @echo %~2 (Claude Code)",
-        "echo Installed %~2",
-        "exit /b 0",
-        "",
-    ]
-    .join("\r\n");
-    let unix = r#"d=$(dirname "$0")
-echo "$*" >>"$d/calls.txt"
-case "$1" in
---version) echo '2.1.333 (Claude Code)'; exit 0 ;;
-install)
-    echo "$HOME" >"$d/home.txt"
-    mkdir -p "$HOME/.local/bin"
-    printf '#!/bin/sh\necho "%s (Claude Code)"\n' "$2" >"$HOME/.local/bin/claude"
-    chmod +x "$HOME/.local/bin/claude"
-    echo "Installed $2"
-    exit 0 ;;
-esac
-exit 9
-"#;
-    program_at(&program, &windows, unix);
-    program
-}
-
-/// Seams of Switch's own copy in `dir/own` ([`PROGRAM`] under its `.local/bin`), with `system`
-/// as the system's Claude Code.
-fn own_seams(dir: &Path, system: Option<PathBuf>) -> Seams {
-    let home = dir.join("own");
-    let program = home.join(".local").join("bin").join(PROGRAM);
-    let mut s = seams(dir, program.is_file().then(|| program.clone()), Vec::new());
-    s.own = Some(OwnSeam { program, home, system });
+fn own_seams(dir: &Path, download: own::Download) -> Seams {
+    let mut s = seams(dir, None, Vec::new());
+    s.own = Some(OwnSeam { target: own::Own { home: dir.join("own") }, download });
     s
 }
 
-/// The owner's idea of 2026-12-09: Switch's own copy is installed into its own folder by the
-/// installer run with that folder as its home, the system's Claude Code is never installed over
-/// or changed, and the copy's next update runs its own installer.
-#[test]
-fn switchs_own_copy_is_installed_in_its_folder_and_the_systems_claude_code_is_left_alone() {
-    let dir = Scratch::created("cs-cc-own-copy");
-    let system_dir = dir.join("system");
-    std::fs::create_dir_all(&system_dir).unwrap();
-    let system = installing_into_its_home(&system_dir);
-    let before = std::fs::read(&system).unwrap();
-    let stamp = list::Stamp::of(&system);
-    let mut app = window(own_seams(&dir, Some(system.clone())));
-    app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
-    app.start_cc_update(Instant::now());
-    assert!(app.cc_update.own);
-    until_released(&mut app);
-    // The copy was missing: the system's installer ran once, with the copy's home, and nothing
-    // else of the system's was run (not even its version: the tabs do not run it once the copy is there).
-    assert_eq!(calls(&system_dir), ["install 2.1.335"]);
-    let home = dir.join("own");
-    let told = std::fs::read_to_string(system_dir.join("home.txt")).unwrap();
-    assert_eq!(Path::new(told.trim()), home.as_path());
-    let copy = home.join(".local").join("bin").join(PROGRAM);
-    assert_eq!(lookup::read_version(&copy, lookup::VERSION_LIMIT), Ok(v("2.1.335")));
-    assert_eq!(std::fs::read(&system).unwrap(), before, "the system's program is unchanged");
-    assert_eq!(list::Stamp::of(&system), stamp);
-    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
-    assert!(app.info.as_ref().is_some_and(|i| format!("{i:?}").contains("Switch's copy of Claude Code 2.1.335")));
-    assert!(!app.tabs.list.is_empty(), "the tabs opened after it");
-
-    // The next start: the copy answers and is the newest checked; nothing is installed.
-    let mut app = window(own_seams(&dir, Some(system.clone())));
-    app.config.updates.base = served(&dir, &["2.1.333", "2.1.335"]);
-    app.start_cc_update(Instant::now());
-    until_released(&mut app);
-    assert_eq!(calls(&system_dir), ["install 2.1.335"], "the system's is not run again");
-    assert_eq!(app.cc_update.outcome.as_deref(), Some("Switch's copy is the newest checked."));
-
-    // A newer passed version: the copy's own installer runs, the system's is not touched.
-    std::fs::remove_file(dir.join("claude-code-ok.json")).unwrap();
-    std::fs::remove_file(&copy).unwrap();
-    let copy = stand_in(copy.parent().unwrap(), "2.1.335");
-    let mut app = window(own_seams(&dir, Some(system.clone())));
-    app.config.updates.base = served(&dir, &["2.1.335", "2.1.340"]);
-    app.start_cc_update(Instant::now());
-    until_released(&mut app);
-    assert_eq!(calls(copy.parent().unwrap()), ["--version", "install 2.1.340", "--version"]);
-    assert_eq!(calls(&system_dir), ["install 2.1.335"]);
-    assert_eq!(std::fs::read(&system).unwrap(), before);
-    assert_eq!(app.cc_update.installed, Some(v("2.1.340")));
-    assert_eq!(app.cc_update.outcome.as_deref(), Some("Switch's copy updated from 2.1.335 at this start."));
+fn fake_release(version: &Version, path: &Path, _: &dyn Fn() -> bool) -> Result<(), String> {
+    saying(path, &format!("{version} (Claude Code)"));
+    Ok(())
 }
 
-/// Switch's copy missing with no system Claude Code to install it, or with the start-up update
-/// off: nothing is installed, and the tabs run the system's Claude Code (or none, as before).
-#[test]
-fn a_missing_own_copy_with_nothing_to_install_it_or_the_update_off_runs_the_systems() {
-    let dir = Scratch::created("cs-cc-own-missing");
-    let mut app = window(own_seams(&dir, None));
-    app.config.updates.base = served(&dir, &["2.1.335"]);
+fn own_window(dir: &Path, version: &str, download: own::Download) -> AppState {
+    let _ = std::fs::remove_file(dir.join("claude-code-ok.json"));
+    let mut app = window(own_seams(dir, download));
+    app.config.updates.own_copy = true;
+    app.config.updates.base = served(dir, &[version]);
     app.start_cc_update(Instant::now());
-    until_released(&mut app);
-    assert!(!matches!(app.dialog, Some(Dialog::CcUpdate)));
-    assert!(app.info.as_ref().is_some_and(|i| format!("{i:?}").contains("needs a Claude Code to run its installer")));
-    assert!(!dir.join("own").exists(), "nothing was made");
+    app
+}
 
+fn current(target: &own::Own) -> PathBuf {
+    target.program(&target.snapshot().unwrap().current.unwrap())
+}
+
+#[test]
+fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_copy() {
+    let dir = Scratch::created("cs-cc-own-copy");
     let system_dir = dir.join("system");
-    std::fs::create_dir_all(&system_dir).unwrap();
-    let system = installing_into_its_home(&system_dir);
-    let mut app = window(own_seams(&dir, Some(system)));
+    std::fs::create_dir(&system_dir).unwrap();
+    let system = stand_in(&system_dir, "2.1.333");
+    let system_bytes = std::fs::read(&system).unwrap();
+    let target = own::Own { home: dir.join("own") };
+
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+    let first = current(&target);
+
+    let mut app = own_window(&dir, "2.1.335", Arc::new(|_, _, _| panic!("already installed")));
+    until_released(&mut app);
+    assert_eq!(app.cc_update.outcome.as_deref(), Some("Switch's copy is the newest checked."));
+
+    for failed in [false, true] {
+        let mut app = own_window(
+            &dir,
+            "2.1.340",
+            Arc::new(move |_, staged, _| {
+                assert_ne!(staged, current(&own::Own { home: staged.ancestors().nth(3).unwrap().to_owned() }));
+                saying(staged, "2.1.339 (Claude Code)");
+                if failed { Err("stand-in download failed".into()) } else { Ok(()) }
+            }),
+        );
+        until_released(&mut app);
+        assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+        assert_eq!(current(&target), first);
+        assert_eq!(std::fs::read_dir(target.versions()).unwrap().count(), 1);
+        let notice = format!("{:?}", app.info);
+        assert!(
+            notice.contains(if failed { "stand-in download failed" } else { "reported 2.1.339, expected 2.1.340" }),
+            "{notice}"
+        );
+    }
+
+    let mut app = own_window(&dir, "2.1.340", Arc::new(fake_release));
+    until_released(&mut app);
+    let second = current(&target);
+    assert_ne!(first, second);
+    assert_eq!(own::verify_version(&first, &v("2.1.335"), lookup::VERSION_LIMIT), Ok(v("2.1.335")));
+    assert_eq!(app.cc_update.installed, Some(v("2.1.340")));
+
+    let mut app = own_window(&dir, "2.1.341", Arc::new(fake_release));
+    until_released(&mut app);
+    assert!(second.is_file());
+    assert!(!first.exists());
+    assert_eq!(std::fs::read(&system).unwrap(), system_bytes);
+    assert!(calls(&system_dir).is_empty());
+}
+
+#[test]
+fn changing_the_copy_setting_during_lookup_cancels_even_if_changed_back() {
+    let dir = Scratch::created("cs-cc-own-change-mode");
+    let program = stand_in(&dir, "2.1.333");
+    let mut seams = own_seams(&dir, Arc::new(|_, _, _| panic!("cancelled")));
+    // A fake system candidate makes any re-selection of the install target observable.
+    seams.program = Some(program);
+    let (started, entered) = std::sync::mpsc::channel();
+    let (proceed, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    seams.fetch = Arc::new(move |_, _| {
+        started.send(()).unwrap();
+        gate.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(b"claude-code-ok: 1\nok: 2.1.340\n".to_vec())
+    });
+    let mut app = window(seams);
+    app.config.updates.own_copy = true;
+    app.config.updates.base = "https://example.test".into();
+    app.start_cc_update(Instant::now());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    for enabled in [false, true] {
+        app.config.updates.own_copy = enabled;
+        app.cc_follow_base();
+    }
+    proceed.send(()).unwrap();
+    until_released(&mut app);
+    assert_eq!(app.cc_update.outcome.as_deref(), Some("Not updated: the update settings changed."));
+    assert!(!dir.join("own").exists());
+    assert!(calls(&dir).iter().all(|call| call == "--version"));
+}
+
+#[test]
+fn changing_the_setting_during_staging_leaves_the_current_copy_selected() {
+    let dir = Scratch::created("cs-cc-own-cancel-stage");
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    let target = own::Own { home: dir.join("own") };
+    let before = current(&target);
+    let (started, entered) = std::sync::mpsc::channel();
+    let (proceed, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut app = own_window(
+        &dir,
+        "2.1.340",
+        Arc::new(move |version, path, cancelled| {
+            fake_release(version, path, cancelled)?;
+            started.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(cancelled());
+            Ok(())
+        }),
+    );
+    wait(|| {
+        app.cc_update_tick(Instant::now());
+        entered.try_recv().ok()
+    });
+    app.config.updates.own_copy = false;
+    app.cc_follow_base();
+    proceed.send(()).unwrap();
+    until_released(&mut app);
+    assert_eq!(current(&target), before);
+    assert_eq!(std::fs::read_dir(target.versions()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_missing_or_broken_own_copy_refuses_launches_with_a_reinstall_hint() {
+    let dir = Scratch::created("cs-cc-own-missing");
+    let target = own::Own { home: dir.join("own") };
+    let mut app = window(own_seams(&dir, Arc::new(|_, _, _| panic!("update disabled"))));
     app.config.updates.base = served(&dir, &["2.1.335"]);
     app.config.updates.claude_code = false;
     app.start_cc_update(Instant::now());
     until_kept(&mut app);
-    assert!(calls(&system_dir).is_empty(), "nothing installed with the update off");
-    assert!(app.cc_update.outcome.as_deref().is_some_and(|o| o.contains("the tabs run the system's Claude Code")));
-}
+    assert!(app.cc_update.outcome.as_deref().is_some_and(|outcome| outcome.contains(own::REINSTALL)));
+    assert!(!target.home.exists());
 
-/// An installer that does not keep to the home it was given and changes the system's program is
-/// a failed install, said as such.
-#[test]
-fn an_installer_that_changes_the_systems_claude_code_fails_the_install() {
-    let dir = Scratch::created("cs-cc-own-strays");
-    let system_dir = dir.join("system");
-    std::fs::create_dir_all(&system_dir).unwrap();
-    // The stand-in "installs" by rewriting its own version, next to itself: not in its home.
-    let system = stand_in(&system_dir, "2.1.333");
-    std::fs::write(system_dir.join("touch"), "").unwrap();
-    let home = dir.join("own");
-    let copy = home.join(".local").join("bin").join(PROGRAM);
-    let version = v("2.1.335");
-    let counted = version.clone();
-    let plan = install::Plan {
-        program: copy,
-        version,
-        running: Arc::new(Vec::new),
-        counting: Arc::new(move || Ok(vec![counted.clone()])),
-        stamp: None,
-        own: Some(install::OwnPlan { installer: system.clone(), home, untouched: vec![system] }),
-    };
-    std::thread::sleep(Duration::from_millis(50));
-    let job =
-        Job::start(|| {}, move |cancel, progress| install::run(&plan, cancel, progress, &Default::default())).unwrap();
-    let Outcome::Failed(why) = wait(|| job.take()) else { panic!("refused") };
-    assert!(why.contains("changed the system's Claude Code"), "{why}");
+    own::follow(Some(target.clone()), true);
+    let launch = || crate::run::native_program(Path::new("claude"));
+    let error = launch().unwrap_err().to_string();
+    assert!(error.contains("missing") && error.contains(own::REINSTALL), "{error}");
+    let preselected = dir.join("system").join(install::PROGRAM);
+    assert!(crate::run::native_program(&preselected).unwrap_err().to_string().contains(own::REINSTALL));
+
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    let program = current(&target);
+    own::follow(Some(target.clone()), true);
+    assert_eq!(launch().unwrap(), program);
+    assert!(own::is_own(&program));
+    assert!(own::program_for(Path::new("node")).is_none());
+    saying(&program, "2.1.334 (Claude Code)");
+    let error = launch().unwrap_err().to_string();
+    assert!(error.contains("reported 2.1.334, expected 2.1.335") && error.contains(own::REINSTALL), "{error}");
+    own::follow(Some(target), false);
+    assert!(own::is_own(&program), "an already selected private path still disables self-updates");
+    assert!(own::program_for(Path::new("claude")).is_none());
+    own::follow(None, false);
 }
 
 /// A window's `claude` follows the setting from its start and at once when it changes, and
@@ -1499,9 +1523,9 @@ fn a_windows_claude_follows_the_own_copy_setting() {
     config.updates.own_copy = true;
     claude_switch_core::config::save(&roots, &config).unwrap();
     let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
-    let program = own::Own::at(&roots).program();
-    assert!(program.starts_with(roots.config_file().parent().unwrap()));
-    assert_eq!(own::in_use(), Some(program));
+    let target = own::Own::at(&roots);
+    assert!(target.home.starts_with(roots.config_file().parent().unwrap()));
+    assert_eq!(own::in_use(), Some(target));
     app.config.updates.own_copy = false;
     app.cc_follow_base();
     assert_eq!(own::in_use(), None);
