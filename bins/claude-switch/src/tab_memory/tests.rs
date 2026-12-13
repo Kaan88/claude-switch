@@ -52,10 +52,12 @@ fn a_brand_new_waiting_json_tab_moves_to_terminal_without_resuming() {
     app.config.chat.engine = Some(ChatEngine::Json);
     let cwd = app.sessions[app.by_id[OTHER]].cwd.clone();
     let mut launch = app.source.new_session(&app.config, "work", App::Cli, &cwd).unwrap();
-    launch.args.extend(["--model".into(), "sonnet".into()]);
+    let named = crate::compact_open::session_id().unwrap();
+    launch.args.extend(["--session-id".into(), named.clone(), "--model".into(), "sonnet".into()]);
     let id = app.open_tab(&launch, None, Some("work")).unwrap();
     let tab = app.tabs.get_mut(id).unwrap();
     let session = tab.session.clone().unwrap();
+    assert_eq!(session, named);
     assert!(tab.waiting_to_resume() && !app.by_id.contains_key(&session));
     let draft = crate::view::chat::Draft { text: "First message".into(), ..Default::default() };
     tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone());

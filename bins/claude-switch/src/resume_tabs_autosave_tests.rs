@@ -300,6 +300,16 @@ fn restore_json_with_owner(app: &mut AppState, draft: Option<crate::view::chat::
     app.tabs.active.unwrap()
 }
 
+/// A new window using the same accounts and on-disk transcripts as the one that saved the tabs.
+fn restart_owner_fixture(before: AppState) -> AppState {
+    let mut after = AppState::new(before.source.clone(), None, Default::default());
+    after.config = before.config.clone();
+    drop(before);
+    let scan = after.source.scan(&after.config, &mut claude_switch_core::sessions::ScanCache::default());
+    after.apply_scan(scan);
+    after
+}
+
 #[test]
 fn a_waiting_json_resume_refuses_after_the_activity_poll_finds_a_new_owner() {
     use std::io::Write as _;
@@ -379,10 +389,9 @@ fn a_chosen_replacement_is_restored_before_the_waiting_child_starts() {
     assert!(before.tabs.shown().unwrap().waiting_to_resume());
     assert!(before.marks.folder(A).is_none());
     let text = encode(super::super::snapshot(&before.tabs));
-    drop(before);
 
-    let (mut after, _) = crate::testing::owner_session(&scratch, A);
-    std::fs::remove_dir(&old).unwrap();
+    let mut after = restart_owner_fixture(before);
+    assert_eq!(after.sessions[after.by_id[A]].cwd, old);
     after.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
     after.config.chat.trust(&chosen);
     after.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
@@ -427,10 +436,9 @@ fn automatic_restore_reasks_a_cancelled_fallback_confirmation() {
     let file = path(&before.source).unwrap();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, encode(super::super::snapshot(&before.tabs))).unwrap();
-    drop(before);
-
-    let (mut after, _) = crate::testing::owner_session(&scratch, A);
     // Even signing in again as the indexed owner cannot reinstate a withdrawn approval.
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
+    let mut after = restart_owner_fixture(before);
     after.win_file.restore_tabs = RestoreTabs::Always;
     after.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
     after.config.chat.trust(&cwd);
