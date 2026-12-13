@@ -188,6 +188,7 @@ pub struct Ui {
 pub(super) enum Release {
     Miss,
     Handled,
+    ClipboardError(&'static str),
     Stop(Turn),
     Shell(ItemId),
     ShellList,

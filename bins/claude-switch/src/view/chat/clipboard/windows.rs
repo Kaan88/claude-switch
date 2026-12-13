@@ -95,6 +95,26 @@ impl Open {
         if unsafe { OpenClipboard(hwnd) } == 0 { Err(BUSY) } else { Ok(Self) }
     }
 
+    fn html(&self) -> Option<Vec<u8>> {
+        // SAFETY: The format name is NUL-terminated and this guard holds the clipboard open.
+        let id = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+        if !self.available(id) {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(id) };
+        if handle.is_null() {
+            return None;
+        }
+        formats::with_global(handle, |ptr| {
+            // SAFETY: The block is locked for the duration of this closure.
+            let size = unsafe { GlobalSize(handle) }.min(mdshared_ui::cf_html::MAX_BYTES + 1);
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            (end <= mdshared_ui::cf_html::MAX_BYTES).then(|| bytes[..end].to_vec())
+        })
+        .flatten()
+    }
+
     fn available(&self, id: u32) -> bool {
         // SAFETY: No pointers; the caller holds the open clipboard.
         id != 0 && unsafe { IsClipboardFormatAvailable(id) } != 0
@@ -185,38 +205,33 @@ impl Drop for Open {
     }
 }
 
-/// Reads the native text through the clipboard guard, preserving CRLF.
-pub(in crate::view::chat) fn text() -> Option<String> {
-    let _open = open_text(None)?;
+/// Takes text and its optional HTML from the same clipboard open.
+pub(in crate::view::chat) fn text(read_html: bool) -> Result<Option<String>, &'static str> {
+    let open = Open::new(None)?;
     // SAFETY: The clipboard is open on this thread. The OS owns the text handle.
     let handle = unsafe { GetClipboardData(UNICODE_TEXT) };
     if handle.is_null() {
-        return None;
+        return Ok(None);
     }
-    formats::with_global(handle, |ptr| {
+    let text = formats::with_global(handle, |ptr| {
         // SAFETY: The locked clipboard block contains up to this many UTF-16 code units.
         let count = unsafe { GlobalSize(handle) } / size_of::<u16>();
         let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count) };
         decode_text(units)
     })
+    .filter(|text| !text.is_empty());
+    let Some(text) = text else { return Ok(None) };
+    let html = if read_html { open.html() } else { None };
+    drop(open);
+    Ok(Some(super::super::rich_paste::pasted(text, || mdshared_ui::cf_html::fragment(&html?))))
 }
 
-fn open_text(owner: Option<&Owner>) -> Option<Open> {
-    (0..10).find_map(|_| match Open::new(owner) {
-        Ok(open) => Some(open),
-        Err(_) => {
-            std::thread::sleep(Duration::from_millis(10));
-            None
-        }
-    })
-}
-
-/// Publishes the draft’s original line endings to CF_UNICODETEXT.
-pub(in crate::view) fn copy_text(text: &str) -> bool {
-    let Some(mut entry) = Entry::bytes(UNICODE_TEXT, &encode_text(text)) else { return false };
-    let Ok(owner) = Owner::new() else { return false };
-    let Some(open) = open_text(Some(&owner)) else { return false };
-    open.empty() && entry.publish()
+/// Publishes the draft's original line endings to CF_UNICODETEXT.
+pub(in crate::view) fn copy_text(text: &str) -> Result<(), &'static str> {
+    let mut entry = Entry::bytes(UNICODE_TEXT, &encode_text(text)).ok_or(super::COPY_FAILED)?;
+    let owner = Owner::new()?;
+    let open = Open::new(Some(&owner))?;
+    if open.empty() && entry.publish() { Ok(()) } else { Err(super::COPY_FAILED) }
 }
 
 fn encode_text(text: &str) -> Vec<u8> {

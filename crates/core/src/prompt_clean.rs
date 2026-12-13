@@ -105,7 +105,10 @@ pub(crate) fn internal_prefix(text: &str) -> bool {
 }
 
 /// Index, naming, search and stats do not treat other blocks of an internal record as prompts.
-pub(crate) fn prompt_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
+pub(crate) fn prompt_blocks<'a>(
+    blocks: impl IntoIterator<Item = &'a str>,
+    envelope: crate::transcript::PasteEnvelope,
+) -> impl Iterator<Item = String> {
     let mut cleaned = strip_blocks(blocks);
     for block in &mut cleaned {
         let leading = block.trim_start();
@@ -113,9 +116,11 @@ pub(crate) fn prompt_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> im
             cleaned.clear();
             break;
         }
-        match crate::transcript::unwrap_pastes(block) {
+        match crate::transcript::unwrap_pastes(block, envelope) {
             std::borrow::Cow::Owned(text) => *block = text,
-            std::borrow::Cow::Borrowed(_) if leading.starts_with('<') => {
+            std::borrow::Cow::Borrowed(_)
+                if leading.starts_with('<') && crate::transcript::prompt_text(block).is_none() =>
+            {
                 cleaned.clear();
                 break;
             }

@@ -2601,7 +2601,7 @@ fn a_long_paste_to_the_shown_agent_goes_as_text() {
         let chat = &mut pane.chat;
         chat.agent_box = true;
         chat.editor.set(String::new());
-        chat.paste_from(false, || Some("first\nsecond\nthird\nfourth".into()), |_| Ok(None));
+        chat.paste_from(false, || Ok(Some("first\nsecond\nthird\nfourth".into())), |_| Ok(None));
         assert!(!chat.pasted() && chat.editor.text == "first\nsecond\nthird\nfourth");
         assert_eq!(chat.attachment_pages(), 1, "nothing in the strip");
     }
@@ -2616,7 +2616,7 @@ fn a_long_paste_to_the_shown_agent_goes_as_text() {
     f.chat().agent_box = false;
     f.chat().editor.set(prefix.into());
     f.chat().editor.move_to(prefix.len(), false);
-    f.chat().paste_from(false, || Some(paste.into()), |_| Ok(None));
+    f.chat().paste_from(false, || Ok(Some(paste.into())), |_| Ok(None));
     assert!(f.chat().pasted());
     AppState::chat_send(f.tab(), now, false);
     assert_eq!(f.writes(), [down(1)], "↓ gives the list the keys: nothing is refused as an attachment");

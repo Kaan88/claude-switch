@@ -275,10 +275,17 @@ impl ComposerEditor {
 
     /// Continues a list at the end of a hard line, not at a visual wrap or across a selection.
     fn continue_list(&mut self) -> Option<()> {
-        if !self.selection().is_empty() || !matches!(self.text.as_bytes().get(self.caret), None | Some(b'\n')) {
+        let (before, after) = self.text.split_at(self.caret);
+        if !self.selection().is_empty() || (before.ends_with('\r') && after.starts_with('\n')) {
             return None;
         }
-        let start = self.text[..self.caret].rfind('\n').map_or(0, |at| at + 1);
+        let line_break = match after.as_bytes() {
+            [b'\r', b'\n', ..] => "\r\n",
+            [b'\r', ..] => "\r",
+            [] | [b'\n', ..] => "\n",
+            _ => return None,
+        };
+        let start = before.rfind(['\r', '\n']).map_or(0, |at| at + 1);
         if in_fence(&self.text[..start]) {
             return None;
         }
@@ -302,7 +309,7 @@ impl ComposerEditor {
             self.inner.move_to(start + indent, true);
             self.replace_selection("");
         } else {
-            let text = format!("\n{}{next} ", &line[..indent], next = next?);
+            let text = format!("{line_break}{}{next} ", &line[..indent], next = next?);
             self.replace_selection(&text);
         }
         self.record(before, Kind::Other, "");
@@ -623,7 +630,7 @@ fn wrap(
 /// Only a matching fence of at least the opening length and with no info string closes a block.
 fn in_fence(before: &str) -> bool {
     let mut open = None;
-    for line in before.lines() {
+    for line in before.split(['\r', '\n']) {
         let line = line.trim_start_matches([' ', '\t']);
         let Some(mark @ (b'`' | b'~')) = line.bytes().next() else { continue };
         let count = line.bytes().take_while(|b| *b == mark).count();
@@ -687,6 +694,22 @@ mod tests {
             assert_eq!(e.text, ended);
             assert!(e.undo());
             assert_eq!(e.text, continued);
+        }
+    }
+
+    #[test]
+    fn shift_enter_continues_a_nonfinal_list_item_with_its_hard_line_ending() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for ending in ["\r\n", "\r", "\n"] {
+            let mut editor = ComposerEditor::default();
+            let before = format!("Intro{ending}  9. café{ending}  11. later");
+            let caret = format!("Intro{ending}  9. café").len();
+            editor.insert(&before);
+            editor.move_to(caret, false);
+            assert!(editor.key(&KeyName::Enter, shift, None));
+            assert_eq!(editor.text, format!("Intro{ending}  9. café{ending}  10. {ending}  11. later"));
+            assert!(editor.undo());
+            assert_eq!((editor.text.as_str(), editor.caret), (before.as_str(), caret));
         }
     }
 

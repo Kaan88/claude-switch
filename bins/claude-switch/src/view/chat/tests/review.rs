@@ -215,17 +215,17 @@ fn background_queue_and_image_respect_window_vetoes_but_still_progress_or_expire
 fn ctrl_shift_v_pastes_the_plain_text_as_copied_and_never_a_picture() {
     let mut chat = Chat::default();
     // The text as copied: no Markdown made from HTML, nothing escaped.
-    chat.paste_plain_from(|| Some("**bold** <b>R&D</b> my_notes".into()));
+    chat.paste_plain_from(|| Ok(Some("**bold** <b>R&D</b> my_notes".into())));
     assert_eq!(chat.editor.text, "**bold** <b>R&D</b> my_notes");
     assert!(chat.chips.is_empty() && chat.error.is_none());
     // A clipboard with only a picture: nothing is attached, and the box says where pictures go.
-    chat.paste_plain_from(|| None);
-    chat.paste_plain_from(|| Some(String::new()));
+    chat.paste_plain_from(|| Ok(None));
+    chat.paste_plain_from(|| Ok(Some(String::new())));
     assert!(chat.chips.is_empty());
     assert_eq!(chat.error, Some(crate::view::chat::input::NO_TEXT));
     assert!(chat.error.unwrap().contains("Ctrl+V") && chat.error.unwrap().contains("Paste picture"));
     // Ctrl+V still attaches the picture when there is no text.
-    chat.paste_from(false, || None, |_| Ok(Some(Chip::Clipboard(clipboard::Picture::sample(3)))));
+    chat.paste_from(false, || Ok(None), |_| Ok(Some(Chip::Clipboard(clipboard::Picture::sample(3)))));
     assert_eq!(chat.chips, [Chip::Clipboard(clipboard::Picture::sample(3))]);
 }
 
@@ -233,11 +233,11 @@ fn ctrl_shift_v_pastes_the_plain_text_as_copied_and_never_a_picture() {
 fn clipboard_text_wins_without_consulting_the_bitmap_and_picture_can_be_requested() {
     let mut chat = Chat::default();
     let photo = |n| Ok(Some(Chip::Clipboard(clipboard::Picture::sample(n))));
-    chat.paste_from(false, || Some("Excel cell".into()), |_| panic!("must not open the bitmap"));
+    chat.paste_from(false, || Ok(Some("Excel cell".into())), |_| panic!("must not open the bitmap"));
     assert_eq!(chat.editor.text, "Excel cell");
     assert!(chat.chips.is_empty());
     chat.paste_from(true, || panic!("explicit image must not read text"), |_| photo(1));
-    chat.paste_from(false, || None, |_| photo(2));
+    chat.paste_from(false, || Ok(None), |_| photo(2));
     let one = || Chip::Clipboard(clipboard::Picture::sample(1));
     let two = || Chip::Clipboard(clipboard::Picture::sample(2));
     assert_eq!(chat.chips, [one(), two()]);
@@ -321,7 +321,7 @@ fn send_waits_for_placeholders_and_does_not_send_past_a_failed_picture() {
         chat.scripted = true;
         chat.last_output = Some(now - QUIET);
         let (ready, task) = clipboard::worker::Task::controlled();
-        chat.paste_from(true, || None, |_| Ok(Some(Chip::Loading(clipboard::LoadingPicture { bytes: 12, task }))));
+        chat.paste_from(true, || Ok(None), |_| Ok(Some(Chip::Loading(clipboard::LoadingPicture { bytes: 12, task }))));
         assert!(matches!(chat.chips[1], Chip::Loading(_)));
         AppState::chat_send(tab, now, true);
         assert!(!AppState::advance_submission(tab, now, true));
@@ -352,7 +352,7 @@ fn placeholders_keep_paste_order_count_toward_draft_space_and_can_be_removed() {
     for (i, task) in [one, two, three].into_iter().enumerate() {
         chat.paste_from(
             true,
-            || None,
+            || Ok(None),
             |room| {
                 assert_eq!(room, limit - 12 * i);
                 Ok(Some(Chip::Loading(clipboard::LoadingPicture { bytes: 12, task })))
@@ -420,4 +420,38 @@ fn prefetch_and_marker_must_both_be_ready_and_a_changed_cli_line_vetoes_the_next
             assert_eq!(tab.pane.as_ref().unwrap().chat.writes, [b"\x1bv", b"\x1bv"]);
         }
     }
+}
+
+#[test]
+fn clipboard_contention_reports_busy_and_keeps_the_draft_available() {
+    let mut chat = Chat::default();
+    chat.editor.insert("draft");
+    chat.editor.select_all();
+    let busy = "The clipboard is busy. Try again in a moment.";
+    let mut reads = 0;
+    for plain in [false, true] {
+        let read = || {
+            reads += 1;
+            Err(busy)
+        };
+        if plain {
+            chat.paste_plain_from(read);
+        } else {
+            chat.paste_from(false, read, |_| panic!("busy text paste must not try the clipboard again"));
+        }
+        assert_eq!(chat.error, Some(busy));
+        assert_eq!(chat.editor.text, "draft");
+    }
+    assert_eq!(reads, 2);
+    let mut writes = 0;
+    assert!(!chat.editor_copy_to(true, |text| {
+        writes += 1;
+        assert_eq!(text, "draft");
+        Err(busy)
+    }));
+    assert_eq!(writes, 1);
+    assert_eq!(chat.error, Some(busy));
+    assert_eq!(chat.editor.selection(), 0..5);
+    chat.paste_from(false, || Ok(Some("retry".into())), |_| panic!("text is now available"));
+    assert_eq!(chat.editor.text, "retry");
 }

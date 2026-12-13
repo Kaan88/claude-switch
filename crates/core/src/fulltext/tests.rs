@@ -311,3 +311,23 @@ fn a_phrase_is_matched_whole_not_as_separate_words() {
     assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["the exit code was 1"]);
     assert_eq!(hits.shown[0].matches.len(), 1, "one highlight for the phrase");
 }
+
+#[test]
+fn search_keeps_leading_inline_paste_syntax_verbatim_for_human_records() {
+    use serde_json::json;
+    let typed = "<pasted_content id=\"1\">search literal</pasted_content id=\"1\">";
+    let body: String = [
+        json!({"type":"user","message":{"content":typed}}),
+        json!({"type":"user","isMeta":true,"message":{"content":typed}}),
+        json!({"type":"user","message":{"content":format!("<ide_selection>{typed}</ide_selection>")}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt",
+            "origin":{"kind":"peer"},"prompt":typed}}),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect();
+    let mut hits = Hits::default();
+    Query::new("search literal").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [typed]);
+    assert_eq!(hits.more, 0);
+}

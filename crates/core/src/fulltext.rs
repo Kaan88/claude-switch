@@ -138,8 +138,10 @@ pub(crate) fn text(message: &Value) -> impl Iterator<Item = &str> {
         .chain(blocks(message).filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str()))
 }
 
-pub(crate) fn prompts(message: &Value) -> impl Iterator<Item = String> {
-    crate::prompt_clean::prompt_blocks(text(message))
+pub(crate) fn prompts(kind: LineKind, message: &Value) -> impl Iterator<Item = String> {
+    use crate::transcript::PasteEnvelope;
+    let envelope = if kind == LineKind::Attachment { PasteEnvelope::Queued } else { PasteEnvelope::User };
+    crate::prompt_clean::prompt_blocks(text(message), envelope)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +190,7 @@ impl Query {
                 return;
             }
             let parts: Vec<_> = if matches!(kind, LineKind::User | LineKind::Attachment) {
-                prompts(message).map(std::borrow::Cow::Owned).collect()
+                prompts(kind, message).map(std::borrow::Cow::Owned).collect()
             } else {
                 text(message).map(std::borrow::Cow::Borrowed).collect()
             };

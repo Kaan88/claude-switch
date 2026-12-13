@@ -390,11 +390,10 @@ impl Ui {
                     self.copied = Some(code);
                 }
             }
-            Action::CopyPaste(text) => {
-                if super::super::chat::copy_draft_text(&text) {
-                    self.copied = Some(text);
-                }
-            }
+            Action::CopyPaste(text) => match super::super::chat::copy_draft_text(&text) {
+                Ok(()) => self.copied = Some(text),
+                Err(error) => return Release::ClipboardError(error),
+            },
             Action::CopyMessage(id) => {
                 if let Some(source) = self.message_source(&Id::Message(id))
                     && platform::set_clipboard_text(source)

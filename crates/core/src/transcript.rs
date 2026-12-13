@@ -1171,12 +1171,13 @@ impl View {
                 let mut texts = Vec::new();
                 let mut pictures = Vec::new();
                 let mut results = Vec::new();
-                if let Some(text) = content.as_str().and_then(prompt_value) {
+                if let Some(text) = content.as_str().and_then(|text| prompt_value(text, PasteEnvelope::User)) {
                     texts.push(text);
                 }
                 for (i, block) in blocks(content).enumerate() {
                     match block["type"].as_str() {
-                        Some("text") => texts.extend(block["text"].as_str().and_then(prompt_value)),
+                        Some("text") => texts
+                            .extend(block["text"].as_str().and_then(|text| prompt_value(text, PasteEnvelope::User))),
                         Some("image") => pictures.extend(picture(i, None, block)),
                         Some("tool_result") => {
                             if let Some(tool) = block["tool_use_id"].as_str() {
@@ -1365,10 +1366,12 @@ impl View {
                     // hands it to Claude inside the running turn, so it starts no turn of its own.
                     let mut texts = Vec::new();
                     let mut pictures = Vec::new();
-                    texts.extend(prompt.as_str().and_then(prompt_value));
+                    texts.extend(prompt.as_str().and_then(|text| prompt_value(text, PasteEnvelope::Queued)));
                     for (i, block) in blocks(prompt).enumerate() {
                         match block["type"].as_str() {
-                            Some("text") => texts.extend(block["text"].as_str().and_then(prompt_value)),
+                            Some("text") => texts.extend(
+                                block["text"].as_str().and_then(|text| prompt_value(text, PasteEnvelope::Queued)),
+                            ),
                             Some("image") => pictures.extend(picture(i, None, block)),
                             _ => (),
                         }
@@ -1698,20 +1701,26 @@ pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
 /// A prompt's text as recorded, when it is one (see `prompt_text`). A long paste is recorded wrapped
 /// as `<pasted_content id="N">\n…\n</pasted_content id="N">` (2.1.332, `recorder compat`'s
 /// `queued-text`). A matched wrapper also identifies a prompt surrounded by user-written markup.
-fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+fn prompt_value(text: &str, envelope: PasteEnvelope) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     // What Switch put in front of the message is not the user's text.
     let text = crate::goal::without_over_notice(text);
     if !crate::prompt_clean::internal_prefix(text.trim_start())
-        && let pasted @ Cow::Owned(_) = unwrap_pastes(text)
+        && let pasted @ Cow::Owned(_) = unwrap_pastes(text, envelope)
     {
         return Some(pasted);
     }
     prompt_text(text).map(Cow::Borrowed)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PasteEnvelope {
+    User,
+    Queued,
+}
+
 /// Removes only Claude Code’s newline-delimited paste wrappers, keeping their contents intact.
-pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn unwrap_pastes(text: &str, envelope: PasteEnvelope) -> std::borrow::Cow<'_, str> {
     let mut wrappers = paste_wrappers(text).peekable();
     if wrappers.peek().is_none() {
         return text.into();
@@ -1720,10 +1729,12 @@ pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
     let mut at = 0;
     for (wrapper, body) in wrappers {
         // Ordinary user records enclose each expanded marker in two LF before it and one
-        // after it. Queued transcripts can also contain just the inner envelope.
+        // after it. Queued records have no added outer newlines.
         let before = &text[at..wrapper.start];
         let after = &text[wrapper.end..];
-        if let Some(prefix) = before.strip_suffix("\n\n").filter(|_| after.starts_with('\n')) {
+        if matches!(envelope, PasteEnvelope::User)
+            && let Some(prefix) = before.strip_suffix("\n\n").filter(|_| after.starts_with('\n'))
+        {
             out.push_str(prefix);
             at = wrapper.end + 1;
         } else {
@@ -1745,7 +1756,7 @@ pub(crate) fn paste_wrappers(text: &str) -> impl Iterator<Item = (std::ops::Rang
     for (at, _) in text.match_indices(TAG) {
         let start = at + TAG.len();
         let Some((id, tail)) = text[start..].split_once('"') else { continue };
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        if !valid_paste_id(id) {
             continue;
         }
         let end = start + id.len() + 2;
@@ -1783,7 +1794,23 @@ pub(crate) fn prompt_text(text: &str) -> Option<&str> {
     if let Some(command) = trimmed.strip_prefix("<command-name>").and_then(|s| s.split_once("</command-name>")) {
         return command.0.trim().starts_with('/').then(|| command.0.trim());
     }
-    (!trimmed.is_empty() && !trimmed.starts_with('<')).then_some(text)
+    (!trimmed.is_empty() && (!trimmed.starts_with('<') || literal_paste_tag(trimmed))).then_some(text)
+}
+
+/// A one-line paste-shaped literal can be human text without being a CLI envelope.
+fn literal_paste_tag(text: &str) -> bool {
+    let line = text.split(['\r', '\n']).next().unwrap_or_default();
+    let Some((id, body)) = line.strip_prefix("<pasted_content id=\"").and_then(|s| s.split_once("\">")) else {
+        return false;
+    };
+    valid_paste_id(id)
+        && body
+            .match_indices("</pasted_content id=\"")
+            .any(|(at, tag)| body[at + tag.len()..].strip_prefix(id).is_some_and(|tail| tail.starts_with("\">")))
+}
+
+fn valid_paste_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn tool_use(block: &Value) -> Option<(&str, &str, &Value)> {

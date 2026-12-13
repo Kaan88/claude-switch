@@ -1416,16 +1416,14 @@ impl Chat {
     /// whatever its HTML holds (review of 2026-12-01, F12). Text only: with no text on the
     /// clipboard nothing is pasted and the box says where a picture is pasted from.
     pub(super) fn paste_plain(&mut self) {
-        self.paste_plain_from(|| pasted_text(true));
+        self.paste_plain_from(|| clipboard::text(false));
     }
 
-    pub(super) fn paste_plain_from(&mut self, text: impl FnOnce() -> Option<String>) {
-        match text().filter(|s| !s.is_empty()) {
-            Some(text) => self.paste_text(&text),
-            None => {
-                self.error = Some(NO_TEXT);
-                self.retry = None;
-            }
+    pub(super) fn paste_plain_from(&mut self, text: impl FnOnce() -> Result<Option<String>, &'static str>) {
+        match text() {
+            Ok(Some(text)) if !text.is_empty() => self.paste_text(&text),
+            Ok(_) => self.refused(NO_TEXT, None),
+            Err(error) => self.refused(error, None),
         }
         self.recall.cancel_load();
     }
@@ -1435,7 +1433,7 @@ impl Chat {
         let picture_only = picture_only || crate::view::attach::picture_first();
         self.paste_from(
             picture_only,
-            move || pasted_text(plain),
+            move || clipboard::text(!plain),
             |room| clipboard::picture(room, wake).map(|picture| picture.map(Chip::Loading)),
         );
     }
@@ -1450,21 +1448,23 @@ impl Chat {
     pub(super) fn paste_from(
         &mut self,
         picture_only: bool,
-        text: impl FnOnce() -> Option<String>,
+        text: impl FnOnce() -> Result<Option<String>, &'static str>,
         picture: impl FnOnce(usize) -> Result<Option<Chip>, &'static str>,
     ) {
-        if !picture_only && let Some(text) = text().filter(|s| !s.is_empty()) {
-            self.paste_text(&text);
-        } else {
-            let room = clipboard::draft_room(self.chips.iter().filter_map(Chip::picture_bytes));
-            let result = room.and_then(|room| match picture(room)? {
-                Some(picture) => self.add_picture(picture, room),
-                None if picture_only => Err("The clipboard doesn’t contain an available picture."),
-                None => Ok(()),
-            });
-            if let Err(error) = result {
-                self.error = Some(error);
-                self.retry = None;
+        let text = if picture_only { Ok(None) } else { text() };
+        match text {
+            Ok(Some(text)) if !text.is_empty() => self.paste_text(&text),
+            Err(error) => self.refused(error, None),
+            Ok(_) => {
+                let room = clipboard::draft_room(self.chips.iter().filter_map(Chip::picture_bytes));
+                let result = room.and_then(|room| match picture(room)? {
+                    Some(picture) => self.add_picture(picture, room),
+                    None if picture_only => Err("The clipboard doesn’t contain an available picture."),
+                    None => Ok(()),
+                });
+                if let Err(error) = result {
+                    self.refused(error, None);
+                }
             }
         }
         self.recall.cancel_load();
@@ -1553,10 +1553,20 @@ impl Chat {
 
     /// Copy or Cut through `set_clipboard`; Cut removes the selection only once the clipboard took
     /// it. Returns whether the draft changed.
-    pub(super) fn editor_copy_to(&mut self, cut: bool, set_clipboard: impl FnOnce(&str) -> bool) -> bool {
+    pub(super) fn editor_copy_to(
+        &mut self,
+        cut: bool,
+        set_clipboard: impl FnOnce(&str) -> Result<(), &'static str>,
+    ) -> bool {
         let selection = self.editor.selection();
-        let copied = self.selected_text();
-        if selection.is_empty() || !set_clipboard(&copied) || !cut {
+        if selection.is_empty() {
+            return false;
+        }
+        if let Err(error) = set_clipboard(&self.selected_text()) {
+            self.refused(error, None);
+            return false;
+        }
+        if !cut {
             return false;
         }
         self.recall.end();
@@ -1585,14 +1595,3 @@ impl Chat {
 
 /// Ctrl+Shift+V or "Paste as plain text" with no text on the clipboard.
 pub(super) const NO_TEXT: &str = "The clipboard holds no text. Ctrl+V or Attach… → Paste picture pastes a picture.";
-
-/// The clipboard's text for the message box: Markdown made from its HTML when it has structure
-/// (a heading, list, link, code, table, bold), else the plain text. The HTML is read only when
-/// there is text too, so a copied picture still pastes as a picture.
-fn pasted_text(plain: bool) -> Option<String> {
-    let text = clipboard::text().filter(|s| !s.is_empty())?;
-    if plain {
-        return Some(text);
-    }
-    Some(super::rich_paste::pasted(text, platform::clipboard_html))
-}

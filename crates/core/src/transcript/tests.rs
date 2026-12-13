@@ -1310,7 +1310,10 @@ fn a_long_paste_is_shown_as_its_text_without_claude_codes_tags() {
         ]
     );
     // A tag without its end stays as it is.
-    assert_eq!(super::unwrap_pastes("a <pasted_content id=\"1\">b"), "a <pasted_content id=\"1\">b");
+    assert_eq!(
+        super::unwrap_pastes("a <pasted_content id=\"1\">b", PasteEnvelope::User),
+        "a <pasted_content id=\"1\">b"
+    );
 }
 
 #[test]
@@ -1434,16 +1437,19 @@ fn an_enlarged_initial_read_returns_to_the_normal_tail_after_replacement() {
 #[test]
 fn the_notice_switch_put_before_a_message_is_not_part_of_the_prompt() {
     let sent = crate::goal::with_over_notice("Thanks, what changed?");
-    assert_eq!(prompt_value(&sent).as_deref(), Some("Thanks, what changed?"));
+    assert_eq!(prompt_value(&sent, PasteEnvelope::User).as_deref(), Some("Thanks, what changed?"));
     // The recorded paste wrapper does not enter the displayed prompt.
     let pasted = "<pasted_content id=\"1\">\nx\n</pasted_content id=\"1\">";
-    assert_eq!(prompt_value(pasted).as_deref(), Some("x"));
-    assert_eq!(prompt_value("plain").as_deref(), Some("plain"));
+    assert_eq!(prompt_value(pasted, PasteEnvelope::User).as_deref(), Some("x"));
+    assert_eq!(prompt_value("plain", PasteEnvelope::User).as_deref(), Some("plain"));
     // Only at the start and only with the blank line: the user's own mention stays.
     let quoted = format!("see {}\n\nthis", crate::goal::OVER_NOTICE);
-    assert_eq!(prompt_value(&quoted).as_deref(), Some(quoted.as_str()));
+    assert_eq!(prompt_value(&quoted, PasteEnvelope::User).as_deref(), Some(quoted.as_str()));
     // The history list, search and handovers read the same text.
-    assert_eq!(crate::prompt_clean::prompt_blocks([sent.as_str()]).collect::<Vec<_>>(), ["Thanks, what changed?"]);
+    assert_eq!(
+        crate::prompt_clean::prompt_blocks([sent.as_str()], PasteEnvelope::User).collect::<Vec<_>>(),
+        ["Thanks, what changed?"]
+    );
 }
 
 #[test]
@@ -1658,6 +1664,64 @@ fn only_newline_delimited_wrappers_are_removed_and_nested_tags_are_literal() {
     let other = "</pasted_content id=\"other\">";
     let body = format!("\r\n{bare}\t\r\n{nested}\n{other}\r\n");
     let raw = format!("before<pasted_content id=\"3589\">\n{body}\n</pasted_content id=\"3589\">after");
-    assert_eq!(prompt_value(typed).as_deref(), Some(typed));
-    assert_eq!(super::unwrap_pastes(&raw), format!("before{body}after"));
+    assert_eq!(prompt_value(typed, PasteEnvelope::User).as_deref(), Some(typed));
+    assert_eq!(super::unwrap_pastes(&raw, PasteEnvelope::User), format!("before{body}after"));
+}
+
+#[test]
+fn leading_inline_paste_syntax_stays_literal_in_human_prompts() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let typed = "<pasted_content id=\"1\">abc</pasted_content id=\"1\">";
+    fs::write(
+        &path,
+        [
+            prompt(typed),
+            record(json!({"type":"user","isMeta":true,"message":{"content":typed}})),
+            prompt(&format!("<ide_selection>{typed}</ide_selection>")),
+            prompt("<pasted_content id=\"1\">abc</pasted_content id=\"2\">"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let reader = Reader::open(&path, 4096).unwrap();
+    let entries: Vec<_> = reader.items().map(|(_, item)| &item.kind).collect();
+    let [ItemKind::Prompt { text, .. }] = entries.as_slice() else { panic!("{entries:?}") };
+    assert_eq!(text, typed);
+}
+
+#[test]
+fn only_ordinary_user_records_strip_claude_codes_outer_paste_newlines() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let wrapper = "<pasted_content id=\"3589\">\nPayload\n</pasted_content id=\"3589\">";
+    // Recorded shape: ordinary user records add two LF before and one after the wrapper.
+    let user = format!("A\n\n\n\n{wrapper}\n\nB");
+    // Claude Code 2.1.332's queued_command uses the bare wrapper.
+    let queued = format!("C\n\n{wrapper}\nD");
+    fs::write(
+        &path,
+        [
+            prompt(&user),
+            record(json!({"type":"attachment","attachment":{"type":"queued_command","prompt":queued,
+            "commandMode":"prompt","origin":{"kind":"human"}}})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let reader = Reader::open(&path, 4096).unwrap();
+    let texts: Vec<_> = reader
+        .items()
+        .filter_map(|(_, item)| match &item.kind {
+            ItemKind::Prompt { text, queued, .. } => Some((text.as_str(), *queued)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, [("A\n\nPayload\nB", false), ("C\n\nPayload\nD", true)]);
+
+    for (raw, format, expected) in
+        [(user, PasteEnvelope::User, "A\n\nPayload\nB"), (queued, PasteEnvelope::Queued, "C\n\nPayload\nD")]
+    {
+        assert_eq!(crate::prompt_clean::prompt_blocks([raw.as_str()], format).collect::<Vec<_>>(), [expected]);
+    }
 }
