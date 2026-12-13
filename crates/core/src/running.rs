@@ -347,10 +347,13 @@ fn cleanup_lock(roots: &Roots, canonical_dir: &Path) -> Option<PathBuf> {
 
 /// This machine's `pidDomain` as Claude Code derives it (checked in Claude Code 2.1.335):
 /// - Windows: `win32:<lowercase DNS hostname>`
-/// - Linux / WSL: `linux:<trimmed /etc/machine-id>:<readlink /proc/self/ns/pid>`
-/// - macOS: `darwin`
+/// - Linux / WSL: `linux:<trimmed /etc/machine-id>:<readlink /proc/self/ns/pid>` (both parts
+///   must be non-empty, so two pid namespaces on one host cannot both match `linux:<id>:`)
+/// - macOS: `darwin`, the same string on every Mac (so it cannot distinguish two Macs sharing a
+///   home folder)
 ///
-/// `None` when it cannot be read: then no record is removed.
+/// `None` when it cannot be read, and always on macOS: then no record is removed (ended records
+/// are still treated as not running by [`scan`], so Open is never blocked).
 #[cfg(windows)]
 fn local_pid_domain() -> Option<String> {
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
@@ -375,22 +378,27 @@ fn local_pid_domain() -> Option<String> {
     (!host.is_empty()).then(|| format!("win32:{}", host.to_lowercase()))
 }
 
-#[cfg(target_os = "linux")]
-fn local_pid_domain() -> Option<String> {
-    let machine_id = std::fs::read_to_string("/etc/machine-id").map(|s| s.trim().to_owned()).unwrap_or_default();
-    let pid_ns = std::fs::read_link("/proc/self/ns/pid")
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .unwrap_or_default();
-    if machine_id.is_empty() && pid_ns.is_empty() {
+/// Builds the Linux/WSL `pidDomain`, requiring both `/etc/machine-id` and `/proc/self/ns/pid` to
+/// be non-empty so two pid namespaces on one host can never collide on `linux:<machine-id>:`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_pid_domain(machine_id: &str, pid_ns: &str) -> Option<String> {
+    let machine_id = machine_id.trim();
+    if machine_id.is_empty() || pid_ns.is_empty() {
         return None;
     }
     Some(format!("linux:{machine_id}:{pid_ns}"))
 }
 
+#[cfg(target_os = "linux")]
+fn local_pid_domain() -> Option<String> {
+    let machine_id = std::fs::read_to_string("/etc/machine-id").ok()?;
+    let pid_ns = std::fs::read_link("/proc/self/ns/pid").ok()?.into_os_string().into_string().ok()?;
+    linux_pid_domain(&machine_id, &pid_ns)
+}
+
 #[cfg(target_os = "macos")]
 fn local_pid_domain() -> Option<String> {
-    Some("darwin".into())
+    None
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -438,7 +446,7 @@ fn own_sessions_folder(roots: &Roots, account: &Account) -> Option<PathBuf> {
 /// other program runs, and removed once it has ended: on Linux a start time moves with the wall
 /// clock ([`record_pid_state`]), so it cannot prove that a live process did not write the record.
 /// Records missing `"pidDomain"`, with another machine's `"pidDomain"`, or whose process may still
-/// be alive are never removed.
+/// be alive are never removed. On macOS nothing is removed at all ([`local_pid_domain`]).
 pub fn remove_ended(roots: &Roots, config: &Config) -> usize {
     let Some(local_domain) = local_pid_domain() else { return 0 };
     remove_ended_in(roots, config, &local_domain)
@@ -476,12 +484,31 @@ fn remove_ended_in(roots: &Roots, config: &Config, local_domain: &str) -> usize 
 }
 
 /// Removes `path`, the record of process `pid`, when its `pidDomain` matches `local_domain` and
-/// its process (and named `"pid"`, if different) is confirmed dead. Right before `remove_file`,
+/// its process (and named `"pid"`, if different) is confirmed dead. Right before deleting,
 /// re-checks that parent folders are still plain directories, `path` is still a plain file whose
 /// bytes match byte-for-byte (same `pid`, `sessionId`, `procStart`, `startedAt` and every other
 /// field), and the process is still dead. Never renames or writes inside `sessions`.
 fn remove_if_ended(roots: &Roots, account: &Account, path: &Path, pid: u32, local_domain: &str) -> bool {
-    remove_if_ended_with(roots, account, path, pid, local_domain, |p| pid_state(p) == Some(false), || {})
+    let mut dead = |p: u32| pid_state(p) == Some(false);
+    let mut nothing = || {};
+    let mut nothing_else = || {};
+    remove_if_ended_with(
+        roots,
+        account,
+        path,
+        pid,
+        local_domain,
+        &mut Hooks { is_dead: &mut dead, before_recheck: &mut nothing, held: &mut nothing_else },
+    )
+}
+
+/// What a removal asks its caller (the tests stand in for the real answers): whether a process
+/// is confirmed dead, and the moments it is told of: before the last checks, and once the record
+/// is held for deleting.
+struct Hooks<'a> {
+    is_dead: &'a mut dyn FnMut(u32) -> bool,
+    before_recheck: &'a mut dyn FnMut(),
+    held: &'a mut dyn FnMut(),
 }
 
 fn remove_if_ended_with(
@@ -490,9 +517,9 @@ fn remove_if_ended_with(
     path: &Path,
     pid: u32,
     local_domain: &str,
-    mut is_dead: impl FnMut(u32) -> bool,
-    mut before_recheck: impl FnMut(),
+    hooks: &mut Hooks,
 ) -> bool {
+    let Hooks { is_dead, before_recheck, held } = hooks;
     let parents_plain = || own_sessions_folder(roots, account).is_some_and(|dir| path.parent() == Some(dir.as_path()));
     let file_plain = || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !crate::util::reparse(&m));
 
@@ -513,22 +540,119 @@ fn remove_if_ended_with(
 
     before_recheck();
 
-    // Re-read right before deleting: reject any link swapped in, any byte difference (including
-    // equal-length/same-mtime replacements), or a reused pid that became alive.
-    if !parents_plain() || !file_plain() {
-        return false;
-    }
-    let Ok(current_bytes) = crate::util::read_bounded(path, RECORD_LIMIT) else { return false };
-    if current_bytes != judged_bytes {
-        return false;
-    }
-    if !is_dead(pid) || (named_pid != pid && !is_dead(named_pid)) {
-        return false;
-    }
+    // Reject any link swapped in and any byte difference (including equal-length/same-mtime
+    // replacements).
     if !parents_plain() {
         return false;
     }
-    std::fs::remove_file(path).is_ok()
+    let Some(held) = hold_unchanged(path, |bytes| bytes == judged_bytes, *held) else { return false };
+    if !is_dead(pid) || (named_pid != pid && !is_dead(named_pid)) || !parents_plain() {
+        return false;
+    }
+    held.delete()
+}
+
+/// A record opened as the one judged: its bytes were read once more and are `same` as judged.
+/// Dropped without deleting unless [`Held::delete`] is called.
+struct Held {
+    #[cfg(windows)]
+    file: std::fs::File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+/// Opens `path` for deleting and confirms through what it opened that the record is still the one
+/// judged; `held` runs once the file is held. `None` when it cannot be opened or read, is a link
+/// or not a plain file, or differs.
+///
+/// Windows: opened with the right to delete and no write or delete sharing, so nobody can replace,
+/// rename or delete it meanwhile; its bytes are read through that handle, and it is deleted
+/// through the same handle ([`Held::delete`]): the name is never resolved again after the checks.
+/// Elsewhere the file is only read by name here and removed by name in [`Held::delete`] after the
+/// checks; in the short moment between that read and `remove_file` a record written under the same
+/// name (a new process given the pid) would be removed too. The checks before it (a dead pid,
+/// unchanged bytes) make that unlikely, not impossible.
+fn hold_unchanged(path: &Path, same: impl Fn(&[u8]) -> bool, held: &mut dyn FnMut()) -> Option<Held> {
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || crate::util::reparse(&meta) || meta.len() > RECORD_LIMIT as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let read = std::io::Read::take(&file, RECORD_LIMIT as u64 + 1).read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() > RECORD_LIMIT || !same(&bytes) {
+            return None;
+        }
+        held();
+        Some(Held { file })
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || crate::util::reparse(&meta) || meta.len() > RECORD_LIMIT as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let read = std::io::Read::take(&file, RECORD_LIMIT as u64 + 1).read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() > RECORD_LIMIT || !same(&bytes) {
+            return None;
+        }
+        held();
+        Some(Held { path: path.to_path_buf() })
+    }
+}
+
+impl Held {
+    /// Deletes the record held, the one whose bytes were confirmed.
+    fn delete(self) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: `self.file` is a live handle opened with DELETE access, and `info` is a live
+            // `FILE_DISPOSITION_INFO` whose byte size is passed to the call.
+            let deleted = unsafe {
+                SetFileInformationByHandle(
+                    self.file.as_raw_handle() as HANDLE,
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            deleted != 0
+        }
+        #[cfg(not(windows))]
+        {
+            // Linux has no handle-based unlink: there is a tiny window between the checks above
+            // and `remove_file` resolving the name again.
+            std::fs::remove_file(&self.path).is_ok()
+        }
+    }
 }
 
 /// Whether a process with this id exists now.
@@ -984,10 +1108,13 @@ mod tests {
                 &path,
                 DEAD,
                 HERE,
-                |_| true,
-                || {
-                    put(&path, &replacement);
-                    written_at(&path, at);
+                &mut Hooks {
+                    is_dead: &mut (|_| true),
+                    before_recheck: &mut (|| {
+                        put(&path, &replacement);
+                        written_at(&path, at);
+                    }),
+                    held: &mut (|| {}),
                 },
             );
             assert!(!removed, "kept when {field} changed");
@@ -998,13 +1125,27 @@ mod tests {
 
         // Half-written or removed before re-read: kept / returns false, never creates temp files.
         put(&path, &judged);
-        assert!(!remove_if_ended_with(&roots, account, &path, DEAD, HERE, |_| true, || put(&path, "{")));
+        assert!(!remove_if_ended_with(
+            &roots,
+            account,
+            &path,
+            DEAD,
+            HERE,
+            &mut Hooks { is_dead: &mut (|_| true), before_recheck: &mut (|| put(&path, "{")), held: &mut (|| {}) },
+        ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
         assert_eq!(names(&sessions), [format!("{DEAD}.json")], "no move-aside or temp files");
 
         // Unchanged record: deleted directly.
         put(&path, &judged);
-        assert!(remove_if_ended_with(&roots, account, &path, DEAD, HERE, |_| true, || {}));
+        assert!(remove_if_ended_with(
+            &roots,
+            account,
+            &path,
+            DEAD,
+            HERE,
+            &mut Hooks { is_dead: &mut (|_| true), before_recheck: &mut (|| {}), held: &mut (|| {}) },
+        ));
         assert!(names(&sessions).is_empty());
     }
 
@@ -1028,11 +1169,14 @@ mod tests {
             &path,
             DEAD,
             HERE,
-            |_| {
-                checks += 1;
-                checks == 1
+            &mut Hooks {
+                is_dead: &mut (|_| {
+                    checks += 1;
+                    checks == 1
+                }),
+                before_recheck: &mut (|| {}),
+                held: &mut (|| {}),
             },
-            || {},
         );
         assert!(!removed && checks == 2 && path.is_file(), "reused pid must not be deleted");
 
@@ -1047,13 +1191,16 @@ mod tests {
             &path,
             DEAD,
             HERE,
-            |_| true,
-            || {
-                std::fs::rename(&raw_sessions, &aside).unwrap();
-                #[cfg(windows)]
-                crate::share::junction::create(&raw_sessions, &backup).unwrap();
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&backup, &raw_sessions).unwrap();
+            &mut Hooks {
+                is_dead: &mut (|_| true),
+                before_recheck: &mut (|| {
+                    std::fs::rename(&raw_sessions, &aside).unwrap();
+                    #[cfg(windows)]
+                    crate::share::junction::create(&raw_sessions, &backup).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&backup, &raw_sessions).unwrap();
+                }),
+                held: &mut (|| {}),
             },
         );
         assert!(!removed, "swapped link must not be deleted through");
@@ -1066,6 +1213,78 @@ mod tests {
         assert!(path.is_file(), "original record still intact");
         assert!(remove_if_ended(&roots, account, &path, DEAD, HERE), "plain again: removed");
         assert!(!path.exists());
+    }
+
+    /// While the record is held for deleting, nothing can replace, rename or delete it, and the
+    /// file deleted is the one whose bytes were confirmed.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_record_cannot_be_replaced_before_it_is_deleted() {
+        let t = TempDir::new("run-remove-held");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let account = &config.accounts[0];
+        std::fs::create_dir_all(roots.primary_cli_dir().join("sessions")).unwrap();
+        let path = own_sessions_folder(&roots, account).unwrap().join(format!("{DEAD}.json"));
+        let judged = record(DEAD, HERE);
+        put(&path, &judged);
+
+        let mut held = 0;
+        let removed = remove_if_ended_with(
+            &roots,
+            account,
+            &path,
+            DEAD,
+            HERE,
+            &mut Hooks {
+                is_dead: &mut (|_| true),
+                before_recheck: &mut (|| {}),
+                held: &mut (|| {
+                    held += 1;
+                    // A new process given the pid tries to write its own record under the same name.
+                    let other = record(DEAD, "win32:other-machine");
+                    assert!(std::fs::write(&path, &other).is_err(), "writing over the held record is refused");
+                    assert!(
+                        std::fs::rename(&path, path.with_extension("gone")).is_err(),
+                        "renaming it away is refused"
+                    );
+                    assert!(std::fs::remove_file(&path).is_err(), "deleting it elsewhere is refused");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), judged, "still the judged record");
+                }),
+            },
+        );
+        assert_eq!((removed, held), (true, 1));
+        assert!(!path.exists(), "deleted through the handle that held it");
+    }
+
+    /// On Linux/WSL both `/etc/machine-id` and `/proc/self/ns/pid` must be non-empty, so two
+    /// namespaces on one host cannot both match `linux:<machine-id>:`.
+    #[test]
+    fn linux_pid_domain_requires_both_machine_id_and_pid_namespace() {
+        assert_eq!(
+            linux_pid_domain("0123456789abcdef\n", "pid:[4026531836]"),
+            Some("linux:0123456789abcdef:pid:[4026531836]".into())
+        );
+        assert_eq!(linux_pid_domain("0123456789abcdef", ""), None);
+        assert_eq!(linux_pid_domain("", "pid:[4026531836]"), None);
+        assert_eq!(linux_pid_domain("  \n", "pid:[4026531836]"), None);
+        assert_eq!(linux_pid_domain("", ""), None);
+    }
+
+    /// On macOS every Mac writes `darwin`, so nothing is removed there (ended records are still
+    /// treated as not running by `scan`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_removed_on_macos() {
+        let t = TempDir::new("run-remove-macos");
+        let roots = t.roots();
+        let config = config_with(&roots, &[]);
+        let path = roots.primary_cli_dir().join("sessions").join(format!("{DEAD}.json"));
+        put(&path, &record(DEAD, "darwin"));
+        assert_eq!(local_pid_domain(), None);
+        assert_eq!(remove_ended(&roots, &config), 0);
+        assert!(path.is_file());
+        assert_eq!(scan_explained(&roots, &config), (Vec::new(), None));
     }
 
     #[test]

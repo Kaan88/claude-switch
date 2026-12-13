@@ -58,16 +58,24 @@ whether the process exists is checked before reading the record file or its meta
 of a confirmed-dead pid removed during a scan never leaves a gap, while a live process's record that
 vanishes mid-read can still report "could not tell").
 Such a record is never a reason to refuse: unreadable or naming no session, it does not leave the
-running-session scan incomplete as a record being written does. Each full scan removes the records
-whose `"pidDomain"` matches this machine's (as Claude Code derives it: `win32:<lowercase DNS hostname>`
-on Windows, `linux:<machine-id>:<pid-ns>` on Linux/WSL, `darwin` on macOS) and whose process is
+running-session scan incomplete as a record being written does. On Windows and Linux/WSL, each full
+scan removes the records whose `"pidDomain"` matches this machine's (as Claude Code derives it:
+`win32:<lowercase DNS hostname>` on Windows; `linux:<machine-id>:<pid-ns>` on Linux/WSL, requiring
+both parts to be non-empty so two pid namespaces on one host never collide) and whose process is
 confirmed gone (and, when the record names another process, that one too), in configured
 accounts' own CLI folders only and never following a symbolic link or junction (`running::remove_ended`):
 one cleanup per folder at a time under a lock file in Switch's own state folder (`ended-locks/<hash>.lock`,
-so nothing is ever written or renamed inside Claude Code's `sessions` folder). Right before each
-`remove_file`, Switch re-checks that every parent folder down to `sessions` is still a plain directory
-and the entry is still a plain file, re-reads the record and verifies it is byte-for-byte identical
-to the content judged dead, and confirms the process is still dead; if anything differs, lacks a
+so nothing is ever written or renamed inside Claude Code's `sessions` folder). On macOS, every Mac
+writes `"darwin"` as its `pidDomain`, so with a shared home one Mac could delete another's live
+record; Switch therefore skips removal on macOS while still treating ended records as not running
+for scans and Open. Right before deleting, Switch re-checks that every parent folder down to
+`sessions` is still a plain directory and the entry is still a plain file, re-reads the record and
+verifies it is byte-for-byte identical to the content judged dead, and confirms the process is
+still dead; on Windows the record is opened with `DELETE` access and read-only sharing (no write or
+delete sharing, `FILE_FLAG_OPEN_REPARSE_POINT`), verified through that handle, and deleted through
+the same handle (`SetFileInformationByHandle` with `FileDispositionInfo`) so the path is never
+resolved again after the checks, whereas on Linux `remove_file` removes by name after the checks
+(leaving a tiny window between the last check and unlink). If anything differs, lacks a
 matching `pidDomain`, or cannot be read, the record is kept. A record whose pid now belongs to
 another program is kept until that program ends (on Linux a start time moves with the wall clock,
 so it cannot prove a live process did not write the record), and so is any record whose process

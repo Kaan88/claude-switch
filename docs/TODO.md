@@ -161,17 +161,20 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   or its metadata so a confirmed-dead pid's record removed during a scan never blocks Open (a live
   process's record that vanishes mid-read can still say "could not tell"). An unreadable record, or
   one naming no session, does the same instead of leaving the scan incomplete (which refused Open
-  and the account changes) or being waited for. Each full scan removes the records whose
-  `"pidDomain"` matches this machine's and whose process is confirmed gone (`running::remove_ended`,
-  the item's first choice, as the housekeeping page does not list them) in configured accounts' own
-  folders only without following any symbolic link or junction, one cleanup per folder at a time
-  under a lock file in Switch's own state folder (`ended-locks/<hash>.lock`, putting nothing inside
-  Claude Code's `sessions` folder), re-checking plain parent folders, byte-for-byte unchanged
-  content and a still-dead pid right before `remove_file` (no rename or restore); records missing
-  or mismatching `"pidDomain"`, records whose pid now belongs to another program (kept until that
-  program ends, as Linux start times move with the clock), and any whose process may run or cannot
-  be read are kept (a pid whose start time cannot be read still leaves the scan incomplete, as
-  before). Tested with temp-folder fixtures on Windows and Linux.
+  and the account changes) or being waited for. On Windows and Linux/WSL, each full scan removes
+  the records whose `"pidDomain"` matches this machine's (both `/etc/machine-id` and
+  `/proc/self/ns/pid` required on Linux/WSL) and whose process is confirmed gone
+  (`running::remove_ended`, the item's first choice, as the housekeeping page does not list them;
+  skipped on macOS where every Mac writes `"darwin"`) in configured accounts' own folders only
+  without following any symbolic link or junction, one cleanup per folder at a time under a lock
+  file in Switch's own state folder (`ended-locks/<hash>.lock`, putting nothing inside Claude
+  Code's `sessions` folder), re-checking plain parent folders, byte-for-byte unchanged content and
+  a still-dead pid right before deleting (through a handle opened with `DELETE` access and read-only
+  sharing via `SetFileInformationByHandle` on Windows; `remove_file` on Linux; no rename or
+  restore); records missing or mismatching `"pidDomain"`, records whose pid now belongs to another
+  program (kept until that program ends, as Linux start times move with the clock), and any whose
+  process may run or cannot be read are kept (a pid whose start time cannot be read still leaves
+  the scan incomplete, as before). Tested with temp-folder fixtures on Windows and Linux.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project
