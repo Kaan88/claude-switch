@@ -79,6 +79,9 @@ struct Entry {
     /// The engine the tab ran in (`stream_tab::SavedEngine`, docs/JSON-MODE.md "Settings"); a row
     /// without it follows the setting and its layout.
     engine: Option<crate::stream_tab::SavedEngine>,
+    /// Expected `oauthAccount.accountUuid` for tabs opened automatically as the session's owner;
+    /// `None` for explicit launches and older saved-tab entries.
+    expected_owner: Option<String>,
 }
 
 /// How long an ended tab stays in the saves made while the window runs: long enough for the
@@ -192,6 +195,7 @@ impl Entry {
         self.id.clear();
         self.rename = None;
         self.unverified = false;
+        self.expected_owner = None;
     }
 
     fn answer_key(&self) -> String {
@@ -217,6 +221,7 @@ impl Entry {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         }
     }
 }
@@ -280,6 +285,7 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     offered: offered_of(&row),
                     unverified: row["unverified"].as_bool() == Some(true),
                     engine: row.get("engine").and_then(crate::stream_tab::SavedEngine::read),
+                    expected_owner: row["expectedOwner"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                 },
             )
         })
@@ -320,6 +326,10 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 }
                 if let Some(engine) = row.engine.filter(|_| !row.opencode) {
                     v["engine"] = json!(engine.key());
+                }
+                if let Some(owner) = row.expected_owner.filter(|o| !o.is_empty() && !row.opencode && !row.id.is_empty())
+                {
+                    v["expectedOwner"] = json!(owner);
                 }
                 Some(v)
             })
@@ -373,6 +383,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             offered: 0,
             unverified: false,
             engine: crate::stream_tab::SavedEngine::of(t),
+            expected_owner: t.expected_owner.clone(),
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -395,6 +406,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             opencode: false,
             unverified: true,
             engine: crate::stream_tab::SavedEngine::of(t),
+            expected_owner: t.expected_owner.clone(),
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -775,6 +787,7 @@ impl AppState {
                     offered: 0,
                     unverified: false,
                     engine: None,
+                    expected_owner: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -1121,9 +1134,10 @@ impl AppState {
     fn try_restore(&mut self, item: &Entry, session: &Session) {
         // A JSON-mode tab follows its saved engine and starts when first shown (`stream_tab`).
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
-        let result = self.prepare_resume(session, &item.account, App::Cli).and_then(|launch| {
-            self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true, true)
-        });
+        let result =
+            self.prepare_resume_for_owner(session, &item.account, App::Cli, item.expected_owner.as_deref()).and_then(
+                |launch| self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true, true),
+            );
         self.streams.restoring = None;
         let id = match result {
             Ok((Ok(id), history)) => {
@@ -1162,6 +1176,7 @@ impl AppState {
     /// was still to send, which waits for an idle prompt as before.
     fn restore_tab_extras(&mut self, id: u64, item: &Entry) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
+        tab.expected_owner = item.expected_owner.clone();
         if let Some((name, after_handover)) = &item.rename
             && tab.cli_rename.is_none()
         {
@@ -1441,6 +1456,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -1485,6 +1501,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -1541,6 +1558,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -1575,6 +1593,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -1607,6 +1626,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -1742,6 +1762,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -1794,6 +1815,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -1910,6 +1932,7 @@ mod tests {
             offered: 0,
             unverified: false,
             engine: None,
+            expected_owner: None,
         }
     }
 
@@ -2012,5 +2035,95 @@ mod tests {
         assert_eq!(back.text, "typed since");
         assert_eq!(untaken(&back), ["held while starting", "second"]);
         assert_eq!(decode(&encode([row.clone()]))[0], row, "kept in the saved tabs");
+    }
+
+    #[test]
+    fn restoring_an_owner_selected_tab_refuses_on_login_mismatch_and_loads_older_entries() {
+        // 1) Round-trip of `expectedOwner`, omission for explicit tabs, and loading older JSON without it.
+        let owned = Entry { expected_owner: Some("u-work".into()), ..entry(A) };
+        let explicit = entry(B);
+        let text = encode([owned.clone(), explicit.clone()]);
+        assert!(text.contains(r#""expectedOwner":"u-work""#));
+        assert_eq!(decode(&text), VecDeque::from([owned.clone(), explicit.clone()]));
+        let older_json = serde_json::json!([{
+            "id": A,
+            "account": "work",
+            "folder": std::env::temp_dir().to_str().unwrap(),
+            "active": true,
+            "chat": null
+        }])
+        .to_string();
+        let older = decode(&older_json);
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].expected_owner, None, "older entries load with None");
+
+        // 2) Snapshot persists `Tab::expected_owner` for owner-selected tabs only.
+        let mut demo = AppState::new(Source::Demo, Some(false), Default::default());
+        demo.apply_scan(crate::demo::scan(&demo.config));
+        let t1 = demo.tabs.open(
+            NewTab { label: "a".into(), color: [0; 3], session: Some(A.into()), account: Some("work".into()) },
+            Term::empty((8, 4)),
+        );
+        let tab1 = demo.tabs.get_mut(t1).unwrap();
+        tab1.cwd = Some(std::env::temp_dir());
+        tab1.expected_owner = Some("u-work".into());
+        let t2 = demo.tabs.open(
+            NewTab { label: "b".into(), color: [0; 3], session: Some(B.into()), account: Some("work".into()) },
+            Term::empty((8, 4)),
+        );
+        demo.tabs.get_mut(t2).unwrap().cwd = Some(std::env::temp_dir());
+        let saved = snapshot(&demo.tabs);
+        assert_eq!(saved.iter().find(|r| r.id == A).unwrap().expected_owner.as_deref(), Some("u-work"));
+        assert_eq!(saved.iter().find(|r| r.id == B).unwrap().expected_owner, None);
+
+        // 3) Restoring an owner-selected tab refuses when `work` is now signed in as a different user.
+        let scratch = crate::testing::Scratch::created("restore-owner-mismatch");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let cwd = scratch.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        std::fs::create_dir_all(roots.primary_cli_dir().join("projects")).unwrap();
+        let work = claude_switch_core::accounts::add_sharing(&roots, &mut app.config, "Work", true).unwrap();
+        std::fs::create_dir_all(&work.cli_dir).unwrap();
+        std::fs::write(work.cli_dir.join(".credentials.json"), "{}").unwrap();
+        let work_json = claude_switch_core::accounts::claude_json(&roots, &work);
+        std::fs::write(&work_json, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+        let transcript = roots.primary_cli_dir().join("projects").join("project").join(format!("{A}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": cwd.to_string_lossy(),
+                    "entrypoint": "cli",
+                    "message": {"role": "user", "content": "hi"}
+                })
+            ),
+        )
+        .unwrap();
+        let mut cache = claude_switch_core::sessions::ScanCache::default();
+        let scan = app.source.scan(&app.config, &mut cache);
+        app.apply_scan(scan);
+        let session = app.sessions[app.by_id[A]].clone();
+
+        let mismatch_entry = Entry {
+            id: A.into(),
+            account: "work".into(),
+            cwd: cwd.clone(),
+            expected_owner: Some("u-work".into()),
+            ..entry(A)
+        };
+        app.try_restore(&mismatch_entry, &session);
+        assert!(app.tabs.list.is_empty(), "refused restore must not open a tab");
+        assert!(
+            app.restore.failures.iter().any(|f| f.contains("Work") && f.contains("no longer signed in")),
+            "expected owner mismatch refusal, got {:?}",
+            app.restore.failures
+        );
+
+        // Explicit / older entry (`expected_owner: None`) passes `prepare_resume_for_owner` with None.
+        app.prepare_resume_for_owner(&session, "work", App::Cli, older[0].expected_owner.as_deref()).unwrap();
     }
 }

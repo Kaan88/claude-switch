@@ -59,6 +59,7 @@ fn row(id: &str) -> Entry {
         offered: 0,
         unverified: false,
         engine: None,
+        expected_owner: None,
     }
 }
 

@@ -155,12 +155,13 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   pane's button, the palette) and Open a copy now take the account named by the transcript's last
   `session-owner` record when it matches one of Switch's accounts by `oauthAccount.accountUuid`
   (read during the background session scan in `sessions.rs` backwards in chunks with offset,
-  pre-newline tail hash and owner-record anchor caching for appends vs in-place rewrites, updated
-  on activity polls, and skipped by Import; live account ids reuse the background scan's
-  `.claude.json` stamp via `accounts::live_account_uuid`, re-reading only
+  pre-newline tail hash and owner-record anchor caching scanning down to the validated anchor on
+  growth, updated on activity polls, and skipped by Import; live account ids reuse the background
+  scan's `.claude.json` stamp via `accounts::live_account_uuid`, re-reading only
   `oauthAccount.accountUuid` up to 32 MiB when the stamp changed and asking before falling back if
   a changed file exceeds the cap, before starting and after confirm/folder/retry deferrals, and CLI
-  resume/fork also verify the live status's `accountUuid` matches the expected owner). The details pane's "Open in … as …" names that account
+  resume, fork and saved-tab restore via `expectedOwner` also verify the live status's
+  `accountUuid` matches the expected owner). The details pane's "Open in … as …" names that account
   from cached state with no disk I/O on the window thread. With no owner record or an unknown owner
   both Open and Open a copy fall back to the folder default. An automatic launch as the owner (CLI
   or Desktop handoff) keeps any existing folder account or leaves the account preference absent and

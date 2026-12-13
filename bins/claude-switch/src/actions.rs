@@ -812,6 +812,12 @@ impl AppState {
                 let done = format!("Opened a copy of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
                 if self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli, by_owner)))
                 {
+                    if self.cli_in_tabs()
+                        && let Some(owner) = expected_owner
+                        && let Some(tab) = self.tabs.active.and_then(|t| self.tabs.get_mut(t))
+                    {
+                        tab.expected_owner = Some(owner.to_owned());
+                    }
                     self.remember_open(&session.cwd, account, App::Cli, by_owner);
                     if delete && self.source.is_demo() {
                         self.toast("Demo: the original was not deleted".into(), now);
@@ -947,6 +953,13 @@ impl AppState {
                 );
                 self.opening = None;
                 if started {
+                    if app == App::Cli
+                        && self.cli_in_tabs()
+                        && let Some(owner) = expected_owner
+                        && let Some(tab) = self.tabs.active.and_then(|t| self.tabs.get_mut(t))
+                    {
+                        tab.expected_owner = Some(owner.to_owned());
+                    }
                     // A folder chosen for a session whose folder is gone: it moves there now
                     // that it started there.
                     if let Some(folder) = picked {

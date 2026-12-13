@@ -230,7 +230,7 @@ impl Source {
         }
     }
 
-    /// [`Source::resume`] for a move between engines (`launch::resume_moved`).
+    /// [`Source::resume_for_owner`] for a move between engines (`launch::resume_moved`).
     pub fn resume_moved(&self, c: &Config, s: &Session, account: &str, run: &[Running]) -> Result<Launch, Refusal> {
         match self {
             Source::Real(roots) => launch::resume_moved(roots, c, s, account, run),

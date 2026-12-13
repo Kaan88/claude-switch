@@ -454,16 +454,30 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
     assert_eq!(second.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
     assert_eq!(cache.owner_scan_bytes, 0);
 
-    // Appending new turns (smaller than CHUNK) scans zero extra owner bytes and keeps u-recent.
+    // Appending new turns stops at the validated anchor offset (5.5 MiB from end), never scanning
+    // the 65 MiB before the anchor.
     {
         let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
         writeln!(f, "{}", assistant("short follow-up")).unwrap();
     }
     let third = cache.scan(&roots, &config);
     assert_eq!(third.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
-    assert_eq!(cache.owner_scan_bytes, 0, "new bytes fit inside lines.tail");
+    assert!(
+        cache.owner_scan_bytes < 8 * 1024 * 1024,
+        "stopped at validated anchor, did not scan 65 MiB head gap: {}",
+        cache.owner_scan_bytes
+    );
 
-    // Appending >CHUNK of turns without a new owner only scans the newly appended bytes.
+    // Appending a new owner updates the cached owner immediately inside `lines.tail` (0 extra scan).
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        writeln!(f, "{}", owner("u-newest")).unwrap();
+    }
+    let fourth = cache.scan(&roots, &config);
+    assert_eq!(fourth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-newest"));
+    assert_eq!(cache.owner_scan_bytes, 0);
+
+    // Appending >CHUNK of turns after `u-newest` only scans back to `u-newest`'s anchor offset.
     {
         let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
         let pad = assistant(&"p".repeat(4000));
@@ -471,22 +485,13 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
             writeln!(f, "{pad}").unwrap();
         }
     }
-    let fourth = cache.scan(&roots, &config);
-    assert_eq!(fourth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
-    assert!(
-        cache.owner_scan_bytes > 0 && cache.owner_scan_bytes < 512 * 1024,
-        "only newly appended bytes scanned, got {}",
-        cache.owner_scan_bytes
-    );
-
-    // Appending a new owner updates the cached owner immediately on the next scan.
-    {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
-        writeln!(f, "{}", owner("u-newest")).unwrap();
-    }
     let fifth = cache.scan(&roots, &config);
     assert_eq!(fifth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-newest"));
-    assert_eq!(cache.owner_scan_bytes, 0);
+    assert!(
+        cache.owner_scan_bytes > 0 && cache.owner_scan_bytes < 512 * 1024,
+        "only scanned back to u-newest anchor, got {}",
+        cache.owner_scan_bytes
+    );
 
     // A session-owner record whose `accountUuid` value is split right across `len - CHUNK - 1`
     // is reconstructed and read; assert the exact cut offset inside `accountUuid`.
@@ -578,6 +583,27 @@ fn in_place_rewrite_keeping_head_and_growing_triggers_full_owner_rescan() {
     assert_eq!(activity.owner, Some(Some("u-c".into())));
     let third = cache.scan(&roots, &config);
     assert_eq!(third[0].owner_uuid.as_deref(), Some("u-c"));
+
+    // 3) Reviewer's round-4 case: `u-c` stays intact at its anchor, head and pre-checked_end bytes
+    // stay identical, but a later bookkeeping line outside the last 256 KiB is replaced in place
+    // with an equal-length `u-d` owner line, followed by an append.
+    let owner_d = owner("u-d");
+    let bookkeeping_shell = r#"{"type":"progress","pad":""}"#;
+    let bookkeeping =
+        format!("{{\"type\":\"progress\",\"pad\":\"{}\"}}", "z".repeat(owner_d.len() - bookkeeping_shell.len()));
+    assert_eq!(bookkeeping.len(), owner_d.len());
+    put(&file, &format!("{head}{}\n{}{bookkeeping}\n{}", owner("u-c"), pad_a.repeat(20), pad_a.repeat(180)));
+    let mut cache = ScanCache::default();
+    assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-c"));
+    let prev_stamp = cache.transcript_stamp(&file).unwrap();
+    let prev_tail = cache.transcript_tail_check(&file);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+        write!(f, "{head}{}\n{}{owner_d}\n{}", owner("u-c"), pad_a.repeat(20), pad_a.repeat(181)).unwrap();
+    }
+    let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+    assert_eq!(activity.owner, Some(Some("u-d".into())));
+    assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-d"));
 }
 
 #[test]
@@ -586,12 +612,10 @@ fn final_line_over_chunk_with_newline_at_eof_keeps_checked_end() {
     let t = TempDir::new("ses-owner-long-final");
     let (roots, config) = setup_scan(&t);
     let folder = roots.primary_cli_dir().join("projects").join("C--work");
-    let owner = |u: &str| json!({"type":"session-owner","accountUuid":u}).to_string();
     let file = folder.join("long-final.jsonl");
     let body = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n",
         user("start"),
-        owner("u-long"),
         assistant(&"m".repeat(400 * 1024)),
         assistant(&"e".repeat(CHUNK as usize + 4096)),
     );
@@ -600,7 +624,7 @@ fn final_line_over_chunk_with_newline_at_eof_keeps_checked_end() {
 
     let mut cache = ScanCache::default();
     let first = cache.scan(&roots, &config);
-    assert_eq!(first[0].owner_uuid.as_deref(), Some("u-long"));
+    assert_eq!(first[0].owner_uuid, None);
     assert_eq!(cache.transcript_tail_check(&file).unwrap().checked_end, len);
 
     // A small append afterwards should scan zero extra owner bytes (not rescan the whole file).
@@ -609,6 +633,6 @@ fn final_line_over_chunk_with_newline_at_eof_keeps_checked_end() {
         writeln!(f, "{}", assistant("short")).unwrap();
     }
     let second = cache.scan(&roots, &config);
-    assert_eq!(second[0].owner_uuid.as_deref(), Some("u-long"));
+    assert_eq!(second[0].owner_uuid, None);
     assert_eq!(cache.owner_scan_bytes, 0, "did not rescan the whole transcript");
 }

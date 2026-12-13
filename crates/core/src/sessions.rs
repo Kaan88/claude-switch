@@ -453,7 +453,9 @@ fn scan_owner_backwards(
 /// The account (`session-owner.accountUuid`) last recorded in `f`, scanning backwards in chunks
 /// until the newest complete record is found or the head is reached. When `previous` is from an
 /// earlier scan of the same grown file whose head, pre-`checked_end` bytes and cached owner record
-/// are all unchanged, only bytes after `previous.tail.checked_end` are scanned.
+/// are all unchanged, scans backwards only down to the validated anchor's offset (or
+/// `previous.tail.checked_end` when there was no prior owner record) instead of all the way to the
+/// head.
 fn read_owner_cached(
     f: &mut File,
     len: u64,
@@ -478,17 +480,13 @@ fn read_owner_cached(
         && tail_matches(f, len, lines, prev.tail)?
         && anchor_matches(f, len, prev.tail.owner_anchor)?
     {
-        if !lines.tail.is_empty() && prev.tail.checked_end >= tail_start {
+        let floor = prev.tail.owner_anchor.map_or(prev.tail.checked_end, |a| a.offset);
+        if !lines.tail.is_empty() && floor >= tail_start {
             tail.owner_anchor = prev.tail.owner_anchor;
             return Ok((OwnerCache { owner: prev.owner.clone(), tail, head_fp_len, head_fp }, 0));
         }
-        let (found, bytes) = scan_owner_backwards(
-            f,
-            len.saturating_sub(CHUNK + 1),
-            prev.tail.checked_end,
-            true,
-            lines.tail_cut.clone(),
-        )?;
+        let (found, bytes) =
+            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), floor, true, lines.tail_cut.clone())?;
         let owner = match found {
             Some((owner, anchor)) => {
                 tail.owner_anchor = Some(anchor);
@@ -522,7 +520,8 @@ fn read_owner_cached(
 /// Owner update for a transcript whose stamp moved during an activity poll.
 /// Returns `(owner_update, tail_check)` where `owner_update` is `None` when the file only grew
 /// (verified by `previous_tail`'s pre-`checked_end` hash and cached owner record anchor) and no
-/// `session-owner` record appeared in the new bytes, or `Some(owner)` with the new `owner_uuid`.
+/// newer `session-owner` record appeared after the anchor, or `Some(owner)` with the new
+/// `owner_uuid`.
 fn activity_owner_update(
     f: &mut File,
     len: u64,
@@ -546,16 +545,16 @@ fn activity_owner_update(
         && tail_matches(f, len, lines, prev)?
         && anchor_matches(f, len, prev.owner_anchor)?
     {
-        if !lines.tail.is_empty() && prev.checked_end >= tail_start {
+        let floor = prev.owner_anchor.map_or(prev.checked_end, |a| a.offset);
+        if !lines.tail.is_empty() && floor >= tail_start {
             tail.owner_anchor = prev.owner_anchor;
             return Ok((None, tail));
         }
-        let (found, _) =
-            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), prev.checked_end, true, lines.tail_cut.clone())?;
+        let (found, _) = scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), floor, true, lines.tail_cut.clone())?;
         return Ok(match found {
             Some((owner, anchor)) => {
                 tail.owner_anchor = Some(anchor);
-                (Some(owner), tail)
+                if Some(anchor) == prev.owner_anchor { (None, tail) } else { (Some(owner), tail) }
             }
             None => {
                 tail.owner_anchor = prev.owner_anchor;
