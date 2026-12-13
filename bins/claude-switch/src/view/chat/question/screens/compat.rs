@@ -1053,6 +1053,21 @@ fn a_pattern_matches_whole_texts_with_stars_for_any_text() {
     // Either of two values; a single bar is part of a value.
     assert!(matches("- || A (1 previews, running)", "-") && matches("- || A*", "A (1 previews, running)"));
     assert!(!matches("- || A", "B") && !matches("a | b", "a"));
+    // Symlink warning expectations allow a wrap on either side of "a".
+    let expect = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/screen-recorder/expect/symlink-write.expect");
+    let sections = sections(&std::fs::read_to_string(expect).expect("symlink-write.expect"));
+    let write = &sections.iter().find(|(name, _)| name == "write").unwrap().1;
+    let regrown = &sections.iter().find(|(name, _)| name == "regrown").unwrap().1;
+    let req = &write.iter().find(|(k, _)| k == "request").unwrap().1;
+    let warn = &write.iter().find(|(k, _)| k == "warning").unwrap().1;
+    let regrown_warn = &regrown.iter().find(|(k, _)| k == "warning").unwrap().1;
+    for tail in ["via a symlink", "via a | symlink", "via | a symlink", "via | a | symlink"] {
+        let w = format!("This will modify /x/note.md (outside working directory) {tail}");
+        let r = format!("Create file | linked/note.md | {w} | 1 1");
+        assert!(matches(req, &r), "request: {tail}");
+        assert!(matches(warn, &w), "warning: {tail}");
+        assert!(matches(regrown_warn, &w), "regrown warning: {tail}");
+    }
 }
 
 #[test]

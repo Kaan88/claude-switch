@@ -5414,7 +5414,9 @@ level as …"), which the chip then shows. A panel that does not open
 (8 s), a marker that does not move (3 s a press, at most 8), a footer without `s` (Ultracode
 toggled in the panel: Enter would then apply, never pressed) or no reply (3 s) ends it with Esc,
 nothing applied, and the box says why. A screen Chat cannot read as the panel is closed with Esc
-only when it shows the panel's title or footer ("Chat could not read Claude Code's effort panel,
+only when it shows the panel's full frame — a visible full-width rule directly above "Effort" and
+a footer at the bottom of the screen from "←/→ to adjust" to "Esc to cancel", with no input box or
+permission prompt ("Chat could not read Claude Code's effort panel,
 so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
 terminal, press Esc there"). An Esc the screen refuses is said as such ("Chat could not close
 Claude Code's effort panel. Press Esc in the terminal"). When the window takes no writes, the Esc waits for it rather than

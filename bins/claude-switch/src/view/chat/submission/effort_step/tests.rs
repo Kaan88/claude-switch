@@ -402,9 +402,12 @@ fn an_esc_the_screen_refuses_says_to_press_it_in_the_terminal() {
     let mut app = crate::view::chat::tests::demo();
     let tab = app.tabs.shown_mut().unwrap();
     let now = Instant::now();
-    // The panel's footer on the alternate screen: Chat writes no key there.
-    let odd = "cursor 3 2\n@modes paste alt\n  Effort\n\n  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel";
-    tab.term.screen = recorded(odd);
+    // The panel's frame on the alternate screen: Chat writes no key there.
+    let rule = "─".repeat(100);
+    let odd = format!(
+        "cursor 4 2\n@modes paste alt\n{rule}\n  Effort\n\n  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel"
+    );
+    tab.term.screen = recorded(&odd);
     tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
     writes(tab);
     assert!(advance(tab, now + OPEN_WAIT, true));
@@ -941,4 +944,44 @@ fn effort_cleanup_does_not_press_esc_on_a_permission_prompt_with_effort_words() 
     assert!(advance(tab, now + OPEN_WAIT, true));
     assert_eq!(writes(tab), [ESC.to_vec()]);
     assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE_CLOSED));
+}
+
+#[test]
+fn removing_the_top_rule_from_the_effort_panel_writes_no_keys() {
+    let rule = "─".repeat(100);
+    let short_rule = "─".repeat(40);
+    let no_rule = "cursor 5 2\n  Effort\n\n  ←→ ▲ a slider drawn otherwise\n\n  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel";
+    let blank_between = format!(
+        "cursor 6 2\n{rule}\n\n  Effort\n\n  ←→ ▲ a slider drawn otherwise\n\n  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel"
+    );
+    let with_short_rule = format!(
+        "cursor 6 2\n{short_rule}\n  Effort\n\n  ←→ ▲ a slider drawn otherwise\n\n  ←/→ to adjust · s to use this session only · Enter to save · Esc to cancel"
+    );
+    // Strip the full-width top rule from a real recorded Effort panel.
+    let recorded_without_rule: String = EFFORT_PANEL_MEDIUM
+        .lines()
+        .map(|line| if line.contains("──────────") && !line.contains('▲') { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(recorded_without_rule, EFFORT_PANEL_MEDIUM);
+    let mut app = crate::view::chat::tests::demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let now = Instant::now();
+    for (name, raw) in [
+        ("unreadable panel without rule", no_rule),
+        ("blank row between rule and title", blank_between.as_str()),
+        ("short rule above title", with_short_rule.as_str()),
+        ("recorded panel without rule", recorded_without_rule.as_str()),
+    ] {
+        let screen = recorded(raw);
+        assert_eq!(effort_panel(&screen), None, "{name}");
+        assert!(!effort_panel_shown(&screen), "{name}");
+        tab.term.screen = screen;
+        tab.pane.as_mut().unwrap().chat.effort_step = Some(step(2, now));
+        writes(tab);
+        assert!(!advance(tab, now, true), "{name}: no key before deadline");
+        assert!(advance(tab, now + OPEN_WAIT, true), "{name}");
+        assert!(writes(tab).is_empty(), "{name}: zero key writes without top rule");
+        assert_eq!(tab.pane.as_ref().unwrap().chat.error, Some(UNREADABLE), "{name}");
+    }
 }

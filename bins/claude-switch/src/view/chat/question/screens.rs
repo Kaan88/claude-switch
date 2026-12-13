@@ -667,11 +667,11 @@ fn effort_footer_at(lines: &[String], last: usize) -> Option<(usize, String)> {
     None
 }
 
-/// Where the `/effort` panel sits on `screen`, when its own frame is clearly on screen: the row of
-/// its title `"Effort"` (first non-empty non-rule row under its top rule), the first row of its
-/// footer (at the bottom of the screen, beginning with `"←/→ to adjust"` and ending with
-/// `"Esc to cancel"`), and that footer's joined text. `None` while the input box or a permission
-/// prompt shows, or when any of those pieces is missing.
+/// Where the `/effort` panel sits on `screen`, when its own frame is clearly on screen: a visible
+/// full-width solid rule directly above its title `"Effort"`, the first row of its footer (at the
+/// bottom of the screen, beginning with `"←/→ to adjust"` and ending with `"Esc to cancel"`), and
+/// that footer's joined text. `None` while the input box or a permission prompt shows, or when any
+/// of those pieces is missing.
 fn effort_frame(screen: &Screen) -> Option<(usize, usize, String)> {
     if input_box(screen).is_some() || crate::attention::screen_permission_prompt(screen) || permission_like(screen) {
         return None;
@@ -683,9 +683,14 @@ fn effort_frame(screen: &Screen) -> Option<(usize, usize, String)> {
     if rows[footer..=last].iter().any(|(marked, _)| *marked) {
         return None;
     }
-    let top = panel_top(screen, &lines, footer);
-    let title = (top..footer).find(|&r| !lines[r].is_empty() && !rule(&lines[r]))?;
-    (!rows[title].0 && lines[title] == EFFORT_TITLE).then_some((title, footer, footer_text))
+    let top_rule = |r: usize| {
+        let text = screen.row_text(r);
+        let text = text.trim_end();
+        text.chars().count() >= screen.cols() && solid_rule(text)
+    };
+    let rule_row = (0..footer).rev().find(|&r| top_rule(r))?;
+    let title = rule_row + 1;
+    (title < footer && !rows[title].0 && lines[title] == EFFORT_TITLE).then_some((title, footer, footer_text))
 }
 
 pub(in crate::view::chat) fn effort_panel(screen: &Screen) -> Option<EffortPanel> {
@@ -719,11 +724,11 @@ pub(in crate::view::chat) fn effort_panel(screen: &Screen) -> Option<EffortPanel
 
 /// Something on the screen with the `/effort` panel's own shape, read or not: a panel Chat opened
 /// and may close with Esc. Only the panel counts, by what no other screen draws together: no live
-/// input box or permission prompt, its title `"Effort"` as the first row under the rule it opens
-/// with, and, as the last non-empty row on the screen, a footer beginning with `"←/→ to adjust"`
-/// and ending with `"Esc to cancel"`. Shared words alone are not enough: a permission prompt shows
-/// the command or file it asks for, which can hold those words above the prompt's own footer, and a
-/// `/model` panel has `"←/→ to adjust"` on a row of its own.
+/// input box or permission prompt, a visible full-width solid rule directly above its title
+/// `"Effort"`, and, as the last non-empty row on the screen, a footer beginning with
+/// `"←/→ to adjust"` and ending with `"Esc to cancel"`. Shared words alone are not enough: a
+/// permission prompt shows the command or file it asks for, which can hold those words above the
+/// prompt's own footer, and a `/model` panel has `"←/→ to adjust"` on a row of its own.
 pub(in crate::view::chat) fn effort_panel_shown(screen: &Screen) -> bool {
     effort_frame(screen).is_some()
 }
