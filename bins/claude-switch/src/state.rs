@@ -680,7 +680,10 @@ impl AppState {
         if !self.scanned && self.source.is_demo() {
             crate::demo::seed_marks(&mut self.marks, &self.sessions);
         }
-        self.prune_marks();
+        if let Some(hidden) = scan.hidden_duplicates {
+            self.prune_marks(&hidden);
+            self.apply_hidden_duplicates(hidden);
+        }
         self.finish_launched_handovers();
         self.rebuild_threads();
         self.scanned = true;
@@ -714,9 +717,6 @@ impl AppState {
                     self.load_related(i);
                 }
             }
-        }
-        if let Some(hidden) = scan.hidden_duplicates {
-            self.apply_hidden_duplicates(hidden);
         }
     }
 

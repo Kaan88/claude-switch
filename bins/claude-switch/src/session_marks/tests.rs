@@ -7,6 +7,40 @@ use claude_switch_core::{App, Roots, marks::Marks};
 const A: &str = "11111111-0000-0000-0000-000000000000";
 const B: &str = "22222222-0000-0000-0000-000000000000";
 
+#[test]
+fn hidden_sessions_and_unreadable_hidden_indexes_preserve_marks() {
+    let scratch = crate::testing::Scratch::new("cs-hidden-marks");
+    let root = scratch.to_path_buf();
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    let mut st = AppState::new(Source::Real(roots), None, Default::default());
+    let project = root.join("projects/work");
+    let name = format!("{A}.jsonl");
+    let original = project.join(&name);
+    let missing = project.join(format!("{B}.jsonl"));
+    st.marks.rename(A, &original, "Named duplicate");
+    st.marks.pin(A, &original, true);
+    st.marks.rename(B, &missing, "Gone");
+    // Start both absence timers far enough in the past for the next prune to remove them.
+    assert!(st.marks.prune([], 1));
+
+    st.prune_marks(&Err("could not read hidden-duplicates.json".into()));
+    assert_eq!(st.marks.name(B), Some("Gone"));
+    let record = serde_json::from_value(serde_json::json!({
+        "project": project, "original": name, "hidden": format!("{name}.switch-duplicate"),
+        "bytes": 1, "sha256": vec![0; 32], "holder": B, "hidden_at_ms": 2,
+    }))
+    .unwrap();
+    st.prune_marks(&Ok(vec![claude_switch_core::duplicates::hidden::Entry {
+        record,
+        blocked: Some("Can't reach the project folder".into()),
+    }]));
+    assert_eq!(st.marks.name(A), Some("Named duplicate"));
+    assert!(st.marks.pinned(A));
+    assert_eq!(st.marks.name(B), None);
+    st.prune_marks(&Ok(Vec::new()));
+    assert_eq!(st.marks.name(A), Some("Named duplicate"), "a later absence starts a fresh timer");
+}
+
 fn open(st: &mut AppState, session: Option<String>, source: TranscriptSource, cwd: std::path::PathBuf) -> u64 {
     let pane = st.new_session_pane(source, cwd);
     let id = st.tabs.open(

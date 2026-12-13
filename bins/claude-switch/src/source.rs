@@ -103,12 +103,12 @@ impl Source {
     pub fn scan(&self, c: &Config, cache: &mut ScanCache) -> Scan {
         match self {
             Source::Real(roots) => {
-                let hidden_duplicates =
-                    Some(claude_switch_core::duplicates::hidden::list(roots, c).map_err(|e| e.to_string()));
                 // Records Claude Code left behind when its process ended: they count as not running
                 // anyway, and would otherwise collect.
                 running::remove_ended(roots, c);
                 let sessions = cache.scan(roots, c);
+                let hidden_duplicates =
+                    Some(claude_switch_core::duplicates::hidden::list(roots, c).map_err(|e| e.to_string()));
                 let projects = projects_for_scan(sessions.iter().map(|s| s.cwd.as_path()));
                 let transcript_stamps =
                     sessions.iter().filter_map(|s| Some((s.id.clone(), cache.transcript_stamp(&s.file)?))).collect();

@@ -94,7 +94,7 @@ fn a_blocked_row_is_never_ticked_and_delete_waits_for_a_tick() {
 fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
     let mut st = demo();
     let idle: Vec<&Session> = st.sessions.iter().filter(|s| st.delete_block(&s.id).is_none()).take(2).collect();
-    let stale = vec![Found {
+    let stale = vec![Scanned::demo(Found {
         id: idle[0].id.clone(),
         key: st.row_key(idle[0]),
         holder: idle[1].id.clone(),
@@ -102,7 +102,7 @@ fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
         kind: Kind::Copy,
         digest: duplicates::Digest::default(),
         holder_digest: duplicates::Digest::default(),
-    }];
+    })];
     st.duplicates_found(1, stale.clone());
     assert!(st.dialog.is_none());
 
@@ -266,6 +266,40 @@ fn hiding_runs_in_the_background_and_restore_works_from_the_hidden_list() {
     finish_jobs(&mut f.st);
     assert!(f.copy.is_file());
     assert!(hidden::list(&f.roots, &f.st.config).unwrap().is_empty());
+}
+
+#[test]
+fn holder_conflicts_use_scan_paths_even_when_window_paths_are_unreachable() {
+    let mut st = demo();
+    st.ask_duplicates();
+    let mut d = dialog(&mut st);
+    let rows = d.rows.as_mut().unwrap();
+    let (a, rest) = rows.split_first_mut().unwrap();
+    let b = &mut rest[0];
+    a.found.holder_key = RowKey { account: "alias".into(), file: "unreachable/holder-alias.jsonl".into() };
+    b.key.file = "unreachable/holder.jsonl".into();
+    a.paths.as_mut().unwrap().holder = b.paths.as_ref().unwrap().copy.clone();
+    let b = (b.key.clone(), b.title.clone());
+    let ticked = HashSet::from([a.key.clone(), b.0.clone()]);
+    assert_eq!(conflicting_holder_keys(rows, &ticked), vec![b]);
+}
+
+#[test]
+fn hide_worker_rechecks_paths_from_the_scan() {
+    let mut f = fixture("cs-dup-path-changed");
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let row = &mut d.rows.as_mut().unwrap()[0];
+    let paths = row.paths.as_mut().expect("the scan resolved both paths");
+    assert_eq!(paths.holder, f.long.canonicalize().unwrap());
+    paths.holder = f.long.with_extension("old-path");
+    let key = row.key.clone();
+    d.toggle_key(&key);
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    assert!(f.copy.is_file());
+    assert!(f.st.info.as_ref().unwrap().message().contains("path changed"));
 }
 
 /// Finding 1: a same-size edit with the old mtime restored and a holder rewritten in place (even
@@ -467,7 +501,7 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     })));
     f.st.duplicates_found(
         generation,
-        vec![
+        [
             Found {
                 id: COPY.into(),
                 key: copy_key.clone(),
@@ -486,7 +520,10 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
                 digest: long_digest,
                 holder_digest: longest_digest,
             },
-        ],
+        ]
+        .into_iter()
+        .map(|found| Scanned { paths: PhysicalPaths::resolve(&found), found })
+        .collect(),
     );
     let mut d = dialog(&mut f.st);
     d.toggle_key(&copy_key);

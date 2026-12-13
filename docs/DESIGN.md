@@ -4159,7 +4159,8 @@ Before renaming anything, Switch writes a record to
 directory, original and hidden filenames, verified byte count and ring SHA-256, holder
 session ID and hide time. The transcript stays in its own project directory as
 `<uuid>.jsonl.switch-duplicate`. Windows renames the same open file that Switch verified
-while denying write and delete sharing. The other supported systems use a no-overwrite
+while denying write and delete sharing. Open ancestor directories deny delete sharing
+to keep the checked path in place. The other supported systems use a no-overwrite
 rename. Switch hashes the renamed file and tries a no-overwrite rollback if the digest
 changed. If the original name is occupied during rollback, both names and the record remain
 available and the worker reports the path.
@@ -4170,9 +4171,14 @@ otherwise equivalent control with the hidden suffix. Both appeared when the seco
 was renamed back to `.jsonl`. **Hidden duplicates** in the same dialog
 reads only Switch's records. Select an entry and choose **Restore** to rename it back.
 Restore verifies the recorded file and requires a direct path under a configured projects
-root. An occupied original name keeps both files. Unreachable paths stay listed for a
-later scan. Startup refreshes the records on its scan worker and performs no recovery
-renames. Ordinary session-list Delete uses its existing implementation.
+root. It records the file identity before the rename and checks the destination identity
+and digest before clearing the record. A mismatch keeps the record and reports both
+paths. An occupied original name keeps both files. Unreachable paths stay listed for a
+later scan. On refresh, Switch clears interrupted-operation records under the shared lock
+when the hidden name is absent and the visible file matches the recorded digest and any
+recorded restore identity. Recorded hidden sessions count as present for mark pruning.
+When the hidden index cannot be read, Switch skips pruning for that scan.
+Ordinary session-list Delete uses its existing implementation.
 
 ## Background notices and notification area
 

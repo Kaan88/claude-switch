@@ -119,3 +119,69 @@ fn restoring_a_record_does_not_follow_a_replaced_project_directory() {
     assert!(outside.join(record.hidden).is_file());
     assert!(!outside.join(record.original).exists());
 }
+
+#[test]
+fn a_record_written_before_hide_can_be_retried() {
+    let f = Fixture::new();
+    let first = f.hide();
+    fs::rename(first.project.join(&first.hidden), &f.found.key.file).unwrap();
+    put(&f.found.key.file, "different original");
+    assert_eq!(list(&f.roots, &f.config).unwrap()[0].record, first);
+    put(&f.found.key.file, BODY);
+    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+
+    let second = f.hide();
+    fs::rename(second.project.join(&second.hidden), &f.found.key.file).unwrap();
+    let (_, modified) = super::super::file_digest(&f.found.key.file, 1000).unwrap();
+    assert!(hide(&f.roots, &f.config, &f.found, modified + super::super::QUIET_MS + 1000, || Ok(())).is_ok());
+}
+
+#[test]
+fn a_restore_interrupted_after_the_rename_is_reconciled() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let interrupted = std::panic::catch_unwind(|| {
+        let _ = restore_impl(&f.roots, &f.config, &record, |_| panic!("interrupted after rename"));
+    });
+    assert!(interrupted.is_err());
+    assert_eq!(read_records(&f.roots).unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), BODY);
+    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+    assert!(read_records(&f.roots).unwrap().is_empty());
+}
+
+#[test]
+fn restore_keeps_its_record_if_the_destination_changes() {
+    for same_bytes in [false, true] {
+        let f = Fixture::new();
+        let record = f.hide();
+        let hidden = record.project.join(&record.hidden);
+        let err = restore_impl(&f.roots, &f.config, &record, |original| {
+            if same_bytes {
+                // Preserve the checked inode/file ID while publishing a different file with the same bytes.
+                fs::rename(original, original.with_extension("moved")).unwrap();
+            }
+            put(original, if same_bytes { BODY } else { "changed bytes" });
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Could not verify Restore"), "{err}");
+        assert!(err.contains(&record.original) && err.contains(&record.hidden), "{err}");
+        assert_eq!(list(&f.roots, &f.config).unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), if same_bytes { BODY } else { "changed bytes" });
+        assert!(!hidden.exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn open_project_prevents_renaming_an_ancestor() {
+    let f = Fixture::new();
+    let project = f.found.key.file.parent().unwrap();
+    let projects = project.parent().unwrap();
+    let renamed = projects.with_file_name("moved-projects");
+    let dir = Directory::open(project).unwrap();
+    assert!(fs::rename(projects, &renamed).is_err());
+    drop(dir);
+    fs::rename(projects, renamed).unwrap();
+}

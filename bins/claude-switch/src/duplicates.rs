@@ -69,6 +69,7 @@ struct Row {
     active_ms: u64,
     holder: String,
     found: Found,
+    paths: Option<PhysicalPaths>,
     /// Why it cannot be hidden now (pinned, sleeping tab, running): shown, never ticked.
     block: Option<&'static str>,
 }
@@ -79,6 +80,7 @@ struct HideItem {
     key: RowKey,
     title: String,
     found: Found,
+    paths: Option<PhysicalPaths>,
     moved_to: Option<String>,
     /// Already refused on the window thread before spawning (live tab, running, pinned, or list
     /// moved to another account's file).
@@ -97,8 +99,34 @@ struct HideReport {
 }
 
 pub(crate) type HiddenRows = Result<Vec<hidden::Entry>, String>;
-type DuplicateScan = (u64, Job<(Vec<Found>, HiddenRows)>);
+type DuplicateScan = (u64, Job<(Vec<Scanned>, HiddenRows)>);
 const SHOW_HIDDEN: u32 = 3;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PhysicalPaths {
+    copy: PathBuf,
+    holder: PathBuf,
+}
+
+impl PhysicalPaths {
+    /// Resolve only on a worker. An unreachable transcript has no verified path.
+    fn resolve(found: &Found) -> Option<Self> {
+        Some(Self { copy: found.key.file.canonicalize().ok()?, holder: found.holder_key.file.canonicalize().ok()? })
+    }
+}
+
+#[derive(Clone)]
+struct Scanned {
+    found: Found,
+    paths: Option<PhysicalPaths>,
+}
+
+impl Scanned {
+    fn demo(found: Found) -> Self {
+        let paths = Some(PhysicalPaths { copy: found.key.file.clone(), holder: found.holder_key.file.clone() });
+        Self { found, paths }
+    }
+}
 
 pub struct DuplicatesDialog {
     show_hidden: bool,
@@ -142,26 +170,23 @@ pub(crate) fn account_of(config: &Config, file: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Canonical path when the file exists on disk, else the path itself (for comparing holder keys
-/// across symlinks/junctions).
-fn physical_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Collects every ticked row whose key (or physical path) is the holder of another ticked row in
-/// the same batch.
+/// Detect holder conflicts using the row keys and the paths resolved during the worker scan.
 fn conflicting_holder_keys(rows: &[Row], ticked: &HashSet<RowKey>) -> Vec<(RowKey, String)> {
     let mut held_keys: HashSet<&RowKey> = HashSet::new();
-    let mut held_paths: HashSet<PathBuf> = HashSet::new();
+    let mut held_paths: HashSet<&Path> = HashSet::new();
     for r in rows {
         if ticked.contains(&r.key) {
             held_keys.insert(&r.found.holder_key);
-            held_paths.insert(physical_path(&r.found.holder_key.file));
+            if let Some(paths) = &r.paths {
+                held_paths.insert(paths.holder.as_path());
+            }
         }
     }
     rows.iter()
         .filter(|r| {
-            ticked.contains(&r.key) && (held_keys.contains(&r.key) || held_paths.contains(&physical_path(&r.key.file)))
+            ticked.contains(&r.key)
+                && (held_keys.contains(&r.key)
+                    || r.paths.as_ref().is_some_and(|paths| held_paths.contains(paths.copy.as_path())))
         })
         .map(|r| (r.key.clone(), r.title.clone()))
         .collect()
@@ -205,11 +230,13 @@ impl AppState {
     }
 
     /// Why a duplicates row cannot be ticked: running/open/pinned, or report-only (`HandedOver`).
-    fn row_block(&self, id: &str, kind: Kind) -> Option<&'static str> {
+    fn row_block(&self, id: &str, kind: Kind, paths: Option<&PhysicalPaths>) -> Option<&'static str> {
         if let Some(block) = self.delete_block(id) {
             Some(block)
         } else if !kind.hideable() {
             Some("Report only \u{2014} summary only")
+        } else if paths.is_none() {
+            Some("Could not verify both transcript paths. Scan again.")
         } else {
             None
         }
@@ -226,7 +253,10 @@ impl AppState {
         let ambiguous = self.ambiguous_ids.clone();
         let blocks: Vec<(RowKey, Option<&'static str>)> = match &self.dialog {
             Some(Dialog::Duplicates(d)) => match &d.rows {
-                Some(rows) => rows.iter().map(|r| (r.key.clone(), self.row_block(&r.id, r.found.kind))).collect(),
+                Some(rows) => rows
+                    .iter()
+                    .map(|r| (r.key.clone(), self.row_block(&r.id, r.found.kind, r.paths.as_ref())))
+                    .collect(),
                 None => return,
             },
             _ => return,
@@ -277,7 +307,7 @@ impl AppState {
         })));
         let Source::Real(roots) = &self.source else {
             self.apply_hidden_duplicates(Ok(Vec::new()));
-            let found = demo_found(self);
+            let found = demo_found(self).into_iter().map(Scanned::demo).collect();
             return self.duplicates_found(generation, found);
         };
         let roots = roots.clone();
@@ -300,7 +330,12 @@ impl AppState {
             let mut ambiguous = known_ambiguous;
             ambiguous.extend(disk_ambiguous);
             (
-                duplicates::scan_cancel(&entries, &running, &ambiguous, now, || cancel.cancelled()).unwrap_or_default(),
+                duplicates::scan_cancel(&entries, &running, &ambiguous, now, || cancel.cancelled())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take_while(|_| !cancel.cancelled())
+                    .map(|found| Scanned { paths: PhysicalPaths::resolve(&found), found })
+                    .collect(),
                 hidden,
             )
         }) {
@@ -313,7 +348,7 @@ impl AppState {
     }
 
     /// Applies a scan result only when it belongs to the currently open dialog's generation.
-    pub fn duplicates_found(&mut self, generation: u64, found: Vec<Found>) {
+    fn duplicates_found(&mut self, generation: u64, found: Vec<Scanned>) {
         let Some(Dialog::Duplicates(d)) = &self.dialog else { return };
         if d.generation != generation || d.rows.is_some() {
             return;
@@ -321,7 +356,7 @@ impl AppState {
         let live = self.live_running_ids();
         let mut rows: Vec<Row> = found
             .into_iter()
-            .filter_map(|f| {
+            .filter_map(|Scanned { found: f, paths }| {
                 let low = f.id.to_ascii_lowercase();
                 if live.contains(&low) || self.ambiguous_ids.contains(&low) {
                     return None;
@@ -330,7 +365,7 @@ impl AppState {
                 // account's file that shares the same session id.
                 let s = self.session_by_key(&f.key).filter(|s| s.id == f.id)?;
                 let holder = self.session_by_key(&f.holder_key).filter(|h| h.id == f.holder)?;
-                let block = self.row_block(&s.id, f.kind);
+                let block = self.row_block(&s.id, f.kind, paths.as_ref());
                 Some(Row {
                     key: f.key.clone(),
                     id: s.id.clone(),
@@ -339,6 +374,7 @@ impl AppState {
                     active_ms: s.last_active_ms,
                     holder: self.title_of(holder).to_owned(),
                     found: f,
+                    paths,
                     block,
                 })
             })
@@ -392,7 +428,15 @@ impl AppState {
                     self.delete_block(&row.id).map(block_text)
                 };
                 let moved_to = self.marks.handed_over_to(&row.id).filter(|to| self.marks.pinned(to)).map(str::to_owned);
-                HideItem { id: row.id, key: row.key, title: row.title, found: row.found, moved_to, preflight_kept }
+                HideItem {
+                    id: row.id,
+                    key: row.key,
+                    title: row.title,
+                    found: row.found,
+                    paths: row.paths,
+                    moved_to,
+                    preflight_kept,
+                }
             })
             .collect();
         let config = self.config.clone();
@@ -526,7 +570,7 @@ impl AppState {
 }
 
 /// Same unsaved-pin wording as `delete.rs`, kept private to duplicates cleanup.
-const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another window was writing it), so as saved it is still pinned. Switch saves it again; delete the original by hand after that.";
+const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another window was writing it), so as saved it is still pinned. Retry Hide once Switch has saved the pin.";
 
 fn saved_pin_check(roots: &Roots, id: &str, moved_to: Option<&str>) -> Result<(), String> {
     let saved = claude_switch_core::marks::Marks::load(roots).map_err(|e| e.to_string())?;
@@ -555,7 +599,12 @@ fn run_hide_batch(roots: Roots, config: Config, items: Vec<HideItem>) -> HideRep
     for item in &items {
         if item.preflight_kept.is_none() && item.found.kind.hideable() {
             held_keys.insert(item.found.holder_key.clone());
-            held_paths.insert(physical_path(&item.found.holder_key.file));
+            if let Some(paths) = &item.paths {
+                held_paths.insert(paths.holder.clone());
+            }
+            if let Ok(holder) = item.found.holder_key.file.canonicalize() {
+                held_paths.insert(holder);
+            }
         }
     }
     let mut outcomes = Vec::with_capacity(items.len());
@@ -568,13 +617,6 @@ fn run_hide_batch(roots: Roots, config: Config, items: Vec<HideItem>) -> HideRep
             outcomes.push(HideOutcome::Kept { title: item.title, why: duplicates::Kept::ReportOnly.text().into() });
             continue;
         }
-        if held_keys.contains(&item.key) || held_paths.contains(&physical_path(&item.key.file)) {
-            outcomes.push(HideOutcome::Kept {
-                title: item.title,
-                why: "it is the holder for another session in this batch. Hide the copy first, then scan again.".into(),
-            });
-            continue;
-        }
         let also = || {
             saved_pin_check(&roots, &item.id, item.moved_to.as_deref())?;
             let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_transcript_ids(&config);
@@ -583,6 +625,14 @@ fn run_hide_batch(roots: Roots, config: Config, items: Vec<HideItem>) -> HideRep
             }
             if ambiguous.contains(&item.id.to_ascii_lowercase()) {
                 return Err("another account holds a transcript with the same session id. Kept.".into());
+            }
+            let paths = PhysicalPaths::resolve(&item.found)
+                .filter(|paths| Some(paths) == item.paths.as_ref())
+                .ok_or("a transcript path changed or could not be verified. Scan again.")?;
+            if held_keys.contains(&item.key) || held_paths.contains(&paths.copy) {
+                return Err(
+                    "it is the holder for a session in this batch. Hide the copy first, then scan again.".into()
+                );
             }
             Ok(())
         };

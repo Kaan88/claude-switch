@@ -302,10 +302,22 @@ impl AppState {
         true
     }
 
-    pub fn prune_marks(&mut self) {
-        if !self.source.is_demo()
-            && !self.marks_read_only
-            && self.marks.prune(self.sessions.iter().map(|s| (s.id.as_str(), s.file.as_path())), crate::list::now_ms())
+    pub fn prune_marks(&mut self, hidden: &crate::duplicates::HiddenRows) {
+        if self.source.is_demo() || self.marks_read_only {
+            return;
+        }
+        let Ok(hidden) = hidden else { return };
+        let hidden_paths: Vec<_> = hidden
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.record.session_id()?;
+                (!self.by_id.contains_key(id)).then(|| (id, entry.record.project.join(&entry.record.original)))
+            })
+            .collect();
+        let present = self.sessions.iter().map(|s| (s.id.as_str(), s.file.as_path()));
+        if self
+            .marks
+            .prune(present.chain(hidden_paths.iter().map(|(id, file)| (*id, file.as_path()))), crate::list::now_ms())
         {
             self.save_marks_soon();
         }

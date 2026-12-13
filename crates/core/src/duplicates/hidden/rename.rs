@@ -23,12 +23,15 @@ impl Directory {
         {
             use std::os::windows::fs::OpenOptionsExt as _;
             use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
             };
             let mut parents = Vec::new();
             for parent in path.ancestors().collect::<Vec<_>>().into_iter().rev().filter(|p| p.is_absolute()) {
                 let file = File::options()
-                    .access_mode(0)
+                    // A metadata-only open does not enforce delete sharing. Hold each ancestor
+                    // open for directory reads so it cannot be renamed while resolving child paths.
+                    .access_mode(FILE_LIST_DIRECTORY)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(parent)?;
@@ -79,10 +82,7 @@ impl Directory {
     pub fn rename(&self, file: &File, from: &str, to: &str) -> io::Result<()> {
         use std::ffi::CString;
         use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::MetadataExt as _;
-        let current = self.open_file(from)?.metadata()?;
-        let checked = file.metadata()?;
-        if (current.dev(), current.ino()) != (checked.dev(), checked.ino()) {
+        if identity(&self.open_file(from)?)? != identity(file)? {
             return Err(io::Error::other("The transcript name now refers to another file"));
         }
         let fd = self.handle.as_raw_fd();
@@ -125,6 +125,25 @@ impl Directory {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is live and info is writable for the duration of the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 
 #[cfg(unix)]

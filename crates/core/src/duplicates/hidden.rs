@@ -23,6 +23,9 @@ pub struct Record {
     pub sha256: [u8; 32],
     pub holder: String,
     pub hidden_at_ms: u64,
+    /// A started restore must also match the file that was opened before the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restoring_file: Option<(u64, u64)>,
 }
 
 impl Record {
@@ -31,10 +34,14 @@ impl Record {
     }
 
     fn valid(&self) -> bool {
-        self.original.strip_suffix(".jsonl").is_some_and(|id| launch::validate_session_id(id).is_ok())
+        self.session_id().is_some()
             && self.hidden == format!("{}{SUFFIX}", self.original)
             && self.bytes > 0
             && self.bytes <= super::MAX_TRANSCRIPT
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.original.strip_suffix(".jsonl").filter(|id| launch::validate_session_id(id).is_ok())
     }
 }
 
@@ -104,8 +111,35 @@ fn vacant(dir: &Directory, name: &str) -> Result<(), Refusal> {
     }
 }
 
+fn matches_record(file: &fs::File, record: &Record) -> bool {
+    record.restoring_file.is_none_or(|expected| rename::identity(file).is_ok_and(|actual| actual == expected))
+        && digest_open_file(file, record.bytes).is_some_and(|(digest, _)| digest == record.digest())
+}
+
+// Call while holding the history lock. Only a missing hidden name and the exact visible
+// transcript prove a record was left behind before Hide or after Restore.
+fn stale_record(dir: &Directory, record: &Record) -> bool {
+    matches!(dir.open_file(&record.hidden), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        && dir.open_file(&record.original).is_ok_and(|file| matches_record(&file, record))
+}
+
 pub fn list(roots: &Roots, config: &Config) -> Result<Vec<Entry>, Refusal> {
-    let mut entries: Vec<_> = read_records(roots)?
+    if read_records(roots)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records = {
+        let _lock = crate::lock_app_file(&launch::history_file(roots))?;
+        let mut records = read_records(roots)?;
+        let count = records.len();
+        records.retain(|record| {
+            !record.valid() || !project_dir(config, &record.project).is_ok_and(|dir| stale_record(&dir, record))
+        });
+        if records.len() != count {
+            save(roots, &records)?;
+        }
+        records
+    };
+    let mut entries: Vec<_> = records
         .into_iter()
         .map(|record| {
             let blocked = (|| {
@@ -162,11 +196,16 @@ fn hide_impl(
             sha256: found.digest.sha256,
             holder: found.holder.clone(),
             hidden_at_ms: now_ms,
+            restoring_file: None,
         };
         vacant(&dir, &record.hidden)?;
         let mut records = read_records(roots)?;
-        if records.iter().any(|r| r.project == record.project && r.hidden == record.hidden) {
-            return Err(refused("This transcript already has a hidden duplicate record"));
+        if let Some(i) = records.iter().position(|r| r.project == record.project && r.hidden == record.hidden) {
+            if !records[i].valid() || !stale_record(&dir, &records[i]) {
+                return Err(refused("This transcript already has a hidden duplicate record"));
+            }
+            records.remove(i);
+            save(roots, &records)?;
         }
         let holder = &found.holder_key.file;
         let holder_dir = project_dir(config, holder.parent().ok_or_else(|| refused("Missing holder project folder"))?)?;
@@ -211,6 +250,15 @@ fn hide_impl(
 }
 
 pub fn restore(roots: &Roots, config: &Config, record: &Record) -> Result<(), Refusal> {
+    restore_impl(roots, config, record, |_| {})
+}
+
+fn restore_impl(
+    roots: &Roots,
+    config: &Config,
+    record: &Record,
+    after_rename: impl FnOnce(&Path),
+) -> Result<(), Refusal> {
     let _lock = crate::lock_app_file(&launch::history_file(roots))?;
     let mut records = read_records(roots)?;
     let Some(index) = records.iter().position(|saved| saved == record).filter(|_| record.valid()) else {
@@ -219,13 +267,29 @@ pub fn restore(roots: &Roots, config: &Config, record: &Record) -> Result<(), Re
     let dir = project_dir(config, &record.project)?;
     vacant(&dir, &record.original)?;
     let file = dir.open_file(&record.hidden).map_err(refused)?;
-    if digest_open_file(&file, record.bytes).map(|(digest, _)| digest) != Some(record.digest()) {
+    if !matches_record(&file, record) {
         return Err(refused(format!(
             "The hidden transcript at {} changed. It was kept.",
             dir.path.join(&record.hidden).display()
         )));
     }
+    records[index].restoring_file = Some(rename::identity(&file).map_err(refused)?);
+    // Persist the expected identity so a subsequent refresh cannot clear the record if a
+    // replacement with the same bytes was moved or if Switch stops before verifying the result.
+    save(roots, &records)?;
     dir.rename(&file, &record.hidden, &record.original).map_err(refused)?;
+    #[cfg(windows)]
+    drop(file); // The exclusive rename handle must close before opening the destination by name.
+    let original = dir.path.join(&record.original);
+    after_rename(&original);
+    let restored = dir.open_file(&record.original);
+    if !restored.as_ref().is_ok_and(|file| matches_record(file, &records[index])) {
+        return Err(refused(format!(
+            "Could not verify Restore at {}. The recovery record was kept. Check that path and {}.",
+            original.display(),
+            dir.path.join(&record.hidden).display(),
+        )));
+    }
     records.remove(index);
     save(roots, &records)
         .map_err(|e| refused(format!("The transcript was restored, but its record could not be cleared ({e})")))
