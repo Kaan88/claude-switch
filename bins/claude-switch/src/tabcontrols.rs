@@ -272,23 +272,39 @@ mod tests {
     }
 
     #[test]
-    fn shell_failures_arriving_together_all_reach_one_error_bar() {
-        use crate::shell_open::Failure;
+    fn shell_failures_accumulate_in_their_own_bar_and_never_replace_another() {
+        use crate::shell_open::{Failure, Queue};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        let failure = |title, detail: &str| Failure { title, detail: detail.into() };
         assert!(!app.show_shell_failures(vec![]), "nothing to show leaves the window alone");
         assert!(app.info.is_none());
-        let failure = |title, detail: &str| Failure { title, detail: detail.into() };
-        // Two failures that arrived before one wake: the wake handler drains both and redraws.
-        assert!(app.show_shell_failures(vec![
-            failure("Could not open the folder", "code 5"),
-            failure("Could not open the ChatGPT app", "code 31")
-        ]));
+        // Another bar is up (with its action): the failure waits and does not replace it.
+        app.warn("Something else", "keep me".into());
+        assert!(!app.show_shell_failures(vec![failure("Could not open the folder", "code 5")]));
+        assert!(format!("{:?}", app.info).contains("keep me"));
+        // It comes up when that bar is closed, and grows as more arrive, until it is closed.
+        app.shell_notice_closed();
+        app.info = None;
+        assert!(app.show_shell_notice());
+        assert!(app.show_shell_failures(vec![failure("Could not open the ChatGPT app", "code 31")]));
         let shown = format!("{:?}", app.info.as_ref().expect("an error bar"));
         assert!(shown.contains("code 5") && shown.contains("code 31"), "{shown}");
-        // A failure queued while the window is idle is drained by `Msg::Woke` (it is in that
-        // handler's `changed` chain), so it is shown without another event.
-        crate::shell_open::global().report("Could not open the folder", "code 2".into());
-        assert!(app.shell_open_failures(), "an idle window gets the failure and redraws");
+        app.shell_notice_closed();
+        app.info = None;
+        assert!(!app.show_shell_notice(), "closed for good");
+
+        // An isolated queue: a report wakes the window, and the wake's drain shows it.
+        let woke = std::sync::Arc::new(AtomicUsize::new(0));
+        let queue = std::sync::Arc::new(Queue::default());
+        let counter = woke.clone();
+        queue.set_wake(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        app.shell_queue = queue.clone();
+        queue.report("Could not open the folder", "code 2".into());
+        assert_eq!(woke.load(Ordering::SeqCst), 1, "a report wakes the window");
+        assert!(app.shell_open_failures(), "the wake's drain redraws");
         assert!(format!("{:?}", app.info).contains("code 2"));
     }
 

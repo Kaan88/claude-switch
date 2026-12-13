@@ -25,6 +25,15 @@ pub enum Outcome {
     Pending,
 }
 
+/// What goes with a call: words after its failure, and what to do once it succeeded.
+#[derive(Default)]
+pub struct Opts {
+    /// Said after the shell's own words when the call fails.
+    pub hint: Option<String>,
+    /// Run on the worker thread after the call succeeded (and never after a failure).
+    pub on_ok: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// A shell call that failed, to be shown to the user.
 pub struct Failure {
     pub title: &'static str,
@@ -53,48 +62,61 @@ impl Queue {
         title: &'static str,
         verb: &'static str,
         target: OsString,
-        hint: Option<String>,
+        opts: Opts,
     ) -> io::Result<Outcome> {
-        {
-            let mut busy = lock(&self.in_flight);
-            if busy.contains(&target) {
-                return Ok(Outcome::Pending);
-            }
-            if busy.len() >= MAX_IN_FLIGHT {
-                return Err(io::Error::other(
-                    "Explorer is not answering, so Windows cannot open this now. Restarting Explorer or Switch clears it",
-                ));
-            }
-            busy.push(target.clone());
+        // The reservation is held through the spawn and its rollback, so no other submit sees a
+        // target that never got a thread. It is let go before any shell call.
+        let mut busy = lock(&self.in_flight);
+        if busy.contains(&target) {
+            return Ok(Outcome::Pending);
         }
+        if busy.len() >= MAX_IN_FLIGHT {
+            return Err(io::Error::other(
+                "All the slots for opening things are taken: Explorer is not answering. Restarting Switch clears them; restarting Explorer may help",
+            ));
+        }
+        busy.push(target.clone());
         let queue = Arc::clone(self);
+        let Opts { hint, on_ok } = opts;
         let spawned = std::thread::Builder::new().name("shell-open".into()).spawn({
             let target = target.clone();
             move || {
                 let result = call(verb, &target);
                 lock(&queue.in_flight).retain(|t| t != &target);
-                if let Err(e) = result {
-                    let detail = match &hint {
-                        Some(h) => format!("{e}. {h}"),
-                        None => e.to_string(),
-                    };
-                    lock(&queue.failed).push(Failure { title, detail });
+                match result {
+                    Ok(()) => {
+                        if let Some(done) = on_ok {
+                            done();
+                        }
+                    }
+                    Err(e) => {
+                        let detail = match &hint {
+                            Some(h) => format!("{e}. {h}"),
+                            None => e.to_string(),
+                        };
+                        lock(&queue.failed).push(Failure { title, detail });
+                    }
                 }
-                if let Some(wake) = queue.wake.get() {
-                    wake();
-                }
+                queue.wake();
             }
         });
         if let Err(e) = spawned {
-            lock(&self.in_flight).retain(|t| t != &target);
+            busy.retain(|t| t != &target);
             return Err(e);
         }
         Ok(Outcome::Queued)
     }
 
+    fn wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
     /// A failure found before any call was queued, shown with the others.
     pub fn report(&self, title: &'static str, detail: String) {
         lock(&self.failed).push(Failure { title, detail });
+        self.wake();
     }
 
     pub fn take_failures(&self) -> Vec<Failure> {
@@ -114,8 +136,8 @@ pub fn global() -> &'static Arc<Queue> {
 
 /// Queues the real shell call on the app's queue.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn open(title: &'static str, verb: &'static str, target: OsString, hint: Option<String>) -> io::Result<Outcome> {
-    global().submit(shell_execute, title, verb, target, hint)
+pub fn open(title: &'static str, verb: &'static str, target: OsString, opts: Opts) -> io::Result<Outcome> {
+    global().submit(shell_execute, title, verb, target, opts)
 }
 
 #[cfg(windows)]
@@ -124,7 +146,7 @@ fn shell_execute(verb: &'static str, target: &OsString) -> io::Result<()> {
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     let path: Vec<u16> = target.encode_wide().chain([0]).collect();
     let verb: Vec<u16> = verb.encode_utf16().chain([0]).collect();
     // SAFETY: Microsoft asks for an apartment-threaded COM thread before ShellExecute; this thread
@@ -137,9 +159,11 @@ fn shell_execute(verb: &'static str, target: &OsString) -> io::Result<()> {
     // SAFETY: the struct is plain data; zero is a valid empty value for every field.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    // NOASYNC: this thread ends right after the call and runs no message loop, so the shell must
-    // finish the work before returning.
-    info.fMask = SEE_MASK_NOASYNC;
+    // NOASYNC: this thread ends right after the call and runs no message loop, so the shell is
+    // asked to finish before returning (this does not cover every handler: a `codex:` link is
+    // handed to the app and its completion is not waited for). NO_UI: Switch reports errors
+    // itself and this call has no owner window for the shell's own box.
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     info.lpVerb = verb.as_ptr();
     info.lpFile = path.as_ptr();
     info.nShow = windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -197,18 +221,22 @@ mod tests {
     fn a_blocked_shell_never_blocks_the_caller_and_piles_up_no_more_than_the_cap() {
         let q = Arc::new(Queue::default());
         let start = Instant::now();
-        assert_eq!(q.submit(blocked, "t", "open", "a".into(), None).unwrap(), Outcome::Queued);
-        assert_eq!(q.submit(blocked, "t", "open", "a".into(), None).unwrap(), Outcome::Pending, "not started again");
+        assert_eq!(q.submit(blocked, "t", "open", "a".into(), Opts::default()).unwrap(), Outcome::Queued);
+        assert_eq!(
+            q.submit(blocked, "t", "open", "a".into(), Opts::default()).unwrap(),
+            Outcome::Pending,
+            "not started again"
+        );
         for n in 1..MAX_IN_FLIGHT {
-            q.submit(blocked, "t", "open", format!("b{n}").into(), None).unwrap();
+            q.submit(blocked, "t", "open", format!("b{n}").into(), Opts::default()).unwrap();
         }
-        assert!(q.submit(blocked, "t", "open", "extra".into(), None).is_err(), "over the cap");
+        assert!(q.submit(blocked, "t", "open", "extra".into(), Opts::default()).is_err(), "over the cap");
         assert!(start.elapsed() < Duration::from_secs(2), "returned without waiting for the shell");
         assert!(wait_for(|| CALLS.load(Ordering::SeqCst) == MAX_IN_FLIGHT));
         assert_eq!(CALLS.load(Ordering::SeqCst), MAX_IN_FLIGHT, "the repeated target ran once");
         RELEASE.store(true, Ordering::SeqCst);
         assert!(wait_for(|| lock(&q.in_flight).is_empty()));
-        q.submit(blocked, "t", "open", "extra".into(), None).unwrap();
+        q.submit(blocked, "t", "open", "extra".into(), Opts::default()).unwrap();
     }
 
     #[test]
@@ -217,7 +245,14 @@ mod tests {
         let woke = Arc::new(AtomicBool::new(false));
         let w = woke.clone();
         q.set_wake(move || w.store(true, Ordering::SeqCst));
-        q.submit(refused, "Could not open the folder", "explore", "C:\\x\\".into(), Some("Try again.".into())).unwrap();
+        q.submit(
+            refused,
+            "Could not open the folder",
+            "explore",
+            "C:\\x\\".into(),
+            Opts { hint: Some("Try again.".into()), on_ok: None },
+        )
+        .unwrap();
         assert!(wait_for(|| woke.load(Ordering::SeqCst)));
         let failures = q.take_failures();
         assert_eq!(failures.len(), 1);
@@ -225,5 +260,22 @@ mod tests {
         assert_eq!(failures[0].detail, "the shell refused it (code 2). Try again.");
         assert!(q.take_failures().is_empty());
         assert!(lock(&q.in_flight).is_empty(), "the target is free again");
+    }
+
+    #[test]
+    fn on_ok_runs_only_after_a_success() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let q = Arc::new(Queue::default());
+        let flag = ran.clone();
+        let ok = |_: &'static str, _: &OsString| Ok(());
+        let opts = Opts { hint: None, on_ok: Some(Box::new(move || flag.store(true, Ordering::SeqCst))) };
+        q.submit(ok, "t", "open", "ok".into(), opts).unwrap();
+        assert!(wait_for(|| ran.load(Ordering::SeqCst)), "ran after the success");
+        let flag = ran.clone();
+        ran.store(false, Ordering::SeqCst);
+        let opts = Opts { hint: None, on_ok: Some(Box::new(move || flag.store(true, Ordering::SeqCst))) };
+        q.submit(refused, "t", "open", "no".into(), opts).unwrap();
+        assert!(wait_for(|| !q.take_failures().is_empty()));
+        assert!(!ran.load(Ordering::SeqCst), "never after a refusal");
     }
 }

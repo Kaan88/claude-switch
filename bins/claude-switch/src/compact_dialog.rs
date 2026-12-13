@@ -922,10 +922,30 @@ impl Compact {
     }
 
     /// "In Codex CLI" / "In ChatGPT app": like In OpenCode, the original is never deleted here.
-    fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<(), String> {
+    /// True when marking the handover opened is left to the shell's answer (ChatGPT's link is
+    /// opened off the window thread: only a success marks it, a failure leaves it offered).
+    fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<bool, String> {
         let saved = self.keep_for_elsewhere(st)?;
+        let mut deferred = false;
         if chatgpt {
-            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
+            let on_ok: Option<Box<dyn FnOnce() + Send>> = match &st.source {
+                Source::Real(roots) => {
+                    let (roots, kept, arrived) = (roots.clone(), saved.clone(), self.arrived.clone());
+                    Some(Box::new(move || {
+                        compact::mark_opened(&roots, &kept);
+                        if let Some(arrived) = arrived.filter(|a| a != &kept) {
+                            let _ = compact::discard_unopened(&roots, &arrived);
+                        }
+                    }))
+                }
+                Source::Demo => None,
+            };
+            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved, on_ok)?;
+            // The closure owns the arrival copy now.
+            deferred = !st.source.is_demo();
+            if deferred {
+                self.arrived = None;
+            }
             st.toast(crate::codex_open::chatgpt_toast(whole).into(), Instant::now());
         } else {
             st.continue_in_codex(&self.session, &self.preview.text, &saved)?;
@@ -933,7 +953,7 @@ impl Compact {
         if self.delete_original {
             st.toast(ELSEWHERE_KEEPS.into(), Instant::now());
         }
-        Ok(())
+        Ok(deferred)
     }
 
     /// The new session name takes the mouse only where a click would focus it.
@@ -993,9 +1013,11 @@ impl Compact {
                     && (if id == CODEX { self.offers.codex } else { self.offers.chatgpt }) =>
             {
                 match self.open_elsewhere(st, id == CHATGPT) {
-                    Ok(()) => {
+                    Ok(deferred) => {
                         self.acted = true;
-                        self.opened(st);
+                        if !deferred {
+                            self.opened(st);
+                        }
                         return false;
                     }
                     Err(e) => self.error(e),

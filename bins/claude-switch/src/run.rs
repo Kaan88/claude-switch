@@ -347,7 +347,7 @@ pub fn open_folder(folder: &Path) -> io::Result<()> {
         // Queued: the shell can wait on Explorer for ever, so never on the window thread. A
         // failure of the shell itself comes back through `shell_open::Queue::take_failures`.
         let (verb, target) = folder_shell_call(folder);
-        crate::shell_open::open("Could not open the folder", verb, target, None).map(|_| ())
+        crate::shell_open::open("Could not open the folder", verb, target, Default::default()).map(|_| ())
     }
     #[cfg(not(windows))]
     {
