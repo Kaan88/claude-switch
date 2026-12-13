@@ -34,7 +34,9 @@ const MOVED_ROWS: usize = 24;
 const REWIND_TITLE: &str = "Rewind";
 const REWIND_LIST: &str = "Restore the code and/or conversation to the point before…";
 const REWIND_LIST_FOOTER: &str = "Enter to continue · Esc to cancel";
-/// The same footer from Claude Code 2.1.340 on, with the arrows' hint first.
+/// The same footer from Claude Code 2.1.340 on, with the arrows' hint first; 2.1.341 writes the
+/// hints in lower case ("↑/↓ to navigate · enter to continue · esc to cancel"), so both are
+/// compared in lower case.
 const REWIND_LIST_ARROWS: &str = "↑/↓ to navigate · ";
 const REWIND_CURRENT: &str = "(current)";
 const REWIND_ACTIONS: &str = "Restore to the point before you sent this message:";
@@ -625,11 +627,78 @@ pub(in crate::view::chat) struct EffortPanel {
     pub session_key: bool,
 }
 
+/// The `/effort` panel's title, on a row of its own.
+const EFFORT_TITLE: &str = "Effort";
+/// How its footer's hints begin and end, lower case: "←/→ to adjust · s to use this session only ·
+/// Enter to save · Esc to cancel" (2.1.333 to 2.1.340; no `s` once Ultracode is toggled in it), in
+/// lower case from 2.1.341 on.
+const EFFORT_FOOTER_FIRST: &str = "←/→ to adjust";
+const EFFORT_FOOTER_LAST: &str = "esc to cancel";
+
+/// A row is the `/effort` panel's footer: `·`-separated hints starting with `"←/→ to adjust"` and
+/// ending with `"esc to cancel"` (in either case).
+fn effort_footer(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let hints: Vec<&str> = lower.split('·').map(str::trim).collect();
+    hints.len() >= 2
+        && hints.len() <= FOOTER_HINTS
+        && hints.first() == Some(&EFFORT_FOOTER_FIRST)
+        && hints.last() == Some(&EFFORT_FOOTER_LAST)
+        && hints.iter().all(|hint| footer_hint(hint))
+}
+
+/// The `/effort` panel's footer ending at the screen's last non-empty row `last`, also when a
+/// narrow terminal wraps it onto up to three contiguous rows: its first row and joined text.
+fn effort_footer_at(lines: &[String], last: usize) -> Option<(usize, String)> {
+    const MAX_ROWS: usize = 3;
+    for n in 1..=MAX_ROWS.min(last + 1) {
+        let start = last + 1 - n;
+        if lines[start].is_empty() || rule(&lines[start]) {
+            break;
+        }
+        if n > 1 && start > 0 && !lines[start - 1].is_empty() && !rule(&lines[start - 1]) {
+            continue;
+        }
+        let joined = collapse(&lines[start..=last].join(" "));
+        if effort_footer(&joined) {
+            return Some((start, joined));
+        }
+    }
+    None
+}
+
+/// Where the `/effort` panel sits on `screen`, when its own frame is clearly on screen: a visible
+/// full-width solid rule directly above its title `"Effort"`, the first row of its footer (at the
+/// bottom of the screen, beginning with `"←/→ to adjust"` and ending with `"Esc to cancel"`), and
+/// that footer's joined text. `None` while the input box or a permission prompt shows, or when any
+/// of those pieces is missing.
+fn effort_frame(screen: &Screen) -> Option<(usize, usize, String)> {
+    if input_box(screen).is_some() || crate::attention::screen_permission_prompt(screen) || permission_like(screen) {
+        return None;
+    }
+    let rows: Vec<(bool, String)> = (0..screen.rows()).map(|r| clean(&screen.row_text(r))).collect();
+    let lines: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
+    let last = (0..screen.rows()).rposition(|r| !screen.row_text(r).trim().is_empty())?;
+    let (footer, footer_text) = effort_footer_at(&lines, last)?;
+    if rows[footer..=last].iter().any(|(marked, _)| *marked) {
+        return None;
+    }
+    let top_rule = |r: usize| {
+        let text = screen.row_text(r);
+        let text = text.trim_end();
+        text.chars().count() >= screen.cols() && solid_rule(text)
+    };
+    let rule_row = (0..footer).rev().find(|&r| top_rule(r))?;
+    let title = rule_row + 1;
+    (title < footer && !rows[title].0 && lines[title] == EFFORT_TITLE).then_some((title, footer, footer_text))
+}
+
 pub(in crate::view::chat) fn effort_panel(screen: &Screen) -> Option<EffortPanel> {
     use crate::view::chat::commands::EFFORT;
+    let (title, footer, footer_text) = effort_frame(screen)?;
     let rows: Vec<String> = (0..screen.rows()).map(|r| screen.row_text(r)).collect();
-    let (levels_row, centres) = rows.iter().enumerate().rev().find_map(|(r, text)| {
-        let chars: Vec<char> = text.chars().collect();
+    let (levels_row, centres) = (title + 1..footer).rev().find_map(|r| {
+        let chars: Vec<char> = rows[r].chars().collect();
         let mut words = Vec::new();
         let mut col = 0;
         while col < chars.len() {
@@ -647,24 +716,21 @@ pub(in crate::view::chat) fn effort_panel(screen: &Screen) -> Option<EffortPanel
         (levels == EFFORT)
             .then(|| (r, words.iter().take(EFFORT.len()).map(|(_, a, b)| (a + b) as f32 / 2.0).collect::<Vec<_>>()))
     })?;
-    let marker = rows[levels_row.checked_sub(1)?].chars().position(|c| c == '▲')? as f32;
+    let slider = levels_row.checked_sub(1).filter(|&r| r > title)?;
+    let marker = rows[slider].chars().position(|c| c == '▲')? as f32;
     let at = (0..centres.len()).min_by(|&a, &b| (centres[a] - marker).abs().total_cmp(&(centres[b] - marker).abs()))?;
-    let footer = rows[levels_row..].iter().find(|row| row.contains("to adjust"))?;
-    Some(EffortPanel { at, session_key: footer.contains("s to use this session only") })
+    Some(EffortPanel { at, session_key: footer_text.to_lowercase().contains("s to use this session only") })
 }
 
-/// Something on the screen with the `/effort` panel's title or footer, read or not: a panel Chat
-/// opened and may close with Esc (a footer "←/→ to adjust · … · Esc to cancel", or a menu or
-/// panel titled "Effort" over it).
+/// Something on the screen with the `/effort` panel's own shape, read or not: a panel Chat opened
+/// and may close with Esc. Only the panel counts, by what no other screen draws together: no live
+/// input box or permission prompt, a visible full-width solid rule directly above its title
+/// `"Effort"`, and, as the last non-empty row on the screen, a footer beginning with
+/// `"←/→ to adjust"` and ending with `"Esc to cancel"`. Shared words alone are not enough: a
+/// permission prompt shows the command or file it asks for, which can hold those words above the
+/// prompt's own footer, and a `/model` panel has `"←/→ to adjust"` on a row of its own.
 pub(in crate::view::chat) fn effort_panel_shown(screen: &Screen) -> bool {
-    if effort_panel(screen).is_some() {
-        return true;
-    }
-    let footer = (0..screen.rows()).any(|r| {
-        let row = screen.row_text(r);
-        row.contains("to adjust") && row.contains("Esc to cancel")
-    });
-    footer || panel(screen).is_some_and(|p| p.title == "Effort" || p.rows.first().is_some_and(|row| row == "Effort"))
+    effort_frame(screen).is_some()
 }
 
 /// The effort indicator at the end of a row under the input: whether it names Ultracode.
@@ -1184,12 +1250,16 @@ const BLOCKED_PENDING_TO: &str = "Esc to ";
 
 /// The row under the marked calls, in the words up to 2.1.336 whichever words it shows in: "Esc
 /// will approve 1 blocked call". 2.1.340's "Esc to approve 1 blocked call" is told from the footer's
-/// "Esc to approve 1 blocked" by the word after "blocked".
+/// "Esc to approve 1 blocked" by the word after "blocked". The key's name in either case (2.1.341
+/// writes its hints in lower case).
 fn blocked_pending(text: &str) -> Option<String> {
-    if text.starts_with(BLOCKED_PENDING) {
-        return Some(text.to_owned());
+    let after = |prefix: &str| {
+        text.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(prefix)).map(|_| &text[prefix.len()..])
+    };
+    if let Some(rest) = after(BLOCKED_PENDING) {
+        return Some(format!("{BLOCKED_PENDING}{rest}"));
     }
-    let rest = text.strip_prefix(BLOCKED_PENDING_TO)?;
+    let rest = after(BLOCKED_PENDING_TO)?;
     (rest.contains(" blocked call")).then(|| format!("{BLOCKED_PENDING}{rest}"))
 }
 
@@ -2021,17 +2091,20 @@ fn titled(screen: &Screen, title: &str, next: &str) -> Option<usize> {
 
 pub(super) fn rewind_list(screen: &Screen) -> Option<RewindList> {
     let start = titled(screen, REWIND_TITLE, REWIND_LIST)?;
-    // Blank rows part the entries; they carry nothing.
-    let rows: Vec<(bool, String)> =
-        (start..screen.rows()).map(|r| clean(&screen.row_text(r))).filter(|(_, text)| !text.is_empty()).collect();
-    let footer = rows
-        .iter()
-        .position(|(_, text)| text.strip_prefix(REWIND_LIST_ARROWS).unwrap_or(text) == REWIND_LIST_FOOTER)?;
-    // Nothing under the footer.
-    if footer + 1 != rows.len() {
+    // Match the footer only on the last non-empty line of the screen: a prompt in the list can
+    // itself read "enter to continue · esc to cancel", which must not hide the real footer.
+    let last = (start..screen.rows()).rev().find(|&r| !screen.row_text(r).trim().is_empty())?;
+    let (footer_marked, footer_text) = clean(&screen.row_text(last));
+    let footer_lower = footer_text.to_lowercase();
+    if footer_marked
+        || footer_lower.strip_prefix(REWIND_LIST_ARROWS).unwrap_or(&footer_lower) != REWIND_LIST_FOOTER.to_lowercase()
+    {
         return None;
     }
-    let (current, rest) = rows[..footer].split_last()?;
+    // Blank rows part the entries; they carry nothing.
+    let rows: Vec<(bool, String)> =
+        (start..last).map(|r| clean(&screen.row_text(r))).filter(|(_, text)| !text.is_empty()).collect();
+    let (current, rest) = rows.split_last()?;
     if current.1 != REWIND_CURRENT || rest.len() % 2 != 0 {
         return None;
     }
@@ -2403,6 +2476,17 @@ pub(in crate::view::chat) mod recorded;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_row_under_marked_calls_is_read_with_the_key_in_either_case() {
+        let will = Some("Esc will approve 1 blocked call".to_owned());
+        assert_eq!(super::blocked_pending("Esc will approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("Esc to approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("esc will approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("esc to approve 1 blocked call"), will);
+        assert_eq!(super::blocked_pending("esc to approve 1 blocked"), None, "the footer's words");
+        assert_eq!(super::blocked_pending("Escape"), None);
+    }
+
+    #[test]
     fn the_dialogs_footer_is_read_in_each_of_its_three_forms_and_nothing_else_is() {
         let read = |text: &str| super::footer_words(text);
         let footer = |keys: bool, esc: &str| Some((keys, esc.to_owned()));
@@ -2417,6 +2501,9 @@ mod tests {
             ("↓ to navigate · ←/→ to switch · Esc to approve 1 blocked", footer(false, "approve 1 blocked")),
             ("←/→ to switch · / to search · Enter to select · Esc to close", footer(false, "close")),
             ("Enter to approve · Esc to close", footer(false, "close")),
+            // In lower case, as Claude Code 2.1.341 writes its hints.
+            ("↑/↓ to navigate · r to retry · enter to approve · esc to close", footer(true, "close")),
+            ("r to retry · enter to approve · esc to approve 4 blocked", footer(true, "approve 4 blocked")),
             // A moment after one Ctrl+C.
             ("Press Ctrl-C again to close", footer(false, "")),
             ("Press ctrl+x ctrl+c again to close", footer(false, "")),

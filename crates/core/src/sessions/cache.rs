@@ -3,7 +3,7 @@
 use super::{CHUNK, Lines, TitleFrom, prompts, read_inner, scan_cached, str_field, transcript_id};
 use crate::{Config, Roots, Session};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,12 @@ impl Stamp {
         let ms = if self.modified & 1 == 0 { (self.modified >> 1) / 1_000_000 } else { 0 };
         ms as u64
     }
+
+    /// Reads the handle stamp for `file`: its filesystem identity, size and precise modification
+    /// time.
+    pub(crate) fn of_file(file: &File) -> Option<Self> {
+        Self::read(file)
+    }
 }
 
 /// The second sample must come from the same handle, not whatever now lives at its path.
@@ -112,6 +118,9 @@ pub struct ScanCache {
     /// a permission error): sessions may be missing from it that exist. Not set for a folder
     /// that is simply not there.
     partial: bool,
+    /// Lowercase session ids that existed at more than one distinct physical path before
+    /// deduplication (e.g. separate unlinked accounts holding files with the same id).
+    ambiguous_ids: HashSet<String>,
     #[cfg(test)]
     body_reads: usize,
 }
@@ -132,6 +141,15 @@ impl ScanCache {
 
     pub(super) fn mark_partial(&mut self) {
         self.partial = true;
+    }
+
+    /// Lowercase session ids seen at more than one distinct physical path in the last scan.
+    pub fn ambiguous_ids(&self) -> &HashSet<String> {
+        &self.ambiguous_ids
+    }
+
+    pub(super) fn set_ambiguous_ids(&mut self, ids: HashSet<String>) {
+        self.ambiguous_ids = ids;
     }
 
     pub fn transcript_stamp(&self, path: &Path) -> Option<Stamp> {

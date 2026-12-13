@@ -577,6 +577,8 @@ impl AppState {
             "OpenCode is still being checked."
         } else if self.mcp_servers.changing() {
             "An MCP server is still being changed."
+        } else if self.duplicates.changing() {
+            "A duplicate hide or restore is still running."
         } else if self.workers.cancel_pending() {
             "A worker is still being stopped."
         } else if let Some(why) = self.handover_restart_blocker() {

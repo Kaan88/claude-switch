@@ -170,6 +170,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(WELCOME, "app.welcome", "Welcome…"),
     Command::new(ARCHIVE_OLD, "session.archive_old", "Archive older sessions…"),
     Command::new(crate::import_dialog::COMMAND, "session.import", crate::import_dialog::LABEL),
+    Command::new(crate::duplicates::COMMAND, "session.clean_duplicates", crate::duplicates::LABEL),
 ];
 
 /// One file, however it is reached: a further account's transcripts are read through its
@@ -221,6 +222,7 @@ impl AppState {
         match id {
             NEW_SESSION => self.ask_new_session(),
             crate::import_dialog::COMMAND => self.ask_import(),
+            crate::duplicates::COMMAND => self.ask_duplicates(),
             crate::compact_dialog::COMMAND => {
                 if let Some(tab) = self.tabs.shown() {
                     self.ask_tab_compact(tab.id, None);

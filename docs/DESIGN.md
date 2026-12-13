@@ -4180,6 +4180,105 @@ original's delete is refused because the file still says it is pinned; the notic
 move is not saved yet and to delete the original by hand afterwards, not "Unpin it first"
 (which the window, showing it unpinned, would contradict).
 
+## Clean up duplicates
+
+Copies of a session still collect: Open a copy, forks and `--fork-session`, and account copies
+from before `account_copy.rs`. **Clean up duplicates…** (the session list's archive menu and the
+palette, command id 251) lists them first and deletes only what the user ticks. Anything
+unverifiable is kept.
+
+The scan (`claude_switch_core::duplicates`) reads each listed session's transcript within a 64 MiB
+limit (anything larger, unreadable, or modified while being read is skipped and kept), so it runs
+off the window's thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is
+tagged with a generation number, so closing or reopening the dialog drops any older scan's result.
+Every non-blank line must parse as a JSON object; only an explicit allow-list of non-displayed
+bookkeeping records (`progress`, `summary`, `ai-title`, `cost-state`,
+`file-history-snapshot`, `turn_duration` and non-enqueue `queue-operation`s) may be ignored. Every
+conversation-carrying or user-visible record (`user`, `assistant`, `attachment`, `away_summary`,
+`local_command`, `stop_hook_summary`, `informational`, `compact_boundary`, `microcompact_boundary`,
+`task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, `agent-setting`, and
+`queue-operation` enqueues) is compared as a whole JSON record. The comparison ignores the
+copy's `sessionId` and `timestamp`, compares recorded `cwd` paths without filesystem access
+or case folding. On Windows the verbatim prefix and terminal dots or spaces in a
+component remain significant. It translates parent, tool-result
+and rewind links through the matched record UUIDs. Unknown types, duplicate UUIDs, and links
+whose targets cannot be proven keep the candidate. Each transcript's whole-file SHA-256 digest
+is recorded during the scan.
+
+Two kinds are listed:
+
+- **All in** (a copy): session A is in the same project as B, begins with the same record, is strictly shorter
+  than B, and its records appear in B in the same order (a subsequence, counting repeats). Two
+  sessions of equal length are never copies of each other. The holder named is the longest such
+  session, which is never listed itself. Two sessions that went on separately from one handover
+  note each hold turns the other lacks, so neither is a copy.
+- **Handed over (report-only):** the opening human message of session N (ignoring leading internal
+  records such as `isMeta` or `/clear`, while counting image-only, document-only and queued human
+  attachment openers so a later pasted note can never take the slot) is a handover note — either a
+  `## Source session` section whose `ID:` line names session O, or Switch's file-based opening
+  (`Read the handover file at "…"` for a saved handover in `claude-switch/handover` named after O)
+  — every conversation turn of O carries a usable timestamp, and O has no turn timestamped after
+  that message. Because N holds only a summary, these rows are listed with a "Report only" reason
+  and are report-only unless O also passes the full content-coverage check (in
+  which case it is listed as **All in**).
+
+A running session, a session open in a live tab (sleeping tabs stay listed but disabled), a
+session whose id exists at more than one distinct physical path across accounts (tracked before
+deduplicating in the session index and re-checked across all accounts, marking any metadata error
+as partial and counting transcript-file links only for ambiguity), a candidate whose sibling
+`<id>/` folder holds any file not present byte-identical at
+the same relative path in the holder's folder, an oversized transcript, and a transcript changed
+in the last 15 minutes are never listed. If any account's `projects` folder or project entry fails
+metadata or cannot be read, the scan keeps everything. Rows are keyed by owning account and
+transcript path, not by list index; copies come first and no row is ticked by default. Open
+dialogs update live when running state or tabs change. A row that is pinned, in a sleeping tab or
+report-only is shown with that reason and cannot be ticked. A session that is the holder for
+another ticked row cannot be hidden in the same batch: pressing **Hide** unticks any
+conflicting holder with an inline notice and hides nothing until reviewed again (the worker also
+refuses such a holder as defense in depth).
+
+**Hide** runs on a worker under the launch lock. It rechecks pins, running state, account
+identity, the holder's scanned prefix, the candidate's whole-file SHA-256 and the sibling
+folder's content coverage. Holder growth requires a newline at the scanned boundary.
+Switch leaves the session's folder, marks and summaries in place.
+
+Before renaming anything, Switch writes a record to
+`<appdata>/claude-switch/hidden-duplicates.json`. Each record stores the canonical project
+directory, original and hidden filenames, verified byte count and ring SHA-256, file identity,
+holder session ID and hide time. The transcript stays in its own project directory as
+`<uuid>.jsonl.switch-duplicate`. Windows renames the same open file that Switch verified
+while denying write and delete sharing. Open ancestor directories deny delete sharing
+to keep the checked path in place. The other supported systems use a no-overwrite
+rename. Switch checks the identity of the file at the hidden path before hashing it.
+If that identity still matches but the digest changed, Windows tries a no-overwrite
+rollback through the open handle. On Linux and macOS Switch keeps the hidden file and
+its record and reports both paths. Windows also preserves the names and record when
+the identity cannot be verified or a rollback fails, and reports both paths.
+
+Switch indexes only files ending in `.jsonl`. An isolated Claude Code 2.1.340
+`claude --resume` picker check showed the ordinary `.jsonl` control and excluded the
+otherwise equivalent control with the hidden suffix. Both appeared when the second control
+was renamed back to `.jsonl`. **Hidden duplicates** in the same dialog
+reads only Switch's records. Select an entry and choose **Restore** to rename it back.
+Restore verifies the recorded file and requires a direct path under a configured projects
+root. It requires the identity recorded at Hide and checks the restored file's identity
+and digest before clearing the record. The identity is the volume serial and full 128-bit
+file ID on Windows, or the device and inode on Unix. Restore leaves the file and record
+in place if the saved identity is missing or cannot be verified before the move. A mismatch
+after the move keeps the record and reports both paths. An occupied original name keeps
+both files. Unreachable paths stay listed for a later scan.
+
+Refresh reads the index without taking a lock. An interrupted operation with the hidden name
+absent and a file at the original name stays listed. Switch checks it with a read-only
+handle that allows concurrent reads, writes and renames on Windows. A size or
+modification-time change during the read leaves the row unverified. Switch calls it the
+visible transcript only after verifying both identity and digest. Choose **Forget this record** to remove
+that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
+and Forget also share an operation lock, so Forget cannot remove a record while its file
+is being moved. Recorded hidden sessions count as present for mark pruning.
+When the hidden index cannot be read, Switch skips pruning for that scan.
+Ordinary session-list Delete uses its existing implementation.
+
 ## Background notices and notification area
 
 An embedded Claude tab can ask for attention when it is not the focused window's selected
@@ -4853,7 +4952,10 @@ source in its header, and at the first prompt the transcript holds neither call.
 prompt Claude Code leaves its hidden cursor on the first call's output row, fifteen rows above the
 prompt's footer (`perm_two_after`), so a prompt is known by its place and not by the cursor: its
 "Esc to cancel" footer is the last text on the screen, which prompt text left in the conversation
-never is (the input box and its status rows are under it). So the transcript
+never is (the input box and its status rows are under it). From Claude Code 2.1.341 on the footer's
+hints are in lower case ("tab to amend · esc to cancel"), and a prompt the account could hand to
+auto mode has a choice more above No ("Yes, and switch to auto mode · auto mode handles these
+prompts for you"); hints are compared in either case (`attention::prompt_footer`). So the transcript
 cannot say what such a prompt is for, and the card is built from the screen alone
 (`question/prompt.rs`): every row from the prompt's own top rule down to its question (what is asked
 for and by whom, the tip, the description, the command or the file's content between its dashed
@@ -5096,7 +5198,7 @@ The first Esc only at an idle, quiet, empty prompt with no turn, pending call or
 a direct slash command); it shows nothing, so the second follows 150 ms later only while the screen
 still shows that same prompt. The list ("Rewind", "Restore the code and/or conversation to the point
 before…", each prompt over a row naming its code changes, "(current)", "Enter to continue · Esc to
-cancel") must open on "(current)"; then one Up at a time, each only once the highlight moved one
+cancel", in lower case from Claude Code 2.1.341 on) must open on "(current)"; then one Up at a time, each only once the highlight moved one
 entry up (or the list scrolled by one), until the highlighted row reads the chosen prompt: its first
 line, whole, or cut with "…" (a prompt of several lines always is). A later prompt the same row could
 read stops it before Enter. Enter must lead to the prompt's choices, under "Restore to the point
@@ -5181,7 +5283,9 @@ was recorded by `recorder compat` (script `queued`): the text pasted after it fo
 a space. That script now waits for two different pictures' markers in order, then the caption;
 the two-picture version still needs a live recording.
 
-The fixtures prove the readers against the version they were recorded from. For each new Claude
+The fixtures prove the readers against the version they were recorded from; offline fixture checks
+alone never raise the checked Claude Code version (`claude-code-ok.txt`), which needs a passing
+live `cli-compat` run against the real CLI. For each new Claude
 Code version `recorder compat` records these states again from the installed CLI and the readers
 are asked what each screen is (`screens/compat.rs`, the expectations in
 `tools/screen-recorder/expect`): by hand with `tools/cli-compat.ps1`, and daily in
@@ -5563,7 +5667,9 @@ level as …"), which the chip then shows. A panel that does not open
 (8 s), a marker that does not move (3 s a press, at most 8), a footer without `s` (Ultracode
 toggled in the panel: Enter would then apply, never pressed) or no reply (3 s) ends it with Esc,
 nothing applied, and the box says why. A screen Chat cannot read as the panel is closed with Esc
-only when it shows the panel's title or footer ("Chat could not read Claude Code's effort panel,
+only when it shows the panel's full frame — a visible full-width rule directly above "Effort" and
+a footer at the bottom of the screen from "←/→ to adjust" to "Esc to cancel", with no input box or
+permission prompt ("Chat could not read Claude Code's effort panel,
 so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
 terminal, press Esc there"). An Esc the screen refuses is said as such ("Chat could not close
 Claude Code's effort panel. Press Esc in the terminal"). When the window takes no writes, the Esc waits for it rather than
