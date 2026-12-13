@@ -200,7 +200,7 @@ fn a_paste_echo_can_contain_an_indented_prompt_mark() {
     f.pass(QUIET);
     let text = "terminal example:\n❯ echo hi";
     f.send(text);
-    assert_eq!(f.writes(), paste(&text.replace('\n', "\r")));
+    assert_eq!(f.writes(), paste(text));
     f.show(&format!("cursor 2 11\n{RULE}\n❯ terminal example:\n  ❯ echo hi\n{RULE}"));
     f.pass(SECOND / 10);
     assert_eq!(f.writes(), [b"\r".to_vec()]);
@@ -239,7 +239,7 @@ fn a_changed_space_inside_a_paste_does_not_confirm_it() {
     f.show(PLAIN_IDLE);
     f.pass(QUIET);
     f.send("file name\nsecond");
-    assert_eq!(f.writes(), paste("file name\rsecond"));
+    assert_eq!(f.writes(), paste("file name\nsecond"));
     f.show(&format!("cursor 2 8\n{RULE}\n❯ filename\n  second\n{RULE}"));
     f.pass(SECOND / 10);
     assert!(f.writes().is_empty(), "the first row lost a space inside a word pair");

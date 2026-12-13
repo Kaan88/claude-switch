@@ -223,7 +223,7 @@ const PASTE_CARD_W: f32 = 270.0;
 fn piece_len(piece: &editor::Piece<'_>) -> usize {
     match piece {
         editor::Piece::Text(text) => text.len(),
-        editor::Piece::Card(_) => 3,
+        editor::Piece::Card(_) => super::pasted::SLOT.len(),
     }
 }
 const SHOW_IN_FIELD: &str = "Show in text field ›";
@@ -678,8 +678,8 @@ impl Draw<'_> {
             }
             // The row's text, and a card's mark as its pill where it stands. A display hyphen
             // joins the last text of the row; a row that ends in a card gets one after it.
-            let hyphen = editor::hyphen(&ed.text, row);
-            let mut pieces = editor::pieces(span, ed.mark_width());
+            let hyphen = editor::hyphen(&ed.text, row, &ed.pastes);
+            let mut pieces = editor::pieces(span, row.start, &ed.pastes, ed.mark_width());
             let joined = hyphen && matches!(pieces.last(), Some(editor::Piece::Text(text)) if !text.is_empty());
             let joined = if joined { pieces.pop() } else { None };
             let mut at = row.start;

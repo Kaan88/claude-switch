@@ -31,6 +31,35 @@ use crate::source::{Scan, Source};
 use crate::tabs::Tabs;
 use crate::winfile::WindowFile;
 
+/// Coalesces updates and retries starting from a fresh snapshot after contention.
+fn paste_writer(
+    file: PathBuf,
+    records: Arc<Mutex<claude_switch_core::pastes::Records>>,
+) -> std::sync::mpsc::SyncSender<()> {
+    use std::sync::mpsc;
+    let (writer, requests) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while requests.recv().is_ok() {
+            loop {
+                let snapshot = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                if snapshot.save(&file).is_ok() {
+                    break;
+                }
+                // Back off even during a burst of new records. The next snapshot includes them.
+                std::thread::sleep(Duration::from_millis(250));
+                match requests.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = snapshot.save(&file);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    writer
+}
+
 /// A worker woke the loop: the jobs are looked at (`Woke`), or a terminal's program wrote or
 /// ended (`Term`).
 pub enum Msg {
@@ -269,7 +298,7 @@ pub struct AppState {
     /// Which parts of the messages Switch sent from the message box were long pastes
     /// (`claude_switch_core::pastes`), shared with every conversation view; `sent-pastes.json`.
     pub sent_pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
-    sent_pastes_file: Option<PathBuf>,
+    sent_pastes_writer: Option<std::sync::mpsc::SyncSender<()>>,
     /// When the shown details conversation and the Workers tab are read again.
     pub feed_poll: Option<Instant>,
     /// The workers bridge's jobs (the Workers tab).
@@ -393,7 +422,8 @@ impl AppState {
             }
             Source::Demo => (Default::default(), None),
         };
-        let sent_pastes = std::sync::Arc::new(std::sync::Mutex::new(sent_pastes));
+        let sent_pastes = Arc::new(Mutex::new(sent_pastes));
+        let sent_pastes_writer = sent_pastes_file.map(|file| paste_writer(file, Arc::clone(&sent_pastes)));
         let mut s = AppState {
             source,
             config_baseline: config.clone(),
@@ -458,7 +488,7 @@ impl AppState {
             splitter,
             details_reader: None,
             sent_pastes,
-            sent_pastes_file,
+            sent_pastes_writer,
             feed_poll: None,
             workers: Default::default(),
             helper_probes: Vec::new(),
@@ -827,12 +857,9 @@ impl AppState {
                 records.record(session, offset, &ranges, now);
             }
         }
-        if let Some(file) = self.sent_pastes_file.clone() {
-            let records = std::sync::Arc::clone(&self.sent_pastes);
-            std::thread::spawn(move || {
-                let records = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = records.save(&file);
-            });
+        if let Some(writer) = &self.sent_pastes_writer {
+            // A full channel already has a save scheduled for the latest records.
+            let _ = writer.try_send(());
         }
         true
     }

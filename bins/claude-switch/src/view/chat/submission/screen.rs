@@ -644,6 +644,19 @@ pub(super) fn shows_picture_input(screen: &Screen, ids: &[u32], caption: &str, a
 }
 
 fn shows_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
+    // Compare the visible rendering separately from the bytes written to the terminal.
+    let rendered;
+    let expected = if expected.contains('\r') {
+        rendered = expected.replace("\r\n", "\n").replace('\r', "\n");
+        rendered.as_str()
+    } else {
+        expected
+    };
+    shows_rendered_text(shown, expected, allow_paste_marker)
+        || expected.contains('\t') && shows_rendered_text(shown, &expected.replace('\t', " "), allow_paste_marker)
+}
+
+fn shows_rendered_text(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
     if expected.contains(PASTES_APART) {
         return shows_parts(shown, expected, allow_paste_marker);
     }
@@ -674,31 +687,29 @@ fn shows_parts(shown: &str, expected: &str, allow_paste_marker: bool) -> bool {
             Some((part, may_be_marker))
         })
         .collect();
-    let mut failed = std::collections::HashSet::new();
-    parts_shown(shown, &parts, &mut failed)
-}
-
-fn parts_shown(shown: &str, parts: &[(&str, bool)], failed: &mut std::collections::HashSet<(usize, usize)>) -> bool {
-    let Some(&(part, may_be_marker)) = parts.first() else {
-        return shown.trim().is_empty();
-    };
-    let key = (shown.len(), parts.len());
-    if failed.contains(&key) {
-        return false;
+    // Both a marker and verbatim text may match the same segment. Try each reachable
+    // (segment, offset) once, without using the stack for the number of segments.
+    let mut pending = vec![(0, shown)];
+    let mut visited = std::collections::HashSet::new();
+    while let Some((index, tail)) = pending.pop() {
+        let Some(&(part, may_be_marker)) = parts.get(index) else {
+            if tail.trim().is_empty() {
+                return true;
+            }
+            continue;
+        };
+        if !visited.insert((index, tail.len())) {
+            continue;
+        }
+        if !part.trim().is_empty()
+            && let Some(rest) = consume_text(tail, part)
+        {
+            pending.push((index + 1, rest));
+        }
+        if may_be_marker && let Some(rest) = consume_paste_marker(tail.trim_start()) {
+            pending.push((index + 1, rest));
+        }
     }
-    let rest = &parts[1..];
-    if may_be_marker
-        && let Some(tail) = consume_paste_marker(shown.trim_start())
-        && parts_shown(tail, rest, failed)
-    {
-        return true;
-    }
-    if let Some(tail) = consume_text(shown, part)
-        && parts_shown(tail, rest, failed)
-    {
-        return true;
-    }
-    failed.insert(key);
     false
 }
 
@@ -794,4 +805,22 @@ pub(in crate::view::chat) fn claude_wrapped_input(cols: usize, text: &str) -> Ve
     let last = rows.last().unwrap().chars().count();
     out.push_str(&format!("\x1b[{};{}H", rows.len() + 1, last + 1));
     out.into_bytes()
+}
+
+#[test]
+fn a_whitespace_only_card_requires_its_marker() {
+    let spaces = " ".repeat(801);
+    let expected = format!("caption{PASTES_APART}{spaces}{PASTES_APART}");
+    assert!(!shows_text("caption", &expected, true));
+    assert!(!shows_text("caption ", &expected, true));
+    assert!(shows_text("caption[Pasted text #1]", &expected, true));
+    assert!(!shows_text("caption[Pasted text #1]", &expected, false));
+}
+
+#[test]
+fn many_segments_match_without_recursive_stack_frames() {
+    let expected = format!("x{PASTES_APART}card{PASTES_APART}").repeat(20_000);
+    let shown = "x[Pasted text #1]".repeat(20_000);
+    assert!(shows_text(&shown, &expected, true));
+    assert!(!shows_text(&shown[..shown.len() - 1], &expected, true));
 }

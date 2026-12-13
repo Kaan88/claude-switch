@@ -46,6 +46,7 @@ fn queue(f: &mut Live, text: &str, shown: &str) {
 fn handed_in(f: &mut Live, offset: u64, text: &str) {
     let kind = ItemKind::Prompt {
         text: text.into(),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
@@ -142,6 +143,7 @@ fn a_message_claude_code_sends_as_the_next_prompt_goes_too() {
     queue(&mut f, TYPED_WHILE_BUSY, PLAIN_WORKING_TYPED);
     let kind = ItemKind::Prompt {
         text: TYPED_WHILE_BUSY.into(),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
@@ -338,6 +340,7 @@ fn prompts(texts: &[(u64, &str)]) -> Model {
     for (offset, text) in texts {
         let kind = ItemKind::Prompt {
             text: (*text).into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,
@@ -390,6 +393,7 @@ fn pairing_looks_on_from_where_it_stopped_and_finds_a_prompt_recorded_later() {
     assert_eq!(chat.entered_at(A, generation, 180), None, "other words");
     let kind = ItemKind::Prompt {
         text: "continue".into(),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,

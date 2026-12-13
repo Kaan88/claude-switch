@@ -48,6 +48,7 @@ fn prompt(f: &mut Live, offset: u64, text: &str) {
         offset,
         ItemKind::Prompt {
             text: text.into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,

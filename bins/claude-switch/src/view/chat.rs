@@ -404,6 +404,8 @@ pub struct Chat {
     pub(super) agent_box: bool,
     /// Messages sent with cards whose transcript record is not read yet (`pasted.rs`).
     pastes_pending: Vec<pasted::SentPastes>,
+    paste_send_id: u64,
+    paste_terminal_offset: Option<(u64, u64)>,
     /// Their records, paired with the transcript's prompts: the offset and the pasted ranges,
     /// for the caller to keep (`claude_switch_core::pastes::Records`).
     pastes_paired: Vec<(u64, Vec<std::ops::Range<usize>>)>,
@@ -1055,6 +1057,7 @@ impl Chat {
         // Messages entered into the old session's turns: their offsets are another file's.
         self.forget_entered();
         self.pastes_pending.clear();
+        self.paste_terminal_offset = None;
         self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;

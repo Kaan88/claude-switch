@@ -1831,6 +1831,7 @@ impl Fixture {
             let id = ItemId { offset: 10 * (i as u64 + 1), block: 0 };
             let kind = ItemKind::Prompt {
                 text: (*text).into(),
+                uuid: None,
                 pastes: Vec::new(),
                 pictures: vec![],
                 synthetic: false,
@@ -1945,8 +1946,14 @@ fn a_message_sent_while_a_turn_ran_is_in_the_rewind_list_as_any_prompt() {
     let ids = f.prompts(&[ALPHA, BRAVO, CHARLIE]);
     // Charlie went in while bravo's turn ran: Claude Code's rewind list shows it all the same
     // (recorded from 2.1.332, `recorder compat`'s `queued` script).
-    let kind =
-        ItemKind::Prompt { text: CHARLIE.into(), pastes: Vec::new(), pictures: vec![], synthetic: false, queued: true };
+    let kind = ItemKind::Prompt {
+        text: CHARLIE.into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: vec![],
+        synthetic: false,
+        queued: true,
+    };
     f.tab().pane.as_mut().unwrap().model.items.insert(ids[2], Item { kind, timestamp: None });
     f.show(REWIND_IDLE, now);
     let now = now + QUIET;
@@ -2617,11 +2624,13 @@ fn a_long_paste_to_the_shown_agent_goes_as_text() {
     f.writes();
     // A card pasted while the main session showed stays in the draft: it goes to the agent as
     // its text, where it stood.
-    let long = "Reply with the word kilo\nwhen you are done\nand say\nhow many lines\nthis is.";
+    let prefix = "\r\nReply with the word kilo";
+    let paste = "\r\nwhen you are done\r\nand\tsay\r\nhow many lines\r\nthis is.\r\n";
+    let long = format!("{prefix}{paste}");
     f.chat().agent_box = false;
-    f.chat().editor.set("Reply with the word kilo".into());
-    f.chat().editor.move_to("Reply with the word kilo".len(), false);
-    f.chat().paste_from(false, || Some("\nwhen you are done\nand say\nhow many lines\nthis is.".into()), |_| Ok(None));
+    f.chat().editor.set(prefix.into());
+    f.chat().editor.move_to(prefix.len(), false);
+    f.chat().paste_from(false, || Some(paste.into()), |_| Ok(None));
     assert!(f.chat().pasted());
     AppState::chat_send(f.tab(), now, false);
     assert_eq!(f.writes(), [down(1)], "↓ gives the list the keys: nothing is refused as an attachment");
@@ -2635,7 +2644,7 @@ fn a_long_paste_to_the_shown_agent_goes_as_text() {
     f.writes();
     f.show(AGENT_MESSAGE_VIEWING, now);
     advance(f.tab(), now, true);
-    assert_eq!(f.writes(), [format!("\x1b[200~{}\x1b[201~", long.replace('\n', "\r")).into_bytes()]);
+    assert_eq!(f.writes(), [format!("\x1b[200~{long}\x1b[201~").into_bytes()]);
     assert_eq!(f.chat().draft_text(), long);
 }
 

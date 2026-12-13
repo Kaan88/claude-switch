@@ -112,6 +112,7 @@ fn prompt(f: &mut Live, offset: u64, text: &str) {
         offset,
         ItemKind::Prompt {
             text: text.into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,
@@ -384,6 +385,7 @@ fn nothing_is_paired_while_a_subagents_conversation_is_open() {
         200,
         ItemKind::Prompt {
             text: "continue".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,
@@ -718,6 +720,7 @@ fn only_the_turns_last_text_speaks_and_an_older_wordings_reminder_is_not_the_use
         160,
         ItemKind::Prompt {
             text: goal::nudge("Make the tests pass"),
+            uuid: None,
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,
@@ -2144,7 +2147,7 @@ fn review_notice_precedes_file_arguments_and_is_spent_only_on_enter() {
     f.send("read this");
     let writes = f.writes();
     let paste = String::from_utf8_lossy(&writes[0]);
-    assert!(paste.starts_with(&format!("\x1b[200~{}\r\r", goal::OVER_NOTICE)), "{paste:?}");
+    assert!(paste.starts_with(&format!("\x1b[200~{}\n\n", goal::OVER_NOTICE)), "{paste:?}");
     assert_eq!(f.tab().goal_over, goal::Over::Pending(OLD.into()));
     f.show(crate::view::chat::question::screens::recorded::PLAIN_PASTED_MARKER);
     f.pass(SECOND / 10);
@@ -2596,6 +2599,7 @@ fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of
     f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(100);
     let queued = ItemKind::Prompt {
         text: goal::nudge(GOAL),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
@@ -2615,6 +2619,7 @@ fn a_reminder_claude_code_took_as_a_queued_message_is_sent_again_once_instead_of
     f.tab().pane.as_mut().unwrap().model.chat.delivery = Some(300);
     let queued = ItemKind::Prompt {
         text: goal::nudge(GOAL),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
@@ -3637,7 +3642,14 @@ fn a_tab_sleeps_only_after_its_time_with_nothing_that_ending_it_would_lose() {
         record(
             &mut f,
             950,
-            ItemKind::Prompt { text, pastes: Vec::new(), pictures: Vec::new(), synthetic: false, queued: false },
+            ItemKind::Prompt {
+                text,
+                uuid: None,
+                pastes: Vec::new(),
+                pictures: Vec::new(),
+                synthetic: false,
+                queued: false,
+            },
         );
         let now = f.now;
         assert_eq!(f.app.sleep_hold(id, now), Some("a model, effort or folder was set in this session"), "{command}");

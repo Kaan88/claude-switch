@@ -167,7 +167,9 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   as cards". Checked: unit tests (threshold, cursor/selection replacement, byte-exact terminal and
   JSON sends, exact undo of Show in text field, subagent send, sent-paste record & display, wrapped
   markers and wrong counts, zero-copy viewer & Find), Claude Code 2.1.346 in a terminal by hand
-  (markers, transcript tags, `inline_pastes`), offscreen shots (`chat_shots`, state `pasted`). Not
+  (markers, transcript tags, `inline_pastes`), offscreen shots (`chat_shots`, state `pasted`). PR #45
+  rework added regressions for private-use text, CRLF and tabs, completion and shell refusal,
+  whitespace cards, duplicate and cancelled sends, indented pastes, and persistence limits and retry. Not
   seen: the running app on Windows or macOS against a real Claude Code, and a rewind's text for a
   message with cards.
 

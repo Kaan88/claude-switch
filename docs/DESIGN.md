@@ -5144,10 +5144,10 @@ picture. The context menu shows both keys beside Paste and Paste as plain text.
 **Long pastes as cards** (owner, 2026-12-13, as ChatGPT does). A paste Claude Code would show as
 its own marker (`[Pasted text #n +m lines]`: more than 800 UTF-16 units or more than two line
 breaks, 2.1.346 measured; `view/chat/pasted.rs`) goes in at the caret, replacing any selected text,
-as a single private-use mark character drawn as a compact "Pasted text" pill inside the box and as
-a card sharing the attachment strip above the text. The paste is kept verbatim as the box keeps text
-(line breaks as `\n`, tabs kept, no other control characters, nothing trimmed — leading and trailing
-blank lines stay). The card caches its first non-blank line, line count and label once on creation
+as a compact "Pasted text" pill inside the box and as a card in the attachment strip. Card positions
+are stored alongside the editor buffer and its undo snapshots. A display slot provides one caret step.
+The paste keeps its original bytes, including CRLF, tabs, private-use characters and surrounding
+blank lines. The card caches its first non-blank line, line count and label once on creation
 and stores its text in an `Arc<str>`, so redraws, opening in the viewer and Copy never recount or
 copy large pastes. **Show in text field ›** replaces the mark in place with the exact pasted text as
 one undo step that Ctrl+Z reverses exactly (bringing the card back in place), and × removes the mark
@@ -5165,7 +5165,9 @@ typed text to a marker, while also accepting a paste shown verbatim). A JSON tab
 composed text and names each card's exact text in `inline_pastes`.
 When Switch sends a message with paste cards it pairs it with the prompt written to the transcript
 (`crates/core/src/pastes.rs`, `sent-pastes.json` beside `config.json`, storing only session IDs,
-prompt offsets and byte-range pairs — no text, bounded to 500 sessions and 200 prompts each). Chat,
+prompt offsets and byte-range pairs). JSON sends pair by UUID, and terminal sends reserve prompt
+offsets in send order. The record holds up to 500 sessions and 200 prompts each, within 8 MiB after
+merging under the file lock. A worker saves snapshots and retries pending writes. Chat,
 the Session view and the Sessions details reader decide sent-message cards strictly from that
 record, never by guessing from `<pasted_content>` tags: a paste-only message shows as a card, the
 same paste renders identically with or without a caption, typed multi-line messages stay plain text,

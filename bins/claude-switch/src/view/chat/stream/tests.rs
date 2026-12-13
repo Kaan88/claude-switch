@@ -175,8 +175,8 @@ fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
     let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
-    chat.editor.insert("Look at this:");
-    chat.paste_card("\nl1\nl2\tx\nl3\nl4\n\n".into());
+    chat.editor.insert("Look\tat \u{e000}this:");
+    chat.paste_card("\r\nl1\r\nl2\tx\r\nl3\r\nl4\r\n\r\n".into());
     AppState::chat_send(tab(&mut app), Instant::now(), false);
     drain(&mut app);
     let sent: Vec<_> = fake
@@ -190,8 +190,8 @@ fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
     // The message is the draft as it stands: the paste exactly as it was pasted (its tab, its
     // blank lines), where its mark stands; Claude Code wraps it in its tags there
     // (`inline_pastes`, 2.1.346).
-    let paste = "\nl1\nl2\tx\nl3\nl4\n\n";
-    assert_eq!(sent, [(format!("Look at this:{paste}"), vec![paste.to_owned()])]);
+    let paste = "\r\nl1\r\nl2\tx\r\nl3\r\nl4\r\n\r\n";
+    assert_eq!(sent, [(format!("Look\tat \u{e000}this:{paste}"), vec![paste.to_owned()])]);
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert!(chat.chips.is_empty() && !chat.pasted(), "sent: the box is empty");
 
@@ -202,7 +202,7 @@ fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
     chat.editor.move_to("before ".len(), false);
     chat.editor.move_to("before OLD".len(), true);
     let mid = "\n\np1\np2\np3\np4\n\n";
-    assert!(chat.paste_card(mid.into()));
+    chat.paste_card(mid.into());
     let term_text = chat.draft_text();
     assert_eq!(term_text, format!("before {mid} after"));
     AppState::chat_send(tab(&mut app), Instant::now(), false);
@@ -216,6 +216,13 @@ fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
         })
         .collect();
     assert_eq!(sent, [(term_text, vec![mid.to_owned()])]);
+
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.paste_card(paste.into());
+    chat.unpaste(0);
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    drain(&mut app);
+    assert!(fake.take_sent().into_iter().any(|o| matches!(o, Outgoing::Say { content: Content::Text(text), pastes, .. } if text == paste && pastes.is_empty())));
 }
 
 #[test]
@@ -295,6 +302,7 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
     for offset in [at + 200, at + 400] {
         let kind = ItemKind::Prompt {
             text: "continue".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: Vec::new(),
             synthetic: false,
@@ -312,6 +320,7 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
     pane.chat.drop_entered_texts(&["again".to_owned()]);
     let kind = ItemKind::Prompt {
         text: "again".into(),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
@@ -370,6 +379,7 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
     let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
     let prompt = ItemKind::Prompt {
         text: "Run the benchmarks in the background".into(),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
@@ -1508,6 +1518,18 @@ fn messages_sent_into_a_turn_show_as_bubbles_until_their_turn_takes_them() {
 fn cancel_on_one_bubble_takes_back_only_that_message_and_its_text_comes_back() {
     let (mut app, fake, uuids) = queued_app(&["second", "third"], "[]");
     shown(&mut app);
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    let generation = pane.model.chat.generation;
+    for uuid in &uuids {
+        pane.chat.note_pastes(
+            "second".into(),
+            std::iter::once(0..6).collect(),
+            Some(SID),
+            generation,
+            0,
+            super::super::pasted::PasteSource::Json(uuid.clone()),
+        );
+    }
     tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("draft");
     super::queued_action(tab(&mut app), Instant::now(), 0, false);
     let (id, uuid) = fake
@@ -1527,11 +1549,18 @@ fn cancel_on_one_bubble_takes_back_only_that_message_and_its_text_comes_back() {
     fake.push(&format!(
         r#"{{"type":"command_lifecycle","command_uuid":"{uuid}","state":"cancelled","uuid":"x","session_id":"{SID}"}}"#
     ));
+    drain(&mut app);
+    assert_eq!(
+        tab(&mut app).pane.as_ref().unwrap().chat.pastes_pending.len(),
+        1,
+        "lifecycle cancellation drops the paste before the reply"
+    );
     fake.push(&format!(
         r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"cancelled":true,"message_uuid":"{uuid}"}}}}}}"#
     ));
     drain(&mut app);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "second\n\ndraft");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.pastes_pending.len(), 1);
     let s = shown(&mut app);
     assert_eq!(s.messages.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["third"]);
 }
@@ -2898,6 +2927,7 @@ fn a_json_tab_stopped_on_the_usage_limit_continues_once_after_the_events_reset()
     let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
     let prompt = ItemKind::Prompt {
         text: limit::TEXT.into(),
+        uuid: None,
         pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,

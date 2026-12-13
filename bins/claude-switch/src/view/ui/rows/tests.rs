@@ -14,6 +14,7 @@ fn review_newest_answer_keeps_its_footer_while_the_next_prompt_waits() {
             id(2),
             item(ItemKind::Prompt {
                 text: "Next?".into(),
+                uuid: None,
                 pastes: Vec::new(),
                 pictures: vec![],
                 synthetic: false,
@@ -33,6 +34,7 @@ fn review_many_short_turns_do_not_block_the_window_on_footer_layout() {
             id(2 * i),
             item(ItemKind::Prompt {
                 text: "Go".into(),
+                uuid: None,
                 pastes: Vec::new(),
                 pictures: vec![],
                 synthetic: false,
@@ -76,6 +78,7 @@ fn tool_only_outputs_follow_the_next_answer_and_repeated_links_use_its_label() {
     let prompt = || {
         item(ItemKind::Prompt {
             text: "show outputs".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -137,6 +140,7 @@ fn both_views_say_runs_in_words_show_edits_as_rows_and_put_only_successful_named
     let prompt = || {
         item(ItemKind::Prompt {
             text: "short".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -311,6 +315,7 @@ fn a_run_reads_in_words_by_kind_and_a_call_a_card_asks_about_waits() {
     model.items = [
         item(ItemKind::Prompt {
             text: "go".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -370,6 +375,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
     model.items = [
         item(ItemKind::Prompt {
             text: "go".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -446,6 +452,7 @@ fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() 
             id(0),
             item(ItemKind::Prompt {
                 text: "Go.".into(),
+                uuid: None,
                 pastes: Vec::new(),
                 pictures: vec![],
                 synthetic: false,
@@ -502,6 +509,7 @@ fn hiding_a_confirmed_rename_keeps_message_times_rewind_and_card_bodies_on_their
         timestamp: Some(format!("2026-12-03T10:15:{second:02}Z")),
         kind: ItemKind::Prompt {
             text: text.into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -594,6 +602,7 @@ fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
     model.items = [
         item(ItemKind::Prompt {
             text: "/model".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -602,6 +611,7 @@ fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
         local("/model", "", "Set model to Opus 5.5", ToolState::Ok),
         item(ItemKind::Prompt {
             text: "/context".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -612,6 +622,7 @@ fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
         local("Shell", "! git lg", "git: 'lg' is not a git command.", ToolState::Failed),
         item(ItemKind::Prompt {
             text: "next".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -698,6 +709,7 @@ fn coloured_command_output_is_a_terminal_grid_that_reads_and_copies_as_plain_tex
     model.items = [
         item(ItemKind::Prompt {
             text: "/context".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -784,6 +796,7 @@ fn a_denied_call_says_who_refused_it_instead_of_failed() {
     model.items = [
         item(ItemKind::Prompt {
             text: "go".into(),
+            uuid: None,
             pastes: Vec::new(),
             pictures: vec![],
             synthetic: false,
@@ -835,7 +848,14 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
     let demo = crate::demo::Transcript::new().unwrap();
     let mut model = Model::new(super::super::super::model::Source::File(demo.path().into()), demo.cwd().into(), || {});
     let prompt = |text: &str, queued| {
-        item(ItemKind::Prompt { text: text.into(), pastes: Vec::new(), pictures: vec![], synthetic: false, queued })
+        item(ItemKind::Prompt {
+            text: text.into(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: vec![],
+            synthetic: false,
+            queued,
+        })
     };
     let answer = |text: &str| item(ItemKind::Assistant { thought: false, markdown: text.into() });
     model.items = [
@@ -930,7 +950,7 @@ fn a_sent_messages_pastes_are_cards_where_switch_recorded_them_and_copy_gives_it
     // Typed in Chat with line breaks: Claude Code records it in tags too, though nothing was pasted.
     let lines = "one\ntwo\nthree\nfour";
     let prompt = |text: String, pastes: Vec<std::ops::Range<usize>>| {
-        item(ItemKind::Prompt { text, pastes, pictures: vec![], synthetic: false, queued: false })
+        item(ItemKind::Prompt { text, uuid: None, pastes, pictures: vec![], synthetic: false, queued: false })
     };
     let one = |r: std::ops::Range<usize>| std::iter::once(r).collect::<Vec<_>>();
     model.items = [

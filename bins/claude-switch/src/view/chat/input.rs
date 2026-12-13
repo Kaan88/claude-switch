@@ -1494,11 +1494,7 @@ impl Chat {
             self.editor.paste(text);
             return;
         }
-        let kept = super::pasted::kept(text);
-        if kept.trim_matches(['\n', '\r']).is_empty() || !self.paste_card(kept) {
-            self.editor.paste(text);
-            return;
-        }
+        self.paste_card(text.to_owned());
         self.clear_clipboard_offer();
         self.chip_page = self.attachment_pages() - 1;
         self.error = None;
@@ -1584,17 +1580,15 @@ impl Chat {
 
     /// What the box's selection copies: its text, each card's paste in place of its mark.
     pub(super) fn selected_text(&self) -> String {
-        let text = &self.editor.text[self.editor.selection()];
-        if !super::pasted::has_mark(text) {
-            return text.to_owned();
-        }
+        let range = self.editor.selection();
         let mut out = String::new();
-        for c in text.chars() {
-            match super::pasted::is_mark(c).then(|| self.editor.pastes.get(c)).flatten() {
-                Some(paste) => out.push_str(&paste.text),
-                None => out.push(c),
-            }
+        let mut start = range.start;
+        for (&at, paste) in self.editor.pastes.range(range.clone()) {
+            out.push_str(&self.editor.text[start..at]);
+            out.push_str(&paste.text);
+            start = at + super::pasted::SLOT.len();
         }
+        out.push_str(&self.editor.text[start..range.end]);
         out
     }
 
@@ -1611,7 +1605,7 @@ pub(super) const NO_TEXT: &str = "The clipboard holds no text. Ctrl+V or Attachâ
 /// (a heading, list, link, code, table, bold), else the plain text. The HTML is read only when
 /// there is text too, so a copied picture still pastes as a picture.
 fn pasted_text(plain: bool) -> Option<String> {
-    let text = platform::clipboard_text().filter(|s| !s.is_empty())?;
+    let text = clipboard::text().filter(|s| !s.is_empty())?;
     if plain {
         return Some(text);
     }

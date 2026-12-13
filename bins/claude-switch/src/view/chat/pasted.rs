@@ -2,13 +2,9 @@
 //! it was pasted, so that Claude Code records it in its own tags and the sent message shows the
 //! same card (owner, 2026-12-13; `ui::rows::PasteCard`).
 //!
-//! A card is one character of the draft, its **mark** (a private-use character of its own), so the
-//! draft's text, selection, caret and undo all treat it as one character: a paste goes in at the
-//! caret in place of the selection, as any text does, Backspace or Cut takes it out, and Ctrl+Z
-//! brings it back. The paste itself is kept beside (`editor::ComposerEditor::pastes`), exactly as
-//! the box keeps text, and is put back where its mark stands when the draft is sent, copied or
-//! saved. What goes to Claude Code is what the user pasted, where they pasted it.
+//! A display slot supplies one caret step. Only its recorded byte position identifies a card.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -23,9 +19,8 @@ use crate::view::model::Model;
 /// than 800 characters (UTF-16 units) or more than two line breaks.
 const MAX_CHARS: usize = 800;
 const MAX_BREAKS: usize = 2;
-/// The marks: the Basic Multilingual Plane's private-use area, one character for each card.
-const FIRST_MARK: u32 = 0xE000;
-const MARK_COUNT: u32 = 0x1900;
+/// A display slot. The same character in user text remains ordinary text.
+pub(super) const SLOT: &str = "\u{fffc}";
 /// What the message box draws for a mark: a small pill in the text.
 pub(super) const MARK_LABEL: &str = "Pasted text";
 
@@ -34,29 +29,6 @@ pub(super) const MARK_LABEL: &str = "Pasted text";
 pub(super) fn long(text: &str) -> bool {
     let text = text.trim_matches(['\n', '\r']);
     text.encode_utf16().count() > MAX_CHARS || text.matches('\n').count() > MAX_BREAKS
-}
-
-/// Whether `c` stands for a card.
-pub(super) fn is_mark(c: char) -> bool {
-    (FIRST_MARK..FIRST_MARK + MARK_COUNT).contains(&(c as u32))
-}
-
-/// Whether `text` holds the mark of a card.
-pub(super) fn has_mark(text: &str) -> bool {
-    text.chars().any(is_mark)
-}
-
-/// The mark of the card number `n`.
-pub(super) fn mark(n: usize) -> char {
-    char::from_u32(FIRST_MARK + n as u32).expect("a card's number is below MARK_COUNT")
-}
-
-/// A paste as the box keeps text: line breaks as `\n`, tabs, and no other control character (the
-/// terminal cannot take one, and the box would show a box for it). Nothing else changes, and no
-/// space or blank line is trimmed: this is what is sent.
-pub(super) fn kept(text: &str) -> String {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    text.chars().filter(|&c| !is_mark(c) && (!c.is_control() || matches!(c, '\n' | '\t'))).collect()
 }
 
 /// A long paste kept as a card.
@@ -92,49 +64,8 @@ impl Paste {
     }
 }
 
-/// The cards of one draft's history, by number. A card stays while undo or redo can bring its
-/// mark back; what nothing can bring back is let go, and its number used again.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Pastes {
-    cards: Vec<Option<Paste>>,
-}
-
-impl Pastes {
-    /// A new card for `text`, and the mark that stands for it; `None` when the numbers are used
-    /// up, and the paste stays text.
-    fn push(&mut self, text: String) -> Option<char> {
-        let at = self.cards.iter().position(Option::is_none).unwrap_or(self.cards.len());
-        if at as u32 >= MARK_COUNT {
-            return None;
-        }
-        let paste = Paste::new(text);
-        if at == self.cards.len() {
-            self.cards.push(Some(paste));
-        } else {
-            self.cards[at] = Some(paste);
-        }
-        Some(mark(at))
-    }
-
-    /// How many numbers were ever used.
-    pub(super) fn len(&self) -> usize {
-        self.cards.len()
-    }
-
-    pub(super) fn get(&self, mark: char) -> Option<&Paste> {
-        self.cards.get(mark as usize - FIRST_MARK as usize).and_then(Option::as_ref)
-    }
-
-    /// The cards whose marks stand in the draft's `text`, by number.
-    pub(super) fn numbers(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.cards.len()).filter(|&n| self.cards[n].is_some())
-    }
-
-    /// Forgets the card number `n`, whose mark nothing can bring back.
-    pub(super) fn forget(&mut self, n: usize) {
-        self.cards[n] = None;
-    }
-}
+/// Card positions in a draft or undo snapshot, in byte order.
+pub(super) type Pastes = BTreeMap<usize, Arc<Paste>>;
 
 /// A part of a draft in the order it is sent.
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +85,14 @@ pub(super) struct SentPastes {
     session: Option<String>,
     generation: u64,
     floor: u64,
+    source: PasteSource,
+    id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PasteSource {
+    Terminal,
+    Json(String),
 }
 
 /// How many sent messages wait for their record at most; the oldest go first.
@@ -182,12 +121,7 @@ pub(super) fn sent(expected: &str) -> Option<(String, Vec<Range<usize>>)> {
 impl Chat {
     /// The draft's cards and where their marks stand, in the order of its text.
     fn marks(&self) -> impl Iterator<Item = (usize, usize, &Paste)> + '_ {
-        self.editor.text.char_indices().filter_map(|(at, c)| {
-            if !is_mark(c) {
-                return None;
-            }
-            self.editor.pastes.get(c).map(|paste| (at, at + c.len_utf8(), paste))
-        })
+        self.editor.pastes.iter().map(|(&at, paste)| (at, at + SLOT.len(), paste.as_ref()))
     }
 
     /// The draft's cards in the order their marks stand in its text: each with its number among
@@ -232,16 +166,9 @@ impl Chat {
         out
     }
 
-    /// A long paste as a card, in place of the selection at the caret. False when the draft has
-    /// held more cards than there are marks: the caller then pastes the text.
-    pub(super) fn paste_card(&mut self, text: String) -> bool {
-        match self.editor.pastes.push(text) {
-            Some(mark) => {
-                self.editor.paste_mark(mark);
-                true
-            }
-            None => false,
-        }
+    /// A long paste as a card, in place of the selection at the caret.
+    pub(super) fn paste_card(&mut self, text: String) {
+        self.editor.paste_card(Arc::new(Paste::new(text)));
     }
 
     /// "Show in text field": the card's text in place of its mark, one undo step that Ctrl+Z
@@ -289,47 +216,77 @@ impl Chat {
         session: Option<&str>,
         generation: u64,
         floor: u64,
-    ) {
+        source: PasteSource,
+    ) -> Option<u64> {
         if pastes.is_empty() {
-            return;
+            return None;
         }
-        self.pastes_pending.push(SentPastes { text, pastes, session: session.map(str::to_owned), generation, floor });
+        self.paste_send_id = self.paste_send_id.wrapping_add(1);
+        let id = self.paste_send_id;
+        self.pastes_pending.push(SentPastes {
+            text,
+            pastes,
+            session: session.map(str::to_owned),
+            generation,
+            floor,
+            source,
+            id,
+        });
         if self.pastes_pending.len() > MOST_PENDING {
             self.pastes_pending.remove(0);
         }
+        Some(id)
     }
 
-    /// Pairs the sent messages with cards with the prompts the transcript records for them
-    /// (`pastes::placed`): each with the offset of its prompt and the pasted ranges in the
-    /// prompt's text, for the caller to keep, under the session shown now (a message sent
-    /// before its session was named is paired all the same). A message of another session or
-    /// reading is not looked for, and waits.
-    pub(in crate::view) fn pair_pastes(&mut self, model: &Model, session: Option<&str>) {
-        let mut paired = Vec::new();
+    pub(super) fn cancel_json_pastes(&mut self, ids: &[String]) {
         self.pastes_pending.retain(|sent| {
-            // Another reading of the transcript is not this message's; a session named at the
-            // send that is not this one is not either (one not named yet may be).
-            if sent.generation != model.chat.generation
-                || sent.session.as_deref().is_some_and(|sent| Some(sent) != session)
-            {
+            !matches!(&sent.source, PasteSource::Json(uuid) if ids.iter().any(|id| id.eq_ignore_ascii_case(uuid)))
+        });
+    }
+
+    pub(super) fn cancel_terminal_paste(&mut self, id: u64) {
+        self.pastes_pending.retain(|sent| sent.id != id);
+    }
+
+    /// Reserves terminal prompt offsets in send order. JSON prompts carry the sender’s UUID.
+    pub(in crate::view) fn pair_pastes(&mut self, model: &Model, session: Option<&str>) {
+        let Some(session) = session.filter(|_| model.agent.is_none()) else { return };
+        let generation = model.chat.generation;
+        let mut last = self.paste_terminal_offset.filter(|(g, _)| *g == generation).map(|(_, at)| at);
+        let mut waiting_for_terminal = false;
+        self.pastes_pending.retain(|sent| {
+            if sent.generation != generation || sent.session.as_deref().is_some_and(|s| s != session) {
                 return true;
             }
-            let from = ItemId { offset: sent.floor.saturating_sub(1), block: 0 };
-            let found = model.items.range(from..).find_map(|(id, item)| match &item.kind {
-                ItemKind::Prompt { text, pastes, synthetic: false, .. } => {
-                    pastes::placed(text, pastes, &sent.text, &sent.pastes).map(|ranges| (id.offset, ranges))
+            let terminal = matches!(sent.source, PasteSource::Terminal);
+            if terminal && waiting_for_terminal {
+                return true;
+            }
+            let floor = if terminal { sent.floor.max(last.map_or(0, |at| at.saturating_add(1))) } else { sent.floor };
+            let from = ItemId { offset: floor, block: 0 };
+            let found = model.items.range(from..).find_map(|(id, item)| {
+                let ItemKind::Prompt { text, uuid, pastes, pictures, synthetic: false, .. } = &item.kind else {
+                    return None;
+                };
+                if let PasteSource::Json(sent) = &sent.source
+                    && !uuid.as_ref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(sent))
+                {
+                    return None;
                 }
-                _ => None,
+                pastes::placed(text, pastes, &sent.text, &sent.pastes, pictures.len()).map(|ranges| (id.offset, ranges))
             });
-            match found {
-                Some(found) => {
-                    paired.push(found);
-                    false
+            if let Some((offset, ranges)) = found {
+                if terminal {
+                    last = Some(offset);
                 }
-                None => true,
+                self.pastes_paired.push((offset, ranges));
+                false
+            } else {
+                waiting_for_terminal |= terminal;
+                true
             }
         });
-        self.pastes_paired.extend(paired);
+        self.paste_terminal_offset = last.map(|at| (generation, at));
     }
 
     /// The records paired since the last look (`pair_pastes`), for the caller to keep.

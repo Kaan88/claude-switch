@@ -358,7 +358,7 @@ impl AppState {
             chat.editor.move_to(line.len(), false);
         }
         // Refused before a confirmation is asked for a command that could not run anyway.
-        if from_editor && let Some(why) = super::submission::attachment_refusal(&chat.chips, line) {
+        if from_editor && let Some(why) = super::submission::attachment_refusal(chat, line) {
             chat.refused(why, None);
             return None;
         }

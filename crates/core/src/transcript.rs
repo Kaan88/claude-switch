@@ -113,6 +113,8 @@ pub enum NoticeKind {
 pub enum ItemKind {
     Prompt {
         text: String,
+        /// Claude Code writes the stream sender’s UUID on the user record.
+        uuid: Option<String>,
         /// Where in `text` each long paste stands, in order: Claude Code recorded it inside
         /// `<pasted_content>` tags, which are taken out. Chat shows each as a card.
         pastes: Vec<std::ops::Range<usize>>,
@@ -1245,7 +1247,14 @@ impl View {
                     self.add(
                         id(0),
                         timestamp,
-                        ItemKind::Prompt { text, pastes, pictures, synthetic, queued: false },
+                        ItemKind::Prompt {
+                            text,
+                            uuid: value["uuid"].as_str().map(str::to_owned),
+                            pastes,
+                            pictures,
+                            synthetic,
+                            queued: false,
+                        },
                         changes,
                     );
                 }
@@ -1380,7 +1389,14 @@ impl View {
                     if !texts.is_empty() || !pictures.is_empty() {
                         self.chat.observe(offset, ChatPhase::Active);
                         let (text, pastes) = prompt_join(&texts);
-                        let item = ItemKind::Prompt { text, pastes, pictures, synthetic: false, queued: true };
+                        let item = ItemKind::Prompt {
+                            text,
+                            uuid: value["uuid"].as_str().map(str::to_owned),
+                            pastes,
+                            pictures,
+                            synthetic: false,
+                            queued: true,
+                        };
                         self.add(id(0), timestamp, item, changes);
                     }
                 } else if let Some((kind, text)) = notices::attachment(attachment) {
@@ -1709,7 +1725,7 @@ fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     let text = crate::goal::without_over_notice(text);
     match unwrap_pastes(text) {
         Cow::Borrowed(text) => prompt_text(text).map(Cow::Borrowed),
-        Cow::Owned(plain) => prompt_text(&plain).is_some().then_some(Cow::Borrowed(text)),
+        Cow::Owned(plain) => (plain.trim().is_empty() || prompt_text(&plain).is_some()).then_some(Cow::Borrowed(text)),
     }
 }
 

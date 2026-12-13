@@ -252,6 +252,7 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                         let text = format!("{typed}\n\n{log}\n");
                         item.kind = ItemKind::Prompt {
                             text,
+                            uuid: None,
                             pastes: std::iter::once(at..at + log.len()).collect(),
                             pictures: Vec::new(),
                             synthetic: false,

@@ -20,6 +20,7 @@ fn prompt(model: &mut Model, offset: u64, text: &str, synthetic: bool) {
             timestamp: None,
             kind: ItemKind::Prompt {
                 text: text.into(),
+                uuid: None,
                 pastes: Vec::new(),
                 pictures: Vec::new(),
                 synthetic,

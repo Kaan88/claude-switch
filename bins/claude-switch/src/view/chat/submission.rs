@@ -127,7 +127,7 @@ pub(super) const BAD_TEXT: &str = "The draft has unsupported control characters.
 pub(super) fn control_refusal(text: &str) -> Option<&'static str> {
     use std::sync::Mutex;
     static TEXTS: Mutex<Vec<(char, &'static str)>> = Mutex::new(Vec::new());
-    let c = text.chars().find(|c| c.is_control() && !matches!(c, '\n' | '\t'))?;
+    let c = text.chars().find(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))?;
     let mut texts = TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, text)) = texts.iter().find(|(k, _)| *k == c) {
         return Some(text);
@@ -153,7 +153,7 @@ pub(super) fn control_error(error: &str) -> bool {
 /// paste, so that the line breaks stay (owner, 2026-12-06).
 pub(super) fn slash_with_lines(text: &str) -> bool {
     let text = text.trim();
-    text.starts_with('/') && text.contains('\n')
+    text.starts_with('/') && text.contains(['\r', '\n'])
 }
 
 const IMAGE_TIMEOUT_NOTICE: &str = "Claude Code did not show the picture in time, so the message was not sent. It may still hold the picture: check the terminal before sending again.";
@@ -857,7 +857,7 @@ impl AppState {
         }
         let shell_text;
         let text = if chat.shell_mode {
-            if chat.editor.text.trim().contains('\n') {
+            if chat.editor.text.contains(['\r', '\n']) {
                 chat.refused(super::shell::ONE_LINE, None);
                 return;
             }
@@ -870,7 +870,7 @@ impl AppState {
                 chat.refused(PASTE_IN_COMMAND, None);
                 return;
             }
-            shell_text = format!("!{}", chat.editor.text.trim());
+            shell_text = format!("!{}", chat.editor.text);
             shell_text.as_str()
         } else {
             chat.editor.text.as_str()
@@ -886,15 +886,13 @@ impl AppState {
         }
         // A command over several lines takes no attachments: their paths or markers would go in
         // front of the command, and it would no longer be one.
-        if !chat.shell_mode && slash_with_lines(text) {
-            if chat.pasted() {
-                chat.refused(PASTE_IN_COMMAND, None);
-                return;
-            }
-            if !chat.chips.is_empty() {
-                chat.refused(REMOVE_ATTACHMENTS, None);
-                return;
-            }
+        if !chat.shell_mode && text.trim_start().starts_with('/') && chat.pasted() {
+            chat.refused(PASTE_IN_COMMAND, None);
+            return;
+        }
+        if !chat.shell_mode && slash_with_lines(text) && !chat.chips.is_empty() {
+            chat.refused(REMOVE_ATTACHMENTS, None);
+            return;
         }
         let draft = if chat.shell_mode { vec![super::pasted::Part::Typed(text)] } else { chat.parts() };
         let Some((bytes, expected)) = message_bytes(&chat.chips, &draft, notice) else {
@@ -1537,7 +1535,7 @@ impl AppState {
         if kind == SlashKind::User {
             chat.recall.end();
         }
-        if from_editor && let Some(why) = attachment_refusal(&chat.chips, line) {
+        if from_editor && let Some(why) = attachment_refusal(chat, line) {
             chat.refused(why, None);
             return;
         }
@@ -1799,12 +1797,17 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         if !settled {
             return false;
         }
-        let Some(index) = chat.staging.sent.iter().position(|sent| {
+        let Some(index) = chat.staging.sent.iter().rposition(|sent| {
             if sent.images.is_empty() {
                 shown_exactly(tab, &sent.expected)
                     || sent.paste_marker.as_ref().is_some_and(|marker| prompt(screen).as_ref() == Some(marker))
             } else {
-                screen::shows_picture_input(screen, &sent.images, &sent.expected, sent.expected.contains('\n'))
+                screen::shows_picture_input(
+                    screen,
+                    &sent.images,
+                    &sent.expected,
+                    sent.expected.contains(['\r', '\n']) || sent.expected.contains(screen::PASTES_APART),
+                )
             }
         }) else {
             // Something else rests on the input after a stop: the next send would wait for it
@@ -1820,6 +1823,9 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         };
         let box_free = !chat.has_draft() && chat.queue.is_none();
         let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if let Some(id) = chat.staging.sent[index].paste_id {
+            chat.cancel_terminal_paste(id);
+        }
         if box_free {
             let epoch = chat.output_epoch.wrapping_sub(1);
             chat.staging.takeback = Some(Takeback { epoch, presses: 0, due: now + TAKEBACK_STEP, clean: None, index });
@@ -2192,11 +2198,12 @@ fn give_back(chat: &mut Chat, unsure: bool) {
         chat.retry = None;
         return;
     }
-    let text = match chat.editor.text.trim().is_empty() {
-        true => sent.text,
-        false => format!("{}\n\n{}", sent.text, chat.editor.text),
-    };
-    chat.editor.set(text);
+    let mut text = sent.text;
+    if !chat.editor.text.is_empty() {
+        text.push_str("\n\n");
+    }
+    chat.editor.swap(0..0, &text);
+    chat.editor.move_to(0, false);
     chat.error = Some(match (unsure, !sent.images.is_empty()) {
         (true, _) => TAKEBACK_UNSURE,
         (false, true) => TAKEN_BACK_PICTURE,
@@ -2237,10 +2244,11 @@ const PICTURE_LOADING: &str = "Wait for the picture to finish loading before run
 /// Why a slash command in the box cannot take the attached files and pictures, if it cannot: it is
 /// one of Claude Code's own commands (the argument would change what it does) or a picture is not
 /// ready. Skills, plugin and custom commands take them as text after the command.
-pub(super) fn attachment_refusal(chips: &[Chip], line: &str) -> Option<&'static str> {
-    if super::pasted::has_mark(line) {
+pub(super) fn attachment_refusal(chat: &Chat, line: &str) -> Option<&'static str> {
+    if chat.pasted() {
         return Some(PASTE_IN_COMMAND);
     }
+    let chips = &chat.chips;
     if chips.is_empty() {
         return None;
     }
@@ -2354,8 +2362,8 @@ pub(super) fn message_bytes(
                 if control_refusal(typed).is_some() {
                     return None;
                 }
-                expected.push_str(&typed.replace('\t', " "));
-                text.push_str(&typed.replace('\t', " "));
+                expected.push_str(typed);
+                text.push_str(typed);
             }
             super::pasted::Part::Paste(paste) => {
                 if control_refusal(&paste.text).is_some() {
@@ -2377,6 +2385,9 @@ pub(super) fn message_bytes(
         })
         .collect();
     let paths = super::super::attach::paths(&paths);
+    if control_refusal(&paths).is_some() {
+        return None;
+    }
     if !paths.is_empty() {
         if text.is_empty() {
             expected = paths.clone();
@@ -2395,7 +2406,10 @@ pub(super) fn message_bytes(
     }
     let mut bytes = Vec::new();
     for part in expected.split(screen::PASTES_APART).filter(|part| !part.is_empty()) {
-        bytes.extend(mdshared_term::input::encode_paste(part, true));
+        // Controls that could terminate the frame were refused above. Keep its body verbatim.
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(part.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
     }
     Some((bytes, expected))
 }
@@ -2605,18 +2619,12 @@ fn finish(
         tab.pane.as_mut().unwrap().chat.staging.goal_outcome = None;
     }
     let picture = !images.is_empty();
-    // The text the input must show, as it was sent for (`message_bytes`). The blank lines around
-    // a long paste are part of the paste: only a message without one is trimmed, as before.
+    // Keep the same expected bytes for transcript pairing. Echo checks compare the rendering.
     let expected = shown.to_owned();
-    let expected = if expected.contains(screen::PASTES_APART) { expected } else { expected.trim().to_owned() }
-        // The paste carries line breaks as CR, as a terminal pastes them.
-        .replace('\r', "\n");
     let demo_echo;
-    let echo = if tab.pane.as_ref().unwrap().chat.demo && picture {
-        demo_echo = format!("{} {}", marker_text(&images), screen::as_shown(&expected));
-        &demo_echo
-    } else if tab.pane.as_ref().unwrap().chat.demo && expected.contains(screen::PASTES_APART) {
-        demo_echo = screen::as_shown(&expected);
+    let echo = if tab.pane.as_ref().unwrap().chat.demo {
+        let shown = screen::as_shown(&expected).replace("\r\n", "\n").replace('\r', "\n").replace('\t', " ");
+        demo_echo = if picture { format!("{} {shown}", marker_text(&images)) } else { shown };
         &demo_echo
     } else {
         &expected
@@ -2642,7 +2650,7 @@ fn finish(
     let into_turn = into_turn && !chat.demo;
     let shell = chat.shell_mode && !chat.demo && matches!(completion, Completion::Message(_));
     let needs_echo = !paste.is_empty() && !chat.demo && (picture || into_turn || echo_first);
-    if expected.contains('\n') || expected.contains(screen::PASTES_APART) || needs_echo || shell {
+    if expected.contains(['\r', '\n']) || expected.contains(screen::PASTES_APART) || needs_echo || shell {
         let Completion::Message(text) = completion else { unreachable!("commands are one line") };
         chat.error = None;
         chat.retry = None;
@@ -2665,7 +2673,10 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
         Completion::Command { line, .. } => (line.as_str(), Some(line.as_str())),
     };
     let baseline = command.filter(|_| !rename).map(|_| local_reports(&tab.term.screen));
-    tab.pane.as_mut().unwrap().note_composer_input_into_turn(input.into_turn);
+    let pane = tab.pane.as_mut().unwrap();
+    pane.note_composer_input_into_turn(input.into_turn);
+    // A fast CLI may append the prompt as soon as Enter is written.
+    let floor = if matches!(input.completion, Completion::Message(_)) { super::goal::transcript_end(pane) } else { 0 };
     if write(tab, b"\r", demo_text).is_err() {
         if !rename {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
@@ -2716,10 +2727,6 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
         offer.entered = true;
     }
     let pane = tab.pane.as_mut().unwrap();
-    // Where the transcript ends now: Claude Code records the message only after this Enter.
-    let floor = pane
-        .transcript_end()
-        .unwrap_or_else(|| pane.model.items.keys().next_back().map_or(0, |id| id.offset.saturating_add(1)));
     let generation = pane.model.chat.generation;
     let session = pane.pinned_id().map(str::to_owned);
     let chat = &mut pane.chat;
@@ -2732,9 +2739,17 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
             // With its long pastes where their marks stood, as the transcript will have the
             // message; where each was pasted is kept for the transcript's record of it.
             let expected = input.expected;
+            let mut paste_id = None;
             let text = match super::pasted::sent(&expected) {
                 Some((text, pastes)) => {
-                    chat.note_pastes(text.clone(), pastes, session.as_deref(), generation, floor);
+                    paste_id = chat.note_pastes(
+                        text.clone(),
+                        pastes,
+                        session.as_deref(),
+                        generation,
+                        floor,
+                        super::pasted::PasteSource::Terminal,
+                    );
                     text
                 }
                 None => chat.draft_text(),
@@ -2748,7 +2763,14 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
             if !input.into_turn {
                 chat.staging.sent.clear();
             }
-            chat.staging.sent.push(Sent { expected, text, images: input.images, goal: false, paste_marker: None });
+            chat.staging.sent.push(Sent {
+                expected,
+                text,
+                images: input.images,
+                goal: false,
+                paste_marker: None,
+                paste_id,
+            });
             chat.staging.stopped = false;
             chat.submitted();
         }
@@ -2790,7 +2812,7 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
 /// Code would save as the account's default.
 pub(in crate::view::chat) fn effort_refusal(chat: &Chat, line: &str, from_editor: bool) -> Option<&'static str> {
     if from_editor && effort_step::level_line(line).is_some() && !chat.chips.is_empty() {
-        return Some(attachment_refusal(&chat.chips, line).unwrap_or(effort_step::NO_ATTACHMENTS));
+        return Some(attachment_refusal(chat, line).unwrap_or(effort_step::NO_ATTACHMENTS));
     }
     effort_step::saves_default(line).then_some(effort_step::SAVES_DEFAULT)
 }

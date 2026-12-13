@@ -22,6 +22,7 @@ use super::{
 use formats::{Entry, PreparedBlock};
 
 const BITMAP: u32 = 2;
+const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
 const DIB: u32 = 8;
 const DIB_V5: u32 = 17;
 const BUSY: &str = "The clipboard is busy. Try again in a moment.";
@@ -182,6 +183,33 @@ impl Drop for Open {
         // SAFETY: Guard for a successful OpenClipboard on this thread.
         unsafe { CloseClipboard() };
     }
+}
+
+/// Reads the native text through the clipboard guard, preserving CRLF.
+pub(in crate::view::chat) fn text() -> Option<String> {
+    let _open = (0..10).find_map(|_| match Open::new(None) {
+        Ok(open) => Some(open),
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(10));
+            None
+        }
+    })?;
+    // SAFETY: The clipboard is open on this thread. The OS owns the text handle.
+    let handle = unsafe { GetClipboardData(UNICODE_TEXT) };
+    if handle.is_null() {
+        return None;
+    }
+    formats::with_global(handle, |ptr| {
+        // SAFETY: The locked clipboard block contains up to this many UTF-16 code units.
+        let count = unsafe { GlobalSize(handle) } / size_of::<u16>();
+        let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count) };
+        decode_text(units)
+    })
+}
+
+fn decode_text(units: &[u16]) -> String {
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
 }
 
 pub(in crate::view::chat) fn picture(
@@ -511,6 +539,13 @@ fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unicode_clipboard_text_keeps_crlf_tabs_and_private_use() {
+        let text = "\r\n\u{e000}\t\r\n";
+        let block: Vec<_> = text.encode_utf16().chain([0, 42]).collect();
+        assert_eq!(super::decode_text(&block), text);
+    }
+
     use super::*;
 
     #[test]

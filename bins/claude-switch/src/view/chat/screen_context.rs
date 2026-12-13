@@ -448,6 +448,7 @@ mod tests {
             20,
             ItemKind::Prompt {
                 text: want.into(),
+                uuid: None,
                 pastes: Vec::new(),
                 pictures: Vec::new(),
                 synthetic: false,

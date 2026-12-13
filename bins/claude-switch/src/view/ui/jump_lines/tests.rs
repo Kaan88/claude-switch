@@ -57,7 +57,14 @@ fn prompt(m: &mut Model, offset: u64, text: &str, synthetic: bool) {
     add(
         m,
         offset,
-        ItemKind::Prompt { text: text.into(), pastes: Vec::new(), pictures: Vec::new(), synthetic, queued: false },
+        ItemKind::Prompt {
+            text: text.into(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic,
+            queued: false,
+        },
     );
 }
 

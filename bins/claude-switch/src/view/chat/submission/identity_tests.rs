@@ -283,7 +283,7 @@ fn a_message_of_several_lines_keeps_its_breaks_and_waits_for_the_input_line() {
     let now = Instant::now();
     assert_eq!(f.send("first line\nsecond line", now), None);
     let writes = std::mem::take(&mut f.chat().writes);
-    assert_eq!(writes, [b"\x1b[200~first line\rsecond line\x1b[201~".to_vec()], "no Enter outside the paste yet");
+    assert_eq!(writes, [b"\x1b[200~first line\nsecond line\x1b[201~".to_vec()], "no Enter outside the paste yet");
     assert!(f.chat().waiting().is_some());
     assert!(AppState::advance_submission(f.tab(), now, true));
     assert_eq!(f.chat().writes, [b"\r".to_vec()], "Enter once the input line shows both lines");
@@ -317,7 +317,7 @@ fn a_long_paste_goes_where_it_stood_and_enter_waits_for_its_marker() {
     // Pasted over a selection in the middle of the draft.
     f.chat().editor.move_to("Look at this:".len(), false);
     f.chat().editor.move_to("Look at this: and this".len(), true);
-    f.chat().paste_card("\nl1\nl2\nl3\nl4\n".into());
+    f.chat().paste_card("\r\nl1\r\nl2\tx\r\nl3\r\nl4\r\n".into());
     f.chat().last_output = Some(now - QUIET);
     f.chat().writes.clear();
     AppState::chat_send(f.tab(), now, false);
@@ -325,7 +325,8 @@ fn a_long_paste_goes_where_it_stood_and_enter_waits_for_its_marker() {
     let writes = std::mem::take(&mut f.chat().writes);
     assert_eq!(
         writes,
-        [[b"\x1b[200~Look at this:\x1b[201~".to_vec(), b"\x1b[200~\rl1\rl2\rl3\rl4\r\x1b[201~".to_vec()].concat()]
+        [[b"\x1b[200~Look at this:\x1b[201~".to_vec(), b"\x1b[200~\r\nl1\r\nl2\tx\r\nl3\r\nl4\r\n\x1b[201~".to_vec()]
+            .concat()]
     );
     assert!(f.chat().waiting().is_some(), "Enter waits for the input to show the paste's marker");
     assert!(AppState::advance_submission(f.tab(), now, true));

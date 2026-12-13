@@ -146,9 +146,14 @@ pub enum Event {
     Unconfirmed {
         uuid: String,
     },
+    /// The CLI confirmed a message left its queue without running.
+    MessageCancelled {
+        uuid: String,
+    },
     /// A Stop cancelled queued messages: their text goes back into the box (owner, Q9).
     PutBack {
         texts: Vec<String>,
+        uuids: Vec<String>,
     },
     /// The title changed.
     Title(String),
@@ -872,10 +877,11 @@ impl Session {
         self.pending.clear();
         self.late.clear();
         self.held.clear();
-        let texts = self.untaken();
+        let (uuids, texts): (Vec<_>, Vec<_>) =
+            self.untaken_messages().map(|s| (s.uuid.clone(), s.text.clone())).unzip();
         self.sent.clear();
         if !texts.is_empty() && !was_ended {
-            events.push(Event::PutBack { texts });
+            events.push(Event::PutBack { texts, uuids });
         }
         events.push(Event::Ended { code });
         events
@@ -887,11 +893,11 @@ impl Session {
     /// lost them). Not one a turn took (it is in the conversation), not Switch's own, not an empty
     /// text (a picture alone).
     pub fn untaken(&self) -> Vec<String> {
-        self.sent
-            .iter()
-            .filter(|s| !s.own && s.state != SentState::Started && !s.text.trim().is_empty())
-            .map(|s| s.text.clone())
-            .collect()
+        self.untaken_messages().map(|s| s.text.clone()).collect()
+    }
+
+    fn untaken_messages(&self) -> impl Iterator<Item = &Sent> {
+        self.sent.iter().filter(|s| !s.own && s.state != SentState::Started && !s.text.is_empty())
     }
 
     /// Timeouts: requests without a reply, a reset without its init, messages not confirmed.
@@ -1048,6 +1054,9 @@ impl Session {
             Incoming::Lifecycle(l) => {
                 if l.is_final() {
                     self.sent.retain(|s| !s.uuid.eq_ignore_ascii_case(&l.command_uuid));
+                    if matches!(l.state.as_str(), "cancelled" | "discarded") {
+                        events.push(Event::MessageCancelled { uuid: l.command_uuid });
+                    }
                 } else if let Some(s) = self.sent.iter_mut().find(|s| s.uuid.eq_ignore_ascii_case(&l.command_uuid)) {
                     s.state = match l.state.as_str() {
                         "started" => SentState::Started,
@@ -1312,8 +1321,9 @@ impl Session {
                 })
                 .collect();
             self.sent.retain(|s| !ids.iter().any(|i| i.eq_ignore_ascii_case(&s.uuid)));
-            if !texts.is_empty() {
-                events.push(Event::PutBack { texts });
+            if !ids.is_empty() {
+                let uuids = ids.into_iter().map(str::to_owned).collect();
+                events.push(Event::PutBack { texts, uuids });
             }
             match &p.asks {
                 Some(named) => self.drop_asks_named(named, events),
@@ -1328,7 +1338,7 @@ impl Session {
                 reply.result.as_ref().is_ok_and(|v| v.get("cancelled").and_then(|c| c.as_bool()) == Some(true));
             if let (Some(text), true) = (put_back, cancelled) {
                 self.sent.retain(|s| !s.uuid.eq_ignore_ascii_case(uuid));
-                events.push(Event::PutBack { texts: vec![text.clone()] });
+                events.push(Event::PutBack { texts: vec![text.clone()], uuids: vec![uuid.clone()] });
             } else if (put_back.is_some() || !ok)
                 && let Some(s) = self.sent.iter_mut().find(|s| s.uuid.eq_ignore_ascii_case(uuid))
             {

@@ -55,8 +55,7 @@ impl Chat {
             return false;
         }
         let caret = self.editor.caret.saturating_sub(1);
-        let rest = self.editor.text[1..].to_owned();
-        self.editor.set(rest);
+        self.editor.swap(0..1, "");
         self.editor.move_to(caret, false);
         self.shell_mode = true;
         true

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub text: String,
+    pub pastes: super::pasted::Pastes,
     pub caret: usize,
     pub anchor: usize,
 }
@@ -59,7 +60,7 @@ impl History {
 
     /// An edit of `kind` (`typed` is the text typed, for word steps) turned `before` into `after`.
     pub fn record(&mut self, before: Snapshot, after: &Snapshot, kind: Kind, typed: &str) {
-        if before.text == after.text {
+        if before.text == after.text && before.pastes == after.pastes {
             return;
         }
         let now = self.now();
@@ -124,7 +125,7 @@ mod tests {
     use super::*;
 
     fn at(text: &str, caret: usize) -> Snapshot {
-        Snapshot { text: text.into(), caret, anchor: caret }
+        Snapshot { text: text.into(), caret, anchor: caret, ..Snapshot::default() }
     }
 
     /// Types `text` one character at a time from the end of `start`.
@@ -168,7 +169,7 @@ mod tests {
         // Typing elsewhere (the caret moved) is a new step.
         h.record(at("abXYz", 0), &at("_abXYz", 1), Kind::Typing, "_");
         // Typing over a selection is a new step and keeps the selection to restore.
-        let selected = Snapshot { text: "_abXYz".into(), caret: 6, anchor: 3 };
+        let selected = Snapshot { text: "_abXYz".into(), caret: 6, anchor: 3, ..Snapshot::default() };
         h.record(selected.clone(), &at("_abq", 4), Kind::Typing, "q");
         let mut now = at("_abq", 4);
         let mut seen = Vec::new();

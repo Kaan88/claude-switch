@@ -293,7 +293,7 @@ impl Chat {
         let kind = self.popups.open?;
         let items = match kind {
             Kind::Files => {
-                let token = at_token(&self.editor.text, self.editor.caret)?;
+                let token = self.file_token()?;
                 let query = self.editor.text[token].trim_start_matches('@').to_owned();
                 rank_files(self.popups.files(), &query).into_iter().map(str::to_owned).collect()
             }
@@ -319,12 +319,20 @@ impl Chat {
         Some(Plan { kind, bounds: Rect::new(r.x, r.bottom() - h, r.w, h), items, selected, first, visible })
     }
 
+    fn file_token(&self) -> Option<Range<usize>> {
+        let caret = self.editor.caret;
+        let start = self.editor.pastes.range(..caret).next_back().map_or(0, |(&at, _)| at + super::pasted::SLOT.len());
+        let end = self.editor.pastes.range(caret..).next().map_or(self.editor.text.len(), |(&at, _)| at);
+        let token = at_token(&self.editor.text[start..end], caret - start)?;
+        Some(start + token.start..start + token.end)
+    }
+
     /// The draft changed: an `@word` at the caret opens file completion, leaving it closes it.
     pub(super) fn popup_edited(&mut self, cwd: &Path) {
         if self.popups.open == Some(Kind::History) {
             return;
         }
-        if !self.commands.open && at_token(&self.editor.text, self.editor.caret).is_some() {
+        if !self.commands.open && self.file_token().is_some() {
             let opening = self.popups.open != Some(Kind::Files);
             if opening {
                 self.popups.selected = 0;
@@ -340,23 +348,21 @@ impl Chat {
     pub(super) fn popup_choose(&mut self, model: &Model, index: usize) -> bool {
         let Some((kind, items)) = self.popup_items(model) else { return false };
         let Some(item) = items.get(index) else { return false };
-        let (text, caret) = match kind {
+        match kind {
             Kind::Files => {
-                let Some(token) = at_token(&self.editor.text, self.editor.caret) else { return false };
+                let Some(token) = self.file_token() else { return false };
                 let mut insert = mention(item);
                 if self.editor.text[token.end..].starts_with(char::is_whitespace) {
-                    insert.pop(); // The draft already has the space after it.
+                    insert.pop();
                 }
-                let caret = token.start + insert.len();
-                let mut text = self.editor.text.clone();
-                text.replace_range(token, &insert);
-                (text, caret)
+                self.editor.swap(token, &insert);
             }
-            Kind::History => (item.clone(), item.len()),
-        };
+            Kind::History => {
+                self.editor.set(item.clone());
+                self.editor.move_to(item.len(), false);
+            }
+        }
         self.recall.end();
-        self.editor.set(text);
-        self.editor.move_to(caret, false);
         self.popups.close();
         true
     }
@@ -510,6 +516,7 @@ mod tests {
                     timestamp: None,
                     kind: ItemKind::Prompt {
                         text: text.into(),
+                        uuid: None,
                         pastes: Vec::new(),
                         pictures: Vec::new(),
                         synthetic: false,
@@ -535,6 +542,16 @@ mod tests {
         chat.popup_edited(Path::new("unused"));
         assert!(chat.popup_choose(&model, 0));
         assert_eq!(chat.editor.text, "@\"docs/My notes.md\" ");
+
+        chat.editor.set(String::new());
+        chat.paste_card("first\nsecond\nthird\nfourth".into());
+        chat.editor.insert("@ma");
+        chat.popup_edited(Path::new("unused"));
+        assert!(chat.popup_choose(&model, 0));
+        assert_eq!(chat.draft_text(), "first\nsecond\nthird\nfourth@src/main.rs ");
+        assert_eq!((chat.card_count(), chat.editor.caret), (1, chat.editor.text.len()));
+        assert!(chat.undo_or_redo(false));
+        assert_eq!(chat.draft_text(), "first\nsecond\nthird\nfourth@ma");
 
         // Ctrl+R: newest first, typed text narrows, Enter fills without sending.
         let ctrl = Mods { ctrl: true, ..Mods::default() };

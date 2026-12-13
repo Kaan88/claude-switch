@@ -17,7 +17,10 @@ pub(super) mod worker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use unix::picture;
 #[cfg(windows)]
-pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
+pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown, text};
+
+#[cfg(not(windows))]
+pub(super) use mdshared_ui::platform::clipboard_text as text;
 
 pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";

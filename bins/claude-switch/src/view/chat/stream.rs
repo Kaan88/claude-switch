@@ -326,11 +326,15 @@ pub(crate) fn drain(
                 super::question::stream_card::background_failed(&mut pane.chat, what);
             }
             Event::Unconfirmed { .. } => pane.chat.refused(UNCONFIRMED, None),
+            Event::MessageCancelled { uuid } => pane.chat.cancel_json_pastes(std::slice::from_ref(&uuid)),
             // Stop cancelled queued messages: their text goes back into the box (owner, Q9).
-            Event::PutBack { texts } => {
+            Event::PutBack { texts, uuids } => {
+                pane.chat.cancel_json_pastes(&uuids);
                 // Given back: never recorded, so no goal pairs a prompt with them.
                 pane.chat.drop_entered_texts(&texts);
-                put_back(&mut pane.chat, texts.join("\n\n"))
+                if !texts.is_empty() {
+                    put_back(&mut pane.chat, texts.join("\n\n"));
+                }
             }
             Event::Ended { .. } => {
                 if let Some((_, line, _)) = st.plan_then.take() {
@@ -393,12 +397,11 @@ pub(crate) fn drain(
 /// Text Claude Code gave back (cancelled messages, a rewound prompt) goes into the box before
 /// what is there.
 pub(super) fn put_back(chat: &mut super::Chat, mut text: String) {
-    let draft = chat.editor.text.clone();
-    if !draft.trim().is_empty() {
+    if !chat.editor.text.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&draft);
     }
-    chat.editor.set(text);
+    chat.editor.swap(0..0, &text);
+    chat.editor.move_to(0, false);
 }
 
 /// The bubbles of a JSON tab's queued messages follow its session. Whether they changed.
@@ -512,13 +515,13 @@ fn text_of(chat: &super::Chat) -> Result<Option<TextParts>, &'static str> {
     for part in chat.parts() {
         match part {
             super::pasted::Part::Typed(typed) => {
-                if typed.chars().any(|c| c.is_control() && c != '\n') {
+                if typed.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
                     return Err(CONTROL);
                 }
-                text.push_str(&typed.replace('\t', " "));
+                text.push_str(typed);
             }
             super::pasted::Part::Paste(paste) => {
-                if paste.text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+                if paste.text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
                     return Err(CONTROL);
                 }
                 let start = text.len();
@@ -571,13 +574,21 @@ pub(super) fn send(tab: &mut Tab, now: Instant) {
     let entered =
         (!st.session.at_rest()).then(|| (text, pane.model.chat.generation, super::goal::transcript_end(pane)));
     let chat = &mut pane.chat;
-    match st.session.say_pasted(new_uuid(), content, pastes, now) {
+    let uuid = new_uuid();
+    match st.session.say_pasted(uuid.clone(), content, pastes, now) {
         Ok(()) => {
             if let Some((text, generation, at)) = entered {
                 chat.note_entered(&text, session.as_deref(), generation, at);
             }
             if let Some((text, ranges, generation, floor)) = recorded {
-                chat.note_pastes(text, ranges, session.as_deref(), generation, floor);
+                chat.note_pastes(
+                    text,
+                    ranges,
+                    session.as_deref(),
+                    generation,
+                    floor,
+                    super::pasted::PasteSource::Json(uuid),
+                );
             }
             chat.submitted();
             st.flush();

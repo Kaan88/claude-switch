@@ -224,6 +224,7 @@ pub(super) struct Sent {
     /// A goal reminder is never returned to the user as a draft.
     pub goal: bool,
     pub paste_marker: Option<String>,
+    pub paste_id: Option<u64>,
 }
 
 /// The CLI's input being emptied of a message it put back: one Ctrl+U at a time, each after
@@ -445,9 +446,12 @@ pub(super) fn shows_sent(tab: &Tab, expected: &str, images: &[u32], allow_single
 }
 
 pub(super) fn shown_exactly(tab: &Tab, expected: &str) -> bool {
-    if expected.contains('\n') || expected.contains(screen::PASTES_APART) {
+    if expected.contains(['\r', '\n']) || expected.contains(screen::PASTES_APART) {
         return screen::shows_lines(&tab.term.screen, expected);
     }
-    // A command line longer than the terminal is wide wraps onto more rows.
-    prompt(&tab.term.screen).as_deref() == Some(expected) || screen::shows_wrapped(&tab.term.screen, expected)
+    // The screen leaves out trailing whitespace and wraps lines wider than the terminal.
+    let expected = expected.trim();
+    let matches =
+        |text| prompt(&tab.term.screen).as_deref() == Some(text) || screen::shows_wrapped(&tab.term.screen, text);
+    matches(expected) || expected.contains('\t') && matches(&expected.replace('\t', " "))
 }
