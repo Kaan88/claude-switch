@@ -847,7 +847,11 @@ pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
     digest_open_file(&File::open(file).ok()?, max)
 }
 
-fn digest_open_file(mut f: &File, max: u64) -> Option<(Digest, u64)> {
+fn digest_open_file(f: &File, max: u64) -> Option<(Digest, u64)> {
+    digest_open_file_with(f, max, || {})
+}
+
+fn digest_open_file_with(mut f: &File, max: u64, before_final_stamp: impl FnOnce()) -> Option<(Digest, u64)> {
     let meta = f.metadata().ok()?;
     if !meta.is_file() || is_reparse(&meta) {
         return None;
@@ -870,6 +874,7 @@ fn digest_open_file(mut f: &File, max: u64) -> Option<(Digest, u64)> {
         }
         hasher.update(&buf[..n]);
     }
+    before_final_stamp();
     let after = crate::sessions::Stamp::of_file(f)?;
     if after != before || total != before.size() {
         return None;

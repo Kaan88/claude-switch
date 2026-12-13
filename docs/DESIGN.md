@@ -4162,9 +4162,10 @@ holder session ID and hide time. The transcript stays in its own project directo
 while denying write and delete sharing. Open ancestor directories deny delete sharing
 to keep the checked path in place. The other supported systems use a no-overwrite
 rename. Switch checks the identity of the file at the hidden path before hashing it.
-If that identity still matches but the digest changed, Switch tries a no-overwrite
-rollback. An unverified identity or an occupied rollback destination leaves the names
-and record in place, and Switch reports both paths.
+If that identity still matches but the digest changed, Windows tries a no-overwrite
+rollback through the open handle. On Linux and macOS Switch keeps the hidden file and
+its record and reports both paths. Windows also preserves the names and record when
+the identity cannot be verified or a rollback fails, and reports both paths.
 
 Switch indexes only files ending in `.jsonl`. An isolated Claude Code 2.1.340
 `claude --resume` picker check showed the ordinary `.jsonl` control and excluded the
@@ -4180,8 +4181,10 @@ after the move keeps the record and reports both paths. An occupied original nam
 both files. Unreachable paths stay listed for a later scan.
 
 Refresh reads the index without taking a lock. An interrupted operation with the hidden name
-absent and a file at the original name stays listed. Switch calls it the visible transcript
-only after verifying both identity and digest. Choose **Forget this record** to remove
+absent and a file at the original name stays listed. Switch checks it with a read-only
+handle that allows concurrent reads, writes and renames on Windows. A size or
+modification-time change during the read leaves the row unverified. Switch calls it the
+visible transcript only after verifying both identity and digest. Choose **Forget this record** to remove
 that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
 and Forget also share an operation lock, so Forget cannot remove a record while its file
 is being moved. Recorded hidden sessions count as present for mark pruning.

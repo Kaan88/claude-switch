@@ -64,17 +64,72 @@ fn hides_and_restores_exact_bytes_without_moving_the_session_folder() {
 }
 
 #[test]
-fn rename_that_exposes_changed_bytes_is_put_back() {
+fn hide_preserves_changed_bytes_and_the_recovery_record() {
     let f = Fixture::new();
     let err =
         hide_impl(&f.roots, &f.config, &f.found, f.now, || Ok(()), |hidden| put(hidden, "new bytes")).unwrap_err();
-    assert!(err.to_string().contains("was put back"), "{err}");
-    assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), "new bytes");
+    let rows = list(&f.roots, &f.config).unwrap();
+    assert_eq!(rows.len(), 1);
+    #[cfg(windows)]
+    {
+        assert!(err.to_string().contains("was put back"), "{err}");
+        assert_eq!(fs::read_to_string(&f.found.key.file).unwrap(), "new bytes");
+        assert!(rows[0].can_forget);
+        assert_eq!(
+            rows[0].blocked.as_deref().unwrap(),
+            format!("A file exists at {}; its identity has not been verified", f.found.key.file.display())
+        );
+    }
+    #[cfg(unix)]
+    {
+        let original = &f.found.key.file;
+        let record = &rows[0].record;
+        let hidden = record.project.join(&record.hidden);
+        let message = err.to_string();
+        assert!(
+            message.contains(&hidden.display().to_string()) && message.contains(&original.display().to_string()),
+            "{err}"
+        );
+        assert!(!original.exists());
+        assert_eq!(fs::read_to_string(hidden).unwrap(), "new bytes");
+        assert!(!rows[0].can_forget);
+        assert!(rows[0].blocked.is_none());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn refresh_shares_the_visible_file_and_rejects_a_digest_when_size_or_time_changes() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let original = &f.found.key.file;
+    fs::rename(record.project.join(&record.hidden), original).unwrap();
+    let dir = Directory::open(&record.project).unwrap();
+    let reader = dir.read_file(&record.original).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(original).unwrap();
+    let sibling = original.with_extension("renamed");
+    fs::rename(original, &sibling).unwrap();
+    fs::rename(&sibling, original).unwrap();
+    assert_eq!(
+        list(&f.roots, &f.config).unwrap()[0].blocked.as_deref().unwrap(),
+        format!("Interrupted: the transcript is visible at {}", original.display())
+    );
+
+    // Change the timestamp after the exact bytes were read but before the final stamp.
+    let later = writer.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(10);
+    assert!(
+        super::super::digest_open_file_with(&reader, record.bytes, || writer.set_modified(later).unwrap()).is_none()
+    );
+    let reader = dir.read_file(&record.original).unwrap();
+    assert!(
+        super::super::digest_open_file_with(&reader, record.bytes, || writer.set_len(record.bytes + 1).unwrap())
+            .is_none()
+    );
     let rows = list(&f.roots, &f.config).unwrap();
     assert!(rows[0].can_forget);
     assert_eq!(
         rows[0].blocked.as_deref().unwrap(),
-        format!("A file exists at {}; its identity has not been verified", f.found.key.file.display())
+        format!("A file exists at {}; its identity has not been verified", original.display())
     );
 }
 

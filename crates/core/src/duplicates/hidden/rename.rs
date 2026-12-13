@@ -64,20 +64,37 @@ impl Directory {
     }
 
     pub fn open_file(&self, name: &str) -> io::Result<File> {
+        self.open_transcript(name, true)
+    }
+
+    pub fn read_file(&self, name: &str) -> io::Result<File> {
+        self.open_transcript(name, false)
+    }
+
+    fn open_transcript(&self, name: &str, for_rename: bool) -> io::Result<File> {
         #[cfg(windows)]
         let file = {
             use std::os::windows::fs::OpenOptionsExt as _;
             use windows_sys::Win32::Storage::FileSystem::{
-                DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+                DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            let (access, share) = if for_rename {
+                (FILE_GENERIC_READ | DELETE, FILE_SHARE_READ)
+            } else {
+                (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             };
             File::options()
-                .access_mode(FILE_GENERIC_READ | DELETE)
-                .share_mode(FILE_SHARE_READ)
+                .access_mode(access)
+                .share_mode(share)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(self.path.join(name))?
         };
         #[cfg(unix)]
-        let file = open_at(&self.handle, name.as_ref(), libc::O_NONBLOCK)?;
+        let file = {
+            let _ = for_rename;
+            open_at(&self.handle, name.as_ref(), libc::O_NONBLOCK)?
+        };
         let meta = file.metadata()?;
         if !meta.is_file() || is_reparse(&meta) {
             return Err(io::Error::other("The transcript must be a plain file"));

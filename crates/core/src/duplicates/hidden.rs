@@ -166,7 +166,9 @@ pub fn list(roots: &Roots, config: &Config) -> Result<Vec<Entry>, Refusal> {
                 Ok(None) => (None, false),
                 Ok(Some(dir)) => {
                     let path = dir.path.join(&record.original);
-                    let detail = if dir.open_file(&record.original).is_ok_and(|file| matches_record(&file, &record)) {
+                    let verified = dir.read_file(&record.original).is_ok_and(|file| matches_record(&file, &record))
+                        && dir.read_file(&record.original).is_ok_and(|file| identity_matches(&file, &record));
+                    let detail = if verified {
                         format!("Interrupted: the transcript is visible at {}", path.display())
                     } else {
                         format!("A file exists at {}; its identity has not been verified", path.display())
@@ -285,15 +287,26 @@ fn hide_impl(
         if digest_matches(&hidden, &record) {
             return Ok(record);
         }
-        match dir.rename(&hidden, &record.hidden, original) {
-            Ok(()) => Err(refused(
-                "The transcript changed during hiding and was put back. Its record was kept in Hidden duplicates.",
-            )),
-            Err(e) => Err(refused(format!(
-                "Could not put the transcript back ({e}). The recovery record was kept. Check {} and {}.",
+        #[cfg(windows)]
+        {
+            match dir.rename(&hidden, &record.hidden, original) {
+                Ok(()) => Err(refused(
+                    "The transcript changed during hiding and was put back. Its record was kept in Hidden duplicates.",
+                )),
+                Err(e) => Err(refused(format!(
+                    "Could not put the transcript back ({e}). The recovery record was kept. Check {} and {}.",
+                    hidden_path.display(),
+                    original_path.display()
+                ))),
+            }
+        }
+        #[cfg(unix)]
+        {
+            Err(refused(format!(
+                "The transcript changed during hiding. The recovery record was kept. Check {} and {}.",
                 hidden_path.display(),
                 original_path.display()
-            ))),
+            )))
         }
     })
 }
