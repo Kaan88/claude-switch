@@ -234,12 +234,12 @@ impl AppState {
             problems.push(format!("{} is a link and was left in place.", link.display()));
         }
         self.drain_marks();
-        if self.marks.forget(id) {
-            if self.marks_read_only {
+        if self.marks_read_only {
+            if self.marks.forget_or_keep_parent(id) {
                 problems.push("its marks were not removed: marks.json is read-only in this window.".into());
-            } else if let Err(e) = self.marks.save(&roots) {
-                problems.push(format!("its marks were not removed yet ({e})."));
             }
+        } else if let Err(e) = self.marks.forget_recycled(&roots, id) {
+            problems.push(format!("its marks were not removed yet ({e})."));
         }
         if let Err(e) = self.forget_meaning_of(id) {
             problems.push(format!("its kept summary was not removed ({e})."));

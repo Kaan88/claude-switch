@@ -809,16 +809,10 @@ impl Background {
                 .or_else(|| self.job_ends.get(&task.job))
                 .or_else(|| seen.and_then(|s| s.end.as_ref()));
             let tool = ItemId { offset: u64::MAX, block: index };
-            extra.push(unseen(
-                tool,
-                id.clone(),
-                task.job.clone(),
-                task.name.clone(),
-                task.start_ms,
-                alive,
-                end,
-                now_ms,
-            ));
+            let mut row =
+                unseen(tool, id.clone(), task.job.clone(), task.name.clone(), task.start_ms, alive, end, now_ms);
+            row.worker_call.clone_from(&task.worker_call);
+            extra.push(row);
         }
         for (job, seen) in &self.jobs_seen {
             if known.contains(job.as_str()) || carried.values().any(|t| &t.job == job) {
@@ -1455,7 +1449,7 @@ mod tests {
             &old,
             &lines(&[
                 json!({"type":"assistant","timestamp":"2026-12-04T10:00:00Z",
-                    "message":{"content":[{"id":"run","type":"tool_use","name":"mcp__workers__run","input":{"worker":"w","prompt":"p"}}]}}),
+                    "message":{"content":[{"id":"run","type":"tool_use","name":"mcp__workers__run","input":{"worker":"w","effort":"high","label":"review","prompt":"p"}}]}}),
                 answer(
                     "run",
                     "MCP tool \"workers/run\" started server-side task job_ab_1-review. It was moved to the background as task kcarried1 and keeps running on the server; you'll receive a notification with the result when it completes.",
@@ -1470,6 +1464,8 @@ mod tests {
         // The watch's own hold ends by the same rule as the panel's row.
         let late = clock("2026-12-04T10:00:01Z") + UNSEEN_TASK_MS;
         assert_eq!(watch.carry_at(late).open(), None, "no phantom holds the goal for ever");
+        // The original goes to the Recycle Bin after a handover: what was read of it stays.
+        std::fs::remove_file(&old).unwrap();
 
         put(
             &new,
@@ -1489,10 +1485,16 @@ mod tests {
         );
         assert_eq!(task.name, "workers/run");
         assert_eq!(task.expires_ms, Some(clock("2026-12-04T10:30:01Z") + UNSEEN_TASK_MS), "from its last sign of life");
+        let call = task.worker_call.as_deref().expect("the `run` call's worker, label and effort come with it");
+        assert_eq!(
+            (call.worker.as_deref(), call.effort.as_deref(), call.label.as_deref()),
+            (Some("w"), Some("high"), Some("review"))
+        );
         // Without the carry the `result` call alone still shows the job, under its job id.
         let alone = reader.mcp_tasks_with(&MonitorCarry::default(), now);
         assert_eq!(alone.len(), 1);
         assert_eq!((alone[0].id.as_str(), alone[0].status), ("job_ab_1-review", McpStatus::Running));
+        assert_eq!(alone[0].worker_call, None, "the window fills it from the calls it kept (`bridge::calls`)");
 
         let mut file = std::fs::OpenOptions::new().append(true).open(&new).unwrap();
         writeln!(
