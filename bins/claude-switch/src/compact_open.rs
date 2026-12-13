@@ -69,15 +69,20 @@ pub fn uses_file(text: &str) -> bool {
     text.encode_utf16().count() > 15_000
 }
 
+/// Whether `path` is one of the session's kept handovers and holds exactly `text` (reads at most
+/// one byte more than `text`).
+fn holds(roots: &Roots, id: &str, path: &Path, text: &str) -> bool {
+    if !compact::list(roots, id).is_ok_and(|files| files.iter().any(|f| f == path)) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut bytes = Vec::new();
+    file.take(text.len() as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes == text.as_bytes()
+}
+
 pub fn keep(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = previous
-        && compact::list(roots, id).is_ok_and(|files| files.iter().any(|f| f == path))
-        && let Ok(file) = std::fs::File::open(path)
-    {
-        let mut bytes = Vec::new();
-        if file.take(text.len() as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes == text.as_bytes() {
-            return Ok(path.to_owned());
-        }
+    if let Some(path) = previous.filter(|path| holds(roots, id, path, text)) {
+        return Ok(path.to_owned());
     }
     compact::save(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))
 }
@@ -86,16 +91,21 @@ pub fn keep(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Res
 /// exact text is saved marked as not yet opened, so a failure leaves it offered at the next
 /// start. The caller marks it opened on success.
 pub fn keep_unopened(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Result<PathBuf, String> {
-    let same = previous.filter(|path| {
-        compact::list(roots, id).is_ok_and(|files| files.iter().any(|f| f == *path))
-            && std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes())
-    });
-    match same {
+    match previous.filter(|path| holds(roots, id, path, text)) {
         Some(path) => {
             compact::mark_unopened(roots, path).map_err(|e| format!("Could not keep the handover: {e}"))?;
             Ok(path.to_owned())
         }
-        None => compact::save_unopened(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}")),
+        None => {
+            let saved =
+                compact::save_unopened(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+            // The edit is on disk with its mark: the earlier revision of this review keeps its
+            // file but no longer its mark, so only the newest is ever recovered.
+            if let Some(older) = previous {
+                compact::retire_unopened(roots, older).map_err(|e| format!("Could not keep the handover: {e}"))?;
+            }
+            Ok(saved)
+        }
     }
 }
 
@@ -654,10 +664,13 @@ mod tests {
         compact::release_owner(&roots);
         let offered: Vec<_> = compact::unopened_left(&roots).unwrap().into_iter().map(|(_, f)| f).collect();
         assert!(offered.contains(&edited), "{offered:?}");
-        // An accepted open settles the edited copy and the arrival copy together.
-        compact::settle_opened(&roots, &edited, Some(&arrival)).unwrap();
+        // Only the edit keeps its mark; the earlier revision is kept as a file.
+        assert_eq!(offered, std::slice::from_ref(&edited), "only the newest revision is recovered");
+        assert!(arrival.exists());
+        // Restart, a successful retry of the recovered edit, a second restart: nothing offered.
+        compact::settle_opened(&roots, &edited, None).unwrap();
+        compact::release_owner(&roots);
         assert!(compact::unopened_left(&roots).unwrap().is_empty());
-        assert!(!arrival.exists());
     }
 
     #[test]

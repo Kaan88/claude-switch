@@ -439,6 +439,15 @@ pub fn mark_opened(roots: &Roots, path: &Path) {
     }
 }
 
+/// The kept handover at `path` stays on disk but is no longer offered at the next start (an
+/// edited revision of the same review is). A mark that is already gone is fine.
+pub fn retire_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
+    if kept_id(roots, path).is_none() {
+        return Ok(());
+    }
+    settle_opened(roots, path, None)
+}
+
 /// The handover at `path` was opened: no longer offered, and the earlier copy saved on arrival
 /// (`arrival`, when it is another file) is deleted, both under one retention lock. Waits out a
 /// busy lock for a while; any failure is returned so the caller can say the recovery entry may
@@ -459,20 +468,25 @@ pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::
             }
         }
     };
+    // Everything is checked before anything is changed. Then the stale arrival entry is retired
+    // first and the submitted revision's mark is cleared last, so a failure in between leaves
+    // the submitted revision (the newest) as the recovery candidate, never the stale copy.
     check_mark_owner(&dir, path)?;
+    let arrival = arrival.filter(|a| *a != path && kept_id(roots, a).is_some());
+    if let Some(arrival) = arrival {
+        check_mark_owner(&dir, arrival)?;
+    }
     let gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     };
-    gone(fs::remove_file(path.with_extension(UNOPENED)))?;
-    if let Some(arrival) = arrival.filter(|a| *a != path && kept_id(roots, a).is_some()) {
-        check_mark_owner(&dir, arrival)?;
-        if arrival.with_extension(UNOPENED).try_exists()? {
-            gone(fs::remove_file(arrival))?;
-            gone(fs::remove_file(arrival.with_extension(UNOPENED)))?;
-        }
+    if let Some(arrival) = arrival
+        && arrival.with_extension(UNOPENED).try_exists()?
+    {
+        gone(fs::remove_file(arrival.with_extension(UNOPENED)))?;
+        gone(fs::remove_file(arrival))?;
     }
-    Ok(())
+    gone(fs::remove_file(path.with_extension(UNOPENED)))
 }
 
 /// Deletes a handover saved by [`save_unopened`] and never opened (its review was discarded).

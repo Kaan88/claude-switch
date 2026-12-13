@@ -292,6 +292,15 @@ mod tests {
         app.shell_notice = Default::default();
         assert!(format!("{:?}", app.info).contains("sync two"), "closing the shell bar leaves the other");
 
+        // Many failures never grow the bar past a few lines.
+        let many: Vec<_> =
+            (0..40).map(|n| failure("Could not open the folder", &format!("code {n} {}", "x".repeat(500)))).collect();
+        app.shell_notice = Default::default();
+        app.show_shell_failures(many);
+        let text = format!("{:?}", app.shell_notice.bar());
+        assert!(text.contains("and 37 more") && !text.contains("code 5 "), "{}", text.len());
+        assert!(text.len() < 1500, "{}", text.len());
+        app.shell_notice = Default::default();
         // An isolated queue: a report wakes the window, and the wake's drain shows it.
         let woke = std::sync::Arc::new(AtomicUsize::new(0));
         let queue = std::sync::Arc::new(Queue::default());

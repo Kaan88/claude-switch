@@ -31,7 +31,7 @@ pub struct Opts {
     /// Said after the shell's own words when the call fails.
     pub hint: Option<String>,
     /// Run on the worker thread after the call succeeded (and never after a failure). Its own
-    /// failure is shown like the call's, under "Could not finish opening".
+    /// failure is shown under "Opened, but not tidied up".
     pub on_ok: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
@@ -89,11 +89,9 @@ impl Queue {
                         if let Some(done) = on_ok
                             && let Err(e) = done()
                         {
-                            let detail = match &hint {
-                                Some(h) => format!("{e}. {h}"),
-                                None => e.to_string(),
-                            };
-                            lock(&queue.failed).push(Failure { title: "Could not finish opening", detail });
+                            // The call itself worked: the hint for a refusal does not apply.
+                            lock(&queue.failed)
+                                .push(Failure { title: "Opened, but not tidied up", detail: e.to_string() });
                         }
                     }
                     Err(e) => {

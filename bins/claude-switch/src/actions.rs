@@ -1399,15 +1399,30 @@ pub struct ShellNotice {
 }
 
 impl ShellNotice {
+    /// At most [`SHOWN`] lines, each cut short, then "and N more": the bar cannot take the window.
     pub(crate) fn bar(&self) -> Option<mdshared_ui::infobar::InfoBar> {
         use mdshared_ui::infobar::{InfoBar, Severity};
+        let clip = |s: &str| -> String {
+            if s.chars().count() > LINE_MAX {
+                format!("{}…", s.chars().take(LINE_MAX).collect::<String>())
+            } else {
+                s.to_owned()
+            }
+        };
         match self.failures.as_slice() {
             [] => None,
-            [one] => Some(InfoBar::new(Severity::Error, one.title, one.detail.clone()).closable(true)),
+            [one] => Some(InfoBar::new(Severity::Error, one.title, clip(&one.detail)).closable(true)),
             many => {
-                let lines: Vec<String> = many.iter().map(|f| format!("{}: {}", f.title, f.detail)).collect();
+                let mut lines: Vec<String> =
+                    many.iter().take(SHOWN).map(|f| clip(&format!("{}: {}", f.title, f.detail))).collect();
+                if many.len() > SHOWN {
+                    lines.push(format!("and {} more", many.len() - SHOWN));
+                }
                 Some(InfoBar::new(Severity::Error, "Could not open several things", lines.join("\n")).closable(true))
             }
         }
     }
 }
+
+const SHOWN: usize = 3;
+const LINE_MAX: usize = 200;

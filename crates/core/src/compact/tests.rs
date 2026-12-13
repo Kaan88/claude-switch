@@ -878,6 +878,12 @@ fn settling_an_opened_handover_clears_it_and_its_arrival_copy_together() {
     assert_eq!(unopened_left(&roots).unwrap().len(), 2);
     settle_opened(&roots, &edited, Some(&arrival)).unwrap();
     assert!(!arrival.exists() && edited.exists());
+    // Retiring a mark keeps the file and is fine twice.
+    let third = save_unopened(&roots, "session", "third").unwrap();
+    retire_unopened(&roots, &edited).unwrap();
+    retire_unopened(&roots, &edited).unwrap();
+    assert!(edited.exists() && !edited.with_extension("unopened").exists() && third.exists());
+    settle_opened(&roots, &third, None).unwrap();
     release_owner(&roots);
     assert!(unopened_left(&roots).unwrap().is_empty());
     assert!(settle_opened(&roots, &t.roots().home.join("nope.md"), None).is_err());
