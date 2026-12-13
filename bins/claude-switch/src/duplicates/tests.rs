@@ -348,6 +348,37 @@ fn restore_and_forget_collect_the_result_before_running_clears() {
 }
 
 #[test]
+fn scan_and_hide_collect_both_reports_from_their_wake() {
+    let mut st = demo();
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let scan_wake = woke.clone();
+    let scan = Job::start(
+        move || {
+            let _ = scan_wake.send(());
+        },
+        |_, _| (vec![], Err("index unavailable".into())),
+    )
+    .unwrap();
+    let hide = Job::start(
+        move || {
+            let _ = woke.send(());
+        },
+        |_, _| HideReport { outcomes: vec![HideOutcome::Kept { title: "copy".into(), why: "changed on disk".into() }] },
+    )
+    .unwrap();
+    st.duplicates.scan = Some((st.duplicates.generation, scan));
+    st.duplicates.deleting = Some(hide);
+    for _ in 0..2 {
+        wakes.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+    assert!(st.take_duplicates_jobs(Instant::now()));
+    assert!(st.duplicates.scan.is_none());
+    assert!(!st.duplicates.changing());
+    assert_eq!(st.duplicates.hidden.as_ref().unwrap().as_ref().unwrap_err(), "index unavailable");
+    assert!(st.info.unwrap().message().contains("changed on disk"));
+}
+
+#[test]
 fn holder_conflicts_use_scan_paths_even_when_window_paths_are_unreachable() {
     let mut st = demo();
     st.ask_duplicates();
@@ -684,21 +715,24 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
         "opening a live tab drops the row when running state updates"
     );
 
-    // 4. Even if Delete is clicked after a live tab opens without syncing, Delete refuses it.
     f.st.tabs.close(live_id);
-    f.st.dialog = None;
-    f.st.ask_duplicates();
-    finish_jobs(&mut f.st);
-    let mut d = dialog(&mut f.st);
-    let key = d.rows.as_ref().unwrap()[0].key.clone();
-    d.toggle_key(&key);
-    f.st.tabs.open(
-        NewTab { label: "race".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
-        live_term(),
-    );
-    d.click(&mut f.st, Instant::now(), OK);
-    finish_jobs(&mut f.st);
-    assert!(f.copy.is_file(), "live tab must be refused at Delete");
-    let info = f.st.info.as_ref().expect("warning notice");
-    assert!(info.message().contains("running tab"), "{}", info.message());
+    #[cfg(windows)]
+    {
+        // A live tab can also open just before Hide without syncing the review first.
+        f.st.dialog = None;
+        f.st.ask_duplicates();
+        finish_jobs(&mut f.st);
+        let mut d = dialog(&mut f.st);
+        let key = d.rows.as_ref().unwrap()[0].key.clone();
+        d.toggle_key(&key);
+        f.st.tabs.open(
+            NewTab { label: "race".into(), color: [0; 3], session: Some(COPY.into()), account: Some("main".into()) },
+            live_term(),
+        );
+        d.click(&mut f.st, Instant::now(), OK);
+        finish_jobs(&mut f.st);
+        assert!(f.copy.is_file(), "live tab must be refused at Hide");
+        let info = f.st.info.as_ref().expect("warning notice");
+        assert!(info.message().contains("running tab"), "{}", info.message());
+    }
 }

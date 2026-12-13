@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdshared_app::update::Version;
 use serde_json::{Value, json};
@@ -21,6 +21,9 @@ const MAX_SIGNATURE: usize = 4096;
 const MANIFEST: &str = "manifest.json";
 const SIGNATURE: &str = "manifest.json.sig";
 const MAX_BINARY: u64 = 1024 * 1024 * 1024;
+/// The proof and executable may be on a slow disk. Leave the version probe its own allowance.
+pub(super) const HASH_LIMIT: Duration = Duration::from_secs(60);
+const HASH_TIMEOUT: &str = "Switch could not verify its Claude Code SHA-256 within the time limit";
 
 #[cfg(not(test))]
 const PROGRAM: &str = super::install::PROGRAM;
@@ -388,7 +391,9 @@ struct Probe {
 impl Probe {
     fn run(&self, stamp: &ProbeStamp, expected: &Version, limit: Duration) {
         self.result.get_or_init(|| {
-            verify_installed(stamp, expected)?;
+            let proof_stamp = stamp.clone();
+            let expected_version = expected.clone();
+            hash_phase(HASH_LIMIT, move |until| verify_installed(&proof_stamp, &expected_version, until))?;
             stamp.check()?;
             let version = lookup::read_own_version(&stamp.program, limit)?;
             stamp.check()?;
@@ -532,7 +537,29 @@ fn read_proof(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn verify_installed(stamp: &ProbeStamp, version: &Version) -> Result<(), String> {
+/// A blocked filesystem read must not hold the lookup. The worker only reads files, and stops
+/// between chunks if a read returns after the deadline. Only the waiting caller can start Claude.
+fn hash_phase(
+    limit: Duration,
+    hash: impl FnOnce(Instant) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (done, result) = sync_channel(1);
+    let until = Instant::now() + limit;
+    std::thread::Builder::new()
+        .name("claude-release-hash".into())
+        .spawn(move || {
+            let _ = done.send(hash(until));
+        })
+        .map_err(|e| format!("Claude Code hash verification could not start ({e})"))?;
+    match result.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(HASH_TIMEOUT.into()),
+        Err(RecvTimeoutError::Disconnected) => Err("Claude Code hash verification stopped unexpectedly".into()),
+    }
+}
+
+fn verify_installed(stamp: &ProbeStamp, version: &Version, until: Instant) -> Result<(), String> {
     let dir = stamp.program.parent().ok_or("Switch's Claude Code has no release folder")?;
     let body = read_proof(&dir.join(MANIFEST), MAX_MANIFEST)?;
     let signature = read_proof(&dir.join(SIGNATURE), MAX_SIGNATURE)?;
@@ -543,8 +570,12 @@ fn verify_installed(stamp: &ProbeStamp, version: &Version) -> Result<(), String>
     if FileStamp::read(&executable)? != stamp.binary {
         return Err("Switch's Claude Code changed before verification".into());
     }
-    verified_copy(&mut executable, &mut io::sink(), size, &checksum, &|| false)
-        .map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})"))
+    let expired = || Instant::now() >= until;
+    let result = verified_copy(&mut executable, &mut io::sink(), size, &checksum, &expired);
+    if expired() {
+        return Err(HASH_TIMEOUT.into());
+    }
+    result.map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})"))
 }
 
 #[cfg(test)]
@@ -706,6 +737,19 @@ pub fn headless(program: &Path) -> Result<claude_switch_core::naming::Program<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_hash_returns_a_repairable_failure_with_its_own_deadline() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let error = hash_phase(Duration::from_millis(10), move |_| {
+            let _ = blocked.recv();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, HASH_TIMEOUT);
+        drop(release);
+        assert_eq!(hash_phase(Duration::from_secs(5), |_| Ok(())), Ok(()));
+    }
 
     #[test]
     fn verifies_the_manifest_size_and_digest_before_the_binary_can_run() {

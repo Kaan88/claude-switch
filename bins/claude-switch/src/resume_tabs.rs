@@ -190,8 +190,6 @@ pub struct Restore {
     started: bool,
     verified_owners: HashSet<(u64, String)>,
     external_owners: ownership::PendingOwners,
-    /// Folders whose OpenCode tab this restore already reopened with `--continue`.
-    opencode_continued: HashSet<String>,
     /// The last process list the running poll read off the window's thread (`identify_tabs`).
     pub(crate) processes: Option<process::Snapshot>,
 }
@@ -951,13 +949,21 @@ impl AppState {
     }
 
     pub fn dismiss_tab_restore(&mut self) {
+        self.dismiss_saved_tabs(false);
+    }
+
+    /// Changing the reopen setting to Never clears the whole previous offer.
+    pub(crate) fn clear_tab_restore(&mut self) {
+        self.dismiss_saved_tabs(true);
+    }
+
+    fn dismiss_saved_tabs(&mut self, all: bool) {
         self.autosave_drain();
-        let reset_all = self.win_file.restore_tabs == RestoreTabs::Never
-            || self.restore.pending.is_empty() && self.restore.retry_count() == 0;
+        let reset_all = all || self.restore.pending.is_empty() && self.restore.retry_count() == 0;
         if self.autosave.unread {
             self.restore.answered_unread.extend(self.restore.pending.iter().map(Entry::answer_key));
         }
-        if self.win_file.restore_tabs == RestoreTabs::Never {
+        if all {
             self.restore.deferred.clear();
         } else if self.restore.pending.is_empty() {
             self.restore.take_retry_rows();
@@ -979,7 +985,7 @@ impl AppState {
             self.checkpoint_input(Instant::now());
         } else if let Some(file) = path(&self.source) {
             let own = if self.win_file.restore_tabs == RestoreTabs::Never {
-                Vec::new()
+                self.update_retry_rows()
             } else {
                 self.rows_to_save(rows(&self.tabs, true))
             };
@@ -1004,8 +1010,10 @@ impl AppState {
             // A crash inside a launch must not launch the same batch at every startup.
             // Commit a manual-only copy first; if that fails, leave the offer manual.
             if let Some(file) = path(&self.source) {
+                let offered =
+                    if self.win_file.restore_tabs == RestoreTabs::Never { offer::UPDATE_RETRY } else { offer::MANUAL };
                 for row in &mut self.restore.pending {
-                    row.offered = offer::MANUAL;
+                    row.offered = offered;
                 }
                 let snapshot = self.rows_to_save(rows(&self.tabs, true));
                 if let Err(e) = self.commit_tab_rows(&file, snapshot) {
@@ -1088,7 +1096,6 @@ impl AppState {
         self.restore.settled.clear();
         self.restore.active = None;
         self.restore.initial = None;
-        self.restore.opencode_continued.clear();
         if !failures.is_empty() {
             self.toast(format!("{TOAST_PREFIX}{}", failures.join("; ")), now);
         }
@@ -1314,11 +1321,10 @@ impl AppState {
     fn restore_opencode(&mut self, item: &Entry) {
         // `--continue` is the folder's last session: only one tab per folder may take it, or two
         // tabs would show the same session. The others start fresh.
-        let start = if self.restore.opencode_continued.insert(folder_key(&item.cwd)) {
-            crate::opencode_tab::Start::Continue
-        } else {
-            crate::opencode_tab::Start::Fresh
-        };
+        let folder = folder_key(&item.cwd);
+        let already_open =
+            self.tabs.list.iter().filter_map(|tab| tab.opencode.as_deref()).any(|cwd| folder_key(cwd) == folder);
+        let start = if already_open { crate::opencode_tab::Start::Fresh } else { crate::opencode_tab::Start::Continue };
         match self.open_opencode_tab(&item.cwd, start) {
             Ok(id) => {
                 if let Some(panes) = &item.panes {
@@ -1723,8 +1729,27 @@ mod tests {
             .map(|t| (t.opencode.clone().unwrap(), t.term.screen.row_text(0).contains("--continue")))
             .collect();
         assert_eq!(starts, [(a.clone(), true), (a, false), (b, true)]);
-        // A later restore (another window run) starts its own count.
-        assert!(app.restore.opencode_continued.is_empty());
+    }
+
+    #[test]
+    fn retrying_an_opencode_tab_starts_fresh_if_the_first_tab_reopened() {
+        let dir = crate::testing::Scratch::new("cs-opencode-retry");
+        let folder = dir.join("missing");
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.scanned = true;
+        app.restore.pending.push_back(Entry::opencode(folder.clone(), false));
+        app.begin_tab_restore(Instant::now());
+        assert!(app.tabs.list[0].term.screen.row_text(0).contains("--continue"));
+
+        // The second attempt fails before spawning because the folder is unavailable.
+        app.source = Source::Real(claude_switch_core::Roots { home: dir.to_path_buf(), appdata: dir.to_path_buf() });
+        app.restore.pending.push_back(Entry::opencode(folder, true));
+        app.begin_tab_restore(Instant::now());
+        assert_eq!(app.restore.retry_count(), 1);
+        app.source = Source::Demo;
+        app.begin_tab_restore(Instant::now());
+        assert_eq!(app.tabs.list.len(), 2);
+        assert!(app.tabs.list[1].term.screen.row_text(0).contains("new session"));
     }
 
     #[test]

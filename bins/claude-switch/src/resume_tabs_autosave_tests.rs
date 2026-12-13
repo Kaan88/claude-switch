@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::super::{Entry, READ_FAILS, decode, saved_id};
 use super::*;
 use crate::source::Source;
@@ -1396,6 +1398,56 @@ fn an_update_reopen_failure_survives_when_ordinary_reopen_is_off() {
     assert_eq!(next.restore.retry_count(), 1);
     next.dismiss_tab_restore();
     assert!(saved(&file).is_empty(), "explicit dismissal retires the failed row");
+}
+
+#[test]
+fn dismissing_an_update_recovery_batch_preserves_the_next_batch_and_its_draft() {
+    use super::super::offer::{OFFER_CAP, UPDATE_RETRY};
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-dismiss-update-batch");
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    let draft = crate::view::chat::Draft { text: "not in the first batch".into(), ..Default::default() };
+    let entries = || {
+        (0..=OFFER_CAP)
+            .map(|n| Entry {
+                offered: UPDATE_RETRY,
+                draft: (n == OFFER_CAP).then(|| draft.clone()),
+                ..row(&format!("{n:08x}-0000-0000-0000-000000000000"))
+            })
+            .collect::<VecDeque<_>>()
+    };
+    for already_saved in [false, true] {
+        if already_saved {
+            app.restore.deferred = entries();
+        } else {
+            app.restore.kept = entries().into();
+        }
+        assert_eq!(app.restore.retry_count(), OFFER_CAP);
+        app.dismiss_tab_restore();
+        assert_eq!(app.restore.retry_count(), 1);
+        assert_eq!(decode(&std::fs::read_to_string(&file).unwrap()), [entries().pop_back().unwrap()]);
+        app.clear_tab_restore();
+        assert!(saved(&file).is_empty());
+    }
+}
+
+#[test]
+fn an_interrupted_update_reopen_keeps_the_checkpoint_when_ordinary_reopen_is_off() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-interrupted-update-reopen");
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    app.restore.after_update = true;
+    app.scanned = true;
+    let draft = crate::view::chat::Draft { text: "keep the checkpoint draft".into(), ..Default::default() };
+    app.restore.pending = [Entry { draft: Some(draft.clone()), ..row(A) }, row(B)].into();
+    assert!(app.restore_tabs_if_always(Instant::now()));
+
+    // Start again from the pre-launch checkpoint, before any post-restore save.
+    let mut next = AppState::new(Source::Demo, None, app.win_file.clone());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    assert!(next.restore.pending.is_empty());
+    assert_eq!(next.restore.retry_count(), 2);
+    assert_eq!(next.restore.deferred[0].draft.as_ref(), Some(&draft));
+    assert_eq!(next.restore.deferred[1].id, B);
 }
 
 #[test]

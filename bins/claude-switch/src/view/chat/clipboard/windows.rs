@@ -120,6 +120,25 @@ impl Open {
         id != 0 && unsafe { IsClipboardFormatAvailable(id) } != 0
     }
 
+    fn staged_picture(&self, marker: u32) -> bool {
+        if !self.available(marker) {
+            return false;
+        }
+        // SAFETY: The clipboard stays open across both reads. The private marker stores a
+        // fixed-width window handle, which also works between 32-bit and 64-bit Switch.
+        unsafe {
+            let owner = GetClipboardOwner() as usize as u64;
+            let data = GetClipboardData(marker);
+            if owner == 0 || data.is_null() || GlobalSize(data) < size_of::<u64>() {
+                return false;
+            }
+            formats::with_global(data, |ptr| {
+                marker_matches_owner(owner, std::slice::from_raw_parts(ptr.cast(), size_of::<u64>()))
+            })
+            .unwrap_or(false)
+        }
+    }
+
     fn read(&self, id: u32, room: usize) -> Result<Format, ReadError> {
         // SAFETY: Only HGLOBAL formats reach this method. This guard keeps the clipboard open;
         // the OS owns the handle, so lock it only long enough to copy its bounded contents.
@@ -242,10 +261,11 @@ pub(crate) fn copy_text(text: &str) -> Result<(), &'static str> {
         return Err(super::COPY_FAILED);
     }
     let open = Open::new(Some(&owner))?;
-    // Check the marker under the same open as the write. Another process can stage a picture too.
-    // SAFETY: The clipboard is open here and GetClipboardOwner takes no pointers.
-    let staged = STAGING.load(Ordering::Acquire) || open.available(marker) && !unsafe { GetClipboardOwner() }.is_null();
-    copy_if_unstaged(staged, || open.empty() && entry.publish())
+    copy_if_unstaged(open.staged_picture(marker), || open.empty() && entry.publish())
+}
+
+fn marker_matches_owner(owner: u64, marker: &[u8]) -> bool {
+    owner != 0 && marker.first_chunk::<8>().is_some_and(|bytes| u64::from_le_bytes(*bytes) == owner)
 }
 
 fn copy_if_unstaged(staged: bool, publish: impl FnOnce() -> bool) -> Result<(), &'static str> {
@@ -436,7 +456,8 @@ impl Lease {
         let write_failed = ShowError::Other(WRITE);
         // The worker already prepared the large global blocks. Only the two tiny tags need
         // allocation here. Back up the clipboard under the same lock used for the replacement.
-        let mut marker = Entry::bytes(session.marker, &[1]).ok_or(write_failed)?;
+        let owner = (session.owner.0 as usize as u64).to_le_bytes();
+        let mut marker = Entry::bytes(session.marker, &owner).ok_or(write_failed)?;
         let mut entries = vec![Entry::bytes(session.excluded, &[0; 4]).ok_or(write_failed)?];
         entries.extend(picture.formats.into_iter().map(|(id, block)| block.into_entry(id)));
         let open = Open::new(Some(&session.owner)).map_err(ShowError::Other)?;
@@ -446,7 +467,7 @@ impl Lease {
             }
         } else {
             // A second Switch window must not take our staged image as its backup.
-            if open.available(session.marker) && !unsafe { GetClipboardOwner() }.is_null() {
+            if open.staged_picture(session.marker) {
                 return Err(ShowError::Other(super::BUSY));
             }
             self.saved = Some(open.save().for_send(allow_loss)?);
@@ -593,8 +614,18 @@ fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -
 mod tests {
     #[test]
     fn a_staged_picture_refuses_text_copy_before_touching_any_clipboard_formats() {
-        assert_eq!(super::copy_if_unstaged(true, || panic!("would empty the clipboard")), Err(super::super::BUSY));
-        assert_eq!(super::copy_if_unstaged(false, || true), Ok(()));
+        let marker = 42u64.to_le_bytes();
+        assert_eq!(
+            copy_if_unstaged(marker_matches_owner(42, &marker), || panic!("would empty the clipboard")),
+            Err(super::super::BUSY)
+        );
+        assert_eq!(
+            copy_if_unstaged(marker_matches_owner(43, &marker), || true),
+            Ok(()),
+            "manager republished the formats under a new owner"
+        );
+        assert!(!marker_matches_owner(0, &[0; 8]));
+        assert!(!marker_matches_owner(42, &[1]));
     }
 
     #[test]

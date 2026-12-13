@@ -473,30 +473,31 @@ impl AppState {
     /// Collects completed duplicate scan and hide background jobs. True when state changed.
     pub fn take_duplicates_jobs(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if let Some((generation, job)) = &self.duplicates.scan {
-            if let Some((found, hidden)) = job.take() {
-                let generation = *generation;
-                self.duplicates.scan = None;
+        if let Some((generation, job)) = &self.duplicates.scan
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
+        {
+            let generation = *generation;
+            self.duplicates.scan = None;
+            if let PollJob::Done((found, hidden)) = outcome {
                 self.apply_hidden_duplicates(hidden);
                 self.duplicates_found(generation, found);
-                changed = true;
-            } else if !job.running() {
-                let generation = *generation;
-                self.duplicates.scan = None;
+            } else {
                 self.duplicates_found(generation, Vec::new());
-                changed = true;
             }
+            changed = true;
         }
-        if let Some(job) = &self.duplicates.deleting {
-            if let Some(report) = job.take() {
-                self.duplicates.deleting = None;
+        if let Some(job) = &self.duplicates.deleting
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
+        {
+            self.duplicates.deleting = None;
+            if let PollJob::Done(report) = outcome {
                 self.finish_delete_duplicates(now, report);
-                changed = true;
-            } else if !job.running() {
-                self.duplicates.deleting = None;
+            } else {
                 self.error("Duplicates not hidden", "The duplicate hide worker stopped unexpectedly.".into());
-                changed = true;
             }
+            changed = true;
         }
         if let Some((action, job)) = &self.duplicates.editing_hidden
             && let outcome = poll_job(job)

@@ -572,6 +572,39 @@ fn an_address_that_does_not_answer_lets_the_tabs_open_after_five_seconds() {
 }
 
 #[test]
+fn a_listed_private_copy_check_can_outlast_the_plain_version_guard() {
+    let dir = Scratch::created("cs-cc-hash-guard");
+    let mut app = window(seams(&dir, None, Vec::new()));
+    let ask = ask(&dir, "https://updates.example/cs".into(), None, no_fetch(), 0);
+    let (reported, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let job = Job::start(
+        || {},
+        move |_, progress| {
+            progress.report(1, 1);
+            let _ = reported.send(());
+            let _ = wait.recv();
+            lookup::run(&ask, || {})
+        },
+    )
+    .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let started = Instant::now();
+    let version_limit = Duration::from_secs(15);
+    let guard = lookup_guard(version_limit, true);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.cc_update.phase = Phase::Looking { job, started, listed: false, guard, cancel: cancel.clone() };
+    app.cc_update_tick(started + lookup_guard(version_limit, false));
+    assert!(app.cc_update.holds(), "still giving the installed copy time to verify");
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+    app.cc_update_tick(started + guard);
+    assert!(!app.cc_update.holds(), "a stuck check still has a backstop");
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    drop(release);
+}
+
+#[test]
 fn skip_this_time_ends_the_installer_and_opens_the_tabs_on_the_installed_version() {
     let dir = Scratch::created("cs-cc-skip");
     let program = stand_in(&dir, "2.1.333");

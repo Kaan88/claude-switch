@@ -357,6 +357,7 @@ fn version_command(command: &mut Command, limit: Duration) -> Result<Version, St
     command.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     no_window(command);
     let mut child = spawn_written(command).map_err(|e| format!("claude --version could not start ({e})"))?;
+    let until = Instant::now() + limit;
     // Read on a thread of its own, its lines handed over as they come: after the program has
     // ended, the pipe may stay open for as long as another process holds its other end (one
     // started at the same moment elsewhere in Switch can inherit it), so it is not read to its end.
@@ -371,7 +372,6 @@ fn version_command(command: &mut Command, limit: Duration) -> Result<Version, St
             }
         });
     }
-    let until = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,

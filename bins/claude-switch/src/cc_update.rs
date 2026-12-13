@@ -56,6 +56,13 @@ pub const COPY_INSTALL: u32 = 0x4600_0002;
 /// The line that installs Claude Code (PowerShell on Windows, a shell elsewhere).
 pub const INSTALL_LINE: &str = install::REINSTALL;
 
+fn lookup_guard(version_limit: Duration, checks_hash: bool) -> Duration {
+    let hash_limit = if checks_hash { own::HASH_LIMIT } else { Duration::ZERO };
+    // The first list request runs beside the private check. Leave room to confirm a cached list
+    // after the probe and for the worker to report its result.
+    hash_limit + version_limit + LOOKUP_LIMIT + Duration::from_secs(1)
+}
+
 /// A notice of the update, shown in the info bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -188,7 +195,7 @@ enum Phase {
         started: Instant,
         /// Once the list is known, the installed version may still be read.
         listed: bool,
-        /// How long the whole lookup may take once the list is known (the version, a second ask).
+        /// Overall backstop once the list is known, including private hashing when applicable.
         guard: Duration,
         /// Set when the window gives up: the lookup then writes nothing.
         cancel: Arc<AtomicBool>,
@@ -404,8 +411,7 @@ impl AppState {
             cancel: cancel.clone(),
             install,
         };
-        // Once the list is known: the version, and the address asked again before an install.
-        let guard = seams.version_limit + LOOKUP_LIMIT + Duration::from_secs(1);
+        let guard = lookup_guard(seams.version_limit, ask.own_version.is_some() && ask.program.is_some());
         let wake = self.wake_fn();
         self.cc_update.attempt =
             Some(Attempt { prefs: self.config.updates.clone(), seams, private, permit: Arc::new(Mutex::new(true)) });
@@ -515,7 +521,7 @@ impl AppState {
                     let base = self.config.updates.base.clone();
                     Some(format!("{base} did not answer within {} seconds", LOOKUP_LIMIT.as_secs()))
                 } else if *listed && waited >= *guard {
-                    Some("the installed Claude Code's version could not be read in time".to_owned())
+                    Some("the installed Claude Code could not be checked in time".to_owned())
                 } else {
                     None
                 };

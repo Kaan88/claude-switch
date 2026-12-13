@@ -18,7 +18,8 @@ use crate::state::AppState;
 
 /// A row offered and ignored in this many runs is not offered again.
 pub(super) const OFFERS_MAX: u8 = 3;
-/// An update-forced reopen failed while ordinary reopening was disabled. Keep it for manual retry.
+/// An update-forced reopen may have failed or been interrupted while ordinary reopening was
+/// disabled. Keep its rows for manual retry.
 pub(super) const UPDATE_RETRY: u8 = u8::MAX - 1;
 pub(super) const MANUAL: u8 = u8::MAX;
 /// The most rows offered at once, counting those ignored before.
