@@ -23,7 +23,29 @@ const SIGNATURE: &str = "manifest.json.sig";
 const MAX_BINARY: u64 = 1024 * 1024 * 1024;
 /// The proof and executable may be on a slow disk. Leave the version probe its own allowance.
 pub(super) const HASH_LIMIT: Duration = Duration::from_secs(60);
-const HASH_TIMEOUT: &str = "Switch could not verify its Claude Code SHA-256 within the time limit";
+pub(super) const HASH_TIMEOUT: &str =
+    "Switch could not verify its Claude Code SHA-256 within the time limit. Try launching Claude Code again.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProbeError {
+    HashTimeout,
+    Failed(String),
+}
+
+impl From<String> for ProbeError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HashTimeout => HASH_TIMEOUT,
+            Self::Failed(why) => why,
+        })
+    }
+}
 
 #[cfg(not(test))]
 const PROGRAM: &str = super::install::PROGRAM;
@@ -206,7 +228,7 @@ impl Own {
                 .spawn(move || worker.run(&stamp, &version, lookup::VERSION_LIMIT))
                 .map_err(|e| {
                     let why = format!("the version check could not start ({e})");
-                    let _ = probe.result.set(Err(why.clone()));
+                    let _ = probe.result.set(Err(why.clone().into()));
                     hint(why)
                 })?;
         }
@@ -214,7 +236,10 @@ impl Own {
             .result
             .get()
             .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, VerificationPending(probe.clone())))?;
-        require_version(actual, &release.version).map_err(hint)?;
+        require_version(actual, &release.version).map_err(|error| match error {
+            ProbeError::HashTimeout => io::Error::new(io::ErrorKind::TimedOut, HASH_TIMEOUT),
+            ProbeError::Failed(why) => hint(why),
+        })?;
         Ok(program)
     }
 }
@@ -264,6 +289,10 @@ pub(crate) struct VerificationPending(Arc<Probe>);
 impl VerificationPending {
     pub(crate) fn finished(&self) -> bool {
         self.0.result.get().is_some()
+    }
+
+    pub(crate) fn timeout(&self) -> Option<&'static str> {
+        matches!(self.0.result.get(), Some(Err(ProbeError::HashTimeout))).then_some(HASH_TIMEOUT)
     }
 }
 
@@ -384,7 +413,7 @@ impl FileStamp {
 
 #[derive(Default)]
 struct Probe {
-    result: OnceLock<Result<Version, String>>,
+    result: OnceLock<Result<Version, ProbeError>>,
     wake: Mutex<Option<Wake>>,
 }
 
@@ -412,9 +441,13 @@ static PROBES: Mutex<std::collections::VecDeque<(ProbeStamp, Arc<Probe>)>> =
 fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
     let stamp = ProbeStamp::read(program)?;
     let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, probe)) = probes.iter().find(|(cached, _)| *cached == stamp) {
+    if let Some((_, probe)) = probes
+        .iter()
+        .find(|(cached, probe)| *cached == stamp && !matches!(probe.result.get(), Some(Err(ProbeError::HashTimeout))))
+    {
         return Ok((stamp, probe.clone(), false));
     }
+    // A timeout completes that attempt for its waiters. The next request gets a fresh probe.
     let probe = Arc::new(Probe::default());
     probes.retain(|(cached, _)| cached.program != program);
     if probes.len() >= 16 {
@@ -424,16 +457,16 @@ fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
     Ok((stamp, probe, true))
 }
 
-fn require_version(actual: &Result<Version, String>, expected: &Version) -> Result<Version, String> {
+fn require_version(actual: &Result<Version, ProbeError>, expected: &Version) -> Result<Version, ProbeError> {
     let actual = actual.as_ref().map_err(Clone::clone)?;
     if actual != expected {
-        return Err(format!("Switch's Claude Code reported {actual}, expected {expected}"));
+        return Err(format!("Switch's Claude Code reported {actual}, expected {expected}").into());
     }
     Ok(actual.clone())
 }
 
 /// Blocking probe for lookup and installation workers. A subsequent launch reuses its result.
-pub fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, String> {
+pub(super) fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, ProbeError> {
     let (stamp, probe, _) = probe_for(program)?;
     probe.run(&stamp, expected, limit);
     require_version(probe.result.get().expect("completed probe"), expected)
@@ -541,8 +574,8 @@ fn read_proof(path: &Path, max: usize) -> Result<Vec<u8>, String> {
 /// between chunks if a read returns after the deadline. Only the waiting caller can start Claude.
 fn hash_phase(
     limit: Duration,
-    hash: impl FnOnce(Instant) -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
+    hash: impl FnOnce(Instant) -> Result<(), ProbeError> + Send + 'static,
+) -> Result<(), ProbeError> {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     let (done, result) = sync_channel(1);
     let until = Instant::now() + limit;
@@ -554,28 +587,42 @@ fn hash_phase(
         .map_err(|e| format!("Claude Code hash verification could not start ({e})"))?;
     match result.recv_timeout(until.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(HASH_TIMEOUT.into()),
-        Err(RecvTimeoutError::Disconnected) => Err("Claude Code hash verification stopped unexpectedly".into()),
+        Err(RecvTimeoutError::Timeout) => Err(ProbeError::HashTimeout),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("Claude Code hash verification stopped unexpectedly".to_owned().into())
+        }
     }
 }
 
-fn verify_installed(stamp: &ProbeStamp, version: &Version, until: Instant) -> Result<(), String> {
-    let dir = stamp.program.parent().ok_or("Switch's Claude Code has no release folder")?;
+fn verify_installed(stamp: &ProbeStamp, version: &Version, until: Instant) -> Result<(), ProbeError> {
+    #[cfg(test)]
+    if TEST_HASH_TIMEOUT.lock().unwrap().take_if(|path| path == &stamp.program).is_some() {
+        return Err(ProbeError::HashTimeout);
+    }
+    let dir = stamp.program.parent().ok_or_else(|| "Switch's Claude Code has no release folder".to_owned())?;
     let body = read_proof(&dir.join(MANIFEST), MAX_MANIFEST)?;
     let signature = read_proof(&dir.join(SIGNATURE), MAX_SIGNATURE)?;
     check_signature(&body, &signature)?;
-    let platform = platform().ok_or(UNSUPPORTED)?;
+    let platform = platform().ok_or_else(|| UNSUPPORTED.to_owned())?;
     let (checksum, size) = manifest_asset(&body, version, platform)?;
     let mut executable = open_release_file(&stamp.program)?;
     if FileStamp::read(&executable)? != stamp.binary {
-        return Err("Switch's Claude Code changed before verification".into());
+        return Err("Switch's Claude Code changed before verification".to_owned().into());
     }
     let expired = || Instant::now() >= until;
     let result = verified_copy(&mut executable, &mut io::sink(), size, &checksum, &expired);
     if expired() {
-        return Err(HASH_TIMEOUT.into());
+        return Err(ProbeError::HashTimeout);
     }
-    result.map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})"))
+    result.map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})").into())
+}
+
+#[cfg(test)]
+static TEST_HASH_TIMEOUT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn time_out_hash_once(program: PathBuf) {
+    assert!(TEST_HASH_TIMEOUT.lock().unwrap().replace(program).is_none());
 }
 
 #[cfg(test)]
@@ -721,7 +768,8 @@ pub(crate) fn guard_spawn(program: &Path) -> io::Result<()> {
     let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
     match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
         Some(Ok(_)) => Ok(()),
-        Some(Err(why)) => Err(hint(why.clone())),
+        Some(Err(ProbeError::HashTimeout)) => Err(io::Error::new(io::ErrorKind::TimedOut, HASH_TIMEOUT)),
+        Some(Err(ProbeError::Failed(why))) => Err(hint(why.clone())),
         None => Err(hint("Switch's Claude Code has not been verified for this launch".into())),
     }
 }
@@ -746,7 +794,7 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert_eq!(error, HASH_TIMEOUT);
+        assert_eq!(error, ProbeError::HashTimeout);
         drop(release);
         assert_eq!(hash_phase(Duration::from_secs(5), |_| Ok(())), Ok(()));
     }

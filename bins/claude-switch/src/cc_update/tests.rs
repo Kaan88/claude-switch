@@ -1489,6 +1489,48 @@ fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_cop
 }
 
 #[test]
+fn a_private_copy_hash_timeout_allows_a_fresh_launch_check_without_downloading() {
+    let dir = Scratch::created("cs-cc-own-retry-hash");
+    let target = own::Own { home: dir.join("own") };
+    let version = v("2.1.335");
+    let stage = target.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    program_at(
+        &program,
+        "@echo ran>executed.txt\r\n@echo 2.1.335 (Claude Code)\r\n",
+        "echo ran > executed.txt\necho '2.1.335 (Claude Code)'\n",
+    );
+    own::record_for_test(&program, &version).unwrap();
+    target.publish(&target.snapshot().unwrap(), false, stage, &version).unwrap();
+    let marker = program.with_file_name("executed.txt");
+    own::time_out_hash_once(program.clone());
+
+    let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = downloads.clone();
+    let mut app = own_window(
+        &dir,
+        "2.1.335",
+        Arc::new(move |version, program, cancel| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            fake_release(version, program, cancel)
+        }),
+    );
+    until_released(&mut app);
+    assert_eq!(app.cc_update.outcome.as_deref(), Some(own::HASH_TIMEOUT));
+    assert_eq!(current(&target), program);
+    assert!(!marker.exists(), "timing out never executes the private copy");
+
+    own::follow(Some(target.clone()), true);
+    let result = own::program_for_worker(Path::new("claude")).unwrap();
+    let guard = own::guard_spawn(&program);
+    own::follow(None, false);
+    assert_eq!(result.unwrap(), program);
+    guard.unwrap();
+    assert!(marker.is_file(), "a fresh verification ran the same executable");
+    assert_eq!(downloads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn modified_private_executable_is_never_probed_and_startup_repairs_it() {
     let dir = Scratch::created("cs-cc-own-tamper");
     let target = own::Own { home: dir.join("own") };

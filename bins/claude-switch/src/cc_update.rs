@@ -608,6 +608,11 @@ impl AppState {
         self.cc_update.installed = answer.installed.as_ref().ok().cloned();
         self.cc_update.program = answer.program.clone();
         self.cc_update.stamp = answer.stamp.clone();
+        if answer.hash_timed_out {
+            self.cc_update.outcome = Some(own::HASH_TIMEOUT.into());
+            self.cc_notice(Notice::Warn, "Claude Code verification timed out", own::HASH_TIMEOUT.into());
+            return self.cc_release(now);
+        }
         // A missing or broken private copy is installed again from the newest passed version.
         if self.cc_update.own {
             let installed = answer.installed.as_ref().ok().cloned();
@@ -735,6 +740,10 @@ impl AppState {
         self.cc_update.installed = answer.installed.as_ref().ok().cloned();
         self.cc_update.program = answer.program.clone();
         self.cc_update.stamp = answer.stamp.clone();
+        if answer.hash_timed_out {
+            self.cc_update.outcome = Some(own::HASH_TIMEOUT.into());
+            return;
+        }
         if self.cc_update.own && answer.installed.is_err() {
             self.cc_update.outcome = Some(format!("Switch's copy is missing or broken. {}", own::REINSTALL));
             return self.cc_warn_newer();

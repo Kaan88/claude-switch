@@ -1118,7 +1118,12 @@ impl AppState {
         if !ready {
             return false;
         }
-        self.restore.pause = None;
+        if let Some(RestorePause::Version(probe)) = self.restore.pause.take()
+            && let Some(why) = probe.timeout()
+            && let Some(entry) = self.restore.pending.pop_front()
+        {
+            self.restore_failed(&entry, why);
+        }
         self.next_restore_tab(now);
         true
     }

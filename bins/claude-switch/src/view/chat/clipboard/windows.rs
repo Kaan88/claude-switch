@@ -120,22 +120,25 @@ impl Open {
         id != 0 && unsafe { IsClipboardFormatAvailable(id) } != 0
     }
 
-    fn staged_picture(&self, marker: u32) -> bool {
+    fn staged_picture(&self, markers: StagingMarkers) -> bool {
+        // SAFETY: The clipboard stays open while reading the owner and both marker formats.
+        let owner = unsafe { GetClipboardOwner() } as usize as u64;
+        markers.staged_by(owner, |format, expected| self.marker_matches(format, expected))
+    }
+
+    fn marker_matches(&self, marker: u32, expected: &[u8]) -> bool {
         if !self.available(marker) {
             return false;
         }
-        // SAFETY: The clipboard stays open across both reads. The private marker stores a
-        // fixed-width window handle, which also works between 32-bit and 64-bit Switch.
+        // SAFETY: Both marker formats contain HGLOBAL data. The clipboard is open and
+        // the slice stays within the allocation and is used only while the block is locked.
         unsafe {
-            let owner = GetClipboardOwner() as usize as u64;
             let data = GetClipboardData(marker);
-            if owner == 0 || data.is_null() || GlobalSize(data) < size_of::<u64>() {
+            if data.is_null() || GlobalSize(data) < expected.len() {
                 return false;
             }
-            formats::with_global(data, |ptr| {
-                marker_matches_owner(owner, std::slice::from_raw_parts(ptr.cast(), size_of::<u64>()))
-            })
-            .unwrap_or(false)
+            formats::with_global(data, |ptr| std::slice::from_raw_parts(ptr.cast::<u8>(), expected.len()) == expected)
+                .unwrap_or(false)
         }
     }
 
@@ -247,25 +250,38 @@ pub(in crate::view::chat) fn text(read_html: bool) -> Result<Option<String>, &'s
     })))
 }
 
-fn staging_marker() -> u32 {
-    // SAFETY: The format name is static and NUL terminated.
-    unsafe { RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.1")) }
+#[derive(Clone, Copy)]
+struct StagingMarkers {
+    current: u32,
+    legacy: u32,
+}
+
+impl StagingMarkers {
+    fn register() -> Option<Self> {
+        // SAFETY: The format names are static and NUL terminated. v1 carried a single byte,
+        // so the window handle is published only under v2.
+        let (current, legacy) = unsafe {
+            (
+                RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.2")),
+                RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.1")),
+            )
+        };
+        (current != 0 && legacy != 0).then_some(Self { current, legacy })
+    }
+
+    fn staged_by(self, owner: u64, mut matches: impl FnMut(u32, &[u8]) -> bool) -> bool {
+        // v1 cannot identify the window that wrote it. Honor it while the clipboard has an owner.
+        owner != 0 && (matches(self.current, &owner.to_le_bytes()) || matches(self.legacy, &[1]))
+    }
 }
 
 /// Publishes the original line endings to CF_UNICODETEXT with one attempt to open the clipboard.
 pub(crate) fn copy_text(text: &str) -> Result<(), &'static str> {
     let mut entry = Entry::bytes(UNICODE_TEXT, &encode_text(text)).ok_or(super::COPY_FAILED)?;
     let owner = Owner::new()?;
-    let marker = staging_marker();
-    if marker == 0 {
-        return Err(super::COPY_FAILED);
-    }
+    let markers = StagingMarkers::register().ok_or(super::COPY_FAILED)?;
     let open = Open::new(Some(&owner))?;
-    copy_if_unstaged(open.staged_picture(marker), || open.empty() && entry.publish())
-}
-
-fn marker_matches_owner(owner: u64, marker: &[u8]) -> bool {
-    owner != 0 && marker.first_chunk::<8>().is_some_and(|bytes| u64::from_le_bytes(*bytes) == owner)
+    copy_if_unstaged(open.staged_picture(markers), || open.empty() && entry.publish())
 }
 
 fn copy_if_unstaged(staged: bool, publish: impl FnOnce() -> bool) -> Result<(), &'static str> {
@@ -421,7 +437,7 @@ pub(in crate::view::chat) fn prepare(
 struct Session {
     _permit: Permit,
     owner: Owner,
-    marker: u32,
+    markers: StagingMarkers,
     excluded: u32,
     report: RestoreReport,
     wake: Option<crate::view::Wake>,
@@ -440,14 +456,14 @@ impl Lease {
         }
         let _permit = Permit;
         let owner = Owner::new().map_err(StartError::Other)?;
-        // SAFETY: Registered names are static and NUL terminated. The second format opts
-        // temporary pictures out of Windows clipboard history and sync.
-        let marker = staging_marker();
+        let markers = StagingMarkers::register().ok_or(StartError::Other(WRITE))?;
+        // SAFETY: The format name is static and NUL terminated. It opts temporary pictures out of
+        // Windows clipboard history and sync.
         let excluded = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
-        if marker == 0 || excluded == 0 {
+        if excluded == 0 {
             return Err(StartError::Other(WRITE));
         }
-        let session = Session { _permit, owner, marker, excluded, report, wake };
+        let session = Session { _permit, owner, markers, excluded, report, wake };
         Ok(Self { session: Some(session), saved: None, failed: false })
     }
 
@@ -457,17 +473,17 @@ impl Lease {
         // The worker already prepared the large global blocks. Only the two tiny tags need
         // allocation here. Back up the clipboard under the same lock used for the replacement.
         let owner = (session.owner.0 as usize as u64).to_le_bytes();
-        let mut marker = Entry::bytes(session.marker, &owner).ok_or(write_failed)?;
+        let mut marker = Entry::bytes(session.markers.current, &owner).ok_or(write_failed)?;
         let mut entries = vec![Entry::bytes(session.excluded, &[0; 4]).ok_or(write_failed)?];
         entries.extend(picture.formats.into_iter().map(|(id, block)| block.into_entry(id)));
         let open = Open::new(Some(&session.owner)).map_err(ShowError::Other)?;
         if self.saved.is_some() {
-            if !session.owner.owns(session.marker) {
+            if !session.owner.owns(session.markers.current) {
                 return Err(ShowError::Other(CHANGED));
             }
         } else {
             // A second Switch window must not take our staged image as its backup.
-            if open.staged_picture(session.marker) {
+            if open.staged_picture(session.markers) {
                 return Err(ShowError::Other(super::BUSY));
             }
             self.saved = Some(open.save().for_send(allow_loss)?);
@@ -488,7 +504,7 @@ impl Lease {
     }
 
     pub fn unchanged(&self) -> bool {
-        self.session.as_ref().is_some_and(|session| session.owner.owns(session.marker))
+        self.session.as_ref().is_some_and(|session| session.owner.owns(session.markers.current))
     }
 }
 
@@ -564,13 +580,13 @@ impl Pending {
         if self.failed {
             return Attempt::Failed;
         }
-        let Session { owner, marker, .. } = &self.session;
-        if !owner.owns(*marker) {
+        let Session { owner, markers, .. } = &self.session;
+        if !owner.owns(markers.current) {
             return Attempt::Kept;
         }
         let Ok(open) = Open::new(Some(owner)) else { return Attempt::Busy };
         // Recheck under OpenClipboard, so we do not override a copy that raced the open.
-        if !owner.owns(*marker) {
+        if !owner.owns(markers.current) {
             return Attempt::Kept;
         }
         if open.empty() && open.publish(&mut self.saved) { Attempt::Kept } else { Attempt::Failed }
@@ -614,18 +630,28 @@ fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -
 mod tests {
     #[test]
     fn a_staged_picture_refuses_text_copy_before_touching_any_clipboard_formats() {
-        let marker = 42u64.to_le_bytes();
+        let markers = StagingMarkers { current: 2, legacy: 1 };
+        let current = |format, expected: &[u8]| format == markers.current && expected == 42u64.to_le_bytes();
         assert_eq!(
-            copy_if_unstaged(marker_matches_owner(42, &marker), || panic!("would empty the clipboard")),
+            copy_if_unstaged(markers.staged_by(42, current), || panic!("would empty the clipboard")),
             Err(super::super::BUSY)
         );
         assert_eq!(
-            copy_if_unstaged(marker_matches_owner(43, &marker), || true),
+            copy_if_unstaged(markers.staged_by(43, current), || true),
             Ok(()),
             "manager republished the formats under a new owner"
         );
-        assert!(!marker_matches_owner(0, &[0; 8]));
-        assert!(!marker_matches_owner(42, &[1]));
+    }
+
+    #[test]
+    fn the_legacy_staging_marker_refuses_copy_while_the_clipboard_has_an_owner() {
+        let markers = StagingMarkers { current: 2, legacy: 1 };
+        let legacy = |format, expected: &[u8]| format == markers.legacy && expected == [1];
+        assert_eq!(
+            copy_if_unstaged(markers.staged_by(42, legacy), || panic!("would overwrite the old Switch")),
+            Err(super::super::BUSY)
+        );
+        assert!(!markers.staged_by(0, legacy), "an ownerless legacy marker is stale");
     }
 
     #[test]
