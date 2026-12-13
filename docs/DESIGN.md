@@ -967,8 +967,10 @@ use the answers' renderer on the bubble's colour. A fence may have at most one i
 as `rust`; the bubble reserves a header above the code for its language and Copy button. Paragraphs
 keep their typed line ends and fit their widest line, with 4 px for a code span's background
 (32 px more when a quote's or a table's box would otherwise wrap its text). A fenced block uses
-the available width. The bubble ends at the last line, code box, table or quote, without the gap
-below it, and starts at a first heading's text, without the room above a heading.
+the available width. A fence inside a quote or a list item is read as the parser reads it, behind
+the `>` or the item's indent, and renders as code too. The bubble ends at the last line, code box,
+table, quote or rule, without the gap below it, and starts at a first heading's text, without the
+room above a heading.
 
 **When the whole message stays as typed.** Rendering must lose nothing but Markdown's marks.
 A picture, footnote, HTML (a tag, `<details>`), math, an indented code block or a link to
@@ -978,8 +980,10 @@ and code delimiters, accepted destinations, fence lines, whitespace and the mark
 `preview::line_marks`: a quote's `>`, a list's bullet or number, a task box, a heading's `#`s, a
 line that is only a rule, an underline or a table's delimiter row, a table row's pipes, and runs
 of `*`, `_` and `~` at a word's edge. A run beside a `/` or `\`, between two letters or digits, or
-the `__` of a name like `__init__` is not a mark, so `pkg/__init__.py`, `src/**/foo`, `2*3*4`
+the `__` that opens and closes a name (`__init__`, `__main__`, `__init_subclass__`, whose single
+underscores inside do not end the name) is not a mark, so `pkg/__init__.py`, `src/**/foo`, `2*3*4`
 or `__main__` taken as emphasis keeps the whole message plain (in code they are kept anyway).
+Table rows are looked up, not rescanned, so a long table is checked in time linear in its length.
 An escape that takes a backslash, a decoded `&amp;` or a dropped link definition also keeps the
 whole message plain. Messages over 64 KiB, messages without Markdown, and prompts in the Session view stay as
 typed. Only the look changes: the message's text is what was sent (`Body::raw`), so Copy, Copy message, Branch,

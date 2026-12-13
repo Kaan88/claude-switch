@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -392,24 +392,36 @@ fn line_marks(line: &[char], table_row: bool) -> Vec<bool> {
         }
         let before = start.checked_sub(1).filter(|&b| b >= at).map(|b| line[b]);
         let (after, next) = (line.get(i).copied(), line.get(i + 1).copied());
-        let dunder = |from: usize, step: isize| {
-            // The `__` on the other side of a name: `__init__`.
-            let mut k = from as isize;
-            while (0..line.len() as isize).contains(&k) && (line[k as usize].is_alphanumeric()) {
-                k += step;
+        // Underscores inside a word stay part of it (CommonMark intraword rules), so an opening
+        // or closing `__` of a name like `__init__` or `__init_subclass__` belongs to the name.
+        let is_dunder = |u_start: usize, u_end: usize| {
+            if u_end - u_start < 2 {
+                return false;
             }
-            k != from as isize
-                && (0..line.len() as isize).contains(&k)
-                && line[k as usize] == '_'
-                && line.get((k + step) as usize) == Some(&'_')
+            let word_char = |c: char| c.is_alphanumeric() || c == '_';
+            let mut low = u_start;
+            while low > at && word_char(line[low - 1]) {
+                low -= 1;
+            }
+            let mut high = u_end;
+            while high < line.len() && word_char(line[high]) {
+                high += 1;
+            }
+            (low == u_start || high == u_end)
+                && line[low..high].starts_with(&['_', '_'])
+                && line[low..high].ends_with(&['_', '_'])
+                && line[low..high].iter().any(|c| c.is_alphanumeric())
         };
-        let unders = i - start >= 2 && line[start..i].iter().all(|&c| c == '_');
-        let name = unders && ((word(after) && dunder(i, 1)) || (word(before) && dunder(start - 1, -1)));
+        let dunder_edge = || {
+            let lead_unders = line[start..i].iter().take_while(|&&c| c == '_').count();
+            let trail_unders = line[start..i].iter().rev().take_while(|&&c| c == '_').count();
+            (word(before) && is_dunder(start, start + lead_unders)) || (word(after) && is_dunder(i - trail_unders, i))
+        };
         let mark = !path(before)
             && !path(after)
             && !(word(before) && word(after))
-            && !name
-            && (opens(before) || ends(after, next));
+            && (opens(before) || ends(after, next))
+            && !dunder_edge();
         if mark {
             marks[start..i].fill(true);
         }
@@ -439,45 +451,239 @@ fn link_target(raw: &[char], open: usize) -> Option<usize> {
     None
 }
 
-/// Marker, run length and info after up to three leading spaces.
-fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
-    let body = line.trim_start_matches(' ');
+/// Leading space columns (`' '` = 1, `'\t'` = to the next 4-column tab stop) at `pos`, starting
+/// at `col` with `pending` virtual spaces left over from a tab a container already split.
+fn leading_indent(bytes: &[u8], pos: usize, col: usize, pending: usize) -> usize {
+    let mut indent = pending;
+    let mut c = col + pending;
+    for &b in &bytes[pos..] {
+        match b {
+            b' ' => {
+                indent += 1;
+                c += 1;
+            }
+            b'\t' => {
+                let step = 4 - (c % 4);
+                indent += step;
+                c += step;
+            }
+            _ => break,
+        }
+    }
+    indent
+}
+
+/// Consume up to `limit` columns of leading spaces/tabs, splitting a tab into `pending` virtual
+/// spaces when it reaches past `limit`.
+fn take_spaces(bytes: &[u8], pos: &mut usize, col: &mut usize, pending: &mut usize, limit: usize) {
+    let mut taken = 0;
+    while taken < limit {
+        if *pending > 0 {
+            let use_now = (*pending).min(limit - taken);
+            *pending -= use_now;
+            *col += use_now;
+            taken += use_now;
+            continue;
+        }
+        match bytes.get(*pos) {
+            Some(b' ') => {
+                *pos += 1;
+                *col += 1;
+                taken += 1;
+            }
+            Some(b'\t') => {
+                let step = 4 - (*col % 4);
+                *pos += 1;
+                let use_now = step.min(limit - taken);
+                *col += use_now;
+                *pending = step - use_now;
+                taken += use_now;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Marker, run length and info after up to three leading spaces at `(pos, col, pending)`.
+fn fence_marker_at(line: &str, mut pos: usize, mut col: usize, mut pending: usize) -> Option<(u8, usize, &str)> {
+    let bytes = line.as_bytes();
+    let indent = leading_indent(bytes, pos, col, pending);
+    if indent > 3 {
+        return None;
+    }
+    take_spaces(bytes, &mut pos, &mut col, &mut pending, indent);
+    let body = &line[pos..];
     let marker = *body.as_bytes().first()?;
-    if line.len() - body.len() > 3 || !matches!(marker, b'`' | b'~') {
+    if !matches!(marker, b'`' | b'~') {
         return None;
     }
     let n = body.bytes().take_while(|&b| b == marker).count();
-    (n >= 3).then_some((marker, n, body[n..].trim()))
+    let info = body[n..].trim();
+    (n >= 3 && (marker != b'`' || !info.contains('`'))).then_some((marker, n, info))
 }
 
-/// Remove only a parsed code block's fences, and mark which characters left may be Markdown's
-/// marks ([`line_marks`]; none inside code). The model doesn't distinguish indented code from
-/// fenced code, and stores only the first info word, so check the actual opening line.
+/// Marker, run length and info after up to three leading spaces.
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    fence_marker_at(line, 0, 0, 0)
+}
+
+/// Marker length (`-`/`*`/`+` or `1..=9` digits plus `.`/`)`) at `bytes[pos..]`, when followed
+/// by a space, tab or line end (CommonMark's list-item rule).
+fn list_marker_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    let rest = &bytes[pos..];
+    let len = match *rest.first()? {
+        b'-' | b'*' | b'+' => 1,
+        b if b.is_ascii_digit() => {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 9 || !matches!(rest.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    matches!(rest.get(len), None | Some(b' ' | b'\t' | b'\r' | b'\n')).then_some(len)
+}
+
+/// An enclosing container block around a code block, in CommonMark order (outermost first).
+#[derive(Clone, Copy)]
+enum CodeContainer {
+    Quote,
+    ListItem { indent: usize, line: u32 },
+}
+
+/// Strip `containers`'s prefixes from `line` (1-based `line_no`), returning the remaining slice's
+/// start position, column and any virtual spaces left from a split tab; `None` once a container
+/// ends before this line.
+fn strip_containers(line: &str, containers: &[CodeContainer], line_no: u32) -> Option<(usize, usize, usize)> {
+    let bytes = line.as_bytes();
+    let (mut pos, mut col, mut pending) = (0, 0, 0);
+    for &container in containers {
+        match container {
+            CodeContainer::Quote => {
+                let indent = leading_indent(bytes, pos, col, pending);
+                if indent > 3 {
+                    return None;
+                }
+                take_spaces(bytes, &mut pos, &mut col, &mut pending, indent);
+                if bytes.get(pos) != Some(&b'>') {
+                    return None;
+                }
+                pos += 1;
+                col += 1;
+                take_spaces(bytes, &mut pos, &mut col, &mut pending, 1);
+            }
+            CodeContainer::ListItem { indent, line: open_line } => {
+                if line_no == open_line {
+                    let pre = leading_indent(bytes, pos, col, pending);
+                    if pre > 3 {
+                        return None;
+                    }
+                    take_spaces(bytes, &mut pos, &mut col, &mut pending, pre);
+                    let marker = list_marker_len(bytes, pos)?;
+                    pos += marker;
+                    col += marker;
+                    take_spaces(bytes, &mut pos, &mut col, &mut pending, indent.saturating_sub(pre + marker));
+                } else {
+                    let spaces = leading_indent(bytes, pos, col, pending);
+                    let (mut after, mut after_col, mut after_pending) = (pos, col, pending);
+                    take_spaces(bytes, &mut after, &mut after_col, &mut after_pending, spaces);
+                    let blank = bytes[after..].iter().all(|b| matches!(b, b'\r' | b'\n'));
+                    if !blank && spaces < indent {
+                        return None;
+                    }
+                    take_spaces(bytes, &mut pos, &mut col, &mut pending, indent);
+                }
+            }
+        }
+    }
+    Some((pos, col, pending))
+}
+
+/// The enclosing quote and list-item containers of block `block_idx`, outermost first, with each
+/// list item's CommonMark continuation indent read from its opening line.
+fn code_containers(doc: &Document, lines: &[&str], block_idx: usize) -> Option<Vec<CodeContainer>> {
+    let mut ancestors = Vec::new();
+    let mut parent = doc.blocks[block_idx].parent;
+    while parent != mdview_core::model::NONE {
+        let b = &doc.blocks[parent as usize];
+        if matches!(b.kind, BlockKind::BlockQuote | BlockKind::Alert(_) | BlockKind::ListItem { .. }) {
+            ancestors.push(b);
+        }
+        parent = b.parent;
+    }
+    ancestors.reverse();
+    let mut containers = Vec::with_capacity(ancestors.len());
+    for anc in ancestors {
+        match anc.kind {
+            BlockKind::BlockQuote | BlockKind::Alert(_) => containers.push(CodeContainer::Quote),
+            BlockKind::ListItem { .. } => {
+                let open = *lines.get(anc.line.checked_sub(1)? as usize)?;
+                let (mut pos, mut col, mut pending) = strip_containers(open, &containers, anc.line)?;
+                let bytes = open.as_bytes();
+                let pre = leading_indent(bytes, pos, col, pending);
+                if pre > 3 {
+                    return None;
+                }
+                take_spaces(bytes, &mut pos, &mut col, &mut pending, pre);
+                let marker = list_marker_len(bytes, pos)?;
+                pos += marker;
+                col += marker;
+                let post = leading_indent(bytes, pos, col, pending);
+                let (mut after, mut after_col, mut after_pending) = (pos, col, pending);
+                take_spaces(bytes, &mut after, &mut after_col, &mut after_pending, post);
+                let blank = bytes[after..].iter().all(|b| matches!(b, b'\r' | b'\n'));
+                let indent = if blank || post == 0 || post >= 5 { pre + marker + 1 } else { pre + marker + post };
+                containers.push(CodeContainer::ListItem { indent, line: anc.line });
+            }
+            _ => {}
+        }
+    }
+    Some(containers)
+}
+
+/// Remove only a parsed code block's fences (and its enclosing quote/list prefixes on code lines),
+/// and mark which characters left may be Markdown's marks ([`line_marks`]; none inside code). The
+/// model doesn't distinguish indented code from fenced code, and stores only the first info word,
+/// so check the actual opening line as the parser reads it.
 fn without_fences(source: &str, doc: &Document) -> Option<(Vec<char>, Vec<bool>)> {
-    let mut blocks = doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::CodeBlock { .. })).peekable();
-    let rows: Vec<u32> =
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut blocks =
+        doc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.kind, BlockKind::CodeBlock { .. })).peekable();
+    let rows: HashSet<u32> =
         doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::TableRow { .. })).map(|b| b.line).collect();
-    let mut fence = None;
+    let mut fence: Option<(u8, usize, Vec<CodeContainer>)> = None;
     let (mut raw, mut marks) = (Vec::new(), Vec::new());
-    for (i, line) in source.split_inclusive('\n').enumerate() {
-        if blocks.next_if(|b| b.line as usize == i + 1).is_some() {
-            let (marker, len, info) = fence_marker(line)?;
+    for (i, &line) in lines.iter().enumerate() {
+        let line_no = i as u32 + 1;
+        if let Some((idx, _)) = blocks.next_if(|(_, b)| b.line == line_no) {
+            let containers = code_containers(doc, &lines, idx)?;
+            let (pos, col, pending) = strip_containers(line, &containers, line_no)?;
+            let (marker, len, info) = fence_marker_at(line, pos, col, pending)?;
             if info.split_whitespace().nth(1).is_some() {
                 return None;
             }
-            fence = Some((marker, len));
-        } else if let Some((marker, len)) = fence
-            && fence_marker(line).is_some_and(|(c, n, info)| c == marker && n >= len && info.is_empty())
-        {
-            fence = None;
-        } else if fence.is_some() {
-            raw.extend(line.chars());
-            marks.resize(raw.len(), false);
-        } else {
-            let chars: Vec<char> = line.chars().collect();
-            marks.extend(line_marks(&chars, rows.contains(&(i as u32 + 1))));
-            raw.extend(chars);
+            fence = Some((marker, len, containers));
+            continue;
         }
+        if let Some((marker, len, containers)) = &fence {
+            if let Some((pos, col, pending)) = strip_containers(line, containers, line_no) {
+                if fence_marker_at(line, pos, col, pending)
+                    .is_some_and(|(c, n, info)| c == *marker && n >= *len && info.is_empty())
+                {
+                    fence = None;
+                } else {
+                    raw.extend(line[pos..].chars());
+                    marks.resize(raw.len(), false);
+                }
+                continue;
+            }
+            // The enclosing quote or list item ended before a closing fence; this line is outside.
+            fence = None;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        marks.extend(line_marks(&chars, rows.contains(&line_no)));
+        raw.extend(chars);
     }
     Some((raw, marks))
 }
@@ -523,23 +729,42 @@ fn typed_lines(raw: &str) -> String {
 /// The space the renderer keeps under a code box (device px at scale 1).
 const BLOCK_GAP: f32 = 16.0;
 
+/// How many trailing [`BLOCK_GAP`]s the renderer leaves under `block` when it ends in a box or
+/// rule (`CodeBlock`, `Table`, `BlockQuote`, `Alert`, `ThematicBreak`), including at the end of a
+/// list. `None` when the block ends in text (whose lines already measure its bottom).
+fn trailing_box_gaps(doc: &Document, mut block: u32) -> Option<u32> {
+    let mut gaps = 0;
+    loop {
+        match doc.blocks[block as usize].kind {
+            BlockKind::CodeBlock { .. }
+            | BlockKind::Table
+            | BlockKind::BlockQuote
+            | BlockKind::Alert(_)
+            | BlockKind::ThematicBreak => return Some(gaps + 1),
+            BlockKind::List { .. } => {
+                gaps += 1;
+                block = doc.children(block).last()?;
+            }
+            BlockKind::ListItem { .. } => {
+                block = doc.children(block).last()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// What a laid out message takes: the width it needs, in logical px (its widest line, with room
 /// for a code span's background, or the whole width when it has a block that fills it), where
-/// its last line or box (a code box, a table, a quote) ends on the page (device px), without the
-/// gap the renderer keeps under it, and where its first line starts when it opens with a heading
-/// (the room above a heading's text is the page's, not the bubble's).
+/// its last line, box or rule (a code box, a table, a quote, a thematic break) ends on the page
+/// (device px), without the gap the renderer keeps under it, and where its first line starts when
+/// it opens with a heading (the room above a heading's text is the page's, not the bubble's).
 fn extent(r: &mut DocumentRenderer, doc: &Document, options: &Options) -> (f32, Option<f32>, Option<f32>) {
     let len = u32::try_from(doc.text.len()).unwrap_or(u32::MAX);
     let lines = r.selection_rects(doc, options, 0, len);
     let blocks = r.page_layout().map(|page| page.blocks().to_vec()).unwrap_or_default();
     let text = lines.iter().map(|line| line.y + line.h).reduce(f32::max);
-    let boxed = |b: &&mdview_render::BlockBox| {
-        matches!(
-            doc.blocks[b.block as usize].kind,
-            BlockKind::CodeBlock { .. } | BlockKind::Table | BlockKind::BlockQuote | BlockKind::Alert(_)
-        )
-    };
-    let block = blocks.last().filter(boxed).map(|b| b.y + b.height - (BLOCK_GAP * options.scale).round());
+    let gap = (BLOCK_GAP * options.scale).round();
+    let block = blocks.last().and_then(|b| trailing_box_gaps(doc, b.block).map(|n| b.y + b.height - n as f32 * gap));
     let bottom = match (text, block) {
         (Some(text), Some(block)) => Some(text.max(block)),
         (text, block) => text.or(block),
@@ -1067,6 +1292,126 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn dunder_names_with_intraword_underscores_stay_as_typed() {
+        for raw in [
+            "__init_subclass__",
+            "Rename **it** __init_subclass__ now",
+            "See __init_subclass__ and `code`",
+            "**Fix** in pkg/__init_subclass__.py",
+            "__a_b_c__",
+            "__a__b__",
+            "___init_subclass___",
+            "*__init_subclass__*",
+        ] {
+            assert_eq!(shown(raw), None, "{raw:?}");
+            assert!(Preview::sent(raw, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).is_none(), "{raw:?}");
+        }
+        // Double-underscore emphasis across words, or a dunder in inline code, still renders cleanly.
+        assert_eq!(shown("__two words__").as_deref(), Some("two words"));
+        assert_eq!(shown("__snake_case words__").as_deref(), Some("snake_case words"));
+        let coded = "Override `__init_subclass__` in **subclasses**";
+        let preview = Preview::sent(coded, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).unwrap();
+        let at = preview.text().find("__init_subclass__").unwrap();
+        assert_eq!(preview.copy_range(at..at + "__init_subclass__".len()), "__init_subclass__");
+    }
+
+    #[test]
+    fn a_sent_message_ends_below_its_last_rule() {
+        let sent = |raw: &str, scale| Preview::sent(raw, &LIGHT, [235, 235, 235], scale, 600.0, 15.0, None).unwrap();
+        let text = "above `the rule`";
+        let border = LIGHT.line;
+        for scale in [1.0_f32, 1.5] {
+            let alone = sent(text, scale).height();
+            for rule in ["***", "---", "___"] {
+                let raw = format!("{text}\n\n{rule}");
+                assert_eq!(shown(&raw).as_deref(), Some("above the rule"), "{rule}");
+                let with = sent(&raw, scale);
+                assert!(with.height() >= alone + 20.0, "{rule}@{scale}: {} after {alone}", with.height());
+                // Rasterize the rendered bubble and confirm the rule's border pixels lie inside it.
+                let rule_rows = with.active(|a| {
+                    let frame = a.renderer.view_frame(&with.doc, &with.options, with.top, with.end - with.top);
+                    let w = frame.bitmap.width as usize;
+                    let start_y = ((alone * scale).ceil() as usize).min(frame.bitmap.height as usize);
+                    (start_y..frame.bitmap.height as usize)
+                        .filter(|&y| {
+                            let row = &frame.bitmap.pixels[y * w * 4..(y + 1) * w * 4];
+                            row.as_chunks::<4>().0.iter().any(|px| [px[2], px[1], px[0]] == border)
+                        })
+                        .count()
+                });
+                assert!(rule_rows >= 1, "{rule}@{scale}: horizontal rule cut off below {alone}");
+            }
+        }
+        // A rule at the end of a list item, or a message that is only a rule, is sized too.
+        let list_alone = sent("- item", 1.0).height();
+        let list_rule = sent("- item\n\n  ---", 1.0);
+        assert!(list_rule.height() >= list_alone + 20.0, "{} after {list_alone}", list_rule.height());
+        let only_rule = sent("---", 1.0);
+        assert!(only_rule.height() >= 8.0, "{}", only_rule.height());
+    }
+
+    #[test]
+    fn a_sent_code_block_inside_a_quote_renders_as_markdown() {
+        for (raw, expected) in [
+            ("> ```rust\n> fn main() {}\n> ```", "fn main() {}"),
+            ("> before\n>\n> ```rust\n> fn main() {}\n> ```\n>\n> after", "before\nfn main() {}\nafter"),
+            ("> > ```rust\n> > fn main() {}\n> > ```", "fn main() {}"),
+            ("> [!NOTE]\n> ```rust\n> fn main() {}\n> ```", "fn main() {}"),
+            ("> ```sh\n> > out.txt\n> ```", "> out.txt"),
+            ("> ```rust\n> fn main() {}\n\n**after**", "fn main() {}\nafter"),
+            (">    ```rust\n>    fn main() {}\n>    ```", "fn main() {}"),
+            ("> - ```rust\n>   fn main() {}\n>   ```", "fn main() {}"),
+            ("- item\n\n  > ```rust\n  > fn main() {}\n  > ```", "item\nfn main() {}"),
+            ("- item\n\n  ```rust\n  fn main() {}\n  ```", "item\nfn main() {}"),
+        ] {
+            assert_eq!(shown(raw).as_deref(), Some(expected), "{raw:?}");
+            let preview = Preview::sent(raw, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).unwrap();
+            assert_eq!(preview.text().trim_end(), expected, "{raw:?}");
+        }
+        // Indented code or multi-word info inside quotes/lists must still fall back to plain text.
+        for raw in [
+            ">     let a = 1;\n>     let b = 2;",
+            ">     ```rust\n>     fn main() {}\n>     ```",
+            "> ~~~rust more\n> code\n> ~~~",
+            "- item\n\n      let a = 1;",
+        ] {
+            assert_eq!(shown(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_table_is_checked_in_linear_time() {
+        use std::time::{Duration, Instant};
+        let table = |n: usize| {
+            let mut raw = String::from("|a|\n|-|\n");
+            for _ in 0..n {
+                raw.push_str("|x|\n");
+            }
+            let source = typed_lines(&raw);
+            let doc = safe_document(&source);
+            (raw, source, doc)
+        };
+        let (small_raw, small_src, small_doc) = table(1_000);
+        let (big_raw, big_src, big_doc) = table(16_000);
+        assert!(small_raw.len() < big_raw.len() && big_raw.len() <= MAX_SENT, "within the real sent-message limit");
+        // Same total rows (16 × 1k vs 1 × 16k): linear work stays ~1×; quadratic row rescans grow ~16×.
+        let t0 = Instant::now();
+        for _ in 0..16 {
+            assert!(without_fences(&small_src, &small_doc).is_some());
+        }
+        let small = t0.elapsed();
+        let t1 = Instant::now();
+        let (_, marks) = without_fences(&big_src, &big_doc).unwrap();
+        let big = t1.elapsed();
+        assert!(faithful(&big_src, &big_doc));
+        assert!(marks.iter().filter(|&&m| m).count() >= 32_000);
+        assert!(
+            big < small.max(Duration::from_millis(5)) * 5 && big < Duration::from_secs(1),
+            "16k rows took {big:?} vs 16x1k {small:?}"
+        );
     }
 
     #[test]

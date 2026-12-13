@@ -192,3 +192,34 @@ fn sent_markdown_renders_every_block_kind_and_keeps_paths_as_typed() {
         assert_eq!(ui.message_source(&row.id), Some(DUNDER));
     }
 }
+
+#[test]
+fn dunder_names_with_intraword_underscores_keep_their_underscores_in_the_bubble_and_copy() {
+    const BARE: &str = "__init_subclass__";
+    const MIXED: &str = "Override __init_subclass__ in **subclasses**";
+    let scratch = crate::testing::Scratch::new("cs-sent-dunder-copy");
+    let dir = scratch.to_path_buf();
+    let path = fixture(&dir, &[sent(0, BARE), sent(1, MIXED)]);
+    for (name, pal) in [("dunder-dark", mdshared_ui::theme::DARK), ("dunder-light", mdshared_ui::theme::LIGHT)] {
+        let mut model = model(&path, &dir);
+        let mut ui = Ui::default();
+        let _bmp = paint(&mut ui, &mut model, &pal, name);
+        let prompts: Vec<&Row> = ui.rows.iter().filter(|r| r.style == Style::Prompt).collect();
+        for raw in [BARE, MIXED] {
+            let row = prompts.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == raw)).expect(raw);
+            let body = row.body.as_ref().unwrap();
+            assert!(body.preview().is_none(), "{name}: {raw:?} should stay plain");
+            assert_eq!(body.text(), raw, "{name}: bubble text");
+            let at = body.text().find("__init_subclass__").expect("outer underscores kept");
+            assert_eq!(body.copy_range(at..at + BARE.len()), BARE, "{name}: selection copy");
+            assert_eq!(ui.message_source(&row.id), Some(raw), "{name}: Copy message");
+        }
+        assert!(ui.select_everything());
+        let mut copied = String::new();
+        assert!(ui.copy_selection_to(|text| {
+            copied = text.to_owned();
+            true
+        }));
+        assert!(copied.contains(BARE) && copied.contains(MIXED), "{name}: copied {copied:?}");
+    }
+}
