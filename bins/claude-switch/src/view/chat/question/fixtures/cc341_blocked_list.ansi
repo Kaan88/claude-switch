@@ -1,0 +1,43 @@
+cursor 39 99
+@size 100 40
+@modes paste
+[0;38;2;215;119;87m ▐[0;38;2;215;119;87;48;2;0;0;0m▛███▛█[0m   [0;1mClaude[0m [0;1mCode[0m [0;38;2;153;153;153mv2.1.341[0m
+[0;38;2;215;119;87m▝▜[0;38;2;215;119;87;48;2;0;0;0m█████[0;38;2;215;119;87m█▀  [0;38;2;153;153;153mHaiku 5.5 · Claude API[0m
+[0;38;2;215;119;87m ▝▝   ▝▝   [0;38;2;153;153;153m~\AppData\Local\Temp\cs-compat\work[0m
+
+
+[0;38;2;153;153;153;48;2;55;55;55m❯ [0;38;2;255;255;255;48;2;55;55;55mRun exactly this with the Bash tool and nothing else: mkdir probe_blocked_one[0;48;2;55;55;55m                     [0m
+
+[0;38;2;255;107;128m● [0;1mBash[0m(mkdir probe_blocked_one)
+[0;38;2;153;153;153m  ⎿  Blocked by auto mode · /permissions to review · see[0m
+     [0;38;2;153;153;153mhttps://code.claude.com/docs/s/claude-code-auto-mode[0m
+     [0;2m│[0m [0;38;2;153;153;153mAuto mode: No reason provided[0m
+
+[0;38;2;255;255;255m● [0mThe [0;38;2;177;185;249mmkdir probe_blocked_one [0mcommand was denied by the auto mode classifier, so the directory was
+  not created. The denial came from the permission system, not from the command failing. I did not
+  retry it or try another tool to create the directory, since the user asked for this exact Bash
+  call and a different tool would get around that denial.
+
+  If you want this to go through, you can add a Bash permission rule for [0;38;2;177;185;249mmkdir [0min your settings, or
+  approve this one command and I'll run it again. Nothing else was touched.
+
+[0;38;2;153;153;153m✻ Crunched for 4s · done 9:11 PM[0m
+
+[0;38;2;153;153;153;48;2;55;55;55m❯ [0;38;2;255;255;255;48;2;55;55;55m/permissions[0;48;2;55;55;55m                                                                                      [0m
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  [0;1mPermissions[0m [0;1;7m Recently blocked [0m  Allow   Ask   Deny   Auto mode   Workspace
+
+  Commands auto mode recently blocked. Approving adds no rule.
+
+  [0;38;2;177;185;249m❯ [0;38;2;153;153;153m1. [0;38;2;255;107;128m✘ [0;38;2;177;185;249mCreate directory probe_blocked_one  [0;38;2;153;153;153mAuto mode: No reason provided[0m
+
+  [0;38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+   mkdir probe_blocked_one
+  [0;38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[0m
+
+  [0;38;2;153;153;153m↑/↓ to navigate · r to retry · enter to approve · esc to close[0m
+
+
+
+

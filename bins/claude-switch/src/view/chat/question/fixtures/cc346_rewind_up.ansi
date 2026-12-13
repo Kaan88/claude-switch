@@ -1,0 +1,43 @@
+cursor 25 2
+@size 100 40
+@modes paste
+[0;38;5;174m ▐[0;38;5;174;48;5;16m▛███▛█[0m   [0;1mClaude[0m [0;1mCode[0m [0;38;5;246mv2.1.346[0m
+[0;38;5;174m▝▜[0;38;5;174;48;5;16m█████[0;38;5;174m█▀[0m  [0;38;5;246mHaiku[0m [0;38;5;246m5.5[0m [0;38;5;246m·[0m [0;38;5;246mAPI[0m [0;38;5;246mUsage[0m [0;38;5;246mBilling[0m
+[0;38;5;174m ▝▝[0m   [0;38;5;174m▝▝[0m   [0;38;5;246m/tmp/cctest/rewind-send/work[0m
+
+
+[0;38;5;246;48;5;237m❯ [0;38;5;231;48;5;237mReply with just the word: alpha[0;48;5;237m                                                                   [0m
+
+[0;38;5;231m●[0m alpha
+
+[0;38;5;246m✻[0m [0;38;5;246mCrunched for 0s · done 11:16 PM[0m
+
+[0;38;5;246;48;5;237m❯ [0;38;5;231;48;5;237mReply with just the word: bravo[0;48;5;237m                                                                   [0m
+
+[0;38;5;231m●[0m bravo
+
+[0;38;5;246m✻[0m [0;38;5;246mWorked for 0s · done 11:16 PM[0m
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  [0;1mRewind[0m
+
+  Restore the code and/or conversation to the point before…
+
+    Reply with just the word: alpha
+    [0;38;5;246mNo code changes[0m
+
+  [0;38;5;153m❯[0m [0;38;5;153mReply with just the word: bravo[0m
+    [0;38;5;246mNo code changes[0m
+
+    [0;3m(current)[0m
+
+
+
+  [0;38;5;246m↑/↓[0m [0;38;5;246mto[0m [0;38;5;246mnavigate[0m [0;38;5;246m·[0m [0;38;5;246menter[0m [0;38;5;246mto[0m [0;38;5;246mcontinue[0m [0;38;5;246m·[0m [0;38;5;246mesc[0m [0;38;5;246mto[0m [0;38;5;246mcancel[0m
+
+
+
+
+
+
+

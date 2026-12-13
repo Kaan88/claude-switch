@@ -4827,7 +4827,10 @@ source in its header, and at the first prompt the transcript holds neither call.
 prompt Claude Code leaves its hidden cursor on the first call's output row, fifteen rows above the
 prompt's footer (`perm_two_after`), so a prompt is known by its place and not by the cursor: its
 "Esc to cancel" footer is the last text on the screen, which prompt text left in the conversation
-never is (the input box and its status rows are under it). So the transcript
+never is (the input box and its status rows are under it). From Claude Code 2.1.341 on the footer's
+hints are in lower case ("tab to amend · esc to cancel"), and a prompt the account could hand to
+auto mode has a choice more above No ("Yes, and switch to auto mode · auto mode handles these
+prompts for you"); hints are compared in either case (`attention::prompt_footer`). So the transcript
 cannot say what such a prompt is for, and the card is built from the screen alone
 (`question/prompt.rs`): every row from the prompt's own top rule down to its question (what is asked
 for and by whom, the tip, the description, the command or the file's content between its dashed
@@ -5070,7 +5073,7 @@ The first Esc only at an idle, quiet, empty prompt with no turn, pending call or
 a direct slash command); it shows nothing, so the second follows 150 ms later only while the screen
 still shows that same prompt. The list ("Rewind", "Restore the code and/or conversation to the point
 before…", each prompt over a row naming its code changes, "(current)", "Enter to continue · Esc to
-cancel") must open on "(current)"; then one Up at a time, each only once the highlight moved one
+cancel", in lower case from Claude Code 2.1.341 on) must open on "(current)"; then one Up at a time, each only once the highlight moved one
 entry up (or the list scrolled by one), until the highlighted row reads the chosen prompt: its first
 line, whole, or cut with "…" (a prompt of several lines always is). A later prompt the same row could
 read stops it before Enter. Enter must lead to the prompt's choices, under "Restore to the point
@@ -5155,7 +5158,9 @@ was recorded by `recorder compat` (script `queued`): the text pasted after it fo
 a space. That script now waits for two different pictures' markers in order, then the caption;
 the two-picture version still needs a live recording.
 
-The fixtures prove the readers against the version they were recorded from. For each new Claude
+The fixtures prove the readers against the version they were recorded from; offline fixture checks
+alone never raise the checked Claude Code version (`claude-code-ok.txt`), which needs a passing
+live `cli-compat` run against the real CLI. For each new Claude
 Code version `recorder compat` records these states again from the installed CLI and the readers
 are asked what each screen is (`screens/compat.rs`, the expectations in
 `tools/screen-recorder/expect`): by hand with `tools/cli-compat.ps1`, and daily in
@@ -5537,7 +5542,9 @@ level as …"), which the chip then shows. A panel that does not open
 (8 s), a marker that does not move (3 s a press, at most 8), a footer without `s` (Ultracode
 toggled in the panel: Enter would then apply, never pressed) or no reply (3 s) ends it with Esc,
 nothing applied, and the box says why. A screen Chat cannot read as the panel is closed with Esc
-only when it shows the panel's title or footer ("Chat could not read Claude Code's effort panel,
+only when it shows the panel's full frame — a visible full-width rule directly above "Effort" and
+a footer at the bottom of the screen from "←/→ to adjust" to "Esc to cancel", with no input box or
+permission prompt ("Chat could not read Claude Code's effort panel,
 so it was closed"); otherwise nothing is pressed and the box says so ("… If it is open in the
 terminal, press Esc there"). An Esc the screen refuses is said as such ("Chat could not close
 Claude Code's effort panel. Press Esc in the terminal"). When the window takes no writes, the Esc waits for it rather than

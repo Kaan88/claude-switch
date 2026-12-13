@@ -1002,10 +1002,34 @@ const RECORDED_336: [(&str, &str, &str); 10] = [
     ("symlink-write", "declined", include_str!("../fixtures/symlink_declined.ansi")),
 ];
 
+/// CI recording of Claude Code 2.1.341's `/permissions` › Recently blocked list (`blocked/aborted.ansi`):
+/// auto mode blocked the call and the list opened with lower-case hints (`enter to approve · esc to
+/// close`), stopping only on the recorder's old case-sensitive wait.
+const RECORDED_341: [(&str, &str, &str); 1] =
+    [("blocked", "list", include_str!("../fixtures/cc341_blocked_list.ansi"))];
+
+/// Snapshots of Claude Code 2.1.346 (2026-12-12, Linux, the recorder's own scripts), each with its
+/// script and state. From 2.1.341 on Claude Code writes its footers' hints in lower case ("tab to
+/// amend · esc to cancel", "enter to continue · esc to cancel", "tab to toggle") and adds "Yes, and
+/// switch to auto mode" to a permission prompt. Claude Code drew these itself; the model's replies
+/// came from a local stand-in for the API that answers each script's prompt with the call it asks
+/// for (the daily check's own recordings could not be downloaded where these were made).
+const RECORDED_346: [(&str, &str, &str); 9] = [
+    ("permission", "bash", include_str!("../fixtures/cc346_perm_bash.ansi")),
+    ("permission", "write", include_str!("../fixtures/cc346_perm_write.ansi")),
+    ("agent", "prompt", include_str!("../fixtures/cc346_perm_agent.ansi")),
+    ("two", "second", include_str!("../fixtures/cc346_two_second.ansi")),
+    ("symlink-write", "write", include_str!("../fixtures/cc346_symlink_write.ansi")),
+    ("idle", "rewind", include_str!("../fixtures/cc346_rewind_list.ansi")),
+    ("rewind-send", "up", include_str!("../fixtures/cc346_rewind_up.ansi")),
+    ("question", "asked", include_str!("../fixtures/cc346_ask_single.ansi")),
+    ("effort-ultracode", "panel_on", include_str!("../fixtures/cc346_effort_panel_on.ansi")),
+];
+
 #[test]
 fn the_recorded_fixtures_read_as_their_scripts_expect() {
-    let dir = crate::testing::unique("cs-compat-336");
-    for (script, state, text) in RECORDED_336 {
+    let dir = crate::testing::unique("cs-compat-recorded");
+    for (script, state, text) in RECORDED_336.into_iter().chain(RECORDED_341).chain(RECORDED_346) {
         let folder = dir.join(script);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(format!("{state}.ansi")), text).unwrap();
@@ -1029,6 +1053,21 @@ fn a_pattern_matches_whole_texts_with_stars_for_any_text() {
     // Either of two values; a single bar is part of a value.
     assert!(matches("- || A (1 previews, running)", "-") && matches("- || A*", "A (1 previews, running)"));
     assert!(!matches("- || A", "B") && !matches("a | b", "a"));
+    // Symlink warning expectations allow a wrap on either side of "a".
+    let expect = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/screen-recorder/expect/symlink-write.expect");
+    let sections = sections(&std::fs::read_to_string(expect).expect("symlink-write.expect"));
+    let write = &sections.iter().find(|(name, _)| name == "write").unwrap().1;
+    let regrown = &sections.iter().find(|(name, _)| name == "regrown").unwrap().1;
+    let req = &write.iter().find(|(k, _)| k == "request").unwrap().1;
+    let warn = &write.iter().find(|(k, _)| k == "warning").unwrap().1;
+    let regrown_warn = &regrown.iter().find(|(k, _)| k == "warning").unwrap().1;
+    for tail in ["via a symlink", "via a | symlink", "via | a symlink", "via | a | symlink"] {
+        let w = format!("This will modify /x/note.md (outside working directory) {tail}");
+        let r = format!("Create file | linked/note.md | {w} | 1 1");
+        assert!(matches(req, &r), "request: {tail}");
+        assert!(matches(warn, &w), "warning: {tail}");
+        assert!(matches(regrown_warn, &w), "regrown warning: {tail}");
+    }
 }
 
 #[test]
