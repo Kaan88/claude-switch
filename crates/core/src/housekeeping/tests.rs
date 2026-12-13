@@ -493,6 +493,34 @@ fn make_dir_link(link: &Path, target: &Path) {
 }
 
 #[test]
+fn default_build_scan_skips_ancestors_above_a_link_in_the_session_path() {
+    let t = TempDir::new("hk-linked-target");
+    let base = canonical(&t.0).unwrap();
+    let checkout = base.join("repo");
+    let source = checkout.join("crate");
+    let alias = base.join("alias");
+    let link = alias.join("src");
+    let session = link.join("nested");
+    let direct = source.join("nested");
+    std::fs::create_dir_all(&direct).unwrap();
+    run(&checkout, &["init", "-q"]);
+    cargo_output(&alias.join("target"));
+    cargo_output(&source.join("target"));
+    make_dir_link(&link, &source);
+
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let scan_sessions = |folders: &[&Path]| scan(&places(&base, folders), &roots, &config, &HashSet::new());
+    let linked_only = scan_sessions(&[&session]);
+    assert!(linked_only.builds.is_empty(), "{:?}", linked_only.builds);
+    assert_eq!(linked_only.builds_through_links, BTreeSet::from([session.clone()]));
+    // The direct spelling still finds the correct target and does not hide the linked session's warning.
+    let both = scan_sessions(&[&direct, &session]);
+    assert_eq!(both.builds.into_iter().map(|build| build.path).collect::<Vec<_>>(), [source.join("target")]);
+    assert_eq!(both.builds_through_links, BTreeSet::from([session]));
+}
+
+#[test]
 fn retained_accounts_and_linked_projects_are_checked() {
     let t = TempDir::new("hk-retained");
     let roots = t.roots();

@@ -4140,7 +4140,9 @@ What it lists, in sections:
   Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
   named folder, each folder directly in it, and each one's `target`. For each session folder,
   the page lists every tagged `target` directory between that folder and its Git checkout root
-  or filesystem root, inclusive. It also checks discovered repository and worktree roots.
+  or filesystem root, inclusive. If a component of the session path is a link or junction, its
+  default build folder is marked “not checked (path goes through a link).” The page also checks
+  discovered repository and worktree roots.
   The scan checks the nearest direct `build.target-dir` setting by walking up the config chain
   and then consulting Cargo home. In each directory,
   `config` takes precedence over `config.toml`. Relative config paths are resolved from the

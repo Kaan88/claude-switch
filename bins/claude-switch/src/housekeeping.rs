@@ -452,20 +452,27 @@ fn list_lines(found: &Found, marks: &[(String, Option<String>)], total: usize) -
             kept: None,
         })
     }));
-    let builds = found
-        .builds
+    let unchecked = found
+        .builds_using_includes
         .iter()
-        .map(build_item)
-        .chain(found.builds_using_includes.iter().map(|folder| Item {
+        .map(|folder| (folder, "Configured build folder not checked (config uses include)"))
+        .chain(
+            found
+                .builds_through_links
+                .iter()
+                .map(|folder| (folder, "Default build folder not checked (path goes through a link)")),
+        )
+        .map(|(folder, detail)| Item {
             what: What::Info,
             title: folder.display().to_string(),
-            detail: "Configured build folder not checked (config uses include)".into(),
+            detail: detail.into(),
             size: 0,
             kept: None,
-        }))
-        .collect();
+        });
+    let builds: Vec<_> = found.builds.iter().map(build_item).chain(unchecked).collect();
+    let no_builds = builds.is_empty();
     section(&mut lines, "Build output", builds, "None found", Some(drives_text(&found.drives)));
-    if found.builds.is_empty() && found.builds_using_includes.is_empty() {
+    if no_builds {
         let text = "Name the folders cargo builds into in Settings › Sessions, Build folders.".into();
         lines.push(Line::Note { text, error: false });
     }

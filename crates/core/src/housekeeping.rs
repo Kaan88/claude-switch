@@ -99,6 +99,8 @@ pub struct Found {
     pub builds: Vec<Build>,
     /// Folders whose configured build output was not resolved because their Cargo config uses includes.
     pub builds_using_includes: BTreeSet<PathBuf>,
+    /// Folders whose default target search was skipped because their path traverses a link.
+    pub builds_through_links: BTreeSet<PathBuf>,
     /// The drives of the build output and of the named build folders, with their free space.
     pub drives: Vec<Drive>,
     pub notes: Vec<crate::compact::HandoverNote>,
@@ -214,7 +216,21 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
         }
     }
     let mut default_ancestors = HashSet::new();
-    for project in repos.iter().chain(&trees).chain(folders) {
+    for project in repos.iter().chain(&trees).chain(&places.folders) {
+        // Check the original spelling before taking ancestors. An innocent-looking ancestor
+        // above a link can belong to an entirely different checkout.
+        match has_link_component(project) {
+            Ok(false) => {}
+            Ok(true) => {
+                found.builds_through_links.insert(project.to_path_buf());
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                found.problems.push(format!("{}: default build folder not checked ({e})", project.display()));
+                continue;
+            }
+        }
         // Each previously visited ancestor already contributed its whole path to the checkout boundary.
         for ancestor in project.ancestors() {
             if places.cargo_config_root.as_ref().is_some_and(|root| !ancestor.starts_with(root))
@@ -227,6 +243,8 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
                 break;
             }
         }
+    }
+    for project in repos.iter().chain(&trees).chain(folders) {
         match configured_target(project, places) {
             Ok(CargoTarget::Includes) => {
                 found.builds_using_includes.insert(project.to_path_buf());

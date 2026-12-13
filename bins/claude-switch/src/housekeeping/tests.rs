@@ -13,17 +13,19 @@ fn powershell_paths_escape_straight_and_typographic_apostrophes() {
 }
 
 #[test]
-fn inventory_shows_unknown_merge_status_and_build_folders_with_includes() {
+fn inventory_shows_unknown_merge_status_and_unchecked_build_folders() {
     let mut found = demo();
     found.worktrees[0].base = None;
     found.worktrees[0].merged = None;
     found.builds_using_includes.insert(PathBuf::from("workspace-with-include"));
+    found.builds_through_links.insert(PathBuf::from("linked-source"));
     let all = texts(&list_lines(&found, &[], 0)).join("\n");
     assert!(all.contains("Merge status unknown"), "{all}");
     assert!(
         all.contains("workspace-with-include | Configured build folder not checked (config uses include)"),
         "{all}"
     );
+    assert!(all.contains("linked-source | Default build folder not checked (path goes through a link)"), "{all}");
 }
 
 #[test]
