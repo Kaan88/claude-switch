@@ -535,3 +535,71 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
     );
     assert_eq!(read_transcript(&cleared).unwrap().owner_uuid, None);
 }
+
+#[test]
+fn in_place_rewrite_keeping_head_and_growing_triggers_full_owner_rescan() {
+    use std::io::Write;
+    let t = TempDir::new("ses-owner-rewrite");
+    let (roots, config) = setup_scan(&t);
+    let folder = roots.primary_cli_dir().join("projects").join("C--work");
+    let owner = |u: &str| json!({"type":"session-owner","accountUuid":u}).to_string();
+    let head = format!("{}\n{}\n", user("start"), assistant(&"h".repeat(5000)));
+    let pad_a = format!("{}\n", assistant(&"a".repeat(4000)));
+    let pad_b = format!("{}\n", assistant(&"b".repeat(4000)));
+    let file = folder.join("rewritten.jsonl");
+    put(&file, &format!("{head}{}\n{}", owner("u-a"), pad_a.repeat(200)));
+
+    let mut cache = ScanCache::default();
+    let first = cache.scan(&roots, &config);
+    assert_eq!(first[0].owner_uuid.as_deref(), Some("u-a"));
+    let prev_stamp = cache.transcript_stamp(&file).unwrap();
+    let prev_tail = cache.transcript_tail_check(&file);
+
+    // Rewrite the same file in place (same file identity), keeping the first >4 KiB identical,
+    // replacing owner `u-a` with `u-b` near the start, and growing larger with different filler.
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+        write!(f, "{head}{}\n{}", owner("u-b"), pad_b.repeat(240)).unwrap();
+    }
+
+    // Activity poll detects pre-checked_end bytes changed and rescans to find `u-b`.
+    let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+    assert_eq!(activity.owner, Some(Some("u-b".into())));
+
+    // Background scan also detects pre-checked_end bytes changed and rescans to find `u-b`.
+    let second = cache.scan(&roots, &config);
+    assert_eq!(second[0].owner_uuid.as_deref(), Some("u-b"));
+}
+
+#[test]
+fn final_line_over_chunk_with_newline_at_eof_keeps_checked_end() {
+    use std::io::Write;
+    let t = TempDir::new("ses-owner-long-final");
+    let (roots, config) = setup_scan(&t);
+    let folder = roots.primary_cli_dir().join("projects").join("C--work");
+    let owner = |u: &str| json!({"type":"session-owner","accountUuid":u}).to_string();
+    let file = folder.join("long-final.jsonl");
+    let body = format!(
+        "{}\n{}\n{}\n{}\n",
+        user("start"),
+        owner("u-long"),
+        assistant(&"m".repeat(400 * 1024)),
+        assistant(&"e".repeat(CHUNK as usize + 4096)),
+    );
+    put(&file, &body);
+    let len = std::fs::metadata(&file).unwrap().len();
+
+    let mut cache = ScanCache::default();
+    let first = cache.scan(&roots, &config);
+    assert_eq!(first[0].owner_uuid.as_deref(), Some("u-long"));
+    assert_eq!(cache.transcript_tail_check(&file).unwrap().checked_end, len);
+
+    // A small append afterwards should scan zero extra owner bytes (not rescan the whole file).
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, "{}", assistant("short")).unwrap();
+    }
+    let second = cache.scan(&roots, &config);
+    assert_eq!(second[0].owner_uuid.as_deref(), Some("u-long"));
+    assert_eq!(cache.owner_scan_bytes, 0, "did not rescan the whole transcript");
+}

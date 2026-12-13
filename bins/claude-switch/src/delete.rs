@@ -126,7 +126,7 @@ impl AppState {
                 (
                     "Open a copy, then delete the original?",
                     "Open copy",
-                    Pending::Copy { id: s.id.clone(), account, delete: true, automatic: false },
+                    Pending::Copy { id: s.id.clone(), account, delete: true, automatic: false, folder: None },
                 )
             }
             _ => return,

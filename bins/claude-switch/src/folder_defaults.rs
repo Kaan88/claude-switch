@@ -16,6 +16,16 @@ pub const CLI: u32 = 30;
 pub const DESKTOP: u32 = 31;
 const CLEAR: u32 = 14;
 
+/// Result of checking live account identities for an automatic session launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveOpen {
+    /// Resolved cleanly: `(account, app, by_owner)`.
+    Ready(String, App, bool),
+    /// No account matched the session's owner and at least one account had a changed
+    /// `.claude.json` larger than the window thread's read cap: ask before falling back.
+    Unverified { fallback: String, app: App, accounts: Vec<String> },
+}
+
 pub struct Editor {
     key: String,
     folder: String,
@@ -40,17 +50,36 @@ impl AppState {
         Some((owner.unwrap_or_else(|| account.to_owned()), app))
     }
 
-    /// The account and app for starting session `id` with plain Open or Open a copy, plus whether
-    /// the account came from the session's owner record: re-checks each account's live
-    /// `oauthAccount.accountUuid` (account id only, never opening credentials) just before
-    /// starting so a sign-in change after the scan cannot pick the wrong account.
-    pub fn session_open_live(&self, id: &str) -> Option<(String, App, bool)> {
+    /// The account and app for starting session `id` with plain Open or Open a copy: checks each
+    /// account's `.claude.json` stamp against the last background scan and re-reads (bounded,
+    /// `oauthAccount.accountUuid` only, never opening credentials) only when the stamp changed.
+    /// Returns [`LiveOpen::Unverified`] when no account matched and a changed file was over the
+    /// window thread's read cap, so the caller can ask before falling back to the folder default.
+    pub fn session_open_live(&self, id: &str) -> Option<LiveOpen> {
         let s = self.sessions.get(*self.by_id.get(id)?)?;
-        let (account, app) = self.folder_open(&s.cwd, s.last_app);
-        match self.session_owner_live(id) {
-            Some(owner) => Some((owner, app, true)),
-            None => Some((account.to_owned(), app, false)),
+        let (default_account, app) = self.folder_open(&s.cwd, s.last_app);
+        if self.source.is_demo() {
+            return Some(LiveOpen::Ready(default_account.to_owned(), app, false));
         }
+        let Some(owner) = s.owner_uuid.as_deref() else {
+            return Some(LiveOpen::Ready(default_account.to_owned(), app, false));
+        };
+        let mut unverified = Vec::new();
+        for a in &self.config.accounts {
+            let cached_stamp = self.status_stamps.get(&a.slug).copied();
+            let cached_uuid = self.statuses.get(&a.slug).and_then(|st| st.account_uuid.as_deref());
+            match self.source.live_account_uuid(a, cached_stamp, cached_uuid) {
+                claude_switch_core::accounts::LiveUuid::Known(Some(uuid)) if uuid == owner => {
+                    return Some(LiveOpen::Ready(a.slug.clone(), app, true));
+                }
+                claude_switch_core::accounts::LiveUuid::TooLarge => unverified.push(a.name.clone()),
+                claude_switch_core::accounts::LiveUuid::Known(_) => {}
+            }
+        }
+        if !unverified.is_empty() {
+            return Some(LiveOpen::Unverified { fallback: default_account.to_owned(), app, accounts: unverified });
+        }
+        Some(LiveOpen::Ready(default_account.to_owned(), app, false))
     }
 
     /// The Switch account that owns session `id`, matched from the scan's cached `owner_uuid` and
@@ -64,20 +93,6 @@ impl AppState {
             .accounts
             .iter()
             .find(|a| self.statuses.get(&a.slug).and_then(|s| s.account_uuid.as_deref()) == Some(owner))
-            .map(|a| a.slug.clone())
-    }
-
-    /// Like [`Self::session_owner`], reading each account's live `.claude.json`
-    /// `oauthAccount.accountUuid` (never opening `.credentials.json`) just before starting.
-    pub fn session_owner_live(&self, id: &str) -> Option<String> {
-        if self.source.is_demo() {
-            return None;
-        }
-        let owner = self.sessions.get(*self.by_id.get(id)?)?.owner_uuid.as_deref()?;
-        self.config
-            .accounts
-            .iter()
-            .find(|a| self.source.account_uuid(a).as_deref() == Some(owner))
             .map(|a| a.slug.clone())
     }
 
@@ -342,7 +357,7 @@ mod tests {
         let now = Instant::now();
 
         // Right after scan, `work` holds `u-work`.
-        assert_eq!(st.session_open_live(&id), Some(("work".into(), App::Cli, true)));
+        assert_eq!(st.session_open_live(&id), Some(LiveOpen::Ready("work".into(), App::Cli, true)));
 
         // After the scan, `work` signs in as someone else while `st.statuses` still says `u-work`.
         let work_json = claude_switch_core::accounts::claude_json(&roots, &st.config.accounts[1]);
@@ -352,18 +367,19 @@ mod tests {
         st.command(now, crate::actions::OPEN_LAST, None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true, .. }, .. })
                 if target == id && account == "main"
         ));
 
-        // If `main` now signed in as `u-work`, Open picks `main` as the owner.
+        // If `main` now signed in as `u-work` (different length so stamp changes even within one tick),
+        // Open picks `main` as the owner.
         let main_json = claude_switch_core::accounts::claude_json(&roots, &st.config.accounts[0]);
-        std::fs::write(&main_json, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
-        assert_eq!(st.session_open_live(&id), Some(("main".into(), App::Cli, true)));
+        std::fs::write(&main_json, r#"{"oauthAccount":{"accountUuid":"u-work"},"signedIn":true}"#).unwrap();
+        assert_eq!(st.session_open_live(&id), Some(LiveOpen::Ready("main".into(), App::Cli, true)));
 
         // Signing out (credentials removed) stops matching even if `.claude.json` still names `u-work`.
         std::fs::remove_file(st.config.accounts[0].cli_dir.join(".credentials.json")).unwrap();
-        assert_eq!(st.session_open_live(&id), Some(("main".into(), App::Cli, false)));
+        assert_eq!(st.session_open_live(&id), Some(LiveOpen::Ready("main".into(), App::Cli, false)));
     }
 
     /// Finding 3: Open a copy uses the same account choice as plain Open, falling back to the
@@ -382,8 +398,10 @@ mod tests {
         st.open_copy(now, &id);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Copy { id: target, account, delete: false, automatic: true }, .. })
-                if target == id && account == "work"
+            Some(Dialog::Confirm {
+                then: Pending::Copy { id: target, account, delete: false, automatic: true, .. },
+                ..
+            }) if target == id && account == "work"
         ));
     }
 
@@ -410,7 +428,7 @@ mod tests {
         st.command(now, crate::actions::OPEN_LAST, None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true, .. }, .. })
                 if target == id && account == "work"
         ));
 
@@ -423,8 +441,10 @@ mod tests {
         st.command(now, work_cli, None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: false }, .. })
-                if target == id && account == "work"
+            Some(Dialog::Confirm {
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: false, .. },
+                ..
+            }) if target == id && account == "work"
         ));
 
         // And in `open_now`, `by_owner: true` keeps the folder's account while `by_owner: false`
@@ -513,43 +533,82 @@ mod tests {
         let work_json = claude_switch_core::accounts::claude_json(&roots, &st.config.accounts[1]);
         std::fs::write(&work_json, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
 
-        // 1) Confirm dialog OK re-resolves to `main` and asks for confirmation again instead of starting as `work`.
+        // 1) Confirm dialog OK re-resolves to `main` and asks for confirmation again, ALWAYS naming
+        // both the new and old accounts plus the Desktop warning (never just "Open in the CLI?").
         crate::dialogs::click(&mut st, now, crate::dialogs::OK, 0.0);
-        assert!(matches!(
-            st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
-                if target == id && account == "main"
-        ));
+        match st.dialog.take() {
+            Some(Dialog::Confirm {
+                title,
+                text,
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None },
+                ..
+            }) => {
+                assert_eq!((target, account.as_str()), (id.clone(), "main"));
+                assert!(title.contains("Main"), "title must name the new account, got: {title}");
+                assert!(text.contains("Main") && text.contains("Work"), "text must name both accounts: {text}");
+                assert!(text.contains(crate::actions::DESKTOP_WARNING), "desktop warning still included: {text}");
+            }
+            _ => panic!("expected account-change confirmation with desktop warning"),
+        }
 
-        // 2) Confirm dialog OK for automatic Open a copy also re-resolves and reconfirms.
+        // 2) Confirm dialog OK for automatic Open a copy also re-resolves and names both accounts.
         st.dialog = Some(Dialog::Confirm {
             title: "Open a copy as Work?".into(),
             text: "cold cache".into(),
             ok: "Continue".into(),
-            then: Pending::Copy { id: id.clone(), account: "work".into(), delete: false, automatic: true },
+            then: Pending::Copy {
+                id: id.clone(),
+                account: "work".into(),
+                delete: false,
+                automatic: true,
+                folder: None,
+            },
         });
         crate::dialogs::click(&mut st, now, crate::dialogs::OK, 0.0);
-        assert!(matches!(
-            st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Copy { id: target, account, delete: false, automatic: true }, .. })
-                if target == id && account == "main"
-        ));
+        match st.dialog.take() {
+            Some(Dialog::Confirm {
+                title,
+                text,
+                then: Pending::Copy { id: target, account, delete: false, automatic: true, folder: None },
+                ..
+            }) => {
+                assert_eq!((target, account.as_str()), (id.clone(), "main"));
+                assert!(title.contains("Main"));
+                assert!(text.contains("Main") && text.contains("Work"));
+            }
+            _ => panic!("expected copy account-change confirmation"),
+        }
 
-        // 3) Folder-selection deferral (`run_folder_pending`) re-resolves, reconfirms, and keeps the chosen folder.
+        // 3) Folder-selection deferral (`run_folder_pending`) re-resolves, carries the chosen folder
+        // on `Pending::Open` (NOT on `AppState::gone_folder_choice`), and cancelling discards it so
+        // the next Open does not silently reuse the cancelled folder.
         let picked = scratch.join("picked");
         std::fs::create_dir_all(&picked).unwrap();
         st.gone_folder_choice = Some((id.clone(), Some(picked.clone())));
         st.run_folder_pending(
             now,
-            Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli, automatic: true },
+            Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli, automatic: true, folder: None },
         );
+        assert!(st.gone_folder_choice.is_none(), "folder choice must live on Pending, not AppState");
         assert!(matches!(
-            st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
-                if target == id && account == "main"
+            &st.dialog,
+            Some(Dialog::Confirm {
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: Some(Some(f)) },
+                ..
+            }) if target == &id && account == "main" && f == &picked
         ));
-        assert_eq!(st.gone_folder_choice, Some((id.clone(), Some(picked))), "chosen folder is kept for confirmation");
-        st.gone_folder_choice = None;
+        crate::dialogs::click(&mut st, now, crate::dialogs::CANCEL, 0.0);
+        assert!(st.dialog.is_none() && st.gone_folder_choice.is_none());
+        // With the original folder gone and desktop warning cleared, the next Open asks for a folder again.
+        st.sessions[i].desktop_id = None;
+        st.sessions[i].cwd = scratch.join("gone");
+        st.open_now(now, &id, "main", App::Cli, true, false);
+        assert!(
+            matches!(st.dialog.take(), Some(Dialog::Confirm { then: Pending::FolderGone(_), .. })),
+            "cancelled folder choice was not silently reused"
+        );
+        st.sessions[i].cwd = cwd.clone();
+        st.sessions[i].desktop_id = Some("local_1".into());
 
         // 4) Unverified retry (`reopen`) re-resolves and reconfirms when the live target changed.
         st.reopen(
@@ -566,8 +625,10 @@ mod tests {
         );
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
-                if target == id && account == "main"
+            Some(Dialog::Confirm {
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None },
+                ..
+            }) if target == id && account == "main"
         ));
     }
 
@@ -590,12 +651,63 @@ mod tests {
             writeln!(f, r#"{{"type":"session-owner","accountUuid":"u-work"}}"#).unwrap();
         }
         let stamp = *st.grouping.transcript_stamps.get(&id).unwrap();
-        let files = [(id.clone(), (file, stamp))].into();
+        let tail = st.grouping.transcript_tails.get(&id).copied();
+        let files = [(id.clone(), (file, stamp, tail))].into();
         let watch = [id.clone()].into();
         let activity = st.source.activity(&st.config, files, watch, false);
         assert!(st.apply_activity(activity));
 
         assert_eq!(st.sessions[st.by_id[&id]].owner_uuid.as_deref(), Some("u-work"));
         assert_eq!(st.session_open(&id), Some(("work".into(), App::Cli)));
+    }
+
+    /// Review round 3 finding 4: an unchanged `.claude.json` larger than 32 MiB uses the scan's
+    /// cached stamp without re-reading; once it changes while over 32 MiB, Open asks before falling
+    /// back to the folder default.
+    #[test]
+    fn oversized_claude_json_uses_cached_stamp_when_unchanged_and_asks_when_changed() {
+        let (mut st, _scratch, id) = real_owner_app("open-owner-oversized-json", Some("u-work"));
+        let roots = st.source.roots().unwrap().clone();
+        let i = st.by_id[&id];
+        let cwd = st.sessions[i].cwd.clone();
+        st.remember_folder_open(&cwd, "main", App::Cli);
+        let work_json = claude_switch_core::accounts::claude_json(&roots, &st.config.accounts[1]);
+        // Write a >32 MiB `.claude.json` for `work` and run the background scan to cache its stamp.
+        let big = format!(r#"{{"oauthAccount":{{"accountUuid":"u-work"}},"pad":"{}"}}"#, "x".repeat(33 * 1024 * 1024));
+        std::fs::write(&work_json, &big).unwrap();
+        let mut cache = claude_switch_core::sessions::ScanCache::default();
+        let scan = st.source.scan(&st.config, &mut cache);
+        st.apply_scan(scan);
+        st.select(&id);
+        assert_eq!(st.statuses["work"].account_uuid.as_deref(), Some("u-work"));
+        assert!(st.status_stamps.contains_key("work"));
+
+        // Unchanged >32 MiB file: cached stamp matches -> resolves `work` without re-reading.
+        assert_eq!(st.session_open_live(&id), Some(LiveOpen::Ready("work".into(), App::Cli, true)));
+
+        // Change the >32 MiB file after the scan so its stamp differs while still >32 MiB.
+        let bigger =
+            format!(r#"{{"oauthAccount":{{"accountUuid":"u-work"}},"pad":"{}"}}"#, "y".repeat(33 * 1024 * 1024 + 16));
+        std::fs::write(&work_json, &bigger).unwrap();
+        assert_eq!(
+            st.session_open_live(&id),
+            Some(LiveOpen::Unverified { fallback: "main".into(), app: App::Cli, accounts: vec!["Work".into()] })
+        );
+
+        // Plain Open asks before falling back to the folder default (`main`).
+        st.command(Instant::now(), crate::actions::OPEN_LAST, None);
+        match st.dialog.take() {
+            Some(Dialog::Confirm {
+                title,
+                text,
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: false, folder: None },
+                ..
+            }) => {
+                assert_eq!((target, account.as_str()), (id, "main"));
+                assert!(title.contains("Main"));
+                assert!(text.contains("Work") && text.contains("Main"));
+            }
+            _ => panic!("expected fallback confirmation for oversized changed .claude.json"),
+        }
     }
 }

@@ -1,8 +1,8 @@
 //! Scan-local parsed entries, reusable only when the open file still matches their stamp.
 
 use super::{
-    CHUNK, Lines, OwnerCache, TitleFrom, activity_owner_update, prompts, read_inner, read_owner_cached, scan_cached,
-    str_field, transcript_id,
+    CHUNK, Lines, OwnerCache, TailCheck, TitleFrom, activity_owner_update, prompts, read_inner, read_owner_cached,
+    scan_cached, str_field, transcript_id,
 };
 use crate::{Config, Roots, Session};
 use serde_json::Value;
@@ -55,6 +55,10 @@ impl Stamp {
             Err(before) => (before.duration().as_nanos() << 1) | 1,
         };
         Some(Self { identity, size: meta.len(), modified })
+    }
+
+    pub fn read_file(file: &File) -> Option<Self> {
+        Self::read(file)
     }
 
     pub fn size(self) -> u64 {
@@ -121,9 +125,11 @@ pub struct RowActivity {
     pub stamp: Stamp,
     pub prompt: String,
     pub ended: bool,
-    /// `Some(owner)` when the transcript's `owner_uuid` changed (or the file was replaced/shrank),
+    /// `Some(owner)` when the transcript's `owner_uuid` changed (or the file was rewritten/replaced),
     /// `None` when the file only grew and no `session-owner` record appeared in the new bytes.
     pub owner: Option<Option<String>>,
+    /// Pre-newline tail fingerprint for verifying growth on the next poll.
+    pub tail_check: TailCheck,
 }
 
 /// Read a changed row's tail only. A changing or unreadable snapshot never advances the caller's
@@ -132,9 +138,13 @@ pub fn changed_row_activity(path: &Path, previous: Stamp) -> Option<(Stamp, Stri
     changed_row_activity_with(path, previous, |f, size| Lines::read_from(f, size, 0))
 }
 
-/// Like [`changed_row_activity`], also checking for an appended or replaced `session-owner` record
+/// Like [`changed_row_activity`], also checking for an appended or rewritten `session-owner` record
 /// so the cached owner stays current when the activity poll advances the stamp.
-pub fn changed_row_activity_full(path: &Path, previous: Stamp) -> Option<RowActivity> {
+pub fn changed_row_activity_full(
+    path: &Path,
+    previous: Stamp,
+    previous_tail: Option<TailCheck>,
+) -> Option<RowActivity> {
     let mut file = File::open(path).ok()?;
     let stamp = Stamp::read(&file)?;
     if stamp == previous {
@@ -143,11 +153,11 @@ pub fn changed_row_activity_full(path: &Path, previous: Stamp) -> Option<RowActi
     let same_file_grew = stamp.identity.is_some() && stamp.identity == previous.identity && stamp.size > previous.size;
     let (lines, owner) = checked(&mut file, stamp, |f| {
         let lines = Lines::read_from(f, stamp.size, 0)?;
-        let owner = activity_owner_update(f, stamp.size, &lines, same_file_grew, previous.size).ok()?;
+        let owner = activity_owner_update(f, stamp.size, &lines, same_file_grew, previous_tail).ok()?;
         Some((lines, owner))
     })?;
     let (prompt, ended) = prompts::activity(&lines);
-    Some(RowActivity { stamp, prompt, ended, owner })
+    Some(RowActivity { stamp, prompt, ended, owner, tail_check: lines.tail_check })
 }
 
 fn changed_row_activity_with(
@@ -205,6 +215,10 @@ impl ScanCache {
 
     pub fn transcript_stamp(&self, path: &Path) -> Option<Stamp> {
         self.transcripts.get(path).map(|(stamp, _)| *stamp)
+    }
+
+    pub fn transcript_tail_check(&self, path: &Path) -> Option<TailCheck> {
+        self.transcripts.get(path)?.1.as_ref()?.2.as_ref().map(|o| o.tail)
     }
 
     pub(super) fn transcript(

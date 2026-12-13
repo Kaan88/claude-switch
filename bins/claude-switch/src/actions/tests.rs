@@ -118,7 +118,10 @@ fn a_desktop_session_opened_in_the_cli_asks_first_and_a_cli_one_does_not() {
     assert!(s.info.is_none());
     // Enter chooses the primary button: Cancel for closing, Continue for opening.
     assert!(!Pending::Quit.ok_is_primary() && !Pending::CloseTab(1).ok_is_primary());
-    assert!(Pending::Copy { id: cli.clone(), account: "main".into(), delete: false, automatic: false }.ok_is_primary());
+    assert!(
+        Pending::Copy { id: cli.clone(), account: "main".into(), delete: false, automatic: false, folder: None }
+            .ok_is_primary()
+    );
 }
 
 #[test]
@@ -337,8 +340,13 @@ fn gone_folder_app() -> (AppState, crate::testing::Scratch, String) {
 fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
     let (mut app, scratch, id) = gone_folder_app();
     let original = app.sessions[app.by_id[&id]].clone();
-    let then =
-        || crate::dialogs::Pending::Copy { id: id.clone(), account: "main".into(), delete: false, automatic: false };
+    let then = || crate::dialogs::Pending::Copy {
+        id: id.clone(),
+        account: "main".into(),
+        delete: false,
+        automatic: false,
+        folder: None,
+    };
     let mut session = original.clone();
     assert!(app.folder_gone(&mut session, then()).is_none(), "asks first");
     assert!(matches!(
@@ -364,8 +372,13 @@ fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
 fn a_folder_picked_for_another_session_is_dropped() {
     let (mut app, scratch, id) = gone_folder_app();
     let before = app.sessions[app.by_id[&id]].cwd.clone();
-    let then =
-        crate::dialogs::Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli, automatic: false };
+    let then = crate::dialogs::Pending::Open {
+        id: id.clone(),
+        account: "work".into(),
+        app: App::Cli,
+        automatic: false,
+        folder: None,
+    };
     assert_eq!(pending_session(&then), Some(id.as_str()), "the opening keeps its session and account");
     app.session_folder_picked(Instant::now(), "someone-else".into(), scratch.join("x"), Some(then));
     assert!(app.gone_folder_choice.is_none() && app.dialog.is_none() && app.info.is_none());

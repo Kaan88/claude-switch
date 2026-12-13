@@ -123,7 +123,8 @@ impl AppState {
                 }
                 updated = true;
                 selected_updated |= self.selected.as_ref() == Some(&update.id);
-                self.grouping.transcript_stamps.insert(update.id, update.stamp);
+                self.grouping.transcript_stamps.insert(update.id.clone(), update.stamp);
+                self.grouping.transcript_tails.insert(update.id, update.tail_check);
             }
         }
         if updated {

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use claude_switch_core::grouping::{Project, projects_for_scan};
-use claude_switch_core::sessions::{self, ScanCache, Stamp};
+use claude_switch_core::sessions::{self, ScanCache, Stamp, TailCheck};
 use claude_switch_core::share::{self, ShareState};
 use claude_switch_core::{
     Account, AccountStatus, App, Config, Launch, Refusal, Roots, Running, Session, accounts, config, launch, running,
@@ -30,8 +30,10 @@ pub struct Scan {
     pub sessions: Vec<Session>,
     pub running: Vec<Running>,
     pub statuses: Vec<(String, AccountStatus)>,
+    pub status_stamps: HashMap<String, Stamp>,
     pub projects: HashMap<String, Project>,
     pub transcript_stamps: HashMap<String, Stamp>,
+    pub transcript_tails: HashMap<String, TailCheck>,
     pub related: Arc<RelatedIndex>,
     /// The scan could not read some folder it found: a session missing from it may still exist.
     pub partial: bool,
@@ -59,6 +61,7 @@ pub struct ActivityUpdate {
     pub prompt: String,
     pub ended: bool,
     pub owner: Option<Option<String>>,
+    pub tail_check: TailCheck,
 }
 
 impl Source {
@@ -105,13 +108,28 @@ impl Source {
                 let projects = projects_for_scan(sessions.iter().map(|s| s.cwd.as_path()));
                 let transcript_stamps =
                     sessions.iter().filter_map(|s| Some((s.id.clone(), cache.transcript_stamp(&s.file)?))).collect();
+                let transcript_tails = sessions
+                    .iter()
+                    .filter_map(|s| Some((s.id.clone(), cache.transcript_tail_check(&s.file)?)))
+                    .collect();
+                let mut statuses = Vec::with_capacity(c.accounts.len());
+                let mut status_stamps = HashMap::new();
+                for a in &c.accounts {
+                    let (status, stamp) = accounts::status_with_stamp(roots, a);
+                    statuses.push((a.slug.clone(), status));
+                    if let Some(stamp) = stamp {
+                        status_stamps.insert(a.slug.clone(), stamp);
+                    }
+                }
                 Scan {
                     partial: cache.partial(),
                     sessions,
                     projects,
                     transcript_stamps,
+                    transcript_tails,
                     running: running::scan(roots, c),
-                    statuses: c.accounts.iter().map(|a| (a.slug.clone(), accounts::status(roots, a))).collect(),
+                    statuses,
+                    status_stamps,
                     ..Scan::default()
                 }
                 .with_related()
@@ -139,7 +157,7 @@ impl Source {
     pub fn activity(
         &self,
         c: &Config,
-        mut files: HashMap<String, (PathBuf, Stamp)>,
+        mut files: HashMap<String, (PathBuf, Stamp, Option<TailCheck>)>,
         mut watch: HashSet<String>,
         processes: bool,
     ) -> ActivityScan {
@@ -150,8 +168,8 @@ impl Source {
         if !self.is_demo() {
             watch.extend(running.iter().map(|r| r.session_id.clone()));
             for id in watch {
-                let Some((file, previous)) = files.remove(&id) else { continue };
-                if let Some(a) = sessions::changed_row_activity_full(&file, previous) {
+                let Some((file, previous, previous_tail)) = files.remove(&id) else { continue };
+                if let Some(a) = sessions::changed_row_activity_full(&file, previous, previous_tail) {
                     updates.push(ActivityUpdate {
                         id,
                         file,
@@ -160,6 +178,7 @@ impl Source {
                         prompt: a.prompt,
                         ended: a.ended,
                         owner: a.owner,
+                        tail_check: a.tail_check,
                     });
                 }
             }
@@ -174,12 +193,18 @@ impl Source {
         }
     }
 
-    /// The account's live CLI `oauthAccount.accountUuid` (never opens `.credentials.json`),
-    /// or `None` in the demo.
-    pub fn account_uuid(&self, a: &Account) -> Option<String> {
+    /// Checks the account's live CLI `oauthAccount.accountUuid` using the cached `.claude.json`
+    /// stamp from the last scan (re-reading only if the stamp changed, capped at 32 MiB, never
+    /// opening `.credentials.json`).
+    pub fn live_account_uuid(
+        &self,
+        a: &Account,
+        cached_stamp: Option<Stamp>,
+        cached_uuid: Option<&str>,
+    ) -> accounts::LiveUuid {
         match self {
-            Source::Real(roots) => accounts::account_uuid(roots, a),
-            Source::Demo => None,
+            Source::Real(roots) => accounts::live_account_uuid(roots, a, cached_stamp, cached_uuid),
+            Source::Demo => accounts::LiveUuid::Known(None),
         }
     }
 

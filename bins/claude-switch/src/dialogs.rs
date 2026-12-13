@@ -70,6 +70,9 @@ pub enum Pending {
         /// True for an automatic plain Open (owner → folder default), so deferred steps
         /// re-resolve the account live before starting.
         automatic: bool,
+        /// Replacement folder chosen when the session's folder was gone (`Some(Some(path))` =
+        /// picked folder, `Some(None)` = home folder), discarded if this confirmation is cancelled.
+        folder: Option<Option<std::path::PathBuf>>,
     },
     /// Open a session in JSON mode for this opening, as an account (`AppState::open_json`).
     OpenJson {
@@ -85,6 +88,8 @@ pub enum Pending {
         /// True for an automatic Open a copy (owner → folder default), so deferred steps
         /// re-resolve the account live before starting.
         automatic: bool,
+        /// Replacement folder chosen when the session's folder was gone, discarded on cancel.
+        folder: Option<Option<std::path::PathBuf>>,
     },
     /// Delete a session (to the Recycle Bin).
     Delete {
@@ -793,12 +798,12 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
-            (OK, Pending::Open { id, account, app, automatic }) => {
-                st.resume_deferred_open(now, &id, &account, app, automatic)
+            (OK, Pending::Open { id, account, app, automatic, folder }) => {
+                st.resume_deferred_open(now, &id, &account, app, automatic, folder)
             }
             (OK, Pending::OpenJson { id, account }) => st.open_json_now(now, &id, &account),
-            (OK, Pending::Copy { id, account, delete, automatic }) => {
-                st.resume_deferred_copy(now, &id, &account, delete, automatic)
+            (OK, Pending::Copy { id, account, delete, automatic, folder }) => {
+                st.resume_deferred_copy(now, &id, &account, delete, automatic, folder)
             }
             (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),

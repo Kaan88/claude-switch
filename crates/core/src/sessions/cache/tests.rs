@@ -140,16 +140,16 @@ fn activity_poll_updates_owner_when_a_new_owner_is_appended_or_replaced() {
     let owner = |u: &str| format!("{{\"type\":\"session-owner\",\"accountUuid\":\"{u}\"}}\n");
     let pad = format!("{{\"type\":\"assistant\",\"message\":{{\"content\":\"{}\"}}}}\n", "x".repeat(4000));
     put(&path, &format!("{}{}{}", prompt("start"), owner("u-a"), pad.repeat(200)));
-    let (s0, _) = transcript_snapshot(&path).unwrap();
+    let (s0, l0) = transcript_snapshot(&path).unwrap();
 
     // Appending a normal prompt inside the tail leaves owner unchanged (`None`).
     OpenOptions::new().append(true).open(&path).unwrap().write_all(prompt("turn 2").as_bytes()).unwrap();
-    let a1 = changed_row_activity_full(&path, s0).unwrap();
+    let a1 = changed_row_activity_full(&path, s0, Some(l0.tail_check)).unwrap();
     assert_eq!(a1.owner, None);
 
     // Appending a new owner record updates owner immediately.
     OpenOptions::new().append(true).open(&path).unwrap().write_all(owner("u-b").as_bytes()).unwrap();
-    let a2 = changed_row_activity_full(&path, a1.stamp).unwrap();
+    let a2 = changed_row_activity_full(&path, a1.stamp, Some(a1.tail_check)).unwrap();
     assert_eq!(a2.owner, Some(Some("u-b".into())));
 
     // Appending a new owner followed by >CHUNK of turns still finds the new owner.
@@ -160,13 +160,13 @@ fn activity_poll_updates_owner_when_a_new_owner_is_appended_or_replaced() {
             f.write_all(pad.as_bytes()).unwrap();
         }
     }
-    let a3 = changed_row_activity_full(&path, a2.stamp).unwrap();
+    let a3 = changed_row_activity_full(&path, a2.stamp, Some(a2.tail_check)).unwrap();
     assert_eq!(a3.owner, Some(Some("u-c".into())));
 
     // Replacing the file with one that has no owner clears owner (`Some(None)`).
     let old = path.with_extension("old");
     fs::rename(&path, &old).unwrap();
     put(&path, &prompt("fresh"));
-    let a4 = changed_row_activity_full(&path, a3.stamp).unwrap();
+    let a4 = changed_row_activity_full(&path, a3.stamp, Some(a3.tail_check)).unwrap();
     assert_eq!(a4.owner, Some(None));
 }

@@ -29,12 +29,26 @@ enum TitleFrom {
     Custom,
 }
 
+/// A small fingerprint of the bytes immediately before `checked_end` (up to 4 KiB), used to verify
+/// that a grown transcript was appended to rather than rewritten in place past its head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TailCheck {
+    /// Byte offset right after the last `\n` covered by the read (`0` when none).
+    pub checked_end: u64,
+    /// Number of bytes hashed immediately before `checked_end` (`<= 4096`).
+    pub fp_len: usize,
+    /// Hash of `file[checked_end - fp_len .. checked_end]`.
+    pub fp: u64,
+}
+
 /// The lines of the head and the tail of a file, in file order, partial lines at the cut dropped.
 struct Lines {
     head: Vec<u8>,
     tail: Vec<u8>,
     /// The cut tail half of the line straddling the start of `tail`, carried into a backwards scan.
     tail_cut: Vec<u8>,
+    /// Last newline offset and 4 KiB pre-newline hash recorded before trimming `tail`.
+    tail_check: TailCheck,
     whole: bool,
 }
 
@@ -51,7 +65,12 @@ impl Lines {
         if len <= head_len + CHUNK {
             let mut all = Vec::with_capacity(len as usize);
             f.take(len).read_to_end(&mut all).ok()?;
-            return Some(Lines { head: all, tail: Vec::new(), tail_cut: Vec::new(), whole: true });
+            let checked_end = all.iter().rposition(|&b| b == b'\n').map_or(0, |i| i as u64 + 1);
+            let fp_len = checked_end.min(4096) as usize;
+            let fp =
+                if fp_len == 0 { 0 } else { hash_bytes(&all[checked_end as usize - fp_len..checked_end as usize]) };
+            let tail_check = TailCheck { checked_end, fp_len, fp };
+            return Some(Lines { head: all, tail: Vec::new(), tail_cut: Vec::new(), tail_check, whole: true });
         }
         let mut head = vec![0; head_len as usize];
         f.read_exact(&mut head).ok()?;
@@ -62,9 +81,26 @@ impl Lines {
         }
         // One byte more than the chunk: when it is the end of a line, only it is dropped, and the line
         // that starts at the chunk's first byte is kept.
-        f.seek(SeekFrom::Start(len - CHUNK - 1)).ok()?;
+        let tail_origin = len - CHUNK - 1;
+        f.seek(SeekFrom::Start(tail_origin)).ok()?;
         let mut tail = Vec::with_capacity(CHUNK as usize + 1);
         f.take(CHUNK + 1).read_to_end(&mut tail).ok()?;
+        // Record the last newline offset and pre-newline fingerprint before trimming `tail`, so a
+        // final line longer than CHUNK whose only newline is at EOF still keeps `checked_end = len`.
+        let checked_end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| tail_origin + i as u64 + 1);
+        let fp_len = checked_end.min(4096) as usize;
+        let fp = if fp_len == 0 {
+            0
+        } else if checked_end - tail_origin >= fp_len as u64 {
+            let end_in_tail = (checked_end - tail_origin) as usize;
+            hash_bytes(&tail[end_in_tail - fp_len..end_in_tail])
+        } else {
+            f.seek(SeekFrom::Start(checked_end - fp_len as u64)).ok()?;
+            let mut fp_buf = vec![0; fp_len];
+            f.read_exact(&mut fp_buf).ok()?;
+            hash_bytes(&fp_buf)
+        };
+        let tail_check = TailCheck { checked_end, fp_len, fp };
         let tail_cut = match tail.iter().position(|&b| b == b'\n') {
             Some(start) => {
                 let cut = tail[..start].to_vec();
@@ -76,7 +112,7 @@ impl Lines {
                 Vec::new()
             }
         };
-        Some(Lines { head, tail, tail_cut, whole: false })
+        Some(Lines { head, tail, tail_cut, tail_check, whole: false })
     }
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = &[u8]> + '_ {
@@ -257,12 +293,12 @@ fn owner_in_buf(buf: &[u8]) -> Option<Option<String>> {
 }
 
 /// Cached owner-scan progress for one transcript in [`ScanCache`]: remembers how far into the file
-/// complete lines were already checked so a later append scans only the new bytes.
+/// complete lines were already checked (with head and pre-`checked_end` fingerprints) so a later
+/// append scans only the new bytes while an in-place rewrite triggers a full rescan.
 #[derive(Clone, Debug)]
 struct OwnerCache {
     owner: Option<String>,
-    /// Byte offset right after the last `\n` covered by the cached scan (0 when none).
-    checked_end: u64,
+    tail: TailCheck,
     /// Prefix length and hash of `lines.head`, to detect in-place rewrites that kept the file id.
     head_fp_len: usize,
     head_fp: u64,
@@ -280,17 +316,23 @@ fn head_fingerprint(head: &[u8]) -> (usize, u64) {
     (n, hash_bytes(&head[..n]))
 }
 
-/// The byte offset right after the last `\n` covered by `lines` (0 when none).
-fn checked_end_of(len: u64, lines: &Lines) -> u64 {
-    if lines.whole {
-        lines.head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i as u64 + 1)
-    } else if let Some(i) = lines.tail.iter().rposition(|&b| b == b'\n') {
-        len.saturating_sub(lines.tail.len() as u64) + i as u64 + 1
-    } else if !lines.tail.is_empty() {
-        len.saturating_sub(lines.tail.len() as u64)
-    } else {
-        0
+/// Checks whether the bytes immediately before `prev.checked_end` still match `prev.fp`.
+fn tail_matches(f: &mut File, len: u64, lines: &Lines, prev: TailCheck) -> std::io::Result<bool> {
+    if prev.checked_end == 0 || prev.checked_end > len || prev.fp_len == 0 {
+        return Ok(false);
     }
+    let start = prev.checked_end - prev.fp_len as u64;
+    if !lines.whole && !lines.tail.is_empty() {
+        let tail_start = len.saturating_sub(lines.tail.len() as u64);
+        if start >= tail_start {
+            let from = (start - tail_start) as usize;
+            return Ok(hash_bytes(&lines.tail[from..from + prev.fp_len]) == prev.fp);
+        }
+    }
+    let mut buf = vec![0; prev.fp_len];
+    f.seek(SeekFrom::Start(start))?;
+    f.read_exact(&mut buf)?;
+    Ok(hash_bytes(&buf) == prev.fp)
 }
 
 /// Scans backwards in `f` from `end` down to `floor` in [`CHUNK`]-byte steps, carrying `carry`
@@ -339,7 +381,8 @@ fn scan_owner_backwards(
 
 /// The account (`session-owner.accountUuid`) last recorded in `f`, scanning backwards in chunks
 /// until the newest complete record is found or the head is reached. When `previous` is from an
-/// earlier scan of the same grown file, only bytes after `previous.checked_end` are scanned.
+/// earlier scan of the same grown file whose head and pre-`checked_end` bytes are unchanged, only
+/// bytes after `previous.tail.checked_end` are scanned.
 fn read_owner_cached(
     f: &mut File,
     len: u64,
@@ -347,31 +390,35 @@ fn read_owner_cached(
     previous: Option<&OwnerCache>,
 ) -> std::io::Result<(OwnerCache, u64)> {
     let (head_fp_len, head_fp) = head_fingerprint(&lines.head);
-    let checked_end = checked_end_of(len, lines);
+    let tail = lines.tail_check;
     if lines.whole {
         let owner = owner_in_buf(&lines.head).flatten();
-        return Ok((OwnerCache { owner, checked_end, head_fp_len, head_fp }, 0));
+        return Ok((OwnerCache { owner, tail, head_fp_len, head_fp }, 0));
     }
     if let Some(found) = owner_in_buf(&lines.tail) {
-        return Ok((OwnerCache { owner: found, checked_end, head_fp_len, head_fp }, 0));
+        return Ok((OwnerCache { owner: found, tail, head_fp_len, head_fp }, 0));
     }
     if let Some(prev) = previous
-        && prev.checked_end > 0
-        && prev.checked_end <= len
         && lines.head.len() >= prev.head_fp_len
         && hash_bytes(&lines.head[..prev.head_fp_len]) == prev.head_fp
+        && tail_matches(f, len, lines, prev.tail)?
     {
         let tail_start = len.saturating_sub(lines.tail.len() as u64);
-        if !lines.tail.is_empty() && prev.checked_end >= tail_start {
-            return Ok((OwnerCache { owner: prev.owner.clone(), checked_end, head_fp_len, head_fp }, 0));
+        if !lines.tail.is_empty() && prev.tail.checked_end >= tail_start {
+            return Ok((OwnerCache { owner: prev.owner.clone(), tail, head_fp_len, head_fp }, 0));
         }
-        let (found, bytes) =
-            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), prev.checked_end, true, lines.tail_cut.clone())?;
+        let (found, bytes) = scan_owner_backwards(
+            f,
+            len.saturating_sub(CHUNK + 1),
+            prev.tail.checked_end,
+            true,
+            lines.tail_cut.clone(),
+        )?;
         let owner = match found {
             Some(found) => found,
             None => prev.owner.clone(),
         };
-        return Ok((OwnerCache { owner, checked_end, head_fp_len, head_fp }, bytes));
+        return Ok((OwnerCache { owner, tail, head_fp_len, head_fp }, bytes));
     }
     let head_end = lines.head.len() as u64;
     let floor_is_line_start = head_end == 0 || lines.head.last() == Some(&b'\n');
@@ -381,18 +428,20 @@ fn read_owner_cached(
         Some(found) => found,
         None => owner_in_buf(&lines.head).flatten(),
     };
-    Ok((OwnerCache { owner, checked_end, head_fp_len, head_fp }, bytes))
+    Ok((OwnerCache { owner, tail, head_fp_len, head_fp }, bytes))
 }
 
 /// Owner update for a transcript whose stamp moved during an activity poll.
-/// Returns `None` when the file only grew and no `session-owner` record appeared in the new bytes
-/// (keeping the previously cached owner), or `Some(owner)` with the new `owner_uuid`.
+/// Returns `None` when the file only grew (verified by `previous_tail`'s pre-`checked_end` hash)
+/// and no `session-owner` record appeared in the new bytes, or `Some(owner)` with the new
+/// `owner_uuid` (after a full backwards scan when the pre-`checked_end` bytes changed or the file
+/// shrank/was replaced).
 fn activity_owner_update(
     f: &mut File,
     len: u64,
     lines: &Lines,
     same_file_grew: bool,
-    previous_size: u64,
+    previous_tail: Option<TailCheck>,
 ) -> std::io::Result<Option<Option<String>>> {
     if lines.whole {
         return Ok(Some(owner_in_buf(&lines.head).flatten()));
@@ -400,22 +449,20 @@ fn activity_owner_update(
     if let Some(found) = owner_in_buf(&lines.tail) {
         return Ok(Some(found));
     }
-    if same_file_grew {
+    if same_file_grew
+        && let Some(prev) = previous_tail
+        && tail_matches(f, len, lines, prev)?
+    {
         let tail_start = len.saturating_sub(lines.tail.len() as u64);
-        // Include a small overlap before `previous_size` in case a `session-owner` line was
-        // still half-written when the previous stamp was taken.
-        const OVERLAP: u64 = 4096;
-        let floor = previous_size.saturating_sub(OVERLAP);
-        if !lines.tail.is_empty() && tail_start <= floor {
+        if !lines.tail.is_empty() && prev.checked_end >= tail_start {
             return Ok(None);
         }
         let (found, _) =
-            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), floor, floor == 0, lines.tail_cut.clone())?;
-        Ok(found)
-    } else {
-        let (found, _) = scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), 0, true, lines.tail_cut.clone())?;
-        Ok(Some(found.flatten()))
+            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), prev.checked_end, true, lines.tail_cut.clone())?;
+        return Ok(found);
     }
+    let (found, _) = scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), 0, true, lines.tail_cut.clone())?;
+    Ok(Some(found.flatten()))
 }
 
 /// The JSON files two folder levels under `<desktop_dir>/claude-code-sessions` (account, organisation).
