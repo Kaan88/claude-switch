@@ -4141,7 +4141,8 @@ What it lists, in sections:
   named folder, each folder directly in it, and each one's `target`. For each session folder,
   the page lists every tagged `target` directory between that folder and its Git checkout root
   or filesystem root, inclusive. If a component of the session path is a link or junction, its
-  default build folder is marked “not checked (path goes through a link).” The page also checks
+  default build folder is marked “not checked (path goes through a link).” A missing path or
+  a path that cannot be verified also gets a “not checked” row with the reason. The page checks
   discovered repository and worktree roots.
   The scan checks the nearest direct `build.target-dir` setting by walking up the config chain
   and then consulting Cargo home. In each directory,

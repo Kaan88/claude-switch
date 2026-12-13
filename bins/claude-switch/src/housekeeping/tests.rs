@@ -18,7 +18,7 @@ fn inventory_shows_unknown_merge_status_and_unchecked_build_folders() {
     found.worktrees[0].base = None;
     found.worktrees[0].merged = None;
     found.builds_using_includes.insert(PathBuf::from("workspace-with-include"));
-    found.builds_through_links.insert(PathBuf::from("linked-source"));
+    found.unchecked_default_builds.insert(PathBuf::from("linked-source"), "path goes through a link".into());
     let all = texts(&list_lines(&found, &[], 0)).join("\n");
     assert!(all.contains("Merge status unknown"), "{all}");
     assert!(
@@ -26,6 +26,19 @@ fn inventory_shows_unknown_merge_status_and_unchecked_build_folders() {
         "{all}"
     );
     assert!(all.contains("linked-source | Default build folder not checked (path goes through a link)"), "{all}");
+}
+
+#[test]
+fn a_missing_folder_is_shown_as_unchecked_when_no_builds_were_found() {
+    let mut found = Found::default();
+    found.unchecked_default_builds.insert(PathBuf::from("removed-src"), "folder no longer exists".into());
+    let lines = list_lines(&found, &[], 0);
+    assert!(
+        texts(&lines).join("\n").contains("removed-src | Default build folder not checked (folder no longer exists)")
+    );
+    assert!(!lines.iter().any(|line| {
+        matches!(line, Line::Head { title, detail } if title == "Build output" && detail.contains("None found"))
+    }));
 }
 
 #[test]

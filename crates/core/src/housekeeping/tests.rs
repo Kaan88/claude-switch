@@ -513,11 +513,35 @@ fn default_build_scan_skips_ancestors_above_a_link_in_the_session_path() {
     let scan_sessions = |folders: &[&Path]| scan(&places(&base, folders), &roots, &config, &HashSet::new());
     let linked_only = scan_sessions(&[&session]);
     assert!(linked_only.builds.is_empty(), "{:?}", linked_only.builds);
-    assert_eq!(linked_only.builds_through_links, BTreeSet::from([session.clone()]));
+    assert_eq!(
+        linked_only.unchecked_default_builds,
+        BTreeMap::from([(session.clone(), "path goes through a link".into())])
+    );
     // The direct spelling still finds the correct target and does not hide the linked session's warning.
     let both = scan_sessions(&[&direct, &session]);
     assert_eq!(both.builds.into_iter().map(|build| build.path).collect::<Vec<_>>(), [source.join("target")]);
-    assert_eq!(both.builds_through_links, BTreeSet::from([session]));
+    assert_eq!(both.unchecked_default_builds, BTreeMap::from([(session, "path goes through a link".into())]));
+}
+
+#[test]
+fn default_build_scan_reports_a_removed_session_folder() {
+    let t = TempDir::new("hk-missing-session-folder");
+    let base = canonical(&t.0).unwrap();
+    let checkout = base.join("repo");
+    let member = checkout.join("crate");
+    let session = member.join("src");
+    let target = member.join("target");
+    std::fs::create_dir_all(&session).unwrap();
+    run(&checkout, &["init", "-q"]);
+    cargo_output(&target);
+    std::fs::remove_dir(&session).unwrap();
+
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&base, &[&session]), &roots, &config, &HashSet::new());
+    assert!(found.builds.is_empty());
+    assert_eq!(found.unchecked_default_builds, BTreeMap::from([(session, "folder no longer exists".into())]));
+    assert!(is_target(&target));
 }
 
 #[test]

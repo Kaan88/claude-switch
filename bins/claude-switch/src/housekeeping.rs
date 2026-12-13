@@ -455,17 +455,17 @@ fn list_lines(found: &Found, marks: &[(String, Option<String>)], total: usize) -
     let unchecked = found
         .builds_using_includes
         .iter()
-        .map(|folder| (folder, "Configured build folder not checked (config uses include)"))
+        .map(|folder| (folder, "Configured build folder not checked (config uses include)".to_owned()))
         .chain(
             found
-                .builds_through_links
+                .unchecked_default_builds
                 .iter()
-                .map(|folder| (folder, "Default build folder not checked (path goes through a link)")),
+                .map(|(folder, reason)| (folder, format!("Default build folder not checked ({reason})"))),
         )
         .map(|(folder, detail)| Item {
             what: What::Info,
             title: folder.display().to_string(),
-            detail: detail.into(),
+            detail,
             size: 0,
             kept: None,
         });
