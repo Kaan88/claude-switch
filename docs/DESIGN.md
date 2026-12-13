@@ -990,24 +990,45 @@ and result timestamps when both are valid and ordered. Runs of four or more cons
 collapsed into one quiet "N tool calls" line. Expand a row for the bounded details and any output
 pictures; a group can be expanded independently of its rows.
 
-**The user's own messages, rendered** (owner, 2026-12-02: a pasted `[title](url)` showed raw). In
-Chat, `Preview::sent` renders only web links and code. A `[label](url)` must have visible label
+**The user's own messages, rendered** (owner, 2026-12-02: a pasted `[title](url)` showed raw;
+2026-12-13: pasted headings, lists, bold and tables showed as source). In Chat, `Preview::sent`
+renders a message with the answers' renderer, every block kind included: headings, lists and
+task boxes, quotes and notes (`> [!NOTE]`), rules, tables, emphasis, strikethrough, links and
+code. The message box stays plain text. A `[label](url)` must have visible label
 text, no title and a destination accepted by `links::url`, the same check used to open it. The
 link shows its label in the accent colour; hovering shows the destination (`Ui::sent_link_at`,
 `Target::SentLink`). A bare web address can be linked too. Inline code and fenced code blocks
 use the answers' renderer on the bubble's colour. A fence may have at most one info word, such
 as `rust`; the bubble reserves a header above the code for its language and Copy button. Paragraphs
-keep their typed line ends and fit their widest line, with 4 px for a code span's background. A fenced block uses
-the available width. The bubble ends at the last line or code box, without the gap below it.
+keep their typed line ends (only at parsed prose soft breaks, never inside code blocks, multiline
+inline code spans or quotes) and fit their widest line, with 4 px for a code span's background
+(32 px more when a quote's or a table's box would otherwise wrap its text). A fenced block uses
+the available width. A fence inside a quote or a list item is read as the parser reads it, behind
+the `>` or the item's indent, and renders as code too. After parsing, single-word `__name__`
+emphasis runs whose original source between delimiters is a plain identifier (`__init__`,
+`__init_subclass__`, `__bold__`, `___x___`) are turned back into literal text from the parsed
+spans' source positions without forcing the rest of the message to plain text (so code, links and
+URLs are untouched by construction), while `**bold**`, `_a_`, `__*x*__` and `__two words__` stay
+emphasis. The bubble ends at the last line, code box,
+table, quote or rule, without the gap below it, and starts at a first heading's text, without the
+room above a heading.
 
-**When the whole message stays as typed.** The parsed blocks must all be paragraphs or fenced
-code, and the only inline formatting allowed is code and accepted links. Emphasis or strikethrough
-(even in `pkg/__init__.py` or `src/**/foo`), any list or task box, a rule, heading, quote, table,
-picture, footnote, HTML or math leaves the whole message as typed. A second check
+**When the whole message stays as typed.** Rendering must lose nothing but Markdown's marks.
+A picture, footnote, HTML (a tag, `<details>`), math, an indented code block, a table over 500
+rows, 4,000 cells (rows × widest row) or 200 columns (the pinned renderer stops at column 200 and
+scans cells quadratically per row separator during synchronous layout) or a link to
+anything but the web leaves the whole message as typed. A second check
 (`preview::faithful`) compares the shown characters with the source in order, allowing for link
-and code delimiters, accepted destinations, fence lines and whitespace. An escape that takes a
-backslash, a decoded `&amp;` or a dropped link definition also keeps the whole message plain.
-Messages over 64 KiB, messages without links or code, and prompts in the Session view stay as
+and code delimiters, accepted destinations, fence lines, whitespace and the marks of
+`preview::line_marks`: a quote's `>`, a list's bullet or number, a task box, a heading's `#`s, a
+line that (after quote and list prefixes) is only a rule, an underline or a table's delimiter row,
+a table row's pipes, and runs
+of `*`, `_` and `~` at a word's edge. A run beside a `/` or `\` or between two letters or digits
+is not a mark, so `src/**/foo` or `2*3*4`
+taken as emphasis keeps the whole message plain (in code they are kept anyway).
+Table rows are looked up, not rescanned, so a long table is checked in time linear in its length.
+An escape that takes a backslash, a decoded `&amp;` or a dropped link definition also keeps the
+whole message plain. Messages over 64 KiB, messages without Markdown, and prompts in the Session view stay as
 typed. Only the look changes: the message's text is what was sent (`Body::raw`), so Copy, Copy message, Branch,
 Rewind, recall, the queue's matching, the send's echo checks and a goal's reminders all see the
 sent text; a selection copies what is shown, which the check keeps equal to what was typed but for
