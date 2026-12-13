@@ -4014,10 +4014,14 @@ it, the shell asks before deleting permanently, and declining keeps it). Switch 
 path is gone afterwards.
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
-handover links) is removed through the marks' merge, so another window's changes elsewhere are
-kept; other sessions' entries, including links that name it, are kept. Its summary in
-`meaning.json` is removed. (A summarizing run already going when the session is deleted can write
-its summary back; it names a session no longer listed and is never shown.)
+handover links) is removed under the marks lock through the marks' merge, so another window's
+changes elsewhere are kept; if any session in the current `marks.json` names the deleted session as
+its `parentSessionId`, its bare `parentSessionId` link is kept (with all other marks dropped) so
+multi-hop handover lineage (`A → B → C`) stays intact for saved worker-call lookups, and if the
+marks lock is busy the entry is left untouched. Other sessions' entries, including links that name
+it, are kept. Its summary in `meaning.json` is removed. (A summarizing run already going when the
+session is deleted can write its summary back; it names a session no longer listed and is never
+shown.)
 
 It is refused, with the item disabled and the reason as its hint (Running, Open in a tab,
 Pinned), while the session runs (a live pid in any account's `sessions/`, including the
@@ -5291,7 +5295,16 @@ shows “Not reported” and contributes only to the total.
 
 **MCP tasks** have cards in Agents in both Session view and Chat. The chevron or detail line
 expands a card. A workers call shows its worker, effort and job label when supplied. The reader
-keeps only these display fields and the directory from the call's input. The expanded card shows
+keeps only these display fields and the directory from the call's input. Only the `run` call
+names them, and a session that follows a handover holds none: its task is carried from the
+session left (in place or after `/clear`; the left transcript's `run` call comes with the carried
+task) or known only from a later `result` call (a new tab). So every `run` call a pane reads is
+also kept by session and job id in Switch's own `worker-calls.json` (the newest 500 entries, saved
+under `lock_beside` and reloaded when the file changes or a job is missing; `bridge::calls`,
+`worker_calls.rs`), which outlives the original that a handover sends to the Recycle Bin. A task
+with no `run` call of its own takes the call kept for its session or its handover ancestors
+(`marks.json`), never an unrelated session's saved call, else the label, worker and folder of the
+bridge's own state file for it (which names no effort, so the worker's default effort shows). The expanded card shows
 those fields, status, recorded start and end times, elapsed time and up to four lines of the
 result. Full result opens the recorded output, Output opens a bridge job in Workers, and Show call
 jumps to the original tool call. The expanded text is laid out on first expansion and cached with
