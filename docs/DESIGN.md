@@ -376,8 +376,9 @@ COM apartment-threaded, one per target, at most four waiting); the cheap checks 
 thread, and a refusal by the shell (one error bar for all that arrive together) is shown when it arrives. 
 `ShellExecuteExW` with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI` is used (the thread ends right after the call and has no owner window). 
 NOASYNC does not cover a `codex:` link: the shell hands it to the app and does not wait, so a success means the shell accepted the link, not that the ChatGPT app opened a chat. 
-This was not checked against a cold and a running ChatGPT app. The handover is marked opened only when the shell accepted the link (the worker's success), so a refusal leaves it offered at the next start; 
-failures collect in their own error bar that never replaces another bar and stays until closed.
+This was not checked against a cold and a running ChatGPT app. The failures collect in their own error bar (three lines, then “and N more”, with Copy for all of them) that never replaces another bar and stays until closed. 
+The ChatGPT handover says it “asked” the app, is marked opened once the call is queued (as before), and a later refusal names the saved handover file so it can be started again from there; 
+offering a refused handover again after a restart is an open item (TODO.md).
 
 **New session.** The toolbar button asks for a folder and account first. It starts with the selected
 session's folder (or home when none is selected) and the current account. Start or Enter checks that

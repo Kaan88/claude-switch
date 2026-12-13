@@ -12,8 +12,7 @@ mod storage;
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
 pub use storage::{
     AUTO_PERCENT, AUTO_TOKENS, AutoHandover, DEFAULT_TOKENS, HardPoint, Preferences, discard_unopened, export, list,
-    mark_opened, mark_unopened, provider, release_owner, retire_unopened, save, save_unopened, save_unopened_replacing,
-    settle_opened, unopened, unopened_left,
+    mark_opened, mark_unopened, provider, release_owner, save, save_unopened, unopened, unopened_left,
 };
 
 pub const PART_CHARS: usize = 60_000;

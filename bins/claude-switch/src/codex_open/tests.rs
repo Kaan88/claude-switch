@@ -73,8 +73,7 @@ fn the_demo_opens_a_codex_tab_beside_the_source_and_records_nothing() {
     assert!(st.tabs.get(tab).unwrap().label.starts_with("Codex · "));
     assert_eq!(format!("{:?}", st.marks), marks);
     assert!(st.by_id.contains_key(&session.id), "the original stays");
-    let (url, whole) =
-        st.continue_in_chatgpt(&session, "## Goal\nCarry on", Path::new("demo-handover.md"), None).unwrap();
+    let (url, whole) = st.continue_in_chatgpt(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap();
     assert!(whole);
     assert!(url.starts_with("codex://new?prompt=%23%23%20Goal"));
 }

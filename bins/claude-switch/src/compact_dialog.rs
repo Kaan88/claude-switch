@@ -889,8 +889,7 @@ impl Compact {
         compact_open::validate_prompt(&self.preview.text)?;
         let saved = match &st.source {
             Source::Real(roots) => {
-                let saved =
-                    compact_open::keep_unopened(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
                 self.saved = Some(saved.clone());
                 saved
             }
@@ -914,8 +913,7 @@ impl Compact {
         compact_open::validate_prompt(&self.preview.text)?;
         Ok(match &st.source {
             Source::Real(roots) => {
-                let saved =
-                    compact_open::keep_unopened(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
                 self.saved = Some(saved.clone());
                 saved
             }
@@ -924,32 +922,10 @@ impl Compact {
     }
 
     /// "In Codex CLI" / "In ChatGPT app": like In OpenCode, the original is never deleted here.
-    /// True when marking the handover opened is left to the shell's answer (ChatGPT's link is
-    /// opened off the window thread: only a success marks it, a failure leaves it offered).
-    fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<bool, String> {
+    fn open_elsewhere(&mut self, st: &mut AppState, chatgpt: bool) -> Result<(), String> {
         let saved = self.keep_for_elsewhere(st)?;
-        let mut deferred = false;
         if chatgpt {
-            let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
-                Source::Real(roots) => {
-                    let (roots, kept) = (roots.clone(), saved.clone());
-                    Some(Box::new(move || {
-                        compact::settle_opened(&roots, &kept).map_err(|e| {
-                            std::io::Error::other(format!(
-                                "ChatGPT was opened, but the handover could not be tidied up ({e}). Do not open it again; the saved handover is {}",
-                                kept.display()
-                            ))
-                        })
-                    }))
-                }
-                Source::Demo => None,
-            };
-            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved, on_ok)?;
-            // The closure owns the arrival copy now.
-            deferred = !st.source.is_demo();
-            if deferred {
-                self.arrived = None;
-            }
+            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
             st.toast(crate::codex_open::chatgpt_toast(whole).into(), Instant::now());
         } else {
             st.continue_in_codex(&self.session, &self.preview.text, &saved)?;
@@ -957,7 +933,7 @@ impl Compact {
         if self.delete_original {
             st.toast(ELSEWHERE_KEEPS.into(), Instant::now());
         }
-        Ok(deferred)
+        Ok(())
     }
 
     /// The new session name takes the mouse only where a click would focus it.
@@ -1017,11 +993,9 @@ impl Compact {
                     && (if id == CODEX { self.offers.codex } else { self.offers.chatgpt }) =>
             {
                 match self.open_elsewhere(st, id == CHATGPT) {
-                    Ok(deferred) => {
+                    Ok(()) => {
                         self.acted = true;
-                        if !deferred {
-                            self.opened(st);
-                        }
+                        self.opened(st);
                         return false;
                     }
                     Err(e) => self.error(e),
