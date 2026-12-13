@@ -150,12 +150,13 @@ fn sent_links_and_code_render_as_in_answers_and_copy_keeps_the_sent_text() {
 
 const MARKDOWN: &str = "## Plan for the **release**\n\n- check `cargo test`\n- read the *notes*\n  - then ~~skip~~ ship\n\n> Quoted: keep `pkg/__init__.py` as is\n\n| step | who |\n|---|:-:|\n| build | CI |\n| tag | me |";
 const DUNDER: &str = "**Fix** pkg/__init__.py and src/**/foo";
+const GLOBS: &str = "**Fix** src/**/foo and test/**/bar";
 
 #[test]
 fn sent_markdown_renders_every_block_kind_and_keeps_paths_as_typed() {
     let scratch = crate::testing::Scratch::new("cs-sent-blocks");
     let dir = scratch.to_path_buf();
-    let path = fixture(&dir, &[sent(0, MARKDOWN), sent(1, DUNDER)]);
+    let path = fixture(&dir, &[sent(0, MARKDOWN), sent(1, DUNDER), sent(2, GLOBS)]);
     for (name, pal) in
         [("sent-blocks-dark", mdshared_ui::theme::DARK), ("sent-blocks-light", mdshared_ui::theme::LIGHT)]
     {
@@ -187,16 +188,24 @@ fn sent_markdown_renders_every_block_kind_and_keeps_paths_as_typed() {
             "{name}: {last:?} in {}",
             text.height()
         );
+        // Single-word __init__ stays literal without forcing the rest of the message to plain text.
         let (row, text) = body(DUNDER);
-        assert_eq!(text.text(), DUNDER, "{name}: as typed");
+        assert!(text.preview().is_some(), "{name}: rendered with literal __init__");
+        assert_eq!(text.text().trim_end(), "Fix pkg/__init__.py and src/**/foo", "{name}");
         assert_eq!(ui.message_source(&row.id), Some(DUNDER));
+        // Paired globs that CommonMark would turn into emphasis still keep the whole message plain.
+        let (row, text) = body(GLOBS);
+        assert!(text.preview().is_none(), "{name}: as typed");
+        assert_eq!(text.text(), GLOBS, "{name}: as typed");
+        assert_eq!(ui.message_source(&row.id), Some(GLOBS));
     }
 }
 
 #[test]
 fn dunder_names_with_intraword_underscores_keep_their_underscores_in_the_bubble_and_copy() {
     const BARE: &str = "__init_subclass__";
-    const MIXED: &str = "Override __init_subclass__ in **subclasses**";
+    const MIXED: &str = "Use **bold**, _a_, __two words__, __bold__, __init__ and __init_subclass__";
+    const MIXED_SHOWN: &str = "Use bold, a, two words, __bold__, __init__ and __init_subclass__";
     let scratch = crate::testing::Scratch::new("cs-sent-dunder-copy");
     let dir = scratch.to_path_buf();
     let path = fixture(&dir, &[sent(0, BARE), sent(1, MIXED)]);
@@ -205,21 +214,32 @@ fn dunder_names_with_intraword_underscores_keep_their_underscores_in_the_bubble_
         let mut ui = Ui::default();
         let _bmp = paint(&mut ui, &mut model, &pal, name);
         let prompts: Vec<&Row> = ui.rows.iter().filter(|r| r.style == Style::Prompt).collect();
-        for raw in [BARE, MIXED] {
-            let row = prompts.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == raw)).expect(raw);
-            let body = row.body.as_ref().unwrap();
-            assert!(body.preview().is_none(), "{name}: {raw:?} should stay plain");
-            assert_eq!(body.text(), raw, "{name}: bubble text");
-            let at = body.text().find("__init_subclass__").expect("outer underscores kept");
-            assert_eq!(body.copy_range(at..at + BARE.len()), BARE, "{name}: selection copy");
-            assert_eq!(ui.message_source(&row.id), Some(raw), "{name}: Copy message");
+
+        // Bare single-word dunder has no other Markdown: stays plain text.
+        let bare_row = prompts.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == BARE)).expect(BARE);
+        let bare_body = bare_row.body.as_ref().unwrap();
+        assert!(bare_body.preview().is_none(), "{name}: bare dunder stays plain");
+        assert_eq!(bare_body.text(), BARE, "{name}: bare text");
+        assert_eq!(bare_body.copy_range(0..BARE.len()), BARE, "{name}: bare copy");
+        assert_eq!(ui.message_source(&bare_row.id), Some(BARE), "{name}: Copy message");
+
+        // Mixed message renders the Markdown while keeping single-word __name__ runs literal.
+        let mixed_row = prompts.iter().find(|r| r.body.as_ref().is_some_and(|b| b.raw() == MIXED)).expect(MIXED);
+        let mixed_body = mixed_row.body.as_ref().unwrap();
+        assert!(mixed_body.preview().is_some(), "{name}: mixed message renders as Markdown");
+        assert_eq!(mixed_body.text().trim_end(), MIXED_SHOWN, "{name}: bubble text");
+        for literal in ["__bold__", "__init__", "__init_subclass__"] {
+            let at = mixed_body.text().find(literal).unwrap_or_else(|| panic!("{name}: missing {literal}"));
+            assert_eq!(mixed_body.copy_range(at..at + literal.len()), literal, "{name}: selection copy");
         }
+        assert_eq!(ui.message_source(&mixed_row.id), Some(MIXED), "{name}: Copy message");
+
         assert!(ui.select_everything());
         let mut copied = String::new();
         assert!(ui.copy_selection_to(|text| {
             copied = text.to_owned();
             true
         }));
-        assert!(copied.contains(BARE) && copied.contains(MIXED), "{name}: copied {copied:?}");
+        assert!(copied.contains(BARE) && copied.contains(MIXED_SHOWN), "{name}: copied {copied:?}");
     }
 }
