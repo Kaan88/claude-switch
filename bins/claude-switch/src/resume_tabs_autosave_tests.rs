@@ -381,6 +381,25 @@ fn opening_a_session_with_a_waiting_restored_json_tab_focuses_its_draft() {
 }
 
 #[test]
+fn opening_as_another_account_leaves_a_waiting_restore_hidden_with_its_draft() {
+    let scratch = crate::testing::Scratch::created("cs-conflicting-restored-json-account");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let draft = crate::view::chat::Draft { text: "Draft for Work".into(), ..Default::default() };
+    let tab = restore_waiting_json_tab(&mut app, Some(draft.clone()));
+    app.show_sessions();
+    let now = Instant::now();
+    app.open(now, A, "main".into(), claude_switch_core::App::Cli);
+    assert_ne!(app.tabs.active, Some(tab));
+    let message = app.info.as_ref().unwrap().message();
+    assert!(message.contains("Work") && message.contains("Main"), "{message}");
+    app.drain_stream_tabs(now);
+    assert!(app.streams.spawned.is_none());
+    assert_eq!(app.tabs.list.len(), 1);
+    assert_eq!(box_of(&mut app, tab).draft(), Some(draft));
+}
+
+#[test]
 #[cfg(windows)]
 fn a_drain_checks_the_newly_selected_tab_after_resuming_restore() {
     use crate::cc_update::own;

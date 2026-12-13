@@ -409,6 +409,40 @@ fn a_folder_picked_for_another_session_is_dropped() {
 }
 
 #[test]
+fn a_refused_json_resume_saves_its_chosen_folder_only_after_a_successful_spawn() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-json-failed-resume-folder");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let original = app.sessions[app.by_id[ID]].cwd.clone();
+    std::fs::remove_dir(&original).unwrap();
+    let chosen = scratch.join("chosen");
+    std::fs::create_dir_all(&chosen).unwrap();
+    let history = claude_switch_core::launch::history_file(app.source.roots().unwrap());
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(&history, "{").unwrap();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&chosen);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    app.gone_folder_choice = Some((ID.into(), Some(chosen.clone())));
+
+    let now = Instant::now();
+    app.open_now(now, ID, "work", App::Cli, false, false);
+    assert!(app.streams.spawned.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("read launch history"));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, original);
+    let key = claude_switch_core::sessions::folder_key(&chosen);
+    assert!(app.marks.folder(ID).is_none());
+    assert!(app.marks.folder_default_parts(&key).is_none());
+
+    std::fs::write(history, "{}").unwrap();
+    assert!(app.start_stream_tab(app.tabs.active.unwrap(), now));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, chosen);
+    assert_eq!(app.marks.folder_default_parts(&key), Some((Some("work"), App::Cli)));
+}
+
+#[test]
 fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
     let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     app.apply_scan(crate::demo::scan(&app.config));

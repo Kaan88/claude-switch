@@ -38,6 +38,45 @@ fn waking_an_owner_selected_tab_refuses_a_changed_login() {
 }
 
 #[test]
+fn moving_to_json_retries_automatically_after_the_reservation_cooldown() {
+    use crate::stream_tab::{Restoring, SavedEngine};
+    use claude_switch_core::{App, config::ChatEngine, launch};
+
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("json-wake-cooldown");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let session = app.sessions[app.by_id[ID]].clone();
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.config.chat.trust(&session.cwd);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let resume = app.prepare_resume(&session, "work", App::Cli).unwrap();
+    app.streams.restoring = Some(Restoring { chat: Some(true), engine: Some(SavedEngine::Json) });
+    let id = app.open_tab(&resume, Some(ID), Some("work")).unwrap();
+    let tab = app.tabs.get_mut(id).unwrap();
+    tab.stream = None;
+    tab.memory.put_asleep_for_move(ID.into(), "work".into());
+    let draft = crate::view::chat::Draft { text: "Keep this through the retry".into(), ..Default::default() };
+    tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone());
+    let roots = app.source.roots().unwrap();
+    launch::reserve_now(roots, &app.config, ID, "work").unwrap().finish(true).unwrap();
+    let history = launch::history_file(roots);
+
+    let now = Instant::now();
+    assert!(!app.wake_tab(id, now));
+    assert!(app.tabs.get(id).unwrap().memory.asleep().is_some());
+    assert!(app.streams.spawned.is_none());
+    assert!(!app.wake_wanted(now), "the ordinary wake backoff still applies");
+
+    let at = claude_switch_core::usage::now_ms().saturating_sub(21_000);
+    std::fs::write(history, serde_json::json!({(ID): {"account": "work", "at": at}}).to_string()).unwrap();
+    assert!(app.wake_wanted(now + Duration::from_secs(3)));
+    let tab = app.tabs.get(id).unwrap();
+    assert!(tab.memory.asleep().is_none() && tab.term.program.is_some());
+    assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+}
+
+#[test]
 fn idle_time_starts_again_with_a_record_a_key_or_any_unrest_and_trims_once_each_time() {
     let t0 = Instant::now();
     let mut rest = Rest::default();

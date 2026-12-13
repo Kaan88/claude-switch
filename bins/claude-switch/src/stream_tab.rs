@@ -185,6 +185,9 @@ pub struct Waiting {
     /// Verification or running-record settling is in progress on a worker.
     pause: Option<RestorePause>,
     settled: bool,
+    pub(crate) open_folders: Option<crate::actions::OpenFolders>,
+    /// Retry state for a wake whose spawn may still be refused.
+    wake: Option<crate::tab_memory::Asleep>,
 }
 
 /// After a reset: the new session's transcript must name the old one in `derived-from`.
@@ -329,7 +332,16 @@ impl StreamTab {
             exit_seen: None,
             leaving: None,
             next_check: None,
-            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, resume: None, pause: None, settled: false })),
+            waiting: Some(Box::new(Waiting {
+                spawn,
+                folder,
+                asked: false,
+                resume: None,
+                pause: None,
+                settled: false,
+                open_folders: None,
+                wake: None,
+            })),
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
@@ -678,7 +690,7 @@ impl AppState {
     }
 
     fn relaunch_stream_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
-        let built = self.build_stream(l, Some(session), Some(account))?;
+        let mut built = self.build_stream(l, Some(session), Some(account))?;
         let grid = self.grid;
         let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
         let mut pane = built.pane;
@@ -697,6 +709,9 @@ impl AppState {
         tab.resume_id = Some(session.to_owned());
         tab.attention.clear_transcript();
         tab.pane = Some(pane);
+        if let Some(waiting) = built.stream.waiting.as_mut() {
+            waiting.wake = tab.memory.take_asleep();
+        }
         tab.stream = Some(built.stream);
         self.start_stream_tab(id, Instant::now());
         Ok(())
@@ -1003,6 +1018,10 @@ impl AppState {
                     && let Some(pause) = self.settle_restore_records()
                 {
                     self.pause_stream_start(id, pause);
+                } else if let Some(wake) =
+                    self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()?.wake.take())
+                {
+                    self.requeue_stream_wake(id, wake, now, refusal);
                 } else {
                     self.set_waiting_asked(id, Some(START_FAILED));
                     self.error("Could not start JSON mode", refusal.to_string());
@@ -1022,7 +1041,9 @@ impl AppState {
             Ok(link) => {
                 tab.term.program = Some(link.clone());
                 tab.term.started_ms = claude_switch_core::usage::now_ms() as i64;
+                let mut open_folders = None;
                 if let Some(st) = tab.stream.as_mut() {
+                    open_folders = st.waiting.as_mut().and_then(|w| w.open_folders.take());
                     st.suggestions = suggestions;
                     st.closed_requests = closed_requests;
                     st.begin(link, now);
@@ -1031,6 +1052,9 @@ impl AppState {
                 // its Ready it would hide the end notice and keep the old words (review, 2026-12-04).
                 if let Some(pane) = tab.pane.as_mut() {
                     pane.chat.clear_json_refusal();
+                }
+                if let Some(folders) = open_folders {
+                    self.finish_open_folders(&account, folders);
                 }
                 self.show_closed_request(id);
                 true

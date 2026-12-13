@@ -151,6 +151,10 @@ impl Rest {
         self.asleep.as_ref()
     }
 
+    pub(crate) fn take_asleep(&mut self) -> Option<Asleep> {
+        self.asleep.take()
+    }
+
     /// A JSON-mode tab whose process never started moves to the terminal: nothing to end, it
     /// wakes in the engine its layout asks for at the next look (`stream_tab`).
     pub(crate) fn put_asleep_for_move(&mut self, session: String, account: String) {
@@ -511,6 +515,32 @@ impl AppState {
         self.memory_look = Some(now + WAKE_RETRY);
     }
 
+    /// A JSON wake reached its spawn check, but the session could not be reserved yet.
+    pub(crate) fn requeue_stream_wake(
+        &mut self,
+        id: u64,
+        mut asleep: Asleep,
+        now: Instant,
+        refusal: claude_switch_core::Refusal,
+    ) {
+        use claude_switch_core::Refusal;
+
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        asleep.failed = Some(now);
+        let since = *asleep.failing_since.get_or_insert(now);
+        let report = !asleep.reported
+            && !(matches!(refusal, Refusal::AlreadyRunning(_) | Refusal::Unverified(_))
+                && now.saturating_duration_since(since) < STILL_RUNNING);
+        asleep.reported |= report;
+        let next = now + asleep.retry_after(now);
+        tab.memory.asleep = Some(asleep);
+        tab.stream = None;
+        self.memory_look = Some(self.memory_look.map_or(next, |at| at.min(next)));
+        if report {
+            self.error("Could not wake the tab", format!("Claude Code was not started again: {refusal}"));
+        }
+    }
+
     /// Resumes a sleeping tab's session in it: the same launch as reopening the
     /// session, so the safeguard against a session open twice applies. The new Claude Code is sent
     /// nothing until its prompt is idle, as for any reopened tab. A wake that fails leaves the tab
@@ -552,7 +582,12 @@ impl AppState {
                     launch.args.extend(asleep.carry.iter().cloned());
                     // A JSON wake can wait for trust or verification, and reserves at spawn.
                     if let Some(started) = self.try_relaunch_stream_tab(id, &launch, &asleep.session, &asleep.account) {
-                        return started.map_err(|e| Some(e.to_string()));
+                        started.map_err(|e| Some(e.to_string()))?;
+                        return if self.tabs.get(id).is_some_and(|tab| tab.memory.asleep().is_some()) {
+                            Err(None)
+                        } else {
+                            Ok(())
+                        };
                     }
                     // As every launch of a session: checked and noted under the launch lock.
                     let reservation =

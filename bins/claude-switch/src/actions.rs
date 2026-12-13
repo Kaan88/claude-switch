@@ -34,6 +34,13 @@ pub(crate) struct OpenIntent {
     pub(crate) automatic: bool,
 }
 
+/// Folder changes to save after a resumed session has a process.
+pub(crate) struct OpenFolders {
+    session: String,
+    picked: Option<PathBuf>,
+    default: Option<(PathBuf, App, bool)>,
+}
+
 pub const NEW_SESSION: u32 = 1;
 pub const NEW_DESKTOP: u32 = 2;
 pub const REFRESH: u32 = 3;
@@ -457,7 +464,7 @@ impl AppState {
     pub fn open_json(&mut self, now: Instant, id: &str, account: String) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
-        if self.focus_tab_of(now, id) {
+        if self.focus_tab_of(now, id, &account) {
             return;
         }
         if let Some(r) = self.running_of(id) {
@@ -479,7 +486,7 @@ impl AppState {
     pub fn open_json_now(&mut self, now: Instant, id: &str, account: &str) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
-        if self.focus_tab_of(now, id) {
+        if self.focus_tab_of(now, id, account) {
             return;
         }
         let mut session = session;
@@ -511,23 +518,27 @@ impl AppState {
         self.begin_opening(intent);
         // Not remembered as the folder's default either: a plain double-click goes on as before.
         let started = self.start_json_once(now, refused, |st| {
-            st.start_with_result(now, &launch, Some((id, account)), Some(account), done, None).is_ok()
+            st.start_with_result(now, &launch, Some((id, account)), Some(account), done, None)
         });
         self.opening = None;
-        if started && let Some(folder) = picked {
-            self.set_session_folder(id, &folder);
+        if let (Ok(tab), Some(folder)) = (started, picked) {
+            self.save_open_folders(
+                tab,
+                account,
+                OpenFolders { session: id.into(), picked: Some(folder), default: None },
+            );
         }
     }
 
     /// Runs `start` as a one-off JSON opening (`stream_tab::JsonOnce`): when nothing refused it
     /// (`refused`, [`Self::json_once_refused`]), the next tab opened is a JSON tab in the Chat
     /// layout; a launch that still opened through the terminal says why. Gives `start`'s answer.
-    pub(crate) fn start_json_once(
+    pub(crate) fn start_json_once<T>(
         &mut self,
         now: Instant,
         refused: Option<&'static str>,
-        start: impl FnOnce(&mut Self) -> bool,
-    ) -> bool {
+        start: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         self.streams.json_once = refused.is_none().then_some(crate::stream_tab::JsonOnce::Asked);
         let started = start(self);
         if let Some(crate::stream_tab::JsonOnce::Terminal(why)) = self.streams.json_once.take() {
@@ -566,7 +577,7 @@ impl AppState {
     ) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
-        if self.focus_tab_of(now, id) {
+        if self.focus_tab_of(now, id, &account) {
             return;
         }
         if let Some(r) = self.running_of(id) {
@@ -594,7 +605,7 @@ impl AppState {
     ) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
-        if self.focus_tab_of(now, id) {
+        if self.focus_tab_of(now, id, &fallback) {
             return;
         }
         if let Some(r) = self.running_of(id) {
@@ -670,7 +681,7 @@ impl AppState {
     ) {
         let Some(&i) = self.by_id.get(id) else { return };
         let folder = folder.or_else(|| self.take_folder_choice_of(id));
-        if self.focus_tab_of(now, id) {
+        if self.focus_tab_of(now, id, account) {
             return;
         }
         if !automatic {
@@ -924,7 +935,7 @@ impl AppState {
     pub fn open_now(&mut self, now: Instant, id: &str, account: &str, app: App, automatic: bool, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let mut session = self.sessions[i].clone();
-        if self.focus_tab_of(now, id) {
+        if self.focus_tab_of(now, id, account) {
             return;
         }
         let chosen = self.folder_choice_of(id);
@@ -964,14 +975,30 @@ impl AppState {
                     {
                         tab.expected_owner = Some(owner.to_owned());
                     }
-                    // A folder chosen for a session whose folder is gone: it moves there now
-                    // that it started there.
-                    if let Some(folder) = picked {
-                        self.set_session_folder(id, &folder);
-                    }
-                    self.remember_open(&session.cwd, account, app, by_owner);
+                    self.save_open_folders(
+                        tab,
+                        account,
+                        OpenFolders { session: id.into(), picked, default: Some((session.cwd, app, by_owner)) },
+                    );
                 }
             }
+        }
+    }
+
+    fn save_open_folders(&mut self, tab: Option<u64>, account: &str, folders: OpenFolders) {
+        if let Some(waiting) = tab.and_then(|id| self.tabs.get_mut(id)?.stream.as_mut()?.waiting.as_mut()) {
+            waiting.open_folders = Some(folders);
+        } else {
+            self.finish_open_folders(account, folders);
+        }
+    }
+
+    pub(crate) fn finish_open_folders(&mut self, account: &str, folders: OpenFolders) {
+        if let Some(folder) = folders.picked {
+            self.set_session_folder(&folders.session, &folder);
+        }
+        if let Some((cwd, app, by_owner)) = folders.default {
+            self.remember_open(&cwd, account, app, by_owner);
         }
     }
 
@@ -1049,8 +1076,21 @@ impl AppState {
 
     /// The safeguard for the window's own tabs: a session open in one counts as running at
     /// once, before any file says so. Shows that tab instead. True when there was one.
-    fn focus_tab_of(&mut self, now: Instant, id: &str) -> bool {
+    fn focus_tab_of(&mut self, now: Instant, id: &str, account: &str) -> bool {
         let Some(tab) = self.tab_of_session(id) else { return false };
+        if let Some(waiting_account) = self.tabs.get(tab).and_then(|tab| {
+            tab.stream.as_ref()?.waiting.as_ref()?;
+            tab.account.as_deref()
+        }) && waiting_account != account
+        {
+            let waiting = self.account_name(waiting_account);
+            let requested = self.account_name(account);
+            self.warn(
+                "Session waiting in another account",
+                format!("The waiting tab is set to start as {waiting}. This opening requested {requested}."),
+            );
+            return true;
+        }
         self.show_tab(tab);
         self.toast("Already open in a tab".into(), now);
         true
