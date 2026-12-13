@@ -21,10 +21,14 @@ use claude_switch_core::{Launch, Place};
 
 /// Starts the launch and returns once the process exists. Errors are the system's.
 pub fn run(launch: &Launch) -> io::Result<()> {
-    run_cancellable(launch, || false)
+    run_checked(launch, native_program, || Ok(()))
 }
 
-pub fn run_cancellable(launch: &Launch, cancelled: impl Fn() -> bool) -> io::Result<()> {
+pub fn run_checked(
+    launch: &Launch,
+    resolve_native: impl FnOnce(&Path) -> io::Result<PathBuf>,
+    before_spawn: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     if needs_terminal(launch) {
         return Err(io::Error::other("Desktop handoff requires a worker"));
     }
@@ -43,17 +47,15 @@ pub fn run_cancellable(launch: &Launch, cancelled: impl Fn() -> bool) -> io::Res
     #[cfg(windows)]
     let program = match &desktop_guard {
         Some(guard) => guard.program().to_owned(),
-        None => native_program(&launch.program)?,
+        None => resolve_native(&launch.program)?,
     };
     #[cfg(not(windows))]
-    let program = native_program(&launch.program)?;
+    let program = resolve_native(&launch.program)?;
     let mut cmd = command_for(launch, &program);
     if launch.place == Place::Detached {
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     }
-    if cancelled() {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
+    before_spawn()?;
     cmd.spawn().map(drop)
 }
 
@@ -71,10 +73,17 @@ pub fn needs_terminal(launch: &Launch) -> bool {
     launch.place == Place::Detached && launch.args.iter().any(|a| a == "--desktop")
 }
 
-pub fn run_unseen(launch: &Launch, cancelled: impl Fn() -> bool) -> io::Result<()> {
+pub fn run_unseen(
+    launch: &Launch,
+    resolve_native: impl FnOnce(&Path) -> io::Result<PathBuf>,
+    cancelled: impl Fn() -> bool,
+    before_spawn: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut launch = launch.clone();
-    launch.program = native_program(&launch.program)?;
-    let mut pty = mdshared_pty::Pty::spawn(&crate::term::command(&launch), 200, 30, || {})?;
+    launch.program = resolve_native(&launch.program)?;
+    let command = crate::term::command(&launch);
+    before_spawn()?;
+    let mut pty = mdshared_pty::Pty::spawn(&command, 200, 30, || {})?;
     let start = Instant::now();
     let mut printed = Vec::new();
     let collect = |printed: &mut Vec<u8>, output: Vec<u8>| {
@@ -562,9 +571,9 @@ mod tests {
         l.cwd = None;
         l.program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
         l.args = vec!["/d".into(), "/c".into(), "echo no such session& exit 3".into()];
-        assert_eq!(run_unseen(&l, || false).unwrap_err().to_string(), "no such session");
+        assert_eq!(run_unseen(&l, native_program, || false, || Ok(())).unwrap_err().to_string(), "no such session");
         l.args = vec!["/d".into(), "/c".into(), "echo fine".into()];
-        assert!(run_unseen(&l, || false).is_ok());
+        assert!(run_unseen(&l, native_program, || false, || Ok(())).is_ok());
     }
 
     #[test]
@@ -617,7 +626,7 @@ mod tests {
             label: String::new(),
         };
         let started = Instant::now();
-        let result = run_unseen(&l, || false);
+        let result = run_unseen(&l, native_program, || false, || Ok(()));
         println!("{result:?} after {:?}", started.elapsed());
         assert!(result.is_ok());
     }

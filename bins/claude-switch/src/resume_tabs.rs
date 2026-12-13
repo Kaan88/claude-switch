@@ -933,7 +933,11 @@ impl AppState {
         }
         for tab in &mut self.tabs.list {
             let running = !tab.waiting_to_resume() && tab.any_running();
-            let asleep = tab.memory.asleep().filter(|asleep| asleep.has_started());
+            let asleep = tab
+                .memory
+                .asleep()
+                .or_else(|| tab.stream.as_ref()?.waiting.as_ref()?.wake.as_ref())
+                .filter(|asleep| asleep.has_started());
             if tab.resume_withdrawn || !(running || asleep.is_some()) {
                 continue;
             }

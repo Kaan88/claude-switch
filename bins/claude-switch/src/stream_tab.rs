@@ -190,7 +190,7 @@ pub struct Waiting {
     profile_pending: bool,
     settled: bool,
     /// Retry state for a wake whose spawn may still be refused.
-    wake: Option<crate::tab_memory::Asleep>,
+    pub(crate) wake: Option<crate::tab_memory::Asleep>,
     /// The replacement pane is installed only once the new process is running.
     relaunch: Option<StreamRelaunch>,
 }

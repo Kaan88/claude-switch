@@ -122,6 +122,60 @@ fn waking_an_owner_selected_tab_refuses_a_changed_login() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn moving_to_json_accepts_the_first_matching_owner_while_waiting_for_trust() {
+    use crate::dialogs::{self, Dialog, Pending};
+    use claude_switch_core::{App, config::ChatEngine};
+
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("json-wake-owner-during-trust");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let session = app.sessions[app.by_id[ID]].clone();
+    let user = serde_json::json!({"type":"user", "cwd":session.cwd, "entrypoint":"cli",
+        "message":{"role":"user","content":"first"}});
+    std::fs::write(&session.file, format!("{user}\n")).unwrap();
+    let mut cache = claude_switch_core::sessions::ScanCache::default();
+    app.apply_scan(app.source.scan(&app.config, &mut cache));
+    assert_eq!(app.indexed_owner(ID), None);
+
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = false;
+    let now = Instant::now();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    app.open_now(now, ID, "work", App::Cli, false, false);
+    let id = app.tabs.active.unwrap();
+    let tab = app.tabs.get_mut(id).unwrap();
+    assert!(tab.term.pty.is_some() && tab.stream.is_none());
+    assert_eq!(tab.resume_approval.as_ref().unwrap().transcript_owner, None);
+    // The terminal has left cleanly and the move is ready to wake in Chat.
+    tab.term = crate::term::Term::empty((80, 24));
+    tab.memory.put_asleep_for_move(ID.into(), "work".into(), None);
+    tab.pane.as_mut().unwrap().restore_chat_layout(true);
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let history = claude_switch_core::launch::history_file(app.source.roots().unwrap());
+    let at = claude_switch_core::usage::now_ms().saturating_sub(21_000);
+    std::fs::write(history, serde_json::json!({(ID): {"account": "work", "at": at}}).to_string()).unwrap();
+
+    assert!(app.wake_tab(id, now));
+    let tab = app.tabs.get(id).unwrap();
+    assert!(tab.memory.asleep().is_none());
+    assert!(tab.stream.as_ref().unwrap().waiting.as_ref().unwrap().wake.is_some());
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(tab), .. }) if tab == id));
+    assert!(app.streams.spawned.is_none());
+
+    std::fs::write(&session.file, format!("{user}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n"))
+        .unwrap();
+    app.apply_scan(app.source.scan(&app.config, &mut cache));
+    assert_eq!(app.indexed_owner(ID), Some("u-work"));
+    dialogs::click(&mut app, now, dialogs::OK, 0.0);
+    assert!(app.streams.spawned.is_some());
+    let tab = app.tabs.get(id).unwrap();
+    assert!(tab.memory.asleep().is_none() && tab.term.program.is_some());
+    assert_eq!(tab.resume_approval.as_ref().unwrap().transcript_owner.as_deref(), Some("u-work"));
+}
+
 #[test]
 fn moving_to_json_retries_automatically_after_the_reservation_cooldown() {
     use crate::stream_tab::{Restoring, SavedEngine};

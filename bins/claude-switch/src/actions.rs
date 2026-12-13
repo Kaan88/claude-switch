@@ -65,8 +65,11 @@ impl DesktopApproval {
         }
     }
 
-    fn owner_changed(&self) -> bool {
-        self.changed.load(Ordering::Acquire)
+    fn check_owner(&self) -> std::io::Result<()> {
+        if self.changed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("The session's owner changed. Open the session again to confirm."));
+        }
+        Ok(())
     }
 }
 
@@ -1490,7 +1493,13 @@ impl AppState {
                     return Err(());
                 }
             };
-            self.start_desktop_handoff(l.clone(), approval.map(DesktopApproval::new), done, stamp);
+            self.start_desktop_handoff(
+                l.clone(),
+                approval.map(DesktopApproval::new),
+                done,
+                stamp,
+                crate::run::native_program,
+            );
             self.desktop_folder_open = self
                 .desktop_job
                 .as_ref()
@@ -1552,6 +1561,7 @@ impl AppState {
         approval: Option<DesktopApproval>,
         done: String,
         stamp: Option<(claude_switch_core::Account, claude_switch_core::accounts::ProfileStamp)>,
+        resolve_native: impl FnOnce(&Path) -> std::io::Result<PathBuf> + Send + 'static,
     ) {
         let source = self.source.clone();
         let config = self.config.clone();
@@ -1563,21 +1573,38 @@ impl AppState {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .flatten();
-            let changed = stamp.as_ref().is_some_and(|(account, expected)| {
-                source
-                    .roots()
-                    .is_some_and(|roots| claude_switch_core::accounts::profile_stamp(roots, account) != *expected)
-            });
-            let result = if approval.as_ref().is_some_and(DesktopApproval::owner_changed) {
-                Err(std::io::Error::other("The session's owner changed. Open the session again to confirm."))
-            } else if changed {
-                Err(std::io::Error::other("The Claude Code profile changed. Open the session again to confirm."))
-            } else if crate::run::needs_terminal(&launch) {
-                crate::run::run_unseen(&launch, || cancel.cancelled())
-            } else {
-                crate::run::run_cancellable(&launch, || cancel.cancelled())
-            }
-            .map(|()| done);
+            let check_approval = || {
+                let changed = stamp.as_ref().is_some_and(|(account, expected)| {
+                    source
+                        .roots()
+                        .is_some_and(|roots| claude_switch_core::accounts::profile_stamp(roots, account) != *expected)
+                });
+                if let Some(approval) = &approval {
+                    approval.check_owner()?;
+                }
+                if changed {
+                    return Err(std::io::Error::other(
+                        "The Claude Code profile changed. Open the session again to confirm.",
+                    ));
+                }
+                Ok(())
+            };
+            let before_spawn = || {
+                check_approval()?;
+                if cancel.cancelled() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            };
+            let result = check_approval()
+                .and_then(|()| {
+                    if crate::run::needs_terminal(&launch) {
+                        crate::run::run_unseen(&launch, resolve_native, || cancel.cancelled(), before_spawn)
+                    } else {
+                        crate::run::run_checked(&launch, resolve_native, before_spawn)
+                    }
+                })
+                .map(|()| done);
             let history = reservation
                 .map(|r| match &result {
                     Ok(_) => r.finish_desktop(),

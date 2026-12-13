@@ -31,7 +31,13 @@ fn desktop_handoff_refuses_an_owner_change_indexed_before_reservation() {
     let cwd = &app.sessions[app.by_id[ID]].cwd;
     let mut launch = claude_switch_core::launch::shell(cwd);
     launch.program = scratch.join("must-not-start");
-    app.start_desktop_handoff(launch, Some(approval), "Started".into(), Some((work, stamp)));
+    app.start_desktop_handoff(
+        launch,
+        Some(approval),
+        "Started".into(),
+        Some((work, stamp)),
+        crate::run::native_program,
+    );
     let deadline = Instant::now() + std::time::Duration::from_secs(8);
     while !app.take_desktop_job(Instant::now()) {
         assert!(Instant::now() < deadline);
@@ -40,6 +46,45 @@ fn desktop_handoff_refuses_an_owner_change_indexed_before_reservation() {
     assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
     let reservation = app.source.reserve_now(&app.config, ID, "work").unwrap().unwrap();
     reservation.finish(false).unwrap();
+}
+
+#[test]
+fn desktop_handoff_checks_the_owner_again_after_executable_verification() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-desktop-owner-during-verification");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let approval = DesktopApproval::new(app.resume_approval(ID, "work", Some("u-work")));
+    let work = claude_switch_core::account(&app.config, "work").unwrap().clone();
+    let stamp = app.launch_profile_stamp(&work).unwrap();
+    let mut launch = claude_switch_core::launch::shell(&scratch);
+    launch.program = std::env::current_exe().unwrap();
+    launch.args = vec!["--list".into()];
+    let (verifying, started_verification) = std::sync::mpsc::channel();
+    let (finish, finish_verification) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(8);
+    app.start_desktop_handoff(launch, Some(approval), "Started".into(), Some((work, stamp)), move |program| {
+        verifying.send(()).unwrap();
+        finish_verification.recv_timeout(timeout).unwrap();
+        crate::run::native_program(program)
+    });
+
+    started_verification.recv_timeout(timeout).unwrap();
+    let session = &app.sessions[app.by_id[ID]];
+    let mut transcript = std::fs::read_to_string(&session.file).unwrap();
+    transcript.push_str("{\"type\":\"session-owner\",\"accountUuid\":\"u-new-owner\"}\n");
+    std::fs::write(&session.file, transcript).unwrap();
+    let scan = app.source.scan(&app.config, &mut claude_switch_core::sessions::ScanCache::default());
+    app.apply_scan(scan);
+    assert_eq!(app.indexed_owner(ID), Some("u-new-owner"));
+    finish.send(()).unwrap();
+
+    let deadline = Instant::now() + timeout;
+    while !app.take_desktop_job(Instant::now()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
+    app.source.reserve_now(&app.config, ID, "work").unwrap().unwrap().finish(false).unwrap();
 }
 
 #[test]
