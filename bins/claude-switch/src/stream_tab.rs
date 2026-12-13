@@ -1025,6 +1025,7 @@ impl AppState {
             return Ok(fake);
         }
         let spawn = resolve_spawn(spawn, self.stream_wake())?;
+        crate::cc_update::own::guard_spawn(&spawn.program)?;
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
         Ok(Arc::new(child))
     }

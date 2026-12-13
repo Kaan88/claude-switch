@@ -1386,7 +1386,7 @@ fn own_seams(dir: &Path, download: own::Download) -> Seams {
 
 fn fake_release(version: &Version, path: &Path, _: &dyn Fn() -> bool) -> Result<(), String> {
     saying(path, &format!("{version} (Claude Code)"));
-    Ok(())
+    own::record_for_test(path, version)
 }
 
 fn own_window(dir: &Path, version: &str, download: own::Download) -> AppState {
@@ -1424,10 +1424,10 @@ fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_cop
         let mut app = own_window(
             &dir,
             "2.1.340",
-            Arc::new(move |_, staged, _| {
+            Arc::new(move |version, staged, _| {
                 assert_ne!(staged, current(&own::Own { home: staged.ancestors().nth(3).unwrap().to_owned() }));
                 saying(staged, "2.1.339 (Claude Code)");
-                if failed { Err("stand-in download failed".into()) } else { Ok(()) }
+                if failed { Err("stand-in download failed".into()) } else { own::record_for_test(staged, version) }
             }),
         );
         until_released(&mut app);
@@ -1453,6 +1453,48 @@ fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_cop
     assert!(second.is_file());
     assert_eq!(std::fs::read(&system).unwrap(), system_bytes);
     assert!(calls(&system_dir).is_empty());
+}
+
+#[test]
+fn modified_private_executable_is_never_probed_and_startup_repairs_it() {
+    let dir = Scratch::created("cs-cc-own-tamper");
+    let target = own::Own { home: dir.join("own") };
+    let write = |path: &Path, flag: u8| {
+        program_at(
+            path,
+            &format!("@if {flag}==1 echo ran>executed.txt\r\n@echo 2.1.335 (Claude Code)\r\n"),
+            &format!("if [ {flag} = 1 ]; then echo ran > executed.txt; fi\necho '2.1.335 (Claude Code)'\n"),
+        );
+    };
+    let mut app = own_window(
+        &dir,
+        "2.1.335",
+        Arc::new(move |version, path, _| {
+            write(path, 0);
+            own::record_for_test(path, version)
+        }),
+    );
+    until_released(&mut app);
+    let old = current(&target);
+    let marker = old.with_file_name("executed.txt");
+    assert!(!marker.exists());
+    own::follow(Some(target.clone()), true);
+    assert_eq!(own::program_for_worker(Path::new("claude")).unwrap().unwrap(), old);
+    let before = std::fs::metadata(&old).unwrap();
+    write(&old, 1);
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    assert_eq!(std::fs::metadata(&old).unwrap().len(), before.len());
+    assert!(own::guard_spawn(&old).is_err(), "the previous verification no longer authorizes the path");
+    let error = own::program_for_worker(Path::new("claude")).unwrap().unwrap_err().to_string();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert!(!marker.exists(), "the replacement was not run even though it prints the expected version");
+    own::follow(None, false);
+
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    assert_ne!(current(&target), old, "a hash mismatch repairs even the same release version");
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -1560,7 +1602,7 @@ fn a_missing_or_broken_own_copy_refuses_launches_with_a_reinstall_hint() {
         let err = launch().unwrap_err();
         (err.kind() != std::io::ErrorKind::WouldBlock).then(|| err.to_string())
     });
-    assert!(error.contains("reported 2.1.334, expected 2.1.335") && error.contains(own::REINSTALL), "{error}");
+    assert!(error.contains("SHA-256") && error.contains(own::REINSTALL), "{error}");
     own::follow(Some(target), false);
     assert!(own::is_own(&program), "an already selected private path still disables self-updates");
     assert!(own::program_for(Path::new("claude")).is_none());

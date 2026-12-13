@@ -228,12 +228,31 @@ pub(in crate::view::chat) fn text(read_html: bool) -> Result<Option<String>, &'s
     })))
 }
 
-/// Publishes the draft's original line endings to CF_UNICODETEXT.
-pub(in crate::view) fn copy_text(text: &str) -> Result<(), &'static str> {
+fn staging_marker() -> u32 {
+    // SAFETY: The format name is static and NUL terminated.
+    unsafe { RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.1")) }
+}
+
+/// Publishes the original line endings to CF_UNICODETEXT with one attempt to open the clipboard.
+pub(crate) fn copy_text(text: &str) -> Result<(), &'static str> {
     let mut entry = Entry::bytes(UNICODE_TEXT, &encode_text(text)).ok_or(super::COPY_FAILED)?;
     let owner = Owner::new()?;
+    let marker = staging_marker();
+    if marker == 0 {
+        return Err(super::COPY_FAILED);
+    }
     let open = Open::new(Some(&owner))?;
-    if open.empty() && entry.publish() { Ok(()) } else { Err(super::COPY_FAILED) }
+    // Check the marker under the same open as the write. Another process can stage a picture too.
+    // SAFETY: The clipboard is open here and GetClipboardOwner takes no pointers.
+    let staged = STAGING.load(Ordering::Acquire) || open.available(marker) && !unsafe { GetClipboardOwner() }.is_null();
+    copy_if_unstaged(staged, || open.empty() && entry.publish())
+}
+
+fn copy_if_unstaged(staged: bool, publish: impl FnOnce() -> bool) -> Result<(), &'static str> {
+    if staged {
+        return Err(super::BUSY);
+    }
+    publish().then_some(()).ok_or(super::COPY_FAILED)
 }
 
 fn encode_text(text: &str) -> Vec<u8> {
@@ -243,19 +262,6 @@ fn encode_text(text: &str) -> Vec<u8> {
 fn decode_text(units: &[u16]) -> String {
     let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
-}
-
-/// Put text on the clipboard with a single attempt to open it.
-pub(crate) fn try_copy_text(text: &str) -> Result<(), &'static str> {
-    if STAGING.load(Ordering::Acquire) {
-        return Err(super::BUSY);
-    }
-    const TEXT_ERROR: &str = "Could not copy text to the clipboard.";
-    let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    let mut text = Entry::bytes(13, &bytes).ok_or(TEXT_ERROR)?; // CF_UNICODETEXT
-    let owner = Owner::new().map_err(|_| TEXT_ERROR)?;
-    let open = Open::new(Some(&owner))?;
-    if open.empty() && text.publish() { Ok(()) } else { Err(TEXT_ERROR) }
 }
 
 pub(in crate::view::chat) fn picture(
@@ -416,7 +422,7 @@ impl Lease {
         let owner = Owner::new().map_err(StartError::Other)?;
         // SAFETY: Registered names are static and NUL terminated. The second format opts
         // temporary pictures out of Windows clipboard history and sync.
-        let marker = unsafe { RegisterClipboardFormatW(w!("ClaudeSwitch.PictureStaging.1")) };
+        let marker = staging_marker();
         let excluded = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
         if marker == 0 || excluded == 0 {
             return Err(StartError::Other(WRITE));
@@ -585,6 +591,12 @@ fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_staged_picture_refuses_text_copy_before_touching_any_clipboard_formats() {
+        assert_eq!(super::copy_if_unstaged(true, || panic!("would empty the clipboard")), Err(super::super::BUSY));
+        assert_eq!(super::copy_if_unstaged(false, || true), Ok(()));
+    }
+
     #[test]
     fn copying_draft_text_keeps_lf_and_mixed_endings_in_native_clipboard_data() {
         for text in ["a\nb\n", "\r\n\u{e000}\tb\rc\n"] {

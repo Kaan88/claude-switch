@@ -6,13 +6,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Digest, Found, digest_open_file, is_reparse, verify_candidate_handle, verify_coverage};
+use super::{Digest, Found, digest_open_file, is_reparse};
+#[cfg(windows)]
+use super::{verify_candidate_handle, verify_coverage};
 use crate::{Config, Refusal, Roots, launch};
 
 mod rename;
 use rename::{Directory, FileIdentity};
 
 const SUFFIX: &str = ".switch-duplicate";
+
+/// Hide needs a rename by handle and a way to exclude writers. POSIX pathname renames provide
+/// neither: a process holding the old file open can keep writing even after its name changes.
+pub fn hide_unavailable() -> Option<&'static str> {
+    (!cfg!(windows)).then_some("Hide is unavailable here because Switch cannot prevent changes during the rename.")
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
@@ -72,6 +80,22 @@ fn read_records(roots: &Roots) -> Result<Vec<Record>, Refusal> {
     }
     let bytes = crate::util::read_bounded(&path, crate::util::APP_FILE_LIMIT).map_err(refused)?;
     serde_json::from_slice(&bytes).map_err(|e| refused(format!("Could not read {} ({e})", path.display())))
+}
+
+/// Reports whether each recorded hidden transcript is present. An inaccessible directory or
+/// file gives an unknown result, so an inventory cannot infer that its marks are orphaned.
+pub(crate) fn inventory(roots: &Roots, config: &Config) -> Result<Vec<(String, Option<bool>)>, Refusal> {
+    read_records(roots)?
+        .into_iter()
+        .map(|record| {
+            let id = record.session_id().ok_or_else(|| refused("Invalid hidden duplicate session ID"))?;
+            let present = record.valid().then(|| {
+                project_dir(config, &record.project)
+                    .and_then(|dir| dir.plain_file_exists(&record.hidden).map_err(refused))
+            });
+            Ok((id.to_ascii_lowercase(), present.and_then(Result::ok)))
+        })
+        .collect()
 }
 
 fn save(roots: &Roots, records: &[Record]) -> Result<(), Refusal> {
@@ -211,9 +235,16 @@ pub fn hide(
     now_ms: u64,
     also: impl FnOnce() -> Result<(), String>,
 ) -> Result<Record, Refusal> {
-    hide_impl(roots, config, found, now_ms, also, |_| {})
+    #[cfg(windows)]
+    return hide_impl(roots, config, found, now_ms, also, |_| {});
+    #[cfg(not(windows))]
+    {
+        let _ = (roots, config, found, now_ms, also);
+        Err(refused(hide_unavailable().expect("non-Windows Hide is unavailable")))
+    }
 }
 
+#[cfg(windows)]
 fn hide_impl(
     roots: &Roots,
     config: &Config,
@@ -287,26 +318,15 @@ fn hide_impl(
         if digest_matches(&hidden, &record) {
             return Ok(record);
         }
-        #[cfg(windows)]
-        {
-            match dir.rename(&hidden, &record.hidden, original) {
-                Ok(()) => Err(refused(
-                    "The transcript changed during hiding and was put back. Its record was kept in Hidden duplicates.",
-                )),
-                Err(e) => Err(refused(format!(
-                    "Could not put the transcript back ({e}). The recovery record was kept. Check {} and {}.",
-                    hidden_path.display(),
-                    original_path.display()
-                ))),
-            }
-        }
-        #[cfg(unix)]
-        {
-            Err(refused(format!(
-                "The transcript changed during hiding. The recovery record was kept. Check {} and {}.",
+        match dir.rename(&hidden, &record.hidden, original) {
+            Ok(()) => Err(refused(
+                "The transcript changed during hiding and was put back. Its record was kept in Hidden duplicates.",
+            )),
+            Err(e) => Err(refused(format!(
+                "Could not put the transcript back ({e}). The recovery record was kept. Check {} and {}.",
                 hidden_path.display(),
                 original_path.display()
-            )))
+            ))),
         }
     })
 }

@@ -13,14 +13,31 @@
 
 use claude_switch_core::sessions::folder_key;
 
-use super::{Entry, RestoreTabs};
+use super::{Entry, Restore, RestoreTabs};
 use crate::state::AppState;
 
 /// A row offered and ignored in this many runs is not offered again.
 pub(super) const OFFERS_MAX: u8 = 3;
+/// An update-forced reopen failed while ordinary reopening was disabled. Keep it for manual retry.
+pub(super) const UPDATE_RETRY: u8 = u8::MAX - 1;
 pub(super) const MANUAL: u8 = u8::MAX;
 /// The most rows offered at once, counting those ignored before.
 pub(super) const OFFER_CAP: usize = 20;
+
+impl Restore {
+    pub(super) fn retry_count(&self) -> usize {
+        if self.deferred.is_empty() { self.kept.len() } else { self.deferred.len() }.min(OFFER_CAP)
+    }
+
+    pub(super) fn take_retry_rows(&mut self) -> std::collections::VecDeque<Entry> {
+        let count = self.retry_count();
+        if self.deferred.is_empty() {
+            self.kept.drain(..count).collect()
+        } else {
+            self.deferred.drain(..count).collect()
+        }
+    }
+}
 
 /// What makes two rows the same tab.
 pub(super) fn key(row: &Entry) -> String {
@@ -48,8 +65,10 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
                 room -= 1;
                 Some(row)
             } else {
-                if row.draft.is_some() || row.offered == MANUAL {
-                    row.offered = MANUAL;
+                if row.draft.is_some() || matches!(row.offered, MANUAL | UPDATE_RETRY) {
+                    if row.offered != UPDATE_RETRY {
+                        row.offered = MANUAL;
+                    }
                     deferred.push_back(row);
                 }
                 None
@@ -59,6 +78,10 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
 }
 
 impl AppState {
+    pub(super) fn update_retry_rows(&self) -> Vec<Entry> {
+        self.rows_to_save(Vec::new()).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
+    }
+
     /// The offer is on screen and waits for an answer.
     fn offer_waits(&self) -> bool {
         self.scanned

@@ -277,6 +277,40 @@ fn saved_handover_notes_are_listed_with_their_marker_status() {
 }
 
 #[test]
+fn hidden_duplicate_records_distinguish_present_unreadable_and_untracked_transcripts() {
+    let t = TempDir::new("hk-hidden");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let project = config.accounts[0].cli_dir.join("projects/-repo");
+    let present = "11111111-0000-4000-8000-000000000001";
+    let unreadable = "22222222-0000-4000-8000-000000000002";
+    let untracked = "33333333-0000-4000-8000-000000000003";
+    let hidden = |id| project.join(format!("{id}.jsonl.switch-duplicate"));
+    put(&hidden(present), "{}\n");
+    put(&hidden(untracked), "{}\n");
+    std::fs::create_dir(hidden(unreadable)).unwrap();
+    let record = |id| {
+        serde_json::json!({
+            "project": project, "original": format!("{id}.jsonl"), "hidden": format!("{id}.jsonl.switch-duplicate"),
+            "bytes": 3, "sha256": vec![0; 32], "holder": untracked, "hidden_at_ms": 0,
+        })
+    };
+    let index = crate::duplicates::hidden::index_path(&roots);
+    put(&index, &serde_json::json!([record(present), record(unreadable)]).to_string());
+
+    let scan = || scan(&Places::default(), &roots, &config, &HashSet::new());
+    let found = scan();
+    assert!(found.transcripts_complete);
+    assert_eq!(found.present, HashSet::from([present.to_owned()]));
+    assert_eq!(found.uncertain_transcripts, HashSet::from([unreadable.to_owned()]));
+
+    put(&index, "{broken");
+    let found = scan();
+    assert!(!found.transcripts_complete);
+    assert!(found.problems.iter().any(|problem| problem.contains("hidden duplicate transcripts")));
+}
+
+#[test]
 fn marks_with_missing_transcripts_are_listed_as_orphans() {
     let t = TempDir::new("hk-marks");
     let roots = t.roots();

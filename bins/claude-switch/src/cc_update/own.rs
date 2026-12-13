@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use mdshared_app::update::Version;
 use serde_json::{Value, json};
@@ -17,6 +17,9 @@ pub const REINSTALL: &str =
 pub const UNSUPPORTED: &str = "Switch's own Claude Code is unavailable on this platform.";
 const RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
 const MAX_MANIFEST: usize = 64 * 1024;
+const MAX_SIGNATURE: usize = 4096;
+const MANIFEST: &str = "manifest.json";
+const SIGNATURE: &str = "manifest.json.sig";
 const MAX_BINARY: u64 = 1024 * 1024 * 1024;
 
 #[cfg(not(test))]
@@ -191,12 +194,13 @@ impl Own {
             *probe.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         }
         if wait {
-            probe.run(&stamp, lookup::VERSION_LIMIT);
+            probe.run(&stamp, &release.version, lookup::VERSION_LIMIT);
         } else if new {
             let worker = probe.clone();
+            let version = release.version.clone();
             std::thread::Builder::new()
-                .name("claude-version-probe".into())
-                .spawn(move || worker.run(&stamp, lookup::VERSION_LIMIT))
+                .name("claude-release-probe".into())
+                .spawn(move || worker.run(&stamp, &version, lookup::VERSION_LIMIT))
                 .map_err(|e| {
                     let why = format!("the version check could not start ({e})");
                     let _ = probe.result.set(Err(why.clone()));
@@ -278,22 +282,100 @@ pub(crate) fn verification_pending(error: &io::Error) -> Option<VerificationPend
     error.get_ref()?.downcast_ref::<VerificationPending>().cloned()
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProbeStamp {
     program: PathBuf,
-    modified: SystemTime,
-    size: u64,
+    binary: FileStamp,
+    manifest: FileStamp,
+    signature: FileStamp,
 }
 
 impl ProbeStamp {
     fn read(program: &Path) -> Result<Self, String> {
-        let meta =
-            fs::symlink_metadata(program).map_err(|e| format!("Switch's Claude Code could not be opened ({e})"))?;
-        if !meta.is_file() || is_link(&meta) {
-            return Err("Switch's Claude Code is not a regular file".into());
+        let dir = program.parent().ok_or("Switch's Claude Code has no release folder")?;
+        Ok(Self {
+            program: program.into(),
+            binary: FileStamp::at(program)?,
+            manifest: FileStamp::at(&dir.join(MANIFEST))?,
+            signature: FileStamp::at(&dir.join(SIGNATURE))?,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if Self::read(&self.program)? != *self {
+            return Err("Switch's Claude Code changed during verification".into());
         }
-        let modified = meta.modified().map_err(|e| format!("the release modification time could not be read ({e})"))?;
-        Ok(Self { program: program.into(), modified, size: meta.len() })
+        Ok(())
+    }
+}
+
+// A change time catches same-size edits whose modification time was reset. The core stamp
+// additionally tracks file identity, so replacement by rename invalidates the cached result.
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp(claude_switch_core::sessions::Stamp, i128);
+
+fn open_release_file(path: &Path) -> Result<File, String> {
+    let open = || -> io::Result<File> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err(io::Error::other("expected a regular release file"));
+        }
+        Ok(file)
+    };
+    open().map_err(|e| format!("Switch's Claude Code release file {} could not be opened ({e})", path.display()))
+}
+
+impl FileStamp {
+    fn at(path: &Path) -> Result<Self, String> {
+        Self::read(&open_release_file(path)?)
+    }
+
+    fn read(file: &File) -> Result<Self, String> {
+        let stamp = claude_switch_core::sessions::Stamp::of_file(file).ok_or("Could not read release file identity")?;
+        #[cfg(windows)]
+        let changed = {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+            };
+            let mut info = FILE_BASIC_INFO::default();
+            // SAFETY: file owns the handle and info is writable for the duration of the call.
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&mut info as *mut FILE_BASIC_INFO).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } == 0
+            {
+                return Err(format!("Could not read release file change time ({})", io::Error::last_os_error()));
+            }
+            i128::from(info.ChangeTime)
+        };
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())
+        };
+        #[cfg(not(any(unix, windows)))]
+        let changed = 0;
+        Ok(Self(stamp, changed))
     }
 }
 
@@ -304,13 +386,13 @@ struct Probe {
 }
 
 impl Probe {
-    fn run(&self, stamp: &ProbeStamp, limit: Duration) {
+    fn run(&self, stamp: &ProbeStamp, expected: &Version, limit: Duration) {
         self.result.get_or_init(|| {
+            verify_installed(stamp, expected)?;
+            stamp.check()?;
             let version = lookup::read_own_version(&stamp.program, limit)?;
-            if ProbeStamp::read(&stamp.program)? != *stamp {
-                return Err("Switch's Claude Code changed during verification".into());
-            }
-            Ok(version)
+            stamp.check()?;
+            require_version(&Ok(version), expected)
         });
         let wake = self.wake.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(wake) = wake {
@@ -319,9 +401,10 @@ impl Probe {
     }
 }
 
+static PROBES: Mutex<std::collections::VecDeque<(ProbeStamp, Arc<Probe>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
 fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
-    static PROBES: Mutex<std::collections::VecDeque<(ProbeStamp, Arc<Probe>)>> =
-        Mutex::new(std::collections::VecDeque::new());
     let stamp = ProbeStamp::read(program)?;
     let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, probe)) = probes.iter().find(|(cached, _)| *cached == stamp) {
@@ -332,7 +415,7 @@ fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
     if probes.len() >= 16 {
         probes.pop_front();
     }
-    probes.push_back((ProbeStamp { program: program.into(), ..stamp }, probe.clone()));
+    probes.push_back((stamp.clone(), probe.clone()));
     Ok((stamp, probe, true))
 }
 
@@ -347,15 +430,15 @@ fn require_version(actual: &Result<Version, String>, expected: &Version) -> Resu
 /// Blocking probe for lookup and installation workers. A subsequent launch reuses its result.
 pub fn verify_version(program: &Path, expected: &Version, limit: Duration) -> Result<Version, String> {
     let (stamp, probe, _) = probe_for(program)?;
-    probe.run(&stamp, limit);
+    probe.run(&stamp, expected, limit);
     require_version(probe.result.get().expect("completed probe"), expected)
 }
 
 #[cfg(all(test, windows))]
-pub(crate) fn hold_version_probe_for_test(program: &Path) -> impl FnOnce() + use<> {
+pub(crate) fn hold_version_probe_for_test(program: &Path, version: Version) -> impl FnOnce() + use<> {
     let (stamp, probe, new) = probe_for(program).unwrap();
     assert!(new);
-    move || probe.run(&stamp, lookup::VERSION_LIMIT)
+    move || probe.run(&stamp, &version, lookup::VERSION_LIMIT)
 }
 
 pub fn platform() -> Option<&'static str> {
@@ -395,16 +478,13 @@ pub fn download(version: &Version, path: &Path, cancelled: &dyn Fn() -> bool) ->
         .build()
         .into();
     let base = format!("{RELEASES}/{version}");
-    let mut manifest =
-        agent.get(format!("{base}/manifest.json")).call().map_err(|e| format!("release manifest: {e}"))?;
+    let mut manifest = agent.get(format!("{base}/{MANIFEST}")).call().map_err(|e| format!("release manifest: {e}"))?;
     let body = manifest.body_mut().with_config().limit(MAX_MANIFEST as u64).read_to_vec().map_err(|e| e.to_string())?;
-    let mut signature = agent
-        .get(format!("{base}/manifest.json.sig"))
-        .call()
-        .map_err(|e| format!("release manifest signature: {e}"))?;
-    let signature = signature.body_mut().with_config().limit(4096).read_to_vec().map_err(|e| e.to_string())?;
-    super::signature::verify(&body, &signature)
-        .ok_or("the release manifest signature did not match Anthropic's pinned key")?;
+    let mut signature =
+        agent.get(format!("{base}/{SIGNATURE}")).call().map_err(|e| format!("release manifest signature: {e}"))?;
+    let signature =
+        signature.body_mut().with_config().limit(MAX_SIGNATURE as u64).read_to_vec().map_err(|e| e.to_string())?;
+    check_signature(&body, &signature)?;
     let (checksum, size) = manifest_asset(&body, version, platform)?;
     if cancelled() {
         return Err("the download was cancelled".into());
@@ -421,7 +501,66 @@ pub fn download(version: &Version, path: &Path, cancelled: &dyn Fn() -> bool) ->
         use std::os::unix::fs::PermissionsExt as _;
         file.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
-    file.sync_all().map_err(|e| e.to_string())
+    file.sync_all().map_err(|e| e.to_string())?;
+    save_proof(path, &body, &signature)
+}
+
+fn save_proof(program: &Path, manifest: &[u8], signature: &[u8]) -> Result<(), String> {
+    let dir = program.parent().ok_or("Switch's Claude Code has no release folder")?;
+    for (name, bytes) in [(MANIFEST, manifest), (SIGNATURE, signature)] {
+        let mut file = File::options().write(true).create_new(true).open(dir.join(name)).map_err(|e| e.to_string())?;
+        file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn check_signature(manifest: &[u8], signature: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    if signature == TEST_SIGNATURE {
+        return Ok(());
+    }
+    super::signature::verify(manifest, signature)
+        .ok_or_else(|| "the release manifest signature did not match Anthropic's pinned key".into())
+}
+
+fn read_proof(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    open_release_file(path)?.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err("the stored release metadata exceeds its size limit".into());
+    }
+    Ok(bytes)
+}
+
+fn verify_installed(stamp: &ProbeStamp, version: &Version) -> Result<(), String> {
+    let dir = stamp.program.parent().ok_or("Switch's Claude Code has no release folder")?;
+    let body = read_proof(&dir.join(MANIFEST), MAX_MANIFEST)?;
+    let signature = read_proof(&dir.join(SIGNATURE), MAX_SIGNATURE)?;
+    check_signature(&body, &signature)?;
+    let platform = platform().ok_or(UNSUPPORTED)?;
+    let (checksum, size) = manifest_asset(&body, version, platform)?;
+    let mut executable = open_release_file(&stamp.program)?;
+    if FileStamp::read(&executable)? != stamp.binary {
+        return Err("Switch's Claude Code changed before verification".into());
+    }
+    verified_copy(&mut executable, &mut io::sink(), size, &checksum, &|| false)
+        .map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})"))
+}
+
+#[cfg(test)]
+const TEST_SIGNATURE: &[u8] = b"synthetic release used only by tests";
+
+#[cfg(test)]
+pub(crate) fn record_for_test(program: &Path, version: &Version) -> Result<(), String> {
+    let bytes = fs::read(program).map_err(|e| e.to_string())?;
+    let checksum: String =
+        ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let platform = platform().ok_or(UNSUPPORTED)?;
+    let manifest = json!({
+        "version": version.to_string(),
+        "platforms": {platform: {"binary": super::install::PROGRAM, "checksum": checksum, "size": bytes.len()}},
+    });
+    save_proof(program, manifest.to_string().as_bytes(), TEST_SIGNATURE)
 }
 
 fn manifest_asset(body: &[u8], version: &Version, platform: &str) -> Result<(String, u64), String> {
@@ -540,8 +679,28 @@ pub fn is_own(program: &Path) -> bool {
     selection().is_some_and(|(own, _)| owns_path(&own, program))
 }
 
-pub fn headless(program: &Path) -> claude_switch_core::naming::Program<'_> {
-    claude_switch_core::naming::Program { path: program, env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] } }
+/// The last check before executing a private path. Hashing belongs to the probe worker. If the
+/// executable or proof changed since then, the caller must resolve it again before launching.
+pub(crate) fn guard_spawn(program: &Path) -> io::Result<()> {
+    if !is_own(program) {
+        return Ok(());
+    }
+    let hint = |why| io::Error::other(format!("{why}. {REINSTALL}"));
+    let stamp = ProbeStamp::read(program).map_err(hint)?;
+    let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+    match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(why)) => Err(hint(why.clone())),
+        None => Err(hint("Switch's Claude Code has not been verified for this launch".into())),
+    }
+}
+
+pub fn headless(program: &Path) -> Result<claude_switch_core::naming::Program<'_>, String> {
+    guard_spawn(program).map_err(|e| e.to_string())?;
+    Ok(claude_switch_core::naming::Program {
+        path: program,
+        env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] },
+    })
 }
 
 #[cfg(test)]

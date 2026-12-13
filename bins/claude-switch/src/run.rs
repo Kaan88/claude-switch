@@ -54,6 +54,7 @@ pub fn run_cancellable(launch: &Launch, cancelled: impl Fn() -> bool) -> io::Res
     if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    crate::cc_update::own::guard_spawn(&program)?;
     cmd.spawn().map(drop)
 }
 
@@ -74,6 +75,7 @@ pub fn needs_terminal(launch: &Launch) -> bool {
 pub fn run_unseen(launch: &Launch, cancelled: impl Fn() -> bool) -> io::Result<()> {
     let mut launch = launch.clone();
     launch.program = native_program(&launch.program)?;
+    crate::cc_update::own::guard_spawn(&launch.program)?;
     let mut pty = mdshared_pty::Pty::spawn(&crate::term::command(&launch), 200, 30, || {})?;
     let start = Instant::now();
     let mut printed = Vec::new();

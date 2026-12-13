@@ -249,7 +249,7 @@ impl AppState {
 
     fn queue_housekeeping_copy(&mut self, job: ClipboardJob) -> bool {
         if self.housekeeping_clipboard.is_none() {
-            self.housekeeping_clipboard = start_clipboard_worker(try_copy_text).ok();
+            self.housekeeping_clipboard = start_clipboard_worker(crate::view::chat::copy_text).ok();
         }
         if self.housekeeping_clipboard.as_ref().is_some_and(|worker| worker.send(job).is_ok()) {
             return true;
@@ -320,14 +320,6 @@ fn powershell_path(path: &str) -> String {
     quoted.push('\'');
     quoted
 }
-
-#[cfg(not(windows))]
-fn try_copy_text(text: &str) -> Result<(), &'static str> {
-    if mdshared_ui::platform::set_clipboard_text(text) { Ok(()) } else { Err(COPY_FAILED) }
-}
-
-#[cfg(windows)]
-use crate::view::chat::try_copy_text;
 
 fn worktree_item(w: &Worktree) -> Item {
     let branch = w.branch.as_deref().map_or_else(|| "detached".to_owned(), |b| format!("branch {b}"));
@@ -435,19 +427,31 @@ fn list_lines(found: &Found, marks: &[(String, Option<String>)], total: usize) -
     let notes = found.notes.iter().map(note_item).collect();
     section(&mut lines, "Handover notes", notes, "No saved notes", None);
     let detail = if found.transcripts_complete {
-        format!(
+        let uncertain = |id: &str| found.uncertain_transcripts.contains(&id.to_ascii_lowercase());
+        let uncertain_count = marks.iter().filter(|(id, _)| uncertain(id)).count();
+        let mut detail = format!(
             "{} of {total} entries have missing transcripts · Switch prunes them after 90 days of observed absence",
-            marks.len()
-        )
+            marks.len() - uncertain_count
+        );
+        if uncertain_count > 0 {
+            detail.push_str(&format!(" · {uncertain_count} uncertain"));
+        }
+        detail
     } else {
-        "Transcript check incomplete".into()
+        "Transcript check incomplete · marks may be uncertain".into()
     };
     lines.push(Line::Head { title: "Orphaned session marks".into(), detail });
     lines.extend(marks.iter().map(|(id, name)| {
         Line::Item(Item {
             what: What::Info,
             title: name.as_deref().unwrap_or(id).to_owned(),
-            detail: if name.is_some() { id.clone() } else { String::new() },
+            detail: if found.uncertain_transcripts.contains(&id.to_ascii_lowercase()) {
+                format!("{id} · Uncertain: could not verify the hidden transcript")
+            } else if name.is_some() {
+                id.clone()
+            } else {
+                String::new()
+            },
             size: 0,
             kept: None,
         })

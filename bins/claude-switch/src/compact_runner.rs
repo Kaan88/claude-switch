@@ -188,7 +188,7 @@ pub fn make_with_claude(
         data.make(focus, compact::PART_CHARS, |request| {
             let prompt = format!("{}{request}", claude_switch_core::helpers::CLAUDE_SUMMARIZER);
             claude_switch_core::naming::ask_claude(
-                crate::cc_update::own::headless(program),
+                crate::cc_update::own::headless(program)?,
                 account,
                 &prompt,
                 &cancelled,

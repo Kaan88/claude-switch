@@ -186,8 +186,10 @@ fn terminal_restore_keeps_the_row_until_the_private_version_probe_finishes() {
     let stage = own.stage().unwrap();
     let program = own::Own::staged_program(&stage);
     std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
-    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
-    let finish = own::hold_version_probe_for_test(&program);
+    let version = "2.1.340".parse().unwrap();
+    own::record_for_test(&program, &version).unwrap();
+    own.publish(&Default::default(), false, stage, &version).unwrap();
+    let finish = own::hold_version_probe_for_test(&program, version);
     app.config.updates.claude_code = false;
     app.config.updates.own_copy = true;
     app.cc_follow_own();
@@ -1373,6 +1375,30 @@ fn an_update_restart_saves_the_draft_and_layout_even_with_normal_reopen_off() {
 }
 
 #[test]
+fn an_update_reopen_failure_survives_when_ordinary_reopen_is_off() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-update-retry-never");
+    app.win_file.restore_tabs = RestoreTabs::Never;
+    app.restore.after_update = true;
+    app.restore.pending = [row(A)].into();
+    app.scanned = true;
+    app.begin_tab_restore(Instant::now());
+    assert!(!app.restore.after_update);
+    assert_eq!(app.restore.retry_count(), 1);
+    assert!(app.autosave_tabs().unwrap());
+    app.save_tab_restore().unwrap();
+    assert_eq!(saved(&file), [A]);
+
+    let mut next = AppState::new(Source::Demo, None, app.win_file.clone());
+    next.source = app_source(&file);
+    next.load_tab_restore();
+    next.scanned = true;
+    assert!(next.restore.pending.is_empty(), "only manual retry is offered");
+    assert_eq!(next.restore.retry_count(), 1);
+    next.dismiss_tab_restore();
+    assert!(saved(&file).is_empty(), "explicit dismissal retires the failed row");
+}
+
+#[test]
 fn a_failed_reopen_never_drops_a_draft_silently() {
     let draft =
         |text: &str| crate::view::chat::Draft { text: text.into(), files: vec![], shell: false, unsent: vec![] };
@@ -1381,15 +1407,19 @@ fn a_failed_reopen_never_drops_a_draft_silently() {
     app.apply_scan(crate::demo::scan(&app.config));
     let gone = Entry { draft: Some(draft("typed, not sent")), active: true, ..row(A) };
     let plain = Entry { cwd: std::env::temp_dir(), ..row(B) };
-    app.restore.pending = [gone.clone(), plain].into();
+    app.restore.pending = [gone.clone(), plain.clone()].into();
     app.begin_tab_restore(Instant::now());
-    assert_eq!(app.restore.kept.len(), 1, "a row without a draft is not kept");
+    assert_eq!(app.restore.kept.len(), 2);
     let kept = &app.restore.kept[0];
     assert!(kept.fresh() && kept.draft == Some(draft("typed, not sent")) && kept.account == "main");
     let rows = app.rows_to_save(Vec::new());
-    assert_eq!(rows, std::slice::from_ref(kept), "saved beside the open tabs");
+    assert_eq!(rows[0], *kept);
+    let plain = Entry { offered: super::super::offer::MANUAL, ..plain };
+    assert_eq!(rows[1], plain, "the row without a draft is also saved for retry");
     let text = super::super::encode(rows);
     assert!(text.contains(r#""kind":"new""#) && text.contains("typed, not sent"), "{text}");
+    assert!(decode(&text).contains(&plain));
+    assert_eq!(app.restore.retry_count(), 2);
     // Dismissing the offer is what lets it go.
     app.dismiss_tab_restore();
     assert!(app.rows_to_save(Vec::new()).is_empty());

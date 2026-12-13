@@ -108,6 +108,8 @@ pub struct Found {
     pub present: HashSet<String>,
     /// True when every account's `projects` folder was read without error.
     pub transcripts_complete: bool,
+    /// Marks of these sessions cannot be classified because a hidden transcript is unreadable.
+    pub uncertain_transcripts: HashSet<String>,
     /// What could not be looked at, in words.
     pub problems: Vec<String>,
 }
@@ -122,6 +124,25 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             found.transcripts_complete = true;
         }
         Err(e) => found.problems.push(format!("Could not read all accounts' transcripts: {e}")),
+    }
+    match crate::duplicates::hidden::inventory(roots, config) {
+        Ok(hidden) => {
+            for (id, present) in hidden {
+                match present {
+                    Some(true) => {
+                        found.present.insert(id);
+                    }
+                    Some(false) => {}
+                    None => {
+                        found.uncertain_transcripts.insert(id);
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            found.transcripts_complete = false;
+            found.problems.push(format!("Could not verify hidden duplicate transcripts: {e}"));
+        }
     }
     let busy = Busy::new(&places.busy);
     let home = places.home.as_deref();

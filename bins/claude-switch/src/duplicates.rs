@@ -16,7 +16,7 @@ use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
 
 use crate::dialogs::{CANCEL, Dialog, Draw, OK};
 use crate::source::Source;
-use crate::state::{AppState, Target};
+use crate::state::{AppState, PollJob, Target, poll_job};
 
 pub const COMMAND: u32 = 251;
 pub const LABEL: &str = "Clean up duplicates…";
@@ -252,6 +252,10 @@ impl AppState {
             Some(block)
         } else if !kind.hideable() {
             Some("Report only \u{2014} summary only")
+        } else if !self.source.is_demo()
+            && let Some(reason) = hidden::hide_unavailable()
+        {
+            Some(reason)
         } else if paths.is_none() {
             Some("Could not verify both transcript paths. Scan again.")
         } else {
@@ -495,12 +499,12 @@ impl AppState {
             }
         }
         if let Some((action, job)) = &self.duplicates.editing_hidden
-            && !job.running()
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
         {
             let action = *action;
-            let result = job.take();
             self.duplicates.editing_hidden = None;
-            if let Some((result, entries)) = result {
+            if let PollJob::Done((result, entries)) = outcome {
                 self.apply_hidden_duplicates(entries);
                 if action == HiddenAction::Restore {
                     self.refresh(now);
