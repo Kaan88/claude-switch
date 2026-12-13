@@ -178,33 +178,29 @@ pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<(String, 
 }
 
 #[cfg(windows)]
-fn open_link(url: &str) -> Result<(), String> {
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, target) = (wide("open"), wide(url));
-    // SAFETY: both strings are NUL-terminated and outlive the call; the result is a status code.
-    let status = unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        )
-    } as isize;
-    if status > 32 { Ok(()) } else { Err(format!("Could not open the ChatGPT app (code {status}).")) }
+fn open_link(url: &str, saved: &Path) -> Result<(), String> {
+    // Queued off the window thread (`shell_open`); a refusal by the shell is shown when it comes,
+    // with where the saved handover is, so it can be tried again.
+    let hint = format!("The handover is saved at {}; start it again from there.", saved.display());
+    match crate::shell_open::open("Could not open the ChatGPT app", "open", url.into(), Some(hint)) {
+        Ok(crate::shell_open::Outcome::Queued) => Ok(()),
+        Ok(crate::shell_open::Outcome::Pending) => {
+            Err("The ChatGPT app is already being asked to open this chat; wait for Windows to answer.".into())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(not(windows))]
-fn open_link(_: &str) -> Result<(), String> {
+fn open_link(_: &str, _: &Path) -> Result<(), String> {
     Err("The ChatGPT app link opens on Windows only.".into())
 }
 
 /// Said after the ChatGPT app was asked to open the chat with the note itself.
 pub const CHATGPT_OPENED: &str =
-    "Opened a new chat in the ChatGPT app with the handover in its message box: press Enter there to send it.";
+    "Asked the ChatGPT app to open a new chat with the handover in its message box: press Enter there to send it.";
 /// Said when the note was too long for the link and the message asks the chat to read its file.
-pub const CHATGPT_OPENED_FILE: &str = "Opened a new chat in the ChatGPT app. The handover is too long for the link, so its message box asks it to read the saved handover file: press Enter there to send it.";
+pub const CHATGPT_OPENED_FILE: &str = "Asked the ChatGPT app to open a new chat. The handover is too long for the link, so its message box asks it to read the saved handover file: press Enter there to send it.";
 
 /// The toast for `continue_in_chatgpt`'s answer.
 pub fn chatgpt_toast(whole: bool) -> &'static str {
@@ -500,7 +496,7 @@ impl AppState {
         }
         let (url, whole) = chatgpt_link(&session.cwd, text, saved)?;
         if !self.source.is_demo() {
-            open_link(&url)?;
+            open_link(&url, saved)?;
         }
         Ok((url, whole))
     }

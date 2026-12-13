@@ -96,8 +96,17 @@ impl NamedFile {
     pub fn open(&self, reveal: bool) -> bool {
         let Some(path) = self.external_path() else { return false };
         if self.folder {
-            let Some(folder) = local_folder(path) else { return false };
-            return if reveal { crate::run::reveal(&folder) } else { crate::run::open_folder(&folder) }.is_ok();
+            let Some(folder) = local_folder(path) else {
+                crate::shell_open::global()
+                    .report("Could not open the folder", "It is no longer a folder on this PC.".into());
+                return false;
+            };
+            let opened = if reveal { crate::run::reveal(&folder) } else { crate::run::open_folder(&folder) };
+            if let Err(e) = &opened {
+                // Shown with the shell's own failures (the report wakes the window).
+                crate::shell_open::global().report("Could not open the folder", e.to_string());
+            }
+            return opened.is_ok();
         }
         let Some(_checked) = open_local_file(path, false) else { return false };
         if reveal || !self.opens_in_its_app() {

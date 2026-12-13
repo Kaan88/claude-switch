@@ -1873,6 +1873,7 @@ mod tests {
             app: App::Cli,
             account: "main".into(),
             cwd: cwd.clone(),
+            version: None,
         };
         let records = [running(A, 10), running(B, 11)];
         assert_eq!(live_id(&records, "main", &cwd, |pid| pid == 10), Some(A));
@@ -1892,6 +1893,7 @@ mod tests {
             app: App::Cli,
             account: "main".into(),
             cwd: cwd.clone(),
+            version: None,
         };
         let records = [record(A, 10), record(B, 11)];
         assert_eq!(live_id(&records, "main", &cwd, |pid| pid == 10), Some(A));
