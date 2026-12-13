@@ -585,12 +585,15 @@ impl AppState {
             return;
         }
         let (source, config) = (self.source.clone(), self.config.clone());
-        self.last_scan = Some(now);
+        let startup = self.last_scan.is_none();
         let cache = self.grouping.scan_cache.clone();
         self.scan_job = Job::start(self.wake_fn(), move |_, _| {
-            source.scan(&config, &mut cache.lock().unwrap_or_else(|e| e.into_inner()))
+            source.scan(&config, &mut cache.lock().unwrap_or_else(|e| e.into_inner()), startup)
         })
         .ok();
+        if self.scan_job.is_some() {
+            self.last_scan = Some(now);
+        }
     }
 
     /// Starts the cheap scan of running sessions, unless a scan runs.
@@ -712,6 +715,15 @@ impl AppState {
                     self.load_related(i);
                 }
             }
+        }
+        let recovery = scan.recycling_recovery;
+        if !recovery.issues.is_empty() {
+            self.warn(
+                "Transcript recovery needs attention",
+                format!("Restored {} transcript(s).\n\n{}", recovery.restored, recovery.issues.join("\n")),
+            );
+        } else if recovery.restored > 0 {
+            self.toast(format!("Restored {} transcript(s) after duplicate cleanup", recovery.restored), Instant::now());
         }
     }
 

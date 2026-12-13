@@ -497,8 +497,7 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     assert_eq!(f.bin.moved().len(), 1);
 }
 
-/// Finding 3 (window end-to-end): if a tool result arrives in the candidate's sibling folder while
-/// the transcript is being moved, the folder recheck keeps the folder and reports it.
+/// The folder stays in place, including output that arrives while the transcript is moved.
 #[test]
 fn a_late_tool_result_during_transcript_move_keeps_the_sibling_folder() {
     struct RacyBin {
@@ -543,7 +542,7 @@ fn a_late_tool_result_during_transcript_move_keeps_the_sibling_folder() {
     assert!(copy_dir.join("tool-results").join("late.txt").is_file(), "changed folder must be kept");
     assert_eq!(bin.inner.moved().len(), 1);
     let info = f.st.info.as_ref().expect("partial notice");
-    assert!(info.message().contains("changed while the transcript was moving"), "{}", info.message());
+    assert!(info.message().contains("was left in place"), "{}", info.message());
 }
 
 #[test]
@@ -554,13 +553,23 @@ fn a_transcript_appended_during_recycle_preparation_is_kept() {
             self.0.recycle(path)
         }
 
-        fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        fn recycle_transcript(
+            &self,
+            path: &Path,
+            backup: &Path,
+            verify: &mut dyn FnMut(&std::fs::File) -> Result<(), String>,
+        ) -> Result<(), Refusal> {
             use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-            writeln!(file, "{}", turn("user", "new work", "late"))?;
+            let append = || -> io::Result<()> {
+                let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+                writeln!(file, "{}", turn("user", "new work", "late"))
+            };
+            append().map_err(|e| Refusal::Io(e.to_string()))?;
+            let file = std::fs::File::open(path).map_err(|e| Refusal::Io(e.to_string()))?;
+            verify(&file)
+                .map_err(|why| Refusal::Invalid(format!("{why} A backup is kept at {}.", backup.display())))?;
             drop(file);
-            verify()?;
-            self.recycle(path)
+            self.recycle(path).map_err(|e| Refusal::Io(e.to_string()))
         }
     }
 
@@ -729,44 +738,4 @@ fn anything_that_cannot_go_to_the_recycle_bin_is_refused_and_reported() {
     assert!(no_bin.0.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("no Recycle Bin"), "{}", info.message());
-
-    #[cfg(windows)]
-    {
-        struct Checked(FolderBin);
-        impl Bin for Checked {
-            fn recycle(&self, path: &Path) -> io::Result<()> {
-                self.0.recycle(path)
-            }
-            fn check_recycle_only(&self, paths: &[&Path]) -> io::Result<()> {
-                use claude_switch_core::delete::{TOO_LONG_KEPT, too_long_for_bin};
-                if paths.iter().any(|path| too_long_for_bin(path)) {
-                    return Err(io::Error::other(TOO_LONG_KEPT));
-                }
-                Ok(())
-            }
-        }
-
-        let mut f = fixture("cs-dup-toolong");
-        // Empty deep nested directory (no unique files, so sibling folder check passes, testing
-        // the Recycle Bin too-long path refusal directly).
-        let deep = f.copy.parent().unwrap().join(COPY).join("x".repeat(70)).join("tool-results");
-        std::fs::create_dir_all(&deep).unwrap();
-        assert!(claude_switch_core::delete::too_long_for_bin(&f.copy.parent().unwrap().join(COPY)));
-        let bin = Arc::new(Checked(FolderBin::new(f.root.join("bin"), f.root.clone())));
-        f.st.recycle = bin.clone();
-
-        f.st.ask_duplicates();
-        finish_jobs(&mut f.st);
-        let mut d = dialog(&mut f.st);
-        let key = d.rows.as_ref().unwrap()[0].key.clone();
-        d.toggle_key(&key);
-        d.click(&mut f.st, Instant::now(), OK);
-        finish_jobs(&mut f.st);
-
-        assert!(f.copy.is_file(), "transcript must stay when its folder cannot go to the Recycle Bin");
-        assert!(deep.is_dir(), "long-path folder must never be permanently deleted");
-        assert!(bin.0.moved().is_empty());
-        let info = f.st.info.as_ref().expect("warning notice");
-        assert!(info.message().contains("too long for the Recycle Bin"), "{}", info.message());
-    }
 }

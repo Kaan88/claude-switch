@@ -247,48 +247,7 @@ fn a_folder_with_names_too_long_for_the_recycle_bin_is_removed_whole() {
     assert!(!root.exists());
 }
 
-/// The list's own Delete keeps the 2026-12-07 fallback for too-long folders, while `delete_to_bin`
-/// and `RecycleBin::recycle_only` refuse them and never delete permanently.
-#[cfg(windows)]
-#[test]
-fn list_delete_keeps_long_path_fallback_while_delete_to_bin_refuses_without_deleting() {
-    struct Checked(FolderBin);
-    impl Bin for Checked {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.0.recycle(path)
-        }
-        fn check_recycle_only(&self, paths: &[&Path]) -> io::Result<()> {
-            if paths.iter().any(|path| too_long_for_bin(path)) {
-                return Err(io::Error::other(TOO_LONG_KEPT));
-            }
-            Ok(())
-        }
-    }
-
-    let s = setup("delete-bin-only-long");
-    let deep = s.folder.join("x".repeat(70)).join("tool-results");
-    put(&deep.join("r.txt"), "result");
-    assert!(too_long_for_bin(&s.folder));
-    let bin = Checked(s.bin());
-
-    // `delete_to_bin` refuses and keeps everything untouched.
-    let Err(Refusal::Io(why)) =
-        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(()), |_| Ok(())))
-    else {
-        panic!("expected refusal")
-    };
-    assert!(why.contains(TOO_LONG_KEPT) && why.contains("Nothing was deleted"), "{why}");
-    assert!(bin.0.moved().is_empty() && s.transcript.is_file() && deep.join("r.txt").is_file());
-
-    // And the list's own `delete` with `FolderBin` still succeeds as on main.
-    delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
-    assert!(!s.transcript.exists() && !s.folder.exists());
-    s.untouched();
-}
-
-/// `delete_to_bin` runs `verify_transcript` after `check_recycle_only` and before any
-/// `recycle_only` call, runs `verify_folder` right before moving the sibling folder, and cleans up
-/// its safety backup once every item is confirmed in the bin.
+/// Verifies and backs up the transcript before recycling it and leaves the sibling folder.
 #[test]
 fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
     use std::sync::{Arc, Mutex};
@@ -316,7 +275,6 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let bin = TracingBin { inner: s.bin(), log: Arc::clone(&log) };
     let log_t = Arc::clone(&log);
-    let log_f = Arc::clone(&log);
     delete_to_bin(
         &s.roots,
         &s.config,
@@ -331,16 +289,12 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
                         std::fs::read(backup.join(format!("{ID}.jsonl"))).unwrap(),
                         std::fs::read(&s.transcript).unwrap()
                     );
-                    assert!(backup.join(ID).join("tool-results").join("r.txt").is_file());
+                    assert!(!backup.join(ID).exists());
                     "verify_backup"
                 } else {
                     "verify_transcript"
                 };
                 log_t.lock().unwrap().push(step);
-                Ok(())
-            },
-            |_| {
-                log_f.lock().unwrap().push("verify_folder");
                 Ok(())
             },
             |_| {
@@ -352,17 +306,9 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
     .unwrap();
     assert_eq!(
         *log.lock().unwrap(),
-        vec![
-            "check_recycle_only",
-            "verify_transcript",
-            "verify_backup",
-            "verify_final_transcript",
-            "recycle_only",
-            "verify_folder",
-            "recycle_only"
-        ]
+        vec!["check_recycle_only", "verify_transcript", "verify_backup", "verify_final_transcript", "recycle_only"]
     );
-    assert!(!s.transcript.exists() && !s.folder.exists());
+    assert!(!s.transcript.exists() && s.folder.join("tool-results/r.txt").is_file());
     let backup_root = s.roots.config_file().parent().unwrap().join("duplicates-backup");
     assert_eq!(std::fs::read_dir(&backup_root).unwrap().count(), 0, "backup cleaned up after confirmed recycle");
 
@@ -377,7 +323,7 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
         &s2.transcript,
         &bin2,
         || Ok(()),
-        (|_, _| Err("content digest changed".into()), |_| Ok(()), |_| Ok(())),
+        (|_, _| Err("content digest changed".into()), |_| Ok(())),
     )
     .unwrap_err();
     assert!(err.to_string().contains("content digest changed"), "{err}");
@@ -401,66 +347,12 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
                 Ok(())
             },
             |_| Ok(()),
-            |_| Ok(()),
         ),
     )
     .unwrap_err();
     assert!(verified && err.to_string().contains("transcript changed during backup"), "{err}");
     assert!(bin2.inner.moved().is_empty());
     assert!(s2.transcript.is_file() && s2.folder.is_dir());
-}
-
-/// Finding 3: if a file arrives in the sibling folder while the transcript is moving,
-/// `verify_folder` runs right before the folder moves, keeps the folder untouched, and reports it.
-#[test]
-fn delete_to_bin_rechecks_folder_right_before_moving_it_and_keeps_changed_folder() {
-    struct RacyBin {
-        inner: FolderBin,
-        folder: PathBuf,
-    }
-    impl Bin for RacyBin {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.inner.recycle(path)
-        }
-        fn recycle_only(&self, path: &Path) -> io::Result<()> {
-            self.inner.recycle(path)?;
-            if path.extension().is_some_and(|e| e == "jsonl") {
-                put(&self.folder.join("tool-results").join("late.txt"), "late output");
-            }
-            Ok(())
-        }
-    }
-
-    let s = setup("delete-to-bin-racy-folder");
-    let bin = RacyBin { inner: s.bin(), folder: s.folder.clone() };
-    let out = delete_to_bin(
-        &s.roots,
-        &s.config,
-        ID,
-        &s.transcript,
-        &bin,
-        || Ok(()),
-        (
-            |_, _| Ok(()),
-            |folder| {
-                if folder.join("tool-results").join("late.txt").exists() {
-                    Err("folder changed during transcript move".into())
-                } else {
-                    Ok(())
-                }
-            },
-            |_| Ok(()),
-        ),
-    )
-    .unwrap();
-    assert!(!s.transcript.exists(), "transcript moved");
-    assert!(s.folder.join("tool-results").join("late.txt").is_file(), "changed folder must be kept");
-    assert_eq!(bin.inner.moved().len(), 1, "only the transcript moved, never the folder");
-    assert!(
-        out.folder_error.as_deref().is_some_and(|e| e.contains("folder changed during transcript move")),
-        "{:?}",
-        out.folder_error
-    );
 }
 
 /// Finding 4: if the bin removes an item without confirming it landed in the Recycle Bin (e.g. a
@@ -489,7 +381,7 @@ fn delete_to_bin_keeps_backup_and_reports_path_if_bin_nukes_without_confirming()
     let orig = std::fs::read(&s.transcript).unwrap();
     let bin = NukingBin { nuke_name: format!("{ID}.jsonl"), inner: s.bin() };
     let Err(Refusal::RecycleUnconfirmed(msg)) =
-        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(()), |_| Ok(())))
+        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
     else {
         panic!("expected refusal")
     };
@@ -499,27 +391,7 @@ fn delete_to_bin_keeps_backup_and_reports_path_if_bin_nukes_without_confirming()
     let backups: Vec<PathBuf> = std::fs::read_dir(&backup_root).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(backups.len(), 1, "backup copy must be kept");
     assert_eq!(std::fs::read(backups[0].join(format!("{ID}.jsonl"))).unwrap(), orig);
-    assert!(backups[0].join(ID).join("tool-results").join("r.txt").is_file());
-
-    // 2. Transcript confirmed, sibling folder nuked unconfirmed -> backup kept and reported in folder_error.
-    let s2 = setup("delete-to-bin-nuke-folder");
-    let bin2 = NukingBin { nuke_name: ID.into(), inner: s2.bin() };
-    let out = delete_to_bin(
-        &s2.roots,
-        &s2.config,
-        ID,
-        &s2.transcript,
-        &bin2,
-        || Ok(()),
-        (|_, _| Ok(()), |_| Ok(()), |_| Ok(())),
-    )
-    .unwrap();
-    let ferr = out.folder_error.as_deref().expect("folder_error reported");
-    assert!(ferr.contains("may have been deleted permanently; a copy is kept at "), "{ferr}");
-    let backup_root2 = s2.roots.config_file().parent().unwrap().join("duplicates-backup");
-    let backups2: Vec<PathBuf> = std::fs::read_dir(&backup_root2).unwrap().map(|e| e.unwrap().path()).collect();
-    assert_eq!(backups2.len(), 1);
-    assert_eq!(std::fs::read_to_string(backups2[0].join(ID).join("tool-results").join("r.txt")).unwrap(), "result");
+    assert!(s.folder.join("tool-results/r.txt").is_file());
 }
 
 #[test]
@@ -531,18 +403,72 @@ fn retained_backups_count_against_the_quota_and_are_never_evicted() {
     // A file's logical length, including any holes, consumes the quota.
     std::fs::OpenOptions::new().write(true).open(&recovery).unwrap().set_len(MAX_BACKUP_BYTES).unwrap();
     let bin = s.bin();
-    let err =
-        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(()), |_| Ok(())))
-            .unwrap_err()
-            .to_string();
+    let err = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("256 MiB") && err.contains("duplicates-backup"), "{err}");
     assert_eq!(std::fs::metadata(&recovery).unwrap().len(), MAX_BACKUP_BYTES);
     assert_eq!(std::fs::read_dir(existing.parent().unwrap()).unwrap().count(), 1);
     assert!(s.transcript.is_file() && s.folder.is_dir() && bin.moved().is_empty());
 
-    let mut budget = BackupBudget { bytes: 100, entries: 2 };
-    let dst = s.t.0.join("bounded");
-    assert!(copy_plain_dir(&s.folder, &dst, &mut budget).unwrap_err().to_string().contains("10,000 entries"));
+    let mut budget = BackupBudget { bytes: 100, entries: 1 };
+    budget.charge(0).unwrap();
+    assert!(budget.charge(0).unwrap_err().to_string().contains("10,000 entries"));
+}
+
+#[cfg(windows)]
+#[test]
+fn startup_recovers_an_in_place_marker_left_by_interrupted_recycling() {
+    use std::io::Read as _;
+
+    let s = setup("recycle-recover");
+    let marker = recycling_name::marked_path(&s.transcript);
+    let backup = create_backup(&s.roots, &plan(&s.transcript, ID).unwrap()).unwrap();
+    let original = std::fs::read(&s.transcript).unwrap();
+    let refused = recycling_name::recycle_renamed(
+        &s.transcript,
+        &backup,
+        &mut |mut handle| {
+            let mut bytes = Vec::new();
+            handle.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, original);
+            assert!(std::fs::OpenOptions::new().append(true).open(&s.transcript).is_err());
+            assert!(std::fs::rename(&s.transcript, &marker).is_err());
+            Ok(())
+        },
+        |path| {
+            assert_eq!(path, marker);
+            assert!(!s.transcript.exists());
+            assert_eq!(std::fs::read(path)?, original);
+            Err(io::Error::other("test bin refused"))
+        },
+    );
+    let Err(Refusal::RecycleUnconfirmed(message)) = refused else { panic!("{refused:?}") };
+    assert!(message.contains(&marker.display().to_string()), "{message}");
+    let recovered = recover_recycling_names(&s.roots, &s.config);
+    assert_eq!(recovered.restored, 1);
+    assert!(recovered.issues.is_empty(), "{:?}", recovered.issues);
+    assert!(!marker.exists());
+    assert_eq!(std::fs::read(&s.transcript).unwrap(), original);
+    assert!(backup.is_dir());
+}
+
+#[cfg(windows)]
+#[test]
+fn startup_reports_a_restored_marker_when_the_original_was_recreated() {
+    let s = setup("recycle-recreated");
+    let marker = recycling_name::marked_path(&s.transcript);
+    std::fs::rename(&s.transcript, &marker).unwrap();
+    let before = std::fs::read(&marker).unwrap();
+    put(&s.transcript, "new live transcript");
+
+    let recovered = recover_recycling_names(&s.roots, &s.config);
+    assert_eq!(recovered.restored, 0);
+    assert_eq!(recovered.issues.len(), 1);
+    assert!(recovered.issues[0].contains(marker.file_name().unwrap().to_str().unwrap()));
+    assert!(recovered.issues[0].contains("already exists"));
+    assert_eq!(std::fs::read(marker).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(s.transcript).unwrap(), "new live transcript");
 }
 
 /// The Windows `IFileOperation` progress sink aborts if `TSF_DELETE_RECYCLE_IF_POSSIBLE` is absent,

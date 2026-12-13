@@ -4090,7 +4090,8 @@ conversation-carrying or user-visible record (`user`, `assistant`, `attachment`,
 `task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, `agent-setting`, and
 `queue-operation` enqueues) is compared as a whole JSON record. The comparison ignores the
 copy's `sessionId` and `timestamp`, compares recorded `cwd` paths without filesystem access
-(normalised and case-insensitive on Windows, exact elsewhere), and translates parent, tool-result
+or case folding after normalising separators, trailing separators and the Windows verbatim
+prefix, and translates parent, tool-result
 and rewind links through the matched record UUIDs. Unknown types, duplicate UUIDs, and links
 whose targets cannot be proven keep the candidate. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
@@ -4130,32 +4131,31 @@ refuses such a holder as defense in depth).
 **Delete** (not the default button; Enter and Escape cancel) moves the ticked copies on a
 background `Job` via `delete::delete_to_bin`, leaving the list's own Delete verbatim as on main.
 Under the launch lock, each row is checked for saved pins, live tabs, account-path swaps and
-cross-account id ambiguity, then checked against `Bin::check_recycle_only`. The worker checks
+cross-account id ambiguity, then checked against `Bin::check_transcript_recycle`. The worker checks
 the holder's scanned-prefix SHA-256 digest and the sibling folder byte-for-byte match. If the
-holder grew, its scanned prefix must have ended in a newline. The worker snapshots
-the folder and checks the candidate's full digest and 15-minute quiet window. Before any move, `delete_to_bin` copies
-the transcript (and sibling folder, if present) into a Switch-owned safety backup under
+holder grew, its scanned prefix must have ended in a newline. The worker checks the candidate's
+full digest and 15-minute quiet window. Before any move, `delete_to_bin` copies
+the transcript into a Switch-owned safety backup under
 `<appdata>/claude-switch/duplicates-backup/<timestamp>/`. The worker verifies the backup against
-the scanned transcript and folder snapshot and checks coverage again before moving the transcript.
+the scanned transcript and checks coverage again before moving the transcript.
 The backup tree, including recovery copies from previous runs, is capped at 256 MiB of file
 contents and 10,000 files and directories. Cleanup refuses work that would exceed either limit.
-It then rechecks the sibling folder against its pre-move snapshot just before moving the folder.
-If the folder changed, the worker leaves it in place and reports the reason. On Windows, `RecycleBin::recycle_only`
+The sibling folder and all subagent transcripts and tool output in it stay in place. The result
+names the folder left behind for each recycled transcript that had one. On Windows, `RecycleBin::recycle_only`
 refuses long paths and uses COM `IFileOperation` with `FOF_NO_UI | FOF_ALLOWUNDO |
 FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING | FOFX_EARLYFAILURE` plus an
 `IFileOperationProgressSink` that aborts in `PreDeleteItem` unless `TSF_DELETE_RECYCLE_IF_POSSIBLE`
 is set and checks in `PostDeleteItem` that `hr >= 0` and a non-null Recycle Bin `IShellItem` was
 created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. On Windows, the last
 transcript check opens the candidate with delete access while denying write and delete sharing.
-It verifies the digest and renames that same open file into the private `staged` folder inside
-its backup. The rename requires the same volume and leaves the transcript in place on failure.
-The shell receives the staged path after the handle closes. If the staged file remains, the
-notice gives its exact path. A Recycle Bin restore points to the staging path, so move a restored
-transcript back to its projects folder to resume it. The safety backup is removed
-only once every planned item is confirmed in the Recycle Bin. If an item
-disappears without Recycle Bin confirmation, the backup is kept and the notice reports that it may
-have been deleted permanently along with the exact backup path. Cleanup errors also report the
-backup path. When the worker finishes, it
+It verifies the digest and uses that same handle to append `.switch-recycling` to the filename in
+its project folder. The shell receives that name after the handle closes. A failed rename keeps
+the original file. A crash before recycling or a Recycle Bin restore leaves the marked file in
+the project folder. Before the first session scan, the startup worker restores the original name
+under the launch lock. If the original already exists, it preserves both files and reports the
+marked path. The safety backup is removed after a confirmed recycle. If the renamed file remains
+after a failed recycle, the notice gives its path. If it disappears without confirmation, the
+notice reports possible permanent deletion and gives the retained backup path. When the worker finishes, it
 removes the moved entries' marks and summaries and reports in one toast how many went, or in one
 notice which were kept or unconfirmed and why. `--demo` lists made-up findings and deletes nothing.
 

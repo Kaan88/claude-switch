@@ -790,19 +790,41 @@ fn project_comparison_uses_recorded_paths_without_resolving_aliases() {
     #[cfg(windows)]
     {
         let a = project_folder(r"\\unreachable.example.invalid\Share\Work\").unwrap();
-        let b = project_folder("//UNREACHABLE.example.invalid/share/work/.").unwrap();
-        let other = project_folder(r"\\unreachable.example.invalid\share\other").unwrap();
-        assert!(same_project(Some(&a), Some(&b)));
-        assert!(!same_project(Some(&a), Some(&other)));
+        assert_eq!(Some(a), project_folder(r"\\?\UNC\unreachable.example.invalid\Share\Work"));
+        assert_eq!(project_folder(r"\\?\C:\work\Repo\"), project_folder("C:/work/Repo"));
+        assert_ne!(project_folder(r"C:\work\Repo"), project_folder(r"C:\work\repo"));
     }
     #[cfg(not(windows))]
     {
         let a = project_folder("/unreachable/Work").unwrap();
-        for spelling in ["/unreachable/work", "/unreachable/Work/", "/unreachable/./Work"] {
+        assert_eq!(Some(a.clone()), project_folder("/unreachable/Work/"));
+        for spelling in ["/unreachable/work", "/unreachable/./Work"] {
             let other = project_folder(spelling).unwrap();
-            assert!(!same_project(Some(&a), Some(&other)));
+            assert_ne!(a, other);
         }
     }
+}
+
+#[test]
+fn otherwise_identical_transcripts_in_case_different_projects_are_kept() {
+    let project = |name| {
+        let parent = if cfg!(windows) { "C:/work" } else { "/work" };
+        format!("{parent}/{name}")
+    };
+    let build = |id: &str, cwd: &str, turns: usize| {
+        let mut transcript = transcript(id, NOW - 3 * HOUR, &[], id);
+        for (i, (role, text)) in BASE.iter().take(turns).enumerate() {
+            let mut row = record(role, json!(text), &format!("{id}{i}"), "2026-12-01T10:00:00Z");
+            row["cwd"] = json!(cwd);
+            assert!(transcript.add(&row));
+        }
+        transcript
+    };
+    let holder = build("holder", &project("Repo"), 4);
+    let same = build("copy", &project("Repo"), 2);
+    let different = build("copy", &project("repo"), 2);
+    assert_eq!(find(&[holder.clone(), same], &none(), NOW).len(), 1);
+    assert!(find(&[holder, different], &none(), NOW).is_empty());
 }
 
 #[test]
@@ -834,36 +856,6 @@ fn holder_growth_requires_a_newline_at_the_scanned_boundary() {
     writeln!(file, "{}", record("user", json!("new turn"), "new", "2026-12-02T12:00:00Z")).unwrap();
     drop(file);
     assert_eq!(still_holds(&found, later), Err(Kept::HolderMissing));
-}
-
-/// Finding 3: `snapshot_folder` + `verify_folder_snapshot` detects late files and directory
-/// replacement between the transcript move and the sibling folder move.
-#[test]
-fn folder_snapshot_detects_late_files_and_directory_replacement() {
-    let (t, long, short) = pair("dup-folder-snap");
-    let short_dir = t.0.join("short");
-    let long_dir = t.0.join("long");
-    put(&short_dir.join("tool-results").join("a.txt"), "same");
-    put(&long_dir.join("tool-results").join("a.txt"), "same");
-
-    let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
-    let later = crate::modified_ms(&long) + QUIET_MS + 1000;
-    let found = scan(&entries, &none(), later).remove(0);
-
-    let snap = snapshot_folder(&short_dir).expect("snapshot");
-    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_ok());
-
-    // A late tool result arrives -> rejected.
-    put(&short_dir.join("tool-results").join("late.txt"), "new");
-    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_err());
-
-    // Remove the late file so bytes match again, then verify recreating the directory fails identity check.
-    std::fs::remove_file(short_dir.join("tool-results").join("late.txt")).unwrap();
-    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_ok());
-
-    // Modify existing file bytes -> rejected.
-    put(&short_dir.join("tool-results").join("a.txt"), "DIFF");
-    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_err());
 }
 
 /// Finding 5: a metadata error on a project entry (e.g. a broken junction or dangling symlink)

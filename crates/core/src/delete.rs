@@ -11,7 +11,25 @@ use crate::{Config, Refusal, Roots};
 #[cfg(windows)]
 mod recycle_only;
 #[cfg(windows)]
-mod staging;
+mod recycling_name;
+
+/// What the startup scan found while recovering duplicate transcripts.
+#[derive(Clone, Debug, Default)]
+pub struct RecyclingRecovery {
+    pub restored: usize,
+    pub issues: Vec<String>,
+}
+
+/// Restores interrupted or Recycle Bin-restored transcripts before the startup session scan.
+pub fn recover_recycling_names(roots: &Roots, config: &Config) -> RecyclingRecovery {
+    #[cfg(windows)]
+    return recycling_name::recover(roots, config);
+    #[cfg(not(windows))]
+    {
+        let _ = (roots, config);
+        RecyclingRecovery::default()
+    }
+}
 
 /// Where deleted files go. The real one is the Recycle Bin; tests use a folder of their own, so
 /// no test ever touches the real Recycle Bin.
@@ -40,32 +58,24 @@ pub trait Bin: Send + Sync {
         self.recycle(path)
     }
 
-    /// Rechecks the item at the last possible point before the recycle-only move.
-    fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
-        verify()?;
-        self.recycle_only(path)
-    }
-
     /// Moves a verified duplicate transcript. The Windows shell implementation first renames
-    /// the verified open file into private staging.
+    /// the verified open file in place.
     fn recycle_transcript(
         &self,
         path: &Path,
         backup: &Path,
         verify: &mut dyn FnMut(&std::fs::File) -> Result<(), String>,
     ) -> Result<(), Refusal> {
-        let mut check_error = None;
-        let moved = self.recycle_only_checked(path, &mut || {
-            let checked = std::fs::File::open(path).map_err(|e| e.to_string()).and_then(|file| verify(&file));
-            checked.map_err(|why| {
-                check_error = Some(transcript_kept(&why, backup));
-                io::Error::other(why)
-            })
-        });
-        if let Some(error) = check_error {
-            return Err(error);
-        }
+        let file = std::fs::File::open(path).map_err(|e| transcript_kept(&e.to_string(), backup))?;
+        verify(&file).map_err(|why| transcript_kept(&why, backup))?;
+        drop(file);
+        let moved = self.recycle_only(path);
         recycle_confirmed(moved, path, backup).map_err(Refusal::RecycleUnconfirmed)
+    }
+
+    /// Checks the path that the recycle-only transcript move will actually use.
+    fn check_transcript_recycle(&self, path: &Path) -> io::Result<()> {
+        self.check_recycle_only(&[path])
     }
 }
 
@@ -183,10 +193,6 @@ impl Bin for RecycleBin {
     }
 
     fn recycle_only(&self, path: &Path) -> io::Result<()> {
-        self.recycle_only_checked(path, &mut || Ok(()))
-    }
-
-    fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
         #[cfg(windows)]
         {
             let plain = shell_path(path);
@@ -199,11 +205,10 @@ impl Bin for RecycleBin {
             if let Some(why) = windows_bin::refuses(&plain, size_of(path)) {
                 return Err(io::Error::other(why));
             }
-            recycle_only::move_to_recycle_bin(&plain, verify)
+            recycle_only::move_to_recycle_bin(&plain)
         }
         #[cfg(not(windows))]
         {
-            verify()?;
             self.recycle(path)
         }
     }
@@ -215,7 +220,20 @@ impl Bin for RecycleBin {
         backup: &Path,
         verify: &mut dyn FnMut(&std::fs::File) -> Result<(), String>,
     ) -> Result<(), Refusal> {
-        staging::recycle_staged(path, backup, verify, |staged| self.recycle_only(staged))
+        recycling_name::recycle_renamed(path, backup, verify, |marked| self.recycle_only(marked))
+    }
+
+    #[cfg(windows)]
+    fn check_transcript_recycle(&self, path: &Path) -> io::Result<()> {
+        let marked = recycling_name::marked_path(path);
+        if too_long_for_bin(&marked) {
+            return Err(io::Error::other("the temporary transcript name is too long for the Recycle Bin"));
+        }
+        match std::fs::symlink_metadata(&marked) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.check_recycle_only(&[path]),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other(format!("a recovery transcript already exists at {}", marked.display()))),
+        }
     }
 }
 
@@ -457,14 +475,13 @@ pub fn delete_unattended(
 
 /// Recycle-only deletion for "Clean up duplicates…":
 /// - runs under the launch lock, checks `also` and validates `plan(file, id)`;
-/// - runs [`Bin::check_recycle_only`] on the transcript and optional sibling folder;
+/// - runs [`Bin::check_transcript_recycle`] on the transcript;
 /// - runs `verify_before_move` after the bin check and again after the backup;
-/// - copies the transcript (and sibling folder, if present) to a Switch-owned backup folder under
+/// - copies the transcript to a Switch-owned backup folder under
 ///   `<appdata>/claude-switch/duplicates-backup/<timestamp>/` before any move;
-/// - verifies the transcript after all folder work, then on Windows renames it by the same
-///   handle into same-volume private staging before recycling it;
-/// - runs `verify_folder` immediately before moving any sibling folder;
-/// - removes the backup after every planned item is confirmed in the Recycle Bin.
+/// - verifies the transcript after all folder work, then on Windows renames it in its project
+///   by the same handle before recycling it;
+/// - leaves any sibling folder in place and removes the backup after a confirmed recycle.
 pub fn delete_to_bin(
     roots: &Roots,
     config: &Config,
@@ -472,18 +489,13 @@ pub fn delete_to_bin(
     file: &Path,
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
-    verify: (
-        impl FnMut(&Plan, Option<&Path>) -> Result<(), String>,
-        impl FnMut(&Path) -> Result<(), String>,
-        impl FnMut(&std::fs::File) -> Result<(), String>,
-    ),
+    verify: (impl FnMut(&Plan, Option<&Path>) -> Result<(), String>, impl FnMut(&std::fs::File) -> Result<(), String>),
 ) -> Result<DuplicateOutcome, Refusal> {
-    let (mut verify_before_move, mut verify_folder, mut verify_transcript) = verify;
+    let (mut verify_before_move, mut verify_transcript) = verify;
     crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
         let plan = plan(file, id)?;
-        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
-        bin.check_recycle_only(&items).map_err(|e| {
+        bin.check_transcript_recycle(&plan.transcript).map_err(|e| {
             Refusal::Io(format!("It was kept: {e}, so it cannot be moved to the Recycle Bin. Nothing was deleted."))
         })?;
         verify_before_move(&plan, None).map_err(Refusal::Invalid)?;
@@ -494,25 +506,8 @@ pub fn delete_to_bin(
             return Err(Refusal::Invalid(format!("{why} A backup is kept at {}.", backup.display())));
         }
         bin.recycle_transcript(&plan.transcript, &backup, &mut verify_transcript)?;
-        let folder_error = if let Some(folder) = &plan.folder {
-            let mut check_error = None;
-            let moved = bin.recycle_only_checked(folder, &mut || {
-                verify_folder(folder).map_err(|why| {
-                    check_error =
-                        Some(format!("It was left in place because {why}. A backup is kept at {}.", backup.display()));
-                    io::Error::other(why)
-                })
-            });
-            check_error.or_else(|| recycle_confirmed(moved, folder, &backup).err())
-        } else {
-            None
-        };
-        let backup_error = if folder_error.is_none() {
-            remove_backup(&backup).map(|why| format!("its backup could not be removed. {why}"))
-        } else {
-            None
-        };
-        Ok(DuplicateOutcome { plan, folder_error, backup_error })
+        let backup_error = remove_backup(&backup).map(|why| format!("its backup could not be removed. {why}"));
+        Ok(DuplicateOutcome { plan, backup_error })
     })
 }
 
@@ -520,11 +515,10 @@ fn transcript_kept(reason: &str, backup: &Path) -> Refusal {
     Refusal::Invalid(format!("{reason} A backup is kept at {}.", backup.display()))
 }
 
-/// Duplicate cleanup confirmed the transcript move. Its folder and backup can need attention.
+/// Duplicate cleanup confirmed the transcript move and left any sibling folder in place.
 #[derive(Debug)]
 pub struct DuplicateOutcome {
     pub plan: Plan,
-    pub folder_error: Option<String>,
     pub backup_error: Option<String>,
 }
 
@@ -596,7 +590,7 @@ fn remove_backup(backup: &Path) -> Option<String> {
     }
 }
 
-/// Copies the transcript and its optional sibling folder into a fresh directory under
+/// Copies the transcript into a fresh directory under
 /// `<appdata>/claude-switch/duplicates-backup/<timestamp>-<pid>-<seq>/`.
 fn create_backup(roots: &Roots, plan: &Plan) -> io::Result<PathBuf> {
     let app_dir = roots.config_file().parent().ok_or_else(|| io::Error::other("no app data folder"))?.to_path_buf();
@@ -641,23 +635,11 @@ fn create_backup(roots: &Roots, plan: &Plan) -> io::Result<PathBuf> {
         }
     }
     let dir = dir.ok_or_else(|| io::Error::other("could not allocate a unique backup directory"))?;
-    let mut copy_all = || -> io::Result<()> {
+    let mut copy = || -> io::Result<()> {
         let name = plan.transcript.file_name().ok_or_else(|| io::Error::other("missing transcript filename"))?;
-        let saved = dir.join(name);
-        copy_plain_file(&plan.transcript, &saved, &mut budget)?;
-        #[cfg(windows)]
-        {
-            // A refused recycle can leave both the original staged file and the safety copy.
-            budget.charge(0)?;
-            budget.charge(std::fs::symlink_metadata(&saved)?.len())?;
-        }
-        if let Some(folder) = &plan.folder {
-            let fname = folder.file_name().ok_or_else(|| io::Error::other("missing folder name"))?;
-            copy_plain_dir(folder, &dir.join(fname), &mut budget)?;
-        }
-        Ok(())
+        copy_plain_file(&plan.transcript, &dir.join(name), &mut budget)
     };
-    if let Err(e) = copy_all() {
+    if let Err(e) = copy() {
         return Err(match remove_backup(&dir) {
             Some(leftover) => io::Error::other(format!("{e}. {leftover}")),
             None => with_root(e),
@@ -694,32 +676,6 @@ fn copy_plain_file(src: &Path, dst: &Path, budget: &mut BackupBudget) -> io::Res
         || before != crate::sessions::Stamp::of_file(&input)
     {
         return Err(io::Error::other("file changed while backing up"));
-    }
-    Ok(())
-}
-
-fn copy_plain_dir(src: &Path, dst: &Path, budget: &mut BackupBudget) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(src)?;
-    if !meta.is_dir() || is_reparse(&meta) {
-        return Err(io::Error::other("source folder is not an ordinary directory"));
-    }
-    budget.charge(0)?;
-    std::fs::create_dir(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if is_reparse(&meta) {
-            return Err(io::Error::other("source folder contains a link or reparse point"));
-        }
-        let target = dst.join(entry.file_name());
-        if meta.is_dir() {
-            copy_plain_dir(&path, &target, budget)?;
-        } else if meta.is_file() {
-            copy_plain_file(&path, &target, budget)?;
-        } else {
-            return Err(io::Error::other("source folder contains a special file"));
-        }
     }
     Ok(())
 }

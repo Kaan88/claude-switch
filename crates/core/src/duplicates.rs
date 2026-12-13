@@ -26,8 +26,7 @@
 //!
 //! At Delete time, after the Recycle Bin preflight check and right before recycling, [`still_holds`]
 //! re-reads the candidate's full content digest, the holder's scanned prefix digest, the 15-minute
-//! quiet window, and the sibling folder match. Any sibling folder is snapshotted before the
-//! transcript moves and re-checked with [`verify_folder_snapshot`] right before its own move.
+//! quiet window, and the sibling folder match. The sibling folder stays in place.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -238,41 +237,27 @@ struct Record {
     links: [Option<Box<str>>; RECORD_LINKS.len()],
 }
 
-/// Compares recorded project paths without probing drives, network shares, or symlinks.
+/// Compares recorded paths without filesystem access or case folding.
 fn project_folder(cwd: &str) -> Option<Arc<str>> {
+    #[cfg(windows)]
+    let normalized = cwd.replace('/', "\\");
+    #[cfg(windows)]
+    let cwd = if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(normalized.strip_prefix(r"\\?\").unwrap_or(&normalized))
+    };
+    #[cfg(windows)]
+    let cwd: &str = &cwd;
     let path = Path::new(cwd);
     if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
         return None;
     }
     #[cfg(windows)]
-    {
-        // Components normalize separators and interior dots. Keep prefixes, including verbatim
-        // paths, distinct. Windows' ordinal case comparison is applied by same_project.
-        let normalized: PathBuf = path.components().collect();
-        normalized.to_str().map(|s| Arc::from(s.replace('/', "\\")))
-    }
+    let trimmed = cwd.trim_end_matches('\\');
     #[cfg(not(windows))]
-    Some(Arc::from(cwd))
-}
-
-fn same_project(a: Option<&str>, b: Option<&str>) -> bool {
-    if a == b {
-        return true;
-    }
-    let (Some(a), Some(b)) = (a, b) else { return false };
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Globalization::CompareStringOrdinal;
-        let a: Vec<u16> = a.encode_utf16().collect();
-        let b: Vec<u16> = b.encode_utf16().collect();
-        // SAFETY: both UTF-16 buffers are live and their explicit lengths fit in i32
-        // (any record is bounded by MAX_TRANSCRIPT).
-        unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    let trimmed = cwd.trim_end_matches('/');
+    Some(Arc::from(if trimmed.is_empty() { "/" } else { trimmed }))
 }
 
 fn record_id<'a>(v: &'a Value, field: &str) -> Option<Option<&'a str>> {
@@ -563,11 +548,7 @@ fn hash_value(v: &Value, h: &mut Context) {
 /// Matches in file order and translates each edge through its already matched target. Duplicate
 /// UUIDs and edges to records we cannot map (such as dangling or forward links) leave the copy kept.
 fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
-    if part.project.is_none()
-        || !same_project(part.project.as_deref(), whole.project.as_deref())
-        || part.repeated_uuid
-        || whole.repeated_uuid
-    {
+    if part.project.is_none() || part.project != whole.project || part.repeated_uuid || whole.repeated_uuid {
         return false;
     }
     let mut mapping: HashMap<&str, &str> = HashMap::new();
@@ -575,7 +556,7 @@ fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
     for (index, want) in part.turns.iter().enumerate() {
         let matches = |have: &Record| {
             want.digest == have.digest
-                && same_project(want.cwd.as_deref(), have.cwd.as_deref())
+                && want.cwd == have.cwd
                 && want.uuid.is_some() == have.uuid.is_some()
                 && want.links.iter().zip(&have.links).all(|(from, to)| match (from.as_deref(), to.as_deref()) {
                     (None, None) => true,
@@ -745,137 +726,6 @@ fn sibling_folder(transcript: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(transcript.parent()?.join(stem))
-}
-
-/// Content and filesystem-identity snapshot of a sibling `<id>/` folder taken before the
-/// transcript moves, so [`verify_folder_snapshot`] can prove nothing in or about the folder
-/// changed before the folder itself moves.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderSnapshot {
-    canonical: PathBuf,
-    identity: (u64, u64),
-    digest: [u8; 32],
-}
-
-impl FolderSnapshot {
-    /// Whether another tree, such as a backup, has the same relative paths and file bytes.
-    pub fn same_contents(&self, other: &Self) -> bool {
-        self.digest == other.digest
-    }
-}
-
-/// Captures a content + identity snapshot of `folder` (refusing symlinks, special files,
-/// unreadable entries, or files over [`MAX_TRANSCRIPT`]).
-pub fn snapshot_folder(folder: &Path) -> Option<FolderSnapshot> {
-    let meta = std::fs::symlink_metadata(folder).ok()?;
-    if is_reparse(&meta) || !meta.is_dir() {
-        return None;
-    }
-    let canonical = std::fs::canonicalize(folder).ok()?;
-    let identity = dir_identity(folder)?;
-    let mut entries = Vec::new();
-    collect_folder_entries(folder, folder, &mut entries)?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut h = Context::new(&SHA256);
-    h.update(&(entries.len() as u64).to_le_bytes());
-    for (rel, is_dir, size, file_hash) in entries {
-        let name = rel.as_os_str().as_encoded_bytes();
-        h.update(&[u8::from(is_dir)]);
-        h.update(&(name.len() as u64).to_le_bytes());
-        h.update(name);
-        h.update(&size.to_le_bytes());
-        h.update(&file_hash);
-    }
-    Some(FolderSnapshot { canonical, identity, digest: finish_sha256(h) })
-}
-
-/// Re-verifies `folder` right before moving it: its canonical path, directory identity and full
-/// file contents must still match `expected`, and every file inside it must still exist
-/// byte-identical in `found.holder_key.file`'s sibling folder.
-pub fn verify_folder_snapshot(folder: &Path, expected: &FolderSnapshot, found: &Found) -> Result<(), String> {
-    let covered = folder_covered_by_holder(folder, &found.holder_key.file);
-    let now = snapshot_folder(folder)
-        .ok_or_else(|| "its contents or identity could not be verified before moving".to_owned())?;
-    if now != *expected {
-        return Err("its contents or identity changed while the transcript was moving".to_owned());
-    }
-    if !covered {
-        return Err("its contents no longer match the holder's folder".to_owned());
-    }
-    Ok(())
-}
-
-fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt as _;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
-        };
-        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_BACKUP_SEMANTICS` opens a directory for
-        // metadata queries with access mask 0 and full sharing, then closes it immediately.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: `handle` is valid and `info` is writable.
-        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) } != 0;
-        // SAFETY: closes the handle opened above.
-        unsafe { CloseHandle(handle) };
-        if !ok {
-            return None;
-        }
-        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
-        (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::symlink_metadata(dir).ok()?;
-        Some((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = dir;
-        None
-    }
-}
-
-fn collect_folder_entries(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool, u64, [u8; 32])>) -> Option<()> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries {
-        let entry = entry.ok()?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if is_reparse(&meta) {
-            return None;
-        }
-        let rel = path.strip_prefix(root).ok()?.to_path_buf();
-        if meta.is_dir() {
-            out.push((rel, true, 0, [0; 32]));
-            collect_folder_entries(root, &path, out)?;
-        } else if meta.is_file() {
-            let (digest, _) = file_digest(&path, MAX_TRANSCRIPT)?;
-            out.push((rel, false, digest.bytes, digest.sha256));
-        } else {
-            return None;
-        }
-    }
-    Some(())
 }
 
 /// True iff `candidate`'s sibling folder `<id>/` either does not exist, contains no files, or

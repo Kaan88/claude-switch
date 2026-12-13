@@ -95,16 +95,14 @@ enum DeleteOutcome {
         id: String,
         key: RowKey,
         title: String,
-        folder_error: Option<(PathBuf, String)>,
+        folder: Option<PathBuf>,
         backup_error: Option<String>,
-        linked_folder: Option<PathBuf>,
     },
     Kept {
         title: String,
         why: String,
     },
-    /// The item disappeared without confirmation that it entered the Recycle Bin; its backup copy
-    /// was preserved and is named in `why`.
+    /// The move was unconfirmed. The notice names the recovery file or backup.
     Unconfirmed {
         title: String,
         why: String,
@@ -443,6 +441,7 @@ impl AppState {
         let mut needs_refresh = false;
         let mut problems = Vec::new();
         let mut removed_ids = Vec::new();
+        let mut left_folders = Vec::new();
         for outcome in report.outcomes {
             match outcome {
                 DeleteOutcome::Kept { title, why } => {
@@ -452,17 +451,14 @@ impl AppState {
                     needs_refresh = true;
                     problems.push(format!("\u{201c}{title}\u{201d}: {why}"));
                 }
-                DeleteOutcome::Moved { id, key, title, folder_error, backup_error, linked_folder } => {
+                DeleteOutcome::Moved { id, key, title, folder, backup_error } => {
                     done += 1;
                     let mut item_problems = Vec::new();
-                    if let Some((folder, err)) = folder_error {
-                        item_problems.push(format!("its folder {} needs attention. {err}", folder.display()));
+                    if let Some(folder) = folder {
+                        left_folders.push(format!("“{title}” — its folder {} was left in place.", folder.display()));
                     }
                     if let Some(err) = backup_error {
                         item_problems.push(err);
-                    }
-                    if let Some(link) = linked_folder {
-                        item_problems.push(format!("{} is a link and was left in place.", link.display()));
                     }
                     // Drop only the exact (account, path) that was moved.
                     let config = &self.config;
@@ -490,11 +486,14 @@ impl AppState {
         } else if needs_refresh {
             self.refresh(now);
         }
-        if problems.is_empty() {
-            self.toast(format!("Moved {done} session(s) to the Recycle Bin"), now);
+        let lead = format!("Moved {done} session(s) to the Recycle Bin");
+        if problems.is_empty() && left_folders.is_empty() {
+            self.toast(lead, now);
+        } else if problems.is_empty() {
+            self.note(&lead, left_folders.join("\n"));
         } else {
-            let lead = format!("{done} session(s) moved to the Recycle Bin.");
-            self.warn("Not every duplicate was deleted", format!("{lead}\n\n{}", problems.join("\n")));
+            problems.extend(left_folders);
+            self.warn("Duplicate cleanup needs attention", format!("{lead}.\n\n{}", problems.join("\n")));
         }
     }
 
@@ -572,8 +571,7 @@ fn block_text(block: &str) -> String {
 
 /// Runs off the window's thread: refuses report-only rows and any item that is a holder of another
 /// item in the batch, re-checks cross-account uniqueness and saved pins, checks the Recycle Bin,
-/// re-reads both content digests and snapshots the sibling folder before creating a safety backup
-/// and moving, and re-checks the sibling folder right before its own move via `delete_to_bin`.
+/// checks both transcript digests and sibling folder coverage before recycling the transcript.
 fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: Vec<DeleteItem>) -> DeleteReport {
     let mut held_keys: HashSet<RowKey> = HashSet::new();
     let mut held_paths: HashSet<PathBuf> = HashSet::new();
@@ -612,8 +610,7 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             }
             Ok(())
         };
-        let folder_snap: std::cell::RefCell<Option<duplicates::FolderSnapshot>> = std::cell::RefCell::new(None);
-        // Runs after bin preflight and again after backing up, before the transcript moves.
+        // Recheck coverage before copying and again before the final handle-based transcript check.
         let verify_before_move = |plan: &claude_switch_core::delete::Plan, backup: Option<&Path>| {
             if let Some(backup) = backup {
                 let file = backup.join(plan.transcript.file_name().unwrap_or_default());
@@ -622,22 +619,6 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
                 {
                     return Err("the backup transcript could not be verified. Scan again.".into());
                 }
-                if let Some(folder) = &plan.folder {
-                    let saved = duplicates::snapshot_folder(&backup.join(folder.file_name().unwrap_or_default()));
-                    let expected = folder_snap.borrow();
-                    if !saved.as_ref().zip(expected.as_ref()).is_some_and(|(a, b)| a.same_contents(b)) {
-                        return Err("the backup folder could not be verified. Scan again.".into());
-                    }
-                }
-            }
-            if let Some(folder) = &plan.folder {
-                let snap = duplicates::snapshot_folder(folder)
-                    .ok_or_else(|| "its own folder could not be verified before moving. Scan again.".to_owned())?;
-                let mut expected = folder_snap.borrow_mut();
-                if expected.as_ref().is_some_and(|before| *before != snap) {
-                    return Err("its own folder changed while backing up. Scan again.".into());
-                }
-                *expected = Some(snap);
             }
             duplicates::verify_coverage(&item.found).map_err(|k| k.text().to_owned())?;
             if std::fs::canonicalize(&item.found.key.file).ok().as_deref() != Some(&plan.transcript) {
@@ -649,14 +630,6 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             }
             Ok(())
         };
-        // Runs right before moving the sibling folder, after the transcript moved.
-        let verify_folder = |folder: &Path| {
-            let borrowed = folder_snap.borrow();
-            let Some(expected) = borrowed.as_ref() else {
-                return Err("its own folder was not snapshotted before the transcript moved".into());
-            };
-            duplicates::verify_folder_snapshot(folder, expected, &item.found)
-        };
         match claude_switch_core::delete::delete_to_bin(
             &roots,
             &config,
@@ -664,21 +637,18 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             &item.key.file,
             recycle.as_ref(),
             also,
-            (verify_before_move, verify_folder, |file| {
+            (verify_before_move, |file| {
                 duplicates::verify_candidate_handle(&item.found, file, crate::list::now_ms())
                     .map_err(|k| k.text().to_owned())
             }),
         ) {
             Ok(outcome) => {
-                let folder_error =
-                    outcome.folder_error.map(|err| (outcome.plan.folder.unwrap_or_else(|| item.key.file.clone()), err));
                 outcomes.push(DeleteOutcome::Moved {
                     id: item.id,
                     key: item.key,
                     title: item.title,
-                    folder_error,
+                    folder: outcome.plan.folder.or(outcome.plan.linked_folder),
                     backup_error: outcome.backup_error,
-                    linked_folder: outcome.plan.linked_folder,
                 });
             }
             Err(Refusal::RecycleUnconfirmed(why)) => {
