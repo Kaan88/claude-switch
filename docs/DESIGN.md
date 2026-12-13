@@ -3435,7 +3435,8 @@ The owner may run a Claude Code of their own instead of only passed versions: a 
 days (2.1.337 to 2.1.339) on a check that failed for reasons of its own. With the start-up update
 off (`updates.claudeCode` false; help: "Your installed version; an unchecked one is warned about,
 never blocked."), nothing is installed and nothing waits: the tabs, Reopen and New session go at
-once. Switch runs whatever `claude` is installed (never a downgrade: it installs nothing at all).
+once. Switch runs the installed system `claude` by default. If Switch's own copy is selected,
+the private launch rules below apply.
 The same lookup still runs, on a job in the background and only reading (`lookup::Ask::install`
 false: a remembered list is not asked again for an install, and no running Claude Code is looked
 for), so the installed version, the passed versions, the tabs' tips and Settings stay known; a
@@ -3454,6 +3455,63 @@ Rejected: a choice of two ("Passed versions only" or "Keep the installed version
 the switch: the owner kept the switch, as it says the same. Rejected: a pinned version to hold (Switch would have to install or protect it; keeping what is
 installed and switching Claude Code's own updater off, below, does the same without Switch
 changing the program).
+
+### Switch's own checked copy (`cc_update/own.rs`; the owner's idea of 2026-12-09)
+
+Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" (`updates.ownCopy`) is
+**off by default**. When selected, new Claude tabs require the checked copy in
+`<settings folder>/claude-code` (`%APPDATA%\claude-switch\claude-code` on Windows).
+The startup update can create this copy even when Claude Code is absent from the system.
+
+- **Native installer findings.** `claude install --help` accepts a target (stable, latest, or
+  a version) and `--force`. It exposes no destination or shell-integration option.
+  [Anthropic's installation guide](https://code.claude.com/docs/en/troubleshoot-install#verify-your-path)
+  gives the launcher paths as `~/.local/bin/claude` on macOS/Linux and
+  `%USERPROFILE%\.local\bin\claude.exe` on Windows. It says the installer reports when PATH
+  needs updating and leaves those changes to the user. The official
+  [PowerShell bootstrap](https://claude.ai/install.ps1) downloads to
+  `%USERPROFILE%\.claude\downloads` and the [shell bootstrap](https://claude.ai/install.sh)
+  uses `$HOME/.claude/downloads`. Both verify the bootstrap binary against a release manifest
+  and call its `install` command for launcher and shell integration. The help and documentation
+  give no supported way to redirect that command's installer writes or guarantee profile and
+  registry isolation with `HOME`, `USERPROFILE` or XDG overrides. No install was run to test
+  those overrides.
+- **Download and activation.** Switch fetches the exact passed version over HTTPS from
+  `downloads.claude.ai/claude-code-releases`, using the platform asset and SHA-256 in Anthropic's
+  versioned `manifest.json`. Before reading checksums, Switch verifies the detached
+  `manifest.json.sig` with ring. Anthropic distributes an armored OpenPGP v4 binary-document
+  signature using RSA-4096 and SHA-512. Switch pins the public key bytes from
+  [Anthropic's key file](https://downloads.claude.ai/keys/claude-code.asc) against fingerprint
+  `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE` from the
+  [signature verification guide](https://code.claude.com/docs/en/setup#verify-the-manifest-signature).
+  Malformed hashed subpackets, unsupported critical types and an issuer fingerprint that
+  differs from the pin stop verification. A missing, unsupported or invalid signature stops
+  the download. Switch streams the asset into a staging folder under
+  `claude-code/versions`, checks its size and SHA-256, then requires the staged program to exit
+  successfully and report the expected version to `--version`. The probe uses the release folder
+  for its home, config and temporary files and turns off self-updates. The OS and architecture must have a recognized Windows,
+  macOS or Linux asset.
+- **Publication.** After verifying the staged binary, Switch checks again that the version counts
+  and atomically renames the new `active.json` over the old one. This file names the active release
+  and the previous good release. Failure or cancellation before publication discards staging.
+  Publication requires the same active record that the job started with, so overlapping jobs
+  cannot replace a newer selection. The job fixes the mode, target and update address before
+  lookup. Changes to the Claude Code update settings cancel the pending update, even if changed
+  back while that lookup runs. The system launcher restore checks the same settings before
+  making its trial copy and again before linking it into place. Startup cleanup takes the
+  install lock and retries removal of orphaned releases while retaining the active release,
+  previous release and releases in use. Cleanup runs outside the compatibility lookup's
+  deadline. The installer holds the lock from staging through publication.
+- **Launching.** Terminal and JSON tabs, reopened tabs, handovers and other Claude Code calls
+  resolve the same private release. A missing or broken copy or an unsupported platform stops
+  the launch with a reason. A missing or broken copy also gets reinstall instructions. Only a
+  release selected by `active.json` counts, so the old private installer layout requires a fresh
+  startup install. With startup updates off, the existing checked copy remains selected. Switch
+  resolves the binary and its environment when a deferred JSON tab starts. Version probes
+  run on workers, with results cached by the executable's path, modification time and size.
+  Terminal restore keeps its pending row and resumes the batch when its probe finishes.
+  Switch starts this copy with `DISABLE_AUTOUPDATER=1`, including headless requests, and leaves the system installation, shell profiles
+  and persistent PATH alone.
 
 ### The version each tab runs, and Claude Code's own updater
 

@@ -182,12 +182,8 @@ pub fn prepare(
     text: &str,
     saved: &Path,
 ) -> Result<NewHandover, String> {
-    let program = compact_runner::native_program("claude").ok_or(if cfg!(windows) {
-        "A native claude.exe on PATH is required to pass a multiline prompt safely."
-    } else {
-        "Claude Code's native `claude` on PATH is required to pass a multiline prompt safely."
-    });
-    prepare_with(roots, config, session, (from, name), account, (text, saved), program)
+    let program = crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?;
+    prepare_with(roots, config, session, (from, name), account, (text, saved), Ok(program))
 }
 
 /// [`prepare`] with the `claude` program found (or not) by the caller.
@@ -294,7 +290,7 @@ impl AppState {
         } else {
             self.undo_handover_tab(&request, &old, earlier.as_deref());
         }
-        result.map(drop).map_err(|_| "Could not start Claude Code in a terminal tab.".into())
+        result.map(drop).map_err(|e| format!("Could not start Claude Code in a terminal tab ({e})."))
     }
 
     /// The new tab did not start: only what `open_handover_tab` added is taken back, each mark by
