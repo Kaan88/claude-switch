@@ -6,6 +6,12 @@ use crate::util::testing::{TempDir, config_with, put};
 
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
 
+const GLOBAL_CONFIG: &str = "SWITCH_HOUSEKEEPING_TEST_GLOBAL_CONFIG";
+
+pub(super) fn git_global_config() -> std::ffi::OsString {
+    std::env::var_os(GLOBAL_CONFIG).unwrap_or_else(|| if cfg!(windows) { "NUL" } else { "/dev/null" }.into())
+}
+
 /// Git in `dir`, as a fixture's author, with no system or user configuration.
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -25,14 +31,18 @@ fn run(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository `repo` on `main` with one commit, ignoring `target/`.
-fn repo(root: &Path) -> PathBuf {
+fn repo(root: &Path) -> Option<PathBuf> {
+    if let Err(error) = git(root, &["--version"]) {
+        assert!(error.to_string().contains("Git inventory not checked"), "{error}");
+        return None;
+    }
     let main = root.join("repo");
     std::fs::create_dir_all(&main).unwrap();
     run(&main, &["init", "-q", "-b", "main"]);
     put(&main.join(".gitignore"), "target/\n");
     run(&main, &["add", "."]);
     run(&main, &["commit", "-q", "-m", "first"]);
-    canonical(&main).unwrap()
+    canonical(&main)
 }
 
 fn cargo_output(dir: &Path) {
@@ -77,7 +87,7 @@ fn worktrees_are_listed_with_the_work_in_them() {
     let t = TempDir::new("hk-worktrees");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     let wt = |name: &str| {
         let path = t.0.join(name);
         run(&main, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
@@ -121,7 +131,7 @@ fn clean_and_missing_checkouts_are_listed_with_their_commit_state() {
     let t = TempDir::new("hk-remove-wt");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     for name in ["clean", "dirty", "gone"] {
         run(&main, &["worktree", "add", "-q", t.0.join(name).to_str().unwrap(), "-b", name]);
     }
@@ -147,7 +157,7 @@ fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
     let t = TempDir::new("hk-loose");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     // Claude Code's own place for worktrees, and one beside the repository; both unregistered.
     let claude = main.join(".claude").join("worktrees").join("old");
     run(&main, &["worktree", "add", "-q", claude.to_str().unwrap(), "-b", "old"]);
@@ -344,7 +354,7 @@ fn worktree_reports_untracked_and_ignored_files() {
     let t = TempDir::new("hk-ignored");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     put(&main.join(".gitignore"), "target/\n.env\n*.db\n");
     run(&main, &["add", ".gitignore"]);
     run(&main, &["commit", "-q", "-m", "ignore env"]);
@@ -438,7 +448,7 @@ fn repository_with_sessions_only_in_linked_worktrees_is_found() {
     let t = TempDir::new("hk-linked-only");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     let wt1 = t.0.join("wt1");
     let wt2 = t.0.join("wt2");
     run(&main, &["worktree", "add", "-q", wt1.to_str().unwrap(), "-b", "wt1"]);
@@ -492,7 +502,7 @@ fn inventory_does_not_run_clean_filters_or_fsmonitor() {
     let t = TempDir::new("hk-filters");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     let work = t.0.join("work");
     run(&main, &["worktree", "add", "-qb", "filter-check", work.to_str().unwrap()]);
     put(&work.join(".gitattributes"), "*.txt filter=audit\n");
@@ -553,11 +563,67 @@ fn inventory_does_not_run_clean_filters_or_fsmonitor() {
 }
 
 #[test]
+fn inventory_ignores_inherited_git_config_and_trace_targets() {
+    const CHECKOUT: &str = "SWITCH_HOUSEKEEPING_TEST_REPO";
+    if let Some(main) = std::env::var_os(CHECKOUT) {
+        let main = PathBuf::from(main);
+        let root = main.parent().unwrap();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let config = config_with(&roots, &[]);
+        let before = snapshot_files(root);
+        let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+        let work = by_name(&found, "work");
+        assert_eq!(work.error.as_deref(), Some("work state not checked (filters or fsmonitor configured)"));
+        assert!(work.history_error.is_none());
+        assert_eq!(snapshot_files(root), before);
+        return;
+    }
+
+    let t = TempDir::new("hk-git-env");
+    let Some(main) = repo(&t.0) else { return };
+    let root = main.parent().unwrap();
+    let work = root.join("work");
+    run(&main, &["worktree", "add", "-qb", "work", work.to_str().unwrap()]);
+    let empty = root.join("empty-config");
+    put(&empty, "");
+    let global = root.join("global-config");
+    let global_trace = root.join("global-trace.json");
+    let env_trace = root.join("env-trace.json");
+    run(&main, &["config", "filter.audit.clean", "cat"]);
+    run(&main, &["config", "--file", global.to_str().unwrap(), "trace2.eventTarget", global_trace.to_str().unwrap()]);
+    for trace_env in [false, true] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "housekeeping::tests::inventory_ignores_inherited_git_config_and_trace_targets"])
+            .env(CHECKOUT, &main)
+            .env(GLOBAL_CONFIG, &global)
+            .env("GIT_CONFIG", &empty)
+            .env_remove("GIT_TRACE2_EVENT");
+        if trace_env {
+            child.env("GIT_TRACE2_EVENT", &env_trace).env("GIT_TRACE", &env_trace);
+        }
+        let out = child.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(!global_trace.exists() && !env_trace.exists());
+    }
+    // The same configured global target is active for a plain Git command.
+    let out = Command::new("git")
+        .arg("--version")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env_remove("GIT_TRACE2_EVENT")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(global_trace.is_file());
+}
+
+#[test]
 fn inventory_keeps_split_indexes_untouched_for_live_and_missing_checkouts() {
     let t = TempDir::new("hk-split-index");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let main = repo(&t.0);
+    let Some(main) = repo(&t.0) else { return };
     let live = t.0.join("live");
     let gone = t.0.join("gone");
     for path in [&live, &gone] {

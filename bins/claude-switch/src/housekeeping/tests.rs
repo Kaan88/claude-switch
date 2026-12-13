@@ -6,6 +6,12 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+#[test]
+fn powershell_paths_escape_straight_and_typographic_apostrophes() {
+    assert_eq!(powershell_path(r"D:\O’Brien\repo"), r"'D:\O’’Brien\repo'");
+    assert_eq!(powershell_path("a'b‘c’d‚e‛f"), "'a''b‘‘c’’d‚‚e‛‛f'");
+}
+
 fn open(st: &mut AppState) -> Box<Housekeeping> {
     st.ask_housekeeping();
     let Some(Dialog::Housekeeping(d)) = st.dialog.take() else { panic!("no housekeeping page") };

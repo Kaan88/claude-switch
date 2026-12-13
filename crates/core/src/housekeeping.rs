@@ -443,16 +443,26 @@ fn own_marker(tree: &Path) -> Option<Marker> {
 /// message; `NotFound` when there is no git.
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_")) {
+            command.env_remove(key);
+        }
+    }
     command
         .arg("-C")
         .arg(dir)
+        .args(["--no-lazy-fetch", "-c", "core.fsmonitor=false", "-c", "credential.helper="])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Trace2 initializes before Git processes its command-line configuration.
+        .env("GIT_TRACE2", "0")
+        .env("GIT_TRACE2_PERF", "0")
+        .env("GIT_TRACE2_EVENT", "0")
         .stdin(std::process::Stdio::null());
     // Fixtures supply their own Git settings, including local filters exercised by the tests.
     #[cfg(test)]
-    command.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
+    command.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", tests::git_global_config());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -462,7 +472,7 @@ fn git_command(dir: &Path) -> Command {
 }
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
-    git_output(git_command(dir).args(["-c", "core.fsmonitor=false"]).args(args))
+    git_output(git_command(dir).args(args))
 }
 
 fn git_output(command: &mut Command) -> io::Result<String> {
@@ -470,7 +480,11 @@ fn git_output(command: &mut Command) -> io::Result<String> {
     if out.status.success() && out.stderr.is_empty() {
         String::from_utf8(out.stdout).map_err(io::Error::other)
     } else {
-        let said = String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("").to_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("unknown option: --no-lazy-fetch") {
+            return Err(io::Error::other("Git inventory not checked (this Git does not support --no-lazy-fetch)"));
+        }
+        let said = stderr.trim().lines().last().unwrap_or("").to_owned();
         Err(io::Error::other(if said.is_empty() { format!("git ended with {}", out.status) } else { said }))
     }
 }
@@ -605,17 +619,27 @@ fn read_missing_state(w: &mut Worktree) -> io::Result<()> {
 /// Validate the effective configuration and all locations where a split-index file can live.
 /// These plumbing queries do not load the index.
 fn check_index(dir: &Path, checkout: &[&str]) -> io::Result<()> {
-    let keys =
-        git_output(git_command(dir).args(checkout).args(["config", "--includes", "--null", "--name-only", "--list"]))?;
-    if keys.split_terminator('\0').any(|key| {
-        key == "core.fsmonitor"
-            || (key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")))
-    }) {
-        return Err(io::Error::other("work state not checked (filters or fsmonitor configured)"));
-    }
+    let keys = git_output(git_command(dir).args(checkout).args([
+        "config",
+        "--includes",
+        "--null",
+        "--show-scope",
+        "--name-only",
+        "--list",
+    ]))?;
     let skip_split_index = || io::Error::other("work state not checked (split index)");
-    if keys.split_terminator('\0').any(|key| key == "core.splitindex") {
-        return Err(skip_split_index());
+    let mut keys = keys.split_terminator('\0');
+    while let Some(scope) = keys.next() {
+        let key = keys.next().ok_or_else(|| io::Error::other("could not verify Git configuration"))?;
+        // The only command-scope fsmonitor key is our own protective override.
+        if (key == "core.fsmonitor" && scope != "command")
+            || (key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")))
+        {
+            return Err(io::Error::other("work state not checked (filters or fsmonitor configured)"));
+        }
+        if key == "core.splitindex" {
+            return Err(skip_split_index());
+        }
     }
     let args = ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "index"];
     let output = git_output(git_command(dir).args(checkout).args(args))?;
@@ -703,7 +727,7 @@ fn read_commit_state(w: &mut Worktree) -> io::Result<()> {
 fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
     let base = format!("refs/heads/{base}");
     let mut command = git_command(repo);
-    command.args(["-c", "core.fsmonitor=false", "merge-base", "--is-ancestor", head, &base]);
+    command.args(["merge-base", "--is-ancestor", head, &base]);
     command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     match command.status()?.code() {
         Some(0) => Ok(true),

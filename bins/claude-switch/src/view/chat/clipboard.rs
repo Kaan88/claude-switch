@@ -17,6 +17,8 @@ pub(super) mod worker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use unix::picture;
 #[cfg(windows)]
+pub(crate) use windows::try_copy_text;
+#[cfg(windows)]
 pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
 
 pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";

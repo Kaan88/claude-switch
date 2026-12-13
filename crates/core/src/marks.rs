@@ -138,6 +138,10 @@ fn describe(path: &[String]) -> String {
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
     crate::util::regular_target(path)?;
+    read_bytes(path)
+}
+
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
     match crate::read_bounded(path, crate::APP_FILE_LIMIT) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -172,8 +176,19 @@ impl Marks {
 
     pub fn load(roots: &Roots) -> Result<Self, Refusal> {
         let path = path(roots);
-        let Some(bytes) = read(&path)? else { return Ok(Self::default()) };
-        let data = decode(&path, &bytes)?;
+        Self::from_bytes(&path, read(&path)?)
+    }
+
+    /// Read the saved marks even when their file has been made read-only.
+    pub fn load_for_inventory(roots: &Roots) -> Result<Self, Refusal> {
+        let path = path(roots);
+        let Some(_) = crate::util::regular_file(&path)? else { return Ok(Self::default()) };
+        Self::from_bytes(&path, read_bytes(&path)?)
+    }
+
+    fn from_bytes(path: &Path, bytes: Option<Vec<u8>>) -> Result<Self, Refusal> {
+        let Some(bytes) = bytes else { return Ok(Self::default()) };
+        let data = decode(path, &bytes)?;
         Ok(Self { base: data.clone(), data, original: Some(bytes) })
     }
 
@@ -702,6 +717,22 @@ mod tests {
         let roots = t.roots();
         put(&path(&roots), r#"{"sessions":{"s":{"hidden":"yes"}}}"#);
         assert!(!Marks::load(&roots).unwrap().unchanged(&roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_can_read_a_read_only_marks_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let t = TempDir::new("marks-read-only");
+        let roots = t.roots();
+        let file = path(&roots);
+        put(&file, r#"{"sessions":{"s":{"name":"Saved name"}}}"#);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let inventory = Marks::load_for_inventory(&roots).unwrap();
+        assert_eq!(inventory.name("s"), Some("Saved name"));
+        assert!(Marks::load(&roots).is_err());
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o444);
     }
     #[test]
     fn the_usage_limits_record_is_kept_per_session_and_cleared_without_leaving_an_empty_entry() {

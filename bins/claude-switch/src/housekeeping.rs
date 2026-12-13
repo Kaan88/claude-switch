@@ -69,6 +69,7 @@ pub struct Housekeeping {
     lines: Vec<Line>,
     scroll: usize,
     rows_in_view: usize,
+    copy_error: Option<&'static str>,
 }
 
 fn name(path: &std::path::Path) -> String {
@@ -119,6 +120,7 @@ impl AppState {
         d.looking = true;
         d.lines.clear();
         d.scroll = 0;
+        d.copy_error = None;
         let update = match &self.source {
             Source::Real(roots) => {
                 let roots = roots.clone();
@@ -148,7 +150,7 @@ impl AppState {
                 let places = Places { home: Some(roots.home.clone()), ..places };
                 self.housekeeping_run(generation, move || {
                     let mut found = hk::scan(&places, &roots, &config, &known);
-                    let listed = match Marks::load(&roots) {
+                    let listed = match Marks::load_for_inventory(&roots) {
                         Ok(listed) => listed,
                         Err(e) => {
                             found.problems.push(format!("Could not read marks.json: {e}"));
@@ -219,7 +221,7 @@ impl AppState {
 
 impl Housekeeping {
     fn new() -> Self {
-        Self { looking: true, generation: 0, lines: Vec::new(), scroll: 0, rows_in_view: 8 }
+        Self { looking: true, generation: 0, lines: Vec::new(), scroll: 0, rows_in_view: 8, copy_error: None }
     }
 
     fn apply(&mut self, update: Update) {
@@ -254,12 +256,28 @@ fn section(lines: &mut Vec<Line>, title: &str, items: Vec<Item>, none: &str, ext
 
 fn shell_path(path: &std::path::Path) -> String {
     let path = path.to_string_lossy();
-    if cfg!(windows) {
-        format!("'{}'", path.replace('\'', "''"))
-    } else {
-        format!("'{}'", path.replace('\'', "'\"'\"'"))
-    }
+    if cfg!(windows) { powershell_path(&path) } else { format!("'{}'", path.replace('\'', "'\"'\"'")) }
 }
+
+fn powershell_path(path: &str) -> String {
+    let mut quoted = String::from("'");
+    for ch in path.chars() {
+        if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(not(windows))]
+fn try_copy_text(text: &str) -> Result<(), &'static str> {
+    if mdshared_ui::platform::set_clipboard_text(text) { Ok(()) } else { Err("Could not copy text to the clipboard.") }
+}
+
+#[cfg(windows)]
+use crate::view::chat::try_copy_text;
 
 fn worktree_item(w: &Worktree) -> Item {
     let branch = w.branch.as_deref().map_or_else(|| "detached".to_owned(), |b| format!("branch {b}"));
@@ -449,9 +467,14 @@ impl Housekeeping {
         d.title(p, card, "Housekeeping");
         let x = card.x + DIALOG_PAD;
         let width = card.w - 2.0 * DIALOG_PAD;
-        let status =
-            if self.looking { "Looking at worktrees, notes, marks and build output…" } else { "Read-only inventory" };
-        p.text(Face::Ui, 12.0, x, card.y + 62.0, status, pal.muted, width);
+        let (status, color) = if let Some(error) = self.copy_error {
+            (error, pal.danger)
+        } else if self.looking {
+            ("Looking at worktrees, notes, marks and build output…", pal.muted)
+        } else {
+            ("Read-only inventory", pal.muted)
+        };
+        p.text(Face::Ui, 12.0, x, card.y + 62.0, status, color, width);
         let list = Rect::new(x, card.y + 80.0, width, rows as f32 * ROW_H);
         p.frame(list, 5.0, pal.field, pal.line);
         let clip = p.clip(list);
@@ -525,7 +548,7 @@ impl Housekeeping {
                         What::Info => None,
                     };
                     if let Some(text) = text {
-                        mdshared_ui::platform::set_clipboard_text(text);
+                        self.copy_error = try_copy_text(text).err();
                     }
                 }
             }
