@@ -4093,6 +4093,9 @@ What it lists, in sections:
   whether its folder is gone (git still lists it). Its size includes everything in it (its `target`
   too). **All worktrees are list-only**, including clean checkouts and registrations whose folder
   is gone. The page shows work, lock and activity status, and offers a copyable manual Git command.
+  When effective Git configuration contains a clean or process filter or fsmonitor, the page reports
+  that the work state was not checked and skips content status. Status on other checkouts
+  skips submodule working-directory checks, and inventory runs with optional Git locks disabled.
   For missing checkouts the page reads the per-worktree index when available and shows a
   `git worktree prune` dry run, since that index can still hold staged work.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
@@ -4106,7 +4109,8 @@ What it lists, in sections:
   a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
   link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
   attempting delivery.
-- **Session marks**: `marks.json` entries whose session has no transcript in any account and is
+- **Session marks**: saved `marks.json` entries whose session has no transcript in an account or
+  known Import sessions source and is
   not in the list, and whose recorded transcript path is gone from disk ("67 of 258 entries"). An
   entry that records no transcript, or that waits for a handover's new session, is not listed; if
   any account's `projects` folder cannot be read, none are listed or removed.
@@ -4125,12 +4129,11 @@ The verified stale marks group has the only checkbox. **Remove…** shows the se
 **Remove** saves off the window's thread. **Back** is the default on Enter. Each scan carries a
 generation number so reopening the page drops stale results.
 
-The marks writer holds its lock while merging current marks and checking sessions again. It
-reloads the saved account list, includes retained account folders and linked projects, and checks
-for running sessions. An incomplete check, including a dangling retained-accounts root, keeps
-the selection. It deletes only exact verified keys whose entries still match the displayed
-selection and whose recorded transcript paths are absent. The result counts individual entries
-removed.
+The Housekeeping worker checks transcripts and running sessions, including retained accounts,
+linked projects and saved Import sessions sources. An incomplete check keeps the selection.
+The shared writer locks and reads the current marks document, checks for changes to the scanned
+inputs and recorded transcript paths, and removes only exact entries that still match the
+selection. Pending window edits stay in memory. The result counts entries removed from disk.
 **Look again** reads everything afresh.
 
 ## Background notices and notification area

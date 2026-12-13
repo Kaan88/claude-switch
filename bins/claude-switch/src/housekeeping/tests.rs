@@ -173,11 +173,17 @@ fn what_is_ticked_is_removed_and_work_stays() {
     let note = claude_switch_core::compact::save(&roots, gone, "the note").unwrap();
     st.marks.rename(gone, &root.join("projects").join(format!("{gone}.jsonl")), "Deleted long ago");
     let other = "99999999-0000-4000-8000-000000000010";
-    st.marks.rename(other, &root.join("projects").join(format!("{other}.jsonl")), "Also gone");
+    let other_file = root.join("projects").join(format!("{other}.jsonl"));
+    put(&other_file, "{}");
+    st.marks.rename(other, &other_file, "Saved name");
+    st.marks.save(&roots).unwrap();
+    st.marks.rename(other, &other_file, "Pending name");
+    let unsaved = "99999999-0000-4000-8000-000000000011";
+    st.marks.rename(unsaved, &root.join("unsaved.jsonl"), "In memory only");
 
     let mut d = open(&mut st);
     let all = texts(&d.lines).join("\n");
-    assert!(all.contains("2 of 2 entries"), "{all}");
+    assert!(all.contains("1 of 2 entries"), "{all}");
     let removable: Vec<usize> = (0..d.lines.len()).filter(|&at| d.removable(at)).collect();
     assert_eq!(removable.len(), 1, "only marks:\n{all}");
     for tree in ["done", "busy-work", "was", "missing"] {
@@ -196,8 +202,8 @@ fn what_is_ticked_is_removed_and_work_stays() {
     d.click(&mut st, OK);
     assert!(d.click(&mut st, OK), "Remove");
     assert_eq!(d.phase, Phase::Done, "{:?}", d.result);
-    assert_eq!(d.result, Ok(2));
-    assert_eq!(removed_text(&d.result), "2 marks entries removed.");
+    assert_eq!(d.result, Ok(1));
+    assert_eq!(removed_text(&d.result), "1 marks entry removed.");
     assert!(root.join("done/README").is_file());
     assert!(root.join("was/.git").is_file());
     assert!(main.join(".git/worktrees/missing/index").is_file());
@@ -207,7 +213,13 @@ fn what_is_ticked_is_removed_and_work_stays() {
         "uncommitted work inside a Cargo-tagged target"
     );
     assert_eq!(std::fs::read_to_string(note).unwrap(), "the note");
-    assert_eq!(st.marks.session_count(), 0);
+    assert_eq!(st.marks.session_count(), 2);
+    assert_eq!(st.marks.name(other), Some("Pending name"));
+    assert_eq!(st.marks.name(unsaved), Some("In memory only"));
+    let saved = Marks::load(&roots).unwrap();
+    assert_eq!(saved.session_count(), 1);
+    assert_eq!(saved.name(other), Some("Saved name"));
+    assert_eq!(saved.name(unsaved), None);
     assert!(root.join("busy-work").join("draft.txt").is_file(), "work stays");
     assert!(main.join("README").is_file());
 }
@@ -227,10 +239,22 @@ fn reopening_drops_stale_scan_generation() {
     // Reopen increments generation to 2.
     st.housekeeping_gen = 2;
     d.generation = 2;
-    let stale = Update::Found { generation: 1, found: Box::new(demo()), marks: Vec::new(), marks_total: 0 };
+    let stale = Update::Found {
+        generation: 1,
+        found: Box::new(demo()),
+        marks: Vec::new(),
+        marks_total: 0,
+        listed: Box::default(),
+    };
     assert!(d.apply(stale).is_none());
     assert_eq!(d.phase, Phase::Looking, "stale scan must be dropped");
-    let fresh = Update::Found { generation: 2, found: Box::new(demo()), marks: Vec::new(), marks_total: 0 };
+    let fresh = Update::Found {
+        generation: 2,
+        found: Box::new(demo()),
+        marks: Vec::new(),
+        marks_total: 0,
+        listed: Box::default(),
+    };
     assert!(d.apply(fresh).is_none());
     assert_eq!(d.phase, Phase::List, "matching generation applies");
 }
@@ -273,6 +297,8 @@ fn remove_rechecks_running_sessions_and_transcripts_before_acting() {
         st.marks.rename(id, &root.join("projects").join(format!("{id}.jsonl")), "Stale for now");
     }
 
+    st.marks.save(&roots).unwrap();
+
     let mut d = open(&mut st);
     let row = line_of(&d, "2 of 2 entries");
     d.click(&mut st, ROW + row as u32);
@@ -304,6 +330,7 @@ fn dangling_retained_accounts_root_keeps_the_marks_selection() {
     for id in ["77777777-0000-4000-8000-000000000007", "88888888-0000-4000-8000-000000000008"] {
         st.marks.rename(id, &root.join("projects").join(format!("{id}.jsonl")), "Keep");
     }
+    st.marks.save(&roots).unwrap();
     let mut page = open(&mut st);
     let row = line_of(&page, "2 of 2 entries");
     assert!(page.removable(row));
@@ -329,4 +356,40 @@ fn dangling_retained_accounts_root_keeps_the_marks_selection() {
     assert_eq!(page.phase, Phase::Done);
     assert!(page.result.as_ref().unwrap_err().contains("retained accounts"));
     assert_eq!(st.marks.session_count(), 2);
+}
+
+#[test]
+fn newly_saved_import_source_protects_moved_transcripts_and_unavailable_sources_stop_cleanup() {
+    let root = Scratch::created("cs-hk-import-source");
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    let moved = "77777777-0000-4000-8000-000000000007";
+    let gone = "88888888-0000-4000-8000-000000000008";
+    for id in [moved, gone] {
+        st.marks.rename(id, &root.join(format!("{id}.jsonl")), "Candidate");
+    }
+    st.marks.save(&roots).unwrap();
+    let mut page = open(&mut st);
+    page.toggle(line_of(&page, "2 of 2 entries"));
+    page.click(&mut st, OK);
+
+    let imported = root.join("imported");
+    let projects = imported.join("projects");
+    put(&projects.join("copied").join(format!("{moved}.jsonl")), "{}");
+    let mut config = st.config.clone();
+    config.import_folder = projects.to_string_lossy().into_owned();
+    claude_switch_core::config::save(&roots, &config).unwrap();
+    page.click(&mut st, OK);
+    assert_eq!(page.result, Ok(1));
+    assert_eq!(Marks::load(&roots).unwrap().name(moved), Some("Candidate"));
+
+    // The settings are saved by another window after the listing, whose source is unavailable.
+    let mut page = open(&mut st);
+    page.toggle(line_of(&page, "1 of 1 entries"));
+    page.click(&mut st, OK);
+    config.import_folder = root.join("offline").to_string_lossy().into_owned();
+    claude_switch_core::config::save(&roots, &config).unwrap();
+    page.click(&mut st, OK);
+    assert!(page.result.unwrap_err().contains("import source"));
+    assert_eq!(Marks::load(&roots).unwrap().name(moved), Some("Candidate"));
 }

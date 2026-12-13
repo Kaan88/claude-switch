@@ -253,10 +253,9 @@ fn marks_of_sessions_whose_transcripts_are_gone_are_listed_and_forgotten() {
     assert_eq!(marks.stale(&present), vec!["b-gone".to_string()]);
     assert_eq!(marks.session_count(), 5);
     put(&t.0.join("gone.jsonl"), "{}");
-    assert_eq!(marks.forget_stale(&["b-gone".into()], &present), 0, "its transcript came back");
+    assert!(marks.stale(&present).is_empty(), "its transcript came back");
     std::fs::remove_file(t.0.join("gone.jsonl")).unwrap();
-    assert_eq!(marks.forget_stale(&["b-gone".into(), "a-here".into()], &present), 1);
-    assert_eq!(marks.session_count(), 4);
+    assert_eq!(marks.stale(&present), vec!["b-gone"]);
     assert!(marks.folder_hidden("folder"), "folders are not touched");
 }
 
@@ -271,10 +270,12 @@ fn locked_marks_cleanup_removes_only_the_verified_spelling() {
         "abc": { "file": t.0.join("missing.jsonl"), "name": "Remove" }
     }});
     put(&roots.config_file().with_file_name("marks.json"), &data.to_string());
-    let mut marks = crate::marks::Marks::load(&roots).unwrap();
-    let listed = marks.clone();
+    let listed = crate::marks::Marks::load(&roots).unwrap();
     assert_eq!(listed.stale(&|_| false), vec!["abc"]);
-    assert_eq!(marks.save_forgetting_stale(&roots, &listed, &["abc".into()], || Ok(HashSet::new())).unwrap(), 1);
+    let removed =
+        crate::marks::Marks::save_forgetting_stale(&roots, &listed, &["abc".into()], &HashSet::new(), || Ok(()))
+            .unwrap();
+    assert_eq!(removed, ["abc"]);
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(roots.config_file().with_file_name("marks.json")).unwrap()).unwrap();
     assert_eq!(saved["sessions"]["ABC"]["name"], "Keep");
@@ -464,4 +465,73 @@ fn unreadable_account_projects_is_treated_as_error_not_empty() {
     assert!(!found.transcripts_complete);
     assert_eq!(found.notes.len(), 1, "read-only notes are independent of transcript discovery");
     assert!(!found.problems.is_empty());
+}
+
+#[test]
+fn rejects_marks_cleanup_when_import_projects_change_after_discovery() {
+    let t = TempDir::new("hk-import-presence");
+    let roots = t.roots();
+    let mut config = config_with(&roots, &[]);
+    let import = t.0.join("import");
+    let project = import.join("projects/copied");
+    std::fs::create_dir_all(&project).unwrap();
+    config.import_folder = import.to_string_lossy().into_owned();
+    let mut inputs = PresenceInputs::default();
+    assert!(inputs.transcript_ids(&roots, &config, &[]).unwrap().is_empty());
+    assert_eq!(inputs.verify(), Ok(()));
+    put(&project.join("moved.jsonl"), "{}");
+    assert!(inputs.verify().is_err());
+    assert!(transcript_ids(&roots, &config).unwrap().contains("moved"));
+    config.import_folder = t.0.join("unavailable").to_string_lossy().into_owned();
+    assert!(transcript_ids(&roots, &config).is_err());
+}
+
+#[test]
+fn inventory_does_not_run_clean_filters_or_fsmonitor() {
+    let t = TempDir::new("hk-filters");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let main = repo(&t.0);
+    let work = t.0.join("work");
+    run(&main, &["worktree", "add", "-qb", "filter-check", work.to_str().unwrap()]);
+    put(&work.join(".gitattributes"), "*.txt filter=audit\n");
+    put(&work.join("tracked.txt"), "first");
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-qm", "tracked fixture"]);
+    // A same-length edit makes Git read content instead of deciding from the size alone.
+    let edited = work.join("tracked.txt");
+    put(&edited, "other");
+    std::fs::File::options()
+        .write(true)
+        .open(edited)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000)),
+        )
+        .unwrap();
+
+    let clean = "printf invoked > filter-ran; cat";
+    run(&main, &["config", "filter.audit.clean", clean]);
+    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+    assert_eq!(by_name(&found, "work").error.as_deref(), Some("work state not checked (filters configured)"));
+    assert!(!work.join("filter-ran").exists());
+    // Control: the same checkout, edits and config do invoke the filter with ordinary status.
+    run(&work, &["status", "--porcelain"]);
+    assert!(work.join("filter-ran").is_file());
+    std::fs::remove_file(work.join("filter-ran")).unwrap();
+
+    run(&main, &["config", "--unset", "filter.audit.clean"]);
+    run(&main, &["config", "filter.audit.process", "printf invoked > filter-ran"]);
+    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+    assert_eq!(by_name(&found, "work").error.as_deref(), Some("work state not checked (filters configured)"));
+    assert!(!work.join("filter-ran").exists());
+
+    run(&main, &["config", "--unset", "filter.audit.process"]);
+    run(&main, &["config", "core.fsmonitor", "true"]);
+    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+    assert_eq!(by_name(&found, "work").error.as_deref(), Some("work state not checked (filters configured)"));
+    run(&main, &["config", "--unset", "core.fsmonitor"]);
+    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+    assert_eq!(by_name(&found, "work").changes, 1);
+    assert!(!work.join("filter-ran").exists());
 }

@@ -30,8 +30,8 @@ const COPY_ROW: u32 = 1 << 30;
 
 /// What a background job sends the window.
 pub enum Update {
-    Found { generation: u64, found: Box<Found>, marks: Vec<String>, marks_total: usize },
-    Removed { generation: u64, result: Result<usize, String>, marks_saved: Option<Box<(Marks, Marks)>> },
+    Found { generation: u64, found: Box<Found>, marks: Vec<String>, marks_total: usize, listed: Box<Marks> },
+    Removed { generation: u64, result: Result<usize, String>, removed: Option<Box<(Marks, Vec<String>)>> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,14 +137,11 @@ impl AppState {
         let generation = self.housekeeping_gen;
         d.generation = generation;
         d.phase = Phase::Looking;
-        let marks_snapshot = self.marks.clone();
-        d.marks_when_listed = marks_snapshot.clone();
-        let marks_total = marks_snapshot.session_count();
         let update = match &self.source {
             Source::Real(roots) => {
                 let roots = roots.clone();
                 let config = self.config.clone();
-                let known: HashSet<String> = self.by_id.keys().cloned().collect();
+                let known = self.housekeeping_known_ids();
                 let places = Places {
                     folders: self
                         .sessions
@@ -168,18 +165,35 @@ impl AppState {
                 #[cfg(test)]
                 let places = Places { home: Some(roots.home.clone()), ..places };
                 self.housekeeping_run(generation, Phase::Looking, move || {
-                    let found = hk::scan(&places, &roots, &config, &known);
+                    let mut found = hk::scan(&places, &roots, &config, &known);
+                    let listed = match Marks::load(&roots) {
+                        Ok(listed) => listed,
+                        Err(e) => {
+                            found.problems.push(format!("Could not read marks.json: {e}"));
+                            Marks::default()
+                        }
+                    };
                     let marks = if found.transcripts_complete {
-                        marks_snapshot.stale(&|id| found.present.contains(id))
+                        listed.stale(&|id| found.present.contains(id))
                     } else {
                         Vec::new()
                     };
-                    Update::Found { generation, found: Box::new(found), marks, marks_total }
+                    Update::Found {
+                        generation,
+                        found: Box::new(found),
+                        marks,
+                        marks_total: listed.session_count(),
+                        listed: Box::new(listed),
+                    }
                 })
             }
-            Source::Demo => {
-                Some(Update::Found { generation, found: Box::new(demo()), marks: vec!["demo".into()], marks_total: 1 })
-            }
+            Source::Demo => Some(Update::Found {
+                generation,
+                found: Box::new(demo()),
+                marks: vec!["demo".into()],
+                marks_total: 1,
+                listed: Box::default(),
+            }),
         };
         if let Some(update) = update {
             d.apply(update);
@@ -206,12 +220,13 @@ impl AppState {
                         }),
                         marks: Vec::new(),
                         marks_total: 0,
+                        listed: Box::default(),
                     };
                 }
                 Update::Removed {
                     generation,
                     result: Err("the marks removal stopped unexpectedly".into()),
-                    marks_saved: None,
+                    removed: None,
                 }
             });
             if let Ok(proxy) = proxy.lock() {
@@ -223,11 +238,11 @@ impl AppState {
 
     /// A background job's answer, for the open page (or a notice when it is closed).
     pub fn housekeeping_update(&mut self, mut update: Update) {
-        if let Update::Removed { marks_saved, .. } = &mut update
-            && let Some(saved) = marks_saved.take()
+        if let Update::Removed { removed, .. } = &mut update
+            && let Some(saved) = removed.take()
         {
-            let (sent, saved) = *saved;
-            self.marks.adopt(&sent, saved);
+            let (listed, ids) = *saved;
+            self.marks.adopt_housekeeping_removals(&listed, &ids);
         }
         if let Some(Dialog::Housekeeping(mut d)) = self.dialog.take_if(|d| matches!(d, Dialog::Housekeeping(_))) {
             let left = d.apply(update);
@@ -262,44 +277,54 @@ impl AppState {
         }
         let Some(roots) = self.source.roots().cloned() else { return };
         let config = self.config.clone();
-        let known: HashSet<String> = self
-            .by_id
-            .keys()
-            .chain(self.tabs.list.iter().flat_map(|tab| tab.session.iter().chain(&tab.resume_id)))
-            .map(|id| id.to_ascii_lowercase())
-            .collect();
+        let known = self.housekeeping_known_ids();
         let generation = d.generation;
-        let sent_marks = self.marks.clone();
-        let stale_marks = d.marks.clone();
+        let stale_marks: Vec<_> =
+            d.marks.iter().filter(|id| !self.marks.has_pending_session_edit(id)).cloned().collect();
         let marks_when_listed = d.marks_when_listed.clone();
         let job = move || {
-            let mut saving = sent_marks.clone();
+            let (present, inputs) = match fresh_present(&roots, &config, &known) {
+                Ok(discovery) => discovery,
+                Err(why) => return Update::Removed { generation, result: Err(why), removed: None },
+            };
             let ticket = crate::save_queue::submit(
                 || {},
                 move || {
-                    let result = saving.save_forgetting_stale(&roots, &marks_when_listed, &stale_marks, || {
-                        fresh_present(&roots, &config, &known)
-                    });
-                    result.map(|count| (count, saving))
+                    let result =
+                        Marks::save_forgetting_stale(&roots, &marks_when_listed, &stale_marks, &present, || {
+                            inputs.verify()
+                        });
+                    result.map(|ids| (marks_when_listed, ids))
                 },
             );
-            let (result, marks_saved) = match ticket.wait() {
-                Some(Ok((0, _))) => (Err("The listed marks changed or their sessions are present.".into()), None),
-                Some(Ok((count, saved))) => (Ok(count), Some(Box::new((sent_marks, saved)))),
+            let (result, removed) = match ticket.wait() {
+                Some(Ok((_, ids))) if ids.is_empty() => {
+                    (Err("The listed marks changed or their sessions are present.".into()), None)
+                }
+                Some(Ok((listed, ids))) => (Ok(ids.len()), Some(Box::new((listed, ids)))),
                 Some(Err(e)) => (Err(e.to_string()), None),
                 None => (Err("The marks writer stopped unexpectedly.".into()), None),
             };
-            Update::Removed { generation, result, marks_saved }
+            Update::Removed { generation, result, removed }
         };
         if let Some(mut update) = self.housekeeping_run(generation, Phase::Removing, job) {
-            if let Update::Removed { marks_saved, .. } = &mut update
-                && let Some(saved) = marks_saved.take()
+            if let Update::Removed { removed, .. } = &mut update
+                && let Some(saved) = removed.take()
             {
-                let (sent, saved) = *saved;
-                self.marks.adopt(&sent, saved);
+                let (listed, ids) = *saved;
+                self.marks.adopt_housekeeping_removals(&listed, &ids);
             }
             d.apply(update);
         }
+    }
+    fn housekeeping_known_ids(&self) -> HashSet<String> {
+        self.by_id
+            .keys()
+            .map(String::as_str)
+            .chain(self.tabs.list.iter().flat_map(|tab| tab.session.iter().chain(&tab.resume_id)).map(String::as_str))
+            .chain(self.compact.imports.iter().map(|job| job.session.id.as_str()))
+            .map(str::to_ascii_lowercase)
+            .collect()
     }
 }
 
@@ -313,21 +338,25 @@ fn fresh_present(
     roots: &claude_switch_core::Roots,
     config: &claude_switch_core::Config,
     known: &HashSet<String>,
-) -> Result<HashSet<String>, String> {
+) -> Result<(HashSet<String>, hk::PresenceInputs), String> {
+    let mut inputs = hk::PresenceInputs::default();
+    inputs.watch(&roots.config_file()).map_err(|e| e.to_string())?;
     let (mut current, damaged) = claude_switch_core::config::load_checked(roots);
     if damaged {
         return Err("could not verify the current account settings".into());
     }
     current.accounts.extend(config.accounts.iter().cloned());
-    let mut present =
-        hk::transcript_ids(roots, &current).map_err(|e| format!("could not read all accounts' transcripts: {e}"))?;
+    let mut present = inputs
+        .transcript_ids(roots, &current, std::slice::from_ref(&config.import_folder))
+        .map_err(|e| format!("could not verify transcripts: {e}"))?;
+    inputs.watch_sessions(roots, &current).map_err(|e| format!("could not check running sessions: {e}"))?;
     let (running, gap) = claude_switch_core::running::scan_explained(roots, &current);
     if let Some(why) = gap {
         return Err(format!("could not check running sessions: {why}"));
     }
     present.extend(running.into_iter().map(|r| r.session_id.to_ascii_lowercase()));
     present.extend(known.iter().cloned());
-    Ok(present)
+    Ok((present, inputs))
 }
 
 impl Housekeeping {
@@ -351,9 +380,10 @@ impl Housekeeping {
     /// gives it back.
     fn apply(&mut self, update: Update) -> Option<Update> {
         match update {
-            Update::Found { generation, found, marks, marks_total }
+            Update::Found { generation, found, marks, marks_total, listed }
                 if self.phase == Phase::Looking && generation == self.generation =>
             {
+                self.marks_when_listed = *listed;
                 self.show(*found, marks, marks_total);
                 None
             }

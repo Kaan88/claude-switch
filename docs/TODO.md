@@ -173,8 +173,10 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   launch); and cargo build output with drive free space. Git worktrees, missing registrations,
   former worktree folders, Cargo build output and saved handover notes are list-only. Build and
   note rows offer the exact path for manual review. The page removes only exact verified marks
-  entries under the writer lock, after checking transcripts, retained accounts, linked projects
-  and running sessions. A dangling retained-accounts root keeps the selection.
+  entries from the saved document under the writer lock. The Housekeeping worker checks transcripts,
+  retained accounts, linked projects, saved import sources and running sessions before the write.
+  An unavailable source keeps the selection. Worktree status is skipped when Git configures
+  clean/process filters or fsmonitor.
   Build folders are configurable:
   a new setting, Settings › Sessions › Build folders (`buildFolders`, `D:\cargo-build; E:\cargo-target` as the
   example), names folders that hold cargo targets, and the page also finds each project's own `target`, a

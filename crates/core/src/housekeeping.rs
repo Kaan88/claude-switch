@@ -266,9 +266,90 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     found
 }
 
-/// The ids of every transcript in every account's `projects` folder, in lower case.
-/// Returns an error if any account's `projects` folder (or a project subfolder) exists but cannot be read.
+/// The ids of transcripts in account and saved import projects, in lower case.
 pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<String>> {
+    scan_transcript_ids(roots, config, &[], |_| Ok(()))
+}
+
+/// Tracks the inputs read by cleanup, so the writer can reject an out-of-date scan without
+/// repeating discovery on the shared queue.
+#[derive(Default)]
+pub struct PresenceInputs(BTreeMap<PathBuf, Option<(std::time::SystemTime, u64)>>);
+
+fn input_stamp(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl PresenceInputs {
+    pub fn watch(&mut self, path: &Path) -> io::Result<()> {
+        if !self.0.contains_key(path) {
+            self.0.insert(path.to_owned(), input_stamp(path)?);
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        for (path, before) in &self.0 {
+            if !input_stamp(path).is_ok_and(|now| &now == before) {
+                return Err(format!("{} changed during discovery. Look again before removing marks.", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Watch session record filenames and updates before checking the running process list.
+    pub fn watch_sessions(&mut self, roots: &Roots, config: &Config) -> io::Result<()> {
+        let mut complete = true;
+        let dirs = crate::running::cli_dirs(roots, config, &mut complete);
+        if !complete {
+            return Err(io::Error::other("could not read the retained accounts"));
+        }
+        let mut seen = HashSet::new();
+        for (cli, _) in dirs {
+            let sessions = cli.join("sessions");
+            self.watch(&sessions)?;
+            let Ok(sessions) = std::fs::canonicalize(sessions) else { continue };
+            if seen.insert(sessions.clone()) {
+                self.watch(&sessions)?;
+                for record in std::fs::read_dir(sessions)? {
+                    let path = record?.path();
+                    if path.extension().is_some_and(|ext| ext == "json") {
+                        self.watch(&path)?;
+                        if std::fs::symlink_metadata(&path).is_ok_and(|meta| is_link(&meta)) {
+                            self.watch(&std::fs::canonicalize(&path)?)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn transcript_ids(
+        &mut self,
+        roots: &Roots,
+        config: &Config,
+        additional_imports: &[String],
+    ) -> io::Result<HashSet<String>> {
+        let accounts = roots.accounts_dir();
+        self.watch(&accounts)?;
+        if let Ok(canonical) = std::fs::canonicalize(&accounts) {
+            self.watch(&canonical)?;
+        }
+        scan_transcript_ids(roots, config, additional_imports, |path| self.watch(path))
+    }
+}
+
+fn scan_transcript_ids(
+    roots: &Roots,
+    config: &Config,
+    additional_imports: &[String],
+    mut watch: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<HashSet<String>> {
     let mut ids = HashSet::new();
     let mut seen_roots = HashSet::new();
     let mut seen_projects = HashSet::new();
@@ -277,10 +358,21 @@ pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<Stri
     if !complete {
         return Err(io::Error::other("could not read the retained accounts"));
     }
-    for (cli, _) in dirs {
-        let projects = cli.join("projects");
+    let mut projects_dirs: Vec<_> = dirs.into_iter().map(|(cli, _)| (cli.join("projects"), false)).collect();
+    for import in std::iter::once(&config.import_folder).chain(additional_imports).filter(|p| !p.trim().is_empty()) {
+        let picked = Path::new(import);
+        if !picked.is_absolute() {
+            return Err(io::Error::other(format!("import source is not absolute: {}", picked.display())));
+        }
+        watch(picked)?;
+        let cli = crate::import::claude_dir(picked)
+            .ok_or_else(|| io::Error::other(format!("could not read import source {}", picked.display())))?;
+        projects_dirs.push((cli.join("projects"), true));
+    }
+    for (projects, required) in projects_dirs {
         // A broken link on the way to projects is an error, not absence.
         for ancestor in projects.ancestors() {
+            watch(ancestor)?;
             match std::fs::symlink_metadata(ancestor) {
                 Ok(_) if !std::fs::metadata(ancestor)?.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
                 Ok(_) => break,
@@ -291,7 +383,8 @@ pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<Stri
         let canonical = match std::fs::canonicalize(&projects) {
             Ok(path) => path,
             Err(e)
-                if e.kind() == io::ErrorKind::NotFound
+                if !required
+                    && e.kind() == io::ErrorKind::NotFound
                     && std::fs::symlink_metadata(&projects).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
             {
                 continue;
@@ -301,12 +394,14 @@ pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<Stri
         if !seen_roots.insert(canonical.clone()) {
             continue;
         }
+        watch(&canonical)?;
         for folder in std::fs::read_dir(canonical)? {
             let folder = folder?;
             let meta = std::fs::symlink_metadata(folder.path())?;
             if !meta.is_dir() && !is_link(&meta) {
                 continue;
             }
+            watch(&folder.path())?;
             let project = std::fs::canonicalize(folder.path())?;
             if !std::fs::metadata(&project)?.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
@@ -314,9 +409,12 @@ pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<Stri
             if !seen_projects.insert(project.clone()) {
                 continue;
             }
+            watch(&project)?;
             for file in std::fs::read_dir(project)? {
-                let name = file?.file_name();
-                if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) {
+                let path = file?.path();
+                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                    && let Some(id) = path.file_stem().and_then(|name| name.to_str())
+                {
                     ids.insert(id.to_ascii_lowercase());
                 }
             }
@@ -424,15 +522,31 @@ fn own_marker(tree: &Path) -> Option<Marker> {
 
 /// Git in `dir`, never asking anything and taking no optional locks. Its output, or its error
 /// message; `NotFound` when there is no git.
-fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
+fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
-    command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
+    command
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(std::process::Stdio::null());
+    // Fixtures supply their own Git settings, including local filters exercised by the tests.
+    #[cfg(test)]
+    command.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
+    git_output(git_command(dir).args(["-c", "core.fsmonitor=false"]).args(args))
+}
+
+fn git_output(command: &mut Command) -> io::Result<String> {
     let out = command.output()?;
     if out.status.success() && out.stderr.is_empty() {
         String::from_utf8(out.stdout).map_err(io::Error::other)
@@ -545,8 +659,23 @@ fn read_missing_state(w: &mut Worktree) -> io::Result<()> {
     check_path(&record.join("index"))?;
     let gitdir = record.to_str().ok_or(io::ErrorKind::InvalidData)?;
     let workdir = w.repo.to_str().ok_or(io::ErrorKind::InvalidData)?;
-    let staged =
-        git(&w.repo, &["--git-dir", gitdir, "--work-tree", workdir, "diff", "--cached", "--name-only", "-z", &w.head])?;
+    let staged = git(
+        &w.repo,
+        &[
+            "--git-dir",
+            gitdir,
+            "--work-tree",
+            workdir,
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--name-only",
+            "-z",
+            &w.head,
+        ],
+    )?;
     w.changes = staged.split_terminator('\0').count();
     Ok(())
 }
@@ -557,22 +686,22 @@ fn read_state(w: &mut Worktree) -> io::Result<()> {
     if key(&crate::grouping::project(&w.path).root) != key(&w.repo) {
         return Err(io::Error::other("the folder no longer belongs to the listed repository"));
     }
+    // Read effective config, including includes and worktree-specific settings, with no overrides.
+    // An unreadable config also stops the status check.
+    let keys = git_output(git_command(&w.path).args(["config", "--includes", "--null", "--name-only", "--list"]))?;
+    if keys.split_terminator('\0').any(|key| {
+        key == "core.fsmonitor"
+            || (key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")))
+    }) {
+        return Err(io::Error::other("work state not checked (filters configured)"));
+    }
     let tracked = git(&w.path, &["ls-files", "-v", "-z"])?;
     if tracked.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
         return Err(io::Error::other("git is skipping files or has unmerged entries"));
     }
     let status = git(
         &w.path,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain",
-            "--ignored=matching",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-            "-z",
-        ],
+        &["status", "--porcelain", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=dirty", "-z"],
     )?;
     let mut entries = status.split('\0');
     let (mut changes, mut ignored) = (0usize, 0usize);
@@ -625,15 +754,9 @@ fn read_commit_state(w: &mut Worktree) -> io::Result<()> {
 
 fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
     let base = format!("refs/heads/{base}");
-    let mut command = Command::new("git");
-    command.arg("-C").arg(repo).args(["merge-base", "--is-ancestor", head, &base]);
-    command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
+    let mut command = git_command(repo);
+    command.args(["-c", "core.fsmonitor=false", "merge-base", "--is-ancestor", head, &base]);
     command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     match command.status()?.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
