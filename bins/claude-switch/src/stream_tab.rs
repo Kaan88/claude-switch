@@ -13,11 +13,12 @@
 //! (owner, Q3), because `-p` skips Claude Code's.
 
 use crate::dialogs::{Dialog, Pending};
+use crate::resume_tabs::RestorePause;
 use crate::state::AppState;
 use crate::tabs::NewTab;
 use crate::term::Term;
 use claude_switch_core::config::ChatEngine;
-use claude_switch_core::{Launch, Place};
+use claude_switch_core::{Launch, Place, Refusal};
 use claude_switch_stream::child::{Child, Link, Spawn};
 use claude_switch_stream::log::Log;
 use claude_switch_stream::session::Session;
@@ -179,8 +180,11 @@ pub struct Waiting {
     /// The question was asked (or the start failed) and nothing starts it by itself: Send asks
     /// again.
     pub asked: bool,
-    /// A private executable's version probe is running off the window thread.
-    checking: bool,
+    /// The saved session this tab must reserve at spawn time.
+    resume: Option<String>,
+    /// Verification or running-record settling is in progress on a worker.
+    pause: Option<RestorePause>,
+    settled: bool,
 }
 
 /// After a reset: the new session's transcript must name the old one in `derived-from`.
@@ -325,7 +329,7 @@ impl StreamTab {
             exit_seen: None,
             leaving: None,
             next_check: None,
-            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, checking: false })),
+            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, resume: None, pause: None, settled: false })),
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
@@ -620,6 +624,9 @@ impl AppState {
         once: bool,
     ) -> io::Result<u64> {
         let mut built = self.build_stream(l, session, account)?;
+        if restored && let Some(waiting) = built.stream.waiting.as_mut() {
+            waiting.resume = session.map(str::to_owned);
+        }
         if once {
             // A one-off JSON tab is a Chat tab whatever layout new tabs open in: the layout decides
             // the engine.
@@ -946,6 +953,9 @@ impl AppState {
         let Some(tab) = self.tabs.get(id) else { return false };
         let (Some(st), Some(account)) = (tab.stream.as_ref(), tab.account.clone()) else { return false };
         let Some(waiting) = st.waiting.as_ref() else { return false };
+        if waiting.pause.is_some() {
+            return false;
+        }
         let folder = waiting.folder.clone();
         if self.stream_needs_trust(&account, &folder) {
             if self.dialog.is_some() {
@@ -964,6 +974,19 @@ impl AppState {
             self.set_waiting_asked(id, None);
             return false;
         }
+        let suggestions = self.config.chat.prompt_suggestions;
+        let spawn = match self.prepare_stream_spawn(waiting, suggestions) {
+            Ok(spawn) => spawn,
+            Err(error) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&error) {
+                    self.pause_stream_start(id, RestorePause::Version(probe));
+                } else {
+                    self.set_waiting_asked(id, Some(START_FAILED));
+                    self.warn("Claude Code could not be started", error.to_string());
+                }
+                return false;
+            }
+        };
         if let Some(owner) = tab.expected_owner.as_deref()
             && let Err(refusal) = self.source.check_resume_owner(&self.config, &account, owner)
         {
@@ -971,8 +994,32 @@ impl AppState {
             self.error("Could not start JSON mode", refusal.to_string());
             return false;
         }
-        let suggestions = self.config.chat.prompt_suggestions;
-        let spawned = self.spawn_stream(id, suggestions);
+        let reservation = waiting
+            .resume
+            .as_deref()
+            .map(|session| self.source.reserve_now(&self.config, session, &account))
+            .transpose();
+        let reservation = match reservation {
+            Ok(reservation) => reservation.flatten(),
+            Err(refusal) => {
+                if matches!(refusal, Refusal::Unverified(_))
+                    && !waiting.settled
+                    && let Some(pause) = self.settle_restore_records()
+                {
+                    self.pause_stream_start(id, pause);
+                } else {
+                    self.set_waiting_asked(id, Some(START_FAILED));
+                    self.error("Could not start JSON mode", refusal.to_string());
+                }
+                return false;
+            }
+        };
+        let spawned = self.spawn_stream(spawn);
+        if let Some(reservation) = reservation
+            && let Err(error) = reservation.finish(spawned.is_ok())
+        {
+            self.error("Could not finish the launch record", error.to_string());
+        }
         let closed_requests = self.closed_requests();
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         match spawned {
@@ -992,12 +1039,6 @@ impl AppState {
                 self.show_closed_request(id);
                 true
             }
-            Err(e) if crate::cc_update::own::verification_pending(&e).is_some() => {
-                if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
-                    waiting.checking = true;
-                }
-                false
-            }
             Err(e) => {
                 self.set_waiting_asked(id, Some(START_FAILED));
                 self.warn("Claude Code could not be started", e.to_string());
@@ -1006,33 +1047,42 @@ impl AppState {
         }
     }
 
+    fn pause_stream_start(&mut self, id: u64, pause: RestorePause) {
+        if let Some(waiting) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
+            waiting.settled |= matches!(pause, RestorePause::Records(_));
+            waiting.pause = Some(pause);
+        }
+    }
+
     fn set_waiting_asked(&mut self, id: u64, notice: Option<&'static str>) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
             waiting.asked = true;
-            waiting.checking = false;
+            waiting.pause = None;
+            waiting.settled = false;
         }
         if let (Some(notice), Some(pane)) = (notice, tab.pane.as_mut()) {
             pane.chat.stream_notice(notice);
         }
     }
 
-    fn spawn_stream(&mut self, id: u64, suggestions: bool) -> io::Result<Arc<dyn Link + Sync>> {
-        let mut spawn = self
-            .tabs
-            .get(id)
-            .and_then(|t| t.stream.as_ref())
-            .and_then(|st| st.waiting.as_ref())
-            .map(|w| spawn_now(&w.spawn, suggestions))
-            .ok_or_else(|| io::Error::other("started already"))?;
+    fn prepare_stream_spawn(&self, waiting: &Waiting, suggestions: bool) -> io::Result<Spawn> {
+        let mut spawn = spawn_now(&waiting.spawn, suggestions);
         spawn.env = json_env(spawn.env, |name| std::env::var_os(name).is_some());
+        #[cfg(test)]
+        if self.streams.fake.is_some() {
+            return Ok(spawn);
+        }
+        resolve_spawn(spawn, self.stream_wake())
+    }
+
+    fn spawn_stream(&mut self, spawn: Spawn) -> io::Result<Arc<dyn Link + Sync>> {
         #[cfg(test)]
         if let Some(fake) = &self.streams.fake {
             let fake = fake.clone();
             self.streams.spawned = Some(spawn);
             return Ok(fake);
         }
-        let spawn = resolve_spawn(spawn, self.stream_wake())?;
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
         Ok(Arc::new(child))
     }
@@ -1064,23 +1114,23 @@ impl AppState {
         // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
         // answered no to the trust question or the start failed: then Send asks again.
         let mut redraw = self.continue_paused_restore(now);
-        let checking: Vec<_> = self
+        let ready: Vec<_> = self
             .tabs
             .list
-            .iter()
-            .filter_map(|tab| tab.stream.as_ref()?.waiting.as_ref()?.checking.then_some(tab.id))
+            .iter_mut()
+            .filter_map(|tab| {
+                let waiting = tab.stream.as_mut()?.waiting.as_mut()?;
+                match &waiting.pause {
+                    Some(pause) if pause.ready() => {
+                        waiting.pause = None;
+                        Some(tab.id)
+                    }
+                    None if Some(tab.id) == active && !waiting.asked => Some(tab.id),
+                    _ => None,
+                }
+            })
             .collect();
-        for id in checking {
-            redraw |= self.start_stream_tab(id, now);
-        }
-        if let Some(id) = active
-            && self
-                .tabs
-                .get(id)
-                .and_then(|t| t.stream.as_ref())
-                .and_then(|st| st.waiting.as_ref())
-                .is_some_and(|w| !w.asked && !w.checking)
-        {
+        for id in ready {
             redraw |= self.start_stream_tab(id, now) || self.dialog.is_some() || self.info.is_some();
         }
         let attended = self.window_focused;

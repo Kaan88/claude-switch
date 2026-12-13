@@ -1,6 +1,6 @@
 //! Last-run terminal tabs: identifiers only, never commands, names, or screen contents.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -87,9 +87,18 @@ struct Entry {
 
 type RestoreTarget = (String, String);
 
-enum RestorePause {
+pub(crate) enum RestorePause {
     Version(crate::cc_update::own::VerificationPending),
     Records(Job<()>),
+}
+
+impl RestorePause {
+    pub(crate) fn ready(&self) -> bool {
+        match self {
+            Self::Version(probe) => probe.finished(),
+            Self::Records(job) => job.take().is_some() || !job.running(),
+        }
+    }
 }
 
 /// How long an ended tab stays in the saves made while the window runs: long enough for the
@@ -176,8 +185,8 @@ pub struct Restore {
     pending: VecDeque<Entry>,
     waiting: Option<Entry>,
     pause: Option<RestorePause>,
-    /// The session and account named in a confirmation during this batch.
-    approved: HashSet<RestoreTarget>,
+    /// The expected owner approved for each session and account during this batch.
+    approved: HashMap<RestoreTarget, Option<String>>,
     /// A running-record check already got its off-thread settling pass for this target.
     settled: HashSet<RestoreTarget>,
     /// Rows that could not be reopened and held a draft (`keep_draft`): saved beside the open
@@ -611,8 +620,15 @@ impl AppState {
         account: Option<&str>,
         in_tab: bool,
     ) -> Result<Started, Refusal> {
-        let reservation =
-            note.map(|(id, account)| self.source.reserve_now(&self.config, id, account)).transpose()?.flatten();
+        // A restored JSON tab can be hidden for hours. Its waiting stream reserves the session
+        // when it actually starts.
+        let deferred =
+            in_tab && self.streams.restoring.is_some() && self.stream_wanted(launch, account, self.streams.restoring);
+        let reservation = note
+            .filter(|_| !deferred)
+            .map(|(id, account)| self.source.reserve_now(&self.config, id, account))
+            .transpose()?
+            .flatten();
         let started = if in_tab && !self.source.is_demo() {
             self.open_tab(launch, note.map(|(id, _)| id), account).map(Some)
         } else {
@@ -1075,8 +1091,17 @@ impl AppState {
             }
             match self.check_restore(&entry) {
                 Ok(session) => {
-                    if !self.restore.approved.contains(&entry.target())
-                        && let Some((title, text)) = self.resume_warning(&session, &entry.account, App::Cli)
+                    let approved_owner = self.restore.approved.get(&entry.target());
+                    if approved_owner != Some(&entry.expected_owner)
+                        && let Some((title, text)) =
+                            self.resume_warning(&session, &entry.account, App::Cli).or_else(|| {
+                                approved_owner.map(|_| {
+                                    (
+                                        format!("Open as {}?", self.account_name(&entry.account)),
+                                        "The saved owner changed since you approved this session.".into(),
+                                    )
+                                })
+                            })
                     {
                         if let Some(r) =
                             self.source.running_now(&self.config).into_iter().find(|r| r.session_id == entry.id)
@@ -1124,12 +1149,7 @@ impl AppState {
         if self.restore.pause.is_none() || self.quit || !self.nothing_over() || self.picture_overlay() {
             return false;
         }
-        let ready = match &self.restore.pause {
-            Some(RestorePause::Version(probe)) => probe.finished(),
-            Some(RestorePause::Records(job)) => job.take().is_some() || !job.running(),
-            None => false,
-        };
-        if !ready {
+        if !self.restore.pause.as_ref().is_some_and(RestorePause::ready) {
             return false;
         }
         self.restore.pause = None;
@@ -1142,7 +1162,7 @@ impl AppState {
             if proceed {
                 match self.check_restore(&entry) {
                     Ok(session) => {
-                        self.restore.approved.insert(entry.target());
+                        self.restore.approved.insert(entry.target(), entry.expected_owner.clone());
                         if let Some(pause) = self.try_restore(&entry, &session) {
                             self.pause_restore(entry, pause);
                             return;
@@ -1202,15 +1222,10 @@ impl AppState {
             }
             Err(e) => {
                 if matches!(e, Refusal::Unverified(_))
-                    && let Some(roots) = self.source.roots().cloned()
                     && self.restore.settled.insert(item.target())
+                    && let Some(pause) = self.settle_restore_records()
                 {
-                    let config = self.config.clone();
-                    if let Ok(job) = Job::start(self.wake_fn(), move |_, _| {
-                        claude_switch_core::running::settle(&roots, &config);
-                    }) {
-                        return Some(RestorePause::Records(job));
-                    }
+                    return Some(pause);
                 }
                 self.restore_failed(item, &e.to_string());
                 None
@@ -1231,6 +1246,16 @@ impl AppState {
             self.restore.active = id;
         }
         None
+    }
+
+    pub(crate) fn settle_restore_records(&self) -> Option<RestorePause> {
+        let roots = self.source.roots()?.clone();
+        let config = self.config.clone();
+        Job::start(self.wake_fn(), move |_, _| {
+            claude_switch_core::running::settle(&roots, &config);
+        })
+        .ok()
+        .map(RestorePause::Records)
     }
 
     /// What a reopened tab gets back beside its session: the draft in Chat's message box (only

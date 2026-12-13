@@ -276,6 +276,84 @@ fn startup_restore_checks_the_saved_owner_again_after_private_version_verificati
     own::follow(None, false);
 }
 
+fn restore_waiting_json_tab(app: &mut AppState) -> u64 {
+    let session = app.sessions[app.by_id[A]].clone();
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&session.cwd);
+    let saved = Entry {
+        account: "work".into(),
+        cwd: session.cwd.clone(),
+        chat: Some(true),
+        engine: Some(crate::stream_tab::SavedEngine::Json),
+        expected_owner: Some("u-work".into()),
+        ..row(A)
+    };
+    assert!(app.try_restore(&saved, &session).is_none());
+    app.tabs.active.unwrap()
+}
+
+#[test]
+fn a_hidden_json_restore_reserves_at_spawn_and_refuses_a_session_opened_elsewhere() {
+    let scratch = crate::testing::Scratch::created("cs-json-restore-reservation");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let tab = restore_waiting_json_tab(&mut app);
+    app.show_tab(crate::tabs::SESSIONS);
+    let roots = app.source.roots().unwrap().clone();
+    let history = claude_switch_core::launch::history_file(&roots);
+    assert!(!history.exists(), "creating a waiting tab must not reserve the session");
+
+    let pid = std::process::id();
+    let sessions = roots.primary_cli_dir().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let running = sessions.join(format!("{pid}.json"));
+    let record = serde_json::json!({"pid": pid, "sessionId": A, "entrypoint": "cli"});
+    std::fs::write(&running, record.to_string()).unwrap();
+    app.show_tab(tab);
+    assert!(app.drain_stream_tabs(Instant::now()));
+    assert!(app.streams.spawned.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("already open"));
+
+    std::fs::remove_file(running).unwrap();
+    assert!(app.start_stream_tab(tab, Instant::now()));
+    assert!(app.streams.spawned.is_some());
+    let records: serde_json::Value = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+    assert_eq!(records[A]["account"], "work");
+    assert!(records[A]["at"].is_u64(), "the actual start commits the reservation");
+}
+
+#[test]
+#[cfg(windows)]
+fn a_json_restore_checks_its_owner_only_when_the_version_probe_finishes() {
+    use crate::cc_update::own;
+
+    let scratch = crate::testing::Scratch::created("cs-json-restore-probe");
+    let (mut app, login) = crate::testing::owner_session(&scratch, A);
+    let own = own::Own::at(app.source.roots().unwrap());
+    let stage = own.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    std::fs::write(&program, "@echo 2.1.340 (Claude Code)\r\n").unwrap();
+    own.publish(&Default::default(), false, stage, &"2.1.340".parse().unwrap()).unwrap();
+    let finish = own::hold_version_probe_for_test(&program);
+    app.config.updates.claude_code = false;
+    app.config.updates.own_copy = true;
+    app.cc_follow_own();
+
+    let tab = restore_waiting_json_tab(&mut app);
+    assert!(!app.drain_stream_tabs(Instant::now()));
+    std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    for _ in 0..3 {
+        assert!(!app.drain_stream_tabs(Instant::now()));
+        assert!(app.info.is_none(), "a drain must not check the changed login while verification is pending");
+    }
+
+    std::thread::spawn(finish).join().unwrap();
+    assert!(app.drain_stream_tabs(Instant::now()));
+    assert!(app.tabs.get(tab).unwrap().term.program.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));
+    own::follow(None, false);
+}
+
 #[test]
 fn overflow_snapshot_opens_with_every_draft_and_can_be_replaced_again() {
     let Fixture { _scratch: _keep, mut app, file } = fixture("cs-overflow");
@@ -1794,60 +1872,74 @@ fn files_left_aside_are_offered_while_the_saved_tabs_cannot_be_read_and_once_eac
 
 #[test]
 fn a_reread_requires_a_new_restore_warning_if_the_approved_session_or_account_changes() {
+    for (id, account, owner) in [(B, "work", "main"), (A, "main", "work")] {
+        let approved = Entry { account: "work".into(), ..row(A) };
+        let replacement = Entry { account: account.into(), ..row(id) };
+        assert_reread_needs_restore_approval(approved, replacement, owner);
+    }
+}
+
+#[test]
+fn a_reread_requires_new_restore_approval_when_the_saved_owner_changes_or_disappears() {
+    let approved = Entry { account: "work".into(), expected_owner: Some("u-work".into()), ..row(A) };
+    for expected_owner in [Some("u-other".into()), None] {
+        let replacement = Entry { expected_owner, ..approved.clone() };
+        assert_reread_needs_restore_approval(approved.clone(), replacement, "main");
+    }
+}
+
+fn assert_reread_needs_restore_approval(approved: Entry, replacement: Entry, last_account: &str) {
     use super::super::RestorePause;
     use crate::dialogs::{Dialog, Pending};
     use mdshared_app::job::Job;
 
-    for (id, account, owner) in [(B, "work", "main"), (A, "main", "work")] {
-        let Fixture { _scratch: _keep, mut app, file } = fixture("cs-restore-approval-reread");
-        let approved = Entry { account: "work".into(), ..row(A) };
-        let left = file.with_file_name("terminal-tabs-window-7-1.json");
-        std::fs::write(&left, encode([approved.clone()])).unwrap();
-        std::fs::write(left.with_extension("json.lock"), "").unwrap();
-        std::fs::create_dir(&file).unwrap();
-        app.load_tab_restore();
-        assert!(app.autosave.unread);
-        assert_eq!(app.restore.pending.front(), Some(&approved));
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-restore-approval-reread");
+    let left = file.with_file_name("terminal-tabs-window-7-1.json");
+    std::fs::write(&left, encode([approved.clone()])).unwrap();
+    std::fs::write(left.with_extension("json.lock"), "").unwrap();
+    std::fs::create_dir(&file).unwrap();
+    app.load_tab_restore();
+    assert!(app.autosave.unread);
+    assert_eq!(app.restore.pending.front(), Some(&approved));
 
-        // The orphan was approved and its launch paused. Recover the main file while it waits.
-        app.restore.started = true;
-        app.restore.approved.insert(approved.target());
-        let (finish, settling) = std::sync::mpsc::channel();
-        app.restore.pause = Some(RestorePause::Records(
-            Job::start(
-                || {},
-                move |_, _| {
-                    settling.recv_timeout(Duration::from_secs(5)).unwrap();
-                },
-            )
-            .unwrap(),
-        ));
-        std::fs::remove_dir(&file).unwrap();
-        let replacement = Entry { account: account.into(), ..row(id) };
-        std::fs::write(&file, encode([replacement.clone()])).unwrap();
-        let now = Instant::now();
-        app.autosave_reread(now, true);
-        assert_eq!(app.restore.pending.front(), Some(&replacement));
+    // The orphan was approved and its launch paused. Recover the main file while it waits.
+    app.restore.started = true;
+    app.restore.approved.insert(approved.target(), approved.expected_owner.clone());
+    let (finish, settling) = std::sync::mpsc::channel();
+    app.restore.pause = Some(RestorePause::Records(
+        Job::start(
+            || {},
+            move |_, _| {
+                settling.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        )
+        .unwrap(),
+    ));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, encode([replacement.clone()])).unwrap();
+    let now = Instant::now();
+    app.autosave_reread(now, true);
+    assert_eq!(app.restore.pending.front(), Some(&replacement));
 
-        // Use the demo launch path so the only possible result before confirmation is a warning.
-        app.source = Source::Demo;
-        let mut scan = crate::demo::scan(&app.config);
-        scan.sessions[0].id = id.into();
-        scan.sessions[0].desktop_account = Some(owner.into());
-        app.apply_scan(scan);
-        finish.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        while !app.continue_paused_restore(now) {
-            assert!(Instant::now() < until, "the restore never resumed");
-            std::thread::yield_now();
-        }
-        assert!(app.tabs.is_empty());
-        assert_eq!(app.restore.waiting, Some(replacement));
-        let Some(Dialog::Confirm { title, then: Pending::RestoreTab, .. }) = app.dialog else {
-            panic!("the replacement row needs its own account confirmation");
-        };
-        assert_eq!(title, format!("Open as {}?", if account == "work" { "Work" } else { "Main" }));
+    // Use the demo launch path so the only possible result before confirmation is a warning.
+    app.source = Source::Demo;
+    let mut scan = crate::demo::scan(&app.config);
+    scan.sessions[0].id = replacement.id.clone();
+    scan.sessions[0].desktop_account = Some(last_account.into());
+    app.apply_scan(scan);
+    finish.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !app.continue_paused_restore(now) {
+        assert!(Instant::now() < until, "the restore never resumed");
+        std::thread::yield_now();
     }
+    assert!(app.tabs.is_empty());
+    assert_eq!(app.restore.waiting.as_ref(), Some(&replacement));
+    let account = app.account_name(&replacement.account);
+    let Some(Dialog::Confirm { title, then: Pending::RestoreTab, .. }) = app.dialog else {
+        panic!("the replacement row needs its own account confirmation");
+    };
+    assert_eq!(title, format!("Open as {account}?"));
 }
 
 #[test]
