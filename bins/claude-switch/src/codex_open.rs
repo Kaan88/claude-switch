@@ -154,20 +154,8 @@ pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<(String, 
 
 #[cfg(windows)]
 fn open_link(url: &str) -> Result<(), String> {
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, target) = (wide("open"), wide(url));
-    // SAFETY: both strings are NUL-terminated and outlive the call; the result is a status code.
-    let status = unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        )
-    } as isize;
-    if status > 32 { Ok(()) } else { Err(format!("Could not open the ChatGPT app (code {status}).")) }
+    // Queued off the window thread (`shell_open`); a refusal by the shell is shown when it comes.
+    crate::shell_open::open("Could not open the ChatGPT app", "open", url.into()).map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]

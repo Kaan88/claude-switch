@@ -1311,6 +1311,15 @@ impl AppState {
         self.open(now, id, account, App::Cli);
     }
 
+    /// Shows what the shell said to a folder or link opening queued earlier (`shell_open`).
+    pub(crate) fn shell_open_failures(&mut self) -> bool {
+        let failures = crate::shell_open::global().take_failures();
+        for f in &failures {
+            self.error(f.title, f.detail.clone());
+        }
+        !failures.is_empty()
+    }
+
     /// Opens a session's or tab's working folder in Explorer, or says why not.
     pub(crate) fn open_working_folder(&mut self, now: Instant, folder: &std::path::Path) {
         if self.source.is_demo() {

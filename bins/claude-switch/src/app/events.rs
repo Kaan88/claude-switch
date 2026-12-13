@@ -11,6 +11,7 @@ impl App for AppState {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.proxy = Some(Arc::new(Mutex::new(cx.proxy())));
+        crate::shell_open::global().set_wake(self.wake_fn());
         if let Some(place) = &self.win_file.place {
             winfile::apply(cx.window(), place);
         }
