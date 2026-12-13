@@ -312,7 +312,12 @@ pub(super) fn describe_hresult(hr: HRESULT) -> String {
     }
 }
 
-pub(super) fn interpret_result(state: &SinkState, hr_perform: HRESULT, aborted: bool) -> io::Result<()> {
+pub(super) fn interpret_result(
+    state: &SinkState,
+    hr_perform: HRESULT,
+    hr_aborted: HRESULT,
+    aborted: bool,
+) -> io::Result<()> {
     if state.refused_permanent {
         return Err(io::Error::other("the shell attempted a permanent delete instead of using the Recycle Bin"));
     }
@@ -324,6 +329,12 @@ pub(super) fn interpret_result(state: &SinkState, hr_perform: HRESULT, aborted: 
     }
     if hr_perform < 0 {
         return Err(io::Error::other(describe_hresult(hr_perform)));
+    }
+    if hr_aborted < 0 {
+        return Err(io::Error::other(format!(
+            "could not verify whether the Recycle Bin move was aborted (0x{:08x})",
+            hr_aborted as u32
+        )));
     }
     if aborted {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "it was not moved to the Recycle Bin (aborted)"));
@@ -386,15 +397,15 @@ pub(super) fn move_to_recycle_bin(plain: &Path) -> io::Result<()> {
 
     // SAFETY: `item.0` is a valid `IShellItem`; null per-item sink uses the advised sink.
     let hr_queue = unsafe { (vtbl.DeleteItem)(op.0, item.0, ptr::null_mut()) };
-    let (hr_perform, aborted) = if hr_queue >= 0 {
+    let (hr_perform, hr_aborted, aborted) = if hr_queue >= 0 {
         // SAFETY: runs the single queued delete operation.
         let hr_perform = unsafe { (vtbl.PerformOperations)(op.0) };
-        let mut any_aborted: BOOL = 0;
-        // SAFETY: reads abort status of the completed operation.
-        let _ = unsafe { (vtbl.GetAnyOperationsAborted)(op.0, &mut any_aborted) };
-        (hr_perform, any_aborted != 0)
+        let mut any_aborted: BOOL = 1;
+        // SAFETY: reads abort status of the completed operation and checks its HRESULT.
+        let hr_aborted = unsafe { (vtbl.GetAnyOperationsAborted)(op.0, &mut any_aborted) };
+        (hr_perform, hr_aborted, any_aborted != 0)
     } else {
-        (hr_queue, false)
+        (hr_queue, S_OK, false)
     };
 
     // Always detach the sink before checking errors or dropping `op`.
@@ -402,5 +413,5 @@ pub(super) fn move_to_recycle_bin(plain: &Path) -> io::Result<()> {
     let _ = unsafe { (vtbl.Unadvise)(op.0, cookie) };
 
     let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    interpret_result(&state, hr_perform, aborted)
+    interpret_result(&state, hr_perform, hr_aborted, aborted)
 }

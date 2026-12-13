@@ -4046,13 +4046,16 @@ The scan (`claude_switch_core::duplicates`) reads each listed session's transcri
 limit (anything larger, unreadable, or modified while being read is skipped and kept), so it runs
 off the window's thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is
 tagged with a generation number, so closing or reopening the dialog drops any older scan's result.
-Every non-blank line must parse as a JSON object; only an explicit allow-list of bookkeeping
-records (`progress`, `summary`, titles, `cost-state`, `last-prompt`, `file-history-snapshot`,
-bookkeeping `system` subtypes and non-enqueue `queue-operation`s) may be ignored. Every
-conversation-carrying record (`user`, `assistant`, `attachment`, top-level `toolUseResult`,
-conversation `system` records and `queue-operation` enqueues) is hashed by its normalized content
-(object keys in sorted order, never per-copy uuids). Any malformed line or unknown record type
-means keep. Each transcript's whole-file SHA-256 digest is recorded during the scan.
+Every non-blank line must parse as a JSON object; only an explicit allow-list of non-displayed
+bookkeeping records (`progress`, `summary`, titles, `cost-state`, `last-prompt`,
+`file-history-snapshot`, `turn_duration` and non-enqueue `queue-operation`s) may be ignored. Every
+conversation-carrying or user-visible record (`user`, `assistant`, `attachment`, `away_summary`,
+`local_command`, `stop_hook_summary`, `informational`, `compact_boundary`, `microcompact_boundary`,
+`task_notification`, `api_error`, `permission_retry`, and `queue-operation` enqueues) is hashed as
+a whole JSON record (sorted object keys) after stripping only the explicit `PER_COPY_FIELDS`
+envelope (`sessionId`, `uuid`, `parentUuid`, `logicalParentUuid`, `sourceToolAssistantUUID`,
+`timestamp`, `cwd`). Any malformed line or unknown record type or subtype means keep. Each
+transcript's whole-file SHA-256 digest is recorded during the scan.
 
 Two kinds are listed:
 
@@ -4061,44 +4064,52 @@ Two kinds are listed:
   sessions of equal length are never copies of each other. The holder named is the longest such
   session, which is never listed itself. Two sessions that went on separately from one handover
   note each hold turns the other lacks, so neither is a copy.
-- **Handed over:** the opening human message of session N (ignoring leading internal records such
-  as `isMeta` or `/clear`, while counting image-only, document-only and queued human attachment
-  openers so a later pasted note can never take the slot) is a handover note — either a
+- **Handed over (report-only):** the opening human message of session N (ignoring leading internal
+  records such as `isMeta` or `/clear`, while counting image-only, document-only and queued human
+  attachment openers so a later pasted note can never take the slot) is a handover note — either a
   `## Source session` section whose `ID:` line names session O, or Switch's file-based opening
   (`Read the handover file at "…"` for a saved handover in `claude-switch/handover` named after O)
   — every conversation turn of O carries a usable timestamp, and O has no turn timestamped after
-  that message. N is the holder. A session that is a copy is listed as that only.
+  that message. Because N holds only a summary, these rows are listed with a "Report only" reason
+  and are never tickable or recyclable unless O also passes the full content-coverage check (in
+  which case it is listed as **All in**).
 
 A running session, a session open in a live tab (sleeping tabs stay listed but disabled), a
 session whose id exists at more than one distinct physical path across accounts (tracked before
-deduplicating in the session index and re-checked across all accounts), a candidate whose sibling
-`<id>/` folder holds any file not present byte-identical at the same relative path in the holder's
-folder, an oversized transcript, and a transcript changed in the last 15 minutes are never listed.
-If any account's `projects` folder cannot be read to verify uniqueness, the scan keeps everything.
-Rows are keyed by owning account and transcript path, not by list index; copies come first and no
-row is ticked by default. Open dialogs update live when running state or tabs change. A row that
-is pinned or in a sleeping tab is shown with that reason and cannot be ticked. A session that is
-the holder for another ticked row cannot be recycled in the same batch: pressing **Delete**
-unticks any conflicting holder with an inline notice and deletes nothing until reviewed again (the
-worker also refuses such a holder as defense in depth).
+deduplicating in the session index and re-checked across all accounts, marking any metadata error
+as partial), a candidate whose sibling `<id>/` folder holds any file not present byte-identical at
+the same relative path in the holder's folder, an oversized transcript, and a transcript changed
+in the last 15 minutes are never listed. If any account's `projects` folder or project entry fails
+metadata or cannot be read, the scan keeps everything. Rows are keyed by owning account and
+transcript path, not by list index; copies come first and no row is ticked by default. Open
+dialogs update live when running state or tabs change. A row that is pinned, in a sleeping tab or
+report-only is shown with that reason and cannot be ticked. A session that is the holder for
+another ticked row cannot be recycled in the same batch: pressing **Delete** unticks any
+conflicting holder with an inline notice and deletes nothing until reviewed again (the worker also
+refuses such a holder as defense in depth).
 
-**Delete** (not the default button; Enter and Escape cancel) moves the ticked sessions on a
-background `Job` via `delete::delete_to_bin`, which leaves the list's own Delete unchanged (the
-2026-12-07 long-path rule still applies only to the list's Delete). Under the launch lock, each
-row is checked for saved pins, live tabs, account-path swaps and cross-account id ambiguity, then
-checked against `Bin::check_recycle_only`; right after the bin check and immediately before moving,
-`still_holds` re-reads the candidate's full SHA-256 digest, the holder's scanned-prefix SHA-256
-digest, the 15-minute quiet window and the sibling folder byte-for-byte match. On Windows,
-`RecycleBin::recycle_only` refuses long paths and uses COM `IFileOperation` with
-`FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING |
-FOFX_EARLYFAILURE` plus an `IFileOperationProgressSink` that aborts in `PreDeleteItem` unless
-`TSF_DELETE_RECYCLE_IF_POSSIBLE` is set and checks in `PostDeleteItem` that a Recycle Bin
-`IShellItem` was returned (never falling back to permanent deletion; note that COM itself does not
-provide a filesystem-level transaction against a concurrent Recycle Bin policy toggle between
-`PreDeleteItem` and the move, so `FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOF_NO_UI` and the
-`PostDeleteItem` check enforce fail-closed behavior). When the worker finishes, it removes the
-moved entries' marks and summaries and reports in one toast how many went, or in one notice which
-were kept and why. `--demo` lists made-up findings and deletes nothing.
+**Delete** (not the default button; Enter and Escape cancel) moves the ticked copies on a
+background `Job` via `delete::delete_to_bin`, leaving the list's own Delete verbatim as on main.
+Under the launch lock, each row is checked for saved pins, live tabs, account-path swaps and
+cross-account id ambiguity, then checked against `Bin::check_recycle_only`. Right after the bin
+check, `still_holds` re-reads the candidate's full SHA-256 digest, the holder's scanned-prefix
+SHA-256 digest, the 15-minute quiet window and the sibling folder byte-for-byte match, and
+snapshots any sibling folder's identity and file digests. Before any move, `delete_to_bin` copies
+the transcript (and sibling folder, if present) into a Switch-owned safety backup under
+`<appdata>/claude-switch/duplicates-backup/<timestamp>/`. The worker verifies the backup against
+the scanned transcript and folder snapshot and checks coverage again before moving the transcript.
+It then rechecks the sibling folder against its pre-move snapshot just before moving the folder.
+If the folder changed, the worker leaves it in place and reports the reason. On Windows, `RecycleBin::recycle_only`
+refuses long paths and uses COM `IFileOperation` with `FOF_NO_UI | FOF_ALLOWUNDO |
+FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING | FOFX_EARLYFAILURE` plus an
+`IFileOperationProgressSink` that aborts in `PreDeleteItem` unless `TSF_DELETE_RECYCLE_IF_POSSIBLE`
+is set and checks in `PostDeleteItem` that `hr >= 0` and a non-null Recycle Bin `IShellItem` was
+created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. The safety backup is removed
+only once every planned item is confirmed in the Recycle Bin. If an item
+disappears without Recycle Bin confirmation, the backup is kept and the notice reports that it may
+have been deleted permanently along with the exact backup path. When the worker finishes, it
+removes the moved entries' marks and summaries and reports in one toast how many went, or in one
+notice which were kept or unconfirmed and why. `--demo` lists made-up findings and deletes nothing.
 
 ## Background notices and notification area
 

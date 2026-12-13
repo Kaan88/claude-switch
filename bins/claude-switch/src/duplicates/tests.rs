@@ -52,10 +52,17 @@ fn the_demo_lists_nothing_ticked_by_default_and_deletes_nothing() {
     let copies_first = rows.iter().position(|r| r.found.kind == Kind::HandedOver).unwrap();
     assert!(rows[copies_first..].iter().all(|r| r.found.kind == Kind::HandedOver), "copies are listed first");
 
-    let key = rows[copies_first].key.clone();
-    d.toggle_key(&key);
+    // Handed-over rows are report-only and cannot be ticked.
+    let handed_key = rows[copies_first].key.clone();
+    assert!(rows[copies_first].block.is_some(), "handed-over row is disabled as report-only");
+    let copy_key = rows.iter().find(|r| r.found.kind == Kind::Copy && r.block.is_none()).unwrap().key.clone();
+    d.toggle_key(&handed_key);
+    assert_eq!(d.ticked_count(), 0, "handed-over row cannot be ticked");
+
+    // An unblocked Copy row ticks and unticks by its (account, path) key.
+    d.toggle_key(&copy_key);
     assert_eq!(d.ticked_count(), 1);
-    assert!(d.ticked.contains(&key));
+    assert!(d.ticked.contains(&copy_key));
     let n = st.sessions.len();
     d.click(&mut st, Instant::now(), OK);
     assert!(st.dialog.is_none(), "Delete closes the dialog");
@@ -366,12 +373,11 @@ fn a_refresh_pointing_at_another_accounts_file_or_same_id_in_two_accounts_never_
     assert!(d.rows.as_ref().unwrap().is_empty(), "same id in two accounts must be kept");
 }
 
-/// Finding 5: when a copy (COPY -> LONG) and its holder (LONG -> HANDOVER) are both ticked in the
-/// same batch, the holder is unticked with a clear reason and nothing is recycled on that click;
-/// pressing Delete again recycles only the copy and leaves the holder intact.
+/// Finding 1: a "handed over" row is report-only — listed with a reason, never tickable, and
+/// refused even if passed straight to the delete worker.
 #[test]
-fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
-    let mut f = fixture("cs-dup-holder-batch");
+fn a_handed_over_row_is_report_only_never_tickable_and_never_recycled() {
+    let mut f = fixture("cs-dup-handed-report-only");
     let handover = f.long.parent().unwrap().join(format!("{HANDOVER}.jsonl"));
     let note =
         format!("# Handover\n\n## Source session\n\nName: Long\nID: {LONG}\nFolder: C:\\work\n\n## Latest task list\n");
@@ -390,11 +396,86 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     finish_jobs(&mut f.st);
     let mut d = dialog(&mut f.st);
     let rows = d.rows.as_ref().unwrap();
-    assert_eq!(rows.len(), 2, "COPY (copy of LONG) and LONG (handed over to HANDOVER)");
-    let copy_key = rows.iter().find(|r| r.id == COPY).unwrap().key.clone();
-    let long_key = rows.iter().find(|r| r.id == LONG).unwrap().key.clone();
+    let handed = rows.iter().find(|r| r.id == LONG).expect("handed-over row is listed");
+    assert_eq!(handed.found.kind, Kind::HandedOver);
+    assert!(handed.block.is_some_and(|b| b.contains("Report only")), "{:?}", handed.block);
+    let handed_key = handed.key.clone();
+    d.toggle_key(&handed_key);
+    assert_eq!(d.ticked_count(), 0, "report-only row cannot be ticked");
 
-    // Tick both COPY and its holder LONG, then press Delete.
+    // Defense in depth: even if invoked directly through the worker, `Kind::HandedOver` is refused.
+    let handed_row = d.rows.take().unwrap().into_iter().find(|r| r.id == LONG).unwrap();
+    f.st.start_delete_duplicates(Instant::now(), vec![handed_row]);
+    finish_jobs(&mut f.st);
+    assert!(f.long.is_file(), "handed-over original must never be recycled");
+    assert!(f.bin.moved().is_empty());
+    let info = f.st.info.as_ref().expect("warning notice");
+    assert!(info.message().contains("report-only"), "{}", info.message());
+}
+
+/// A copy (COPY -> LONG) and its holder (LONG -> HANDOVER, both as Copy rows) cannot both be
+/// recycled in the same batch: the holder is unticked with a clear reason and nothing deletes
+/// until the user reviews and presses Delete again.
+#[test]
+fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
+    let mut f = fixture("cs-dup-holder-batch");
+    let longest = f.long.parent().unwrap().join(format!("{HANDOVER}.jsonl"));
+    put_old(
+        &longest,
+        &[
+            turn("user", "fix it", "z1"),
+            turn("assistant", "done", "z2"),
+            turn("user", "more", "z3"),
+            turn("assistant", "all done", "z4"),
+        ],
+    );
+    f.st.sessions.push(make_session(&f.st, HANDOVER, &longest));
+    f.st.by_id = f.st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    f.st.rebuild_view();
+
+    let copy_key = RowKey { account: "main".into(), file: f.copy.clone() };
+    let long_key = RowKey { account: "main".into(), file: f.long.clone() };
+    let longest_key = RowKey { account: "main".into(), file: longest.clone() };
+    let copy_digest = duplicates::file_digest(&f.copy, duplicates::MAX_TRANSCRIPT).unwrap().0;
+    let long_digest = duplicates::file_digest(&f.long, duplicates::MAX_TRANSCRIPT).unwrap().0;
+    let longest_digest = duplicates::file_digest(&longest, duplicates::MAX_TRANSCRIPT).unwrap().0;
+
+    f.st.duplicates.generation += 1;
+    let generation = f.st.duplicates.generation;
+    f.st.dialog = Some(Dialog::Duplicates(Box::new(DuplicatesDialog {
+        generation,
+        rows: None,
+        ticked: HashSet::new(),
+        highlight: None,
+        notice: None,
+        scroll: 0,
+        rows_in_view: 8,
+        drawn_keys: Vec::new(),
+    })));
+    f.st.duplicates_found(
+        generation,
+        vec![
+            Found {
+                id: COPY.into(),
+                key: copy_key.clone(),
+                holder: LONG.into(),
+                holder_key: long_key.clone(),
+                kind: Kind::Copy,
+                digest: copy_digest,
+                holder_digest: long_digest,
+            },
+            Found {
+                id: LONG.into(),
+                key: long_key.clone(),
+                holder: HANDOVER.into(),
+                holder_key: longest_key,
+                kind: Kind::Copy,
+                digest: long_digest,
+                holder_digest: longest_digest,
+            },
+        ],
+    );
+    let mut d = dialog(&mut f.st);
     d.toggle_key(&copy_key);
     d.toggle_key(&long_key);
     assert_eq!(d.ticked_count(), 2);
@@ -402,7 +483,7 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
 
     // Dialog stays open, LONG is unticked with a clear notice, and nothing started deleting.
     assert!(!f.st.duplicates.deleting(), "conflicting batch must not start deleting");
-    assert!(f.copy.is_file() && f.long.is_file() && handover.is_file());
+    assert!(f.copy.is_file() && f.long.is_file() && longest.is_file());
     let d = dialog(&mut f.st);
     assert!(d.ticked.contains(&copy_key), "copy stays ticked");
     assert!(!d.ticked.contains(&long_key), "holder was unticked");
@@ -411,8 +492,93 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     // Pressing Delete again now moves only COPY and keeps LONG alive.
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
-    assert!(!f.copy.exists() && f.long.is_file() && handover.is_file());
+    assert!(!f.copy.exists() && f.long.is_file() && longest.is_file());
     assert_eq!(f.bin.moved().len(), 1);
+}
+
+/// Finding 3 (window end-to-end): if a tool result arrives in the candidate's sibling folder while
+/// the transcript is being moved, the folder recheck keeps the folder and reports it.
+#[test]
+fn a_late_tool_result_during_transcript_move_keeps_the_sibling_folder() {
+    struct RacyBin {
+        inner: FolderBin,
+        folder: PathBuf,
+    }
+    impl Bin for RacyBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.inner.recycle(path)
+        }
+        fn recycle_only(&self, path: &Path) -> io::Result<()> {
+            self.inner.recycle(path)?;
+            if path.extension().is_some_and(|e| e == "jsonl") {
+                let late = self.folder.join("tool-results").join("late.txt");
+                std::fs::create_dir_all(late.parent().unwrap()).unwrap();
+                std::fs::write(&late, "arrived mid-move").unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let mut f = fixture("cs-dup-racy-folder");
+    let copy_dir = f.copy.parent().unwrap().join(COPY);
+    let long_dir = f.long.parent().unwrap().join(LONG);
+    std::fs::create_dir_all(copy_dir.join("tool-results")).unwrap();
+    std::fs::create_dir_all(long_dir.join("tool-results")).unwrap();
+    std::fs::write(copy_dir.join("tool-results").join("a.txt"), "same").unwrap();
+    std::fs::write(long_dir.join("tool-results").join("a.txt"), "same").unwrap();
+
+    let bin = Arc::new(RacyBin { inner: FolderBin::new(f.root.join("bin"), f.root.clone()), folder: copy_dir.clone() });
+    f.st.recycle = bin.clone();
+
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let key = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&key);
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+
+    assert!(!f.copy.exists(), "transcript moved");
+    assert!(copy_dir.join("tool-results").join("late.txt").is_file(), "changed folder must be kept");
+    assert_eq!(bin.inner.moved().len(), 1);
+    let info = f.st.info.as_ref().expect("partial notice");
+    assert!(info.message().contains("changed while the transcript was moving"), "{}", info.message());
+}
+
+/// Finding 4 (window end-to-end): if the bin removes the file without confirming it entered the
+/// Recycle Bin, the backup is preserved and the notice reports the backup path accurately.
+#[test]
+fn an_unconfirmed_permanent_delete_keeps_the_backup_and_reports_its_path() {
+    struct NukingBin(FolderBin);
+    impl Bin for NukingBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.0.recycle(path)
+        }
+        fn recycle_only(&self, path: &Path) -> io::Result<()> {
+            claude_switch_core::delete::remove_for_good(path)?;
+            Err(io::Error::other("the shell did not confirm a Recycle Bin item was created"))
+        }
+    }
+
+    let mut f = fixture("cs-dup-nuke");
+    let orig = std::fs::read(&f.copy).unwrap();
+    f.st.recycle = Arc::new(NukingBin(FolderBin::new(f.root.join("bin"), f.root.clone())));
+
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let key = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&key);
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+
+    let info = f.st.info.as_ref().expect("warning notice");
+    assert!(info.message().contains("may have been deleted permanently; a copy is kept at "), "{}", info.message());
+    assert!(!info.message().contains("was kept:"), "must not misreport a nuked file as kept: {}", info.message());
+    let backup_root = f.roots.config_file().parent().unwrap().join("duplicates-backup");
+    let backups: Vec<PathBuf> = std::fs::read_dir(&backup_root).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(std::fs::read(backups[0].join(format!("{COPY}.jsonl"))).unwrap(), orig);
 }
 
 /// Finding 7: a session open in a live tab is dropped when applying results, dropped when running
@@ -529,11 +695,11 @@ fn anything_that_cannot_go_to_the_recycle_bin_is_refused_and_reported() {
                 self.0.recycle(path)
             }
             fn check_recycle_only(&self, paths: &[&Path]) -> io::Result<()> {
-                claude_switch_core::delete::RecycleBin.check_recycle_only(paths)
-            }
-            fn recycle_only(&self, path: &Path) -> io::Result<()> {
-                claude_switch_core::delete::RecycleBin.check_recycle_only(&[path])?;
-                self.0.recycle(path)
+                use claude_switch_core::delete::{TOO_LONG_KEPT, too_long_for_bin};
+                if paths.iter().any(|path| too_long_for_bin(path)) {
+                    return Err(io::Error::other(TOO_LONG_KEPT));
+                }
+                Ok(())
             }
         }
 

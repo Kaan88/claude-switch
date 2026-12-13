@@ -4,8 +4,9 @@
 //! Copies still collect (Open a copy, forks, `--fork-session`, account copies from before
 //! `account_copy`). Every non-blank line of a transcript is parsed: only an explicit allow-list of
 //! bookkeeping records may be ignored; every conversation-carrying record (`user`, `assistant`,
-//! `attachment`, `toolUseResult`, conversation `system` records, `queue-operation` enqueues) is
-//! compared by normalized content (sorted object keys, never per-copy envelope ids). Any malformed
+//! `attachment`, conversation/displayed `system` records including `away_summary`, `local_command`,
+//! `stop_hook_summary`, `informational` and `task_notification`, and `queue-operation` enqueues)
+//! is compared as a whole JSON record after stripping only [`PER_COPY_FIELDS`]. Any malformed
 //! line, unknown record type, oversized file, unreadable file, mid-read edit, ambiguous session id
 //! across accounts, or sibling folder holding any file not byte-identical in the holder's folder
 //! means **keep**.
@@ -15,17 +16,17 @@
 //! - **Copy:** session A begins with the same record as session B, is strictly shorter, and its
 //!   records appear in B in the same order (a subsequence, counting repeats). Two sessions of
 //!   equal length are never copies of each other.
-//! - **Handed over:** the opening human message of session N is a handover note naming session O
-//!   (`## Source session` with `ID: O`, or `"Read the handover file at …"` for a saved file named
-//!   after O in Switch's `handover` folder), every conversation turn of O carries a usable
-//!   timestamp, and O has no turn after that message. An image or attachment opening message
-//!   closes the opening slot so a note pasted later in an unrelated chat never counts.
+//! - **Handed over (report-only):** the opening human message of session N is a handover note
+//!   naming session O (`## Source session` with `ID: O`, or `"Read the handover file at …"` for a
+//!   saved file named after O in Switch's `handover` folder), every conversation turn of O carries
+//!   a usable timestamp, and O has no turn after that message. Because N holds only a summary,
+//!   these rows are listed for information only and are never tickable or recyclable unless O also
+//!   passes the full content-coverage check (in which case it is listed as a `Copy`).
 //!
 //! At Delete time, after the Recycle Bin preflight check and right before recycling, [`still_holds`]
 //! re-reads the candidate's full content digest, the holder's scanned prefix digest, the 15-minute
-//! quiet window, and the sibling folder match. Any mismatch or error keeps the session.
-
-mod sha256;
+//! quiet window, and the sibling folder match. Any sibling folder is snapshotted before the
+//! transcript moves and re-checked with [`verify_folder_snapshot`] right before its own move.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -34,7 +35,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use sha256::Sha256;
+use ring::digest::{Context, SHA256};
+
+use crate::delete::is_reparse;
 
 /// A transcript changed this recently may still be written to: it is left out.
 pub const QUIET_MS: u64 = 15 * 60 * 1000;
@@ -42,8 +45,22 @@ pub const QUIET_MS: u64 = 15 * 60 * 1000;
 /// A transcript (or sibling folder file) larger than this is skipped and kept.
 pub const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
 
+/// Top-level record fields that provably differ between a session copy/fork and the longer session
+/// that holds its turns, carrying no conversation content of their own:
+/// Every other field on a conversation-carrying record counts as content.
+const PER_COPY_FIELDS: &[&str] = &[
+    "sessionId",               // The copy's own session UUID.
+    "uuid",                    // The copy's record UUID.
+    "parentUuid",              // The preceding record's UUID in the copy.
+    "logicalParentUuid",       // The copy's record UUID across a compaction boundary.
+    "sourceToolAssistantUUID", // The copy's assistant record UUID for a tool result.
+    "timestamp",               // When the copy wrote or replayed the entry.
+    "cwd",                     // The working directory in which the copy ran.
+];
+
 /// Allow-listed bookkeeping record types that carry no conversation data and may be ignored.
-/// Every other record type is either compared as conversation data or rejected as unknown (keep).
+/// Every other record type is either compared whole (less [`PER_COPY_FIELDS`]) or rejected as
+/// unknown (keep).
 const BOOKKEEPING: &[&str] = &[
     "progress",
     "summary",
@@ -73,21 +90,38 @@ const BOOKKEEPING: &[&str] = &[
     "bridge-session",
 ];
 
-/// Allow-listed `system` record subtypes that carry only bookkeeping.
-const BOOKKEEPING_SYSTEM: &[&str] =
-    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
+/// Allow-listed `system` record subtypes that carry only timing/bookkeeping and are never shown.
+const BOOKKEEPING_SYSTEM: &[&str] = &["turn_duration"];
 
-/// Known conversation-relevant `system` record subtypes (compared, never silently ignored).
-const CONVERSATION_SYSTEM: &[&str] =
-    &["compact_boundary", "microcompact_boundary", "task_notification", "api_error", "permission_retry"];
+/// Known `system` record subtypes that carry conversation or user-visible data (recaps, local
+/// command output, hook errors, notices, compaction boundaries, task notifications, API errors)
+/// and must be compared whole rather than skipped. Any other `system` subtype is unknown (keep).
+const CONVERSATION_SYSTEM: &[&str] = &[
+    "away_summary",
+    "local_command",
+    "stop_hook_summary",
+    "informational",
+    "compact_boundary",
+    "microcompact_boundary",
+    "task_notification",
+    "api_error",
+    "permission_retry",
+];
 
 /// What a listed session is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Every conversation record of it appears in the holder in the same order, and the holder has more.
     Copy,
-    /// A handover note opening the holder names it, and every turn of it predates the note.
+    /// Report-only: a handover note opening the holder names it, and every turn predates the note.
     HandedOver,
+}
+
+impl Kind {
+    /// Only full content-covered copies may be recycled by "Clean up duplicates…".
+    pub fn recyclable(self) -> bool {
+        self == Kind::Copy
+    }
 }
 
 /// Identifies one transcript file by its owning account slug and path on disk.
@@ -130,6 +164,8 @@ pub struct Found {
 /// Why a listed session is kept when Delete is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kept {
+    /// Listed for information only (e.g. a handover whose holder keeps a summary, not its turns).
+    ReportOnly,
     /// Its bytes no longer match the scanned digest, or it cannot be read cleanly.
     Changed,
     /// It was changed in the last [`QUIET_MS`].
@@ -144,6 +180,9 @@ impl Kept {
     /// One clause for "… was kept: …".
     pub fn text(self) -> &'static str {
         match self {
+            Kept::ReportOnly => {
+                "it is report-only because the other session holds a handover summary, not its turns. Delete it from the session list if you no longer need it."
+            }
             Kept::Changed => "its contents changed since the list was made. Scan again.",
             Kept::Fresh => "it was changed in the last 15 minutes. Scan again later.",
             Kept::HolderMissing => {
@@ -173,8 +212,8 @@ pub struct Transcript {
     pub modified_ms: u64,
     /// Byte count and SHA-256 of the whole file as scanned.
     pub digest: Digest,
-    /// Every conversation-carrying record, in file order, as a 128-bit normalized content hash.
-    pub turns: Vec<[u8; 16]>,
+    /// Every conversation-carrying record, in file order, as a normalized SHA-256 digest.
+    pub turns: Vec<[u8; 32]>,
     /// The newest usable timestamp among its conversation records.
     pub last_turn_ms: Option<i64>,
     /// True if any conversation record lacked a usable timestamp (disqualifies `HandedOver`).
@@ -198,7 +237,7 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
         return None;
     }
     let meta = std::fs::symlink_metadata(&key.file).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || is_reparse(&meta) {
         return None;
     }
     let f = File::open(&key.file).ok()?;
@@ -207,7 +246,7 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
         return None;
     }
     let mut t = Transcript { id: id.to_owned(), key, modified_ms: before.modified_ms(), ..Transcript::default() };
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut reader = BufReader::new((&f).take(max.saturating_add(1)));
     let mut line = Vec::new();
     let mut total = 0u64;
@@ -236,7 +275,7 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
     // Written to or replaced while it was read: discard rather than risk an inconsistent view.
     let same_handle = crate::sessions::Stamp::of_file(&f) == Some(before);
     let path_meta = std::fs::symlink_metadata(&t.key.file).ok()?;
-    if !path_meta.is_file() || path_meta.file_type().is_symlink() {
+    if !path_meta.is_file() || is_reparse(&path_meta) {
         return None;
     }
     let reopened = File::open(&t.key.file).ok()?;
@@ -244,7 +283,7 @@ pub(crate) fn read_within(id: &str, key: FileKey, max: u64, cancelled: impl Fn()
     if !same_handle || !same_path || total != before.size() {
         return None;
     }
-    t.digest = Digest { bytes: total, sha256: hasher.finish() };
+    t.digest = Digest { bytes: total, sha256: finish_sha256(hasher) };
     Some(t)
 }
 
@@ -259,71 +298,20 @@ impl Transcript {
         if is_bookkeeping(kind, v) {
             return true;
         }
-        let turn_hash = match kind {
-            "user" | "assistant" => {
-                let content = &v["message"]["content"];
-                let tool_result = &v["toolUseResult"];
-                if content.is_null() && tool_result.is_null() {
-                    return false;
-                }
-                let mut h = Sha256::new();
-                hash_tag(&mut h, "msg", kind);
-                hash_value(&v["message"]["role"], &mut h);
-                hash_value(content, &mut h);
-                hash_value(tool_result, &mut h);
-                hash_value(&v["isMeta"], &mut h);
-                hash_value(&v["isSidechain"], &mut h);
-                hash_value(&v["isCompactSummary"], &mut h);
-                hash_value(&v["isApiErrorMessage"], &mut h);
-                hash_value(&v["origin"], &mut h);
-                hash_value(&v["turnOrigin"], &mut h);
-                hash_value(&v["error"], &mut h);
-                h.finish_128()
-            }
-            "attachment" => {
-                let att = &v["attachment"];
-                if att.is_null() {
-                    return false;
-                }
-                let mut h = Sha256::new();
-                hash_tag(&mut h, "att", kind);
-                hash_value(att, &mut h);
-                hash_value(&v["isMeta"], &mut h);
-                hash_value(&v["isSidechain"], &mut h);
-                hash_value(&v["origin"], &mut h);
-                hash_value(&v["renderedRole"], &mut h);
-                h.finish_128()
-            }
-            "system" => {
-                let Some(sub) = v["subtype"].as_str().filter(|s| CONVERSATION_SYSTEM.contains(s)) else {
-                    return false;
-                };
-                let mut h = Sha256::new();
-                hash_tag(&mut h, "sys", sub);
-                hash_value(&v["content"], &mut h);
-                hash_value(&v["level"], &mut h);
-                hash_value(&v["compactMetadata"], &mut h);
-                hash_value(&v["error"], &mut h);
-                hash_value(&v["task_id"], &mut h);
-                hash_value(&v["status"], &mut h);
-                hash_value(&v["summary"], &mut h);
-                hash_value(&v["result"], &mut h);
-                hash_value(&v["isApiErrorMessage"], &mut h);
-                h.finish_128()
-            }
-            "queue-operation" => {
-                if v["operation"].as_str() != Some("enqueue") {
-                    return false;
-                }
-                let mut h = Sha256::new();
-                hash_tag(&mut h, "qop", "enqueue");
-                hash_value(&v["content"], &mut h);
-                h.finish_128()
-            }
-            _ => return false,
+        let recognized = match kind {
+            "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
+            "attachment" => !v["attachment"].is_null(),
+            "system" => v["subtype"].as_str().is_some_and(|s| CONVERSATION_SYSTEM.contains(&s)),
+            "queue-operation" => v["operation"].as_str() == Some("enqueue"),
+            _ => false,
         };
+        if !recognized {
+            return false;
+        }
+        let mut h = Context::new(&SHA256);
+        hash_record(v, &mut h);
+        self.turns.push(finish_sha256(h));
 
-        self.turns.push(turn_hash);
         let at = v["timestamp"].as_str().and_then(crate::transcript::timestamp_ms);
         if let Some(at) = at {
             self.last_turn_ms = Some(self.last_turn_ms.map_or(at, |l| l.max(at)));
@@ -420,19 +408,36 @@ fn prompt_texts(content: &Value) -> Vec<String> {
         .collect()
 }
 
-fn hash_str(h: &mut Sha256, s: &str) {
+fn finish_sha256(context: Context) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(context.finish().as_ref());
+    bytes
+}
+
+fn hash_str(h: &mut Context, s: &str) {
     h.update(&(s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
 }
 
-fn hash_tag(h: &mut Sha256, domain: &str, kind: &str) {
-    hash_str(h, domain);
-    hash_str(h, kind);
+/// Hashes a whole transcript record object after stripping only top-level [`PER_COPY_FIELDS`].
+fn hash_record(v: &Value, h: &mut Context) {
+    let Value::Object(o) = v else {
+        hash_value(v, h);
+        return;
+    };
+    let mut keys: Vec<&String> = o.keys().filter(|k| !PER_COPY_FIELDS.contains(&k.as_str())).collect();
+    keys.sort();
+    h.update(&[5]);
+    h.update(&(keys.len() as u64).to_le_bytes());
+    for k in keys {
+        hash_str(h, k);
+        hash_value(&o[k], h);
+    }
 }
 
 /// Hashes a JSON value with its objects' keys in sorted order, so two copies written with keys in
 /// another order still match.
-fn hash_value(v: &Value, h: &mut Sha256) {
+fn hash_value(v: &Value, h: &mut Context) {
     match v {
         Value::Null => h.update(&[0]),
         Value::Bool(b) => h.update(&[1, u8::from(*b)]),
@@ -465,7 +470,7 @@ fn hash_value(v: &Value, h: &mut Sha256) {
 }
 
 /// Whether `part` is an ordered subsequence of `whole` (counting repeats).
-fn subsequence(part: &[[u8; 16]], whole: &[[u8; 16]]) -> bool {
+fn subsequence(part: &[[u8; 32]], whole: &[[u8; 32]]) -> bool {
     let mut rest = whole;
     for want in part {
         let Some(at) = rest.iter().position(|h| h == want) else { return false };
@@ -550,7 +555,7 @@ pub fn find_with_ambiguous(
         }
     }
 
-    let mut by_first: HashMap<[u8; 16], Vec<usize>> = HashMap::new();
+    let mut by_first: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
     for (i, t) in all.iter().enumerate() {
         if let Some(&first) = t.turns.first() {
             by_first.entry(first).or_default().push(i);
@@ -628,26 +633,162 @@ fn sibling_folder(transcript: &Path) -> Option<PathBuf> {
     Some(transcript.parent()?.join(stem))
 }
 
+/// Content and filesystem-identity snapshot of a sibling `<id>/` folder taken before the
+/// transcript moves, so [`verify_folder_snapshot`] can prove nothing in or about the folder
+/// changed before the folder itself moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderSnapshot {
+    canonical: PathBuf,
+    identity: (u64, u64),
+    digest: [u8; 32],
+}
+
+impl FolderSnapshot {
+    /// Whether another tree, such as a backup, has the same relative paths and file bytes.
+    pub fn same_contents(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+/// Captures a content + identity snapshot of `folder` (refusing symlinks, special files,
+/// unreadable entries, or files over [`MAX_TRANSCRIPT`]).
+pub fn snapshot_folder(folder: &Path) -> Option<FolderSnapshot> {
+    let meta = std::fs::symlink_metadata(folder).ok()?;
+    if is_reparse(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(folder).ok()?;
+    let identity = dir_identity(folder)?;
+    let mut entries = Vec::new();
+    collect_folder_entries(folder, folder, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Context::new(&SHA256);
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (rel, is_dir, size, file_hash) in entries {
+        let name = rel.as_os_str().as_encoded_bytes();
+        h.update(&[u8::from(is_dir)]);
+        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(name);
+        h.update(&size.to_le_bytes());
+        h.update(&file_hash);
+    }
+    Some(FolderSnapshot { canonical, identity, digest: finish_sha256(h) })
+}
+
+/// Re-verifies `folder` right before moving it: its canonical path, directory identity and full
+/// file contents must still match `expected`, and every file inside it must still exist
+/// byte-identical in `found.holder_key.file`'s sibling folder.
+pub fn verify_folder_snapshot(folder: &Path, expected: &FolderSnapshot, found: &Found) -> Result<(), String> {
+    let covered = folder_covered_by_holder(folder, &found.holder_key.file);
+    let now = snapshot_folder(folder)
+        .ok_or_else(|| "its contents or identity could not be verified before moving".to_owned())?;
+    if now != *expected {
+        return Err("its contents or identity changed while the transcript was moving".to_owned());
+    }
+    if !covered {
+        return Err("its contents no longer match the holder's folder".to_owned());
+    }
+    Ok(())
+}
+
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_BACKUP_SEMANTICS` opens a directory for
+        // metadata queries with access mask 0 and full sharing, then closes it immediately.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is valid and `info` is writable.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) } != 0;
+        // SAFETY: closes the handle opened above.
+        unsafe { CloseHandle(handle) };
+        if !ok {
+            return None;
+        }
+        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+        (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+fn collect_folder_entries(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool, u64, [u8; 32])>) -> Option<()> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if is_reparse(&meta) {
+            return None;
+        }
+        let rel = path.strip_prefix(root).ok()?.to_path_buf();
+        if meta.is_dir() {
+            out.push((rel, true, 0, [0; 32]));
+            collect_folder_entries(root, &path, out)?;
+        } else if meta.is_file() {
+            let (digest, _) = file_digest(&path, MAX_TRANSCRIPT)?;
+            out.push((rel, false, digest.bytes, digest.sha256));
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// True iff `candidate`'s sibling folder `<id>/` either does not exist, contains no files, or
 /// every file inside it exists byte-identical at the same relative path inside `holder`'s sibling
 /// folder (with no symlinks, unreadable entries or files over [`MAX_TRANSCRIPT`]).
 pub fn sibling_folder_covered(candidate: &Path, holder: &Path) -> bool {
     let Some(cand_dir) = sibling_folder(candidate) else { return false };
-    let meta = match std::fs::symlink_metadata(&cand_dir) {
+    match std::fs::symlink_metadata(&cand_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
         Err(_) => return false,
-        Ok(m) => m,
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+        Ok(_) => {}
+    }
+    folder_covered_by_holder(&cand_dir, holder)
+}
+
+fn folder_covered_by_holder(cand_dir: &Path, holder: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(cand_dir) else { return false };
+    if is_reparse(&meta) || !meta.is_dir() {
         return false;
     }
     let Some(hold_dir) = sibling_folder(holder) else { return false };
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&cand_dir), std::fs::canonicalize(&hold_dir))
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(cand_dir), std::fs::canonicalize(&hold_dir))
         && a == b
     {
         return false;
     }
-    walk_folder_matches(&cand_dir, &cand_dir, &hold_dir)
+    walk_folder_matches(cand_dir, cand_dir, &hold_dir)
 }
 
 fn walk_folder_matches(cand_root: &Path, dir: &Path, hold_root: &Path) -> bool {
@@ -656,7 +797,7 @@ fn walk_folder_matches(cand_root: &Path, dir: &Path, hold_root: &Path) -> bool {
         let Ok(entry) = entry else { return false };
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
-        if meta.file_type().is_symlink() {
+        if is_reparse(&meta) {
             return false;
         }
         if meta.is_dir() {
@@ -681,7 +822,7 @@ fn holder_file_matches(cand_file: &Path, cand_len: u64, hold_root: &Path, rel: &
     }
     // Verify `hold_root` and every intermediate component of `rel` is a real non-symlink dir.
     let Ok(root_meta) = std::fs::symlink_metadata(hold_root) else { return false };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if is_reparse(&root_meta) || !root_meta.is_dir() {
         return false;
     }
     let mut cur = hold_root.to_path_buf();
@@ -692,13 +833,13 @@ fn holder_file_matches(cand_file: &Path, cand_len: u64, hold_root: &Path, rel: &
     for comp in &components[..components.len() - 1] {
         cur.push(comp);
         let Ok(m) = std::fs::symlink_metadata(&cur) else { return false };
-        if m.file_type().is_symlink() || !m.is_dir() {
+        if is_reparse(&m) || !m.is_dir() {
             return false;
         }
     }
     cur.push(components[components.len() - 1]);
     let Ok(hold_meta) = std::fs::symlink_metadata(&cur) else { return false };
-    if hold_meta.file_type().is_symlink() || !hold_meta.is_file() || hold_meta.len() != cand_len {
+    if is_reparse(&hold_meta) || !hold_meta.is_file() || hold_meta.len() != cand_len {
         return false;
     }
     files_byte_identical(cand_file, &cur, cand_len)
@@ -742,7 +883,7 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
 /// and any file exceeding `max` bytes).
 pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
     let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || is_reparse(&meta) {
         return None;
     }
     let mut f = File::open(file).ok()?;
@@ -750,7 +891,7 @@ pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
     if before.size() > max {
         return None;
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -768,7 +909,7 @@ pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
     if after != before || total != before.size() {
         return None;
     }
-    Some((Digest { bytes: total, sha256: hasher.finish() }, after.modified_ms()))
+    Some((Digest { bytes: total, sha256: finish_sha256(hasher) }, after.modified_ms()))
 }
 
 /// Computes the SHA-256 digest of the first `prefix_len` bytes of `file` (refusing symlinks,
@@ -778,11 +919,11 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
         return None;
     }
     let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || is_reparse(&meta) {
         return None;
     }
     let mut f = File::open(file).ok()?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut buf = [0u8; 64 * 1024];
     let mut remaining = prefix_len;
     while remaining > 0 {
@@ -794,7 +935,7 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
         hasher.update(&buf[..n]);
         remaining -= n as u64;
     }
-    Some(Digest { bytes: prefix_len, sha256: hasher.finish() })
+    Some(Digest { bytes: prefix_len, sha256: finish_sha256(hasher) })
 }
 
 /// Checks right before recycling (after the Recycle Bin preflight) that a scan finding still holds:
@@ -807,6 +948,9 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
 ///
 /// On any mismatch or read error, returns `Err` so the caller keeps the session.
 pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
+    if !found.kind.recyclable() {
+        return Err(Kept::ReportOnly);
+    }
     if found.digest.bytes == 0 || found.digest.bytes > MAX_TRANSCRIPT {
         return Err(Kept::Changed);
     }

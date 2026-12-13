@@ -13,7 +13,7 @@ use std::time::Instant;
 use claude_switch_core::delete::Bin;
 use claude_switch_core::duplicates::{self, Entry, FileKey, Found, Kind};
 use claude_switch_core::sessions::{folder_key, folder_name};
-use claude_switch_core::{Config, Roots, Session};
+use claude_switch_core::{Config, Refusal, Roots, Session};
 use mdshared_app::job::Job;
 use mdshared_ui::check::{TICK, Tick, draw_tick};
 use mdshared_ui::gfx::{Face, Painter, Rect};
@@ -99,6 +99,12 @@ enum DeleteOutcome {
         linked_folder: Option<PathBuf>,
     },
     Kept {
+        title: String,
+        why: String,
+    },
+    /// The item disappeared without confirmation that it entered the Recycle Bin; its backup copy
+    /// was preserved and is named in `why`.
+    Unconfirmed {
         title: String,
         why: String,
     },
@@ -210,9 +216,20 @@ impl AppState {
         out
     }
 
+    /// Why a duplicates row cannot be ticked: running/open/pinned, or report-only (`HandedOver`).
+    fn row_block(&self, id: &str, kind: Kind) -> Option<&'static str> {
+        if let Some(block) = self.delete_block(id) {
+            Some(block)
+        } else if !kind.recyclable() {
+            Some("Report only \u{2014} summary only")
+        } else {
+            None
+        }
+    }
+
     /// Updates an open duplicates dialog when running state, tabs, or ambiguity change: drops
     /// sessions that are now running or open in a live tab, and refreshes disabled reasons
-    /// (keeping sleeping tabs listed but disabled).
+    /// (keeping sleeping tabs and report-only handovers listed but disabled).
     pub(crate) fn sync_duplicates_dialog(&mut self) {
         if !matches!(self.dialog, Some(Dialog::Duplicates(_))) {
             return;
@@ -221,7 +238,7 @@ impl AppState {
         let ambiguous = self.ambiguous_ids.clone();
         let blocks: Vec<(RowKey, Option<&'static str>)> = match &self.dialog {
             Some(Dialog::Duplicates(d)) => match &d.rows {
-                Some(rows) => rows.iter().map(|r| (r.key.clone(), self.delete_block(&r.id))).collect(),
+                Some(rows) => rows.iter().map(|r| (r.key.clone(), self.row_block(&r.id, r.found.kind))).collect(),
                 None => return,
             },
             _ => return,
@@ -313,7 +330,7 @@ impl AppState {
                 // account's file that shares the same session id.
                 let s = self.session_by_key(&f.key).filter(|s| s.id == f.id)?;
                 let holder = self.session_by_key(&f.holder_key).filter(|h| h.id == f.holder)?;
-                let block = self.delete_block(&s.id);
+                let block = self.row_block(&s.id, f.kind);
                 Some(Row {
                     key: f.key.clone(),
                     id: s.id.clone(),
@@ -361,7 +378,9 @@ impl AppState {
             .map(|row| {
                 let low = row.id.to_ascii_lowercase();
                 let swapped = self.by_id.get(&row.id).is_some_and(|&i| self.row_key(&self.sessions[i]) != row.key);
-                let preflight_kept = if live.contains(&low) {
+                let preflight_kept = if !row.found.kind.recyclable() {
+                    Some(duplicates::Kept::ReportOnly.text().into())
+                } else if live.contains(&low) {
                     Some("It is open in a running tab or process. Close it first.".into())
                 } else if self.ambiguous_ids.contains(&low) {
                     Some("another account holds a transcript with the same session id. Kept.".into())
@@ -370,9 +389,9 @@ impl AppState {
                 } else if self.session_by_key(&row.key).is_none() {
                     Some("it is no longer in the list. Scan again.".into())
                 } else {
-                    self.delete_block(&row.id).map(crate::delete::block_text)
+                    self.delete_block(&row.id).map(block_text)
                 };
-                let moved_to = self.moved_pin_target(&row.id);
+                let moved_to = self.marks.handed_over_to(&row.id).filter(|to| self.marks.pinned(to)).map(str::to_owned);
                 DeleteItem { id: row.id, key: row.key, title: row.title, found: row.found, moved_to, preflight_kept }
             })
             .collect();
@@ -420,6 +439,7 @@ impl AppState {
     /// Applies the background delete worker's results on the window thread and reports to the user.
     fn finish_delete_duplicates(&mut self, now: Instant, report: DeleteReport) {
         let mut done = 0usize;
+        let mut needs_refresh = false;
         let mut problems = Vec::new();
         let mut removed_ids = Vec::new();
         for outcome in report.outcomes {
@@ -427,11 +447,15 @@ impl AppState {
                 DeleteOutcome::Kept { title, why } => {
                     problems.push(format!("\u{201c}{title}\u{201d} was kept: {why}"));
                 }
+                DeleteOutcome::Unconfirmed { title, why } => {
+                    needs_refresh = true;
+                    problems.push(format!("\u{201c}{title}\u{201d}: {why}"));
+                }
                 DeleteOutcome::Moved { id, key, title, folder_error, linked_folder } => {
                     done += 1;
                     let mut item_problems = Vec::new();
                     if let Some((folder, err)) = folder_error {
-                        item_problems.push(format!("its folder {} was not moved ({err}).", folder.display()));
+                        item_problems.push(format!("its folder {} needs attention. {err}", folder.display()));
                     }
                     if let Some(link) = linked_folder {
                         item_problems.push(format!("{} is a link and was left in place.", link.display()));
@@ -441,7 +465,7 @@ impl AppState {
                     self.sessions
                         .retain(|s| RowKey { account: account_of(config, &s.file), file: s.file.clone() } != key);
                     if !self.sessions.iter().any(|s| s.id == id) {
-                        item_problems.extend(self.forget_deleted_metadata(
+                        item_problems.extend(self.duplicates_forget_metadata(
                             &report.roots,
                             &id,
                             item_problems.is_empty(),
@@ -458,7 +482,9 @@ impl AppState {
             }
         }
         if done > 0 {
-            self.finish_dropped_sessions(&removed_ids, now);
+            self.duplicates_finish_dropped(&removed_ids, now);
+        } else if needs_refresh {
+            self.refresh(now);
         }
         if problems.is_empty() {
             self.toast(format!("Moved {done} session(s) to the Recycle Bin"), now);
@@ -467,16 +493,88 @@ impl AppState {
             self.warn("Not every duplicate was deleted", format!("{lead}\n\n{}", problems.join("\n")));
         }
     }
+
+    /// Removes marks, kept summary and closed-request notice for a session moved by duplicates
+    /// cleanup (kept separate from `delete.rs` so the list's Delete stays untouched).
+    fn duplicates_forget_metadata(&mut self, roots: &Roots, id: &str, clear_closed_request: bool) -> Vec<String> {
+        let mut problems = Vec::new();
+        self.drain_marks();
+        if self.marks.forget(id) {
+            if self.marks_read_only {
+                problems.push("its marks were not removed: marks.json is read-only in this window.".into());
+            } else if let Err(e) = self.marks.save(roots) {
+                problems.push(format!("its marks were not removed yet ({e})."));
+            }
+        }
+        self.meaning.cache.digests.remove(id);
+        self.meaning.forgotten.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
+        let path = claude_switch_core::meaning::Cache::path(roots);
+        let mut cache = claude_switch_core::meaning::Cache::load(&path);
+        if cache.digests.remove(id).is_some()
+            && let Err(e) = cache.save(&path)
+        {
+            problems.push(format!("its kept summary was not removed ({e})."));
+        }
+        if clear_closed_request && problems.is_empty() {
+            self.forget_closed_request(id);
+        }
+        problems
+    }
+
+    /// Rebuilds the list indexes after duplicates cleanup drops moved sessions, then refreshes.
+    fn duplicates_finish_dropped(&mut self, removed_ids: &[String], now: Instant) {
+        self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
+        for id in removed_ids {
+            if !self.by_id.contains_key(id) {
+                self.archive_picks.remove(id);
+                if self.selected.as_deref() == Some(id.as_str()) {
+                    self.selected = None;
+                    self.details_reader = None;
+                }
+            }
+        }
+        self.rebuild_threads();
+        self.rebuild_view();
+        if self.selected.is_none() {
+            self.select_first();
+        }
+        self.refresh(now);
+    }
 }
 
-/// Runs off the window's thread: refuses any item that is a holder of another item in the batch,
-/// re-checks cross-account uniqueness and saved pins, checks the Recycle Bin, then re-reads both
-/// content digests and sibling folders right before moving via `delete_to_bin`.
+/// Same unsaved-pin wording as `delete.rs`, kept private to duplicates cleanup.
+const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json could not be saved yet (another window was writing it), so as saved it is still pinned. Switch saves it again; delete the original by hand after that.";
+
+fn saved_pin_check(roots: &Roots, id: &str, moved_to: Option<&str>) -> Result<(), String> {
+    let saved = claude_switch_core::marks::Marks::load(roots).map_err(|e| e.to_string())?;
+    if !saved.pinned(id) {
+        return Ok(());
+    }
+    match moved_to {
+        Some(to) if !saved.pinned(to) => Err(PIN_NOT_SAVED.into()),
+        _ => Err(block_text("Pinned")),
+    }
+}
+
+fn block_text(block: &str) -> String {
+    match block {
+        "Running" => "It is running. Close it first.".into(),
+        "Open in a tab" => "It is open in a tab. Close the tab first.".into(),
+        "Pinned" => "It is pinned. Unpin it first.".into(),
+        other => other.into(),
+    }
+}
+
+/// Runs off the window's thread: refuses report-only rows and any item that is a holder of another
+/// item in the batch, re-checks cross-account uniqueness and saved pins, checks the Recycle Bin,
+/// re-reads both content digests and snapshots the sibling folder before creating a safety backup
+/// and moving, and re-checks the sibling folder right before its own move via `delete_to_bin`.
 fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: Vec<DeleteItem>) -> DeleteReport {
     let mut held_keys: HashSet<RowKey> = HashSet::new();
     let mut held_paths: HashSet<PathBuf> = HashSet::new();
     for item in &items {
-        if item.preflight_kept.is_none() {
+        if item.preflight_kept.is_none() && item.found.kind.recyclable() {
             held_keys.insert(item.found.holder_key.clone());
             held_paths.insert(physical_path(&item.found.holder_key.file));
         }
@@ -485,6 +583,10 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
     for item in items {
         if let Some(why) = item.preflight_kept {
             outcomes.push(DeleteOutcome::Kept { title: item.title, why });
+            continue;
+        }
+        if !item.found.kind.recyclable() {
+            outcomes.push(DeleteOutcome::Kept { title: item.title, why: duplicates::Kept::ReportOnly.text().into() });
             continue;
         }
         if held_keys.contains(&item.key) || held_paths.contains(&physical_path(&item.key.file)) {
@@ -496,7 +598,7 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             continue;
         }
         let also = || {
-            crate::delete::saved_pin_check(&roots, &item.id, item.moved_to.as_deref())?;
+            saved_pin_check(&roots, &item.id, item.moved_to.as_deref())?;
             let (ambiguous, partial) = claude_switch_core::sessions::ambiguous_transcript_ids(&config);
             if partial {
                 return Err("could not verify all accounts' project folders. Nothing was deleted.".into());
@@ -506,9 +608,46 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             }
             Ok(())
         };
-        // Runs after the Recycle Bin preflight check and immediately before recycling.
-        let verify = |_plan: &claude_switch_core::delete::Plan| {
-            duplicates::still_holds(&item.found, crate::list::now_ms()).map_err(|k| k.text().to_owned())
+        let folder_snap: std::cell::RefCell<Option<duplicates::FolderSnapshot>> = std::cell::RefCell::new(None);
+        // Runs after bin preflight and again after backing up, before the transcript moves.
+        let verify_transcript = |plan: &claude_switch_core::delete::Plan, backup: Option<&Path>| {
+            if let Some(backup) = backup {
+                let file = backup.join(plan.transcript.file_name().unwrap_or_default());
+                if !duplicates::file_digest(&file, item.found.digest.bytes)
+                    .is_some_and(|(digest, _)| digest == item.found.digest)
+                {
+                    return Err("the backup transcript could not be verified. Scan again.".into());
+                }
+                if let Some(folder) = &plan.folder {
+                    let saved = duplicates::snapshot_folder(&backup.join(folder.file_name().unwrap_or_default()));
+                    let expected = folder_snap.borrow();
+                    if !saved.as_ref().zip(expected.as_ref()).is_some_and(|(a, b)| a.same_contents(b)) {
+                        return Err("the backup folder could not be verified. Scan again.".into());
+                    }
+                }
+            }
+            if std::fs::canonicalize(&item.found.key.file).ok().as_ref() != Some(&plan.transcript) {
+                return Err(duplicates::Kept::Changed.text().into());
+            }
+            duplicates::still_holds(&item.found, crate::list::now_ms()).map_err(|k| k.text().to_owned())?;
+            if let Some(folder) = &plan.folder {
+                let snap = duplicates::snapshot_folder(folder)
+                    .ok_or_else(|| "its own folder could not be verified before moving. Scan again.".to_owned())?;
+                let mut expected = folder_snap.borrow_mut();
+                if expected.as_ref().is_some_and(|before| *before != snap) {
+                    return Err("its own folder changed while backing up. Scan again.".into());
+                }
+                *expected = Some(snap);
+            }
+            Ok(())
+        };
+        // Runs right before moving the sibling folder, after the transcript moved.
+        let verify_folder = |folder: &Path| {
+            let borrowed = folder_snap.borrow();
+            let Some(expected) = borrowed.as_ref() else {
+                return Err("its own folder was not snapshotted before the transcript moved".into());
+            };
+            duplicates::verify_folder_snapshot(folder, expected, &item.found)
         };
         match claude_switch_core::delete::delete_to_bin(
             &roots,
@@ -517,7 +656,7 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             &item.key.file,
             recycle.as_ref(),
             also,
-            verify,
+            (verify_transcript, verify_folder),
         ) {
             Ok(outcome) => {
                 let folder_error =
@@ -529,6 +668,9 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
                     folder_error,
                     linked_folder: outcome.plan.linked_folder,
                 });
+            }
+            Err(Refusal::RecycleUnconfirmed(why)) => {
+                outcomes.push(DeleteOutcome::Unconfirmed { title: item.title, why });
             }
             Err(e) => outcomes.push(DeleteOutcome::Kept { title: item.title, why: e.to_string() }),
         }
@@ -666,9 +808,9 @@ impl DuplicatesDialog {
             Some(msg) => (msg.as_str(), pal.warn),
             None => (
                 "\u{201c}All in\u{201d}: every conversation record appears in order in a longer session. \
-                 \u{201c}Handed over\u{201d}: an opening handover names it, with every turn before. Running \
-                 sessions, live tabs, oversized or unverifiable transcripts and files changed in the last \
-                 15 minutes are left out. Nothing is ticked by default; ticked ones move to the Recycle Bin only.",
+                 \u{201c}Handed over\u{201d}: report only (the other session holds a summary, not its turns). \
+                 Running sessions, live tabs, oversized or unverifiable transcripts and files changed in the \
+                 last 15 minutes are left out. Nothing is ticked by default; ticked copies move to the Recycle Bin only.",
                 pal.muted,
             ),
         };

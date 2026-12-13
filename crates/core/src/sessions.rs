@@ -295,20 +295,46 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
                 continue;
             }
         };
-        for folder in folders.flatten() {
-            if folder.file_name() == "subagents"
-                || crate::naming::is_private_project(&folder.file_name())
-                || !folder.path().is_dir()
-            {
+        for folder in folders {
+            let Ok(folder) = folder else {
+                next.mark_partial();
                 continue;
+            };
+            if folder.file_name() == "subagents" || crate::naming::is_private_project(&folder.file_name()) {
+                continue;
+            }
+            match std::fs::metadata(folder.path()) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    next.mark_partial();
+                    continue;
+                }
             }
             let Ok(files) = std::fs::read_dir(folder.path()) else {
                 next.mark_partial();
                 continue;
             };
-            for file in files.flatten() {
-                if !file.file_type().is_ok_and(|t| t.is_file()) {
+            for file in files {
+                let Ok(file) = file else {
+                    next.mark_partial();
                     continue;
+                };
+                match file.file_type() {
+                    Ok(t) if t.is_file() => {}
+                    Ok(t) if t.is_symlink() => match std::fs::metadata(file.path()) {
+                        Ok(m) if m.is_file() => {}
+                        Ok(_) => continue,
+                        Err(_) => {
+                            next.mark_partial();
+                            continue;
+                        }
+                    },
+                    Ok(_) => continue,
+                    Err(_) => {
+                        next.mark_partial();
+                        continue;
+                    }
                 }
                 let path = file.path();
                 if let Some(stem_id) = transcript_id(&path) {
@@ -431,25 +457,25 @@ pub fn ambiguous_transcript_ids(config: &Config) -> (HashSet<String>, bool) {
         if !seen.insert(canonical) {
             continue;
         }
-        let folders = match std::fs::read_dir(&projects) {
-            Ok(folders) => folders,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    partial = true;
-                }
-                continue;
-            }
+        let Ok(folders) = std::fs::read_dir(&projects) else {
+            partial = true;
+            continue;
         };
         for folder in folders {
             let Ok(folder) = folder else {
                 partial = true;
                 continue;
             };
-            if folder.file_name() == "subagents"
-                || crate::naming::is_private_project(&folder.file_name())
-                || !folder.path().is_dir()
-            {
+            if folder.file_name() == "subagents" || crate::naming::is_private_project(&folder.file_name()) {
                 continue;
+            }
+            match std::fs::metadata(folder.path()) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    partial = true;
+                    continue;
+                }
             }
             let Ok(files) = std::fs::read_dir(folder.path()) else {
                 partial = true;
@@ -460,8 +486,21 @@ pub fn ambiguous_transcript_ids(config: &Config) -> (HashSet<String>, bool) {
                     partial = true;
                     continue;
                 };
-                if !file.file_type().is_ok_and(|t| t.is_file()) {
-                    continue;
+                match file.file_type() {
+                    Ok(t) if t.is_file() => {}
+                    Ok(t) if t.is_symlink() => match std::fs::metadata(file.path()) {
+                        Ok(m) if m.is_file() => {}
+                        Ok(_) => continue,
+                        Err(_) => {
+                            partial = true;
+                            continue;
+                        }
+                    },
+                    Ok(_) => continue,
+                    Err(_) => {
+                        partial = true;
+                        continue;
+                    }
                 }
                 let path = file.path();
                 if let Some(stem_id) = transcript_id(&path) {

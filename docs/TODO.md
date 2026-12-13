@@ -153,22 +153,26 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13; done 2026-12-13 on
   `todo/clean-duplicates`): the archive menu and the palette (command id 251) open a dialog that
   scans transcripts within a 64 MiB limit off the window's thread (`claude_switch_core::duplicates`,
-  tagged with a scan generation number) and compares every conversation-carrying record (`user`,
-  `assistant`, `attachment`, `toolUseResult`, conversation `system` subtypes, `queue-operation`
-  enqueues) using an explicit bookkeeping allow-list; malformed lines, unknown types, ambiguous
-  ids across accounts (tracked before deduplication in `sessions::ScanCache`), live tabs,
-  undated original turns and candidates with unheld sibling-folder files are kept. Two kinds are
-  listed with their holder: "all in" (strictly shorter ordered subsequence counting repeats) and
-  "handed over" (opening human message only, counting image/attachment openers, recognising both
-  `## Source session` / `ID:` and `"Read the handover file at …"`). Rows are keyed by account and
-  path, none ticked by default, and update live when running state changes (sleeping tabs stay
-  listed disabled). Conflicting holders ticked alongside their copies are unticked with a notice.
-  Delete runs on a background `Job` via `delete::delete_to_bin` (keeping the list's own Delete
-  unchanged), using Windows `IFileOperation` recycle-only (`FOFX_RECYCLEONDELETE` + progress sink)
-  and re-verifying full candidate SHA-256, holder prefix SHA-256, 15-minute quiet window and
-  sibling folder files right before moving. DESIGN.md "Clean up duplicates". Checked: core and
-  window tests covering every review finding and negative case. Not seen: the running app on the
-  owner's sessions (the 8 found by hand on 2026-12-10).
+  tagged with a scan generation number) and compares whole conversation-carrying records after
+  stripping only `PER_COPY_FIELDS` (`sessionId`, `uuid`, `parentUuid`, `logicalParentUuid`,
+  `sourceToolAssistantUUID`, `timestamp`, `cwd`), ignoring only non-displayed bookkeeping types;
+  malformed lines, unknown types, ambiguous ids across accounts (tracked before deduplication in
+  `sessions::ScanCache`, with any metadata error marking partial), live tabs, undated original
+  turns and candidates with unheld sibling-folder files are kept. Two kinds are listed with their
+  holder: "all in" (strictly shorter ordered subsequence counting repeats; tickable) and "handed
+  over" (report-only, disabled and never tickable, opening human message only counting
+  image/attachment openers, recognising both `## Source session` / `ID:` and `"Read the handover
+  file at …"`). Rows are keyed by account and path, none ticked by default, and update live when
+  running state changes (sleeping tabs stay listed disabled). Conflicting holders ticked alongside
+  their copies are unticked with a notice. Delete runs on a background `Job` via
+  `delete::delete_to_bin` (leaving the list's own Delete verbatim from main), backs up the
+  transcript and folder under `<appdata>/claude-switch/duplicates-backup/` before moving via
+  Windows `IFileOperation` recycle-only (`FOFX_RECYCLEONDELETE`, progress sink, checked
+  `GetAnyOperationsAborted` HRESULT), re-verifies full candidate SHA-256, holder prefix SHA-256,
+  15-minute quiet window and sibling folder snapshot right before its own move, and keeps the
+  backup with an explicit path report if any item disappears unconfirmed. DESIGN.md "Clean up
+  duplicates". Checked: core and window tests covering every review finding and negative case. Not
+  seen: the running app on the owner's sessions (the 8 found by hand on 2026-12-10).
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project

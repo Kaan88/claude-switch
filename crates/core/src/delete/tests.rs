@@ -226,7 +226,6 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     assert!(bin.0.moved().is_empty() && s.transcript.is_file() && s.folder.is_dir());
     // The size counts the folder with everything in it.
     assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
-    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_ok(), "a small session on a fixed drive");
     // The user's own Delete is not held by it, whatever the size (the shell asks then).
     delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
     assert!(!s.transcript.exists());
@@ -258,15 +257,11 @@ fn list_delete_keeps_long_path_fallback_while_delete_to_bin_refuses_without_dele
         fn recycle(&self, path: &Path) -> io::Result<()> {
             self.0.recycle(path)
         }
-        fn check(&self, paths: &[&Path]) -> io::Result<()> {
-            RecycleBin.check(paths)
-        }
         fn check_recycle_only(&self, paths: &[&Path]) -> io::Result<()> {
-            RecycleBin.check_recycle_only(paths)
-        }
-        fn recycle_only(&self, path: &Path) -> io::Result<()> {
-            RecycleBin.check_recycle_only(&[path])?;
-            self.0.recycle(path)
+            if paths.iter().any(|path| too_long_for_bin(path)) {
+                return Err(io::Error::other(TOO_LONG_KEPT));
+            }
+            Ok(())
         }
     }
 
@@ -277,21 +272,13 @@ fn list_delete_keeps_long_path_fallback_while_delete_to_bin_refuses_without_dele
     let bin = Checked(s.bin());
 
     // `delete_to_bin` refuses and keeps everything untouched.
-    let Err(Refusal::Io(why)) = delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), |_| Ok(()))
+    let Err(Refusal::Io(why)) =
+        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
     else {
         panic!("expected refusal")
     };
     assert!(why.contains(TOO_LONG_KEPT) && why.contains("Nothing was deleted"), "{why}");
     assert!(bin.0.moved().is_empty() && s.transcript.is_file() && deep.join("r.txt").is_file());
-
-    // `RecycleBin::recycle_only` itself refuses too-long paths directly and never removes them.
-    let err = RecycleBin.recycle_only(&s.folder).unwrap_err();
-    assert!(err.to_string().contains(TOO_LONG_KEPT), "{err}");
-    assert!(deep.join("r.txt").is_file());
-
-    // Meanwhile, the list's own `RecycleBin::check` (2026-12-07) still allows too-long folders.
-    assert!(RecycleBin.check(&[&s.transcript, &s.folder]).is_ok());
-    assert!(RecycleBin.check_recycle_only(&[&s.transcript, &s.folder]).is_err());
 
     // And the list's own `delete` with `FolderBin` still succeeds as on main.
     delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
@@ -299,7 +286,9 @@ fn list_delete_keeps_long_path_fallback_while_delete_to_bin_refuses_without_dele
     s.untouched();
 }
 
-/// `delete_to_bin` runs `verify` after `check_recycle_only` and before any `recycle_only` call.
+/// `delete_to_bin` runs `verify_transcript` after `check_recycle_only` and before any
+/// `recycle_only` call, runs `verify_folder` right before moving the sibling folder, and cleans up
+/// its safety backup once every item is confirmed in the bin.
 #[test]
 fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
     use std::sync::{Arc, Mutex};
@@ -326,7 +315,8 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
     let s = setup("delete-to-bin-order");
     let log = Arc::new(Mutex::new(Vec::new()));
     let bin = TracingBin { inner: s.bin(), log: Arc::clone(&log) };
-    let log_v = Arc::clone(&log);
+    let log_t = Arc::clone(&log);
+    let log_f = Arc::clone(&log);
     delete_to_bin(
         &s.roots,
         &s.config,
@@ -334,16 +324,44 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
         &s.transcript,
         &bin,
         || Ok(()),
-        |_| {
-            log_v.lock().unwrap().push("verify");
-            Ok(())
-        },
+        (
+            |_, backup| {
+                let step = if let Some(backup) = backup {
+                    assert_eq!(
+                        std::fs::read(backup.join(format!("{ID}.jsonl"))).unwrap(),
+                        std::fs::read(&s.transcript).unwrap()
+                    );
+                    assert!(backup.join(ID).join("tool-results").join("r.txt").is_file());
+                    "verify_backup"
+                } else {
+                    "verify_transcript"
+                };
+                log_t.lock().unwrap().push(step);
+                Ok(())
+            },
+            |_| {
+                log_f.lock().unwrap().push("verify_folder");
+                Ok(())
+            },
+        ),
     )
     .unwrap();
-    assert_eq!(*log.lock().unwrap(), vec!["check_recycle_only", "verify", "recycle_only", "recycle_only"]);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "check_recycle_only",
+            "verify_transcript",
+            "verify_backup",
+            "recycle_only",
+            "verify_folder",
+            "recycle_only"
+        ]
+    );
     assert!(!s.transcript.exists() && !s.folder.exists());
+    let backup_root = s.roots.config_file().parent().unwrap().join("duplicates-backup");
+    assert_eq!(std::fs::read_dir(&backup_root).unwrap().count(), 0, "backup cleaned up after confirmed recycle");
 
-    // If `verify` refuses, `recycle_only` is never called and nothing moves.
+    // If `verify_transcript` refuses, `recycle_only` is never called and nothing moves.
     let s2 = setup("delete-to-bin-verify-refuse");
     let log2 = Arc::new(Mutex::new(Vec::new()));
     let bin2 = TracingBin { inner: s2.bin(), log: Arc::clone(&log2) };
@@ -354,39 +372,174 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
         &s2.transcript,
         &bin2,
         || Ok(()),
-        |_| Err("content digest changed".into()),
+        (|_, _| Err("content digest changed".into()), |_| Ok(())),
     )
     .unwrap_err();
     assert!(err.to_string().contains("content digest changed"), "{err}");
     assert_eq!(*log2.lock().unwrap(), vec!["check_recycle_only"]);
     assert!(s2.transcript.is_file() && s2.folder.is_dir());
+
+    let mut verified = false;
+    let err = delete_to_bin(
+        &s2.roots,
+        &s2.config,
+        ID,
+        &s2.transcript,
+        &bin2,
+        || Ok(()),
+        (
+            |_, backup| {
+                if backup.is_some() {
+                    return Err("transcript changed during backup".into());
+                }
+                verified = true;
+                Ok(())
+            },
+            |_| Ok(()),
+        ),
+    )
+    .unwrap_err();
+    assert!(verified && err.to_string().contains("transcript changed during backup"), "{err}");
+    assert!(bin2.inner.moved().is_empty());
+    assert!(s2.transcript.is_file() && s2.folder.is_dir());
 }
 
-/// The Windows `IFileOperation` progress sink aborts if `TSF_DELETE_RECYCLE_IF_POSSIBLE` is absent
-/// and rejects a delete that reports no Recycle Bin item.
+/// Finding 3: if a file arrives in the sibling folder while the transcript is moving,
+/// `verify_folder` runs right before the folder moves, keeps the folder untouched, and reports it.
+#[test]
+fn delete_to_bin_rechecks_folder_right_before_moving_it_and_keeps_changed_folder() {
+    struct RacyBin {
+        inner: FolderBin,
+        folder: PathBuf,
+    }
+    impl Bin for RacyBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.inner.recycle(path)
+        }
+        fn recycle_only(&self, path: &Path) -> io::Result<()> {
+            self.inner.recycle(path)?;
+            if path.extension().is_some_and(|e| e == "jsonl") {
+                put(&self.folder.join("tool-results").join("late.txt"), "late output");
+            }
+            Ok(())
+        }
+    }
+
+    let s = setup("delete-to-bin-racy-folder");
+    let bin = RacyBin { inner: s.bin(), folder: s.folder.clone() };
+    let out = delete_to_bin(
+        &s.roots,
+        &s.config,
+        ID,
+        &s.transcript,
+        &bin,
+        || Ok(()),
+        (
+            |_, _| Ok(()),
+            |folder| {
+                if folder.join("tool-results").join("late.txt").exists() {
+                    Err("folder changed during transcript move".into())
+                } else {
+                    Ok(())
+                }
+            },
+        ),
+    )
+    .unwrap();
+    assert!(!s.transcript.exists(), "transcript moved");
+    assert!(s.folder.join("tool-results").join("late.txt").is_file(), "changed folder must be kept");
+    assert_eq!(bin.inner.moved().len(), 1, "only the transcript moved, never the folder");
+    assert!(
+        out.folder_error.as_deref().is_some_and(|e| e.contains("folder changed during transcript move")),
+        "{:?}",
+        out.folder_error
+    );
+}
+
+/// Finding 4: if the bin removes an item without confirming it landed in the Recycle Bin (e.g. a
+/// permanent nuke), `delete_to_bin` preserves the backup copy and reports its exact path.
+#[test]
+fn delete_to_bin_keeps_backup_and_reports_path_if_bin_nukes_without_confirming() {
+    struct NukingBin {
+        nuke_name: String,
+        inner: FolderBin,
+    }
+    impl Bin for NukingBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.inner.recycle(path)
+        }
+        fn recycle_only(&self, path: &Path) -> io::Result<()> {
+            if path.file_name().is_some_and(|n| n == self.nuke_name.as_str()) {
+                remove_for_good(path)?;
+                return Err(io::Error::other("the shell did not confirm a Recycle Bin item was created"));
+            }
+            self.inner.recycle(path)
+        }
+    }
+
+    // 1. Transcript nuked unconfirmed -> error names the kept backup, which holds the original bytes.
+    let s = setup("delete-to-bin-nuke-transcript");
+    let orig = std::fs::read(&s.transcript).unwrap();
+    let bin = NukingBin { nuke_name: format!("{ID}.jsonl"), inner: s.bin() };
+    let Err(Refusal::Io(msg)) =
+        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
+    else {
+        panic!("expected refusal")
+    };
+    assert!(msg.contains("may have been deleted permanently; a copy is kept at "), "{msg}");
+    assert!(!msg.contains("Nothing was deleted"), "must not claim nothing was deleted: {msg}");
+    let backup_root = s.roots.config_file().parent().unwrap().join("duplicates-backup");
+    let backups: Vec<PathBuf> = std::fs::read_dir(&backup_root).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(backups.len(), 1, "backup copy must be kept");
+    assert_eq!(std::fs::read(backups[0].join(format!("{ID}.jsonl"))).unwrap(), orig);
+    assert!(backups[0].join(ID).join("tool-results").join("r.txt").is_file());
+
+    // 2. Transcript confirmed, sibling folder nuked unconfirmed -> backup kept and reported in folder_error.
+    let s2 = setup("delete-to-bin-nuke-folder");
+    let bin2 = NukingBin { nuke_name: ID.into(), inner: s2.bin() };
+    let out = delete_to_bin(&s2.roots, &s2.config, ID, &s2.transcript, &bin2, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
+        .unwrap();
+    let ferr = out.folder_error.as_deref().expect("folder_error reported");
+    assert!(ferr.contains("may have been deleted permanently; a copy is kept at "), "{ferr}");
+    let backup_root2 = s2.roots.config_file().parent().unwrap().join("duplicates-backup");
+    let backups2: Vec<PathBuf> = std::fs::read_dir(&backup_root2).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(backups2.len(), 1);
+    assert_eq!(std::fs::read_to_string(backups2[0].join(ID).join("tool-results").join("r.txt")).unwrap(), "result");
+}
+
+/// The Windows `IFileOperation` progress sink aborts if `TSF_DELETE_RECYCLE_IF_POSSIBLE` is absent,
+/// rejects a delete that reports no Recycle Bin item, and rejects a failed `GetAnyOperationsAborted`
+/// HRESULT.
 #[cfg(windows)]
 #[test]
 fn windows_recycle_only_sink_fails_closed_when_permanent_delete_is_attempted() {
     use super::recycle_only::{SinkState, check_pre_delete, interpret_result, record_post_delete};
-    use windows_sys::Win32::Foundation::{E_ABORT, S_OK};
+    use windows_sys::Win32::Foundation::{E_ABORT, E_FAIL, S_OK};
     use windows_sys::Win32::UI::Shell::{COPYENGINE_E_RECYCLE_FORCE_NUKE, TSF_DELETE_RECYCLE_IF_POSSIBLE};
 
     let mut st = SinkState::default();
     assert_eq!(check_pre_delete(&mut st, 0), E_ABORT);
-    assert!(interpret_result(&st, E_ABORT, true).unwrap_err().to_string().contains("permanent delete"));
+    assert!(interpret_result(&st, E_ABORT, S_OK, true).unwrap_err().to_string().contains("permanent delete"));
 
     let mut st = SinkState::default();
     assert_eq!(check_pre_delete(&mut st, TSF_DELETE_RECYCLE_IF_POSSIBLE as u32), S_OK);
     record_post_delete(&mut st, S_OK, false);
-    assert!(interpret_result(&st, S_OK, false).unwrap_err().to_string().contains("Recycle Bin item"));
+    assert!(interpret_result(&st, S_OK, S_OK, false).unwrap_err().to_string().contains("Recycle Bin item"));
 
     let mut st = SinkState::default();
     assert_eq!(check_pre_delete(&mut st, TSF_DELETE_RECYCLE_IF_POSSIBLE as u32), S_OK);
     record_post_delete(&mut st, COPYENGINE_E_RECYCLE_FORCE_NUKE, false);
-    assert!(interpret_result(&st, S_OK, false).unwrap_err().to_string().contains("delete permanently"));
+    assert!(interpret_result(&st, S_OK, S_OK, false).unwrap_err().to_string().contains("delete permanently"));
 
     let mut st = SinkState::default();
     assert_eq!(check_pre_delete(&mut st, TSF_DELETE_RECYCLE_IF_POSSIBLE as u32), S_OK);
     record_post_delete(&mut st, S_OK, true);
-    assert!(interpret_result(&st, S_OK, false).is_ok());
+    assert!(
+        interpret_result(&st, S_OK, E_FAIL, false)
+            .unwrap_err()
+            .to_string()
+            .contains("verify whether the Recycle Bin move was aborted")
+    );
+    assert!(interpret_result(&st, S_OK, S_OK, true).is_err());
+    assert!(interpret_result(&st, S_OK, S_OK, false).is_ok());
 }

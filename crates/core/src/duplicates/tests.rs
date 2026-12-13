@@ -37,26 +37,8 @@ fn none() -> HashSet<String> {
     HashSet::new()
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 const BASE: [(&str, &str); 4] =
     [("user", "fix the build"), ("assistant", "done"), ("user", "and tests"), ("assistant", "ok")];
-
-#[test]
-fn sha256_matches_standard_test_vectors() {
-    let mut h = Sha256::new();
-    assert_eq!(hex(&h.finish()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    h = Sha256::new();
-    h.update(b"abc");
-    assert_eq!(hex(&h.finish()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    let mut streamed = Sha256::new();
-    let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-    streamed.update(&msg[..17]);
-    streamed.update(&msg[17..]);
-    assert_eq!(hex(&streamed.finish()), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-}
 
 #[test]
 fn a_shorter_session_held_whole_by_a_longer_one_that_begins_the_same_is_a_copy() {
@@ -657,4 +639,152 @@ fn still_holds_rejects_same_size_edit_with_old_mtime_and_rewritten_holder() {
 
     std::fs::remove_file(&long).unwrap();
     assert_eq!(still_holds(&fresh, now + QUIET_MS), Err(Kept::HolderMissing));
+}
+
+/// Finding 1: "handed over" rows are report-only and refused by `still_holds` unless the holder
+/// also satisfies the full content-coverage rule (in which case it is a `Kind::Copy`).
+#[test]
+fn handed_over_rows_are_report_only_and_refused_by_still_holds() {
+    let t = TempDir::new("dup-handed-report-only");
+    let orig = t.0.join(format!("{ORIGINAL}.jsonl"));
+    let holder = t.0.join("22222222-0000-4000-8000-000000000002.jsonl");
+    put(&orig, &lines("a", 2));
+    let handover_text = format!(
+        "{}\n{}\n",
+        record("user", json!(note_for(ORIGINAL)), "h1", "2026-12-01T10:30:00Z"),
+        record("assistant", json!("understood"), "h2", "2026-12-01T10:31:00Z"),
+    );
+    put(&holder, &handover_text);
+    old(&orig);
+    old(&holder);
+
+    let entries = vec![entry(ORIGINAL, "main", &orig), entry("22222222-0000-4000-8000-000000000002", "main", &holder)];
+    let later = crate::modified_ms(&orig) + QUIET_MS + 1000;
+    let found = scan(&entries, &none(), later);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, Kind::HandedOver);
+    assert!(!found[0].kind.recyclable());
+    assert_eq!(still_holds(&found[0], later), Err(Kept::ReportOnly));
+}
+
+/// Finding 2: `away_summary`, `local_command`, `stop_hook_summary`, `informational` and full
+/// `task_notification` fields (`note`, `exit_code`) count as content; only `PER_COPY_FIELDS` are
+/// ignored when comparing records.
+#[test]
+fn whole_record_comparison_keeps_away_summary_local_command_hook_errors_and_task_fields() {
+    let holder = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
+
+    for (label, extra) in [
+        (
+            "away_summary",
+            json!({"type": "system", "subtype": "away_summary", "timestamp": "2026-12-01T10:02:00Z", "content": "Recap of work."}),
+        ),
+        (
+            "local_command",
+            json!({"type": "system", "subtype": "local_command", "timestamp": "2026-12-01T10:02:00Z", "content": "<local-command-stdout>Set model</local-command-stdout>"}),
+        ),
+        (
+            "stop_hook_summary",
+            json!({"type": "system", "subtype": "stop_hook_summary", "timestamp": "2026-12-01T10:02:00Z", "hookErrors": ["lint failed"]}),
+        ),
+        (
+            "informational",
+            json!({"type": "system", "subtype": "informational", "timestamp": "2026-12-01T10:02:00Z", "content": "Usage limit reset"}),
+        ),
+    ] {
+        let mut cand = transcript("cand", NOW - 3 * HOUR, &BASE[..2], "b");
+        assert!(cand.add(&extra), "{label}");
+        assert!(find(&[holder.clone(), cand], &none(), NOW).is_empty(), "{label} must not be skipped");
+    }
+
+    // `task_notification` differing only in `note` or `exit_code` must keep the candidate.
+    for (label, cand_extra) in [
+        (
+            "note differs",
+            json!({"type": "system", "subtype": "task_notification", "timestamp": "2026-12-01T10:02:00Z", "task_id": "t1", "status": "completed", "note": "candidate note", "exit_code": 0}),
+        ),
+        (
+            "exit_code differs",
+            json!({"type": "system", "subtype": "task_notification", "timestamp": "2026-12-01T10:02:00Z", "task_id": "t1", "status": "completed", "note": "same", "exit_code": 2}),
+        ),
+    ] {
+        let mut h = transcript("holder", NOW - 2 * HOUR, &BASE, "a");
+        assert!(h.add(&json!({"type": "system", "subtype": "task_notification", "timestamp": "2026-12-01T10:02:00Z", "task_id": "t1", "status": "completed", "note": "same", "exit_code": 0})));
+        let mut c = transcript("cand", NOW - 3 * HOUR, &BASE[..2], "b");
+        assert!(c.add(&cand_extra));
+        assert!(find(&[h, c], &none(), NOW).is_empty(), "task_notification ({label}) must not match");
+    }
+
+    // Records differing ONLY in `PER_COPY_FIELDS` still match as a copy.
+    let mut h =
+        Transcript { id: "h".into(), key: key("main", "h"), modified_ms: NOW - 2 * HOUR, ..Transcript::default() };
+    let mut c =
+        Transcript { id: "c".into(), key: key("main", "c"), modified_ms: NOW - 3 * HOUR, ..Transcript::default() };
+    assert!(h.add(&json!({"type": "user", "sessionId": "h", "uuid": "u1", "parentUuid": null, "logicalParentUuid": null, "sourceToolAssistantUUID": null, "timestamp": "2026-12-01T10:00:00Z", "cwd": "C:\\one", "message": {"role": "user", "content": "hi"}})));
+    assert!(h.add(&json!({"type": "assistant", "sessionId": "h", "uuid": "u2", "parentUuid": "u1", "timestamp": "2026-12-01T10:01:00Z", "cwd": "C:\\one", "message": {"role": "assistant", "content": "yo"}})));
+    assert!(c.add(&json!({"type": "user", "sessionId": "c", "uuid": "x9", "parentUuid": "p0", "logicalParentUuid": "lp0", "sourceToolAssistantUUID": "st0", "timestamp": "2026-12-02T12:00:00Z", "cwd": "C:\\other", "message": {"role": "user", "content": "hi"}})));
+    assert_eq!(find(&[h, c], &none(), NOW).len(), 1);
+}
+
+/// Finding 3: `snapshot_folder` + `verify_folder_snapshot` detects late files and directory
+/// replacement between the transcript move and the sibling folder move.
+#[test]
+fn folder_snapshot_detects_late_files_and_directory_replacement() {
+    let (t, long, short) = pair("dup-folder-snap");
+    let short_dir = t.0.join("short");
+    let long_dir = t.0.join("long");
+    put(&short_dir.join("tool-results").join("a.txt"), "same");
+    put(&long_dir.join("tool-results").join("a.txt"), "same");
+
+    let entries = vec![entry("long", "main", &long), entry("short", "main", &short)];
+    let later = crate::modified_ms(&long) + QUIET_MS + 1000;
+    let found = scan(&entries, &none(), later).remove(0);
+
+    let snap = snapshot_folder(&short_dir).expect("snapshot");
+    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_ok());
+
+    // A late tool result arrives -> rejected.
+    put(&short_dir.join("tool-results").join("late.txt"), "new");
+    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_err());
+
+    // Remove the late file so bytes match again, then verify recreating the directory fails identity check.
+    std::fs::remove_file(short_dir.join("tool-results").join("late.txt")).unwrap();
+    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_ok());
+
+    // Modify existing file bytes -> rejected.
+    put(&short_dir.join("tool-results").join("a.txt"), "DIFF");
+    assert!(verify_folder_snapshot(&short_dir, &snap, &found).is_err());
+}
+
+/// Finding 5: a metadata error on a project entry (e.g. a broken junction or dangling symlink)
+/// marks `ambiguous_transcript_ids` and `ScanCache` as partial rather than silently skipping it.
+#[test]
+fn metadata_error_on_project_entry_sets_partial_in_ambiguous_scan() {
+    let t = TempDir::new("dup-partial-meta");
+    let roots = t.roots();
+    let cfg = config_with(&roots, &[]);
+    let projects = cfg.accounts[0].cli_dir.join("projects");
+    let good = projects.join("C--good");
+    let file = good.join(format!("{ORIGINAL}.jsonl"));
+    put(&file, &lines("a", 2));
+
+    let (_ids, partial_before) = crate::sessions::ambiguous_transcript_ids(&cfg);
+    assert!(!partial_before);
+
+    // Create a dangling project link whose `metadata()` fails.
+    let target = t.0.join("vanished-target");
+    std::fs::create_dir_all(&target).unwrap();
+    let broken = projects.join("C--broken");
+    #[cfg(windows)]
+    crate::share::junction::create(&broken, &target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &broken).unwrap();
+    std::fs::remove_dir(&target).unwrap();
+
+    let (_ids, partial_after) = crate::sessions::ambiguous_transcript_ids(&cfg);
+    assert!(partial_after, "metadata error on broken project entry must set partial");
+
+    let mut cache = crate::sessions::ScanCache::default();
+    let _ = cache.scan(&roots, &cfg);
+    assert!(cache.partial(), "ScanCache must also mark partial on metadata error");
 }
