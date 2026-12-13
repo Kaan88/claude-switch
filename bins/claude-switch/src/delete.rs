@@ -234,6 +234,7 @@ impl AppState {
             problems.push(format!("{} is a link and was left in place.", link.display()));
         }
         self.drain_marks();
+        crate::worker_calls::carry_forward(&roots, id, &self.marks);
         if self.marks.forget(id) {
             if self.marks_read_only {
                 problems.push("its marks were not removed: marks.json is read-only in this window.".into());

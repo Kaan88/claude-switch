@@ -7,7 +7,7 @@
 //! (`marks.json`), never for an unrelated session that happens to mention the same job id. A
 //! missing or unreadable file is an empty store: it is only a cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -124,6 +124,39 @@ impl Calls {
         sessions.iter().find_map(|session| self.get(session, job))
     }
 
+    /// Copies every call reachable through `removed`'s handover lineage onto each direct handover
+    /// child of `removed` (when the child has no entry of its own for that job), so recycling an
+    /// intermediate session B in A -> B -> C does not strand C without A's calls. Returns the
+    /// entries newly added.
+    pub fn carry_forward(&mut self, removed: &str, marks: &Marks, now_ms: u64) -> Self {
+        let mut added = Self::default();
+        let Some(removed_lower) = session_id(removed) else { return added };
+        let parents = acyclic_parents(marks);
+        let children: Vec<String> =
+            parents.iter().filter(|&(_, parent)| *parent == removed_lower).map(|(child, _)| child.clone()).collect();
+        if children.is_empty() {
+            return added;
+        }
+        let ancestors = lineage_from(&removed_lower, &parents);
+        // Closest ancestor wins if multiple sessions in the chain have an entry for the same job.
+        let mut reachable: BTreeMap<String, Arc<WorkerCall>> = BTreeMap::new();
+        for ancestor in &ancestors {
+            for ((session, job), (_, call)) in &self.calls {
+                if session == ancestor {
+                    reachable.entry(job.clone()).or_insert_with(|| call.clone());
+                }
+            }
+        }
+        for child in &children {
+            for (job, call) in &reachable {
+                if self.get(child, job).is_none() && self.remember(child, job, call, now_ms) {
+                    added.remember(child, job, call, now_ms);
+                }
+            }
+        }
+        added
+    }
+
     /// Keeps `call` for `(session, job)`, first seen at `now_ms`. True when that changed what is
     /// kept: a pair not kept before, or a call that now says something else (the newest reading
     /// wins). An empty call or an invalid session/job id is not kept.
@@ -176,25 +209,45 @@ impl Calls {
     }
 }
 
-/// The session and the sessions it follows by handover (`parentSessionId` in `marks`), newest
-/// first, lowercased. Empty when `session` is missing or not a session UUID; capped and cycle-safe.
-pub fn lineage(session: Option<&str>, marks: &Marks) -> Vec<String> {
-    let Some(first) = session else { return Vec::new() };
-    let Some(first_lower) = session_id(first) else { return Vec::new() };
-    let mut ids = vec![first_lower];
-    let mut current = first;
+/// Parent links from `marks`, indexed case-insensitively with cyclic edges dropped using the
+/// thread grouper's cycle detector (`grouping::thread_roots`).
+fn acyclic_parents(marks: &Marks) -> BTreeMap<String, String> {
+    let links = marks.parent_links();
+    let nodes: Vec<&str> = links.keys().map(String::as_str).collect();
+    let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let parents: Vec<Option<usize>> =
+        nodes.iter().map(|&id| links.get(id).and_then(|p| index.get(p.as_str()).copied())).collect();
+    let roots = crate::grouping::thread_roots(&parents);
+    // In `thread_roots`, a node with a parent inside `nodes` gets `roots[i] == i` iff it lies on
+    // a cycle; dropping those outgoing edges matches how the thread grouper isolates cycles.
+    nodes
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| !(parents[i].is_some() && roots[i] == i))
+        .filter_map(|(_, id)| Some((id.to_owned(), links.get(id)?.clone())))
+        .collect()
+}
+
+fn lineage_from(first_lower: &str, parents: &BTreeMap<String, String>) -> Vec<String> {
+    let mut ids = vec![first_lower.to_owned()];
+    let mut current = first_lower;
     while ids.len() <= FOLLOWS {
-        let Some(parent) = marks.parent(current).or_else(|| marks.parent(&current.to_ascii_lowercase())) else {
-            break;
-        };
-        let lower = parent.to_ascii_lowercase();
-        if ids.contains(&lower) {
+        let Some(parent) = parents.get(current) else { break };
+        if ids.contains(parent) {
             break;
         }
-        ids.push(lower);
+        ids.push(parent.clone());
         current = parent;
     }
     ids
+}
+
+/// The session and the sessions it follows by handover (`parentSessionId` in `marks`), newest
+/// first, lowercased. Empty when `session` is missing or not a session UUID; mixed-case mark keys
+/// are matched case-insensitively, cyclic edges are dropped, and walks are bounded.
+pub fn lineage(session: Option<&str>, marks: &Marks) -> Vec<String> {
+    let Some(first_lower) = session.and_then(session_id) else { return Vec::new() };
+    lineage_from(&first_lower, &acyclic_parents(marks))
 }
 
 /// What the bridge's own state file says of a job (the same as its `list`): its label, worker and
@@ -214,6 +267,7 @@ mod tests {
     const S1: &str = "11111111-1111-4111-8111-111111111111";
     const S2: &str = "22222222-2222-4222-8222-222222222222";
     const S3: &str = "33333333-3333-4333-8333-333333333333";
+    const S4: &str = "44444444-4444-4444-8444-444444444444";
     const S9: &str = "99999999-9999-4999-8999-999999999999";
 
     fn call(worker: &str, effort: Option<&str>) -> Arc<WorkerCall> {
@@ -272,6 +326,78 @@ mod tests {
         assert!(calls.remember(S9, "job_ab_1-review", &other, 20));
         assert_eq!(calls.get_for(&lineage(Some(S2), &marks), "job_ab_1-review"), Some(first));
         assert_eq!(calls.get_for(&lineage(Some(S9), &marks), "job_ab_1-review"), Some(other));
+    }
+
+    #[test]
+    fn lineage_indexes_mixed_case_marks_and_drops_cycles() {
+        let t = TempDir::new("worker-calls-marks-case-cycle");
+        let roots = t.roots();
+        let mixed_b = "AaAaAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+        let marks_path = roots.config_file().with_file_name("marks.json");
+        put(
+            &marks_path,
+            &json!({
+                "sessions": {
+                    mixed_b: { "parentSessionId": S1.to_uppercase() },
+                    S3: { "parentSessionId": mixed_b.to_ascii_lowercase() },
+                }
+            })
+            .to_string(),
+        );
+        let marks = Marks::load(&roots).unwrap();
+        assert_eq!(
+            lineage(Some(S3), &marks),
+            vec![S3.to_owned(), mixed_b.to_ascii_lowercase(), S1.to_owned()],
+            "lowercased parent id finds mixed-case key in marks.json"
+        );
+
+        // A -> B -> A is a cycle: neither A nor B inherits the other's call, and D -> A stops at A.
+        put(
+            &marks_path,
+            &json!({
+                "sessions": {
+                    S1: { "parentSessionId": S2 },
+                    S2: { "parentSessionId": S1 },
+                    S4: { "parentSessionId": S1 },
+                }
+            })
+            .to_string(),
+        );
+        let cyclic = Marks::load(&roots).unwrap();
+        let mut calls = Calls::default();
+        let call_a = call("deep", Some("high"));
+        let call_b = call("flash", Some("low"));
+        calls.remember(S1, "job_a_1", &call_a, 10);
+        calls.remember(S2, "job_b_1", &call_b, 10);
+        assert_eq!(lineage(Some(S1), &cyclic), vec![S1.to_owned()]);
+        assert_eq!(lineage(Some(S2), &cyclic), vec![S2.to_owned()]);
+        assert_eq!(lineage(Some(S4), &cyclic), vec![S4.to_owned(), S1.to_owned()]);
+        assert_eq!(calls.get_for(&lineage(Some(S1), &cyclic), "job_b_1"), None, "A must not inherit B in a cycle");
+        assert_eq!(calls.get_for(&lineage(Some(S2), &cyclic), "job_a_1"), None, "B must not inherit A in a cycle");
+        assert_eq!(calls.get_for(&lineage(Some(S4), &cyclic), "job_a_1"), Some(call_a));
+        assert_eq!(calls.get_for(&lineage(Some(S4), &cyclic), "job_b_1"), None);
+    }
+
+    #[test]
+    fn carrying_forward_keeps_calls_for_grandchild_after_middle_session_is_forgotten() {
+        let mut calls = Calls::default();
+        let call_a = call("deep", Some("high"));
+        assert!(calls.remember(S1, "job_ab_1-review", &call_a, 10));
+
+        let mut marks = Marks::default();
+        assert!(marks.set_parent(S2, S1));
+        assert!(marks.set_parent(S3, S2));
+
+        let added = calls.carry_forward(S2, &marks, 20);
+        assert_eq!(added.get(S3, "job_ab_1-review"), Some(call_a.clone()));
+
+        assert!(marks.forget(S2));
+        assert_eq!(lineage(Some(S3), &marks), vec![S3.to_owned(), S2.to_owned()]);
+        assert_eq!(
+            calls.get_for(&lineage(Some(S3), &marks), "job_ab_1-review"),
+            Some(call_a),
+            "C still gets A's call after B's parent mark is gone"
+        );
     }
 
     #[test]

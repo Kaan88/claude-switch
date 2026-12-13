@@ -299,6 +299,29 @@ impl Marks {
             .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
     }
 
+    /// Every recorded `(session_id, parent_session_id)` pair, validated and lowercased. Entries
+    /// whose keys collide case-insensitively with conflicting parents are dropped as ambiguous.
+    pub fn parent_links(&self) -> std::collections::BTreeMap<String, String> {
+        let mut map: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+        for (id, entry) in self.data["sessions"].as_object().into_iter().flatten() {
+            if crate::launch::validate_session_id(id).is_err() {
+                continue;
+            }
+            let parent = entry["parentSessionId"]
+                .as_str()
+                .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
+                .map(str::to_ascii_lowercase);
+            map.entry(id.to_ascii_lowercase())
+                .and_modify(|existing| {
+                    if *existing != parent {
+                        *existing = None;
+                    }
+                })
+                .or_insert(parent);
+        }
+        map.into_iter().filter_map(|(id, parent)| Some((id, parent?))).collect()
+    }
+
     pub fn set_parent(&mut self, id: &str, parent: &str) -> bool {
         crate::launch::validate_session_id(id).is_ok()
             && crate::launch::validate_session_id(parent).is_ok()
