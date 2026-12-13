@@ -864,3 +864,71 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
     assert!(r.st.delete_left_originals());
     r.kept();
 }
+
+#[test]
+fn recycling_an_intermediate_handover_keeps_only_its_parent_link_and_drops_childless_or_keeps_when_locked() {
+    use claude_switch_core::bridge::{WorkerCall, calls::Calls};
+
+    // 1. Chain: OTHER (A) -> ID (B, recycled) -> NEW (C, written by another window).
+    let mut r = real("recycle-with-child");
+    r.st.marks.rename(ID, &r.transcript, "Middle");
+    r.st.marks.set_topic(ID, &r.transcript, "Work");
+    assert!(r.st.marks.set_parent(ID, OTHER));
+    r.st.marks.save(&r.roots).unwrap();
+
+    // Another window records child C -> B after this window loaded marks.json.
+    let mut other_window = Marks::load(&r.roots).unwrap();
+    assert!(other_window.set_parent(NEW, ID));
+    other_window.save(&r.roots).unwrap();
+
+    let call = Arc::new(WorkerCall {
+        label: Some("review".into()),
+        worker: Some("deep".into()),
+        effort: Some("high".into()),
+        directory: None,
+    });
+    let calls_path = Calls::path(&r.roots);
+    let mut calls = Calls::default();
+    assert!(calls.remember(OTHER, "job_ab_1-review", &call, 10));
+    calls.save(&calls_path).unwrap();
+
+    assert_eq!(r.st.delete_session(ID), Deleted::Done);
+    r.deleted();
+    let disk_marks = Marks::load(&r.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), Some(OTHER), "B's bare parent link stays for C");
+    assert_eq!(disk_marks.name(ID), None, "B's name is gone");
+    assert_eq!(disk_marks.topic(ID), None, "B's topic is gone");
+    assert!(!disk_marks.pinned(ID));
+    assert_eq!(
+        Calls::load(&calls_path)
+            .get_for(&claude_switch_core::bridge::calls::lineage(Some(NEW), &disk_marks), "job_ab_1-review"),
+        Some(call.clone()),
+        "C still finds A's call through B's kept parent link"
+    );
+
+    // 2. Recycling B with no child forgets B completely.
+    let mut r2 = real("recycle-no-child");
+    r2.st.marks.rename(ID, &r2.transcript, "Leaf");
+    assert!(r2.st.marks.set_parent(ID, OTHER));
+    r2.st.marks.save(&r2.roots).unwrap();
+    assert_eq!(r2.st.delete_session(ID), Deleted::Done);
+    r2.deleted();
+    let disk_marks = Marks::load(&r2.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), None, "childless B is fully forgotten");
+    assert_eq!(disk_marks.name(ID), None);
+
+    // 3. Busy marks lock: B's link stays intact on disk and in memory, with no retry queue.
+    let mut r3 = real("recycle-marks-locked");
+    r3.st.marks.rename(ID, &r3.transcript, "Locked");
+    assert!(r3.st.marks.set_parent(ID, OTHER));
+    assert!(r3.st.marks.set_parent(NEW, ID));
+    r3.st.marks.save(&r3.roots).unwrap();
+    let marks_path = r3.roots.config_file().with_file_name("marks.json");
+    let lock = claude_switch_core::lock_app_file(&marks_path).unwrap();
+    assert!(matches!(r3.st.delete_session(ID), Deleted::Partly(_)));
+    r3.deleted();
+    assert_eq!(r3.st.marks.parent(ID), Some(OTHER));
+    drop(lock);
+    let disk_marks = Marks::load(&r3.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), Some(OTHER), "busy marks lock leaves B's parent link intact");
+}
