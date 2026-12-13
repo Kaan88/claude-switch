@@ -192,6 +192,8 @@ fn ready(options: &Options) -> Result<Ready, String> {
         "HOME is not set."
     })?;
     let config = config::load(&roots);
+    // The handover's writer runs Switch's own checked Claude Code when the window's tabs do.
+    crate::cc_update::own::follow(Some(crate::cc_update::own::Own::at(&roots)), config.updates.own_copy);
     // `--model` asks for OpenCode by name; otherwise the chosen writer, which is Claude unless
     // the user opted into OpenCode.
     let model = options.model.clone().or_else(|| match config.helpers.handover_writer(&config.compact) {
@@ -208,7 +210,10 @@ fn ready(options: &Options) -> Result<Ready, String> {
             }
             compact_runner::opencode()?
         }
-        None => compact_runner::claude()?,
+        None => match crate::cc_update::own::program_for_worker(Path::new("claude")) {
+            Some(result) => result.map_err(|e| e.to_string())?,
+            None => compact_runner::claude()?,
+        },
     };
     let cwd = match &options.cwd {
         Some(cwd) => Some(std::path::absolute(cwd).map_err(|_| "Invalid working folder.")?),
@@ -549,7 +554,12 @@ impl Loaded {
 }
 
 pub fn handoff(roots: &Roots, args: Handoff) -> Result<compact_open::NewHandover, String> {
-    load(roots, args)?.new_tab(roots, &config::load(roots))
+    let config = config::load(roots);
+    crate::cc_update::own::follow(Some(crate::cc_update::own::Own::at(roots)), config.updates.own_copy);
+    if let Some(result) = crate::cc_update::own::program_for_worker(Path::new("claude")) {
+        result.map_err(|e| e.to_string())?;
+    }
+    load(roots, args)?.new_tab(roots, &config)
 }
 
 pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {

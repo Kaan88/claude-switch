@@ -266,7 +266,7 @@ fn start_test(st: &mut AppState, name: &str) {
 
 /// `node workers.mjs test <name>`: a short read-only request to the worker (it can use quota).
 fn test_worker(folder: &Path, name: &str, cancelled: impl Fn() -> bool) -> Result<(), String> {
-    let node = crate::compact_runner::native_program("node").ok_or("Node.js is not installed")?;
+    let node = crate::compact_runner::on_path("node").ok_or("Node.js is not installed")?;
     let script = folder.join("workers.mjs");
     if !script.is_file() {
         return Err("claude-workers is not installed".into());
