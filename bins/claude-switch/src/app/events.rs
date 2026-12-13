@@ -674,7 +674,7 @@ impl AppState {
             }
         }
         self.duplicates.cancel_scan();
-        if self.duplicates.deleting() {
+        if self.duplicates.changing() {
             return true;
         }
         self.finish_exit(cx);

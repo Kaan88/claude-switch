@@ -4090,8 +4090,8 @@ conversation-carrying or user-visible record (`user`, `assistant`, `attachment`,
 `task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, `agent-setting`, and
 `queue-operation` enqueues) is compared as a whole JSON record. The comparison ignores the
 copy's `sessionId` and `timestamp`, compares recorded `cwd` paths without filesystem access
-or case folding after normalising separators, trailing separators and the Windows verbatim
-prefix, and translates parent, tool-result
+or case folding. On Windows the verbatim prefix and terminal dots or spaces in a
+component remain significant. It translates parent, tool-result
 and rewind links through the matched record UUIDs. Unknown types, duplicate UUIDs, and links
 whose targets cannot be proven keep the candidate. Each transcript's whole-file SHA-256 digest
 is recorded during the scan.
@@ -4110,7 +4110,7 @@ Two kinds are listed:
   (`Read the handover file at "…"` for a saved handover in `claude-switch/handover` named after O)
   — every conversation turn of O carries a usable timestamp, and O has no turn timestamped after
   that message. Because N holds only a summary, these rows are listed with a "Report only" reason
-  and are never tickable or recyclable unless O also passes the full content-coverage check (in
+  and are report-only unless O also passes the full content-coverage check (in
   which case it is listed as **All in**).
 
 A running session, a session open in a live tab (sleeping tabs stay listed but disabled), a
@@ -4124,40 +4124,34 @@ metadata or cannot be read, the scan keeps everything. Rows are keyed by owning 
 transcript path, not by list index; copies come first and no row is ticked by default. Open
 dialogs update live when running state or tabs change. A row that is pinned, in a sleeping tab or
 report-only is shown with that reason and cannot be ticked. A session that is the holder for
-another ticked row cannot be recycled in the same batch: pressing **Delete** unticks any
-conflicting holder with an inline notice and deletes nothing until reviewed again (the worker also
+another ticked row cannot be hidden in the same batch: pressing **Hide** unticks any
+conflicting holder with an inline notice and hides nothing until reviewed again (the worker also
 refuses such a holder as defense in depth).
 
-**Delete** (not the default button; Enter and Escape cancel) moves the ticked copies on a
-background `Job` via `delete::delete_to_bin`, leaving the list's own Delete verbatim as on main.
-Under the launch lock, each row is checked for saved pins, live tabs, account-path swaps and
-cross-account id ambiguity, then checked against `Bin::check_transcript_recycle`. The worker checks
-the holder's scanned-prefix SHA-256 digest and the sibling folder byte-for-byte match. If the
-holder grew, its scanned prefix must have ended in a newline. The worker checks the candidate's
-full digest and 15-minute quiet window. Before any move, `delete_to_bin` copies
-the transcript into a Switch-owned safety backup under
-`<appdata>/claude-switch/duplicates-backup/<timestamp>/`. The worker verifies the backup against
-the scanned transcript and checks coverage again before moving the transcript.
-The backup tree, including recovery copies from previous runs, is capped at 256 MiB of file
-contents and 10,000 files and directories. Cleanup refuses work that would exceed either limit.
-The sibling folder and all subagent transcripts and tool output in it stay in place. The result
-names the folder left behind for each recycled transcript that had one. On Windows, `RecycleBin::recycle_only`
-refuses long paths and uses COM `IFileOperation` with `FOF_NO_UI | FOF_ALLOWUNDO |
-FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING | FOFX_EARLYFAILURE` plus an
-`IFileOperationProgressSink` that aborts in `PreDeleteItem` unless `TSF_DELETE_RECYCLE_IF_POSSIBLE`
-is set and checks in `PostDeleteItem` that `hr >= 0` and a non-null Recycle Bin `IShellItem` was
-created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. On Windows, the last
-transcript check opens the candidate with delete access while denying write and delete sharing.
-It verifies the digest and uses that same handle to append `.switch-recycling` to the filename in
-its project folder. The shell receives that name after the handle closes. A failed rename keeps
-the original file. A crash before recycling or a Recycle Bin restore leaves the marked file in
-the project folder. Before the first session scan, the startup worker restores the original name
-under the launch lock. If the original already exists, it preserves both files and reports the
-marked path. The safety backup is removed after a confirmed recycle. If the renamed file remains
-after a failed recycle, the notice gives its path. If it disappears without confirmation, the
-notice reports possible permanent deletion and gives the retained backup path. When the worker finishes, it
-removes the moved entries' marks and summaries and reports in one toast how many went, or in one
-notice which were kept or unconfirmed and why. `--demo` lists made-up findings and deletes nothing.
+**Hide** runs on a worker under the launch lock. It rechecks pins, running state, account
+identity, the holder's scanned prefix, the candidate's whole-file SHA-256 and the sibling
+folder's content coverage. Holder growth requires a newline at the scanned boundary.
+Switch leaves the session's folder, marks and summaries in place.
+
+Before renaming anything, Switch writes a record to
+`<appdata>/claude-switch/hidden-duplicates.json`. Each record stores the canonical project
+directory, original and hidden filenames, verified byte count and ring SHA-256, holder
+session ID and hide time. The transcript stays in its own project directory as
+`<uuid>.jsonl.switch-duplicate`. Windows renames the same open file that Switch verified
+while denying write and delete sharing. The other supported systems use a no-overwrite
+rename. Switch hashes the renamed file and tries a no-overwrite rollback if the digest
+changed. If the original name is occupied during rollback, both names and the record remain
+available and the worker reports the path.
+
+Switch indexes only files ending in `.jsonl`. An isolated Claude Code 2.1.340
+`claude --resume` picker check showed the ordinary `.jsonl` control and excluded the
+otherwise equivalent control with the hidden suffix. Both appeared when the second control
+was renamed back to `.jsonl`. **Hidden duplicates** in the same dialog
+reads only Switch's records. Select an entry and choose **Restore** to rename it back.
+Restore verifies the recorded file and requires a direct path under a configured projects
+root. An occupied original name keeps both files. Unreachable paths stay listed for a
+later scan. Startup refreshes the records on its scan worker and performs no recovery
+renames. Ordinary session-list Delete uses its existing implementation.
 
 ## Background notices and notification area
 

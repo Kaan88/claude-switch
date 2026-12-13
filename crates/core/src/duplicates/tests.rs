@@ -665,7 +665,7 @@ fn handed_over_rows_are_report_only_and_refused_by_still_holds() {
     let found = scan(&entries, &none(), later);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].kind, Kind::HandedOver);
-    assert!(!found[0].kind.recyclable());
+    assert!(!found[0].kind.hideable());
     assert_eq!(still_holds(&found[0], later), Err(Kept::ReportOnly));
 }
 
@@ -790,8 +790,9 @@ fn project_comparison_uses_recorded_paths_without_resolving_aliases() {
     #[cfg(windows)]
     {
         let a = project_folder(r"\\unreachable.example.invalid\Share\Work\").unwrap();
-        assert_eq!(Some(a), project_folder(r"\\?\UNC\unreachable.example.invalid\Share\Work"));
-        assert_eq!(project_folder(r"\\?\C:\work\Repo\"), project_folder("C:/work/Repo"));
+        assert_ne!(Some(a), project_folder(r"\\?\UNC\unreachable.example.invalid\Share\Work"));
+        assert_ne!(project_folder(r"\\?\C:\work\Repo.\"), project_folder("C:/work/Repo."));
+        assert_eq!(project_folder(r"\\?\C:\work\Repo.\"), project_folder(r"\\?\C:\work\Repo."));
         assert_ne!(project_folder(r"C:\work\Repo"), project_folder(r"C:\work\repo"));
     }
     #[cfg(not(windows))]

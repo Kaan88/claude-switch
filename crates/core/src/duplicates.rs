@@ -21,10 +21,10 @@
 //!   naming session O (`## Source session` with `ID: O`, or `"Read the handover file at …"` for a
 //!   saved file named after O in Switch's `handover` folder), every conversation turn of O carries
 //!   a usable timestamp, and O has no turn after that message. Because N holds only a summary,
-//!   these rows are listed for information only and are never tickable or recyclable unless O also
+//!   these rows are listed for information only and are never tickable or eligible to hide unless O also
 //!   passes the full content-coverage check (in which case it is listed as a `Copy`).
 //!
-//! At Delete time, after the Recycle Bin preflight check and right before recycling, [`still_holds`]
+//! Right before hiding, [`still_holds`]
 //! re-reads the candidate's full content digest, the holder's scanned prefix digest, the 15-minute
 //! quiet window, and the sibling folder match. The sibling folder stays in place.
 
@@ -38,7 +38,9 @@ use serde_json::Value;
 
 use ring::digest::{Context, SHA256};
 
-use crate::delete::is_reparse;
+pub mod hidden;
+
+use crate::util::reparse as is_reparse;
 
 /// A transcript changed this recently may still be written to: it is left out.
 pub const QUIET_MS: u64 = 15 * 60 * 1000;
@@ -119,8 +121,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Only full content-covered copies may be recycled by "Clean up duplicates…".
-    pub fn recyclable(self) -> bool {
+    /// Only full content-covered copies may be hidden by "Clean up duplicates…".
+    pub fn hideable(self) -> bool {
         self == Kind::Copy
     }
 }
@@ -162,7 +164,7 @@ pub struct Found {
     pub holder_digest: Digest,
 }
 
-/// Why a listed session is kept when Delete is pressed.
+/// Why a listed session is kept when Hide is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kept {
     /// Listed for information only (e.g. a handover whose holder keeps a summary, not its turns).
@@ -181,9 +183,7 @@ impl Kept {
     /// One clause for "… was kept: …".
     pub fn text(self) -> &'static str {
         match self {
-            Kept::ReportOnly => {
-                "it is report-only because the other session holds a handover summary, not its turns. Delete it from the session list if you no longer need it."
-            }
+            Kept::ReportOnly => "it is report-only because the other session holds a handover summary, not its turns.",
             Kept::Changed => "its contents changed since the list was made. Scan again.",
             Kept::Fresh => "it was changed in the last 15 minutes. Scan again later.",
             Kept::HolderMissing => {
@@ -240,15 +240,9 @@ struct Record {
 /// Compares recorded paths without filesystem access or case folding.
 fn project_folder(cwd: &str) -> Option<Arc<str>> {
     #[cfg(windows)]
-    let normalized = cwd.replace('/', "\\");
+    let normalized = if cwd.starts_with(r"\\?\") { cwd.to_owned() } else { cwd.replace('/', "\\") };
     #[cfg(windows)]
-    let cwd = if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
-        std::borrow::Cow::Owned(format!(r"\\{rest}"))
-    } else {
-        std::borrow::Cow::Borrowed(normalized.strip_prefix(r"\\?\").unwrap_or(&normalized))
-    };
-    #[cfg(windows)]
-    let cwd: &str = &cwd;
+    let cwd = normalized.as_str();
     let path = Path::new(cwd);
     if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
         return None;
@@ -914,7 +908,7 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
     Some(Digest { bytes: prefix_len, sha256: finish_sha256(hasher) })
 }
 
-/// Checks right before recycling (after the Recycle Bin preflight) that a scan finding still holds:
+/// Checks right before hiding that a scan finding still holds:
 /// - the candidate's whole file re-hashes to the exact scanned SHA-256 and byte length,
 /// - the candidate has not been touched in the last [`QUIET_MS`],
 /// - the holder still exists as a distinct regular file and its scanned prefix re-hashes to the
@@ -930,7 +924,7 @@ pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
 
 /// Rechecks the holder and sibling directory before the final candidate digest check.
 pub fn verify_coverage(found: &Found) -> Result<(), Kept> {
-    if !found.kind.recyclable() {
+    if !found.kind.hideable() {
         return Err(Kept::ReportOnly);
     }
     let Ok(dup_real) = std::fs::canonicalize(&found.key.file) else {

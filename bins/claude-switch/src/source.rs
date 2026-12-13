@@ -37,7 +37,7 @@ pub struct Scan {
     pub partial: bool,
     /// Lowercase session ids seen at more than one distinct physical path before deduplication.
     pub ambiguous_ids: HashSet<String>,
-    pub recycling_recovery: claude_switch_core::delete::RecyclingRecovery,
+    pub hidden_duplicates: Option<crate::duplicates::HiddenRows>,
 }
 
 impl Scan {
@@ -100,14 +100,11 @@ impl Source {
     }
 
     /// Sessions, running sessions and the accounts' login states. Runs on a worker thread.
-    pub fn scan(&self, c: &Config, cache: &mut ScanCache, startup: bool) -> Scan {
+    pub fn scan(&self, c: &Config, cache: &mut ScanCache) -> Scan {
         match self {
             Source::Real(roots) => {
-                let recycling_recovery = if startup {
-                    claude_switch_core::delete::recover_recycling_names(roots, c)
-                } else {
-                    Default::default()
-                };
+                let hidden_duplicates =
+                    Some(claude_switch_core::duplicates::hidden::list(roots, c).map_err(|e| e.to_string()));
                 // Records Claude Code left behind when its process ended: they count as not running
                 // anyway, and would otherwise collect.
                 running::remove_ended(roots, c);
@@ -123,7 +120,7 @@ impl Source {
                     transcript_stamps,
                     running: running::scan(roots, c),
                     statuses: c.accounts.iter().map(|a| (a.slug.clone(), accounts::status(roots, a))).collect(),
-                    recycling_recovery,
+                    hidden_duplicates,
                     ..Scan::default()
                 }
                 .with_related()

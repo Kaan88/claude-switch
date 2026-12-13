@@ -43,6 +43,8 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 
 ## Open
 
+- **Remove hidden duplicates for good** (owner, follow-up to PR #46): add an explicit removal step for selected entries from Switch's hidden-duplicate records. Astra's recycling findings: after verification, the Recycle Bin takes a path and can recycle a file whose bytes or identity changed (including the old Linux/macOS path). Suffix-only startup recovery could rename someone else's file and follow a child junction outside the account's projects tree. An offline project drive could be skipped until restart. Stripping the Windows verbatim prefix could conflate a trailing-dot directory with a different project. Preserve record provenance, no-link traversal, retryable offline entries and exact project spelling. Keep files whenever the removal cannot be proved safe.
+
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13, two ChatGPT screenshots): a long paste in Chat's message box becomes a card above the text (an icon, the paste's first line cut short, "Pasted text" and a "Show in text field ›" link that puts it back into the box as text), so the draft stays short; it is sent as the full text, as now. In the conversation (Chat and the Session view) the sent message shows the same card beside the typed text, and a click opens the pasted text in the viewer pane (title "Pasted text", Copy, scrollable). Where each paste sits is known: Claude Code records a long paste inside `<pasted_content id="N">` tags, which Switch takes out today (DESIGN.md line ~1033, the Prompt row), so old messages get cards too; one card per tag. Decide: the size that makes a card (Claude Code's own marker, `[Pasted text #n +m lines]`, is the natural one); several pastes in one message; how the rich paste (`rich_paste.rs`, HTML to Markdown) and pictures sit beside cards; that sending through the terminal still pastes the text whole (`IN_PLACE_INLINE` and the echo wait); Rewind and Edit of a message with cards; search finds text inside a card. Code: `view/chat/input.rs`, `composer.rs`, `rich_paste.rs`, the sent bubble (`Preview::sent`) and the viewer.
 - **A housekeeping page** (owner, 2026-12-13): one place that lists what is left behind, with sizes, and removes it on a click: git worktrees of the session folders' repositories (branch merged or not, uncommitted or unpushed work named, `git worktree remove` only when clean), folders that once were worktrees and are no longer registered, handover notes in `%APPDATA%\\claude-switch\\handover` whose sessions are gone, `marks.json` entries for sessions that no longer exist (67 of 258 on 2026-12-13), and build output (the cargo build folders under `D:\\cargo-build`, `E:\\cargo-target`) with the free space of each drive. Nothing is removed without the list shown first; worktrees with work in them are only listed.
@@ -166,18 +168,14 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   image/attachment openers, recognising both `## Source session` / `ID:` and `"Read the handover
   file at …"`). Rows are keyed by account and path, none ticked by default, and update live when
   running state changes (sleeping tabs stay listed disabled). Conflicting holders ticked alongside
-  their copies are unticked with a notice. Delete runs on a background `Job` via
-  `delete::delete_to_bin` (leaving the list's own Delete verbatim from main), backs up the
-  transcript under `<appdata>/claude-switch/duplicates-backup/`, capped at 256 MiB
-  and 10,000 entries across pending and retained backups, before moving via
-  Windows `IFileOperation` recycle-only (`FOFX_RECYCLEONDELETE`, progress sink, checked
-  `GetAnyOperationsAborted` HRESULT). It re-verifies the candidate's SHA-256 on the handle used
-  for an in-place rename to `*.switch-recycling` before recycling. Startup restores marked
-  transcripts without overwriting originals and reports conflicts. Holder growth requires a
-  newline at the scanned boundary. The result reports sibling folders left in place and any retained
-  recovery or backup paths. DESIGN.md "Clean up
-  duplicates". Checked: core and window tests covering every review finding and negative case. Not
-  seen: the running app on the owner's sessions (the 8 found by hand on 2026-12-10).
+  their copies are unticked with a notice. Hide verifies transcript and folder coverage
+  and writes a record in `<appdata>/claude-switch/hidden-duplicates.json` before renaming
+  the transcript to `*.jsonl.switch-duplicate` in place. A changed digest after the rename
+  triggers a no-overwrite rollback. The sibling folder, marks and summaries stay in place.
+  The dialog's **Hidden duplicates** list refreshes from the records on a worker and
+  restores the selected transcript without overwriting an original or following links.
+  Unreachable records stay available for later scans. DESIGN.md “Clean up duplicates”.
+  The running app has yet to be tried on the owner's eight copies found on 2026-12-10.
 - **Session records of ended processes** (owner, 2026-12-13; done 2026-12-13 on
   `todo/ended-records`): Claude Code leaves `sessions/<pid>.json` behind when its process ends
   without cleaning up. Every reader goes through `running::scan_folders` (the session list, the

@@ -365,10 +365,10 @@ impl AppState {
             );
             return false;
         }
-        if self.duplicates.deleting() {
+        if self.duplicates.changing() {
             self.error(
                 "Not closed yet",
-                "Duplicate sessions are still being moved to the Recycle Bin. Close again once it is done.".into(),
+                "A duplicate hide or restore is still running. Close again once it finishes.".into(),
             );
             return false;
         }

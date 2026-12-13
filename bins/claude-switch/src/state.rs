@@ -585,10 +585,9 @@ impl AppState {
             return;
         }
         let (source, config) = (self.source.clone(), self.config.clone());
-        let startup = self.last_scan.is_none();
         let cache = self.grouping.scan_cache.clone();
         self.scan_job = Job::start(self.wake_fn(), move |_, _| {
-            source.scan(&config, &mut cache.lock().unwrap_or_else(|e| e.into_inner()), startup)
+            source.scan(&config, &mut cache.lock().unwrap_or_else(|e| e.into_inner()))
         })
         .ok();
         if self.scan_job.is_some() {
@@ -716,14 +715,8 @@ impl AppState {
                 }
             }
         }
-        let recovery = scan.recycling_recovery;
-        if !recovery.issues.is_empty() {
-            self.warn(
-                "Transcript recovery needs attention",
-                format!("Restored {} transcript(s).\n\n{}", recovery.restored, recovery.issues.join("\n")),
-            );
-        } else if recovery.restored > 0 {
-            self.toast(format!("Restored {} transcript(s) after duplicate cleanup", recovery.restored), Instant::now());
+        if let Some(hidden) = scan.hidden_duplicates {
+            self.apply_hidden_duplicates(hidden);
         }
     }
 

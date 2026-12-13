@@ -3,11 +3,11 @@ use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::view::chat::readme_shots::{self, Size};
 use crate::winfile::WindowFile;
-use claude_switch_core::delete::{Bin, FolderBin};
 use claude_switch_core::{Account, Roots, Session};
-use std::io;
+
 use std::path::Path;
 use std::sync::Arc;
+
 use std::time::{Duration, SystemTime};
 
 fn demo() -> AppState {
@@ -25,9 +25,9 @@ fn dialog(st: &mut AppState) -> Box<DuplicatesDialog> {
 
 fn finish_jobs(st: &mut AppState) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while st.duplicates.scan.is_some() || st.duplicates.deleting.is_some() {
+    while st.duplicates.scan.is_some() || st.duplicates.changing() {
         st.take_duplicates_jobs(Instant::now());
-        if st.duplicates.scan.is_none() && st.duplicates.deleting.is_none() {
+        if st.duplicates.scan.is_none() && !st.duplicates.changing() {
             break;
         }
         assert!(Instant::now() < deadline, "duplicates worker did not finish in time");
@@ -111,6 +111,10 @@ fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
     st.duplicates.generation = 2;
     let gen2 = st.duplicates.generation;
     st.dialog = Some(Dialog::Duplicates(Box::new(DuplicatesDialog {
+        show_hidden: false,
+        hidden: None,
+        selected_hidden: None,
+        hidden_scroll: 0,
         generation: gen2,
         rows: None,
         ticked: HashSet::new(),
@@ -182,7 +186,6 @@ struct Fixture {
     root: PathBuf,
     roots: Roots,
     st: AppState,
-    bin: Arc<FolderBin>,
     long: PathBuf,
     copy: PathBuf,
 }
@@ -206,6 +209,9 @@ fn make_session(st: &AppState, id: &str, file: &Path) -> Session {
 fn fixture(tag: &str) -> Fixture {
     let root = crate::testing::unique(tag);
     let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap();
     let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
     let project = roots.primary_cli_dir().join("projects").join("C--work-dup");
     let long = project.join(format!("{LONG}.jsonl"));
@@ -216,9 +222,7 @@ fn fixture(tag: &str) -> Fixture {
     st.sessions = vec![make_session(&st, LONG, &long), make_session(&st, COPY, &copy)];
     st.by_id = st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
     st.rebuild_view();
-    let bin = Arc::new(FolderBin::new(root.join("bin"), root.clone()));
-    st.recycle = bin.clone();
-    Fixture { root, roots, st, bin, long, copy }
+    Fixture { root, roots, st, long, copy }
 }
 
 fn live_term() -> Term {
@@ -229,7 +233,7 @@ fn live_term() -> Term {
 }
 
 #[test]
-fn delete_runs_in_the_background_and_moves_only_the_ticked_copy() {
+fn hiding_runs_in_the_background_and_restore_works_from_the_hidden_list() {
     let mut f = fixture("cs-dup-bg");
     f.st.ask_duplicates();
     finish_jobs(&mut f.st);
@@ -244,15 +248,24 @@ fn delete_runs_in_the_background_and_moves_only_the_ticked_copy() {
     d.toggle_key(&key);
     assert_eq!(d.ticked_count(), 1);
     d.click(&mut f.st, Instant::now(), OK);
-    assert!(f.st.duplicates.deleting(), "delete runs on a background job");
+    assert!(f.st.duplicates.changing(), "delete runs on a background job");
     assert!(f.st.by_id.contains_key(COPY), "list waits for the worker to report back");
 
     finish_jobs(&mut f.st);
-    assert!(!f.st.duplicates.deleting());
+    assert!(!f.st.duplicates.changing());
     assert!(!f.copy.exists() && f.long.is_file());
-    assert_eq!(f.bin.moved().len(), 1);
     assert!(!f.st.by_id.contains_key(COPY) && f.st.by_id.contains_key(LONG));
-    assert!(f.st.toasts.find(|t| t == "Moved 1 session(s) to the Recycle Bin").is_some());
+    assert!(f.st.toasts.find(|t| t == "Hidden 1 session(s)").is_some());
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
+    let mut hidden_dialog = dialog(&mut f.st);
+    assert_eq!(hidden_dialog.hidden_entries().len(), 1);
+    assert!(hidden_dialog.key(&KeyName::Down));
+    hidden_dialog.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    assert!(f.copy.is_file());
+    assert!(hidden::list(&f.roots, &f.st.config).unwrap().is_empty());
 }
 
 /// Finding 1: a same-size edit with the old mtime restored and a holder rewritten in place (even
@@ -277,7 +290,6 @@ fn a_same_size_edit_with_old_mtime_or_rewritten_holder_is_kept_at_delete() {
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(f.copy.is_file(), "same-size edited file must be kept");
-    assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("contents changed"), "{}", info.message());
 
@@ -301,7 +313,6 @@ fn a_same_size_edit_with_old_mtime_or_rewritten_holder_is_kept_at_delete() {
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(f.copy.is_file(), "copy must be kept when holder prefix was rewritten");
-    assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("holds its turns"), "{}", info.message());
 }
@@ -323,7 +334,6 @@ fn a_copy_with_a_non_empty_sibling_folder_is_kept_at_delete() {
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(f.copy.is_file() && sub.is_file(), "candidate with unique sibling file must be kept");
-    assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("own folder holds files"), "{}", info.message());
 }
@@ -363,7 +373,6 @@ fn a_refresh_pointing_at_another_accounts_file_or_same_id_in_two_accounts_never_
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(work_copy.is_file() && f.copy.is_file(), "neither account's file may be deleted");
-    assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("another account's file"), "{}", info.message());
 
@@ -409,7 +418,6 @@ fn a_handed_over_row_is_report_only_never_tickable_and_never_recycled() {
     f.st.start_delete_duplicates(Instant::now(), vec![handed_row]);
     finish_jobs(&mut f.st);
     assert!(f.long.is_file(), "handed-over original must never be recycled");
-    assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("report-only"), "{}", info.message());
 }
@@ -444,6 +452,10 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     f.st.duplicates.generation += 1;
     let generation = f.st.duplicates.generation;
     f.st.dialog = Some(Dialog::Duplicates(Box::new(DuplicatesDialog {
+        show_hidden: false,
+        hidden: None,
+        selected_hidden: None,
+        hidden_scroll: 0,
         generation,
         rows: None,
         ticked: HashSet::new(),
@@ -483,7 +495,7 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     d.click(&mut f.st, Instant::now(), OK);
 
     // Dialog stays open, LONG is unticked with a clear notice, and nothing started deleting.
-    assert!(!f.st.duplicates.deleting(), "conflicting batch must not start deleting");
+    assert!(!f.st.duplicates.changing(), "conflicting batch must not start deleting");
     assert!(f.copy.is_file() && f.long.is_file() && longest.is_file());
     let d = dialog(&mut f.st);
     assert!(d.ticked.contains(&copy_key), "copy stays ticked");
@@ -494,146 +506,8 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(!f.copy.exists() && f.long.is_file() && longest.is_file());
-    assert_eq!(f.bin.moved().len(), 1);
 }
 
-/// The folder stays in place, including output that arrives while the transcript is moved.
-#[test]
-fn a_late_tool_result_during_transcript_move_keeps_the_sibling_folder() {
-    struct RacyBin {
-        inner: FolderBin,
-        folder: PathBuf,
-    }
-    impl Bin for RacyBin {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.inner.recycle(path)
-        }
-        fn recycle_only(&self, path: &Path) -> io::Result<()> {
-            self.inner.recycle(path)?;
-            if path.extension().is_some_and(|e| e == "jsonl") {
-                let late = self.folder.join("tool-results").join("late.txt");
-                std::fs::create_dir_all(late.parent().unwrap()).unwrap();
-                std::fs::write(&late, "arrived mid-move").unwrap();
-            }
-            Ok(())
-        }
-    }
-
-    let mut f = fixture("cs-dup-racy-folder");
-    let copy_dir = f.copy.parent().unwrap().join(COPY);
-    let long_dir = f.long.parent().unwrap().join(LONG);
-    std::fs::create_dir_all(copy_dir.join("tool-results")).unwrap();
-    std::fs::create_dir_all(long_dir.join("tool-results")).unwrap();
-    std::fs::write(copy_dir.join("tool-results").join("a.txt"), "same").unwrap();
-    std::fs::write(long_dir.join("tool-results").join("a.txt"), "same").unwrap();
-
-    let bin = Arc::new(RacyBin { inner: FolderBin::new(f.root.join("bin"), f.root.clone()), folder: copy_dir.clone() });
-    f.st.recycle = bin.clone();
-
-    f.st.ask_duplicates();
-    finish_jobs(&mut f.st);
-    let mut d = dialog(&mut f.st);
-    let key = d.rows.as_ref().unwrap()[0].key.clone();
-    d.toggle_key(&key);
-    d.click(&mut f.st, Instant::now(), OK);
-    finish_jobs(&mut f.st);
-
-    assert!(!f.copy.exists(), "transcript moved");
-    assert!(copy_dir.join("tool-results").join("late.txt").is_file(), "changed folder must be kept");
-    assert_eq!(bin.inner.moved().len(), 1);
-    let info = f.st.info.as_ref().expect("partial notice");
-    assert!(info.message().contains("was left in place"), "{}", info.message());
-}
-
-#[test]
-fn a_transcript_appended_during_recycle_preparation_is_kept() {
-    struct AppendingBin(FolderBin);
-    impl Bin for AppendingBin {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.0.recycle(path)
-        }
-
-        fn recycle_transcript(
-            &self,
-            path: &Path,
-            backup: &Path,
-            verify: &mut dyn FnMut(&std::fs::File) -> Result<(), String>,
-        ) -> Result<(), Refusal> {
-            use std::io::Write as _;
-            let append = || -> io::Result<()> {
-                let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-                writeln!(file, "{}", turn("user", "new work", "late"))
-            };
-            append().map_err(|e| Refusal::Io(e.to_string()))?;
-            let file = std::fs::File::open(path).map_err(|e| Refusal::Io(e.to_string()))?;
-            verify(&file)
-                .map_err(|why| Refusal::Invalid(format!("{why} A backup is kept at {}.", backup.display())))?;
-            drop(file);
-            self.recycle(path).map_err(|e| Refusal::Io(e.to_string()))
-        }
-    }
-
-    let mut f = fixture("cs-dup-late-append");
-    let copy_dir = f.copy.parent().unwrap().join(COPY);
-    let long_dir = f.long.parent().unwrap().join(LONG);
-    for folder in [&copy_dir, &long_dir] {
-        std::fs::create_dir_all(folder).unwrap();
-        std::fs::write(folder.join("result"), "same").unwrap();
-    }
-    let bin = Arc::new(AppendingBin(FolderBin::new(f.root.join("bin"), f.root.clone())));
-    f.st.recycle = bin.clone();
-    f.st.ask_duplicates();
-    finish_jobs(&mut f.st);
-    let mut d = dialog(&mut f.st);
-    let key = d.rows.as_ref().unwrap()[0].key.clone();
-    d.toggle_key(&key);
-    d.click(&mut f.st, Instant::now(), OK);
-    finish_jobs(&mut f.st);
-
-    assert!(bin.0.moved().is_empty());
-    assert!(std::fs::read_to_string(&f.copy).unwrap().contains("new work"));
-    let info = f.st.info.as_ref().expect("kept notice");
-    assert!(info.message().contains("its contents changed"), "{}", info.message());
-    assert!(info.message().contains("A backup is kept at"), "{}", info.message());
-}
-
-/// Finding 4 (window end-to-end): if the bin removes the file without confirming it entered the
-/// Recycle Bin, the backup is preserved and the notice reports the backup path accurately.
-#[test]
-fn an_unconfirmed_permanent_delete_keeps_the_backup_and_reports_its_path() {
-    struct NukingBin(FolderBin);
-    impl Bin for NukingBin {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.0.recycle(path)
-        }
-        fn recycle_only(&self, path: &Path) -> io::Result<()> {
-            claude_switch_core::delete::remove_for_good(path)?;
-            Err(io::Error::other("the shell did not confirm a Recycle Bin item was created"))
-        }
-    }
-
-    let mut f = fixture("cs-dup-nuke");
-    let orig = std::fs::read(&f.copy).unwrap();
-    f.st.recycle = Arc::new(NukingBin(FolderBin::new(f.root.join("bin"), f.root.clone())));
-
-    f.st.ask_duplicates();
-    finish_jobs(&mut f.st);
-    let mut d = dialog(&mut f.st);
-    let key = d.rows.as_ref().unwrap()[0].key.clone();
-    d.toggle_key(&key);
-    d.click(&mut f.st, Instant::now(), OK);
-    finish_jobs(&mut f.st);
-
-    let info = f.st.info.as_ref().expect("warning notice");
-    assert!(info.message().contains("may have been deleted permanently; a copy is kept at "), "{}", info.message());
-    assert!(!info.message().contains("was kept:"), "must not misreport a nuked file as kept: {}", info.message());
-    let backup_root = f.roots.config_file().parent().unwrap().join("duplicates-backup");
-    let backups: Vec<PathBuf> = std::fs::read_dir(&backup_root).unwrap().map(|e| e.unwrap().path()).collect();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(std::fs::read(backups[0].join(format!("{COPY}.jsonl"))).unwrap(), orig);
-}
-
-/// Finding 7: a session open in a live tab is dropped when applying results, dropped when running
 /// state changes, and refused at Delete; a sleeping tab stays listed but disabled.
 #[test]
 fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
@@ -704,38 +578,6 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
     d.click(&mut f.st, Instant::now(), OK);
     finish_jobs(&mut f.st);
     assert!(f.copy.is_file(), "live tab must be refused at Delete");
-    assert!(f.bin.moved().is_empty());
     let info = f.st.info.as_ref().expect("warning notice");
     assert!(info.message().contains("running tab"), "{}", info.message());
-}
-
-/// Finding 6: anything that cannot go to the Recycle Bin (no bin on the drive, or a folder holding
-/// a path too long for it on Windows) is refused and reported, never deleted permanently.
-#[test]
-fn anything_that_cannot_go_to_the_recycle_bin_is_refused_and_reported() {
-    struct NoRecycle(FolderBin);
-    impl Bin for NoRecycle {
-        fn recycle(&self, path: &Path) -> io::Result<()> {
-            self.0.recycle(path)
-        }
-        fn check(&self, _paths: &[&Path]) -> io::Result<()> {
-            Err(io::Error::other("the drive X: has no Recycle Bin"))
-        }
-    }
-
-    let mut f = fixture("cs-dup-nobin");
-    let no_bin = Arc::new(NoRecycle(FolderBin::new(f.root.join("bin"), f.root.clone())));
-    f.st.recycle = no_bin.clone();
-    f.st.ask_duplicates();
-    finish_jobs(&mut f.st);
-    let mut d = dialog(&mut f.st);
-    let key = d.rows.as_ref().unwrap()[0].key.clone();
-    d.toggle_key(&key);
-    d.click(&mut f.st, Instant::now(), OK);
-    finish_jobs(&mut f.st);
-
-    assert!(f.copy.is_file(), "transcript must be kept when it cannot go to the Recycle Bin");
-    assert!(no_bin.0.moved().is_empty());
-    let info = f.st.info.as_ref().expect("warning notice");
-    assert!(info.message().contains("no Recycle Bin"), "{}", info.message());
 }

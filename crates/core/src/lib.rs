@@ -298,8 +298,6 @@ pub enum Refusal {
     UnverifiedDesktopApp,
     /// A file or folder could not be read or written; the text names it and says why.
     Io(String),
-    /// Duplicate cleanup attempted a move that could not be confirmed.
-    RecycleUnconfirmed(String),
     /// A name or value that cannot be used (an empty account name, a slug that exists).
     Invalid(String),
     /// The running check could not read everything, so the session may be open elsewhere: the
@@ -327,7 +325,7 @@ impl std::fmt::Display for Refusal {
             Refusal::UnverifiedDesktopApp => {
                 write!(f, "The Claude desktop app was found, but its installation could not be verified.")
             }
-            Refusal::Io(s) | Refusal::Invalid(s) | Refusal::RecycleUnconfirmed(s) => f.write_str(s),
+            Refusal::Io(s) | Refusal::Invalid(s) => f.write_str(s),
             Refusal::Unverified(gap) => {
                 write!(f, "Could not verify that the session is closed in every account. {gap}")
             }
