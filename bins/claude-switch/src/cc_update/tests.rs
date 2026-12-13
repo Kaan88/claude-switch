@@ -712,14 +712,26 @@ fn reopen_pressed_while_the_check_runs_is_carried_out_after_it() {
 #[test]
 fn a_tabs_version_is_read_from_its_running_record_and_a_newer_unchecked_one_is_said_once() {
     let dir = Scratch::created("cs-cc-versions");
-    let cli = dir.join("cli");
-    std::fs::create_dir_all(cli.join("sessions")).unwrap();
-    std::fs::write(cli.join("sessions").join("4242.json"), r#"{"pid":4242,"version":"2.1.340","kind":"interactive"}"#)
-        .unwrap();
-    std::fs::write(cli.join("sessions").join("7.json"), r#"{"pid":7}"#).unwrap();
-    assert_eq!(versions::session_version(&cli, 4242), Some(v("2.1.340")));
-    assert_eq!(versions::session_version(&cli, 7), None);
-    assert_eq!(versions::session_version(&cli, 8), None);
+    let roots = claude_switch_core::Roots { home: dir.join("home"), appdata: dir.join("appdata") };
+    let config = claude_switch_core::config::load(&roots);
+    let me = std::process::id();
+    let sessions = roots.primary_cli_dir().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let record = sessions.join(format!("{me}.json"));
+    std::fs::write(
+        &record,
+        format!(
+            r#"{{"pid":{me},"sessionId":"00000000-0000-4000-a000-000000000042","version":"2.1.340","kind":"interactive"}}"#
+        ),
+    )
+    .unwrap();
+    let scanned = claude_switch_core::running::scan(&roots, &config);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].version.as_deref(), Some("2.1.340"));
+    std::fs::write(&record, format!(r#"{{"pid":{me},"sessionId":"00000000-0000-4000-a000-000000000042"}}"#)).unwrap();
+    let scanned = claude_switch_core::running::scan(&roots, &config);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].version, None);
 
     let mut app = window(seams(&dir, None, Vec::new()));
     app.cc_update.checked.passed = vec![v("2.1.333"), v("2.1.335")];
@@ -727,6 +739,7 @@ fn a_tabs_version_is_read_from_its_running_record_and_a_newer_unchecked_one_is_s
     let tabs: Vec<(u64, String)> =
         app.tabs.list.iter().filter_map(|t| Some((t.id, t.resume_id.clone()?))).take(2).collect();
     assert_eq!(tabs.len(), 2);
+    let versions = ["2.1.340", "2.1.335"];
     for (i, (_, session)) in tabs.iter().enumerate() {
         app.running.push(claude_switch_core::Running {
             session_id: session.clone(),
@@ -734,10 +747,9 @@ fn a_tabs_version_is_read_from_its_running_record_and_a_newer_unchecked_one_is_s
             app: claude_switch_core::App::Cli,
             account: "main".into(),
             cwd: dir.to_path_buf(),
+            version: Some(versions[i].into()),
         });
     }
-    app.cc_update.seen.put(4242, Some(v("2.1.340")));
-    app.cc_update.seen.put(4243, Some(v("2.1.335")));
     let first = app.tabs.get(tabs[0].0).unwrap();
     assert_eq!(app.cc_tab_version_tip(first).unwrap(), "Claude Code 2.1.340, newer than the checked 2.1.335");
     let second = app.tabs.get(tabs[1].0).unwrap();
@@ -1291,24 +1303,30 @@ fn a_tabs_version_is_read_again_while_its_record_is_not_written_yet() {
     app.apply_scan(crate::demo::scan(&app.config));
     assert!(app.restore_tabs_if_always(Instant::now()));
     let session = app.tabs.list.iter().find_map(|t| t.resume_id.clone()).unwrap();
-    // A real source for the record's folder: the first account's config folder.
     let roots = claude_switch_core::Roots { home: dir.join("home"), appdata: dir.join("appdata") };
     let cli = roots.primary_cli_dir();
     app.source = Source::Real(roots);
     app.config.accounts[0].cli_dir = cli.clone();
+    let me = std::process::id();
     app.running.push(claude_switch_core::Running {
-        session_id: session,
-        pid: 4321,
+        session_id: session.clone(),
+        pid: me,
         app: claude_switch_core::App::Cli,
         account: app.config.accounts[0].slug.clone(),
         cwd: dir.to_path_buf(),
+        version: None,
     });
     app.cc_note_versions();
     let tab = app.tabs.list.iter().find(|t| t.resume_id.is_some()).unwrap().id;
     assert_eq!(app.cc_tab_version(app.tabs.get(tab).unwrap()), None, "not written yet");
-    // Claude Code writes its record a moment later: the next look finds it.
+    // Claude Code writes its record a moment later: the next running scan brings the version in.
     std::fs::create_dir_all(cli.join("sessions")).unwrap();
-    std::fs::write(cli.join("sessions").join("4321.json"), r#"{"pid":4321,"version":"2.1.335"}"#).unwrap();
+    std::fs::write(
+        cli.join("sessions").join(format!("{me}.json")),
+        format!(r#"{{"pid":{me},"sessionId":"{session}","version":"2.1.335"}}"#),
+    )
+    .unwrap();
+    app.running = app.source.running(&app.config);
     app.cc_note_versions();
     assert_eq!(app.cc_tab_version(app.tabs.get(tab).unwrap()), Some(v("2.1.335")));
 }
@@ -1487,4 +1505,64 @@ fn a_windows_claude_follows_the_own_copy_setting() {
     app.config.updates.own_copy = false;
     app.cc_follow_base();
     assert_eq!(own::in_use(), None);
+}
+
+#[test]
+fn a_reused_pid_never_credits_another_sessions_version_to_a_tab() {
+    let dir = Scratch::created("cs-cc-reused-pid");
+    let mut app = AppState::new(
+        Source::Demo,
+        Some(false),
+        WindowFile { restore_tabs: RestoreTabs::Always, ..Default::default() },
+    );
+    app.load_tab_restore();
+    app.apply_scan(crate::demo::scan(&app.config));
+    assert!(app.restore_tabs_if_always(Instant::now()));
+    let tabs: Vec<(u64, String)> =
+        app.tabs.list.iter().filter_map(|t| Some((t.id, t.resume_id.clone()?))).take(2).collect();
+    assert_eq!(tabs.len(), 2);
+    let roots = claude_switch_core::Roots { home: dir.join("home"), appdata: dir.join("appdata") };
+    let cli = roots.primary_cli_dir();
+    app.source = Source::Real(roots);
+    app.config.accounts[0].cli_dir = cli.clone();
+    let pid = 4242;
+
+    // 1. Re-reading the file on disk by pid would see another session's newer record written after
+    //    pid reuse; the version must come from the record already read for tab 0.
+    std::fs::create_dir_all(cli.join("sessions")).unwrap();
+    std::fs::write(
+        cli.join("sessions").join(format!("{pid}.json")),
+        format!(r#"{{"pid":{pid},"sessionId":"{}","version":"2.1.399"}}"#, tabs[1].1),
+    )
+    .unwrap();
+    app.running = vec![claude_switch_core::Running {
+        session_id: tabs[0].1.clone(),
+        pid,
+        app: claude_switch_core::App::Cli,
+        account: app.config.accounts[0].slug.clone(),
+        cwd: dir.to_path_buf(),
+        version: Some("2.1.340".into()),
+    }];
+    app.cc_note_versions();
+    assert_eq!(app.cc_tab_version(app.tabs.get(tabs[0].0).unwrap()), Some(v("2.1.340")));
+    assert_eq!(app.cc_tab_version(app.tabs.get(tabs[1].0).unwrap()), None);
+
+    // 2. Tab 0 ends and tab 1 starts on the same reused pid before the next poll: tab 1 gets its
+    //    own version (not tab 0's cached version for that pid).
+    app.running = vec![claude_switch_core::Running {
+        session_id: tabs[1].1.clone(),
+        pid,
+        app: claude_switch_core::App::Cli,
+        account: app.config.accounts[0].slug.clone(),
+        cwd: dir.to_path_buf(),
+        version: Some("2.1.335".into()),
+    }];
+    app.cc_note_versions();
+    assert_eq!(app.cc_tab_version(app.tabs.get(tabs[0].0).unwrap()), None);
+    assert_eq!(app.cc_tab_version(app.tabs.get(tabs[1].0).unwrap()), Some(v("2.1.335")));
+
+    // 3. Same reused pid without a version yet: tab 1 has no version, never an earlier tab's.
+    app.running[0].version = None;
+    app.cc_note_versions();
+    assert_eq!(app.cc_tab_version(app.tabs.get(tabs[1].0).unwrap()), None);
 }

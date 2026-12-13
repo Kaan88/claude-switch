@@ -84,7 +84,7 @@ fn external_ownership_needs_one_live_matching_preallocated_identity() {
     let mut pending = PendingOwners::default();
     pending.launched(&launch, Some("work"), Instant::now());
     let owner = &pending.0[0];
-    let mut live = Running { session_id: id.into(), pid: 1, app: App::Cli, account: "main".into(), cwd };
+    let mut live = Running { session_id: id.into(), pid: 1, app: App::Cli, account: "main".into(), cwd, version: None };
     assert!(!owner.matches(&[]));
     assert!(!owner.matches(std::slice::from_ref(&live)));
     live.account = "work".into();
