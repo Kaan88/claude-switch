@@ -458,8 +458,7 @@ pub(super) struct PasteCard {
 
 impl PasteCard {
     pub fn new(text: &str) -> Self {
-        let first = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
-        let lines = text.lines().count().max(1);
+        let (first, lines) = crate::view::chat::paste_summary(text);
         let detail = if lines > 1 { format!("Pasted text · {lines} lines") } else { "Pasted text".to_owned() };
         PasteCard { first: one_line(first, 200), lines, detail, text: std::sync::Arc::from(text) }
     }

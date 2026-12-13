@@ -36,6 +36,13 @@ pub(super) fn line_breaks(text: &str) -> usize {
     text.match_indices(['\r', '\n']).filter(|&(at, ending)| ending == "\n" || !text[at + 1..].starts_with('\n')).count()
 }
 
+/// First nonblank line and line count, shared by drafts and sent cards.
+pub(in crate::view) fn paste_summary(text: &str) -> (&str, usize) {
+    let first = text.split(['\r', '\n']).map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let lines = (line_breaks(text) + usize::from(!text.ends_with(['\r', '\n']))).max(1);
+    (first, lines)
+}
+
 /// A long paste kept as a card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Paste {
@@ -51,15 +58,8 @@ pub(super) struct Paste {
 impl Paste {
     pub(super) fn new(text: impl Into<Arc<str>>) -> Self {
         let text: Arc<str> = text.into();
-        let first: String = text
-            .split(['\r', '\n'])
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(80)
-            .collect();
-        let lines = (line_breaks(&text) + usize::from(!text.ends_with(['\r', '\n']))).max(1);
+        let (first, lines) = paste_summary(&text);
+        let first = first.chars().take(80).collect();
         let detail = if lines > 1 { format!("{MARK_LABEL} · {lines} lines") } else { MARK_LABEL.to_owned() };
         Paste { text, first, lines, detail }
     }
@@ -86,7 +86,7 @@ pub(super) enum Part<'a> {
     Paste(&'a Paste),
 }
 
-/// A message sent with cards, waiting for the transcript's record of it: its text as sent, where
+/// A message waiting for the transcript's record of it: its text as sent, where
 /// its pastes stand in it, the session and reading of the transcript, and where that transcript
 /// ended when it went (only a prompt written after it can be its record).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,7 +219,8 @@ impl Chat {
         super::submission::message_bytes(&self.chips, &self.parts(), false)
     }
 
-    /// A message with cards went to Claude Code: its record is looked for in the transcript.
+    /// Terminal sends reserve prompts in order, including those without cards. JSON sends
+    /// have a UUID, so only those with cards need to wait for a prompt.
     pub(super) fn note_pastes(
         &mut self,
         text: String,
@@ -229,7 +230,7 @@ impl Chat {
         floor: u64,
         source: PasteSource,
     ) -> Option<u64> {
-        if pastes.is_empty() {
+        if pastes.is_empty() && matches!(source, PasteSource::Json(_)) {
             return None;
         }
         self.paste_send_id = self.paste_send_id.wrapping_add(1);
@@ -289,7 +290,9 @@ impl Chat {
                         last = Some(id.offset);
                         terminal_paired = Some(sent.id);
                     }
-                    self.pastes_paired.push((id.offset, ranges));
+                    if !ranges.is_empty() {
+                        self.pastes_paired.push((id.offset, ranges));
+                    }
                     return false;
                 }
                 // A terminal send can appear in the running turn’s queue or start the next turn.

@@ -1638,3 +1638,40 @@ fn wrapped_html_and_xml_are_user_prompts_with_exact_paste_ranges() {
         .collect();
     assert_eq!(prompts, [(html, html, false), (xml, xml, true)]);
 }
+
+#[test]
+fn a_paste_wrapper_midway_through_user_markup_preserves_the_prompt() {
+    let folder = Folder::new();
+    let path = folder.session();
+    let paste = "one\ntwo\nthree\nfour";
+    let wrapper = format!("<pasted_content id=\"c068\">\n{paste}\n</pasted_content id=\"c068\">");
+    let human = format!("<root>{wrapper}</root>");
+    fs::write(
+        &path,
+        [
+            prompt(&human),
+            record(json!({"type":"user","isMeta":true,"message":{"content":human}})),
+            prompt(&format!("<system-reminder>{wrapper}</system-reminder>")),
+            prompt(&format!("<ide_selection>{wrapper}</ide_selection>")),
+            prompt("<root><pasted_content id=\"1\">invalid</pasted_content id=\"2\"></root>"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let reader = Reader::open(&path, 4096).unwrap();
+    let entries: Vec<_> = reader.items().map(|(_, item)| &item.kind).collect();
+    let [ItemKind::Prompt { text, pastes, .. }] = entries.as_slice() else { panic!("{entries:?}") };
+    assert_eq!(text, &format!("<root>{paste}</root>"));
+    assert_eq!(pastes, &std::iter::once(6..6 + paste.len()).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_paste_wrapper_closes_only_on_its_own_id() {
+    let body = "\r\n  </pasted_content>\r\n<pasted_content id=\"other\">\nvalue\n</pasted_content id=\"other\">\t\r\n";
+    let raw = format!("before<pasted_content id=\"3589\">\n{body}\n</pasted_content id=\"3589\">after");
+    let (text, pastes) = super::split_pastes(&raw);
+    assert_eq!(text, format!("before{body}after"));
+    let [range] = pastes.as_slice() else { panic!("{pastes:?}") };
+    assert_eq!(&text[range.clone()], body);
+    assert_eq!(super::unwrap_pastes(&raw), text);
+}

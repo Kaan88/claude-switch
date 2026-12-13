@@ -2739,20 +2739,22 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
             // With its long pastes where their marks stood, as the transcript will have the
             // message; where each was pasted is kept for the transcript's record of it.
             let expected = input.expected;
-            let mut paste_id = None;
-            let text = match super::pasted::sent(&expected) {
-                Some((text, pastes)) => {
-                    paste_id = chat.note_pastes(
-                        text.clone(),
-                        pastes,
-                        session.as_deref(),
-                        generation,
-                        floor,
-                        super::pasted::PasteSource::Terminal,
-                    );
-                    text
-                }
-                None => chat.draft_text(),
+            let (sent, pastes) = super::pasted::sent(&expected)
+                .unwrap_or_else(|| (goal::without_over_notice(&expected).to_owned(), Vec::new()));
+            // Use the transmitted text (including file paths) for transcript matching,
+            // and the original draft for restoring a plain message to the composer.
+            let text = if pastes.is_empty() { chat.draft_text() } else { sent.clone() };
+            let paste_id = if chat.shell_mode {
+                None
+            } else {
+                chat.note_pastes(
+                    sent,
+                    pastes,
+                    session.as_deref(),
+                    generation,
+                    floor,
+                    super::pasted::PasteSource::Terminal,
+                )
             };
             if input.into_turn {
                 // Into a running turn Claude Code queues it: Chat shows it waiting until the

@@ -946,7 +946,7 @@ fn a_sent_messages_pastes_are_cards_where_switch_recorded_them_and_copy_gives_it
     let a = typed.len() + 2;
     let b = a + first.len() + 3;
     let pastes = vec![a..a + first.len(), b..b + 5];
-    let only = "a lone paste\nof two lines";
+    let only = "  first line\rsecond line\rthird line\rfourth line";
     // Typed in Chat with line breaks: Claude Code records it in tags too, though nothing was pasted.
     let lines = "one\ntwo\nthree\nfour";
     let prompt = |text: String, pastes: Vec<std::ops::Range<usize>>| {
@@ -998,7 +998,8 @@ fn a_sent_messages_pastes_are_cards_where_switch_recorded_them_and_copy_gives_it
     // A message that is only a paste: one card, no text under it.
     let alone = &rows[1];
     assert!(alone.body.is_none() && alone.pastes.len() == 1);
-    assert_eq!((alone.pastes[0].lines, alone.pastes[0].detail()), (2, "Pasted text · 2 lines"));
+    assert_eq!(alone.pastes[0].first, "first line");
+    assert_eq!((alone.pastes[0].lines, alone.pastes[0].detail()), (4, "Pasted text · 4 lines"));
     assert_eq!(alone.copy_source(), Some(only));
     assert_eq!(alone.geo.ty, rows[2].geo.ty + PASTE_H, "no gap under a last card with no text");
     // Typed with line breaks, tags and all: no record, so no card.

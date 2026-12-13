@@ -1717,16 +1717,13 @@ pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
 
 /// A prompt's text as recorded, when it is one (see `prompt_text`). A long paste is recorded wrapped
 /// as `<pasted_content id="N">\n…\n</pasted_content id="N">` (2.1.332, `recorder compat`'s
-/// `queued-text`); an opening wrapper identifies user text even when its contents start with a tag.
+/// `queued-text`). A matched wrapper also identifies a prompt surrounded by user-written markup.
 fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     // What Switch put in front of the message is not the user's text.
     let text = crate::goal::without_over_notice(text);
-    if text.contains(PASTE_OPEN) {
-        let (plain, ranges) = split_pastes(text);
-        if !ranges.is_empty() && (paste_tag(text.trim_start(), PASTE_OPEN) || prompt_text(&plain).is_some()) {
-            return Some(Cow::Borrowed(text));
-        }
+    if !crate::prompt_clean::internal_prefix(text.trim_start()) && paste_wrappers(text).next().is_some() {
+        return Some(Cow::Borrowed(text));
     }
     prompt_text(text).map(Cow::Borrowed)
 }
@@ -1756,36 +1753,62 @@ pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
     split_pastes(text).0.into()
 }
 
-const PASTE_OPEN: &str = "<pasted_content";
-const PASTE_CLOSE: &str = "</pasted_content";
+// Recorded by 2.1.332 and 2.1.346. Even the closing tag includes the quoted ID.
+const PASTE_OPEN: &str = "<pasted_content id=\"";
+const PASTE_CLOSE: &str = "</pasted_content id=\"";
 
-fn paste_tag(text: &str, prefix: &str) -> bool {
-    text.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('>') || tail.starts_with(char::is_whitespace))
+fn paste_id(after_prefix: &str) -> Option<(&str, usize)> {
+    let (id, tail) = after_prefix.split_once('"')?;
+    if id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !tail.starts_with('>')
+    {
+        return None;
+    }
+    Some((id, id.len() + 2))
 }
 
-/// [`unwrap_pastes`], with where each paste's text stands in the result (byte ranges, in order).
-/// The line break Claude Code writes inside each tag goes with the tags.
+/// Matched outer wrappers, with their contents kept verbatim between the delimiter lines.
+fn paste_wrappers(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    let mut closings = HashMap::<&str, Vec<(usize, usize)>>::new();
+    if text.contains(PASTE_OPEN) {
+        for (at, _) in text.match_indices(PASTE_CLOSE) {
+            let prefix_end = at + PASTE_CLOSE.len();
+            if let Some((id, len)) = paste_id(&text[prefix_end..]) {
+                closings.entry(id).or_default().push((at, prefix_end + len));
+            }
+        }
+    }
+    let mut end = 0;
+    text.match_indices(PASTE_OPEN).filter_map(move |(at, _)| {
+        if at < end {
+            return None;
+        }
+        let prefix_end = at + PASTE_OPEN.len();
+        let (id, len) = paste_id(&text[prefix_end..])?;
+        let start = prefix_end + len;
+        let candidates = closings.get(id)?;
+        let &(close, after) = candidates.get(candidates.partition_point(|&(offset, _)| offset < start))?;
+        end = after;
+        let body = &text[start..close];
+        let body = body.strip_prefix('\n').unwrap_or(body);
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        Some((at..after, body))
+    })
+}
+
+/// Removes matched wrappers and records the byte range of each paste in the result.
 pub(crate) fn split_pastes(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let mut out = String::with_capacity(text.len());
     let mut ranges = Vec::new();
-    let mut rest = text;
-    while let Some((at, _)) = rest.match_indices(PASTE_OPEN).find(|&(at, _)| paste_tag(&rest[at..], PASTE_OPEN)) {
-        let after = &rest[at..];
-        let Some(open_end) = after.find('>') else { break };
-        let inner = &after[open_end + 1..];
-        let Some((close, _)) = inner.match_indices(PASTE_CLOSE).find(|&(at, _)| paste_tag(&inner[at..], PASTE_CLOSE))
-        else {
-            break;
-        };
-        let Some(close_end) = inner[close..].find('>') else { break };
-        out.push_str(&rest[..at]);
-        let body = inner[..close].strip_prefix('\n').unwrap_or(&inner[..close]);
-        let body = body.strip_suffix('\n').unwrap_or(body);
+    let mut at = 0;
+    for (wrapper, body) in paste_wrappers(text) {
+        out.push_str(&text[at..wrapper.start]);
         ranges.push(out.len()..out.len() + body.len());
         out.push_str(body);
-        rest = &inner[close + close_end + 1..];
+        at = wrapper.end;
     }
-    out.push_str(rest);
+    out.push_str(&text[at..]);
     (out, ranges)
 }
 

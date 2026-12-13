@@ -66,24 +66,32 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
 pub(crate) fn user_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
     strip_blocks(blocks).into_iter().filter(|text| {
         let text = text.trim_start();
-        !text.is_empty()
-            && ![
-                "<local-command-",
-                "<command/>",
-                "<command>",
-                "<command-name>",
-                "<command-message>",
-                "<command-args>",
-                "<task-notification>",
-                "<teammate-message",
-                "<tool-result",
-                "<tool_result",
-                "<ide_opened_file",
-                "<ide_selection",
-            ]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+        !text.is_empty() && !internal_prefix(text)
     })
+}
+
+/// Tags that introduce Claude Code’s own records.
+pub(crate) fn internal_prefix(text: &str) -> bool {
+    [
+        "<local-command-",
+        "<command/>",
+        "<command>",
+        "<command-name>",
+        "<command-message>",
+        "<command-args>",
+        "<task-notification>",
+        "<teammate-message",
+        "<tool-result",
+        "<tool_result",
+        "<ide_opened_file",
+        "<ide_selection",
+        "<system-reminder",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
 }
 
 /// Index, naming, search and stats do not treat other blocks of an internal record as prompts.

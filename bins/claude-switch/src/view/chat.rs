@@ -48,6 +48,7 @@ pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
+pub(in crate::view) use pasted::paste_summary;
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 pub use shortcuts::MenuMode;

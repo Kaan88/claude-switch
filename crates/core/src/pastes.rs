@@ -212,7 +212,8 @@ pub fn valid(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
 /// stood; `sent` is the message as Switch wrote it and `pastes` the ranges of its cards. Claude
 /// Code puts line breaks between what was typed and a paste, so between two parts any number of
 /// line breaks is allowed, and after the last; each part is found in a tag of its own, or as it
-/// was sent. `None` when the record is not this message: nothing is guessed from it.
+/// was sent. An empty input range list matches a plain send and returns an empty list.
+/// `None` when the record is not this message: nothing is guessed from it.
 pub fn placed(
     prompt: &str,
     tags: &[Range<usize>],
@@ -220,10 +221,11 @@ pub fn placed(
     pastes: &[Range<usize>],
     pictures: usize,
 ) -> Option<Vec<Range<usize>>> {
-    let pastes = valid(sent, pastes);
-    if pastes.is_empty() {
+    let ranges = valid(sent, pastes);
+    if (!pastes.is_empty() && ranges.is_empty()) || (sent.is_empty() && pictures == 0) {
         return None;
     }
+    let pastes = ranges;
     // The parts of the message in order: what was typed and each paste, no empty typed part.
     let mut parts = Vec::new();
     let mut at = 0;
