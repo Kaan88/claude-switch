@@ -169,7 +169,8 @@ fn turn(role: &str, text: &str, uuid: &str) -> serde_json::Value {
 }
 
 fn turn_at(role: &str, text: &str, uuid: &str, at: &str) -> serde_json::Value {
-    serde_json::json!({"type": role, "uuid": uuid, "timestamp": at,
+    let cwd = if cfg!(windows) { "C:/SwitchDuplicateTests" } else { "/SwitchDuplicateTests" };
+    serde_json::json!({"type": role, "uuid": uuid, "timestamp": at, "cwd": cwd,
         "message": {"role": role, "content": text}})
 }
 
@@ -543,6 +544,48 @@ fn a_late_tool_result_during_transcript_move_keeps_the_sibling_folder() {
     assert_eq!(bin.inner.moved().len(), 1);
     let info = f.st.info.as_ref().expect("partial notice");
     assert!(info.message().contains("changed while the transcript was moving"), "{}", info.message());
+}
+
+#[test]
+fn a_transcript_appended_during_recycle_preparation_is_kept() {
+    struct AppendingBin(FolderBin);
+    impl Bin for AppendingBin {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.0.recycle(path)
+        }
+
+        fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+            writeln!(file, "{}", turn("user", "new work", "late"))?;
+            drop(file);
+            verify()?;
+            self.recycle(path)
+        }
+    }
+
+    let mut f = fixture("cs-dup-late-append");
+    let copy_dir = f.copy.parent().unwrap().join(COPY);
+    let long_dir = f.long.parent().unwrap().join(LONG);
+    for folder in [&copy_dir, &long_dir] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("result"), "same").unwrap();
+    }
+    let bin = Arc::new(AppendingBin(FolderBin::new(f.root.join("bin"), f.root.clone())));
+    f.st.recycle = bin.clone();
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let key = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&key);
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+
+    assert!(bin.0.moved().is_empty());
+    assert!(std::fs::read_to_string(&f.copy).unwrap().contains("new work"));
+    let info = f.st.info.as_ref().expect("kept notice");
+    assert!(info.message().contains("its contents changed"), "{}", info.message());
+    assert!(info.message().contains("A backup is kept at"), "{}", info.message());
 }
 
 /// Finding 4 (window end-to-end): if the bin removes the file without confirming it entered the

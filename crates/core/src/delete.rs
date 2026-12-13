@@ -37,6 +37,12 @@ pub trait Bin: Send + Sync {
         self.check_recycle_only(&[path])?;
         self.recycle(path)
     }
+
+    /// Rechecks the item at the last possible point before the recycle-only move.
+    fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        verify()?;
+        self.recycle_only(path)
+    }
 }
 
 /// The size of a file, or of a folder with everything in it (links not followed).
@@ -153,6 +159,10 @@ impl Bin for RecycleBin {
     }
 
     fn recycle_only(&self, path: &Path) -> io::Result<()> {
+        self.recycle_only_checked(path, &mut || Ok(()))
+    }
+
+    fn recycle_only_checked(&self, path: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
         #[cfg(windows)]
         {
             let plain = shell_path(path);
@@ -165,10 +175,11 @@ impl Bin for RecycleBin {
             if let Some(why) = windows_bin::refuses(&plain, size_of(path)) {
                 return Err(io::Error::other(why));
             }
-            recycle_only::move_to_recycle_bin(&plain)
+            recycle_only::move_to_recycle_bin(&plain, verify)
         }
         #[cfg(not(windows))]
         {
+            verify()?;
             self.recycle(path)
         }
     }
@@ -413,11 +424,11 @@ pub fn delete_unattended(
 /// Recycle-only deletion for "Clean up duplicates…":
 /// - runs under the launch lock, checks `also` and validates `plan(file, id)`;
 /// - runs [`Bin::check_recycle_only`] on the transcript and optional sibling folder;
-/// - runs `verify_transcript` right after the bin check and again after the backup;
+/// - runs `verify_before_move` after the bin check and again after the backup;
 /// - copies the transcript (and sibling folder, if present) to a Switch-owned backup folder under
 ///   `<appdata>/claude-switch/duplicates-backup/<timestamp>/` before any move;
-/// - moves the transcript via [`Bin::recycle_only`], then runs `verify_folder` right before moving
-///   any sibling folder (keeping the folder and reporting why if its contents or identity changed);
+/// - verifies the transcript immediately before the recycle operation, after all folder work;
+/// - runs `verify_folder` immediately before moving any sibling folder;
 /// - removes the backup after every planned item is confirmed in the Recycle Bin.
 pub fn delete_to_bin(
     roots: &Roots,
@@ -426,9 +437,13 @@ pub fn delete_to_bin(
     file: &Path,
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
-    verify: (impl FnMut(&Plan, Option<&Path>) -> Result<(), String>, impl FnOnce(&Path) -> Result<(), String>),
-) -> Result<Outcome, Refusal> {
-    let (mut verify_transcript, verify_folder) = verify;
+    verify: (
+        impl FnMut(&Plan, Option<&Path>) -> Result<(), String>,
+        impl FnMut(&Path) -> Result<(), String>,
+        impl FnMut(&Path) -> Result<(), String>,
+    ),
+) -> Result<DuplicateOutcome, Refusal> {
+    let (mut verify_before_move, mut verify_folder, mut verify_transcript) = verify;
     crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
         let plan = plan(file, id)?;
@@ -436,33 +451,54 @@ pub fn delete_to_bin(
         bin.check_recycle_only(&items).map_err(|e| {
             Refusal::Io(format!("It was kept: {e}, so it cannot be moved to the Recycle Bin. Nothing was deleted."))
         })?;
-        verify_transcript(&plan, None).map_err(Refusal::Invalid)?;
+        verify_before_move(&plan, None).map_err(Refusal::Invalid)?;
         let backup = create_backup(roots, &plan).map_err(|e| {
             Refusal::Io(format!("Could not create a safety backup before recycling ({e}). Nothing was deleted."))
         })?;
-        if let Err(why) = verify_transcript(&plan, Some(&backup)) {
+        if let Err(why) = verify_before_move(&plan, Some(&backup)) {
             return Err(Refusal::Invalid(format!("{why} A backup is kept at {}.", backup.display())));
         }
-        recycle_confirmed(bin, &plan.transcript, &backup).map_err(Refusal::RecycleUnconfirmed)?;
+        let mut check_error = None;
+        let moved = bin.recycle_only_checked(&plan.transcript, &mut || {
+            verify_transcript(&plan.transcript).map_err(|why| {
+                check_error = Some(format!("{why} A backup is kept at {}.", backup.display()));
+                io::Error::other(why)
+            })
+        });
+        if let Some(why) = check_error {
+            return Err(Refusal::Invalid(why));
+        }
+        recycle_confirmed(moved, &plan.transcript, &backup).map_err(Refusal::RecycleUnconfirmed)?;
         let folder_error = if let Some(folder) = &plan.folder {
-            match verify_folder(folder) {
-                Err(why) => {
-                    Some(format!("It was left in place because {why}. A backup is kept at {}.", backup.display()))
-                }
-                Ok(()) => recycle_confirmed(bin, folder, &backup).err(),
-            }
+            let moved = bin.recycle_only_checked(folder, &mut || {
+                verify_folder(folder).map_err(|why| {
+                    check_error =
+                        Some(format!("It was left in place because {why}. A backup is kept at {}.", backup.display()));
+                    io::Error::other(why)
+                })
+            });
+            check_error.or_else(|| recycle_confirmed(moved, folder, &backup).err())
         } else {
             None
         };
-        if folder_error.is_none() {
-            let _ = std::fs::remove_dir_all(&backup);
-        }
-        Ok(Outcome { plan, folder_error })
+        let backup_error = if folder_error.is_none() {
+            remove_backup(&backup).map(|why| format!("its backup could not be removed. {why}"))
+        } else {
+            None
+        };
+        Ok(DuplicateOutcome { plan, folder_error, backup_error })
     })
 }
 
-fn recycle_confirmed(bin: &dyn Bin, path: &Path, backup: &Path) -> Result<(), String> {
-    let moved = bin.recycle_only(path);
+/// Duplicate cleanup confirmed the transcript move. Its folder and backup can need attention.
+#[derive(Debug)]
+pub struct DuplicateOutcome {
+    pub plan: Plan,
+    pub folder_error: Option<String>,
+    pub backup_error: Option<String>,
+}
+
+fn recycle_confirmed(moved: io::Result<()>, path: &Path, backup: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Err(format!(
             "The move could not be confirmed. The original path still exists ({}). A copy is kept at {}.",
@@ -475,6 +511,58 @@ fn recycle_confirmed(bin: &dyn Bin, path: &Path, backup: &Path) -> Result<(), St
             moved.err().unwrap_or(e),
             backup.display()
         )),
+    }
+}
+
+const MAX_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BACKUP_ENTRIES: usize = 10_000;
+
+struct BackupBudget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl BackupBudget {
+    fn charge(&mut self, bytes: u64) -> io::Result<()> {
+        let Some(remaining_bytes) = self.bytes.checked_sub(bytes) else { return Err(Self::limit()) };
+        let Some(remaining_entries) = self.entries.checked_sub(1) else { return Err(Self::limit()) };
+        self.bytes = remaining_bytes;
+        self.entries = remaining_entries;
+        Ok(())
+    }
+
+    fn limit() -> io::Error {
+        io::Error::other("the duplicate backup limit is 256 MiB and 10,000 entries total")
+    }
+
+    fn remaining(root: &Path) -> io::Result<Self> {
+        let mut budget = Self { bytes: MAX_BACKUP_BYTES, entries: MAX_BACKUP_ENTRIES };
+        let mut pending = vec![std::fs::read_dir(root)?];
+        while let Some(dir) = pending.last_mut() {
+            let Some(entry) = dir.next() else {
+                pending.pop();
+                continue;
+            };
+            let entry = entry?;
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if is_reparse(&meta) || !(meta.is_file() || meta.is_dir()) {
+                return Err(io::Error::other("the backup folder holds an entry whose size cannot be verified"));
+            }
+            budget.charge(if meta.is_file() { meta.len() } else { 0 })?;
+            if meta.is_dir() {
+                pending.push(std::fs::read_dir(entry.path())?);
+            }
+        }
+        Ok(budget)
+    }
+}
+
+/// Removes only this operation's incomplete or confirmed backup, reporting even a partial cleanup.
+fn remove_backup(backup: &Path) -> Option<String> {
+    match std::fs::remove_dir_all(backup) {
+        Ok(()) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("Backup files may remain at {} ({e}).", backup.display())),
     }
 }
 
@@ -500,6 +588,14 @@ fn create_backup(roots: &Roots, plan: &Plan) -> io::Result<PathBuf> {
     if !root_meta.is_dir() || is_reparse(&root_meta) {
         return Err(io::Error::other("duplicates-backup is not an ordinary directory"));
     }
+    // The launch history lock serializes sizing, copying and cleanup for this app data folder.
+    let with_root = |e: io::Error| io::Error::other(format!("{} ({e})", root.display()));
+    let mut budget = BackupBudget::remaining(&root).map_err(with_root)?;
+    // Reserve the new backup directory, and require room for at least one file with content.
+    budget.charge(0).map_err(with_root)?;
+    if budget.bytes == 0 || budget.entries == 0 {
+        return Err(with_root(BackupBudget::limit()));
+    }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let pid = std::process::id();
     let mut dir = None;
@@ -515,18 +611,20 @@ fn create_backup(roots: &Roots, plan: &Plan) -> io::Result<PathBuf> {
         }
     }
     let dir = dir.ok_or_else(|| io::Error::other("could not allocate a unique backup directory"))?;
-    let copy_all = || -> io::Result<()> {
+    let mut copy_all = || -> io::Result<()> {
         let name = plan.transcript.file_name().ok_or_else(|| io::Error::other("missing transcript filename"))?;
-        copy_plain_file(&plan.transcript, &dir.join(name))?;
+        copy_plain_file(&plan.transcript, &dir.join(name), &mut budget)?;
         if let Some(folder) = &plan.folder {
             let fname = folder.file_name().ok_or_else(|| io::Error::other("missing folder name"))?;
-            copy_plain_dir(folder, &dir.join(fname))?;
+            copy_plain_dir(folder, &dir.join(fname), &mut budget)?;
         }
         Ok(())
     };
     if let Err(e) = copy_all() {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(e);
+        return Err(match remove_backup(&dir) {
+            Some(leftover) => io::Error::other(format!("{e}. {leftover}")),
+            None => with_root(e),
+        });
     }
     Ok(dir)
 }
@@ -543,27 +641,32 @@ pub(crate) fn is_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn copy_plain_file(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_plain_file(src: &Path, dst: &Path, budget: &mut BackupBudget) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(src)?;
     if !meta.is_file() || is_reparse(&meta) || meta.len() > crate::duplicates::MAX_TRANSCRIPT {
         return Err(io::Error::other("source is not a plain file"));
     }
     let mut input = std::fs::File::open(src)?;
     let before = crate::sessions::Stamp::of_file(&input);
+    budget.charge(meta.len())?;
     let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
-    let copied = io::copy(&mut io::Read::take(&mut input, meta.len() + 1), &mut output)?;
+    let copied = io::copy(&mut io::Read::take(&mut input, meta.len()), &mut output)?;
     output.sync_data()?;
-    if copied != meta.len() || before.is_none() || before != crate::sessions::Stamp::of_file(&input) {
+    if copied != meta.len()
+        || !before.is_some_and(|stamp| stamp.size() == copied)
+        || before != crate::sessions::Stamp::of_file(&input)
+    {
         return Err(io::Error::other("file changed while backing up"));
     }
     Ok(())
 }
 
-fn copy_plain_dir(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_plain_dir(src: &Path, dst: &Path, budget: &mut BackupBudget) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(src)?;
     if !meta.is_dir() || is_reparse(&meta) {
         return Err(io::Error::other("source folder is not an ordinary directory"));
     }
+    budget.charge(0)?;
     std::fs::create_dir(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -574,9 +677,9 @@ fn copy_plain_dir(src: &Path, dst: &Path) -> io::Result<()> {
         }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
-            copy_plain_dir(&path, &target)?;
+            copy_plain_dir(&path, &target, budget)?;
         } else if meta.is_file() {
-            copy_plain_file(&path, &target)?;
+            copy_plain_file(&path, &target, budget)?;
         } else {
             return Err(io::Error::other("source folder contains a special file"));
         }

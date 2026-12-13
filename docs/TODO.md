@@ -154,8 +154,9 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   `todo/clean-duplicates`): the archive menu and the palette (command id 251) open a dialog that
   scans transcripts within a 64 MiB limit off the window's thread (`claude_switch_core::duplicates`,
   tagged with a scan generation number) and compares whole conversation-carrying records after
-  stripping only `PER_COPY_FIELDS` (`sessionId`, `uuid`, `parentUuid`, `logicalParentUuid`,
-  `sourceToolAssistantUUID`, `timestamp`, `cwd`), ignoring only non-displayed bookkeeping types;
+  ignoring copy-specific `sessionId` and `timestamp` fields and non-displayed bookkeeping types.
+  It checks the project folder and uses matched record UUIDs to verify parent, tool-result and
+  rewind links. User titles and last-prompt records count as content;
   malformed lines, unknown types, ambiguous ids across accounts (tracked before deduplication in
   `sessions::ScanCache`, with any metadata error marking partial), live tabs, undated original
   turns and candidates with unheld sibling-folder files are kept. Two kinds are listed with their
@@ -166,11 +167,12 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   running state changes (sleeping tabs stay listed disabled). Conflicting holders ticked alongside
   their copies are unticked with a notice. Delete runs on a background `Job` via
   `delete::delete_to_bin` (leaving the list's own Delete verbatim from main), backs up the
-  transcript and folder under `<appdata>/claude-switch/duplicates-backup/` before moving via
+  transcript and folder under `<appdata>/claude-switch/duplicates-backup/`, capped at 256 MiB
+  and 10,000 entries across pending and retained backups, before moving via
   Windows `IFileOperation` recycle-only (`FOFX_RECYCLEONDELETE`, progress sink, checked
-  `GetAnyOperationsAborted` HRESULT), re-verifies full candidate SHA-256, holder prefix SHA-256,
-  15-minute quiet window and sibling folder snapshot right before its own move, and keeps the
-  backup with an explicit path report if any item disappears unconfirmed. DESIGN.md "Clean up
+  `GetAnyOperationsAborted` HRESULT). It re-verifies the candidate's SHA-256 after queuing the
+  shell operation, checks the sibling folder just before its own move, and reports the backup
+  path if a move goes unconfirmed or backup cleanup fails. DESIGN.md "Clean up
   duplicates". Checked: core and window tests covering every review finding and negative case. Not
   seen: the running app on the owner's sessions (the 8 found by hand on 2026-12-10).
 - **Session records of ended processes** (owner, 2026-12-13; done 2026-12-13 on

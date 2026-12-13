@@ -4083,19 +4083,20 @@ limit (anything larger, unreadable, or modified while being read is skipped and 
 off the window's thread in a `Job` while the dialog says "Scanning the transcripts…". Each scan is
 tagged with a generation number, so closing or reopening the dialog drops any older scan's result.
 Every non-blank line must parse as a JSON object; only an explicit allow-list of non-displayed
-bookkeeping records (`progress`, `summary`, titles, `cost-state`, `last-prompt`,
+bookkeeping records (`progress`, `summary`, `ai-title`, `cost-state`,
 `file-history-snapshot`, `turn_duration` and non-enqueue `queue-operation`s) may be ignored. Every
 conversation-carrying or user-visible record (`user`, `assistant`, `attachment`, `away_summary`,
 `local_command`, `stop_hook_summary`, `informational`, `compact_boundary`, `microcompact_boundary`,
-`task_notification`, `api_error`, `permission_retry`, and `queue-operation` enqueues) is hashed as
-a whole JSON record (sorted object keys) after stripping only the explicit `PER_COPY_FIELDS`
-envelope (`sessionId`, `uuid`, `parentUuid`, `logicalParentUuid`, `sourceToolAssistantUUID`,
-`timestamp`, `cwd`). Any malformed line or unknown record type or subtype means keep. Each
-transcript's whole-file SHA-256 digest is recorded during the scan.
+`task_notification`, `api_error`, `permission_retry`, `custom-title`, `last-prompt`, and
+`queue-operation` enqueues) is compared as a whole JSON record. The comparison ignores the
+copy's `sessionId` and `timestamp`, compares `cwd` as a folder, and translates parent, tool-result
+and rewind links through the matched record UUIDs. Unknown types, duplicate UUIDs, and links
+whose targets cannot be proven keep the candidate. Each transcript's whole-file SHA-256 digest
+is recorded during the scan.
 
 Two kinds are listed:
 
-- **All in** (a copy): session A begins with the same record as session B, is strictly shorter
+- **All in** (a copy): session A is in the same project as B, begins with the same record, is strictly shorter
   than B, and its records appear in B in the same order (a subsequence, counting repeats). Two
   sessions of equal length are never copies of each other. The holder named is the longest such
   session, which is never listed itself. Two sessions that went on separately from one handover
@@ -4113,7 +4114,8 @@ Two kinds are listed:
 A running session, a session open in a live tab (sleeping tabs stay listed but disabled), a
 session whose id exists at more than one distinct physical path across accounts (tracked before
 deduplicating in the session index and re-checked across all accounts, marking any metadata error
-as partial), a candidate whose sibling `<id>/` folder holds any file not present byte-identical at
+as partial and counting transcript-file links only for ambiguity), a candidate whose sibling
+`<id>/` folder holds any file not present byte-identical at
 the same relative path in the holder's folder, an oversized transcript, and a transcript changed
 in the last 15 minutes are never listed. If any account's `projects` folder or project entry fails
 metadata or cannot be read, the scan keeps everything. Rows are keyed by owning account and
@@ -4127,23 +4129,28 @@ refuses such a holder as defense in depth).
 **Delete** (not the default button; Enter and Escape cancel) moves the ticked copies on a
 background `Job` via `delete::delete_to_bin`, leaving the list's own Delete verbatim as on main.
 Under the launch lock, each row is checked for saved pins, live tabs, account-path swaps and
-cross-account id ambiguity, then checked against `Bin::check_recycle_only`. Right after the bin
-check, `still_holds` re-reads the candidate's full SHA-256 digest, the holder's scanned-prefix
-SHA-256 digest, the 15-minute quiet window and the sibling folder byte-for-byte match, and
-snapshots any sibling folder's identity and file digests. Before any move, `delete_to_bin` copies
+cross-account id ambiguity, then checked against `Bin::check_recycle_only`. The worker checks
+the holder's scanned-prefix SHA-256 digest and the sibling folder byte-for-byte match. It snapshots
+the folder and checks the candidate's full digest and 15-minute quiet window. Before any move, `delete_to_bin` copies
 the transcript (and sibling folder, if present) into a Switch-owned safety backup under
 `<appdata>/claude-switch/duplicates-backup/<timestamp>/`. The worker verifies the backup against
 the scanned transcript and folder snapshot and checks coverage again before moving the transcript.
+The backup tree, including recovery copies from previous runs, is capped at 256 MiB of file
+contents and 10,000 files and directories. Cleanup refuses work that would exceed either limit.
 It then rechecks the sibling folder against its pre-move snapshot just before moving the folder.
 If the folder changed, the worker leaves it in place and reports the reason. On Windows, `RecycleBin::recycle_only`
 refuses long paths and uses COM `IFileOperation` with `FOF_NO_UI | FOF_ALLOWUNDO |
 FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING | FOFX_EARLYFAILURE` plus an
 `IFileOperationProgressSink` that aborts in `PreDeleteItem` unless `TSF_DELETE_RECYCLE_IF_POSSIBLE`
 is set and checks in `PostDeleteItem` that `hr >= 0` and a non-null Recycle Bin `IShellItem` was
-created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. The safety backup is removed
+created, plus checking `GetAnyOperationsAborted`'s HRESULT and value. The last transcript digest
+check runs after the shell queues the move and after all folder checks. Its Windows file handle
+denies writes and deletes during hashing. The check releases the handle so the shell can take
+delete access, leaving a race between releasing it and the shell moving the item. The safety backup is removed
 only once every planned item is confirmed in the Recycle Bin. If an item
 disappears without Recycle Bin confirmation, the backup is kept and the notice reports that it may
-have been deleted permanently along with the exact backup path. When the worker finishes, it
+have been deleted permanently along with the exact backup path. Cleanup errors also report the
+backup path. When the worker finishes, it
 removes the moved entries' marks and summaries and reports in one toast how many went, or in one
 notice which were kept or unconfirmed and why. `--demo` lists made-up findings and deletes nothing.
 

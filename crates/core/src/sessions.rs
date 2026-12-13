@@ -320,10 +320,10 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
                     next.mark_partial();
                     continue;
                 };
-                match file.file_type() {
-                    Ok(t) if t.is_file() => {}
+                let index_transcript = match file.file_type() {
+                    Ok(t) if t.is_file() => true,
                     Ok(t) if t.is_symlink() => match std::fs::metadata(file.path()) {
-                        Ok(m) if m.is_file() => {}
+                        Ok(m) if m.is_file() => false,
                         Ok(_) => continue,
                         Err(_) => {
                             next.mark_partial();
@@ -335,10 +335,13 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
                         next.mark_partial();
                         continue;
                     }
-                }
+                };
                 let path = file.path();
                 if let Some(stem_id) = transcript_id(&path) {
                     paths_by_id.entry(stem_id.to_ascii_lowercase()).or_default().push(path.clone());
+                }
+                if !index_transcript {
+                    continue;
                 }
                 let Some((s, from)) = cached.transcript(path, next) else { continue };
                 if crate::naming::is_private_folder(&s.cwd) {

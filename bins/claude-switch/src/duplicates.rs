@@ -96,6 +96,7 @@ enum DeleteOutcome {
         key: RowKey,
         title: String,
         folder_error: Option<(PathBuf, String)>,
+        backup_error: Option<String>,
         linked_folder: Option<PathBuf>,
     },
     Kept {
@@ -451,11 +452,14 @@ impl AppState {
                     needs_refresh = true;
                     problems.push(format!("\u{201c}{title}\u{201d}: {why}"));
                 }
-                DeleteOutcome::Moved { id, key, title, folder_error, linked_folder } => {
+                DeleteOutcome::Moved { id, key, title, folder_error, backup_error, linked_folder } => {
                     done += 1;
                     let mut item_problems = Vec::new();
                     if let Some((folder, err)) = folder_error {
                         item_problems.push(format!("its folder {} needs attention. {err}", folder.display()));
+                    }
+                    if let Some(err) = backup_error {
+                        item_problems.push(err);
                     }
                     if let Some(link) = linked_folder {
                         item_problems.push(format!("{} is a link and was left in place.", link.display()));
@@ -610,7 +614,7 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
         };
         let folder_snap: std::cell::RefCell<Option<duplicates::FolderSnapshot>> = std::cell::RefCell::new(None);
         // Runs after bin preflight and again after backing up, before the transcript moves.
-        let verify_transcript = |plan: &claude_switch_core::delete::Plan, backup: Option<&Path>| {
+        let verify_before_move = |plan: &claude_switch_core::delete::Plan, backup: Option<&Path>| {
             if let Some(backup) = backup {
                 let file = backup.join(plan.transcript.file_name().unwrap_or_default());
                 if !duplicates::file_digest(&file, item.found.digest.bytes)
@@ -626,10 +630,6 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
                     }
                 }
             }
-            if std::fs::canonicalize(&item.found.key.file).ok().as_ref() != Some(&plan.transcript) {
-                return Err(duplicates::Kept::Changed.text().into());
-            }
-            duplicates::still_holds(&item.found, crate::list::now_ms()).map_err(|k| k.text().to_owned())?;
             if let Some(folder) = &plan.folder {
                 let snap = duplicates::snapshot_folder(folder)
                     .ok_or_else(|| "its own folder could not be verified before moving. Scan again.".to_owned())?;
@@ -638,6 +638,10 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
                     return Err("its own folder changed while backing up. Scan again.".into());
                 }
                 *expected = Some(snap);
+            }
+            duplicates::verify_coverage(&item.found).map_err(|k| k.text().to_owned())?;
+            if backup.is_none() {
+                verify_candidate(&item.found, &plan.transcript)?;
             }
             Ok(())
         };
@@ -656,7 +660,7 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
             &item.key.file,
             recycle.as_ref(),
             also,
-            (verify_transcript, verify_folder),
+            (verify_before_move, verify_folder, |path| verify_candidate(&item.found, path)),
         ) {
             Ok(outcome) => {
                 let folder_error =
@@ -666,6 +670,7 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
                     key: item.key,
                     title: item.title,
                     folder_error,
+                    backup_error: outcome.backup_error,
                     linked_folder: outcome.plan.linked_folder,
                 });
             }
@@ -676,6 +681,13 @@ fn run_delete_batch(roots: Roots, config: Config, recycle: Arc<dyn Bin>, items: 
         }
     }
     DeleteReport { roots, outcomes }
+}
+
+fn verify_candidate(found: &Found, path: &Path) -> Result<(), String> {
+    if std::fs::canonicalize(&found.key.file).ok().as_deref() != Some(path) {
+        return Err(duplicates::Kept::Changed.text().into());
+    }
+    duplicates::verify_candidate(found, path, crate::list::now_ms()).map_err(|k| k.text().to_owned())
 }
 
 /// The demo's findings: in each of the first folders with three sessions or more, its oldest

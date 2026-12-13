@@ -347,7 +347,7 @@ pub(super) fn interpret_result(
 
 /// Moves `plain` (an absolute path without a `\\?\` prefix or NUL) into the Windows Recycle Bin
 /// via `IFileOperation`, failing closed if recycling is not possible at move time.
-pub(super) fn move_to_recycle_bin(plain: &Path) -> io::Result<()> {
+pub(super) fn move_to_recycle_bin(plain: &Path, verify: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
     let wide: Vec<u16> = plain.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"));
@@ -397,7 +397,10 @@ pub(super) fn move_to_recycle_bin(plain: &Path) -> io::Result<()> {
 
     // SAFETY: `item.0` is a valid `IShellItem`; null per-item sink uses the advised sink.
     let hr_queue = unsafe { (vtbl.DeleteItem)(op.0, item.0, ptr::null_mut()) };
-    let (hr_perform, hr_aborted, aborted) = if hr_queue >= 0 {
+    // The shell needs delete sharing to execute the queued move. Hashing can deny writers and
+    // renames, but its handle must be closed before PerformOperations.
+    let checked = if hr_queue >= 0 { verify() } else { Ok(()) };
+    let (hr_perform, hr_aborted, aborted) = if hr_queue >= 0 && checked.is_ok() {
         // SAFETY: runs the single queued delete operation.
         let hr_perform = unsafe { (vtbl.PerformOperations)(op.0) };
         let mut any_aborted: BOOL = 1;
@@ -412,6 +415,7 @@ pub(super) fn move_to_recycle_bin(plain: &Path) -> io::Result<()> {
     // SAFETY: `cookie` was returned by `Advise` on `op.0`.
     let _ = unsafe { (vtbl.Unadvise)(op.0, cookie) };
 
+    checked?;
     let state = state.lock().unwrap_or_else(|e| e.into_inner());
     interpret_result(&state, hr_perform, hr_aborted, aborted)
 }

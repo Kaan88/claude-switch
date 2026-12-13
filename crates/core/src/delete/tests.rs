@@ -273,7 +273,7 @@ fn list_delete_keeps_long_path_fallback_while_delete_to_bin_refuses_without_dele
 
     // `delete_to_bin` refuses and keeps everything untouched.
     let Err(Refusal::Io(why)) =
-        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
+        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(()), |_| Ok(())))
     else {
         panic!("expected refusal")
     };
@@ -343,6 +343,10 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
                 log_f.lock().unwrap().push("verify_folder");
                 Ok(())
             },
+            |_| {
+                log.lock().unwrap().push("verify_final_transcript");
+                Ok(())
+            },
         ),
     )
     .unwrap();
@@ -352,6 +356,7 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
             "check_recycle_only",
             "verify_transcript",
             "verify_backup",
+            "verify_final_transcript",
             "recycle_only",
             "verify_folder",
             "recycle_only"
@@ -372,7 +377,7 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
         &s2.transcript,
         &bin2,
         || Ok(()),
-        (|_, _| Err("content digest changed".into()), |_| Ok(())),
+        (|_, _| Err("content digest changed".into()), |_| Ok(()), |_| Ok(())),
     )
     .unwrap_err();
     assert!(err.to_string().contains("content digest changed"), "{err}");
@@ -395,6 +400,7 @@ fn delete_to_bin_runs_verify_after_bin_check_and_before_recycle() {
                 verified = true;
                 Ok(())
             },
+            |_| Ok(()),
             |_| Ok(()),
         ),
     )
@@ -443,6 +449,7 @@ fn delete_to_bin_rechecks_folder_right_before_moving_it_and_keeps_changed_folder
                     Ok(())
                 }
             },
+            |_| Ok(()),
         ),
     )
     .unwrap();
@@ -482,7 +489,7 @@ fn delete_to_bin_keeps_backup_and_reports_path_if_bin_nukes_without_confirming()
     let orig = std::fs::read(&s.transcript).unwrap();
     let bin = NukingBin { nuke_name: format!("{ID}.jsonl"), inner: s.bin() };
     let Err(Refusal::RecycleUnconfirmed(msg)) =
-        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
+        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(()), |_| Ok(())))
     else {
         panic!("expected refusal")
     };
@@ -497,14 +504,45 @@ fn delete_to_bin_keeps_backup_and_reports_path_if_bin_nukes_without_confirming()
     // 2. Transcript confirmed, sibling folder nuked unconfirmed -> backup kept and reported in folder_error.
     let s2 = setup("delete-to-bin-nuke-folder");
     let bin2 = NukingBin { nuke_name: ID.into(), inner: s2.bin() };
-    let out = delete_to_bin(&s2.roots, &s2.config, ID, &s2.transcript, &bin2, || Ok(()), (|_, _| Ok(()), |_| Ok(())))
-        .unwrap();
+    let out = delete_to_bin(
+        &s2.roots,
+        &s2.config,
+        ID,
+        &s2.transcript,
+        &bin2,
+        || Ok(()),
+        (|_, _| Ok(()), |_| Ok(()), |_| Ok(())),
+    )
+    .unwrap();
     let ferr = out.folder_error.as_deref().expect("folder_error reported");
     assert!(ferr.contains("may have been deleted permanently; a copy is kept at "), "{ferr}");
     let backup_root2 = s2.roots.config_file().parent().unwrap().join("duplicates-backup");
     let backups2: Vec<PathBuf> = std::fs::read_dir(&backup_root2).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(backups2.len(), 1);
     assert_eq!(std::fs::read_to_string(backups2[0].join(ID).join("tool-results").join("r.txt")).unwrap(), "result");
+}
+
+#[test]
+fn retained_backups_count_against_the_quota_and_are_never_evicted() {
+    let s = setup("delete-backup-quota");
+    let existing = s.roots.config_file().with_file_name("duplicates-backup").join("previous");
+    let recovery = existing.join("recovery.jsonl");
+    put(&recovery, "recovery copy");
+    // A file's logical length, including any holes, consumes the quota.
+    std::fs::OpenOptions::new().write(true).open(&recovery).unwrap().set_len(MAX_BACKUP_BYTES).unwrap();
+    let bin = s.bin();
+    let err =
+        delete_to_bin(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()), (|_, _| Ok(()), |_| Ok(()), |_| Ok(())))
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("256 MiB") && err.contains("duplicates-backup"), "{err}");
+    assert_eq!(std::fs::metadata(&recovery).unwrap().len(), MAX_BACKUP_BYTES);
+    assert_eq!(std::fs::read_dir(existing.parent().unwrap()).unwrap().count(), 1);
+    assert!(s.transcript.is_file() && s.folder.is_dir() && bin.moved().is_empty());
+
+    let mut budget = BackupBudget { bytes: 100, entries: 2 };
+    let dst = s.t.0.join("bounded");
+    assert!(copy_plain_dir(&s.folder, &dst, &mut budget).unwrap_err().to_string().contains("10,000 entries"));
 }
 
 /// The Windows `IFileOperation` progress sink aborts if `TSF_DELETE_RECYCLE_IF_POSSIBLE` is absent,

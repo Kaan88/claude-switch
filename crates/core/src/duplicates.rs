@@ -6,7 +6,8 @@
 //! bookkeeping records may be ignored; every conversation-carrying record (`user`, `assistant`,
 //! `attachment`, conversation/displayed `system` records including `away_summary`, `local_command`,
 //! `stop_hook_summary`, `informational` and `task_notification`, and `queue-operation` enqueues)
-//! is compared as a whole JSON record after stripping only [`PER_COPY_FIELDS`]. Any malformed
+//! is compared as a whole JSON record. Working folders and links between records are compared
+//! separately using folder paths and a mapping of record UUIDs. Any malformed
 //! line, unknown record type, oversized file, unreadable file, mid-read edit, ambiguous session id
 //! across accounts, or sibling folder holding any file not byte-identical in the holder's folder
 //! means **keep**.
@@ -32,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -49,13 +51,16 @@ pub const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
 /// that holds its turns, carrying no conversation content of their own:
 /// Every other field on a conversation-carrying record counts as content.
 const PER_COPY_FIELDS: &[&str] = &[
-    "sessionId",               // The copy's own session UUID.
-    "uuid",                    // The copy's record UUID.
-    "parentUuid",              // The preceding record's UUID in the copy.
-    "logicalParentUuid",       // The copy's record UUID across a compaction boundary.
-    "sourceToolAssistantUUID", // The copy's assistant record UUID for a tool result.
-    "timestamp",               // When the copy wrote or replayed the entry.
-    "cwd",                     // The working directory in which the copy ran.
+    "sessionId", // The copy's own session UUID.
+    "timestamp", // When the copy wrote or replayed the entry.
+];
+
+const RECORD_LINKS: [&str; 5] = [
+    "parentUuid",              // The preceding record in the active branch.
+    "logicalParentUuid",       // The parent across a compaction boundary.
+    "sourceToolAssistantUUID", // The assistant record that produced a tool call.
+    "leafUuid",                // The kept leaf of a rewind.
+    "cutUuid",                 // The record cut off by a rewind.
 ];
 
 /// Allow-listed bookkeeping record types that carry no conversation data and may be ignored.
@@ -64,12 +69,10 @@ const PER_COPY_FIELDS: &[&str] = &[
 const BOOKKEEPING: &[&str] = &[
     "progress",
     "summary",
-    "custom-title",
     "ai-title",
     "agent-name",
     "agent-setting",
     "cost-state",
-    "last-prompt",
     "data-flow-records",
     "data-flow-incomplete",
     "atis-latch",
@@ -212,8 +215,12 @@ pub struct Transcript {
     pub modified_ms: u64,
     /// Byte count and SHA-256 of the whole file as scanned.
     pub digest: Digest,
-    /// Every conversation-carrying record, in file order, as a normalized SHA-256 digest.
-    pub turns: Vec<[u8; 32]>,
+    /// Conversation, title and resume records in file order.
+    turns: Vec<Record>,
+    project: Option<Arc<Path>>,
+    folders: HashMap<String, Arc<Path>>,
+    uuids: HashSet<Arc<str>>,
+    repeated_uuid: bool,
     /// The newest usable timestamp among its conversation records.
     pub last_turn_ms: Option<i64>,
     /// True if any conversation record lacked a usable timestamp (disqualifies `HandedOver`).
@@ -222,6 +229,37 @@ pub struct Transcript {
     pub note: Option<Note>,
     /// True once the session's opening human message (or an assistant turn) has been seen.
     opening_seen: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Record {
+    digest: [u8; 32],
+    cwd: Option<Arc<Path>>,
+    uuid: Option<Arc<str>>,
+    links: [Option<Box<str>>; RECORD_LINKS.len()],
+}
+
+/// Resolves aliases for existing folders. An old, missing folder can still be compared by its
+/// absolute recorded path. Keep paths with unresolved parent components or inaccessible metadata.
+fn project_folder(cwd: &str) -> Option<Arc<Path>> {
+    let path = Path::new(cwd);
+    if !path.is_absolute() {
+        return None;
+    }
+    match std::fs::canonicalize(path) {
+        Ok(real) if real.is_dir() => Some(real.into()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && !path.components().any(|c| c == std::path::Component::ParentDir) =>
+        {
+            Some(path.into())
+        }
+        _ => None,
+    }
+}
+
+fn record_id<'a>(v: &'a Value, field: &str) -> Option<Option<&'a str>> {
+    if v[field].is_null() { Some(None) } else { v[field].as_str().filter(|id| !id.is_empty()).map(Some) }
 }
 
 /// Reads one transcript whole, up to [`MAX_TRANSCRIPT`], refusing links, folders, oversized files,
@@ -295,22 +333,52 @@ impl Transcript {
     /// the session).
     pub fn add(&mut self, v: &Value) -> bool {
         let Some(kind) = v.get("type").and_then(Value::as_str) else { return false };
+        let Some(uuid) = record_id(v, "uuid") else { return false };
+        let uuid = uuid.map(Arc::<str>::from);
+        if let Some(uuid) = &uuid {
+            self.repeated_uuid |= !self.uuids.insert(Arc::clone(uuid));
+        }
         if is_bookkeeping(kind, v) {
             return true;
         }
+        let metadata = matches!(kind, "custom-title" | "last-prompt");
         let recognized = match kind {
             "user" | "assistant" => !v["message"]["content"].is_null() || !v["toolUseResult"].is_null(),
             "attachment" => !v["attachment"].is_null(),
             "system" => v["subtype"].as_str().is_some_and(|s| CONVERSATION_SYSTEM.contains(&s)),
             "queue-operation" => v["operation"].as_str() == Some("enqueue"),
-            _ => false,
+            _ => metadata,
         };
         if !recognized {
             return false;
         }
+        let cwd = if v["cwd"].is_null() {
+            None
+        } else {
+            let Some(raw) = v["cwd"].as_str() else { return false };
+            let folder = match self.folders.get(raw) {
+                Some(folder) => Arc::clone(folder),
+                None => {
+                    let Some(folder) = project_folder(raw) else { return false };
+                    self.folders.insert(raw.to_owned(), Arc::clone(&folder));
+                    folder
+                }
+            };
+            self.project.get_or_insert_with(|| Arc::clone(&folder));
+            Some(folder)
+        };
+        let mut links = [const { None }; RECORD_LINKS.len()];
+        for (slot, field) in links.iter_mut().zip(RECORD_LINKS) {
+            let Some(id) = record_id(v, field) else { return false };
+            *slot = id.map(Box::from);
+        }
         let mut h = Context::new(&SHA256);
         hash_record(v, &mut h);
-        self.turns.push(finish_sha256(h));
+        self.turns.push(Record { digest: finish_sha256(h), cwd, uuid, links });
+
+        if metadata {
+            return true;
+        }
 
         let at = v["timestamp"].as_str().and_then(crate::transcript::timestamp_ms);
         if let Some(at) = at {
@@ -419,13 +487,19 @@ fn hash_str(h: &mut Context, s: &str) {
     h.update(s.as_bytes());
 }
 
-/// Hashes a whole transcript record object after stripping only top-level [`PER_COPY_FIELDS`].
+/// Hashes the record, excluding copy-specific fields and fields compared by the matcher.
 fn hash_record(v: &Value, h: &mut Context) {
     let Value::Object(o) = v else {
         hash_value(v, h);
         return;
     };
-    let mut keys: Vec<&String> = o.keys().filter(|k| !PER_COPY_FIELDS.contains(&k.as_str())).collect();
+    let mut keys: Vec<&String> = o
+        .keys()
+        .filter(|k| {
+            let key = k.as_str();
+            !PER_COPY_FIELDS.contains(&key) && !RECORD_LINKS.contains(&key) && !matches!(key, "cwd" | "uuid")
+        })
+        .collect();
     keys.sort();
     h.update(&[5]);
     h.update(&(keys.len() as u64).to_le_bytes());
@@ -469,12 +543,31 @@ fn hash_value(v: &Value, h: &mut Context) {
     }
 }
 
-/// Whether `part` is an ordered subsequence of `whole` (counting repeats).
-fn subsequence(part: &[[u8; 32]], whole: &[[u8; 32]]) -> bool {
-    let mut rest = whole;
-    for want in part {
-        let Some(at) = rest.iter().position(|h| h == want) else { return false };
-        rest = &rest[at + 1..];
+/// Matches in file order and translates each edge through its already matched target. Duplicate
+/// UUIDs and edges to records we cannot map (such as dangling or forward links) leave the copy kept.
+fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
+    if part.project.is_none() || part.project != whole.project || part.repeated_uuid || whole.repeated_uuid {
+        return false;
+    }
+    let mut mapping: HashMap<&str, &str> = HashMap::new();
+    let mut rest = whole.turns.iter();
+    for (index, want) in part.turns.iter().enumerate() {
+        let matches = |have: &Record| {
+            want.digest == have.digest
+                && want.cwd == have.cwd
+                && want.uuid.is_some() == have.uuid.is_some()
+                && want.links.iter().zip(&have.links).all(|(from, to)| match (from.as_deref(), to.as_deref()) {
+                    (None, None) => true,
+                    (Some(from), Some(to)) => mapping.get(from).copied() == Some(to),
+                    _ => false,
+                })
+        };
+        // The first content record must match the actual start, including project and links.
+        let have = if index == 0 { rest.next().filter(|have| matches(have)) } else { rest.find(|have| matches(have)) };
+        let Some(have) = have else { return false };
+        if let (Some(from), Some(to)) = (want.uuid.as_deref(), have.uuid.as_deref()) {
+            mapping.insert(from, to);
+        }
     }
     true
 }
@@ -557,8 +650,8 @@ pub fn find_with_ambiguous(
 
     let mut by_first: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
     for (i, t) in all.iter().enumerate() {
-        if let Some(&first) = t.turns.first() {
-            by_first.entry(first).or_default().push(i);
+        if let Some(first) = t.turns.first() {
+            by_first.entry(first.digest).or_default().push(i);
         }
     }
     // Longest holder first; break ties deterministically by earlier change, id, then account.
@@ -573,10 +666,10 @@ pub fn find_with_ambiguous(
         if !quiet(t, running, &all_ambiguous, now_ms) {
             continue;
         }
-        let holder = by_first[first]
+        let holder = by_first[&first.digest]
             .iter()
             .copied()
-            .filter(|&b| b != a && all[b].turns.len() > t.turns.len() && subsequence(&t.turns, &all[b].turns))
+            .filter(|&b| b != a && all[b].turns.len() > t.turns.len() && subsequence(t, &all[b]))
             .min_by(|&x, &y| rank(x).cmp(&rank(y)));
         if let Some(b) = holder {
             listed.insert(a);
@@ -886,7 +979,14 @@ pub fn file_digest(file: &Path, max: u64) -> Option<(Digest, u64)> {
     if !meta.is_file() || is_reparse(&meta) {
         return None;
     }
-    let mut f = File::open(file).ok()?;
+    digest_open_file(File::open(file).ok()?, max)
+}
+
+fn digest_open_file(mut f: File, max: u64) -> Option<(Digest, u64)> {
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || is_reparse(&meta) {
+        return None;
+    }
     let before = crate::sessions::Stamp::of_file(&f)?;
     if before.size() > max {
         return None;
@@ -948,26 +1048,14 @@ pub fn prefix_digest(file: &Path, prefix_len: u64) -> Option<Digest> {
 ///
 /// On any mismatch or read error, returns `Err` so the caller keeps the session.
 pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
+    verify_coverage(found)?;
+    verify_candidate(found, &found.key.file, now_ms)
+}
+
+/// Rechecks the holder and sibling directory before the final candidate digest check.
+pub fn verify_coverage(found: &Found) -> Result<(), Kept> {
     if !found.kind.recyclable() {
         return Err(Kept::ReportOnly);
-    }
-    if found.digest.bytes == 0 || found.digest.bytes > MAX_TRANSCRIPT {
-        return Err(Kept::Changed);
-    }
-    let Some((cand_digest, modified_ms)) = file_digest(&found.key.file, found.digest.bytes) else {
-        return Err(Kept::Changed);
-    };
-    if cand_digest != found.digest {
-        return Err(Kept::Changed);
-    }
-    if modified_ms == 0 || modified_ms.saturating_add(QUIET_MS) > now_ms {
-        return Err(Kept::Fresh);
-    }
-    let Some(holder_prefix) = prefix_digest(&found.holder_key.file, found.holder_digest.bytes) else {
-        return Err(Kept::HolderMissing);
-    };
-    if holder_prefix != found.holder_digest {
-        return Err(Kept::HolderMissing);
     }
     let Ok(dup_real) = std::fs::canonicalize(&found.key.file) else {
         return Err(Kept::Changed);
@@ -980,6 +1068,40 @@ pub fn still_holds(found: &Found, now_ms: u64) -> Result<(), Kept> {
     }
     if !sibling_folder_covered(&found.key.file, &found.holder_key.file) {
         return Err(Kept::FolderHasUniqueFiles);
+    }
+    if prefix_digest(&found.holder_key.file, found.holder_digest.bytes) != Some(found.holder_digest) {
+        return Err(Kept::HolderMissing);
+    }
+    Ok(())
+}
+
+/// Re-reads the exact candidate just before the move. On Windows the file denies write and delete
+/// sharing during the read. The handle closes on return so the shell can perform the move.
+pub fn verify_candidate(found: &Found, path: &Path, now_ms: u64) -> Result<(), Kept> {
+    if found.digest.bytes == 0 || found.digest.bytes > MAX_TRANSCRIPT {
+        return Err(Kept::Changed);
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| Kept::Changed)?;
+    if !meta.is_file() || is_reparse(&meta) {
+        return Err(Kept::Changed);
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| Kept::Changed)?;
+    let Some((digest, modified_ms)) = digest_open_file(file, found.digest.bytes) else {
+        return Err(Kept::Changed);
+    };
+    if digest != found.digest {
+        return Err(Kept::Changed);
+    }
+    if modified_ms == 0 || modified_ms.saturating_add(QUIET_MS) > now_ms {
+        return Err(Kept::Fresh);
     }
     Ok(())
 }

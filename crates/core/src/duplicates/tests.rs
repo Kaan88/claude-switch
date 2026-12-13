@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime};
 
 const HOUR: u64 = 60 * 60 * 1000;
 const NOW: u64 = 1_800_000_000_000;
+const PROJECT: &str = if cfg!(windows) { "C:/SwitchDuplicateTests" } else { "/SwitchDuplicateTests" };
 
 /// One record line: role, content, uuid, timestamp.
 fn record(role: &str, content: Value, uuid: &str, at: &str) -> Value {
-    json!({"type": role, "uuid": uuid, "sessionId": "x", "timestamp": at, "message": {"role": role, "content": content}})
+    json!({"type": role, "uuid": uuid, "sessionId": "x", "timestamp": at, "cwd": PROJECT,
+        "message": {"role": role, "content": content}})
 }
 
 fn key(account: &str, id: &str) -> FileKey {
@@ -714,16 +716,73 @@ fn whole_record_comparison_keeps_away_summary_local_command_hook_errors_and_task
         assert!(c.add(&cand_extra));
         assert!(find(&[h, c], &none(), NOW).is_empty(), "task_notification ({label}) must not match");
     }
+}
 
-    // Records differing ONLY in `PER_COPY_FIELDS` still match as a copy.
-    let mut h =
-        Transcript { id: "h".into(), key: key("main", "h"), modified_ms: NOW - 2 * HOUR, ..Transcript::default() };
-    let mut c =
-        Transcript { id: "c".into(), key: key("main", "c"), modified_ms: NOW - 3 * HOUR, ..Transcript::default() };
-    assert!(h.add(&json!({"type": "user", "sessionId": "h", "uuid": "u1", "parentUuid": null, "logicalParentUuid": null, "sourceToolAssistantUUID": null, "timestamp": "2026-12-01T10:00:00Z", "cwd": "C:\\one", "message": {"role": "user", "content": "hi"}})));
-    assert!(h.add(&json!({"type": "assistant", "sessionId": "h", "uuid": "u2", "parentUuid": "u1", "timestamp": "2026-12-01T10:01:00Z", "cwd": "C:\\one", "message": {"role": "assistant", "content": "yo"}})));
-    assert!(c.add(&json!({"type": "user", "sessionId": "c", "uuid": "x9", "parentUuid": "p0", "logicalParentUuid": "lp0", "sourceToolAssistantUUID": "st0", "timestamp": "2026-12-02T12:00:00Z", "cwd": "C:\\other", "message": {"role": "user", "content": "hi"}})));
-    assert_eq!(find(&[h, c], &none(), NOW).len(), 1);
+#[test]
+fn identical_records_in_different_projects_are_not_copies() {
+    let holder = transcript("long", NOW - 2 * HOUR, &BASE, "a");
+    let mut candidate =
+        Transcript { id: "copy".into(), key: key("main", "copy"), modified_ms: NOW - 3 * HOUR, ..Default::default() };
+    let at = "2026-12-02T12:00:00Z";
+    let mut user = record(BASE[0].0, json!(BASE[0].1), "x9", at);
+    user["cwd"] = json!(format!("{PROJECT}-other"));
+    assert!(candidate.add(&user));
+    assert!(find(&[holder, candidate], &none(), NOW).is_empty());
+}
+
+#[test]
+fn copy_matches_folder_aliases_and_uuid_links_and_keeps_missing_titles_and_rewinds() {
+    let t = TempDir::new("duplicate-project-links");
+    let project = t.0.join("work");
+    std::fs::create_dir(&project).unwrap();
+    let build = |id: &str, title: &str, changed_link: Option<&str>, rewind: bool| {
+        let mut out =
+            Transcript { id: id.into(), key: key("main", id), modified_ms: NOW - 3 * HOUR, ..Default::default() };
+        let cwd = if id == "holder" { project.clone() } else { project.join(".") };
+        let at = "2026-12-02T12:00:00Z";
+        let [root, first, second] = ["root", "first", "second"].map(|part| format!("{id}-{part}"));
+        for (role, text, uuid, parent) in [
+            ("user", "hi", &root, None),
+            ("assistant", "hello", &first, Some(&root)),
+            ("user", "more", &second, Some(&first)),
+        ] {
+            let mut turn = record(role, json!(text), uuid, at);
+            turn["cwd"] = json!(cwd);
+            turn["parentUuid"] = json!(parent);
+            if uuid == &second {
+                turn["logicalParentUuid"] = json!(root);
+                turn["sourceToolAssistantUUID"] = json!(first);
+                if let Some(link @ ("parentUuid" | "sourceToolAssistantUUID")) = changed_link {
+                    turn[link] = json!(root);
+                }
+                if changed_link == Some("logicalParentUuid") {
+                    turn["logicalParentUuid"] = json!(first);
+                }
+            }
+            assert!(out.add(&turn));
+        }
+        assert!(out.add(&json!({"type":"custom-title", "customTitle":title, "sessionId":id})));
+        if rewind {
+            let leaf = if changed_link == Some("leafUuid") { &root } else { &first };
+            assert!(out.add(&json!({"type":"last-prompt", "lastPrompt":"hi", "rewound":true,
+                "leafUuid":leaf, "cutUuid":second, "sessionId":id})));
+        }
+        if id == "holder" {
+            let mut extra = record("user", json!("next"), "extra", at);
+            extra["cwd"] = json!(cwd);
+            assert!(out.add(&extra));
+        }
+        out
+    };
+    let holder = build("holder", "My title", None, true);
+    let copy = build("copy", "My title", None, true);
+    assert_eq!(find(&[holder.clone(), copy.clone()], &none(), NOW).len(), 1);
+    for link in ["parentUuid", "logicalParentUuid", "sourceToolAssistantUUID", "leafUuid"] {
+        let changed = build("copy", "My title", Some(link), true);
+        assert!(find(&[holder.clone(), changed], &none(), NOW).is_empty(), "{link}");
+    }
+    assert!(find(&[holder, build("copy", "Another title", None, true)], &none(), NOW).is_empty());
+    assert!(find(&[build("holder", "My title", None, false), copy], &none(), NOW).is_empty());
 }
 
 /// Finding 3: `snapshot_folder` + `verify_folder_snapshot` detects late files and directory
@@ -787,4 +846,37 @@ fn metadata_error_on_project_entry_sets_partial_in_ambiguous_scan() {
     let mut cache = crate::sessions::ScanCache::default();
     let _ = cache.scan(&roots, &cfg);
     assert!(cache.partial(), "ScanCache must also mark partial on metadata error");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_transcript_file_link_counts_for_ambiguity_and_stays_out_of_the_index() {
+    let t = TempDir::new("dup-linked-file");
+    let roots = t.roots();
+    let cfg = config_with(&roots, &[]);
+    let projects = cfg.accounts[0].cli_dir.join("projects");
+    let target = t.0.join("outside.jsonl");
+    put(&target, &lines("link", 2));
+    let link = projects.join("linked").join(format!("{ORIGINAL}.jsonl"));
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+        // Windows can require Developer Mode or the symbolic-link privilege.
+        assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+        return;
+    }
+
+    let mut cache = crate::sessions::ScanCache::default();
+    assert!(cache.scan(&roots, &cfg).is_empty());
+    assert!(!cache.partial());
+    let real = projects.join("real").join(format!("{ORIGINAL}.jsonl"));
+    put(&real, &lines("real", 2));
+    let sessions = cache.scan(&roots, &cfg);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].file, real);
+    assert!(cache.ambiguous_ids().contains(ORIGINAL));
+    let (ambiguous, partial) = crate::sessions::ambiguous_transcript_ids(&cfg);
+    assert!(!partial && ambiguous.contains(ORIGINAL));
 }
