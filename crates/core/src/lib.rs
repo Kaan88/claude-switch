@@ -23,6 +23,7 @@ pub mod clock;
 pub mod compact;
 pub mod config;
 pub mod delete;
+pub mod duplicates;
 pub mod folder_defaults;
 pub mod fulltext;
 pub mod goal;

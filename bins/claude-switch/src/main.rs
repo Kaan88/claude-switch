@@ -35,6 +35,7 @@ mod demo;
 mod demo_terminal;
 mod details;
 mod dialogs;
+mod duplicates;
 mod fieldmouse;
 mod file_cache;
 mod folder_defaults;

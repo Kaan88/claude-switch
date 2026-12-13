@@ -225,6 +225,10 @@ pub(in crate::view::chat) const BLOCKED_TWO_DOWN: &str = include_str!("../fixtur
 pub(in crate::view::chat) const BLOCKED_TWO_SECOND: &str = include_str!("../fixtures/blocked_two_second.ansi");
 pub(in crate::view::chat) const BLOCKED_TWO_RETRY: &str = include_str!("../fixtures/blocked_two_retry.ansi");
 pub(in crate::view::chat) const BLOCKED_TWO_APPROVE: &str = include_str!("../fixtures/blocked_two_approve.ansi");
+/// Claude Code 2.1.341's `/permissions` › Recently blocked list (CI `blocked/aborted.ansi`): auto
+/// mode blocked the call and the list opened with lower-case footer hints (`enter to approve · esc
+/// to close`), which the recorder's old case-sensitive `wait Enter to approve` missed.
+pub(in crate::view::chat) const CC341_BLOCKED_LIST: &str = include_str!("../fixtures/cc341_blocked_list.ansi");
 pub(in crate::view::chat) const PERM_TAB_ALLOW: &str = include_str!("../fixtures/perm_tab_allow.ansi");
 /// Claude Code's own Ultracode (2.1.333, Haiku, 100 x 40, recorded 2026-12-02): on through the
 /// `/effort` panel (Tab, then `s`) in a session without a name, the word on the input's rule and a
@@ -803,6 +807,22 @@ fn the_list_of_blocked_calls_reads_its_calls_marks_command_and_what_esc_will_do(
     assert_eq!(list(BLOCKED_TWO_RETRY).marks, [Mark::Retry, Mark::None]);
     // `r` on a call marked to retry makes it an approval.
     assert_eq!(list(BLOCKED_TWO_APPROVE).marks, [Mark::Approve, Mark::None]);
+}
+
+#[test]
+fn claude_code_2_1_341_blocked_list_reads_with_lower_case_footer() {
+    let screen = recorded(CC341_BLOCKED_LIST);
+    let list = blocked(&screen).expect("the 2.1.341 list of blocked calls");
+    assert_eq!(list.note, "Commands auto mode recently blocked. Approving adds no rule.");
+    assert_eq!(list.menu.texts(), ["✘ Create directory probe_blocked_one Auto mode: No reason provided"]);
+    assert_eq!((list.marks.as_slice(), list.menu.highlight()), (&[Mark::None][..], Some(0)));
+    assert_eq!((list.pending.as_deref(), list.esc.as_str()), (None, "close"));
+    assert_eq!(list.detail, ["mkdir probe_blocked_one"]);
+    // Still read-only in the generic panel fallback and never a permission prompt or open send.
+    let fallback = panel(&screen).expect("read-only fallback");
+    assert!(fallback.menu.is_none() && !fallback.esc && !fallback.rows.is_empty());
+    assert!(crate::view::chat::submission::screen::menu(&screen) && sends_blocked(&screen));
+    assert!(!permission_like(&screen));
 }
 
 #[test]

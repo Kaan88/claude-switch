@@ -66,6 +66,7 @@ impl AppState {
     pub fn index_running(&mut self) {
         self.running_ids = self.running.iter().map(|r| r.session_id.clone()).collect();
         crate::keytrace::time("identify_tabs", || self.identify_tabs());
+        self.sync_duplicates_dialog();
     }
 
     fn update_running(
@@ -82,12 +83,17 @@ impl AppState {
         // The Claude Code version of a tab's new process, and one whose record was not written
         // yet at the last look (`cc_update::versions`).
         self.cc_note_versions();
-        if running_changed || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity() || tab.lost_unsettled())
+        let changed = if running_changed
+            || self.tabs.list.iter().any(|tab| live(tab) && tab.needs_identity() || tab.lost_unsettled())
         {
             identify(self) || running_changed
         } else {
             false
+        };
+        if changed {
+            self.sync_duplicates_dialog();
         }
+        changed
     }
 
     pub fn apply_activity(&mut self, mut activity: ActivityScan) -> bool {
@@ -296,10 +302,22 @@ impl AppState {
         true
     }
 
-    pub fn prune_marks(&mut self) {
-        if !self.source.is_demo()
-            && !self.marks_read_only
-            && self.marks.prune(self.sessions.iter().map(|s| (s.id.as_str(), s.file.as_path())), crate::list::now_ms())
+    pub fn prune_marks(&mut self, hidden: &crate::duplicates::HiddenRows) {
+        if self.source.is_demo() || self.marks_read_only {
+            return;
+        }
+        let Ok(hidden) = hidden else { return };
+        let hidden_paths: Vec<_> = hidden
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.record.session_id()?;
+                (!self.by_id.contains_key(id)).then(|| (id, entry.record.project.join(&entry.record.original)))
+            })
+            .collect();
+        let present = self.sessions.iter().map(|s| (s.id.as_str(), s.file.as_path()));
+        if self
+            .marks
+            .prune(present.chain(hidden_paths.iter().map(|(id, file)| (*id, file.as_path()))), crate::list::now_ms())
         {
             self.save_marks_soon();
         }

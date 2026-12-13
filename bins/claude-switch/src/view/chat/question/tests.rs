@@ -1887,6 +1887,52 @@ fn recorded_rewind_screens_read_as_the_list_and_the_choices() {
 }
 
 #[test]
+fn a_prompt_reading_like_the_rewind_footer_does_not_hide_the_real_footer() {
+    use screens::recorded::recorded;
+    let rule = "─".repeat(100);
+    let make = |prompt: &str, highlight_prompt: bool, footer: &str, after: &str| {
+        let (p_mark, c_mark) = if highlight_prompt { ("❯ ", "  ") } else { ("  ", "❯ ") };
+        recorded(&format!(
+            "cursor 20 2\n{rule}\n  Rewind\n\n  Restore the code and/or conversation to the point before…\n\n    Reply with just the word: alpha\n    No code changes\n\n  {p_mark}{prompt}\n    No code changes\n\n  {c_mark}(current)\n\n\n\n  {footer}{after}"
+        ))
+    };
+    for (name, prompt, footer) in [
+        (
+            "2.1.341 lower-case",
+            "enter to continue · esc to cancel",
+            "↑/↓ to navigate · enter to continue · esc to cancel",
+        ),
+        (
+            "2.1.340 title-case",
+            "enter to continue · esc to cancel",
+            "↑/↓ to navigate · Enter to continue · Esc to cancel",
+        ),
+        ("2.1.340 exact", "Enter to continue · Esc to cancel", "↑/↓ to navigate · Enter to continue · Esc to cancel"),
+        (
+            "2.1.341 full footer",
+            "↑/↓ to navigate · enter to continue · esc to cancel",
+            "↑/↓ to navigate · enter to continue · esc to cancel",
+        ),
+        ("2.1.332 classic", "enter to continue · esc to cancel", "Enter to continue · Esc to cancel"),
+    ] {
+        let open = screens::rewind_list(&make(prompt, false, footer, "")).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(open.entries, ["Reply with just the word: alpha", prompt, "(current)"], "{name}");
+        assert_eq!(open.highlight, 2, "{name}");
+        let up = screens::rewind_list(&make(prompt, true, footer, "")).unwrap_or_else(|| panic!("{name} up"));
+        assert_eq!(up.entries, open.entries, "{name} up");
+        assert_eq!(up.highlight, 1, "{name} up");
+    }
+    // Non-empty text below the footer means the footer is not the last non-empty line of the screen.
+    let trailing = make(
+        "Reply with just the word: bravo",
+        false,
+        "↑/↓ to navigate · enter to continue · esc to cancel",
+        "\n  extra line",
+    );
+    assert_eq!(screens::rewind_list(&trailing), None);
+}
+
+#[test]
 fn rewind_walks_the_list_to_the_prompt_and_chooses_only_on_a_click() {
     use screens::recorded::*;
     let now = Instant::now();

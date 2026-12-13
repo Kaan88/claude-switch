@@ -86,7 +86,10 @@ impl AppState {
     }
 
     pub fn archive_menu(&mut self, anchor: Rect) {
-        let mut items = vec![Item::new(ARCHIVE_OLD, "Archive older sessions…")];
+        let mut items = vec![
+            Item::new(ARCHIVE_OLD, "Archive older sessions…"),
+            Item::new(crate::duplicates::COMMAND, crate::duplicates::LABEL),
+        ];
         self.archive_view_items(&mut items);
         self.menu = Some((MenuKind::Row, Menu::new(items, 0.0, 0.0, false).around(anchor).min_width(230.0)));
     }
