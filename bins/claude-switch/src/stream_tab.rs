@@ -751,17 +751,18 @@ impl AppState {
         })
     }
 
-    /// [`AppState::prepare_resume`] for a move between engines: the 20-second launch guard is
+    /// [`AppState::prepare_resume_for_owner`] for a move between engines: the 20-second launch guard is
     /// skipped (`launch::resume_moved`); the running check is not.
     pub(crate) fn prepare_resume_moved(
         &mut self,
         session: &claude_switch_core::Session,
         account: &str,
+        expected_owner: Option<&str>,
     ) -> Result<Launch, claude_switch_core::Refusal> {
         self.running = self.source.running_now(&self.config);
         self.index_running();
         self.rebuild_view();
-        self.source.resume_moved(&self.config, session, account, &self.running)
+        self.source.resume_moved(&self.config, session, account, &self.running, expected_owner)
     }
 
     /// Read any news that arrived between drawing a button and pressing it.
@@ -959,6 +960,13 @@ impl AppState {
             self.set_waiting_asked(id, None);
             return false;
         }
+        if let Some(owner) = tab.expected_owner.as_deref()
+            && let Err(refusal) = self.source.check_resume_owner(&self.config, &account, owner)
+        {
+            self.set_waiting_asked(id, None);
+            self.error("Could not start JSON mode", refusal.to_string());
+            return false;
+        }
         let suggestions = self.config.chat.prompt_suggestions;
         let spawned = self.spawn_stream(id, suggestions);
         let closed_requests = self.closed_requests();
@@ -1050,7 +1058,7 @@ impl AppState {
                 .and_then(|st| st.waiting.as_ref())
                 .is_some_and(|w| !w.asked)
         {
-            redraw |= self.start_stream_tab(id, now) | self.dialog.is_some();
+            redraw |= self.start_stream_tab(id, now) || self.dialog.is_some() || self.info.is_some();
         }
         let attended = self.window_focused;
         let mut drained = Vec::new();

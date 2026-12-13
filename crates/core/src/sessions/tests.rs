@@ -584,26 +584,30 @@ fn in_place_rewrite_keeping_head_and_growing_triggers_full_owner_rescan() {
     let third = cache.scan(&roots, &config);
     assert_eq!(third[0].owner_uuid.as_deref(), Some("u-c"));
 
-    // 3) Reviewer's round-4 case: `u-c` stays intact at its anchor, head and pre-checked_end bytes
-    // stay identical, but a later bookkeeping line outside the last 256 KiB is replaced in place
-    // with an equal-length `u-d` owner line, followed by an append.
+    // 3) Keep the head and pre-checked_end bytes identical, with and without an existing owner
+    // anchor. Replace a bookkeeping line outside the last 256 KiB with an equal-length owner line,
+    // then append a turn.
     let owner_d = owner("u-d");
     let bookkeeping_shell = r#"{"type":"progress","pad":""}"#;
     let bookkeeping =
         format!("{{\"type\":\"progress\",\"pad\":\"{}\"}}", "z".repeat(owner_d.len() - bookkeeping_shell.len()));
     assert_eq!(bookkeeping.len(), owner_d.len());
-    put(&file, &format!("{head}{}\n{}{bookkeeping}\n{}", owner("u-c"), pad_a.repeat(20), pad_a.repeat(180)));
-    let mut cache = ScanCache::default();
-    assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-c"));
-    let prev_stamp = cache.transcript_stamp(&file).unwrap();
-    let prev_tail = cache.transcript_tail_check(&file);
-    {
-        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
-        write!(f, "{head}{}\n{}{owner_d}\n{}", owner("u-c"), pad_a.repeat(20), pad_a.repeat(181)).unwrap();
+    for initial in [Some("u-c"), None] {
+        let initial_line = initial.map_or_else(String::new, |u| format!("{}\n", owner(u)));
+        put(&file, &format!("{head}{initial_line}{}{bookkeeping}\n{}", pad_a.repeat(20), pad_a.repeat(180)));
+        let mut cache = ScanCache::default();
+        assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), initial);
+        let prev_stamp = cache.transcript_stamp(&file).unwrap();
+        let prev_tail = cache.transcript_tail_check(&file);
+        assert_eq!(prev_tail.and_then(|t| t.owner_anchor).is_some(), initial.is_some());
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+            write!(f, "{head}{initial_line}{}{owner_d}\n{}", pad_a.repeat(20), pad_a.repeat(181)).unwrap();
+        }
+        let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+        assert_eq!(activity.owner, Some(Some("u-d".into())));
+        assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-d"));
     }
-    let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
-    assert_eq!(activity.owner, Some(Some("u-d".into())));
-    assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-d"));
 }
 
 #[test]
@@ -627,12 +631,12 @@ fn final_line_over_chunk_with_newline_at_eof_keeps_checked_end() {
     assert_eq!(first[0].owner_uuid, None);
     assert_eq!(cache.transcript_tail_check(&file).unwrap().checked_end, len);
 
-    // A small append afterwards should scan zero extra owner bytes (not rescan the whole file).
+    // Without an anchor the changed file is searched to the beginning.
     {
         let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
         writeln!(f, "{}", assistant("short")).unwrap();
     }
     let second = cache.scan(&roots, &config);
     assert_eq!(second[0].owner_uuid, None);
-    assert_eq!(cache.owner_scan_bytes, 0, "did not rescan the whole transcript");
+    assert!(cache.owner_scan_bytes > 400 * 1024);
 }

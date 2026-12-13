@@ -2080,40 +2080,14 @@ mod tests {
 
         // 3) Restoring an owner-selected tab refuses when `work` is now signed in as a different user.
         let scratch = crate::testing::Scratch::created("restore-owner-mismatch");
-        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
-        let cwd = scratch.join("project");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let mut app = AppState::new(Source::Real(roots.clone()), None, Default::default());
-        std::fs::create_dir_all(roots.primary_cli_dir().join("projects")).unwrap();
-        let work = claude_switch_core::accounts::add_sharing(&roots, &mut app.config, "Work", true).unwrap();
-        std::fs::create_dir_all(&work.cli_dir).unwrap();
-        std::fs::write(work.cli_dir.join(".credentials.json"), "{}").unwrap();
-        let work_json = claude_switch_core::accounts::claude_json(&roots, &work);
+        let (mut app, work_json) = crate::testing::owner_session(&scratch, A);
         std::fs::write(&work_json, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
-        let transcript = roots.primary_cli_dir().join("projects").join("project").join(format!("{A}.jsonl"));
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        std::fs::write(
-            &transcript,
-            format!(
-                "{}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n",
-                serde_json::json!({
-                    "type": "user",
-                    "cwd": cwd.to_string_lossy(),
-                    "entrypoint": "cli",
-                    "message": {"role": "user", "content": "hi"}
-                })
-            ),
-        )
-        .unwrap();
-        let mut cache = claude_switch_core::sessions::ScanCache::default();
-        let scan = app.source.scan(&app.config, &mut cache);
-        app.apply_scan(scan);
         let session = app.sessions[app.by_id[A]].clone();
 
         let mismatch_entry = Entry {
             id: A.into(),
             account: "work".into(),
-            cwd: cwd.clone(),
+            cwd: session.cwd.clone(),
             expected_owner: Some("u-work".into()),
             ..entry(A)
         };
@@ -2127,5 +2101,36 @@ mod tests {
 
         // Explicit / older entry (`expected_owner: None`) passes `prepare_resume_for_owner` with None.
         app.prepare_resume_for_owner(&session, "work", App::Cli, older[0].expected_owner.as_deref()).unwrap();
+    }
+
+    #[test]
+    fn restored_json_tab_checks_its_owner_again_when_first_shown() {
+        let scratch = crate::testing::Scratch::created("deferred-restore-owner");
+        let (mut app, login) = crate::testing::owner_session(&scratch, A);
+        let session = app.sessions[app.by_id[A]].clone();
+        app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+        app.config.chat.trust(&session.cwd);
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let saved = Entry {
+            account: "work".into(),
+            cwd: session.cwd.clone(),
+            engine: Some(crate::stream_tab::SavedEngine::Json),
+            expected_owner: Some("u-work".into()),
+            ..entry(A)
+        };
+        app.try_restore(&saved, &session);
+        let id = app.tabs.active.expect("the matching login allows restore");
+        assert!(app.tabs.get(id).unwrap().stream.is_some());
+        assert!(app.streams.spawned.is_none());
+
+        std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+        assert!(app.drain_stream_tabs(Instant::now()), "the refusal is drawn on first show");
+        assert!(app.streams.spawned.is_none());
+        let message = app.info.as_ref().expect("the start was refused").message();
+        assert!(message.contains("Work") && message.contains("no longer signed in"), "{message}");
+
+        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
+        assert!(app.start_stream_tab(id, Instant::now()), "the tab can start after the owner signs back in");
+        assert!(app.streams.spawned.is_some());
     }
 }

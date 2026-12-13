@@ -523,6 +523,7 @@ impl AppState {
         asleep.failed = Some(now);
         let since = *asleep.failing_since.get_or_insert(now);
         let asleep = asleep.clone();
+        let expected_owner = tab.expected_owner.clone();
         let refused = |refusal: claude_switch_core::Refusal| match refusal {
             // The ended process may still be on its way out: said only if it lasts.
             claude_switch_core::Refusal::AlreadyRunning(_) if now.saturating_duration_since(since) < STILL_RUNNING => {
@@ -538,9 +539,14 @@ impl AppState {
             None => Err(Some("its session is no longer listed".to_owned())),
             Some(session) => {
                 let prepared = if asleep.moving {
-                    self.prepare_resume_moved(&session, &asleep.account)
+                    self.prepare_resume_moved(&session, &asleep.account, expected_owner.as_deref())
                 } else {
-                    self.prepare_resume(&session, &asleep.account, claude_switch_core::App::Cli)
+                    self.prepare_resume_for_owner(
+                        &session,
+                        &asleep.account,
+                        claude_switch_core::App::Cli,
+                        expected_owner.as_deref(),
+                    )
                 };
                 prepared.map_err(refused).and_then(|mut launch| {
                     launch.args.extend(asleep.carry.iter().cloned());

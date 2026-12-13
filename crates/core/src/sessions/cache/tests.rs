@@ -136,15 +136,21 @@ fn a_projects_folder_that_cannot_be_read_makes_the_scan_partial_but_a_missing_on
 #[test]
 fn activity_poll_updates_owner_when_a_new_owner_is_appended_or_replaced() {
     let t = TempDir::new("scan-activity-owner");
-    let path = t.0.join("owner-poll.jsonl");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let path = config.accounts[0].cli_dir.join("projects/fixture/owner-poll.jsonl");
     let owner = |u: &str| format!("{{\"type\":\"session-owner\",\"accountUuid\":\"{u}\"}}\n");
     let pad = format!("{{\"type\":\"assistant\",\"message\":{{\"content\":\"{}\"}}}}\n", "x".repeat(4000));
     put(&path, &format!("{}{}{}", prompt("start"), owner("u-a"), pad.repeat(200)));
-    let (s0, l0) = transcript_snapshot(&path).unwrap();
+    let mut cache = ScanCache::default();
+    assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-a"));
+    let stamp = cache.transcript_stamp(&path).unwrap();
+    let tail = cache.transcript_tail_check(&path).unwrap();
+    assert!(tail.owner_anchor.is_some());
 
     // Appending a normal prompt inside the tail leaves owner unchanged (`None`).
     OpenOptions::new().append(true).open(&path).unwrap().write_all(prompt("turn 2").as_bytes()).unwrap();
-    let a1 = changed_row_activity_full(&path, s0, Some(l0.tail_check)).unwrap();
+    let a1 = changed_row_activity_full(&path, stamp, Some(tail)).unwrap();
     assert_eq!(a1.owner, None);
 
     // Appending a new owner record updates owner immediately.

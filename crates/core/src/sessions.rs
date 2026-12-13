@@ -337,9 +337,8 @@ fn owner_in_buf(buf: &[u8]) -> Option<OwnerHit> {
     }
 }
 
-/// Cached owner-scan progress for one transcript in [`ScanCache`]: remembers how far into the file
-/// complete lines were already checked (with head and pre-`checked_end` fingerprints) so a later
-/// append scans only the new bytes while an in-place rewrite triggers a full rescan.
+/// Cached owner-scan progress for one transcript in [`ScanCache`]. A validated anchor bounds the
+/// backwards scan when the transcript grows. Without an anchor, search to the beginning.
 #[derive(Clone, Debug)]
 struct OwnerCache {
     owner: Option<String>,
@@ -381,9 +380,8 @@ fn tail_matches(f: &mut File, len: u64, lines: &Lines, prev: TailCheck) -> std::
 }
 
 /// Checks whether the previously found `session-owner` record is still intact at its exact offset
-/// and line boundaries. Returns `Ok(true)` when no prior owner record existed.
-fn anchor_matches(f: &mut File, len: u64, anchor: Option<OwnerAnchor>) -> std::io::Result<bool> {
-    let Some(a) = anchor else { return Ok(true) };
+/// and line boundaries.
+fn anchor_matches(f: &mut File, len: u64, a: OwnerAnchor) -> std::io::Result<bool> {
     let Some(end) = a.offset.checked_add(a.len as u64) else { return Ok(false) };
     if end > len {
         return Ok(false);
@@ -453,9 +451,8 @@ fn scan_owner_backwards(
 /// The account (`session-owner.accountUuid`) last recorded in `f`, scanning backwards in chunks
 /// until the newest complete record is found or the head is reached. When `previous` is from an
 /// earlier scan of the same grown file whose head, pre-`checked_end` bytes and cached owner record
-/// are all unchanged, scans backwards only down to the validated anchor's offset (or
-/// `previous.tail.checked_end` when there was no prior owner record) instead of all the way to the
-/// head.
+/// are all unchanged, scans backwards down to the validated anchor's offset. Without an anchor,
+/// a changed transcript may have gained its first owner in an earlier line, so search to the head.
 fn read_owner_cached(
     f: &mut File,
     len: u64,
@@ -475,12 +472,13 @@ fn read_owner_cached(
         return Ok((OwnerCache { owner: hit.owner, tail, head_fp_len, head_fp }, 0));
     }
     if let Some(prev) = previous
+        && let Some(anchor) = prev.tail.owner_anchor
         && lines.head.len() >= prev.head_fp_len
         && hash_bytes(&lines.head[..prev.head_fp_len]) == prev.head_fp
         && tail_matches(f, len, lines, prev.tail)?
-        && anchor_matches(f, len, prev.tail.owner_anchor)?
+        && anchor_matches(f, len, anchor)?
     {
-        let floor = prev.tail.owner_anchor.map_or(prev.tail.checked_end, |a| a.offset);
+        let floor = anchor.offset;
         if !lines.tail.is_empty() && floor >= tail_start {
             tail.owner_anchor = prev.tail.owner_anchor;
             return Ok((OwnerCache { owner: prev.owner.clone(), tail, head_fp_len, head_fp }, 0));
@@ -542,10 +540,11 @@ fn activity_owner_update(
     }
     if same_file_grew
         && let Some(prev) = previous_tail
+        && let Some(anchor) = prev.owner_anchor
         && tail_matches(f, len, lines, prev)?
-        && anchor_matches(f, len, prev.owner_anchor)?
+        && anchor_matches(f, len, anchor)?
     {
-        let floor = prev.owner_anchor.map_or(prev.checked_end, |a| a.offset);
+        let floor = anchor.offset;
         if !lines.tail.is_empty() && floor >= tail_start {
             tail.owner_anchor = prev.owner_anchor;
             return Ok((None, tail));

@@ -3938,19 +3938,20 @@ JSON mode, **Open as…**, **Open in CLI** and **Open in Desktop** keep their pr
 (Claude Code then asks when accounts differ, and `account_copy.rs` adopts the copy). Only an
 automatic switch to the session's owner keeps the folder's default account (storing only the app
 when the folder has no saved account, including on Desktop handoff completion); explicit choices
-such as **Open as…** still remember the chosen account as the folder's default. The owner is read
-during the background session scan (`sessions.rs`, scanning backwards in chunks until the newest
-complete `session-owner` record is found or the head is reached, with offset, pre-newline tail
-hash, and owner-record anchor caching so grown transcripts scan backwards only down to the
-validated anchor offset while in-place rewrites trigger a full rescan, and updated when the
-activity poll advances the stamp; Import skips owner discovery). Just before starting (and again
+such as **Open as…** still remember the chosen account as the folder's default. The background
+session scan (`sessions.rs`) searches backwards in chunks for the newest complete `session-owner`
+record. When a transcript grows, it uses cached offsets and fingerprints to validate the owner
+anchor and bound the search. Without a validated anchor, a changed transcript is searched back to
+the beginning. The activity poll updates the owner when the stamp changes, and Import skips owner
+discovery. Just before starting (and again
 after any confirmation, folder-selection or retry deferral, reconfirming with both account names
 if the target changed), Switch checks each account's `.claude.json` stamp against the background
 scan (`accounts::live_account_uuid`, never opening credentials), re-reading only
 `oauthAccount.accountUuid` up to 32 MiB when the stamp changed and asking before falling back to
 the folder default if a changed file exceeds that cap; CLI resume, fork and saved-tab restore
 (`expectedOwner` persisted for owner-selected tabs only) also verify that the live login status's
-`accountUuid` still matches the expected owner. The demo reads none.
+`accountUuid` still matches the expected owner. Owner-selected tabs check again before a deferred
+JSON start or when waking from sleep. The demo reads none.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever

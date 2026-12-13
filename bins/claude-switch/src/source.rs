@@ -234,10 +234,26 @@ impl Source {
     }
 
     /// [`Source::resume_for_owner`] for a move between engines (`launch::resume_moved`).
-    pub fn resume_moved(&self, c: &Config, s: &Session, account: &str, run: &[Running]) -> Result<Launch, Refusal> {
+    pub fn resume_moved(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        run: &[Running],
+        expected_owner: Option<&str>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::resume_moved(roots, c, s, account, run),
+            Source::Real(roots) => launch::resume_moved_for_owner(roots, c, s, account, run, expected_owner),
             Source::Demo => demo::resume(s, account, App::Cli, run),
+        }
+    }
+
+    pub fn check_resume_owner(&self, c: &Config, account: &str, expected_owner: &str) -> Result<(), Refusal> {
+        match self {
+            Source::Real(roots) => {
+                launch::check_cli_login(roots, claude_switch_core::account(c, account)?, Some(expected_owner))
+            }
+            Source::Demo => Ok(()),
         }
     }
 

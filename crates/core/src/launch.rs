@@ -197,7 +197,19 @@ pub fn resume_moved(
     account: &str,
     running: &[Running],
 ) -> Result<Launch, Refusal> {
-    resume_checked(roots, config, session, account, App::Cli, running, true, None)
+    resume_moved_for_owner(roots, config, session, account, running, None)
+}
+
+/// Like [`resume_moved`], with the login check of [`resume_for_owner`].
+pub fn resume_moved_for_owner(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    running: &[Running],
+    expected_owner: Option<&str>,
+) -> Result<Launch, Refusal> {
+    resume_checked(roots, config, session, account, App::Cli, running, true, expected_owner)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -268,7 +280,8 @@ fn desktop_resume(account: &Account, id: &str, folder: &str) -> Result<Launch, R
     }
 }
 
-fn check_cli_login(roots: &Roots, account: &Account, expected_owner: Option<&str>) -> Result<(), Refusal> {
+/// Checks the current CLI login and, when specified, that it matches the expected owner UUID.
+pub fn check_cli_login(roots: &Roots, account: &Account, expected_owner: Option<&str>) -> Result<(), Refusal> {
     let status = crate::accounts::status(roots, account);
     if !status.cli_logged_in {
         return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));

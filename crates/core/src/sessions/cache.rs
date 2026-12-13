@@ -125,8 +125,8 @@ pub struct RowActivity {
     pub stamp: Stamp,
     pub prompt: String,
     pub ended: bool,
-    /// `Some(owner)` when the transcript's `owner_uuid` changed (or the file was rewritten/replaced),
-    /// `None` when the file only grew and no `session-owner` record appeared in the new bytes.
+    /// `Some(owner)` when the owner was rediscovered, including `Some(None)` when no record was
+    /// found. `None` when a validated anchor still identifies the newest owner record.
     pub owner: Option<Option<String>>,
     /// Pre-newline tail fingerprint for verifying growth on the next poll.
     pub tail_check: TailCheck,

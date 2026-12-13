@@ -5,6 +5,39 @@ use super::*;
 const MINUTE: Duration = Duration::from_secs(60);
 
 #[test]
+fn waking_an_owner_selected_tab_refuses_a_changed_login() {
+    use crate::stream_tab::{Restoring, SavedEngine};
+    use claude_switch_core::{App, config::ChatEngine};
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("wake-owner-mismatch");
+    let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+    let session = app.sessions[app.by_id[ID]].clone();
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.config.chat.trust(&session.cwd);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let launch = app.prepare_resume_for_owner(&session, "work", App::Cli, Some("u-work")).unwrap();
+    app.streams.restoring = Some(Restoring { chat: Some(true), engine: Some(SavedEngine::Json) });
+    let id = app.open_tab(&launch, Some(ID), Some("work")).unwrap();
+    let tab = app.tabs.get_mut(id).unwrap();
+    tab.expected_owner = Some("u-work".into());
+    tab.memory.put_asleep_for_move(ID.into(), "work".into());
+
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    for moving in [false, true] {
+        let asleep = app.tabs.get_mut(id).unwrap().memory.asleep.as_mut().unwrap();
+        asleep.moving = moving;
+        asleep.reported = false;
+        app.info = None;
+        assert!(!app.wake_tab(id, Instant::now()));
+        assert!(app.tabs.get(id).unwrap().memory.asleep().is_some());
+        assert!(app.streams.spawned.is_none());
+        let info = app.info.as_ref().expect("the wake was refused");
+        assert_eq!(info.title(), "Could not wake the tab");
+        assert!(info.message().contains("Work") && info.message().contains("no longer signed in"));
+    }
+}
+
+#[test]
 fn idle_time_starts_again_with_a_record_a_key_or_any_unrest_and_trims_once_each_time() {
     let t0 = Instant::now();
     let mut rest = Rest::default();
