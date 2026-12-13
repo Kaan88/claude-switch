@@ -379,3 +379,43 @@ fn search_skips_reminder_closers_inside_paste_tags() {
             .unwrap();
     }
 }
+
+#[test]
+fn search_does_not_pair_paste_tags_across_text_blocks() {
+    use serde_json::json;
+    for (reminder, question) in [
+        (
+            r#"<system-reminder>runtime <pasted_content id="1"></system-reminder>"#,
+            r#"How do I use </pasted_content id="1">?"#,
+        ),
+        (
+            "<system-reminder>runtime <pasted_content id=\"1\">\n</system-reminder>",
+            "How do I use it?\n</pasted_content id=\"1\">",
+        ),
+    ] {
+        let blocks = [json!({"type":"text","text":reminder}), json!({"type":"text","text":question})];
+        let body = format!("{}\n", json!({"type":"user","message":{"content":blocks}}));
+        let mut hits = Hits::default();
+        Query::new("How do I use").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [question.lines().next().unwrap()]);
+    }
+}
+
+#[test]
+fn search_strips_nested_reminders_through_the_outer_closer() {
+    use serde_json::json;
+    for blocks in [
+        vec!["Hi<system-reminder>outer <system-reminder>inner</system-reminder>private</system-reminder>"],
+        vec!["Hi<system-rem", "inder>outer <system-reminder>inner</system-reminder>", "private</system-reminder>"],
+    ] {
+        let blocks: Vec<_> = blocks.iter().map(|text| json!({"type":"text","text":text})).collect();
+        let body = format!("{}\n", json!({"type":"user","message":{"content":blocks}}));
+        let mut hits = Hits::default();
+        Query::new("Hi").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["Hi"]);
+        Query::new("private")
+            .unwrap()
+            .scan(body.as_bytes(), || false, |hits| panic!("indexed a runtime reminder: {hits:?}"))
+            .unwrap();
+    }
+}

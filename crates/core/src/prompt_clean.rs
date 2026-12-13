@@ -46,28 +46,51 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
             start = stop;
         }
     };
-    let mut wrappers = crate::transcript::paste_wrappers(&text).peekable();
-    let mut literals = crate::transcript::literal_paste_tags(&text).peekable();
+    // Reminders can span text blocks. Paste tags only protect text within their own block.
+    let blocks = std::iter::once(0).chain(ends.iter().copied()).zip(ends.iter().copied());
+    let mut wrappers = blocks
+        .clone()
+        .flat_map(|(start, end)| {
+            crate::transcript::paste_wrappers(&text[start..end])
+                .map(move |(span, _)| start + span.start..start + span.end)
+        })
+        .peekable();
+    let mut literals = blocks
+        .flat_map(|(start, end)| {
+            crate::transcript::literal_paste_tags(&text[start..end])
+                .map(move |span| start + span.start..start + span.end)
+        })
+        .peekable();
     let mut protected = |at| {
-        while wrappers.peek().is_some_and(|(span, _)| span.end <= at) {
+        while wrappers.peek().is_some_and(|span| span.end <= at) {
             wrappers.next();
         }
         while literals.peek().is_some_and(|span| span.end <= at) {
             literals.next();
         }
-        wrappers.peek().is_some_and(|(span, _)| span.contains(&at))
-            || literals.peek().is_some_and(|span| span.contains(&at))
+        wrappers.peek().is_some_and(|span| span.contains(&at)) || literals.peek().is_some_and(|span| span.contains(&at))
     };
-    const CLOSE: &str = "</system-reminder>";
-    for (open, _) in text.match_indices("<system-reminder") {
-        if open < offset || protected(open) {
-            continue;
+    const TAG: &str = "system-reminder";
+    let mut depth = 0;
+    for (at, _) in text.match_indices(TAG) {
+        if text[..at].ends_with('<') && !protected(at - 1) {
+            if depth == 0 {
+                keep(offset, at - 1);
+            }
+            depth += 1;
+        } else if depth > 0
+            && text[..at].ends_with("</")
+            && text[at + TAG.len()..].starts_with('>')
+            && !protected(at - 2)
+        {
+            depth -= 1;
+            if depth == 0 {
+                offset = at + TAG.len() + 1;
+            }
         }
-        keep(offset, open);
-        let Some(close) = text[open..].match_indices(CLOSE).map(|(at, _)| open + at).find(|&at| !protected(at)) else {
-            return result;
-        };
-        offset = close + CLOSE.len();
+    }
+    if depth != 0 {
+        return result;
     }
     keep(offset, text.len());
     for block in &mut result {
