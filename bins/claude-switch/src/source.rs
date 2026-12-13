@@ -215,9 +215,17 @@ impl Source {
         }
     }
 
-    pub fn resume(&self, c: &Config, s: &Session, account: &str, app: App, run: &[Running]) -> Result<Launch, Refusal> {
+    pub fn resume_for_owner(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        app: App,
+        run: &[Running],
+        expected_owner: Option<&str>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::resume(roots, c, s, account, app, run),
+            Source::Real(roots) => launch::resume_for_owner(roots, c, s, account, app, run, expected_owner),
             Source::Demo => demo::resume(s, account, app, run),
         }
     }
@@ -230,9 +238,16 @@ impl Source {
         }
     }
 
-    pub fn fork(&self, c: &Config, s: &Session, account: &str, new_id: &str) -> Result<Launch, Refusal> {
+    pub fn fork_for_owner(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        new_id: &str,
+        expected_owner: Option<&str>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::fork(roots, c, s, account, new_id),
+            Source::Real(roots) => launch::fork_for_owner(roots, c, s, account, new_id, expected_owner),
             Source::Demo => Ok(demo::fork(s, account)),
         }
     }

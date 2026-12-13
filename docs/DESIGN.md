@@ -3904,14 +3904,17 @@ automatic switch to the session's owner keeps the folder's default account (stor
 when the folder has no saved account, including on Desktop handoff completion); explicit choices
 such as **Open as…** still remember the chosen account as the folder's default. The owner is read
 during the background session scan (`sessions.rs`, scanning backwards in chunks until the newest
-complete `session-owner` record is found or the head is reached, with offset and pre-newline tail
-hash caching so later appends scan only new bytes while in-place rewrites trigger a full rescan,
-and updated when the activity poll advances the stamp; Import skips owner discovery). Just before
-starting (and again after any confirmation, folder-selection or retry deferral, reconfirming with
-both account names if the target changed), Switch checks each account's `.claude.json` stamp
-against the background scan (`accounts::live_account_uuid`, never opening credentials), re-reading
-only `oauthAccount.accountUuid` up to 32 MiB when the stamp changed and asking before falling back
-to the folder default if a changed file exceeds that cap. The demo reads none.
+complete `session-owner` record is found or the head is reached, with offset, pre-newline tail
+hash, and owner-record anchor caching so later appends scan only new bytes while in-place rewrites
+(including same-length owner swaps) trigger a full rescan, and updated when the activity poll
+advances the stamp; Import skips owner discovery). Just before starting (and again after any
+confirmation, folder-selection or retry deferral, reconfirming with both account names if the
+target changed), Switch checks each account's `.claude.json` stamp against the background scan
+(`accounts::live_account_uuid`, never opening credentials), re-reading only
+`oauthAccount.accountUuid` up to 32 MiB when the stamp changed and asking before falling back to
+the folder default if a changed file exceeds that cap; CLI resume and fork also verify that the
+live login status's `accountUuid` still matches the expected owner for automatic owner launches.
+The demo reads none.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever

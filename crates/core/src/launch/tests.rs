@@ -653,3 +653,26 @@ fn every_session_launch_keeps_background_shells_when_the_setting_is_on() {
         assert!(off.iter().all(|l| !l.env.contains_key(name)), "{account}: nothing is set when off");
     }
 }
+
+#[test]
+fn owner_launch_refuses_when_account_uuid_no_longer_matches_expected_owner() {
+    let t = TempDir::new("lau-owner-match");
+    let (roots, config) = setup(&t);
+    let folder = t.0.join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let s = session(&folder);
+    let work = &config.accounts[1];
+    put(&crate::accounts::claude_json(&roots, work), r#"{"oauthAccount":{"accountUuid":"u-other"}}"#);
+
+    let err = resume_for_owner(&roots, &config, &s, "work", App::Cli, &[], Some("u-work")).unwrap_err();
+    assert!(matches!(err, Refusal::Invalid(ref msg) if msg.contains("Work") && msg.contains("no longer signed in")));
+
+    let err = fork_for_owner(&roots, &config, &s, "work", COPY, Some("u-work")).unwrap_err();
+    assert!(matches!(err, Refusal::Invalid(ref msg) if msg.contains("Work") && msg.contains("no longer signed in")));
+
+    // Matching uuid or explicit (no expected_owner) launch succeeds.
+    resume_for_owner(&roots, &config, &s, "work", App::Cli, &[], Some("u-other")).unwrap();
+    fork_for_owner(&roots, &config, &s, "work", COPY, Some("u-other")).unwrap();
+    resume_for_owner(&roots, &config, &s, "work", App::Cli, &[], None).unwrap();
+    fork_for_owner(&roots, &config, &s, "work", COPY, None).unwrap();
+}

@@ -801,7 +801,8 @@ impl AppState {
             Ok(id) => id,
             Err(e) => return self.error("Not opened", e),
         };
-        match self.source.fork(&self.config, &session, account, &copy_id) {
+        let expected_owner = by_owner.then_some(session.owner_uuid.as_deref()).flatten();
+        match self.source.fork_for_owner(&self.config, &session, account, &copy_id, expected_owner) {
             Err(r) => self.refused("Not opened", r),
             Ok(l) => {
                 if !self.source.is_demo() && !self.record_copy(&copy_id, id) {
@@ -924,7 +925,8 @@ impl AppState {
         } else {
             None
         };
-        match self.prepare_resume(&session, account, app) {
+        let expected_owner = by_owner.then_some(session.owner_uuid.as_deref()).flatten();
+        match self.prepare_resume_for_owner(&session, account, app, expected_owner) {
             Err(Refusal::AlreadyRunning(r)) => {
                 let text = self.already_open_text(&r);
                 self.warn("Already open", text)

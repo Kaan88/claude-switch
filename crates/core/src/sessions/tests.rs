@@ -554,21 +554,30 @@ fn in_place_rewrite_keeping_head_and_growing_triggers_full_owner_rescan() {
     assert_eq!(first[0].owner_uuid.as_deref(), Some("u-a"));
     let prev_stamp = cache.transcript_stamp(&file).unwrap();
     let prev_tail = cache.transcript_tail_check(&file);
+    assert!(prev_tail.and_then(|t| t.owner_anchor).is_some());
 
-    // Rewrite the same file in place (same file identity), keeping the first >4 KiB identical,
-    // replacing owner `u-a` with `u-b` near the start, and growing larger with different filler.
+    // 1) Reviewer's case: same-length in-place swap of `u-a` -> `u-b` in the middle, followed by
+    // an append, keeping BOTH the first 4 KiB and the 4 KiB before `checked_end` byte-identical.
     {
         let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
-        write!(f, "{head}{}\n{}", owner("u-b"), pad_b.repeat(240)).unwrap();
+        write!(f, "{head}{}\n{}", owner("u-b"), pad_a.repeat(240)).unwrap();
     }
-
-    // Activity poll detects pre-checked_end bytes changed and rescans to find `u-b`.
     let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
     assert_eq!(activity.owner, Some(Some("u-b".into())));
-
-    // Background scan also detects pre-checked_end bytes changed and rescans to find `u-b`.
     let second = cache.scan(&roots, &config);
     assert_eq!(second[0].owner_uuid.as_deref(), Some("u-b"));
+
+    // 2) In-place rewrite with different filler after the head also triggers a full rescan.
+    let prev_stamp = cache.transcript_stamp(&file).unwrap();
+    let prev_tail = cache.transcript_tail_check(&file);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+        write!(f, "{head}{}\n{}", owner("u-c"), pad_b.repeat(260)).unwrap();
+    }
+    let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+    assert_eq!(activity.owner, Some(Some("u-c".into())));
+    let third = cache.scan(&roots, &config);
+    assert_eq!(third[0].owner_uuid.as_deref(), Some("u-c"));
 }
 
 #[test]

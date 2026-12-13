@@ -556,11 +556,21 @@ impl AppState {
     }
 
     pub fn prepare_resume(&mut self, session: &Session, account: &str, app: App) -> Result<Launch, Refusal> {
+        self.prepare_resume_for_owner(session, account, app, None)
+    }
+
+    pub fn prepare_resume_for_owner(
+        &mut self,
+        session: &Session,
+        account: &str,
+        app: App,
+        expected_owner: Option<&str>,
+    ) -> Result<Launch, Refusal> {
         // A first look, without waiting: the deciding check is the reservation's, under its lock.
         self.running = self.source.running_now(&self.config);
         self.index_running();
         self.rebuild_view();
-        self.source.resume(&self.config, session, account, app, &self.running)
+        self.source.resume_for_owner(&self.config, session, account, app, &self.running, expected_owner)
     }
 
     /// Starts `launch`, reserving `note`'s session first. `settle`: the reservation's running check

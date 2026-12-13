@@ -151,13 +151,13 @@ pub fn changed_row_activity_full(
         return None;
     }
     let same_file_grew = stamp.identity.is_some() && stamp.identity == previous.identity && stamp.size > previous.size;
-    let (lines, owner) = checked(&mut file, stamp, |f| {
+    let (lines, owner, tail_check) = checked(&mut file, stamp, |f| {
         let lines = Lines::read_from(f, stamp.size, 0)?;
-        let owner = activity_owner_update(f, stamp.size, &lines, same_file_grew, previous_tail).ok()?;
-        Some((lines, owner))
+        let (owner, tail_check) = activity_owner_update(f, stamp.size, &lines, same_file_grew, previous_tail).ok()?;
+        Some((lines, owner, tail_check))
     })?;
     let (prompt, ended) = prompts::activity(&lines);
-    Some(RowActivity { stamp, prompt, ended, owner, tail_check: lines.tail_check })
+    Some(RowActivity { stamp, prompt, ended, owner, tail_check })
 }
 
 fn changed_row_activity_with(

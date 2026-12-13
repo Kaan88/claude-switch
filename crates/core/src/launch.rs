@@ -169,7 +169,21 @@ pub fn resume(
     app: App,
     running: &[Running],
 ) -> Result<Launch, Refusal> {
-    resume_checked(roots, config, session, account, app, running, false)
+    resume_checked(roots, config, session, account, app, running, false, None)
+}
+
+/// Like [`resume`], refusing when `expected_owner` is `Some(uuid)` (an automatic launch as the
+/// session's owner) and the account's live login status no longer has that `accountUuid`.
+pub fn resume_for_owner(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    app: App,
+    running: &[Running],
+    expected_owner: Option<&str>,
+) -> Result<Launch, Refusal> {
+    resume_checked(roots, config, session, account, app, running, false, expected_owner)
 }
 
 /// [`resume`] for a tab moving its session between the terminal and JSON mode
@@ -183,9 +197,10 @@ pub fn resume_moved(
     account: &str,
     running: &[Running],
 ) -> Result<Launch, Refusal> {
-    resume_checked(roots, config, session, account, App::Cli, running, true)
+    resume_checked(roots, config, session, account, App::Cli, running, true, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resume_checked(
     roots: &Roots,
     config: &Config,
@@ -194,6 +209,7 @@ fn resume_checked(
     app: App,
     running: &[Running],
     ended_by_caller: bool,
+    expected_owner: Option<&str>,
 ) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     if let Some(r) = crate::running::find(running, &session.id) {
@@ -206,8 +222,8 @@ fn resume_checked(
     // A further account's desktop app does not run its CLI (see `desktop_resume`): only its own
     // sign-in in that window counts, which Switch cannot see.
     let uses_cli = app == App::Cli || account.primary;
-    if uses_cli && !crate::accounts::status(roots, account).cli_logged_in {
-        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
+    if uses_cli {
+        check_cli_login(roots, account, expected_owner)?;
     }
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
@@ -252,21 +268,48 @@ fn desktop_resume(account: &Account, id: &str, folder: &str) -> Result<Launch, R
     }
 }
 
+fn check_cli_login(roots: &Roots, account: &Account, expected_owner: Option<&str>) -> Result<(), Refusal> {
+    let status = crate::accounts::status(roots, account);
+    if !status.cli_logged_in {
+        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
+    }
+    if let Some(expected) = expected_owner
+        && status.account_uuid.as_deref() != Some(expected)
+    {
+        return Err(Refusal::Invalid(format!(
+            "\"{}\" is no longer signed in as the account that owns this session. Refresh and try again.",
+            account.name
+        )));
+    }
+    Ok(())
+}
+
 /// A copy of `session` as `account`: `claude --resume <id> --fork-session` in the session's folder
 /// (the home folder when that is gone), [`crate::Place::Terminal`], with the same environment as
 /// [`resume`]. The copy is a new session, so this is safe while the original runs anywhere and does
 /// not refuse a running session, nor note a start of the original's id; it refuses
 /// [`Refusal::NotLoggedIn`] when the account's CLI has no login.
 pub fn fork(roots: &Roots, config: &Config, session: &Session, account: &str, new_id: &str) -> Result<Launch, Refusal> {
+    fork_for_owner(roots, config, session, account, new_id, None)
+}
+
+/// Like [`fork`], refusing when `expected_owner` is `Some(uuid)` (an automatic copy as the
+/// session's owner) and the account's live login status no longer has that `accountUuid`.
+pub fn fork_for_owner(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    expected_owner: Option<&str>,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     validate_session_id(new_id)?;
     if session.id.eq_ignore_ascii_case(new_id) {
         return Err(Refusal::Invalid("A copy requires a different session ID.".into()));
     }
     let account = find_account(config, account)?;
-    if !crate::accounts::status(roots, account).cli_logged_in {
-        return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
-    }
+    check_cli_login(roots, account, expected_owner)?;
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
