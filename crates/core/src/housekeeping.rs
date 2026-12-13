@@ -281,9 +281,24 @@ pub fn transcript_ids(config: &Config) -> HashSet<String> {
 
 /// Folders compared as the same folder: canonical where possible, in any case on Windows.
 fn key(path: &Path) -> String {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let path = canonical_as_far_as_it_goes(path);
     let text = path.to_string_lossy().into_owned();
     if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text }
+}
+
+/// `path` canonical: a folder that is not there yet keeps its own name under its nearest
+/// canonical parent, so it compares with the same folder written through a link (macOS's `/var`
+/// is `/private/var`).
+fn canonical_as_far_as_it_goes(path: &Path) -> PathBuf {
+    for parent in path.ancestors() {
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            return match path.strip_prefix(parent) {
+                Ok(rest) if !rest.as_os_str().is_empty() => canonical.join(rest),
+                _ => canonical,
+            };
+        }
+    }
+    path.to_owned()
 }
 
 /// Whether `outer` is `inner` or holds it.

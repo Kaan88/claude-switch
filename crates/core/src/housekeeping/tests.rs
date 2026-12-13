@@ -145,12 +145,12 @@ fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
     put(&t.0.join("other").join(".git"), "gitdir: /nowhere/.git/worktrees/other\n");
 
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    let mut loose: Vec<&Path> = found.loose.iter().map(|l| l.path.as_path()).collect();
+    let mut loose: Vec<String> = found.loose.iter().map(|l| key(&l.path)).collect();
     loose.sort();
-    let mut want = vec![claude.as_path(), beside.as_path()];
+    let mut want = vec![key(&claude), key(&beside)];
     want.sort();
     assert_eq!(loose, want);
-    assert!(found.loose.iter().all(|l| l.repo.as_deref() == Some(main.as_path())));
+    assert!(found.loose.iter().all(|l| l.repo.as_deref().map(key) == Some(key(&main))));
     assert_eq!(found.worktrees.len(), 1, "only `kept` is registered");
 
     // A session that ran in a subfolder of one finds it too, and a session in it keeps it.
