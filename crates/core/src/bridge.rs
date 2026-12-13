@@ -11,6 +11,7 @@
 //! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
 //! `queued` in its file; the bridge then calls it lost, and so does Switch ("owner gone").
 
+pub mod calls;
 pub mod log;
 pub mod process;
 

@@ -299,6 +299,29 @@ impl Marks {
             .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
     }
 
+    /// Every recorded `(session_id, parent_session_id)` pair, validated and lowercased. Entries
+    /// whose keys collide case-insensitively with conflicting parents are dropped as ambiguous.
+    pub fn parent_links(&self) -> std::collections::BTreeMap<String, String> {
+        let mut map: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+        for (id, entry) in self.data["sessions"].as_object().into_iter().flatten() {
+            if crate::launch::validate_session_id(id).is_err() {
+                continue;
+            }
+            let parent = entry["parentSessionId"]
+                .as_str()
+                .filter(|p| crate::launch::validate_session_id(p).is_ok() && !p.eq_ignore_ascii_case(id))
+                .map(str::to_ascii_lowercase);
+            map.entry(id.to_ascii_lowercase())
+                .and_modify(|existing| {
+                    if *existing != parent {
+                        *existing = None;
+                    }
+                })
+                .or_insert(parent);
+        }
+        map.into_iter().filter_map(|(id, parent)| Some((id, parent?))).collect()
+    }
+
     pub fn set_parent(&mut self, id: &str, parent: &str) -> bool {
         crate::launch::validate_session_id(id).is_ok()
             && crate::launch::validate_session_id(parent).is_ok()
@@ -453,6 +476,39 @@ impl Marks {
         let before = sessions.len();
         sessions.retain(|key, _| !key.eq_ignore_ascii_case(id));
         sessions.len() != before
+    }
+
+    /// Drops `id`'s marks (name, topic, pin, hide, archive, etc.), keeping only its bare
+    /// `parentSessionId` link when another session names `id` as its `parentSessionId` so
+    /// multi-hop handover lineage (`A -> B -> C`) survives recycling `B`.
+    pub fn forget_or_keep_parent(&mut self, id: &str) -> bool {
+        let links = self.parent_links();
+        let has_child = links.values().any(|parent| parent.eq_ignore_ascii_case(id));
+        let parent = has_child.then(|| links.get(&id.to_ascii_lowercase()).cloned()).flatten();
+        let Some(sessions) = self.data["sessions"].as_object_mut() else { return false };
+        let before = sessions.clone();
+        sessions.retain(|key, _| !key.eq_ignore_ascii_case(id));
+        if let Some(parent) = parent {
+            sessions.insert(id.to_ascii_lowercase(), json!({ "parentSessionId": parent }));
+        }
+        *sessions != before
+    }
+
+    /// Forgets recycled session `id` under the marks lock against the current file on disk: if
+    /// any session names `id` as its `parentSessionId`, keeps only `id`'s bare `parentSessionId`
+    /// link; otherwise forgets `id` completely. Refuses without modifying anything if the lock is
+    /// busy or the disk file cannot be read/merged.
+    pub fn forget_recycled(&mut self, roots: &Roots, id: &str) -> Result<bool, Refusal> {
+        let path = path(roots);
+        let _lock = lock_beside(&path)?;
+        self.take_disk(&path)?;
+        let mut next = self.clone();
+        let changed = next.forget_or_keep_parent(id);
+        if changed {
+            next.write_locked(&path)?;
+            *self = next;
+        }
+        Ok(changed)
     }
 
     pub fn pinned(&self, id: &str) -> bool {
@@ -982,5 +1038,51 @@ ew"
         assert!(m.prune([], 20 + RETAIN_MS));
         assert!(m.prune([], 20 + 2 * RETAIN_MS));
         assert!(!m.pinned("s"));
+    }
+
+    #[test]
+    fn forget_recycled_keeps_bare_parent_for_children_and_drops_childless_or_keeps_when_locked() {
+        let t = TempDir::new("marks-forget-recycled");
+        let roots = t.roots();
+        let (a, b, c) = (
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "bbbbbbbb-0000-4000-8000-000000000002",
+            "cccccccc-0000-4000-8000-000000000003",
+        );
+        let file = t.0.join("b.jsonl");
+
+        // Window 1 loads B (with pin, name, topic and parent A) before Window 2 creates child C -> B.
+        let mut w1 = Marks::default();
+        w1.rename(b, &file, "Middle");
+        w1.pin(b, &file, true);
+        w1.set_topic(b, &file, "Work");
+        assert!(w1.set_parent(b, a));
+        w1.save(&roots).unwrap();
+
+        let mut w2 = Marks::load(&roots).unwrap();
+        assert!(w2.set_parent(c, b));
+        w2.save(&roots).unwrap();
+
+        // Busy marks lock: nothing is written and B's link stays intact.
+        let lock = lock_beside(&path(&roots)).unwrap();
+        assert!(w1.forget_recycled(&roots, b).is_err());
+        assert_eq!(w1.parent(b), Some(a));
+        drop(lock);
+        assert_eq!(Marks::load(&roots).unwrap().parent(b), Some(a));
+
+        // Once unlocked, w1 decides against disk under the lock, sees C, drops B's pin/name/topic
+        // and keeps only B's bare parentSessionId link.
+        assert!(w1.forget_recycled(&roots, b).unwrap());
+        let disk = Marks::load(&roots).unwrap();
+        assert_eq!(disk.parent(b), Some(a));
+        assert_eq!(disk.name(b), None);
+        assert!(!disk.pinned(b));
+        assert_eq!(disk.topic(b), None);
+        assert_eq!(disk.data["sessions"][b], json!({ "parentSessionId": a }));
+
+        // Recycling C (which has no child) forgets C completely.
+        assert!(w1.forget_recycled(&roots, c).unwrap());
+        let disk = Marks::load(&roots).unwrap();
+        assert!(disk.data["sessions"].get(c).is_none());
     }
 }
