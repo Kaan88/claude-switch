@@ -326,7 +326,13 @@ impl StreamTab {
     }
 
     /// A tab whose process starts later ([`AppState::start_stream_tab`]).
-    pub fn waiting(spawn: Spawn, folder: PathBuf, id: Option<String>, first: Option<String>) -> StreamTab {
+    pub fn waiting(
+        spawn: Spawn,
+        folder: PathBuf,
+        id: Option<String>,
+        first: Option<String>,
+        account: Option<&str>,
+    ) -> StreamTab {
         StreamTab {
             mcp_support_pending: false,
             switch_when_idle: false,
@@ -346,7 +352,7 @@ impl StreamTab {
                 folder,
                 asked: false,
                 resume: None,
-                account: None,
+                account: account.map(str::to_owned),
                 pause: None,
                 settled: false,
                 wake: None,
@@ -769,11 +775,10 @@ impl AppState {
         };
         self.mark_opened_in_tab(&id, file.as_deref());
         let folder = stream.cwd.clone().unwrap_or_default();
-        let mut tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first);
+        let mut tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first, account);
         let auto = (managed, hooks, offset, resumed.is_some());
         if let Some(waiting) = tab.waiting.as_mut() {
             waiting.resume = resumed;
-            waiting.account = account.map(str::to_owned);
         }
         Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: stream.cwd.clone(), auto })
     }

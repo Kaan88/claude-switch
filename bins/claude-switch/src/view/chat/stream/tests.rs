@@ -1,6 +1,7 @@
 //! Chat in a stream tab, with a `Fake` link standing in for Claude Code's process: the demo's
 //! Chat pane, its terminal empty, its program the fake.
 use super::*;
+use crate::resume_tabs::ResumeApproval;
 use crate::state::AppState;
 use crate::stream_tab::StreamTab;
 use claude_switch_stream::child::Link;
@@ -608,16 +609,28 @@ fn the_setting_off_or_the_demo_never_opens_a_stream_tab() {
 
 /// The demo's tab made a stream tab that has not started, in `folder`; the fake its start uses.
 fn waiting_app(folder: &std::path::Path) -> (AppState, u64, Arc<Fake>) {
+    waiting_app_for(folder, SID)
+}
+
+fn waiting_app_for(folder: &std::path::Path, session: &str) -> (AppState, u64, Arc<Fake>) {
     let mut app = super::super::tests::demo();
     let fake = Arc::new(Fake::new());
     app.streams.fake = Some(fake.clone());
     let tab = app.tabs.shown_mut().unwrap();
     tab.term = crate::term::Term::empty((80, 24));
-    tab.account = Some("main".into());
-    let spawn = claude_switch_stream::child::Spawn::default();
-    tab.stream = Some(StreamTab::waiting(spawn, folder.to_owned(), Some(SID.into()), None));
+    install_waiting_stream(tab, folder, session);
     let id = tab.id;
     (app, id, fake)
+}
+
+fn install_waiting_stream(tab: &mut Tab, folder: &std::path::Path, session: &str) {
+    let account = "main";
+    tab.session = Some(session.into());
+    tab.resume_id = Some(session.into());
+    tab.account = Some(account.into());
+    tab.resume_approval = Some(ResumeApproval::new(session, account, None));
+    let spawn = claude_switch_stream::child::Spawn::default();
+    tab.stream = Some(StreamTab::waiting(spawn, folder.to_owned(), Some(session.into()), None, Some(account)));
 }
 
 fn started(fake: &Fake) -> bool {
@@ -631,7 +644,6 @@ fn closing_with_a_pending_request_explains_the_denial_on_the_next_open() {
     let open = || {
         let (mut app, id, fake) = waiting_app(&scratch);
         app.source = crate::source::Source::Real(roots.clone());
-        tab(&mut app).resume_id = Some(SID.into());
         app.config.chat.trust(&scratch);
         assert!(app.start_stream_tab(id, Instant::now()));
         (app, fake)
@@ -656,9 +668,8 @@ fn another_session_never_shows_a_closed_request_notice_and_a_lost_identity_files
     let roots = claude_switch_core::Roots { home: scratch.to_owned(), appdata: scratch.to_owned() };
     let other = "00000000-0000-4000-8000-0000000000bb";
     let open = |session: &str| {
-        let (mut app, id, fake) = waiting_app(&scratch);
+        let (mut app, id, fake) = waiting_app_for(&scratch, session);
         app.source = crate::source::Source::Real(roots.clone());
-        tab(&mut app).resume_id = Some(session.into());
         app.config.chat.trust(&scratch);
         assert!(app.start_stream_tab(id, Instant::now()));
         (app, fake)
@@ -957,8 +968,7 @@ fn a_new_process_started_in_the_tab_drops_the_old_version_refusal() {
     drain(&mut app);
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.json_refusal.is_some());
     // The tab starts again (a new process, as after Send on a waiting tab).
-    let spawn = claude_switch_stream::child::Spawn::default();
-    tab(&mut app).stream = Some(StreamTab::waiting(spawn, std::env::temp_dir(), Some(SID.into()), None));
+    install_waiting_stream(tab(&mut app), &std::env::temp_dir(), SID);
     assert!(app.start_stream_tab(id, Instant::now()));
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));
@@ -1752,8 +1762,7 @@ fn a_json_rollover_request_is_sent_once_without_a_terminal_echo() {
 fn rewind_app() -> (AppState, Arc<Fake>, std::path::PathBuf) {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("jm-rewind-{}-{nonce}", std::process::id()));
+    let dir = crate::testing::unique("jm-rewind");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("{SID}.jsonl"));
     let row = |v: serde_json::Value| format!("{v}\n");
@@ -1994,15 +2003,19 @@ fn append(app: &mut AppState, dir: &std::path::Path, rows: &[serde_json::Value],
 
 /// "Rewind to here…" on the prompt `text`, its preview answered with `files` changed; the card's
 /// choices.
+#[track_caller]
 fn offered(app: &mut AppState, fake: &Fake, text: &str, files: &str) -> Vec<String> {
     let id = tab(app).id;
     let item = prompt_item(app, text);
     assert!(app.rewind_from_menu(id, item, Instant::now()));
-    let preview = rewinds(fake).remove(0).0;
+    let sent = rewinds(fake);
+    let [(preview, Request::RewindFiles { dry_run: true, .. })] = &sent[..] else {
+        panic!("expected one rewind preview for {text:?}, sent {sent:?}, card {:?}", rewind_card(app));
+    };
     reply(
         app,
         fake,
-        &preview,
+        preview,
         &format!(r#"{{"canRewind":true,"filesChanged":[{files}],"insertions":1,"deletions":1}}"#),
     );
     rewind_card(app).expect("the card").2

@@ -481,6 +481,40 @@ fn switching_a_waiting_resume_keeps_the_chosen_folder_and_checks_the_owner() {
 }
 
 #[test]
+#[cfg(windows)]
+fn one_off_json_home_choice_survives_switching_to_terminal() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-waiting-home-engine-switch");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let original = app.sessions[app.by_id[ID]].cwd.clone();
+    let home = app.source.home();
+    std::fs::remove_dir(&original).unwrap();
+    app.config.embedded_terminal = true;
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+
+    let now = Instant::now();
+    app.open_json_now(now, ID, "work");
+    let Some(Dialog::Confirm { then: Pending::FolderGone(then), .. }) = app.dialog.take() else {
+        panic!("expected a folder choice for the missing project");
+    };
+    app.open_in_home_folder(now, *then);
+    let tab = app.tabs.active.unwrap();
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    assert!(app.streams.spawned.is_none());
+
+    // The project came back, but the pending opening was approved for Home.
+    std::fs::create_dir_all(&original).unwrap();
+    assert!(app.move_for_layout(tab, false, now));
+    app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(tab, now));
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()), Some(home));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, original);
+    assert!(app.marks.folder(ID).is_none());
+}
+
+#[test]
 fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
     let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
