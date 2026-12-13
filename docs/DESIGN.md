@@ -50,19 +50,25 @@ session). The default desktop data dir is `%APPDATA%\Claude`.
 
 **Running sessions.** `<config dir>/sessions/<pid>.json`:
 `{"pid":…, "sessionId":"<transcript id>", "cwd":"…", "kind":"interactive", "entrypoint":"claude-desktop"|…,
-"hostSessionId":"local_…", "version":"…"}`. The file can outlive its process (Claude Code leaves it behind when it
+"hostSessionId":"local_…", "version":"…", "pidDomain":"…", "procStart":"…", "startedAt":…}`. The file can outlive its process (Claude Code leaves it behind when it
 ends without cleaning up): a session counts as running only while that pid is alive and its process
 started before the record was last written, so a pid the system has since given to another program
 does not count (`running::record_pid_state`: the process's start time, on Windows, Linux and macOS;
 whether the process exists is checked before reading the record file or its metadata, so a record
-moved aside during a scan never leaves a gap).
+of a confirmed-dead pid removed during a scan never leaves a gap, while a live process's record that
+vanishes mid-read can still report "could not tell").
 Such a record is never a reason to refuse: unreadable or naming no session, it does not leave the
 running-session scan incomplete as a record being written does. Each full scan removes the records
-whose process is gone (and, when the record names another process, that one too), in configured
+whose `"pidDomain"` matches this machine's (as Claude Code derives it: `win32:<lowercase DNS hostname>`
+on Windows, `linux:<machine-id>:<pid-ns>` on Linux/WSL, `darwin` on macOS) and whose process is
+confirmed gone (and, when the record names another process, that one too), in configured
 accounts' own CLI folders only and never following a symbolic link or junction (`running::remove_ended`):
-one cleanup per folder at a time under a lock file (`.switch-ended.lock`), each record moved aside
-under a unique temporary name and removed only when unchanged, so that a record a new process wrote
-there in the meantime is put back and two overlapping scans cannot delete it. A record whose pid now belongs to
+one cleanup per folder at a time under a lock file in Switch's own state folder (`ended-locks/<hash>.lock`,
+so nothing is ever written or renamed inside Claude Code's `sessions` folder). Right before each
+`remove_file`, Switch re-checks that every parent folder down to `sessions` is still a plain directory
+and the entry is still a plain file, re-reads the record and verifies it is byte-for-byte identical
+to the content judged dead, and confirms the process is still dead; if anything differs, lacks a
+matching `pidDomain`, or cannot be read, the record is kept. A record whose pid now belongs to
 another program is kept until that program ends (on Linux a start time moves with the wall clock,
 so it cannot prove a live process did not write the record), and so is any record whose process
 may still be alive or cannot be read.
