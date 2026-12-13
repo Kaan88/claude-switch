@@ -25,7 +25,7 @@ const BITMAP: u32 = 2;
 const UNICODE_TEXT: u32 = 13; // CF_UNICODETEXT
 const DIB: u32 = 8;
 const DIB_V5: u32 = 17;
-const BUSY: &str = "The clipboard is busy. Try again in a moment.";
+
 const WRITE: &str = "Chat couldn’t put the picture on the clipboard.";
 const CHANGED: &str = "The clipboard changed while staging pictures. Check the terminal. Draft kept.";
 const MAX_BACKUP_BYTES: usize = 192 * 1024 * 1024;
@@ -92,7 +92,7 @@ impl Open {
     fn new(owner: Option<&Owner>) -> Result<Self, &'static str> {
         let hwnd = owner.map_or(null_mut(), |o| o.0);
         // SAFETY: `hwnd` is either null for reading or our live, thread-local window.
-        if unsafe { OpenClipboard(hwnd) } == 0 { Err(BUSY) } else { Ok(Self) }
+        if unsafe { OpenClipboard(hwnd) } == 0 { Err(super::BUSY) } else { Ok(Self) }
     }
 
     fn html(&self) -> Option<Vec<u8>> {
@@ -221,9 +221,11 @@ pub(in crate::view::chat) fn text(read_html: bool) -> Result<Option<String>, &'s
     })
     .filter(|text| !text.is_empty());
     let Some(text) = text else { return Ok(None) };
-    let html = if read_html { open.html() } else { None };
-    drop(open);
-    Ok(Some(super::super::rich_paste::pasted(text, || mdshared_ui::cf_html::fragment(&html?))))
+    Ok(Some(super::super::rich_paste::pasted(text, move || {
+        let html = if read_html { open.html() } else { None };
+        drop(open);
+        mdshared_ui::cf_html::fragment(&html?)
+    })))
 }
 
 /// Publishes the draft's original line endings to CF_UNICODETEXT.
@@ -248,7 +250,7 @@ pub(in crate::view::chat) fn picture(
     wake: Option<crate::view::Wake>,
 ) -> Result<Option<LoadingPicture>, &'static str> {
     if STAGING.load(Ordering::Acquire) {
-        return Err(BUSY);
+        return Err(super::BUSY);
     }
     // SAFETY: The registered name is static and NUL terminated.
     let png_id = unsafe { RegisterClipboardFormatW(w!("PNG")) };
@@ -426,7 +428,7 @@ impl Lease {
         } else {
             // A second Switch window must not take our staged image as its backup.
             if open.available(session.marker) && !unsafe { GetClipboardOwner() }.is_null() {
-                return Err(ShowError::Other(BUSY));
+                return Err(ShowError::Other(super::BUSY));
             }
             self.saved = Some(open.save().for_send(allow_loss)?);
         }

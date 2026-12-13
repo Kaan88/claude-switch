@@ -427,7 +427,7 @@ fn clipboard_contention_reports_busy_and_keeps_the_draft_available() {
     let mut chat = Chat::default();
     chat.editor.insert("draft");
     chat.editor.select_all();
-    let busy = "The clipboard is busy. Try again in a moment.";
+    let busy = clipboard::BUSY;
     let mut reads = 0;
     for plain in [false, true] {
         let read = || {
@@ -454,4 +454,10 @@ fn clipboard_contention_reports_busy_and_keeps_the_draft_available() {
     assert_eq!(chat.editor.selection(), 0..5);
     chat.paste_from(false, || Ok(Some("retry".into())), |_| panic!("text is now available"));
     assert_eq!(chat.editor.text, "retry");
+    assert_eq!(chat.error, None);
+
+    chat.editor.select_all();
+    assert!(!chat.editor_copy_to(false, |_| Err(busy)));
+    assert!(!chat.editor_copy_to(false, |_| Ok(())));
+    assert_eq!(chat.error, None);
 }

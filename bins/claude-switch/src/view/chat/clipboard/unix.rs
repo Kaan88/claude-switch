@@ -25,7 +25,6 @@ mod system;
 /// The format id of a picture read here. Off Windows ids name no system format; this one only
 /// tells a PNG apart from the samples tests make.
 const PNG: u32 = 1;
-const BUSY: &str = "The clipboard is busy. Try again in a moment.";
 const UNREADABLE: &str = "Chat couldn’t read the clipboard picture.";
 /// How long a paste waits for the copying application to hand its picture over. The read runs on
 /// a helper thread: an application that never writes must not freeze the window.
@@ -74,7 +73,7 @@ fn check_sides(w: u32, h: u32) -> Result<(), &'static str> {
 }
 
 /// One clipboard read at a time: a read the copying application never answers blocks its thread
-/// for good, and a paste while it does gets [`BUSY`] instead of another blocked thread.
+/// for good, and a paste while it does gets [`super::BUSY`] instead of another blocked thread.
 struct Gate(AtomicBool);
 
 /// A read that holds the [`Gate`]; dropping it lets the next one in.
@@ -99,7 +98,7 @@ pub(in crate::view::chat) fn picture(
     room: usize,
     wake: Option<crate::view::Wake>,
 ) -> Result<Option<LoadingPicture>, &'static str> {
-    let entered = READER.enter().ok_or(BUSY)?;
+    let entered = READER.enter().ok_or(super::BUSY)?;
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("clipboard-picture".into())
@@ -111,7 +110,7 @@ pub(in crate::view::chat) fn picture(
     let bytes = match receive.recv_timeout(READ_LIMIT) {
         Ok(read) => read?,
         // The thread keeps the gate until its read ends, and its picture is dropped then.
-        Err(mpsc::RecvTimeoutError::Timeout) => return Err(BUSY),
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(super::BUSY),
         Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UNREADABLE),
     };
     let bytes = match bytes {

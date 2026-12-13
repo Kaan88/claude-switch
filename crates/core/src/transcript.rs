@@ -1750,6 +1750,24 @@ pub(crate) fn unwrap_pastes(text: &str, envelope: PasteEnvelope) -> std::borrow:
 /// Outermost wrappers with matching IDs. Track repeated IDs as a stack, so an entire nested
 /// wrapper inside a paste stays part of the pasted text.
 pub(crate) fn paste_wrappers(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    paste_pairs(text, "<", "\n</", "\n")
+}
+
+pub(crate) fn literal_paste_tags(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut offset = 0;
+    text.split_inclusive(['\r', '\n']).flat_map(move |line| {
+        let start = offset;
+        offset += line.len();
+        paste_pairs(line, "<", "</", "").map(move |(span, _)| start + span.start..start + span.end)
+    })
+}
+
+fn paste_pairs<'a>(
+    text: &'a str,
+    open: &str,
+    close: &str,
+    delimiter: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, &'a str)> {
     const TAG: &str = "pasted_content id=\"";
     let mut openings = HashMap::<&str, Vec<usize>>::new();
     let mut pairs = Vec::new();
@@ -1760,16 +1778,16 @@ pub(crate) fn paste_wrappers(text: &str) -> impl Iterator<Item = (std::ops::Rang
             continue;
         }
         let end = start + id.len() + 2;
-        if text[..at].ends_with("<") && tail.starts_with(">\n") {
+        let Some(tail) = tail.strip_prefix('>') else { continue };
+        if text[..at].ends_with(open) && tail.starts_with(delimiter) {
             openings.entry(id).or_default().push(pairs.len());
-            pairs.push((at - 1, end + 1, None));
-        } else if text[..at].ends_with("\n</")
-            && tail.starts_with('>')
+            pairs.push((at - open.len(), end + delimiter.len(), None));
+        } else if text[..at].ends_with(close)
             && let Some(index) = openings.get_mut(id).and_then(Vec::pop)
         {
-            let close = at - 3;
-            if pairs[index].1 <= close {
-                pairs[index].2 = Some((close, end));
+            let body_end = at - close.len();
+            if pairs[index].1 <= body_end {
+                pairs[index].2 = Some((body_end, end));
             }
         }
     }
@@ -1794,19 +1812,16 @@ pub(crate) fn prompt_text(text: &str) -> Option<&str> {
     if let Some(command) = trimmed.strip_prefix("<command-name>").and_then(|s| s.split_once("</command-name>")) {
         return command.0.trim().starts_with('/').then(|| command.0.trim());
     }
-    (!trimmed.is_empty() && (!trimmed.starts_with('<') || literal_paste_tag(trimmed))).then_some(text)
+    (!trimmed.is_empty() && (!trimmed.starts_with('<') || leading_literal_paste_tag(trimmed))).then_some(text)
 }
 
 /// A one-line paste-shaped literal can be human text without being a CLI envelope.
-fn literal_paste_tag(text: &str) -> bool {
-    let line = text.split(['\r', '\n']).next().unwrap_or_default();
-    let Some((id, body)) = line.strip_prefix("<pasted_content id=\"").and_then(|s| s.split_once("\">")) else {
+fn leading_literal_paste_tag(text: &str) -> bool {
+    if !text.starts_with("<pasted_content id=\"") {
         return false;
-    };
-    valid_paste_id(id)
-        && body
-            .match_indices("</pasted_content id=\"")
-            .any(|(at, tag)| body[at + tag.len()..].strip_prefix(id).is_some_and(|tail| tail.starts_with("\">")))
+    }
+    let line = text.split(['\r', '\n']).next().unwrap_or_default();
+    literal_paste_tags(line).next().is_some_and(|span| span.start == 0)
 }
 
 fn valid_paste_id(id: &str) -> bool {

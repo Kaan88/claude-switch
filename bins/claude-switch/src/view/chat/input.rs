@@ -1475,6 +1475,9 @@ impl Chat {
     /// line or a subagent's box keep it as text.
     fn paste_text(&mut self, text: &str) {
         self.recall.end();
+        if self.error == Some(clipboard::BUSY) {
+            self.error = None;
+        }
         if self.takes_plain_paste() || self.agent_box || !super::pasted::long(text) {
             self.editor.paste(text);
             return;
@@ -1565,6 +1568,9 @@ impl Chat {
         if let Err(error) = set_clipboard(&self.selected_text()) {
             self.refused(error, None);
             return false;
+        }
+        if self.error == Some(clipboard::BUSY) {
+            self.error = None;
         }
         if !cut {
             return false;

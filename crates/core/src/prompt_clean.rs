@@ -47,6 +47,7 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
         }
     };
     let mut wrappers = crate::transcript::paste_wrappers(&text).peekable();
+    let mut literals = crate::transcript::literal_paste_tags(&text).peekable();
     let reminders = text.match_indices("<system-reminder");
     for (open, _) in reminders {
         if open < offset {
@@ -55,7 +56,12 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
         while wrappers.peek().is_some_and(|(span, _)| span.end <= open) {
             wrappers.next();
         }
-        if wrappers.peek().is_some_and(|(span, _)| span.contains(&open)) {
+        while literals.peek().is_some_and(|span| span.end <= open) {
+            literals.next();
+        }
+        if wrappers.peek().is_some_and(|(span, _)| span.contains(&open))
+            || literals.peek().is_some_and(|span| span.contains(&open))
+        {
             continue;
         }
         keep(offset, open);

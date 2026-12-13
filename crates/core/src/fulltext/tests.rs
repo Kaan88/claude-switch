@@ -331,3 +331,30 @@ fn search_keeps_leading_inline_paste_syntax_verbatim_for_human_records() {
     assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [typed]);
     assert_eq!(hits.more, 0);
 }
+
+#[test]
+fn search_removes_only_reminders_outside_valid_inline_paste_tags() {
+    use serde_json::json;
+    let typed = "<pasted_content id=\"1\"><system-reminder>needle</system-reminder></pasted_content id=\"1\">";
+    let surrounded = format!(
+        "<system-reminder>needle before</system-reminder>{typed}<system-reminder>needle after</system-reminder>"
+    );
+    assert_eq!(crate::prompt_clean::strip_blocks([surrounded.as_str()]), [typed]);
+    let body: String = [
+        surrounded,
+        "<pasted_content id=\"1\"><system-reminder>needle mismatched</system-reminder></pasted_content id=\"2\">"
+            .into(),
+        "plain <pasted_content id=\"1\"><system-reminder>needle unmatched</system-reminder>".into(),
+        "plain <pasted_content id=\"1\">\n<system-reminder>needle split</system-reminder></pasted_content id=\"1\">"
+            .into(),
+    ]
+    .iter()
+    .map(|text| format!("{}\n", json!({"type":"user","message":{"content":text}})))
+    .collect();
+    let mut hits = Hits::default();
+    Query::new("needle").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    let [hit] = hits.shown.as_slice() else { panic!("{hits:?}") };
+    let matched: Vec<_> = hit.matches.iter().map(|range| &hit.line[range.clone()]).collect();
+    assert_eq!(matched, ["needle"]);
+    assert_eq!(hits.more, 0);
+}

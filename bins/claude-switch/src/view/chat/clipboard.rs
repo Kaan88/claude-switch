@@ -36,6 +36,7 @@ pub(in crate::view) fn copy_text(text: &str) -> Result<(), &'static str> {
 
 const COPY_FAILED: &str = "The text could not be copied.";
 
+pub(super) const BUSY: &str = "The clipboard is busy. Try again in a moment.";
 pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
 
