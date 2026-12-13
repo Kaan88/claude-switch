@@ -97,6 +97,7 @@ mod view;
 mod welcome;
 mod windowlook;
 mod winfile;
+mod worker_calls;
 mod workers_page;
 mod workers_tab;
 
@@ -174,6 +175,9 @@ fn main() {
             }
         }
     };
+    if let Source::Real(roots) = &source {
+        worker_calls::init(roots.clone());
+    }
     // Claim the handover channel before restoring anything: only the window that holds it is the
     // main one. A window started for a handover gives it to the holder instead.
     let mut claim = if demo {
