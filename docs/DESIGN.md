@@ -4138,21 +4138,22 @@ What it lists, in sections:
 - **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
   folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
   Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
-  named folder, each folder directly in it, and each one's `target`. Also the session folders',
-  repositories' and worktrees' default `target`, plus the nearest direct `build.target-dir` setting
-  found by walking up their ancestors and then consulting Cargo home. In each directory,
+  named folder, each folder directly in it, and each one's `target`. For each session folder,
+  the page lists every tagged `target` directory between that folder and its Git checkout root
+  or filesystem root, inclusive. It also checks discovered repository and worktree roots.
+  The scan checks the nearest direct `build.target-dir` setting by walking up the config chain
+  and then consulting Cargo home. In each directory,
   `config` takes precedence over `config.toml`. Relative config paths are resolved from the
   config directory's parent. `CARGO_TARGET_DIR` overrides `CARGO_BUILD_TARGET_DIR`, and either
   overrides the config. Relative environment paths are resolved from each invocation folder.
-  The default target is under the nearest enclosing manifest with a `[workspace]` table.
-  The manifest search stops at the first Git checkout root or the filesystem root. This uses
-  manifest reads and never runs Cargo. An `include` key in any applicable config makes the workspace's
-  build folder “not checked (config uses include).”
+  The inventory uses the directories and tags on disk. It never reads Cargo manifests or runs
+  Cargo. An `include` key makes the configured build folder “not checked (config uses include)”
+  for the folder whose config chain contains that key. Tagged `target` directories are still listed.
   The section's heading gives each drive's
   free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
-  folder and its contents. Copying a path or command runs off the window thread and shows the result
-  in the dialog.
+  folder and its contents. One clipboard worker processes copy requests in click order across
+  dialog instances and sends each result to the generation that requested it.
 
 ## Background notices and notification area
 

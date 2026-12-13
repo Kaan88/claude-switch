@@ -316,43 +316,55 @@ fn a_cargo_config_target_dir_is_read_from_its_build_table() {
 }
 
 #[test]
-fn a_session_under_a_workspace_member_finds_the_workspace_target() {
-    let t = TempDir::new("hk-workspace-target");
-    let Some(repo) = repo(&t.0) else { return };
-    let outer = repo.parent().unwrap();
-    put(&outer.join("Cargo.toml"), "[workspace]");
+fn tagged_targets_are_listed_through_the_checkout_root_without_reading_manifests() {
+    let t = TempDir::new("hk-ancestor-targets");
+    let outer = canonical(&t.0).unwrap();
+    let repo = outer.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q"]);
     cargo_output(&outer.join("target"));
     let workspace = repo.join("rust");
     let member = workspace.join("crates/member");
-    let solitary = repo.join("separate/src");
-    put(&workspace.join("Cargo.toml"), "[workspace]\nmembers = ['crates/member']");
-    put(&member.join("Cargo.toml"), "[package]\nname = 'member'\nversion = '0.0.0'");
-    std::fs::create_dir_all(&solitary).unwrap();
-    cargo_output(&workspace.join("target"));
+    let sibling = repo.join("ws");
+    put(&workspace.join("Cargo.toml"), "[workspace]\nexclude = ['crates/member']");
+    put(&member.join("Cargo.toml"), "[package]\nworkspace = '../../../ws'\nname = 'member'\nversion = '0.0.0'");
+    put(&sibling.join("Cargo.toml"), "[workspace]\nmembers = ['../rust/crates/member']");
+    cargo_output(&sibling.join("target"));
+    put(&workspace.join("crates/target/CACHEDIR.TAG"), "not a Cargo tag");
+    let expected = BTreeSet::from([repo.join("target"), workspace.join("target"), member.join("target")]);
+    for target in &expected {
+        cargo_output(target);
+    }
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let found = scan(&places(outer, &[&member, &solitary]), &roots, &config, &HashSet::new());
-    assert_eq!(found.builds.into_iter().map(|build| build.path).collect::<Vec<_>>(), [workspace.join("target")]);
+    let found = scan(&places(&outer, &[&member]), &roots, &config, &HashSet::new());
+    assert_eq!(found.builds.into_iter().map(|build| build.path).collect::<BTreeSet<_>>(), expected);
 }
 
 #[test]
-fn an_ancestor_cargo_include_marks_the_workspace_build_folder_unchecked() {
+fn a_cargo_include_only_marks_folders_with_that_config_in_their_chain() {
     let t = TempDir::new("hk-cargo-include");
     let base = canonical(&t.0).unwrap();
     let workspace = base.join("workspace");
-    let member = workspace.join("member");
-    put(&workspace.join("Cargo.toml"), "[workspace]\nmembers = ['member']");
-    put(&base.join(".cargo/config"), "include = ['target-location.toml']");
-    put(&base.join(".cargo/target-location.toml"), "build.target-dir = 'included-output'");
-    put(&member.join(".cargo/config.toml"), "build.target-dir = 'member-output'");
-    cargo_output(&base.join("included-output"));
-    cargo_output(&member.join("member-output"));
+    let member_a = workspace.join("a");
+    let member_b = workspace.join("b");
+    let session_a = member_a.join("src");
+    std::fs::create_dir_all(&session_a).unwrap();
+    put(&workspace.join("Cargo.toml"), "[workspace]\nmembers = ['a', 'b']");
+    put(&member_a.join(".cargo/config"), "include = ['target-location.toml']");
+    put(&member_a.join(".cargo/target-location.toml"), "build.target-dir = 'included-output'");
+    put(&member_b.join(".cargo/config.toml"), "build.target-dir = 'member-output'");
+    cargo_output(&member_a.join("included-output"));
+    cargo_output(&member_b.join("member-output"));
     cargo_output(&workspace.join("target"));
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let found = scan(&places(&base, &[&member]), &roots, &config, &HashSet::new());
-    assert_eq!(found.builds_using_includes, BTreeSet::from([workspace]));
-    assert!(found.builds.is_empty());
+    let found = scan(&places(&base, &[&session_a, &member_b]), &roots, &config, &HashSet::new());
+    assert_eq!(found.builds_using_includes, BTreeSet::from([session_a]));
+    assert_eq!(
+        found.builds.into_iter().map(|build| build.path).collect::<BTreeSet<_>>(),
+        BTreeSet::from([workspace.join("target"), member_b.join("member-output")])
+    );
     assert!(found.problems.is_empty());
 }
 

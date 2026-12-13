@@ -20,7 +20,10 @@ fn inventory_shows_unknown_merge_status_and_build_folders_with_includes() {
     found.builds_using_includes.insert(PathBuf::from("workspace-with-include"));
     let all = texts(&list_lines(&found, &[], 0)).join("\n");
     assert!(all.contains("Merge status unknown"), "{all}");
-    assert!(all.contains("workspace-with-include | Build folder not checked (config uses include)"), "{all}");
+    assert!(
+        all.contains("workspace-with-include | Configured build folder not checked (config uses include)"),
+        "{all}"
+    );
 }
 
 #[test]
@@ -33,6 +36,45 @@ fn clipboard_completion_updates_the_matching_dialog_request() {
     assert!(matches!(&st.dialog, Some(Dialog::Housekeeping(d)) if matches!(d.copy, CopyState::Copying(2))));
     st.housekeeping_copied(2, Err("The clipboard is busy. Try again in a moment."));
     assert!(matches!(&st.dialog, Some(Dialog::Housekeeping(d)) if matches!(d.copy, CopyState::Done(Err(_)))));
+}
+
+#[test]
+fn clipboard_writes_follow_click_order_across_dialogs() {
+    let mut st = readme_shots::window(true);
+    let (started, first_started) = mpsc::channel();
+    let (write, writes) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (complete, completions) = mpsc::channel();
+    let timeout = std::time::Duration::from_secs(5);
+    st.housekeeping_clipboard = Some(
+        start_clipboard_worker(move |text| {
+            if text == "A" {
+                started.send(()).unwrap();
+                blocked.recv_timeout(timeout).unwrap();
+            }
+            write.send(text.to_owned()).unwrap();
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let job = |text: &str, generation| {
+        let complete = complete.clone();
+        ClipboardJob {
+            text: text.to_owned(),
+            complete: Box::new(move |result| complete.send((generation, result)).unwrap()),
+        }
+    };
+    let mut first = open(&mut st);
+    assert!(st.queue_housekeeping_copy(job("A", first.generation)));
+    first_started.recv_timeout(timeout).unwrap();
+    assert!(!first.click(&mut st, CANCEL));
+    let second = open(&mut st);
+    assert!(st.queue_housekeeping_copy(job("B", second.generation)));
+    release.send(()).unwrap();
+    assert_eq!(writes.recv_timeout(timeout).unwrap(), "A");
+    assert_eq!(writes.recv_timeout(timeout).unwrap(), "B");
+    assert_eq!(completions.recv_timeout(timeout).unwrap(), (first.generation, Ok(())));
+    assert_eq!(completions.recv_timeout(timeout).unwrap(), (second.generation, Ok(())));
 }
 
 fn open(st: &mut AppState) -> Box<Housekeeping> {

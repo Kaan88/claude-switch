@@ -97,7 +97,7 @@ pub struct Found {
     pub worktrees: Vec<Worktree>,
     pub loose: Vec<Loose>,
     pub builds: Vec<Build>,
-    /// Workspaces whose build output was not resolved because a Cargo config uses includes.
+    /// Folders whose configured build output was not resolved because their Cargo config uses includes.
     pub builds_using_includes: BTreeSet<PathBuf>,
     /// The drives of the build output and of the named build folders, with their free space.
     pub drives: Vec<Drive>,
@@ -213,27 +213,27 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             }
         }
     }
-    let mut inferred = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    let mut default_ancestors = HashSet::new();
     for project in repos.iter().chain(&trees).chain(folders) {
-        let workspace = workspace_root(project, places.cargo_config_root.as_deref());
+        // Each previously visited ancestor already contributed its whole path to the checkout boundary.
+        for ancestor in project.ancestors() {
+            if places.cargo_config_root.as_ref().is_some_and(|root| !ancestor.starts_with(root))
+                || !default_ancestors.insert(ancestor)
+            {
+                break;
+            }
+            builds.push(ancestor.join("target"));
+            if !std::fs::symlink_metadata(ancestor.join(".git")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                break;
+            }
+        }
         match configured_target(project, places) {
             Ok(CargoTarget::Includes) => {
-                found.builds_using_includes.insert(workspace);
+                found.builds_using_includes.insert(project.to_path_buf());
             }
-            Ok(target) => {
-                let default = workspace.join("target");
-                let candidates = inferred.entry(workspace).or_default();
-                candidates.push(default);
-                if let CargoTarget::Path(path) = target {
-                    candidates.push(path);
-                }
-            }
+            Ok(CargoTarget::Path(path)) => builds.push(path),
+            Ok(CargoTarget::Default) => {}
             Err(error) => found.problems.push(format!("{}: build output not checked ({error})", project.display())),
-        }
-    }
-    for (workspace, candidates) in inferred {
-        if !found.builds_using_includes.contains(&workspace) {
-            builds.extend(candidates);
         }
     }
     if places.folders.is_empty() {
@@ -688,24 +688,6 @@ fn environment_target(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Optio
 
 fn cargo_home(places: &Places) -> Option<PathBuf> {
     places.cargo_home.clone().or_else(|| places.home.as_ref().map(|home| home.join(".cargo")))
-}
-
-/// Find the nearest enclosing Cargo workspace without crossing a checkout boundary.
-fn workspace_root(folder: &Path, root: Option<&Path>) -> PathBuf {
-    for ancestor in folder.ancestors().take_while(|ancestor| root.is_none_or(|root| ancestor.starts_with(root))) {
-        let manifest = crate::read_bounded(&ancestor.join("Cargo.toml"), 256 * 1024);
-        if let Ok(bytes) = &manifest
-            && let Ok(text) = std::str::from_utf8(bytes)
-            && let Ok(document) = toml_edit::Document::parse(text)
-            && document.get("workspace").and_then(toml_edit::Item::as_table_like).is_some()
-        {
-            return ancestor.to_path_buf();
-        }
-        if !std::fs::symlink_metadata(ancestor.join(".git")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            break;
-        }
-    }
-    folder.to_path_buf()
 }
 
 enum CargoTarget {

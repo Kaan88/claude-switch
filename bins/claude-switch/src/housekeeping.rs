@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use claude_switch_core::compact::{HandoverMarker, HandoverNote};
 use claude_switch_core::housekeeping::{self as hk, Build, Drive, Found, Loose, Places, Worktree, size_text};
@@ -23,6 +24,7 @@ pub const LABEL: &str = "Housekeeping…";
 const AGAIN: u32 = 45;
 const ROW_H: f32 = 62.0;
 const COPY_ROW: u32 = 1 << 30;
+const COPY_FAILED: &str = "Could not copy text to the clipboard. Try again.";
 
 /// What a background job sends the window.
 pub struct Update {
@@ -76,6 +78,23 @@ enum CopyState {
     Ready,
     Copying(u64),
     Done(Result<(), &'static str>),
+}
+
+pub(crate) struct ClipboardJob {
+    text: String,
+    complete: Box<dyn FnOnce(Result<(), &'static str>) + Send>,
+}
+
+fn start_clipboard_worker(
+    mut copy: impl FnMut(&str) -> Result<(), &'static str> + Send + 'static,
+) -> std::io::Result<mpsc::Sender<ClipboardJob>> {
+    let (send, receive) = mpsc::channel::<ClipboardJob>();
+    std::thread::Builder::new().name("housekeeping-clipboard".into()).spawn(move || {
+        for job in receive {
+            (job.complete)(copy(&job.text));
+        }
+    })?;
+    Ok(send)
 }
 
 fn name(path: &std::path::Path) -> String {
@@ -228,6 +247,17 @@ impl AppState {
         }
     }
 
+    fn queue_housekeeping_copy(&mut self, job: ClipboardJob) -> bool {
+        if self.housekeeping_clipboard.is_none() {
+            self.housekeeping_clipboard = start_clipboard_worker(try_copy_text).ok();
+        }
+        if self.housekeeping_clipboard.as_ref().is_some_and(|worker| worker.send(job).is_ok()) {
+            return true;
+        }
+        self.housekeeping_clipboard = None;
+        false
+    }
+
     fn housekeeping_known_ids(&self) -> HashSet<String> {
         self.by_id
             .keys()
@@ -293,11 +323,7 @@ fn powershell_path(path: &str) -> String {
 
 #[cfg(not(windows))]
 fn try_copy_text(text: &str) -> Result<(), &'static str> {
-    if mdshared_ui::platform::set_clipboard_text(text) {
-        Ok(())
-    } else {
-        Err("Could not copy text to the clipboard. Try again.")
-    }
+    if mdshared_ui::platform::set_clipboard_text(text) { Ok(()) } else { Err(COPY_FAILED) }
 }
 
 #[cfg(windows)]
@@ -430,10 +456,10 @@ fn list_lines(found: &Found, marks: &[(String, Option<String>)], total: usize) -
         .builds
         .iter()
         .map(build_item)
-        .chain(found.builds_using_includes.iter().map(|workspace| Item {
+        .chain(found.builds_using_includes.iter().map(|folder| Item {
             what: What::Info,
-            title: workspace.display().to_string(),
-            detail: "Build folder not checked (config uses include)".into(),
+            title: folder.display().to_string(),
+            detail: "Configured build folder not checked (config uses include)".into(),
             size: 0,
             kept: None,
         }))
@@ -587,18 +613,16 @@ impl Housekeeping {
                     if let (Some(text), Some(proxy)) = (text, st.proxy.clone()) {
                         let text = text.to_owned();
                         let generation = self.generation;
-                        self.copy = CopyState::Copying(generation);
-                        if std::thread::Builder::new()
-                            .spawn(move || {
-                                let result = try_copy_text(&text);
+                        let queued = st.queue_housekeeping_copy(ClipboardJob {
+                            text,
+                            complete: Box::new(move |result| {
                                 if let Ok(proxy) = proxy.lock() {
                                     proxy.send(Msg::HousekeepingCopied { generation, result });
                                 }
-                            })
-                            .is_err()
-                        {
-                            self.copy = CopyState::Done(Err("Could not copy text to the clipboard. Try again."));
-                        }
+                            }),
+                        });
+                        self.copy =
+                            if queued { CopyState::Copying(generation) } else { CopyState::Done(Err(COPY_FAILED)) };
                     }
                 }
             }
