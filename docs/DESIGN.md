@@ -370,6 +370,15 @@ External terminals use a new console and pass the directory separately. There is
 or Windows Terminal delegation. Account directory junctions use a Windows filesystem call, not a
 shell. Explorer Reveal uses the same environment scrub as other direct launches. User-requested
 document, image and URL opens use OS associations; Switch does not control their environments.
+Opening a working folder in Explorer and a `codex:` link in the ChatGPT app used to call `ShellExecuteW` on the window thread, which waits on
+Explorer and froze the window once (2026-12-13). Now the call runs on a short-lived thread (`shell_open.rs`,
+COM apartment-threaded, one per target, at most four waiting); the cheap checks and immediate refusals stay on the window
+thread, and a refusal by the shell is shown when it arrives, in its own error bar (three lines, then “and N more”, with Copy for all of them) that never replaces another bar and stays until closed.
+The call is `ShellExecuteExW` with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI` (the thread ends right after the call and has no owner window).
+NOASYNC does not cover a `codex:` link: the shell hands it to the app and does not wait, so a success means the shell accepted the link, not that the ChatGPT app opened a chat.
+This was not checked against a cold and a running ChatGPT app. A change in behaviour: before, an immediate shell refusal of the ChatGPT link kept the handover preview open;
+now the call is queued, the preview closes and the handover is marked opened (as before), and a refusal is reported later with the saved handover file named, so it can be started again from there.
+Offering a refused handover again after a restart is deferred (TODO.md).
 
 **New session.** The toolbar button asks for a folder and account first. It starts with the selected
 session's folder (or home when none is selected) and the current account. Start or Enter checks that
