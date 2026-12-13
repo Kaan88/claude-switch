@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use claude_switch_core::{App, Launch, Refusal, Running, Session, sessions::folder_key};
+use mdshared_app::job::Job;
 use serde_json::{Value, json};
 
 use crate::dialogs::{Dialog, Pending};
@@ -79,6 +80,13 @@ struct Entry {
     /// The engine the tab ran in (`stream_tab::SavedEngine`, docs/JSON-MODE.md "Settings"); a row
     /// without it follows the setting and its layout.
     engine: Option<crate::stream_tab::SavedEngine>,
+}
+
+type RestoreTarget = (String, String);
+
+enum RestorePause {
+    Version(crate::cc_update::own::VerificationPending),
+    Records(Job<()>),
 }
 
 /// How long an ended tab stays in the saves made while the window runs: long enough for the
@@ -164,6 +172,11 @@ pub struct Restore {
     baseline: Option<String>,
     pending: VecDeque<Entry>,
     waiting: Option<Entry>,
+    pause: Option<RestorePause>,
+    /// The session and account named in a confirmation during this batch.
+    approved: HashSet<RestoreTarget>,
+    /// A running-record check already got its off-thread settling pass for this target.
+    settled: HashSet<RestoreTarget>,
     /// Rows that could not be reopened and held a draft (`keep_draft`): saved beside the open
     /// tabs until they reopen or the offer is dismissed.
     kept: Vec<Entry>,
@@ -188,6 +201,10 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Entry {
+    fn target(&self) -> RestoreTarget {
+        (self.id.clone(), self.account.clone())
+    }
+
     fn detach_session(&mut self) {
         self.id.clear();
         self.rename = None;
@@ -563,28 +580,17 @@ impl AppState {
         self.source.resume(&self.config, session, account, app, &self.running)
     }
 
-    /// Starts `launch`, reserving `note`'s session first. `settle`: the reservation's running check
-    /// may wait a moment for a record being written (the restore of the saved tabs, which has no
-    /// later try); otherwise it refuses as unverified at once and the caller settles it off the
-    /// window's thread (`refused_unverified`).
+    /// Starts `launch`, reserving `note`'s session first. An unreadable running record refuses
+    /// immediately, so the caller can let it settle off the window thread before trying again.
     pub fn start_launch(
         &mut self,
         launch: &Launch,
         note: Option<(&str, &str)>,
         account: Option<&str>,
         in_tab: bool,
-        settle: bool,
     ) -> Result<Started, Refusal> {
-        let reservation = note
-            .map(|(id, account)| {
-                if settle {
-                    self.source.reserve(&self.config, id, account)
-                } else {
-                    self.source.reserve_now(&self.config, id, account)
-                }
-            })
-            .transpose()?
-            .flatten();
+        let reservation =
+            note.map(|(id, account)| self.source.reserve_now(&self.config, id, account)).transpose()?.flatten();
         let started = if in_tab && !self.source.is_demo() {
             self.open_tab(launch, note.map(|(id, _)| id), account).map(Some)
         } else {
@@ -955,6 +961,9 @@ impl AppState {
         }
         self.restore.pending.clear();
         self.restore.waiting = None;
+        self.restore.pause = None;
+        self.restore.approved.clear();
+        self.restore.settled.clear();
         if reset_all {
             self.restore.kept.clear();
             self.autosave.forget_carried();
@@ -1035,12 +1044,17 @@ impl AppState {
                 continue;
             }
             if entry.fresh() {
-                self.restore_fresh(&entry);
+                if let Some(probe) = self.restore_fresh(&entry) {
+                    self.pause_restore(entry, RestorePause::Version(probe));
+                    return;
+                }
                 continue;
             }
             match self.check_restore(&entry) {
                 Ok(session) => {
-                    if let Some((title, text)) = self.resume_warning(&session, &entry.account, App::Cli) {
+                    if !self.restore.approved.contains(&entry.target())
+                        && let Some((title, text)) = self.resume_warning(&session, &entry.account, App::Cli)
+                    {
                         if let Some(r) =
                             self.source.running_now(&self.config).into_iter().find(|r| r.session_id == entry.id)
                         {
@@ -1052,7 +1066,10 @@ impl AppState {
                             Some(Dialog::Confirm { title, text, ok: "Continue".into(), then: Pending::RestoreTab });
                         return;
                     }
-                    self.try_restore(&entry, &session);
+                    if let Some(pause) = self.try_restore(&entry, &session) {
+                        self.pause_restore(entry, pause);
+                        return;
+                    }
                 }
                 Err(reason) => self.restore_failed(&entry, &reason),
             }
@@ -1065,6 +1082,8 @@ impl AppState {
         self.restore.after_update = false;
         self.restart_restored();
         self.restore.started = false;
+        self.restore.approved.clear();
+        self.restore.settled.clear();
         self.restore.active = None;
         self.restore.initial = None;
         self.restore.opencode_continued.clear();
@@ -1073,11 +1092,39 @@ impl AppState {
         }
     }
 
+    fn pause_restore(&mut self, entry: Entry, pause: RestorePause) {
+        self.restore.pending.push_front(entry);
+        self.restore.pause = Some(pause);
+    }
+
+    pub(crate) fn continue_paused_restore(&mut self, now: Instant) -> bool {
+        if self.restore.pause.is_none() || self.quit || !self.nothing_over() || self.picture_overlay() {
+            return false;
+        }
+        let ready = match &self.restore.pause {
+            Some(RestorePause::Version(probe)) => probe.finished(),
+            Some(RestorePause::Records(job)) => job.take().is_some() || !job.running(),
+            None => false,
+        };
+        if !ready {
+            return false;
+        }
+        self.restore.pause = None;
+        self.next_restore_tab(now);
+        true
+    }
+
     pub fn confirm_restore_tab(&mut self, now: Instant, proceed: bool) {
         if let Some(entry) = self.restore.waiting.take() {
             if proceed {
                 match self.check_restore(&entry) {
-                    Ok(session) => self.try_restore(&entry, &session),
+                    Ok(session) => {
+                        self.restore.approved.insert(entry.target());
+                        if let Some(pause) = self.try_restore(&entry, &session) {
+                            self.pause_restore(entry, pause);
+                            return;
+                        }
+                    }
                     Err(reason) => self.restore_failed(&entry, &reason),
                 }
             } else {
@@ -1108,12 +1155,12 @@ impl AppState {
         Ok(session.clone())
     }
 
-    fn try_restore(&mut self, item: &Entry, session: &Session) {
+    fn try_restore(&mut self, item: &Entry, session: &Session) -> Option<RestorePause> {
         // A JSON-mode tab follows its saved engine and starts when first shown (`stream_tab`).
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
-        let result = self.prepare_resume(session, &item.account, App::Cli).and_then(|launch| {
-            self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true, true)
-        });
+        let result = self
+            .prepare_resume(session, &item.account, App::Cli)
+            .and_then(|launch| self.start_launch(&launch, Some((&item.id, &item.account)), Some(&item.account), true));
         self.streams.restoring = None;
         let id = match result {
             Ok((Ok(id), history)) => {
@@ -1123,10 +1170,24 @@ impl AppState {
                 id.or_else(|| self.source.is_demo().then(|| self.fake_restored_tab(item, session)))
             }
             Ok((Err(e), _)) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                    return Some(RestorePause::Version(probe));
+                }
                 self.restore_failed(item, &e.to_string());
                 None
             }
             Err(e) => {
+                if matches!(e, Refusal::Unverified(_))
+                    && let Some(roots) = self.source.roots().cloned()
+                    && self.restore.settled.insert(item.target())
+                {
+                    let config = self.config.clone();
+                    if let Ok(job) = Job::start(self.wake_fn(), move |_, _| {
+                        claude_switch_core::running::settle(&roots, &config);
+                    }) {
+                        return Some(RestorePause::Records(job));
+                    }
+                }
                 self.restore_failed(item, &e.to_string());
                 None
             }
@@ -1145,6 +1206,7 @@ impl AppState {
         if item.active && id.is_some() {
             self.restore.active = id;
         }
+        None
     }
 
     /// What a reopened tab gets back beside its session: the draft in Chat's message box (only
@@ -1181,16 +1243,19 @@ impl AppState {
 
     /// A new conversation that had only a draft: a new session starts in its folder as its
     /// account, as from New session, and the draft goes back into its box. Nothing is sent.
-    fn restore_fresh(&mut self, item: &Entry) {
+    fn restore_fresh(&mut self, item: &Entry) -> Option<crate::cc_update::own::VerificationPending> {
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
         let started = self
             .source
             .new_session(&self.config, &item.account, App::Cli, &item.cwd)
-            .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true, false));
+            .and_then(|launch| self.start_launch(&launch, None, Some(&item.account), true));
         self.streams.restoring = None;
         let id = match started {
             Ok((Ok(id), _)) => id,
             Ok((Err(e), _)) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                    return Some(probe);
+                }
                 self.restore_fresh_failed(item, &e.to_string());
                 None
             }
@@ -1202,6 +1267,7 @@ impl AppState {
         if let Some(id) = id {
             self.fresh_opened(id, item);
         }
+        None
     }
 
     /// The new session's tab is open: its draft, layout and panes go back, and it is the active

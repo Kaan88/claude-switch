@@ -117,7 +117,7 @@ fn look(roots: &claude_switch_core::Roots, account: &Path) -> Detected {
     };
     let folder = roots.primary_cli_dir().join("mcp-servers").join("workers");
     let workers = Found::of(folder.is_dir(), pieces::package_version(&read_json(&folder.join("package.json"))));
-    let node = crate::compact_runner::native_program("node");
+    let node = crate::compact_runner::on_path("node");
     let codex = crate::codex_open::codex_program();
     Detected {
         cli: Found::Unknown,

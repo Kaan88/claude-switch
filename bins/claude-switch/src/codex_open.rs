@@ -45,7 +45,7 @@ impl Offers {
 /// The Codex CLI: `codex.exe` on PATH, or else the native binary of an npm install whose
 /// `codex.cmd` shim is on PATH (the shim itself is not run in a tab). None hides the option.
 pub fn codex_program() -> Option<PathBuf> {
-    crate::compact_runner::native_program("codex").or_else(|| {
+    crate::compact_runner::on_path("codex").or_else(|| {
         std::env::split_paths(&std::env::var_os("PATH")?).filter(|p| p.is_absolute()).find_map(|dir| npm_codex(&dir))
     })
 }

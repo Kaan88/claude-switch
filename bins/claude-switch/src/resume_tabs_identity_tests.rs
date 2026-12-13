@@ -16,12 +16,21 @@ fn lists_read() -> usize {
     LISTS_READ.with(std::cell::Cell::get)
 }
 
-/// A tab whose terminal runs `sleep` in `cwd` as account `main`, with a new session's pane that
+/// A tab with a waiting process in `cwd` as account `main`, with a new session's pane that
 /// finds its transcript under `cli` (written, so the pane can take the session as verified).
 fn sleeping_tab(app: &mut AppState, cli: &Path, cwd: &Path) -> (u64, u32) {
     let mut launch = claude_switch_core::launch::shell(cwd);
-    launch.program = "sleep".into();
-    launch.args = vec!["30".into()];
+    #[cfg(windows)]
+    {
+        launch.program =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        launch.args = vec!["/d".into(), "/k".into()];
+    }
+    #[cfg(not(windows))]
+    {
+        launch.program = "sleep".into();
+        launch.args = vec!["30".into()];
+    }
     let term = Term::spawn(&crate::term::command(&launch), (80, 24), || {}).unwrap();
     let new = NewTab { label: "Sfera".into(), color: [0; 3], session: None, account: Some("main".into()) };
     let tab = app.tabs.open(new, term);

@@ -42,6 +42,10 @@ fn command_with_removals(launch: &Launch, removals: impl IntoIterator<Item = std
     for (k, v) in &launch.env {
         c = c.env(k, v);
     }
+    if crate::cc_update::own::is_own(&launch.program) {
+        let (name, value) = crate::cc_update::own::NO_SELF_UPDATE;
+        c = c.env(name, value);
+    }
     c
 }
 
