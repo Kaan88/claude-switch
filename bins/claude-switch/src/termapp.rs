@@ -181,6 +181,7 @@ impl AppState {
         l: &Launch,
         session: &str,
         account: &str,
+        fresh: bool,
     ) -> Result<(), claude_switch_core::Refusal> {
         use claude_switch_core::Refusal;
         let mut l = l.clone();
@@ -196,7 +197,7 @@ impl AppState {
         let offset = pane.launch_transcript_offset();
         pane.launched_at(session, offset);
         let Some(tab) = self.tabs.get(id) else { return Ok(()) };
-        let reservation = self.reserve_tab_resume(tab, session, Some(account), true)?;
+        let reservation = self.reserve_tab_resume(tab, session, Some(account), !fresh)?;
         let term = Term::spawn(&term::command(&l), self.grid, self.term_wake());
         if let Some(reservation) = reservation
             && let Err(error) = reservation.finish(term.is_ok())
@@ -230,7 +231,7 @@ impl AppState {
         if let Some(opened) = self.try_open_stream_tab(l, session, account, None) {
             return opened;
         }
-        self.open_terminal_tab(l, session, account)
+        self.open_terminal_tab(l, session, account, None)
     }
 
     pub(crate) fn open_terminal_tab(
@@ -238,8 +239,14 @@ impl AppState {
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
+        approval: Option<crate::resume_tabs::ResumeApproval>,
     ) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
+        let approval = approval.or_else(|| {
+            account
+                .filter(|_| !signing_in)
+                .map(|account| self.resume_approval(session.unwrap_or_default(), account, None))
+        });
         let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
         match (pane.as_mut(), session) {
@@ -260,6 +267,8 @@ impl AppState {
             tab.folder = l.cwd.clone();
             tab.pane = pane;
             tab.signing_in = signing_in;
+            tab.expected_owner = approval.as_ref().and_then(|a| a.owner.clone());
+            tab.resume_approval = approval;
         }
         self.show_closed_request(id);
         self.see_shown();

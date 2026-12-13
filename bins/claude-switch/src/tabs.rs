@@ -76,6 +76,7 @@ pub struct Tab {
     /// owner, persisted across restart so restore refuses to reopen under a different login.
     pub expected_owner: Option<String>,
     pub(crate) resume_approval: Option<crate::resume_tabs::ResumeApproval>,
+    pub(crate) resume_withdrawn: bool,
     pub(crate) open_folders: Option<crate::actions::OpenFolders>,
     pub signing_in: bool,
     /// Launch folder for a Claude session; shell and sign-in tabs leave it unset.
@@ -364,6 +365,7 @@ impl Tabs {
             account,
             expected_owner: None,
             resume_approval: None,
+            resume_withdrawn: false,
             open_folders: None,
             signing_in: false,
             cwd: None,

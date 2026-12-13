@@ -182,6 +182,8 @@ pub struct Waiting {
     pub asked: bool,
     /// The session this tab must reserve at spawn time when resuming.
     resume: Option<String>,
+    /// The original launch to use if this new conversation is moved before starting.
+    terminal_launch: Option<Launch>,
     account: Option<String>,
     /// Verification or running-record settling is in progress on a worker.
     pause: Option<RestorePause>,
@@ -352,6 +354,7 @@ impl StreamTab {
                 folder,
                 asked: false,
                 resume: None,
+                terminal_launch: None,
                 account: account.map(str::to_owned),
                 pause: None,
                 settled: false,
@@ -669,11 +672,8 @@ impl AppState {
             session: Some(built.id.clone()),
             account: account.map(str::to_owned),
         };
-        let mut approved =
-            approval.cloned().or_else(|| account.map(|account| ResumeApproval::new(&built.id, account, None)));
-        if let Some(approved) = &mut approved {
-            self.bind_resume_login(approved);
-        }
+        let approved =
+            approval.cloned().or_else(|| account.map(|account| self.resume_approval(&built.id, account, None)));
         let tab_id = self.tabs.open(new, Term::empty(self.grid));
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.resume_approval = approved;
@@ -778,23 +778,10 @@ impl AppState {
         let mut tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first, account);
         let auto = (managed, hooks, offset, resumed.is_some());
         if let Some(waiting) = tab.waiting.as_mut() {
+            waiting.terminal_launch = resumed.is_none().then(|| l.clone());
             waiting.resume = resumed;
         }
         Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: stream.cwd.clone(), auto })
-    }
-
-    /// [`AppState::prepare_resume_for_owner`] for a move between engines: the 20-second launch guard is
-    /// skipped (`launch::resume_moved`); the running check is not.
-    pub(crate) fn prepare_resume_moved(
-        &mut self,
-        session: &claude_switch_core::Session,
-        account: &str,
-        expected_owner: Option<&str>,
-    ) -> Result<Launch, claude_switch_core::Refusal> {
-        self.running = self.source.running_now(&self.config);
-        self.index_running();
-        self.rebuild_view();
-        self.source.resume_moved(&self.config, session, account, &self.running, expected_owner)
     }
 
     /// Read any news that arrived between drawing a button and pressing it.
@@ -918,12 +905,13 @@ impl AppState {
         }
         if !chat {
             let Some(st) = tab.stream.as_mut() else { return true };
-            if st.waiting.is_some() {
+            if let Some(waiting) = &mut st.waiting {
                 // Never started: the tab wakes as a terminal at once.
+                let launch = waiting.terminal_launch.take();
                 st.ended = true;
                 tab.stream = None;
                 if let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) {
-                    tab.memory.put_asleep_for_move(session, account);
+                    tab.memory.put_asleep_for_move(session, account, launch);
                 }
             } else if !self.sleep_tab_as(id, now, true) {
                 return false;

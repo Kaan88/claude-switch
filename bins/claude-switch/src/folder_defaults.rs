@@ -420,8 +420,8 @@ mod tests {
         st.command(now, crate::actions::row_double_click(true), None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::OpenJson { id: target, account }, .. })
-                if target == id && account == "main"
+            Some(Dialog::Confirm { then: Pending::OpenJson { approval }, .. })
+                if approval.session == id && approval.account == "main"
         ));
 
         // Plain Open marks `automatic: true` so starting keeps the folder's account.
@@ -540,7 +540,7 @@ mod tests {
             Some(Dialog::Confirm {
                 title,
                 text,
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None },
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None, .. },
                 ..
             }) => {
                 assert_eq!((target, account.as_str()), (id.clone(), "main"));
@@ -587,13 +587,20 @@ mod tests {
         st.gone_folder_choice = Some((id.clone(), Some(picked.clone())));
         st.run_folder_pending(
             now,
-            Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli, automatic: true, folder: None },
+            Pending::Open {
+                id: id.clone(),
+                account: "work".into(),
+                app: App::Cli,
+                automatic: true,
+                folder: None,
+                approval: None,
+            },
         );
         assert!(st.gone_folder_choice.is_none(), "folder choice must live on Pending, not AppState");
         assert!(matches!(
             &st.dialog,
             Some(Dialog::Confirm {
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: Some(Some(f)) },
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: Some(Some(f)), .. },
                 ..
             }) if target == &id && account == "main" && f == &picked
         ));
@@ -620,14 +627,14 @@ mod tests {
                 json: false,
                 folder: None,
                 automatic: true,
-                fallback: None,
+                approval: None,
             },
             true,
         );
         assert!(matches!(
             st.dialog.take(),
             Some(Dialog::Confirm {
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None },
+                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None, .. },
                 ..
             }) if target == id && account == "main"
         ));

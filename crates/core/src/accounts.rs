@@ -85,7 +85,7 @@ fn parse_oauth_object(bytes: &[u8]) -> Option<serde_json::Value> {
     root.oauth.filter(serde_json::Value::is_object)
 }
 
-fn parse_account_uuid(bytes: &[u8]) -> Option<String> {
+fn parse_live_login(bytes: &[u8]) -> (bool, LiveUuid) {
     #[derive(serde::Deserialize)]
     struct Root {
         #[serde(rename = "oauthAccount", default)]
@@ -94,11 +94,14 @@ fn parse_account_uuid(bytes: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct OAuth {
         #[serde(rename = "accountUuid", default)]
-        account_uuid: Option<String>,
+        uuid: Option<serde_json::Value>,
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let root: Root = serde_json::from_slice(bytes).ok()?;
-    root.oauth?.account_uuid.filter(|s| !s.is_empty())
+    let Some(oauth) = serde_json::from_slice::<Root>(bytes).ok().and_then(|root| root.oauth) else {
+        return (false, LiveUuid::Known(None));
+    };
+    let uuid = oauth.uuid.as_ref().and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
+    (true, LiveUuid::Known(uuid.map(str::to_owned)))
 }
 
 /// The account's CLI `oauthAccount.accountUuid`, when it has a saved login. Never opens
@@ -132,31 +135,51 @@ fn live_account_uuid_with_limit(
     cached_uuid: Option<&str>,
     limit: usize,
 ) -> LiveUuid {
+    live_login_with_limit(roots, account, cached_stamp, (false, cached_uuid), limit).1
+}
+
+pub(crate) fn live_login(
+    roots: &Roots,
+    account: &Account,
+    cached: Option<(crate::sessions::Stamp, &AccountStatus)>,
+) -> (bool, LiveUuid) {
+    let status = cached.map(|(_, s)| (s.cli_logged_in, s.account_uuid.as_deref())).unwrap_or_default();
+    live_login_with_limit(roots, account, cached.map(|(stamp, _)| stamp), status, CLAUDE_JSON_LIMIT)
+}
+
+fn live_login_with_limit(
+    roots: &Roots,
+    account: &Account,
+    cached_stamp: Option<crate::sessions::Stamp>,
+    (cached_login, cached_uuid): (bool, Option<&str>),
+    limit: usize,
+) -> (bool, LiveUuid) {
+    let no_login = (false, LiveUuid::Known(None));
     if !has_saved_login(roots, &account.cli_dir) {
-        return LiveUuid::Known(None);
+        return no_login;
     }
     let path = claude_json(roots, account);
     let Ok(mut file) = std::fs::File::open(&path) else {
-        return LiveUuid::Known(None);
+        return no_login;
     };
     let stamp = crate::sessions::Stamp::read_file(&file);
     if let (Some(now), Some(prev)) = (stamp, cached_stamp)
         && now == prev
     {
-        return LiveUuid::Known(cached_uuid.map(str::to_owned));
+        return (cached_login, LiveUuid::Known(cached_uuid.map(str::to_owned)));
     }
     if stamp.is_some_and(|s| s.size() > limit as u64) {
-        return LiveUuid::TooLarge;
+        return (false, LiveUuid::TooLarge);
     }
     let mut bytes = Vec::new();
     let max = (limit as u64).saturating_add(1);
     if std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, max), &mut bytes).is_err() {
-        return LiveUuid::Known(None);
+        return no_login;
     }
     if bytes.len() > limit {
-        return LiveUuid::TooLarge;
+        return (false, LiveUuid::TooLarge);
     }
-    LiveUuid::Known(parse_account_uuid(&bytes))
+    parse_live_login(&bytes)
 }
 
 /// What the files say about the account's login, together with the verified `.claude.json` stamp

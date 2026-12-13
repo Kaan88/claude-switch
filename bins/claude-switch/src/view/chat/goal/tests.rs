@@ -3934,6 +3934,8 @@ fn a_sleeping_tab_shown_again_resumes_its_session_in_place_with_its_draft() {
         .expect("a demo session that does not run");
     f.tab().session = Some(session.id.clone());
     f.tab().resume_id = Some(session.id.clone());
+    let account = f.tab().account.clone().unwrap();
+    f.tab().resume_approval = Some(f.app.resume_approval(&session.id, &account, None));
     f.chat().editor.set("keep me".into());
     f.chat().cli_report.ultracode = Some(true);
     f.app.tabs.active = None;

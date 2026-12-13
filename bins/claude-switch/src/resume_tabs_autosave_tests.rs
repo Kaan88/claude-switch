@@ -4,6 +4,7 @@ use crate::source::Source;
 use crate::tabs::NewTab;
 use crate::term::Term;
 use crate::winfile::RestoreTabs;
+use claude_switch_core::App;
 
 const A: &str = "11111111-0000-0000-0000-000000000000";
 const B: &str = "22222222-0000-0000-0000-000000000000";
@@ -60,6 +61,8 @@ fn row(id: &str) -> Entry {
         unverified: false,
         engine: None,
         expected_owner: None,
+        approval: None,
+        chosen_folder: None,
     }
 }
 
@@ -298,6 +301,152 @@ fn restore_json_with_owner(app: &mut AppState, draft: Option<crate::view::chat::
 }
 
 #[test]
+fn a_waiting_json_resume_refuses_after_the_activity_poll_finds_a_new_owner() {
+    use std::io::Write as _;
+
+    let scratch = crate::testing::Scratch::created("cs-indexed-owner-before-spawn");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let now = Instant::now();
+    app.open_now(now, A, "work", App::Cli, true, true);
+    let tab = app.tabs.active.unwrap();
+    assert!(app.tabs.get(tab).unwrap().waiting_to_resume());
+    crate::dialogs::click(&mut app, now, crate::dialogs::CANCEL, 0.0);
+    app.show_sessions();
+
+    let session = &app.sessions[app.by_id[A]];
+    let (file, cwd) = (session.file.clone(), session.cwd.clone());
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap(),
+        r#"{{"type":"session-owner","accountUuid":"u-new-owner"}}"#
+    )
+    .unwrap();
+    let files =
+        [(A.into(), (file, app.grouping.transcript_stamps[A], app.grouping.transcript_tails.get(A).copied()))].into();
+    let activity = app.source.activity(&app.config, files, [A.into()].into(), false);
+    assert!(app.apply_activity(activity));
+    assert_eq!(app.indexed_owner(A), Some("u-new-owner"));
+
+    app.config.chat.trust(&cwd);
+    app.show_tab(tab);
+    assert!(!app.start_stream_tab(tab, now));
+    assert!(app.streams.spawned.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
+    assert!(!claude_switch_core::launch::history_file(app.source.roots().unwrap()).exists());
+}
+
+#[test]
+fn the_waiting_owner_gate_uses_a_matching_large_profile_cache_and_caps_a_changed_profile() {
+    for changed in [false, true] {
+        let scratch = crate::testing::Scratch::created("cs-waiting-owner-profile-cap");
+        let (mut app, login) = crate::testing::owner_session(&scratch, A);
+        app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let tab = restore_waiting_json_tab(&mut app, None);
+        let large = std::fs::OpenOptions::new().write(true).open(&login).unwrap();
+        large.set_len(33 * 1024 * 1024).unwrap();
+        drop(large);
+        if !changed {
+            let stamp = claude_switch_core::sessions::Stamp::read_file(&std::fs::File::open(&login).unwrap()).unwrap();
+            app.status_stamps.insert("work".into(), stamp);
+        }
+        assert_eq!(app.start_stream_tab(tab, Instant::now()), !changed);
+        assert_eq!(app.streams.spawned.is_some(), !changed);
+        if changed {
+            assert!(app.info.as_ref().unwrap().message().contains("approved login"));
+        }
+    }
+}
+
+#[test]
+fn a_chosen_replacement_is_restored_before_the_waiting_child_starts() {
+    let scratch = crate::testing::Scratch::created("cs-json-folder-after-restart");
+    let (mut before, _) = crate::testing::owner_session(&scratch, A);
+    let old = before.sessions[before.by_id[A]].cwd.clone();
+    std::fs::remove_dir(&old).unwrap();
+    let chosen = scratch.join("replacement");
+    std::fs::create_dir(&chosen).unwrap();
+    before.config.embedded_terminal = true;
+    before.open_json_now(Instant::now(), A, "work");
+    let Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::FolderGone(then), .. }) =
+        before.dialog.take()
+    else {
+        panic!("expected the missing-folder choice");
+    };
+    before.session_folder_picked(Instant::now(), A.into(), chosen.clone(), Some(*then));
+    assert!(before.tabs.shown().unwrap().waiting_to_resume());
+    assert!(before.marks.folder(A).is_none());
+    let text = encode(super::super::snapshot(&before.tabs));
+    drop(before);
+
+    let (mut after, _) = crate::testing::owner_session(&scratch, A);
+    std::fs::remove_dir(&old).unwrap();
+    after.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    after.config.chat.trust(&chosen);
+    after.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    after.restore.pending = super::super::decode(&text);
+    let now = Instant::now();
+    after.begin_tab_restore(now);
+    if matches!(after.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::RestoreTab, .. })) {
+        crate::dialogs::click(&mut after, now, crate::dialogs::OK, 0.0);
+    }
+    assert_eq!(after.tabs.shown().unwrap().cwd.as_deref(), Some(chosen.as_path()));
+    assert!(after.marks.folder(A).is_none());
+    assert!(after.drain_stream_tabs(now));
+    assert!(after.streams.spawned.is_some());
+    assert_eq!(after.marks.folder(A), chosen.to_str());
+}
+
+#[test]
+fn automatic_restore_reasks_a_cancelled_fallback_confirmation() {
+    use crate::dialogs::{self, Dialog, Pending};
+
+    let scratch = crate::testing::Scratch::created("cs-withdrawn-fallback-after-restart");
+    let (mut before, login) = crate::testing::owner_session(&scratch, A);
+    before.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let tab = restore_json_with_owner(&mut before, None, None);
+    let cwd = before.sessions[before.by_id[A]].cwd.clone();
+    before.remember_folder_open(&cwd, "work", App::Cli);
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-fallback"}}"#).unwrap();
+    let main = claude_switch_core::account(&before.config, "main").unwrap();
+    let profile = claude_switch_core::accounts::claude_json(before.source.roots().unwrap(), main);
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&main.cli_dir).unwrap();
+    std::fs::write(main.cli_dir.join(".credentials.json"), "").unwrap();
+    std::fs::File::create(profile).unwrap().set_len(33 * 1024 * 1024).unwrap();
+    before.show_sessions();
+    before.select(A);
+    let now = Instant::now();
+    before.command(now, crate::actions::OPEN_LAST, None);
+    assert!(matches!(before.dialog, Some(Dialog::Confirm { then: Pending::OpenFallback { .. }, .. })));
+    dialogs::click(&mut before, now, dialogs::CANCEL, 0.0);
+    assert!(before.tabs.get(tab).unwrap().resume_withdrawn);
+    assert!(before.streams.spawned.is_none());
+    let file = path(&before.source).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, encode(super::super::snapshot(&before.tabs))).unwrap();
+    drop(before);
+
+    let (mut after, _) = crate::testing::owner_session(&scratch, A);
+    // Even signing in again as the indexed owner cannot reinstate a withdrawn approval.
+    after.win_file.restore_tabs = RestoreTabs::Always;
+    after.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    after.config.chat.trust(&cwd);
+    after.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    after.load_tab_restore();
+    assert!(after.restore_tabs_if_always(now));
+    assert!(matches!(after.dialog, Some(Dialog::Confirm { then: Pending::RestoreTab, .. })));
+    assert!(after.tabs.is_empty());
+    assert!(after.streams.spawned.is_none());
+    dialogs::click(&mut after, now, dialogs::OK, 0.0);
+    after.show_tab(after.tabs.list[0].id);
+    assert!(after.drain_stream_tabs(now));
+    assert!(after.streams.spawned.is_some());
+}
+
+#[test]
 fn plain_open_binds_a_legacy_waiting_tab_before_trust_can_start_it() {
     use crate::dialogs::{self, Dialog, Pending};
 
@@ -357,15 +506,15 @@ fn the_resume_gate_refuses_a_changed_owner_when_shown_focused_or_retried() {
 #[test]
 fn plain_open_asks_before_rebinding_a_waiting_tabs_approved_owner() {
     use crate::dialogs::{self, Dialog, Pending};
-    use crate::resume_tabs::ResumeApproval;
 
     let scratch = crate::testing::Scratch::created("cs-rebind-waiting-owner");
     let (mut app, _) = crate::testing::owner_session(&scratch, A);
     app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
     let tab = restore_json_with_owner(&mut app, None, None);
+    let stale = app.resume_approval(A, "work", Some("u-older"));
     let waiting = app.tabs.get_mut(tab).unwrap();
     waiting.expected_owner = Some("u-older".into());
-    waiting.resume_approval = Some(ResumeApproval::new(A, "work", Some("u-older")));
+    waiting.resume_approval = Some(stale);
     app.show_sessions();
     app.select(A);
     let now = Instant::now();
@@ -2160,7 +2309,8 @@ fn assert_reread_needs_restore_approval(approved: Entry, replacement: Entry, las
 
     // The orphan was approved and its launch paused. Recover the main file while it waits.
     app.restore.started = true;
-    app.restore.approved.insert(approved.target(), approved.expected_owner.clone());
+    let approval = app.resume_approval(&approved.id, &approved.account, approved.expected_owner.as_deref());
+    app.restore.approved.insert(approved.target(), super::super::RestoreApproval::for_entry(&approved, approval));
     let (finish, settling) = std::sync::mpsc::channel();
     app.restore.pause = Some(RestorePause::Records(
         Job::start(

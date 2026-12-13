@@ -225,41 +225,31 @@ impl Source {
         }
     }
 
-    pub fn resume_for_owner(
+    #[allow(clippy::too_many_arguments)] // Mirrors the core resume preparation.
+    pub fn resume_checked(
         &self,
         c: &Config,
         s: &Session,
         account: &str,
         app: App,
         run: &[Running],
-        expected_owner: Option<&str>,
+        moved: bool,
+        check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
     ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::resume_for_owner(roots, c, s, account, app, run, expected_owner),
+            Source::Real(roots) => launch::resume_checked(roots, c, s, account, app, run, moved, check_login),
             Source::Demo => demo::resume(s, account, app, run),
         }
     }
 
-    /// [`Source::resume_for_owner`] for a move between engines (`launch::resume_moved`).
-    pub fn resume_moved(
+    pub fn check_resume_owner(
         &self,
-        c: &Config,
-        s: &Session,
-        account: &str,
-        run: &[Running],
+        account: &Account,
         expected_owner: Option<&str>,
-    ) -> Result<Launch, Refusal> {
+        cached: Option<(Stamp, &AccountStatus)>,
+    ) -> Result<(), Refusal> {
         match self {
-            Source::Real(roots) => launch::resume_moved_for_owner(roots, c, s, account, run, expected_owner),
-            Source::Demo => demo::resume(s, account, App::Cli, run),
-        }
-    }
-
-    pub fn check_resume_owner(&self, c: &Config, account: &str, expected_owner: Option<&str>) -> Result<(), Refusal> {
-        match self {
-            Source::Real(roots) => {
-                launch::check_cli_login(roots, claude_switch_core::account(c, account)?, expected_owner)
-            }
+            Source::Real(roots) => launch::check_cli_login_cached(roots, account, expected_owner, cached),
             Source::Demo => Ok(()),
         }
     }

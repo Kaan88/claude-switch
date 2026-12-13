@@ -299,8 +299,8 @@ fn the_row_menu_switches_its_open_entries_to_json_mode_in_place_while_shift_is_h
     s.command(Instant::now(), work, None);
     // Main's session as Work: the same cold-cache question as "Open as…", then JSON mode.
     match &s.dialog {
-        Some(Dialog::Confirm { text, then: Pending::OpenJson { id: target, account }, .. }) => {
-            assert_eq!((target, account.as_str()), (&id, "work"));
+        Some(Dialog::Confirm { text, then: Pending::OpenJson { approval }, .. }) => {
+            assert_eq!((&approval.session, approval.account.as_str()), (&id, "work"));
             assert!(text.contains("full price"));
         }
         _ => panic!("expected the cold-cache question"),
@@ -321,7 +321,7 @@ fn shift_drops_the_highlight_from_open_in_desktop_and_open_in_json_mode_keeps_th
     let account = s.current().slug.clone();
     s.command(Instant::now(), OPEN_JSON_CLI, None);
     let opened = s.toasts.find(|t| t.contains("JSON mode")).is_some()
-        || matches!(&s.dialog, Some(Dialog::Confirm { then: Pending::OpenJson { account: a, .. }, .. }) if *a == account);
+        || matches!(&s.dialog, Some(Dialog::Confirm { then: Pending::OpenJson { approval }, .. }) if approval.account == account);
     assert!(opened, "Open in JSON mode opens as the current account");
 }
 
@@ -401,6 +401,7 @@ fn a_folder_picked_for_another_session_is_dropped() {
         app: App::Cli,
         automatic: false,
         folder: None,
+        approval: None,
     };
     assert_eq!(pending_session(&then), Some(id.as_str()), "the opening keeps its session and account");
     app.session_folder_picked(Instant::now(), "someone-else".into(), scratch.join("x"), Some(then));
@@ -525,7 +526,7 @@ fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening(
         json: false,
         folder: None,
         automatic: false,
-        fallback: None,
+        approval: None,
     };
     app.opening = Some((intent.clone(), true));
     app.refused_unverified(Refusal::Unverified("The record of running process 7 could not be read.".into()));
@@ -566,7 +567,7 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
         json: false,
         folder: Some(folder),
         automatic: false,
-        fallback: None,
+        approval: None,
     };
     app.dialog = Some(Dialog::About);
     app.open_settled(Instant::now(), intent.clone());
@@ -590,7 +591,7 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
         json: false,
         folder: None,
         automatic: false,
-        fallback: None,
+        approval: None,
     });
     assert!(app.release_held_open(Instant::now()));
     assert!(app.held_open.is_empty());

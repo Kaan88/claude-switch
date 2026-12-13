@@ -1,7 +1,6 @@
 //! Chat in a stream tab, with a `Fake` link standing in for Claude Code's process: the demo's
 //! Chat pane, its terminal empty, its program the fake.
 use super::*;
-use crate::resume_tabs::ResumeApproval;
 use crate::state::AppState;
 use crate::stream_tab::StreamTab;
 use claude_switch_stream::child::Link;
@@ -616,19 +615,25 @@ fn waiting_app_for(folder: &std::path::Path, session: &str) -> (AppState, u64, A
     let mut app = super::super::tests::demo();
     let fake = Arc::new(Fake::new());
     app.streams.fake = Some(fake.clone());
+    let approval = app.resume_approval(session, "main", None);
     let tab = app.tabs.shown_mut().unwrap();
     tab.term = crate::term::Term::empty((80, 24));
-    install_waiting_stream(tab, folder, session);
+    install_waiting_stream(tab, folder, session, approval);
     let id = tab.id;
     (app, id, fake)
 }
 
-fn install_waiting_stream(tab: &mut Tab, folder: &std::path::Path, session: &str) {
+fn install_waiting_stream(
+    tab: &mut Tab,
+    folder: &std::path::Path,
+    session: &str,
+    approval: crate::resume_tabs::ResumeApproval,
+) {
     let account = "main";
     tab.session = Some(session.into());
     tab.resume_id = Some(session.into());
     tab.account = Some(account.into());
-    tab.resume_approval = Some(ResumeApproval::new(session, account, None));
+    tab.resume_approval = Some(approval);
     let spawn = claude_switch_stream::child::Spawn::default();
     tab.stream = Some(StreamTab::waiting(spawn, folder.to_owned(), Some(session.into()), None, Some(account)));
 }
@@ -968,7 +973,8 @@ fn a_new_process_started_in_the_tab_drops_the_old_version_refusal() {
     drain(&mut app);
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.json_refusal.is_some());
     // The tab starts again (a new process, as after Send on a waiting tab).
-    install_waiting_stream(tab(&mut app), &std::env::temp_dir(), SID);
+    let approval = app.resume_approval(SID, "main", None);
+    install_waiting_stream(tab(&mut app), &std::env::temp_dir(), SID, approval);
     assert!(app.start_stream_tab(id, Instant::now()));
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));

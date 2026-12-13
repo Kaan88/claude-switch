@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use claude_switch_core::accounts::LiveUuid;
 use claude_switch_core::{App, Launch, Refusal, Running, Session, sessions::folder_key};
 use mdshared_app::job::Job;
 use serde_json::{Value, json};
@@ -83,6 +84,10 @@ struct Entry {
     /// Expected `oauthAccount.accountUuid` for tabs opened automatically as the session's owner;
     /// `None` for explicit launches and older saved-tab entries.
     expected_owner: Option<String>,
+    approval: Option<SavedApproval>,
+    /// A folder chosen for a launch that has yet to start.
+    /// `Some(true)` also remembers the replacement after a successful spawn.
+    chosen_folder: Option<bool>,
 }
 
 type RestoreTarget = (String, String);
@@ -93,21 +98,82 @@ pub struct ResumeApproval {
     pub(crate) session: String,
     pub(crate) account: String,
     pub(crate) owner: Option<String>,
-    /// The account login observed when an explicit waiting launch was prepared.
-    pub(crate) login: Option<claude_switch_core::accounts::LiveUuid>,
+    /// The transcript's indexed owner when this opening was authorized.
+    pub(crate) transcript_owner: Option<String>,
+    pub(crate) login: LiveUuid,
     /// The transcript owner for which the user explicitly accepted a fallback.
     pub(crate) fallback_for: Option<String>,
 }
 
 impl ResumeApproval {
-    pub(crate) fn new(session: &str, account: &str, owner: Option<&str>) -> Self {
-        Self {
-            session: session.into(),
-            account: account.into(),
-            owner: owner.map(str::to_owned),
-            login: None,
-            fallback_for: None,
+    fn matches(&self, session: &str, account: &str, owner: Option<&str>) -> bool {
+        self.session == session && self.account == account && self.owner.as_deref() == owner
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SavedApproval {
+    Approved(ResumeApproval),
+    Withdrawn,
+}
+
+impl SavedApproval {
+    fn of(tab: &crate::tabs::Tab, session: &str, account: &str) -> Option<Self> {
+        if tab.resume_withdrawn {
+            return Some(Self::Withdrawn);
         }
+        match &tab.resume_approval {
+            Some(a) if a.matches(session, account, tab.expected_owner.as_deref()) && a.login != LiveUuid::TooLarge => {
+                Some(Self::Approved(a.clone()))
+            }
+            Some(_) => Some(Self::Withdrawn),
+            None => tab.waiting_to_resume().then_some(Self::Withdrawn),
+        }
+    }
+
+    fn read(row: &Value, session: &str, account: &str, owner: Option<&str>) -> Option<Self> {
+        let saved = row.get("resumeApproval")?;
+        let nullable = |key| match saved.get(key)? {
+            Value::Null => Some(None),
+            Value::String(value) if !value.is_empty() => Some(Some(value.clone())),
+            _ => None,
+        };
+        let approval = || {
+            Some(ResumeApproval {
+                session: session.into(),
+                account: account.into(),
+                owner: owner.map(str::to_owned),
+                transcript_owner: nullable("transcriptOwner")?,
+                login: LiveUuid::Known(nullable("login")?),
+                fallback_for: nullable("fallbackFor")?,
+            })
+        };
+        Some(approval().map_or(Self::Withdrawn, Self::Approved))
+    }
+
+    fn json(&self) -> Value {
+        if let Self::Approved(approval) = self
+            && let LiveUuid::Known(login) = &approval.login
+        {
+            return json!({"login": login, "transcriptOwner": approval.transcript_owner, "fallbackFor": approval.fallback_for});
+        }
+        Value::String("withdrawn".into())
+    }
+}
+
+struct RestoreApproval {
+    expected_owner: Option<String>,
+    saved: Option<SavedApproval>,
+    approval: ResumeApproval,
+}
+
+impl RestoreApproval {
+    fn for_entry(entry: &Entry, approval: ResumeApproval) -> Self {
+        Self { expected_owner: entry.expected_owner.clone(), saved: entry.approval.clone(), approval }
+    }
+
+    fn matches(&self, entry: &Entry) -> bool {
+        self.expected_owner == entry.expected_owner && self.saved == entry.approval
     }
 }
 
@@ -209,8 +275,10 @@ pub struct Restore {
     pending: VecDeque<Entry>,
     waiting: Option<Entry>,
     pause: Option<RestorePause>,
-    /// The expected owner approved for each session and account during this batch.
-    approved: HashMap<RestoreTarget, Option<String>>,
+    /// The exact login and owner offered in the outstanding restore question.
+    offered_approval: Option<ResumeApproval>,
+    /// The binding selected for each saved session/account while its opening can pause.
+    approved: HashMap<RestoreTarget, RestoreApproval>,
     /// A running-record check already got its off-thread settling pass for this target.
     settled: HashSet<RestoreTarget>,
     /// Rows that could not be reopened and held a draft (`keep_draft`): saved beside the open
@@ -246,6 +314,8 @@ impl Entry {
         self.rename = None;
         self.unverified = false;
         self.expected_owner = None;
+        self.approval = None;
+        self.chosen_folder = None;
     }
 
     fn answer_key(&self) -> String {
@@ -272,6 +342,8 @@ impl Entry {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         }
     }
 }
@@ -336,6 +408,13 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     unverified: row["unverified"].as_bool() == Some(true),
                     engine: row.get("engine").and_then(crate::stream_tab::SavedEngine::read),
                     expected_owner: row["expectedOwner"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                    approval: SavedApproval::read(
+                        &row,
+                        id,
+                        account,
+                        row["expectedOwner"].as_str().filter(|s| !s.is_empty()),
+                    ),
+                    chosen_folder: row["chosenFolder"].as_bool(),
                 },
             )
         })
@@ -381,6 +460,14 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 {
                     v["expectedOwner"] = json!(owner);
                 }
+                if !row.opencode && !row.id.is_empty() {
+                    if let Some(approval) = row.approval {
+                        v["resumeApproval"] = approval.json();
+                    }
+                    if let Some(remember) = row.chosen_folder {
+                        v["chosenFolder"] = json!(remember);
+                    }
+                }
                 Some(v)
             })
             .collect(),
@@ -420,6 +507,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
         let account = t.account.clone()?;
         let cwd = t.cwd.clone()?;
         let rename = rename_of(t, &id);
+        let approval = SavedApproval::of(t, &id, &account);
         Some(Entry {
             id,
             account,
@@ -434,6 +522,8 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             unverified: false,
             engine: crate::stream_tab::SavedEngine::of(t),
             expected_owner: t.expected_owner.clone(),
+            approval,
+            chosen_folder: t.open_folders.as_ref().map(crate::actions::OpenFolders::remembers_choice),
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -447,9 +537,11 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
         }
         let id = t.session.as_ref().or(t.last_verified.as_ref()).filter(|id| valid_id(id))?.clone();
         let draft = draft_of_tab(t)?;
+        let account = t.account.clone()?;
+        let approval = SavedApproval::of(t, &id, &account);
         Some(Entry {
             id,
-            account: t.account.clone()?,
+            account,
             chat: t.pane.as_ref().map(|p| p.chat.enabled),
             panes: crate::panes::saved::save(&t.panes),
             draft: Some(draft),
@@ -457,6 +549,8 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             unverified: true,
             engine: crate::stream_tab::SavedEngine::of(t),
             expected_owner: t.expected_owner.clone(),
+            approval,
+            chosen_folder: t.open_folders.as_ref().map(crate::actions::OpenFolders::remembers_choice),
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -628,11 +722,25 @@ impl AppState {
         app: App,
         expected_owner: Option<&str>,
     ) -> Result<Launch, Refusal> {
+        self.prepare_resume_mode(session, account, app, expected_owner, false)
+    }
+
+    pub(crate) fn prepare_resume_mode(
+        &mut self,
+        session: &Session,
+        account: &str,
+        app: App,
+        expected_owner: Option<&str>,
+        moved: bool,
+    ) -> Result<Launch, Refusal> {
         // A first look, without waiting: the deciding check is the reservation's, under its lock.
         self.running = self.source.running_now(&self.config);
         self.index_running();
         self.rebuild_view();
-        self.source.resume_for_owner(&self.config, session, account, app, &self.running, expected_owner)
+        self.source.resume_checked(&self.config, session, account, app, &self.running, moved, |account| {
+            let cached = self.status_stamps.get(&account.slug).copied().zip(self.statuses.get(&account.slug));
+            self.source.check_resume_owner(account, expected_owner, cached)
+        })
     }
 
     /// Starts `launch`. Terminal and external launches reserve first, while JSON resumes reserve
@@ -648,6 +756,7 @@ impl AppState {
         if in_tab && let Some(opened) = self.try_open_stream_tab(launch, session, account, approval.as_ref()) {
             return Ok((opened.map(Some), Ok(())));
         }
+        let fork = launch.args.iter().any(|arg| arg == "--fork-session");
         let reservation = approval
             .as_ref()
             .map(|approved| {
@@ -656,22 +765,16 @@ impl AppState {
                     &approved.account,
                     approved.owner.as_deref(),
                     Some(approved),
-                    true,
+                    !fork,
                 )
             })
             .transpose()?
             .flatten();
         let started = if in_tab && !self.source.is_demo() {
-            self.open_terminal_tab(launch, session, account).map(Some)
+            self.open_terminal_tab(launch, session.filter(|_| !fork), account, approval.clone()).map(Some)
         } else {
             self.source.run(launch).map(|()| None)
         };
-        if let (Ok(Some(id)), Some(approved)) = (&started, approval)
-            && let Some(tab) = self.tabs.get_mut(*id)
-        {
-            tab.expected_owner.clone_from(&approved.owner);
-            tab.resume_approval = Some(approved);
-        }
         if !in_tab && !self.source.is_demo() && started.is_ok() {
             self.restore.external_owners.launched(launch, account, Instant::now());
         }
@@ -695,7 +798,8 @@ impl AppState {
                 "The waiting tab no longer matches its launch. Open the session again to confirm.".into(),
             ));
         };
-        self.reserve_resume(session, account, tab.expected_owner.as_deref(), tab.resume_approval.as_ref(), resume)
+        let approval = tab.resume_approval.as_ref().filter(|_| !tab.resume_withdrawn);
+        self.reserve_resume(session, account, tab.expected_owner.as_deref(), approval, resume)
     }
 
     fn reserve_resume(
@@ -708,41 +812,57 @@ impl AppState {
     ) -> Result<Option<claude_switch_core::launch::Reservation>, Refusal> {
         let changed =
             || Refusal::Invalid("The approved session or account changed. Open the session again to confirm.".into());
-        let approved = approval
-            .filter(|a| a.session == session && a.account == account && a.owner.as_deref() == owner)
-            .ok_or_else(changed)?;
-        if let Some(fallback_for) = approved.fallback_for.as_deref()
-            && (self.by_id.get(session).and_then(|&i| self.sessions[i].owner_uuid.as_deref()) != Some(fallback_for)
-                || self.resume_login_uuid(account)?
-                    != claude_switch_core::accounts::LiveUuid::Known(approved.owner.clone()))
-        {
-            return Err(changed());
-        }
-        if owner.is_some() || approved.fallback_for.is_some() {
-            self.source.check_resume_owner(&self.config, account, owner)?;
-        }
-        if let Some(login) = approved.login.as_ref()
-            && (login == &claude_switch_core::accounts::LiveUuid::TooLarge
-                || &self.resume_login_uuid(account)? != login)
-        {
-            return Err(Refusal::Invalid(
-                "The account is no longer signed in with the approved login. Open the session again to confirm.".into(),
-            ));
-        }
+        let approved = approval.filter(|a| a.matches(session, account, owner)).ok_or_else(changed)?;
+        self.check_resume_approval(approved)?;
         if resume { self.source.reserve_now(&self.config, session, account) } else { Ok(None) }
+    }
+
+    pub(crate) fn check_resume_approval(&self, approved: &ResumeApproval) -> Result<(), Refusal> {
+        let owner = self.indexed_owner(&approved.session);
+        if approved.transcript_owner.as_deref() != owner
+            || approved.fallback_for.as_deref().is_some_and(|fallback| Some(fallback) != owner)
+        {
+            return Err(Refusal::Invalid("The session's owner changed. Open the session again to confirm.".into()));
+        }
+        let live = self.resume_login_uuid(&approved.account)?;
+        if live == LiveUuid::TooLarge
+            || live != approved.login
+            || approved
+                .owner
+                .as_ref()
+                .is_some_and(|owner| !matches!(&live, LiveUuid::Known(Some(uuid)) if uuid == owner))
+        {
+            return Err(Refusal::Invalid(format!(
+                "{} is no longer signed in with the approved login. Open the session again to confirm.",
+                self.account_name(&approved.account)
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn indexed_owner(&self, session: &str) -> Option<&str> {
+        self.by_id.get(session).and_then(|&i| self.sessions.get(i)).and_then(|s| s.owner_uuid.as_deref())
+    }
+
+    pub(crate) fn resume_approval(&self, session: &str, account: &str, owner: Option<&str>) -> ResumeApproval {
+        ResumeApproval {
+            session: session.into(),
+            account: account.into(),
+            owner: owner.map(str::to_owned),
+            transcript_owner: self.indexed_owner(session).map(str::to_owned),
+            login: self.resume_login_uuid(account).unwrap_or(LiveUuid::TooLarge),
+            fallback_for: None,
+        }
     }
 
     pub(crate) fn resume_login_uuid(&self, slug: &str) -> Result<claude_switch_core::accounts::LiveUuid, Refusal> {
         let account = claude_switch_core::account(&self.config, slug)?;
-        let stamp = self.status_stamps.get(slug).copied();
-        let cached = self.statuses.get(slug).and_then(|status| status.account_uuid.as_deref());
-        Ok(self.source.live_account_uuid(account, stamp, cached))
-    }
-
-    pub(crate) fn bind_resume_login(&self, approval: &mut ResumeApproval) {
-        if approval.owner.is_none() && approval.fallback_for.is_none() && approval.login.is_none() {
-            approval.login = self.resume_login_uuid(&approval.account).ok();
-        }
+        let cached = self.status_stamps.get(slug).copied().zip(self.statuses.get(slug));
+        Ok(self.source.live_account_uuid(
+            account,
+            cached.map(|(stamp, _)| stamp),
+            cached.and_then(|(_, s)| s.account_uuid.as_deref()),
+        ))
     }
 
     /// Which session each terminal tab's Claude Code runs, from the running records
@@ -914,6 +1034,8 @@ impl AppState {
                     unverified: false,
                     engine: None,
                     expected_owner: None,
+                    approval: None,
+                    chosen_folder: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -1104,6 +1226,7 @@ impl AppState {
         }
         self.restore.pending.clear();
         self.restore.waiting = None;
+        self.restore.offered_approval = None;
         self.restore.pause = None;
         self.restore.approved.clear();
         self.restore.settled.clear();
@@ -1195,28 +1318,31 @@ impl AppState {
             }
             match self.check_restore(&entry) {
                 Ok(session) => {
-                    let approved_owner = self.restore.approved.get(&entry.target());
-                    if approved_owner != Some(&entry.expected_owner)
-                        && let Some((title, text)) =
-                            self.resume_warning(&session, &entry.account, App::Cli).or_else(|| {
-                                approved_owner.map(|_| {
-                                    (
-                                        format!("Open as {}?", self.account_name(&entry.account)),
-                                        "The saved owner changed since you approved this session.".into(),
-                                    )
-                                })
+                    let previous = self.restore.approved.get(&entry.target());
+                    if !previous.is_some_and(|approval| approval.matches(&entry)) {
+                        let (approval, changed) = self.restore_binding(&entry);
+                        let warning = self.resume_warning(&session, &entry.account, App::Cli).or_else(|| {
+                            (changed || previous.is_some()).then(|| {
+                                (
+                                    format!("Open as {}?", self.account_name(&entry.account)),
+                                    "Confirm the currently signed-in login for this saved session.".into(),
+                                )
                             })
-                    {
-                        if let Some(r) =
-                            self.source.running_now(&self.config).into_iter().find(|r| r.session_id == entry.id)
-                        {
-                            self.restore_failed(&entry, &self.already_open_text(&r));
-                            continue;
+                        });
+                        if let Some((title, text)) = warning {
+                            if let Some(r) =
+                                self.source.running_now(&self.config).into_iter().find(|r| r.session_id == entry.id)
+                            {
+                                self.restore_failed(&entry, &self.already_open_text(&r));
+                                continue;
+                            }
+                            self.restore.waiting = Some(entry);
+                            self.restore.offered_approval = Some(approval);
+                            self.dialog =
+                                Some(Dialog::Confirm { title, text, ok: "Continue".into(), then: Pending::RestoreTab });
+                            return;
                         }
-                        self.restore.waiting = Some(entry);
-                        self.dialog =
-                            Some(Dialog::Confirm { title, text, ok: "Continue".into(), then: Pending::RestoreTab });
-                        return;
+                        self.restore.approved.insert(entry.target(), RestoreApproval::for_entry(&entry, approval));
                     }
                     if let Some(pause) = self.try_restore(&entry, &session) {
                         self.pause_restore(entry, pause);
@@ -1262,11 +1388,12 @@ impl AppState {
     }
 
     pub fn confirm_restore_tab(&mut self, now: Instant, proceed: bool) {
+        let offered = self.restore.offered_approval.take();
         if let Some(entry) = self.restore.waiting.take() {
-            if proceed {
+            if let Some(approval) = offered.filter(|_| proceed) {
                 match self.check_restore(&entry) {
                     Ok(session) => {
-                        self.restore.approved.insert(entry.target(), entry.expected_owner.clone());
+                        self.restore.approved.insert(entry.target(), RestoreApproval::for_entry(&entry, approval));
                         if let Some(pause) = self.try_restore(&entry, &session) {
                             self.pause_restore(entry, pause);
                             return;
@@ -1282,6 +1409,7 @@ impl AppState {
     }
 
     pub fn restore_prompt_after_cancelled_quit(&mut self, now: Instant) {
+        self.restore.offered_approval = None;
         if let Some(entry) = self.restore.waiting.take() {
             self.restore.pending.push_front(entry);
             self.next_restore_tab(now);
@@ -1298,31 +1426,60 @@ impl AppState {
         if self.tab_of_session(&entry.id).is_some() {
             return Err(ALREADY_OPEN.into());
         }
-        // The saved folder is descriptive. Resume uses the indexed folder and its usual fallback.
         Ok(session.clone())
     }
 
+    fn restore_binding(&self, item: &Entry) -> (ResumeApproval, bool) {
+        if let Some(SavedApproval::Approved(approval)) = &item.approval
+            && approval.matches(&item.id, &item.account, item.expected_owner.as_deref())
+            && self.check_resume_approval(approval).is_ok()
+        {
+            return (approval.clone(), false);
+        }
+        let expected = if item.approval.is_none() { item.expected_owner.as_deref() } else { None };
+        let approval = self.resume_approval(&item.id, &item.account, expected);
+        // Older rows lack an approval. A known owner and a different login need an explicit choice.
+        let fallback = expected.is_none()
+            && approval.transcript_owner.is_some()
+            && approval.login != LiveUuid::Known(approval.transcript_owner.clone());
+        (approval, item.approval.is_some() || fallback)
+    }
+
     fn try_restore(&mut self, item: &Entry, session: &Session) -> Option<RestorePause> {
+        let approval = if let Some(previous) = self.restore.approved.get(&item.target()).filter(|a| a.matches(item)) {
+            previous.approval.clone()
+        } else {
+            let (approval, needs_confirmation) = self.restore_binding(item);
+            if needs_confirmation {
+                self.restore_failed(item, "The saved session needs account confirmation.");
+                return None;
+            }
+            approval
+        };
+        let mut session = session.clone();
+        if item.chosen_folder.is_some() {
+            if !item.cwd.is_dir() {
+                self.restore_failed(item, "The chosen folder is unavailable. Choose a folder before opening again.");
+                return None;
+            }
+            session.cwd.clone_from(&item.cwd);
+        } else if !self.source.is_demo() && !session.cwd.is_dir() && item.cwd.is_dir() {
+            // An older snapshot could save the pending folder before it had a choice marker.
+            session.cwd.clone_from(&item.cwd);
+        }
         // A JSON-mode tab follows its saved engine and starts when first shown (`stream_tab`).
         self.streams.restoring = Some(crate::stream_tab::Restoring { chat: item.chat, engine: item.engine });
-        // A paused restore retries here with the saved owner, so the login is read again before launch.
         let result = self
-            .prepare_resume_for_owner(session, &item.account, App::Cli, item.expected_owner.as_deref())
-            .and_then(|launch| {
-                self.start_launch(
-                    &launch,
-                    Some(ResumeApproval::new(&item.id, &item.account, item.expected_owner.as_deref())),
-                    Some(&item.account),
-                    true,
-                )
-            });
+            .check_resume_approval(&approval)
+            .and_then(|()| self.prepare_resume_for_owner(&session, &item.account, App::Cli, approval.owner.as_deref()))
+            .and_then(|launch| self.start_launch(&launch, Some(approval), Some(&item.account), true));
         self.streams.restoring = None;
         let id = match result {
             Ok((Ok(id), history)) => {
                 if let Err(error) = history {
                     self.error("Could not finish the launch record", error.to_string());
                 }
-                id.or_else(|| self.source.is_demo().then(|| self.fake_restored_tab(item, session)))
+                id.or_else(|| self.source.is_demo().then(|| self.fake_restored_tab(item, &session)))
             }
             Ok((Err(e), _)) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
@@ -1348,6 +1505,16 @@ impl AppState {
             pane.restore_chat_layout(chat);
         }
         if let Some(id) = id {
+            if let Some(remember) = item.chosen_folder
+                && let Some(tab) = self.tabs.get_mut(id)
+            {
+                let folders = crate::actions::OpenFolders::restored(&item.id, &item.cwd, remember);
+                if tab.waiting_to_resume() {
+                    tab.open_folders = Some(folders);
+                } else {
+                    self.finish_open_folders(&item.account, folders);
+                }
+            }
             self.restore_tab_extras(id, item);
         }
         if let (Some(id), Some(panes)) = (id, &item.panes) {
@@ -1374,7 +1541,6 @@ impl AppState {
     /// was still to send, which waits for an idle prompt as before.
     fn restore_tab_extras(&mut self, id: u64, item: &Entry) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
-        tab.expected_owner = item.expected_owner.clone();
         if let Some((name, after_handover)) = &item.rename
             && tab.cli_rename.is_none()
         {
@@ -1659,6 +1825,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -1704,6 +1872,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -1761,6 +1931,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -1796,6 +1968,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -1829,6 +2003,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -1976,6 +2152,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -2029,6 +2207,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -2148,6 +2328,8 @@ mod tests {
             unverified: false,
             engine: None,
             expected_owner: None,
+            approval: None,
+            chosen_folder: None,
         }
     }
 

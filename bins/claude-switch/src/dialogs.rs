@@ -73,6 +73,7 @@ pub enum Pending {
         /// Replacement folder chosen when the session's folder was gone (`Some(Some(path))` =
         /// picked folder, `Some(None)` = home folder), discarded if this confirmation is cancelled.
         folder: Option<Option<std::path::PathBuf>>,
+        approval: Option<crate::resume_tabs::ResumeApproval>,
     },
     OpenFallback {
         id: String,
@@ -88,8 +89,7 @@ pub enum Pending {
     },
     /// Open a session in JSON mode for this opening, as an account (`AppState::open_json`).
     OpenJson {
-        id: String,
-        account: String,
+        approval: crate::resume_tabs::ResumeApproval,
     },
     /// Open a copy (a fork) of a session as an account.
     Copy {
@@ -821,14 +821,12 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
-            (OK, Pending::Open { id, account, app, automatic, folder }) => {
-                st.resume_deferred_open(now, &id, &account, app, automatic, folder)
-            }
+            (OK, then @ Pending::Open { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {
                 st.open_fallback(now, &id, &account, app, folder, (owner, login))
             }
             (OK, Pending::ApproveWaitingResume { tab, approval }) => st.approve_waiting_resume(now, tab, approval),
-            (OK, Pending::OpenJson { id, account }) => st.open_json_now(now, &id, &account),
+            (OK, then @ Pending::OpenJson { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::Copy { id, account, delete, automatic, folder }) => {
                 st.resume_deferred_copy(now, &id, &account, delete, automatic, folder)
             }

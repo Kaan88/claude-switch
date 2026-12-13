@@ -169,7 +169,7 @@ pub fn resume(
     app: App,
     running: &[Running],
 ) -> Result<Launch, Refusal> {
-    resume_checked(roots, config, session, account, app, running, false, None)
+    resume_for_owner(roots, config, session, account, app, running, None)
 }
 
 /// Like [`resume`], refusing when `expected_owner` is `Some(uuid)` (an automatic launch as the
@@ -183,7 +183,9 @@ pub fn resume_for_owner(
     running: &[Running],
     expected_owner: Option<&str>,
 ) -> Result<Launch, Refusal> {
-    resume_checked(roots, config, session, account, app, running, false, expected_owner)
+    resume_checked(roots, config, session, account, app, running, false, |account| {
+        check_cli_login(roots, account, expected_owner)
+    })
 }
 
 /// [`resume`] for a tab moving its session between the terminal and JSON mode
@@ -209,11 +211,14 @@ pub fn resume_moved_for_owner(
     running: &[Running],
     expected_owner: Option<&str>,
 ) -> Result<Launch, Refusal> {
-    resume_checked(roots, config, session, account, App::Cli, running, true, expected_owner)
+    resume_checked(roots, config, session, account, App::Cli, running, true, |account| {
+        check_cli_login(roots, account, expected_owner)
+    })
 }
 
+/// Prepares a resume using the caller's live CLI login check, which can use its background scan cache.
 #[allow(clippy::too_many_arguments)]
-fn resume_checked(
+pub fn resume_checked(
     roots: &Roots,
     config: &Config,
     session: &Session,
@@ -221,7 +226,7 @@ fn resume_checked(
     app: App,
     running: &[Running],
     ended_by_caller: bool,
-    expected_owner: Option<&str>,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
 ) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     if let Some(r) = crate::running::find(running, &session.id) {
@@ -235,7 +240,7 @@ fn resume_checked(
     // sign-in in that window counts, which Switch cannot see.
     let uses_cli = app == App::Cli || account.primary;
     if uses_cli {
-        check_cli_login(roots, account, expected_owner)?;
+        check_login(account)?;
     }
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
     sync_settings(roots, config, account);
@@ -282,12 +287,29 @@ fn desktop_resume(account: &Account, id: &str, folder: &str) -> Result<Launch, R
 
 /// Checks the current CLI login and, when specified, that it matches the expected owner UUID.
 pub fn check_cli_login(roots: &Roots, account: &Account, expected_owner: Option<&str>) -> Result<(), Refusal> {
-    let status = crate::accounts::status(roots, account);
-    if !status.cli_logged_in {
+    check_cli_login_cached(roots, account, expected_owner, None)
+}
+
+/// Checks a CLI login with a matching background status, or a bounded fresh read.
+pub fn check_cli_login_cached(
+    roots: &Roots,
+    account: &Account,
+    expected_owner: Option<&str>,
+    cached: Option<(crate::sessions::Stamp, &crate::AccountStatus)>,
+) -> Result<(), Refusal> {
+    use crate::accounts::LiveUuid;
+    let (logged_in, live) = crate::accounts::live_login(roots, account, cached);
+    if live == LiveUuid::TooLarge {
+        return Err(Refusal::Invalid(format!(
+            "Could not verify the login for {}. Refresh and try again.",
+            account.name
+        )));
+    }
+    if !logged_in {
         return Err(Refusal::NotLoggedIn(account.name.clone(), account.slug.clone()));
     }
     if let Some(expected) = expected_owner
-        && status.account_uuid.as_deref() != Some(expected)
+        && !matches!(live, LiveUuid::Known(Some(ref uuid)) if uuid == expected)
     {
         return Err(Refusal::Invalid(format!(
             "\"{}\" is no longer signed in as the account that owns this session. Refresh and try again.",

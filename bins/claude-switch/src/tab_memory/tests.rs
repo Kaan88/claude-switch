@@ -4,6 +4,83 @@ use super::*;
 
 const MINUTE: Duration = Duration::from_secs(60);
 
+#[cfg(windows)]
+#[test]
+fn opening_as_work_in_terminal_binds_its_login_for_both_wake_engines() {
+    use claude_switch_core::{App, accounts::LiveUuid, config::ChatEngine};
+
+    for json in [false, true] {
+        const ID: &str = "11111111-0000-0000-0000-000000000000";
+        let scratch = crate::testing::Scratch::created("wake-explicit-work-login");
+        let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+        app.config.embedded_terminal = true;
+        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+        app.open_now(Instant::now(), ID, "work", App::Cli, false, false);
+        let id = app.tabs.active.unwrap();
+        let tab = app.tabs.get_mut(id).unwrap();
+        assert!(tab.term.pty.is_some() && tab.stream.is_none() && tab.expected_owner.is_none());
+        assert_eq!(tab.resume_approval.as_ref().unwrap().login, LiveUuid::Known(Some("u-work".into())));
+        tab.term = crate::term::Term::empty((80, 24));
+        tab.memory.put_asleep_for_move(ID.into(), "work".into(), None);
+        tab.pane.as_mut().unwrap().restore_chat_layout(json);
+        if json {
+            app.config.chat.engine = Some(ChatEngine::Json);
+            app.config.chat.trust(&app.sessions[app.by_id[ID]].cwd);
+            app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        } else {
+            crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+        }
+        std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+        assert!(!app.wake_tab(id, Instant::now()));
+        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+        assert!(app.tabs.get(id).unwrap().term.pty.is_none());
+        assert!(app.streams.spawned.is_none());
+        assert!(app.info.as_ref().unwrap().message().contains("approved login"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_brand_new_waiting_json_tab_moves_to_terminal_without_resuming() {
+    use claude_switch_core::{App, config::ChatEngine};
+
+    const OTHER: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-new-json-terminal-first-start");
+    let (mut app, _) = crate::testing::owner_session(&scratch, OTHER);
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(ChatEngine::Json);
+    let cwd = app.sessions[app.by_id[OTHER]].cwd.clone();
+    let mut launch = app.source.new_session(&app.config, "work", App::Cli, &cwd).unwrap();
+    launch.args.extend(["--model".into(), "sonnet".into()]);
+    let id = app.open_tab(&launch, None, Some("work")).unwrap();
+    let tab = app.tabs.get_mut(id).unwrap();
+    let session = tab.session.clone().unwrap();
+    assert!(tab.waiting_to_resume() && !app.by_id.contains_key(&session));
+    let draft = crate::view::chat::Draft { text: "First message".into(), ..Default::default() };
+    tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone());
+    tab.pane.as_mut().unwrap().chat.add_test_picture();
+
+    let now = Instant::now();
+    crate::dialogs::click(&mut app, now, crate::dialogs::CANCEL, 0.0);
+    assert!(app.move_for_layout(id, false, now));
+    assert_eq!(app.tabs.get(id).unwrap().memory.asleep().unwrap().fresh_launch.as_deref(), Some(&launch));
+    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(id, now));
+    let tab = app.tabs.get(id).unwrap();
+    assert!(tab.term.pty.is_some() && tab.memory.asleep().is_none());
+    assert_eq!(tab.session.as_deref(), Some(session.as_str()));
+    let pane = tab.pane.as_ref().unwrap();
+    assert!(
+        matches!(&pane.transcript_source, crate::view::model::Source::Predicted(path) if path.ends_with(format!("{session}.jsonl")))
+    );
+    assert_eq!(pane.chat.draft(), Some(draft));
+    assert!(pane.chat.holds_pictures());
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|setting| setting.take()), Some(cwd));
+    assert!(!claude_switch_core::launch::history_file(app.source.roots().unwrap()).exists());
+}
+
 #[test]
 fn waking_an_owner_selected_tab_refuses_a_changed_login() {
     use crate::stream_tab::{Restoring, SavedEngine};
@@ -19,10 +96,11 @@ fn waking_an_owner_selected_tab_refuses_a_changed_login() {
     let launch = app.prepare_resume_for_owner(&session, "work", App::Cli, Some("u-work")).unwrap();
     app.streams.restoring = Some(Restoring { chat: Some(true), engine: Some(SavedEngine::Json) });
     let id = app.open_tab(&launch, Some(ID), Some("work")).unwrap();
+    let approved = app.resume_approval(ID, "work", Some("u-work"));
     let tab = app.tabs.get_mut(id).unwrap();
     tab.expected_owner = Some("u-work".into());
-    tab.resume_approval = Some(crate::resume_tabs::ResumeApproval::new(ID, "work", Some("u-work")));
-    tab.memory.put_asleep_for_move(ID.into(), "work".into());
+    tab.resume_approval = Some(approved);
+    tab.memory.put_asleep_for_move(ID.into(), "work".into(), None);
 
     std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
     for moving in [false, true] {
@@ -57,7 +135,7 @@ fn moving_to_json_retries_automatically_after_the_reservation_cooldown() {
     let id = app.open_tab(&resume, Some(ID), Some("work")).unwrap();
     let tab = app.tabs.get_mut(id).unwrap();
     tab.stream = None;
-    tab.memory.put_asleep_for_move(ID.into(), "work".into());
+    tab.memory.put_asleep_for_move(ID.into(), "work".into(), None);
     let draft = crate::view::chat::Draft { text: "Keep this through the retry".into(), ..Default::default() };
     tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone());
     let roots = app.source.roots().unwrap();
