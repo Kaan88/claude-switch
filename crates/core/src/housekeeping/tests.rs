@@ -194,8 +194,6 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     paths.sort();
     let mut want: Vec<PathBuf> = [
         named.join("tiles"),
-        named.join("empty"),
-        named.join("other"),
         named.join("notes").join("target"),
         single.clone(),
         project.join("target"),
@@ -207,19 +205,9 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     .collect();
     want.sort();
     assert_eq!(paths, want);
-    assert!(found.builds.iter().filter(|b| b.error.is_none()).all(|b| b.size >= 5000));
-    let ours = found.builds.iter().find(|b| key(&b.path) == key(&project.join("target"))).unwrap();
-    assert!(ours.busy, "a session works in its project");
-    assert!(remove_build(ours, || Ok(vec![project.join("src")]), &mut 0).is_err());
-    assert!(project.join("target").is_dir());
+    assert!(found.builds.iter().all(|b| b.size >= 5000));
     assert_eq!(found.drives.len(), 1, "one drive here: {:?}", found.drives);
     assert!(found.drives[0].total >= found.drives[0].free && found.drives[0].total > 0);
-    let tiles = found.builds.iter().find(|b| key(&b.path) == key(&named.join("tiles"))).unwrap();
-    let mut removed = 0;
-    remove_build(tiles, || Ok(Vec::new()), &mut removed).unwrap();
-    assert_eq!(removed, tiles.size);
-    assert!(!named.join("tiles").exists() && named.join("empty").is_dir(), "only the output goes");
-    assert!(remove_build(tiles, || Ok(Vec::new()), &mut 0).is_err(), "it is no longer cargo's");
 }
 
 #[test]
@@ -416,55 +404,6 @@ fn make_dir_link(link: &Path, target: &Path) {
     {
         std::os::unix::fs::symlink(target, link).expect("symlink");
     }
-}
-
-#[test]
-fn build_output_refuses_links_and_walker_never_follows_them() {
-    let t = TempDir::new("hk-links");
-    let base = canonical(&t.0).unwrap();
-    let outside = base.join("outside-precious");
-    put(&outside.join("keep.txt"), "precious");
-
-    // 1. A build path that goes through a link is refused.
-    let real_parent = base.join("real-parent");
-    cargo_output(&real_parent.join("target"));
-    let link_parent = base.join("link-parent");
-    make_dir_link(&link_parent, &real_parent);
-    assert!(target::inspect(&link_parent.join("target")).is_err());
-    let through_parent = link_parent.join("..").join("real-parent").join("target");
-    assert!(target::inspect(&normalize_lexical(&through_parent)).is_err());
-    assert!(real_parent.join("target").join("CACHEDIR.TAG").is_file());
-
-    // 2. A real build folder containing a link to `outside`: removes the link, never `outside`.
-    let real_build = base.join("real-target");
-    cargo_output(&real_build);
-    make_dir_link(&real_build.join("escape"), &outside);
-    let (id, size) = target::inspect(&real_build).unwrap();
-    let mut removed = 0;
-    target::remove(&real_build, &id, &mut removed).unwrap();
-    assert_eq!(removed, size);
-    assert!(!real_build.exists());
-    assert!(outside.join("keep.txt").is_file(), "link target must never be deleted");
-}
-
-#[test]
-fn build_refuses_a_replaced_directory_and_removes_the_whole_verified_target() {
-    let t = TempDir::new("hk-identity");
-    let root = canonical(&t.0).unwrap();
-    let dir = root.join("target");
-    cargo_output(&dir);
-    let (id, _) = target::inspect(&dir).unwrap();
-    std::fs::rename(&dir, root.join("old")).unwrap();
-    cargo_output(&dir);
-    put(&dir.join("custom-profile").join("cache"), "output");
-    assert!(target::remove(&dir, &id, &mut 0).is_err());
-    assert!(dir.join("custom-profile/cache").is_file());
-    let (id, size) = target::inspect(&dir).unwrap();
-    let mut removed = 0;
-    target::remove(&dir, &id, &mut removed).unwrap();
-    assert_eq!(removed, size);
-    assert!(!dir.exists());
-    assert!(root.join("old/debug/app").is_file());
 }
 
 #[test]

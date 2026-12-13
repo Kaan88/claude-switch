@@ -4074,8 +4074,9 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 ## Housekeeping
 
 **Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
-what is left behind, with sizes, and removes selected Cargo targets, handover notes and marks. It only reads until the list has been
-shown, ticked and confirmed (`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
+what is left behind, with sizes. Worktrees and Cargo build output are list-only. The page removes
+only opened handover notes whose transcripts are verified gone and exact verified marks entries
+after confirmation (`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
 Looking and removing run off the window's thread; the page says "Looking…" and "Removing…" meanwhile.
 If it is closed while a removal runs, a notice says afterwards how it went. `--demo` lists made-up rows
 and removes nothing.
@@ -4117,31 +4118,24 @@ What it lists, in sections:
   named folder, each folder directly in it, and each one's `target`. Also the session folders',
   repositories' and worktrees' own `target`, the `build.target-dir` of their `.cargo/config.toml`
   and of `~/.cargo/config.toml`, and `CARGO_TARGET_DIR`. The section's heading gives each drive's
-  free space and size. Nothing is hard-coded: with no Build folders named, the projects' own output
-  is still found.
+  free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
+  to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
+  folder and its contents.
 
-Each removable row has a tick; the footer's **Remove…** (with nothing ticked, greyed) shows a
-confirmation that shows the exact path of each ticked folder and what happens to it. Each scan carries a generation
-number so reopening the page during a scan drops stale results. There **Back** is the default
-(Enter), and **Remove** acts off the window's thread. It checks running sessions and requests
-the current tab folders before each folder removal. For notes and marks it checks transcripts and
-running session IDs again. A failed check keeps the item:
+Only handover notes and marks have checkboxes. **Remove…** shows the selection before
+**Remove** runs off the window's thread. **Back** is the default on Enter. Each scan carries a
+generation number so reopening the page drops stale results. A failed check keeps the item:
 
-- build output: the whole verified Cargo target is deleted for good, as with cargo clean.
-  The root must contain Cargo's CACHEDIR.TAG. A candidate that fails verification is list-only.
-  The removal worker compares the root with the directory identity recorded at scan time
-  (Windows volume serial and file index, Unix device and inode), refuses links and junctions
-  in the approved path, and uses a no-follow walker that rechecks directory identities.
-  On Linux and macOS a mount at or below the target keeps the folder.
 - handover notes: each is checked again under the handover folder's lock. A marker is considered
-  absent only when the filesystem returns NotFound without following links.
+  absent only when the filesystem returns NotFound without following links. An unopened marker
+  or a changed note keeps it.
 - marks: checked and saved through save_queue, using the marks writer's lock and merge. Only
   the exact verified key can be removed. Entries changed since the scan are kept.
 
 Before removal the worker reloads the saved account list, includes retained account folders and
-checks linked project folders. An incomplete transcript scan keeps the entire selection. Notes and
-marks check again when each is processed.
-The results report bytes permanently removed. Housekeeping has no Trash operation.
+checks linked project folders. An incomplete transcript scan, including a dangling retained-accounts
+root, keeps the entire selection. Notes and marks check again when each is processed.
+The results count bytes only for handover note files actually deleted.
 **Look again** reads everything afresh.
 
 ## Background notices and notification area

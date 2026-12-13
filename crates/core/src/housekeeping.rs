@@ -3,8 +3,7 @@
 //! [`scan`] only reads: the git worktrees of the session folders' repositories, folders that once
 //! were worktrees and are no longer registered, cargo build output (in the folders the owner named,
 //! the session folders' `target` folders and the `target-dir` cargo is told to use) with the free
-//! space of each drive, and the kept handover notes whose sessions are gone. Nothing is removed
-//! here except by `remove_build`. Worktree rows are informational.
+//! space of each drive, and the kept handover notes whose sessions are gone. Worktrees and build output are list-only.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -15,7 +14,6 @@ use crate::delete::{is_link, size_of};
 use crate::{Config, Roots};
 
 mod disk;
-mod target;
 pub use disk::{Drive, drive_of, space};
 
 /// Where to look.
@@ -23,7 +21,7 @@ pub use disk::{Drive, drive_of, space};
 pub struct Places {
     /// The session folders (each session's `cwd`), repeats allowed.
     pub folders: Vec<PathBuf>,
-    /// Folders a running session or an open tab works in: nothing that holds one is removed.
+    /// Folders a running session or an open tab works in.
     pub busy: Vec<PathBuf>,
     /// The folders the owner named for build output (Settings › Sessions): each one, and each
     /// folder directly in it, that holds cargo's output.
@@ -114,15 +112,9 @@ pub struct Loose {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
     pub path: PathBuf,
-    /// Projects whose output can be written here.
-    pub projects: Vec<PathBuf>,
     pub size: u64,
     /// The drive it is on ([`drive_of`]).
     pub drive: PathBuf,
-    /// A running session or an open tab works in it or in its project.
-    pub busy: bool,
-    pub error: Option<String>,
-    identity: Option<target::Identity>,
 }
 
 /// What [`scan`] found.
@@ -234,76 +226,32 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
         .collect();
 
     // Build output: the named folders, the projects' own `target`, and the `target-dir` cargo is told.
-    let mut builds: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut builds = Vec::new();
     for root in &places.build_roots {
-        if is_target(root) || check_path(root).is_err() || std::fs::symlink_metadata(root.join("CACHEDIR.TAG")).is_ok()
-        {
-            builds.push((normalize_lexical(root), None));
-            continue;
-        }
-        for child in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            let path = child.path();
-            let target = path.join("target");
-            if is_target(&path) || std::fs::symlink_metadata(path.join("CACHEDIR.TAG")).is_ok() {
-                builds.push((normalize_lexical(&path), None));
-            } else if std::fs::symlink_metadata(&target).is_ok() {
-                builds.push((normalize_lexical(&target), Some(path)));
-            } else if child.file_type().is_ok_and(|ty| ty.is_dir() || ty.is_symlink()) {
-                builds.push((normalize_lexical(&path), None));
+        if is_target(root) {
+            builds.push(root.clone());
+        } else if check_path(root).is_ok() {
+            for child in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                let path = child.path();
+                builds.push(path.join("target"));
+                builds.push(path);
             }
         }
     }
-    let projects: Vec<PathBuf> =
-        repos.iter().cloned().chain(trees).chain(folders.iter().map(|f| (*f).clone())).collect();
-    for project in &projects {
-        let target = project.join("target");
-        if std::fs::symlink_metadata(&target).is_ok() {
-            builds.push((normalize_lexical(&target), Some(project.clone())));
-        }
-        if let Some(dir) = configured_target(project).filter(|d| std::fs::symlink_metadata(d).is_ok()) {
-            builds.push((normalize_lexical(&dir), Some(project.clone())));
-        }
+    for project in repos.iter().chain(&trees).chain(folders) {
+        builds.push(project.join("target"));
+        builds.extend(configured_target(project));
     }
-    if let Some(home) = home
-        && let Some(dir) = configured_target(home).filter(|d| std::fs::symlink_metadata(d).is_ok())
-    {
-        builds.extend(projects.iter().cloned().map(|p| (normalize_lexical(&dir), Some(p))));
-        builds.push((normalize_lexical(&dir), None));
-    }
-    if let Some(dir) = places.cargo_target_dir.as_ref().filter(|d| std::fs::symlink_metadata(d).is_ok()) {
-        builds.extend(projects.iter().cloned().map(|p| (normalize_lexical(dir), Some(p))));
-        builds.push((normalize_lexical(dir), None));
-    }
-    let mut seen = BTreeMap::new();
-    for (path, project) in builds {
-        if holds_home(&path, home) {
+    builds.extend(home.and_then(configured_target));
+    builds.extend(places.cargo_target_dir.iter().cloned());
+    let mut seen = HashSet::new();
+    for path in builds {
+        if !is_target(&path) || holds_home(&path, home) || !seen.insert(key(&path)) {
             continue;
         }
-        let id = key(&path);
-        if let Some(&index) = seen.get(&id) {
-            let build: &mut Build = &mut found.builds[index];
-            if let Some(project) = project.filter(|p| !build.projects.contains(p)) {
-                build.busy |= busy.holds(&project);
-                build.projects.push(project);
-            }
-            continue;
-        }
-        seen.insert(id, found.builds.len());
-        let busy = busy.holds(&path) || project.as_deref().is_some_and(|p| busy.holds(p));
-        let drive = drive_of(&path);
-        let inspected = if repos.iter().any(|p| within(p, &path))
-            || found.worktrees.iter().any(|w| within(&w.path, &path))
-            || found.loose.iter().any(|w| within(&w.path, &path))
-        {
-            Err(io::Error::other("this folder is or contains a worktree"))
-        } else {
-            target::inspect(&path)
-        };
-        let (identity, size, error) = match inspected {
-            Ok((identity, size)) => (Some(identity), size, None),
-            Err(e) => (None, 0, Some(e.to_string())),
-        };
-        found.builds.push(Build { size, drive, busy, projects: project.into_iter().collect(), path, error, identity });
+        // The verified path has no links, so use its canonical spelling for display and copying.
+        let Some(path) = canonical(&path) else { continue };
+        found.builds.push(Build { size: size_of(&path), drive: drive_of(&path), path });
     }
     let mut drives: Vec<PathBuf> =
         found.builds.iter().map(|b| b.drive.clone()).chain(places.build_roots.iter().map(|r| drive_of(r))).collect();
@@ -696,7 +644,6 @@ fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
     }
 }
 
-/// Normalizes `.` and `..` lexically without following symlinks on disk.
 fn former_contents(path: &Path) -> io::Result<()> {
     check_path(path)?;
     for entry in std::fs::read_dir(path)? {
@@ -705,25 +652,6 @@ fn former_contents(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    // Keep an unsafe or unreadable spelling so it can only be listed.
-    if has_link_component(path).unwrap_or(true) {
-        return path.to_owned();
-    }
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// True when `path` itself or a component traversed to reach it is a symlink or junction.
@@ -754,7 +682,7 @@ fn has_link_component(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Check the approved spelling, including components that a later `..` would cancel.
+/// Check all components, including ones a later `..` would cancel.
 pub fn check_path(path: &Path) -> io::Result<()> {
     if has_link_component(path)? {
         return Err(io::Error::other("the path is or goes through a link"));
@@ -764,13 +692,15 @@ pub fn check_path(path: &Path) -> io::Result<()> {
 
 /// A folder of cargo's build output: its `CACHEDIR.TAG` says cargo made it (and `dir` itself is
 /// not a symlink or junction).
-pub fn is_target(dir: &Path) -> bool {
+fn is_target(dir: &Path) -> bool {
     let tag_path = dir.join("CACHEDIR.TAG");
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
+    check_path(dir).is_ok()
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_link(&m))
         && std::fs::symlink_metadata(&tag_path).is_ok_and(|m| m.is_file() && !is_link(&m))
         && crate::read_bounded(&tag_path, 4096).is_ok_and(|bytes| {
             let tag = String::from_utf8_lossy(&bytes);
-            tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55") && tag.contains("cargo")
+            tag.lines().next() == Some("Signature: 8a477f597d28d172789f06886806bc55")
+                && tag.lines().any(|line| line == "# This file is a cache directory tag created by cargo.")
         })
 }
 
@@ -803,22 +733,6 @@ fn target_dir_in(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Deletes cargo's build output for good (cargo builds it again), after checking again that it
-/// is cargo's, that no component of its path is a symlink or junction, and that nothing works in
-/// it or its project. Deletes with a walker that never follows links.
-pub fn remove_build(
-    b: &Build,
-    busy: impl FnOnce() -> Result<Vec<PathBuf>, String>,
-    removed: &mut u64,
-) -> Result<(), String> {
-    let identity = b.identity.as_ref().ok_or("this folder was only listed")?;
-    let busy = Busy::new(&busy()?);
-    if busy.holds(&b.path) || b.projects.iter().any(|p| busy.holds(p)) {
-        return Err("a running session or an open tab works in its project".into());
-    }
-    target::remove(&b.path, identity, removed).map_err(|e| e.to_string())
 }
 
 /// "1.4 GB", "820 MB", "12 KB", "0 bytes".

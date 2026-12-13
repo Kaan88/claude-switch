@@ -2,7 +2,7 @@
 //! (`claude_switch_core::housekeeping`, DESIGN.md "Housekeeping"): linked git worktrees of the
 //! session folders' repositories, folders that once were worktrees, handover notes and
 //! `marks.json` entries of sessions that are gone, and cargo's build output with each drive's
-//! free space. A worktree with work in it is only listed. Looking and removing (including marks,
+//! free space. Worktrees and build folders are list-only. Looking and removing (including marks,
 //! through `save_queue`) run off the window's thread.
 
 use std::collections::{BTreeSet, HashSet};
@@ -31,7 +31,6 @@ const COPY_ROW: u32 = 1 << 30;
 
 /// What a background job sends the window.
 pub enum Update {
-    CheckTabs(std::sync::mpsc::Sender<Vec<PathBuf>>),
     Found { generation: u64, found: Box<Found>, marks: Vec<String>, marks_total: usize },
     Removed { generation: u64, outcomes: Vec<Outcome>, marks_saved: Option<Box<(Marks, Marks)>> },
 }
@@ -56,7 +55,7 @@ enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
     Listed,
-    Build(usize),
+    BuildPath,
     Notes,
     Marks,
 }
@@ -239,10 +238,6 @@ impl AppState {
 
     /// A background job's answer, for the open page (or a notice when it is closed).
     pub fn housekeeping_update(&mut self, mut update: Update) {
-        if let Update::CheckTabs(reply) = update {
-            let _ = reply.send(self.tab_busy_folders());
-            return;
-        }
         if let Update::Removed { marks_saved, .. } = &mut update
             && let Some(saved) = marks_saved.take()
         {
@@ -269,7 +264,7 @@ impl AppState {
         self.note("Housekeeping done", text);
     }
 
-    /// Removes what is ticked off the window's thread, re-checking busy folders and transcripts
+    /// Removes ticked notes and marks off the window's thread, re-checking sessions and transcripts
     /// right before each item, and writing marks through `save_queue`.
     fn housekeeping_remove(&mut self, d: &mut Housekeeping) {
         let picked: Vec<What> = d.picked_items().map(|i| i.what).collect();
@@ -292,8 +287,6 @@ impl AppState {
             .chain(self.tabs.list.iter().flat_map(|tab| tab.session.iter().chain(&tab.resume_id)))
             .map(|id| id.to_ascii_lowercase())
             .collect();
-        let tab_busy = self.tab_busy_folders();
-        let proxy = self.proxy.clone();
         let generation = d.generation;
         let found = d.found.clone();
         let marks_read_only = self.marks_read_only;
@@ -308,45 +301,11 @@ impl AppState {
                     marks_saved: None,
                 };
             }
-            let fresh_busy = || -> Result<Vec<PathBuf>, String> {
-                let (running, gap) = claude_switch_core::running::scan_explained(&roots, &config);
-                if let Some(why) = gap {
-                    return Err(format!("could not check running sessions: {why}"));
-                }
-                let tabs = if let Some(proxy) = &proxy {
-                    let (reply, answer) = std::sync::mpsc::channel();
-                    proxy
-                        .lock()
-                        .map_err(|_| "could not check open tabs")?
-                        .send(Msg::Housekeeping(Box::new(Update::CheckTabs(reply))));
-                    answer.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "could not check open tabs")?
-                } else {
-                    tab_busy.clone()
-                };
-                running
-                    .into_iter()
-                    .map(|r| r.cwd)
-                    .chain(tabs)
-                    .map(|path| {
-                        if !path.is_absolute() {
-                            return Err("a running session or open tab has no known absolute folder".into());
-                        }
-                        std::fs::canonicalize(&path)
-                            .map_err(|e| format!("could not verify the open folder {}: {e}", path.display()))
-                    })
-                    .collect()
-            };
             let mut out = Vec::new();
             let mut marks_saved = None;
             for what in picked {
                 match what {
-                    What::Listed => {}
-                    What::Build(i) => {
-                        let b = &found.builds[i];
-                        let mut removed = 0;
-                        let result = hk::remove_build(b, fresh_busy, &mut removed);
-                        out.push(Outcome { what: format!("Build output {}", b.path.display()), size: removed, result });
-                    }
+                    What::Listed | What::BuildPath => {}
                     What::Notes => {
                         let (mut n, mut size, mut errors) = (0, 0, Vec::new());
                         for note in &found.notes {
@@ -536,11 +495,11 @@ impl Housekeeping {
     }
 
     fn removable(&self, at: usize) -> bool {
-        self.item(at).is_some_and(|i| i.kept.is_none())
+        self.item(at).is_some_and(|i| matches!(i.what, What::Notes | What::Marks))
     }
 
     fn picked_items(&self) -> impl Iterator<Item = &Item> {
-        self.picked.iter().filter_map(|&at| self.item(at))
+        self.picked.iter().filter(|&&at| self.removable(at)).filter_map(|&at| self.item(at))
     }
 
     fn toggle(&mut self, at: usize) {
@@ -555,13 +514,12 @@ impl Housekeeping {
     /// The confirmation: each ticked item and what happens to it.
     fn confirm(&mut self) {
         let mut lines = vec![Line::Head {
-            title: "Nothing else is touched.".into(),
-            detail: "Only the selected build output, handover notes and marks are eligible.".into(),
+            title: "Selected handover notes and marks".into(),
+            detail: "Each entry is checked again before removal.".into(),
         }];
         for item in self.picked_items() {
             let (title, how) = match item.what {
-                What::Listed => continue,
-                What::Build(_) => (item.title.clone(), "deleted for good; cargo builds it again"),
+                What::Listed | What::BuildPath => continue,
                 What::Notes => (item.title.clone(), "deleted for good"),
                 What::Marks => (item.title.clone(), "removed from marks.json"),
             };
@@ -663,21 +621,13 @@ fn loose_item(l: &Loose) -> Item {
     }
 }
 
-fn build_item(i: usize, b: &Build) -> Item {
-    let of = match b.projects.as_slice() {
-        [] => "in a build folder".to_owned(),
-        [project] => format!("output of {}", name(project)),
-        projects => format!("output of {} projects", projects.len()),
-    };
+fn build_item(b: &Build) -> Item {
     Item {
-        what: What::Build(i),
+        what: What::BuildPath,
         title: b.path.display().to_string(),
-        detail: format!("{of}  ·  on {}", b.drive.display()),
+        detail: format!("On {}", b.drive.display()),
         size: b.size,
-        kept: b
-            .error
-            .clone()
-            .or_else(|| b.busy.then(|| "A running session or an open tab works in its project".into())),
+        kept: Some("Review the folder before running cargo clean in its workspace".into()),
     }
 }
 
@@ -717,7 +667,7 @@ fn list_lines(found: &Found, marks: &[String], total: usize) -> Vec<Line> {
         }]
     };
     section(&mut lines, "Session marks", marks, &format!("All {total} entries name sessions that are there"), None);
-    let builds = found.builds.iter().enumerate().map(|(i, b)| build_item(i, b)).collect();
+    let builds = found.builds.iter().map(build_item).collect();
     section(&mut lines, "Build output", builds, "None found", Some(drives_text(&found.drives)));
     if found.builds.is_empty() {
         let text = "Name the folders cargo builds into in Settings › Sessions, Build folders.".into();
@@ -748,8 +698,7 @@ fn demo() -> Found {
         busy: false,
         error: None,
     };
-    let mut build = Build::default();
-    (build.path, build.drive, build.size) = (drive.join("cargo-build").join("tiles"), drive.clone(), 14_800_000_000);
+    let build = Build { path: drive.join("cargo-build").join("tiles"), drive: drive.clone(), size: 14_800_000_000 };
     Found {
         worktrees: vec![
             tree("src/tiles/.claude/worktrees/cache", "cache", true, 0, 0, 2_400_000_000),
@@ -808,7 +757,7 @@ impl Housekeeping {
                 let size: u64 = self.picked_items().map(|i| i.size).sum();
                 let ticked = self.picked.len();
                 let size = if size > 0 { format!("  ·  {}", size_text(size)) } else { String::new() };
-                format!("Tick what to remove; nothing goes before you confirm.  {ticked} ticked{size}")
+                format!("Select notes or marks to remove.  {ticked} selected{size}")
             }
             Phase::Confirm => "Removed only after you press Remove; each is checked again first.".to_owned(),
             Phase::Done => {
@@ -837,14 +786,14 @@ impl Housekeeping {
                 }
                 Line::Item(item) if listing => {
                     let hot = d.hover == Some(Target::Dialog(ROW + k as u32));
-                    if item.kept.is_none() && (hot || self.highlight == Some(k)) {
+                    if self.removable(k) && (hot || self.highlight == Some(k)) {
                         p.rbox(r.inset(2.0), 4.0, pal.selection);
                     }
                     let tx = r.x + 20.0 + TICK;
                     let size = if item.size > 0 { size_text(item.size) } else { String::new() };
                     let sw = if size.is_empty() { 0.0 } else { p.measure(Face::Ui, 12.0, &size) + 12.0 };
                     let tw = r.right() - 12.0 - sw - tx;
-                    if item.kept.is_none() {
+                    if self.removable(k) {
                         let tick = Tick::new(self.picked.contains(&k));
                         let tick = if self.highlight == Some(k) { tick.with_focus() } else { tick };
                         draw_tick(p, &pal, Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
@@ -857,7 +806,7 @@ impl Housekeeping {
                     p.text(Face::Ui, 12.0, tx, r.y + 35.0, &item.detail, pal.muted, r.right() - 12.0 - tx);
                     if let Some(why) = &item.kept {
                         let text = format!("Only listed: {why}");
-                        let copy = item.what == What::Listed;
+                        let copy = matches!(item.what, What::Listed | What::BuildPath);
                         let space = if copy { 112.0 } else { 12.0 };
                         p.text(Face::Ui, 12.0, tx, r.y + 52.0, &text, pal.warn, r.right() - space - tx);
                         if copy {
@@ -871,7 +820,7 @@ impl Housekeeping {
                                 12.0,
                                 button.x + 9.0,
                                 button.cy(),
-                                "Copy command",
+                                if item.what == What::BuildPath { "Copy path" } else { "Copy command" },
                                 pal.text,
                                 button.w - 12.0,
                             );
@@ -903,11 +852,18 @@ impl Housekeeping {
             (Phase::List | Phase::Done, AGAIN) => st.housekeeping_look(self),
             (Phase::List, OK) if !self.picked.is_empty() => self.confirm(),
             (Phase::List, id) if id >= COPY_ROW => {
-                if let Some(item) = self.item((id - COPY_ROW) as usize)
-                    && item.what == What::Listed
-                    && let Some(command) = &item.kept
-                {
-                    mdshared_ui::platform::set_clipboard_text(command);
+                if let Some(item) = self.item((id - COPY_ROW) as usize) {
+                    match item.what {
+                        What::Listed => {
+                            if let Some(command) = &item.kept {
+                                mdshared_ui::platform::set_clipboard_text(command);
+                            }
+                        }
+                        What::BuildPath => {
+                            mdshared_ui::platform::set_clipboard_text(&item.title);
+                        }
+                        What::Notes | What::Marks => {}
+                    }
                 }
             }
             (Phase::List, id) if id >= ROW => self.toggle((id - ROW) as usize),
