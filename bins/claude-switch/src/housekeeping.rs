@@ -281,9 +281,18 @@ use crate::view::chat::try_copy_text;
 
 fn worktree_item(w: &Worktree) -> Item {
     let branch = w.branch.as_deref().map_or_else(|| "detached".to_owned(), |b| format!("branch {b}"));
-    let mut state = Vec::new();
+    let mut state = vec!["Uncommitted work not checked".to_owned()];
     if w.gone {
         state.push("folder gone, git still lists it".to_owned());
+    }
+    if w.busy {
+        state.push("in use".into());
+    }
+    if w.locked {
+        state.push("locked in Git".into());
+    }
+    if w.prunable && !w.gone {
+        state.push("Git marks this folder as prunable".into());
     }
     if let Some(error) = &w.history_error {
         state.push(format!("Commit history unavailable: {error}"));
@@ -296,18 +305,11 @@ fn worktree_item(w: &Worktree) -> Item {
             n => format!("{n} commits on no remote"),
         });
     }
-    if w.changes > 0 {
-        state.push(format!("{} {}", w.changes, if w.gone { "staged" } else { "uncommitted" }));
-    }
-    if w.ignored > 0 {
-        state.push(format!("{} ignored", w.ignored));
-    }
-    state.extend(w.kept());
     state.push(w.path.display().to_string());
     let command = if w.gone {
         format!("git -C {} worktree prune --dry-run --verbose --expire now", shell_path(&w.repo))
     } else {
-        format!("git -C {} worktree remove -- {}", shell_path(&w.repo), shell_path(&w.path))
+        format!("git -C {} status", shell_path(&w.path))
     };
     Item {
         what: What::CopyCommand,
@@ -412,28 +414,25 @@ fn demo() -> Found {
     let p =
         |s: &str| PathBuf::from(if cfg!(windows) { format!(r"C:\Users\demo\{s}") } else { format!("/home/demo/{s}") });
     let drive = PathBuf::from(if cfg!(windows) { r"D:\" } else { "/" });
-    let tree = |path: &str, branch: &str, merged: bool, changes: usize, unpushed: usize, size: u64| Worktree {
+    let tree = |path: &str, branch: &str, merged: bool, unpushed: usize, size: u64| Worktree {
         repo: p("src/tiles"),
         path: p(path),
         branch: Some(branch.into()),
-        head: String::new(),
         base: Some("main".into()),
         merged,
-        changes,
-        ignored: 0,
         unpushed,
         locked: false,
+        prunable: false,
         gone: false,
         size,
         busy: false,
         history_error: None,
-        error: None,
     };
     let build = Build { path: drive.join("cargo-build").join("tiles"), drive: drive.clone(), size: 14_800_000_000 };
     Found {
         worktrees: vec![
-            tree("src/tiles/.claude/worktrees/cache", "cache", true, 0, 0, 2_400_000_000),
-            tree("src/tiles-eviction", "eviction", false, 2, 3, 310_000_000),
+            tree("src/tiles/.claude/worktrees/cache", "cache", true, 0, 2_400_000_000),
+            tree("src/tiles-eviction", "eviction", false, 3, 310_000_000),
         ],
         loose: vec![Loose {
             path: p("src/tiles-old"),

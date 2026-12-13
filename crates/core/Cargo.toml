@@ -12,6 +12,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

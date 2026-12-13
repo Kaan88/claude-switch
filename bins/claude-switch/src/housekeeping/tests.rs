@@ -45,6 +45,7 @@ fn demo_lists_the_inventory_and_identifies_orphaned_marks() {
     let all = texts(&d.lines).join("\n");
     for want in [
         "Git worktrees",
+        "Uncommitted work not checked",
         "Folders that once were worktrees",
         "Handover notes",
         "Orphaned session marks",
@@ -57,6 +58,11 @@ fn demo_lists_the_inventory_and_identifies_orphaned_marks() {
     ] {
         assert!(all.contains(want), "{want} in\n{all}");
     }
+    let worktree = d.item(line_of(&d, "branch cache")).unwrap();
+    assert_eq!(
+        worktree.kept.as_deref(),
+        Some(format!("git -C {} status", shell_path(&demo().worktrees[0].path)).as_str())
+    );
     assert_eq!(d.item(line_of(&d, "Tile cache review")).unwrap().what, What::Info);
     let generation = d.generation;
     assert!(d.click(&mut st, AGAIN));
@@ -119,6 +125,7 @@ fn scanning_lists_saved_marks_without_writing_or_adopting_pending_edits() {
         None => root,
     };
     let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    put(&root.join(".cargo/config.toml"), "build.target-dir = 'fixture-target'");
     let main = root.join("repo");
     std::fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q", "-b", "main"]);

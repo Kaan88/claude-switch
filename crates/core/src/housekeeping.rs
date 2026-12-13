@@ -26,16 +26,19 @@ pub struct Places {
     /// The folders the owner named for build output (Settings › Sessions): each one, and each
     /// folder directly in it, that holds cargo's output.
     pub build_roots: Vec<PathBuf>,
-    /// `CARGO_TARGET_DIR` as this process sees it.
+    /// The target directory override from Cargo's environment, relative to each invocation folder.
     pub cargo_target_dir: Option<PathBuf>,
-    /// The home folder, for `~/.cargo/config.toml`; never itself listed.
+    /// The `CARGO_HOME` override, relative to each invocation folder if it isn't absolute.
+    pub cargo_home: Option<PathBuf>,
+    /// The home folder, for the default Cargo home and to exclude the profile from inventory.
     pub home: Option<PathBuf>,
 }
 
 impl Places {
     /// The folders this process would look in, from its environment, besides the given ones.
     pub fn with_environment(mut self, home: &Path) -> Self {
-        self.cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
+        self.cargo_target_dir = environment_target(|key| std::env::var_os(key));
+        self.cargo_home = std::env::var_os("CARGO_HOME").filter(|path| !path.is_empty()).map(PathBuf::from);
         self.home = Some(home.to_owned());
         self
     }
@@ -49,54 +52,21 @@ pub struct Worktree {
     pub path: PathBuf,
     /// The branch it has checked out; `None` when detached.
     pub branch: Option<String>,
-    /// The object Git listed for this checkout.
-    pub head: String,
     /// The branch of the main worktree, which "merged" is measured against.
     pub base: Option<String>,
     /// Its commit is in `base`.
     pub merged: bool,
-    /// Uncommitted changes and untracked files (ignored files aside).
-    pub changes: usize,
-    /// Ignored files other than cargo's own `target/`.
-    pub ignored: usize,
     /// Commits of its own that no remote branch has.
     pub unpushed: usize,
     pub locked: bool,
+    pub prunable: bool,
     /// The folder is gone; git still lists it.
     pub gone: bool,
     pub size: u64,
     /// A running session or an open tab works in it.
     pub busy: bool,
-    /// A failure to read commit history, independent of the working tree check.
+    /// A failure to read commit history.
     pub history_error: Option<String>,
-    /// Its state could not be read (git's words).
-    pub error: Option<String>,
-}
-
-impl Worktree {
-    /// Work, locks, or activity to review before handling this checkout manually.
-    pub fn kept(&self) -> Option<String> {
-        if let Some(e) = &self.error {
-            return Some(format!("Its state could not be read: {e}"));
-        }
-        if self.busy {
-            return Some("A running session or an open tab works in it".into());
-        }
-        if self.locked {
-            return Some("Locked in git".into());
-        }
-        let mut work = Vec::new();
-        if self.changes > 0 {
-            work.push(plural(self.changes, "uncommitted change"));
-        }
-        if self.ignored > 0 {
-            work.push(plural(self.ignored, "ignored file"));
-        }
-        if !self.merged && self.unpushed > 0 {
-            work.push(format!("{} not pushed or merged", plural(self.unpushed, "commit")));
-        }
-        (!work.is_empty()).then(|| work.join(", "))
-    }
 }
 
 /// A folder that once was a worktree: its `.git` file names a worktree record git no longer has.
@@ -136,10 +106,6 @@ pub struct Found {
     pub problems: Vec<String>,
 }
 
-fn plural(n: usize, what: &str) -> String {
-    if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
-}
-
 /// Looks. `known` are the session ids the window lists (any case). Never fails: what could not
 /// be read is said in [`Found::problems`].
 pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<String>) -> Found {
@@ -174,11 +140,18 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             repos.insert(canonical(&proj.root).unwrap_or(proj.root));
         }
     }
-    let mut git_missing = false;
+    let git_available = repos.is_empty()
+        || match check_git_version() {
+            Ok(()) => true,
+            Err(error) => {
+                found.problems.push(format!("Git inventory not checked: {error}"));
+                false
+            }
+        };
     let mut trees: Vec<PathBuf> = Vec::new();
     let mut confirmed_repos: HashSet<String> = HashSet::new();
     let mut registered_trees: HashSet<String> = HashSet::new();
-    for main in &repos {
+    for main in repos.iter().filter(|_| git_available) {
         match worktrees(main, &busy) {
             Ok(list) => {
                 confirmed_repos.insert(key(main));
@@ -206,12 +179,8 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
                 }
                 found.worktrees.extend(list);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => git_missing = true,
             Err(e) => found.problems.push(format!("{}: {e}", main.display())),
         }
-    }
-    if git_missing {
-        found.problems.push("Git was not found, so worktrees are not listed.".into());
     }
     found.loose = loose
         .into_iter()
@@ -242,10 +211,18 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     }
     for project in repos.iter().chain(&trees).chain(folders) {
         builds.push(project.join("target"));
-        builds.extend(configured_target(project));
+        builds.extend(configured_target(project, places));
     }
-    builds.extend(home.and_then(configured_target));
-    builds.extend(places.cargo_target_dir.iter().cloned());
+    // An absolute environment override or global configured path can be useful with no sessions.
+    if let Some(path) = places.cargo_target_dir.as_ref().filter(|path| path.is_absolute()) {
+        builds.push(path.clone());
+    }
+    if places.folders.is_empty()
+        && places.cargo_target_dir.is_none()
+        && let Some(cargo_home) = cargo_home(places).filter(|path| path.is_absolute())
+    {
+        builds.extend(target_from_config(&cargo_home).ok().flatten());
+    }
     let mut seen = HashSet::new();
     for path in builds {
         if !is_target(&path) || holds_home(&path, home) || !seen.insert(key(&path)) {
@@ -441,7 +418,7 @@ fn own_marker(tree: &Path) -> Option<Marker> {
 
 /// Git in `dir`, never asking anything and taking no optional locks. Its output, or its error
 /// message; `NotFound` when there is no git.
-fn git_command(dir: &Path) -> Command {
+fn git_command() -> Command {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_")) {
@@ -449,8 +426,6 @@ fn git_command(dir: &Path) -> Command {
         }
     }
     command
-        .arg("-C")
-        .arg(dir)
         .args(["--no-lazy-fetch", "-c", "core.fsmonitor=false", "-c", "credential.helper="])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -472,7 +447,32 @@ fn git_command(dir: &Path) -> Command {
 }
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
-    git_output(git_command(dir).args(args))
+    git_output(git_command().arg("-C").arg(dir).args(args))
+}
+
+fn check_git_version() -> io::Result<()> {
+    let version = git_output(git_command().arg("version"))?;
+    if supports_git(&version) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("requires Git 2.45.1 or later (reported {})", version.trim())))
+    }
+}
+
+fn supports_git(output: &str) -> bool {
+    let Some(version) = output.strip_prefix("git version ").and_then(|s| s.split_whitespace().next()) else {
+        return false;
+    };
+    // Git for Windows appends a vendor suffix (including in its VFS build).
+    let version = version.split_once(".windows.").or_else(|| version.split_once(".vfs.")).map_or(version, |(v, _)| v);
+    let mut numbers = version.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (numbers.next(), numbers.next(), numbers.next(), numbers.next())
+    else {
+        return false;
+    };
+    matches!((major.parse::<u32>(), minor.parse::<u32>(), patch.parse::<u32>()),
+        (Ok(major), Ok(minor), Ok(patch)) if (major, minor, patch) >= (2, 45, 1))
 }
 
 fn git_output(command: &mut Command) -> io::Result<String> {
@@ -482,7 +482,7 @@ fn git_output(command: &mut Command) -> io::Result<String> {
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("unknown option: --no-lazy-fetch") {
-            return Err(io::Error::other("Git inventory not checked (this Git does not support --no-lazy-fetch)"));
+            return Err(io::Error::other("requires Git 2.45.1 or later (--no-lazy-fetch unavailable)"));
         }
         let said = stderr.trim().lines().last().unwrap_or("").to_owned();
         Err(io::Error::other(if said.is_empty() { format!("git ended with {}", out.status) } else { said }))
@@ -554,164 +554,20 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
         busy: !gone && busy.holds(&l.path),
         path: l.path,
         branch: l.branch,
-        head: l.head,
         base,
         merged: false,
-        changes: 0,
-        ignored: 0,
         unpushed: 0,
         locked: l.locked,
+        prunable: l.prunable,
         gone,
         size: 0,
         history_error: None,
-        error: (l.prunable && !gone).then(|| "Git marks this existing folder as prunable".into()),
     };
-    w.history_error = read_commit_state(&mut w).err().map(|e| e.to_string());
-    if w.error.is_some() {
-        return w;
-    }
-    let state = if gone { read_missing_state(&mut w) } else { read_state(&mut w) };
-    if let Err(e) = state {
-        w.error = Some(e.to_string());
-    }
+    w.history_error = read_commit_state(&mut w, &l.head).err().map(|e| e.to_string());
     w
 }
 
-/// A missing checkout can still have staged changes in its linked-worktree index.
-fn read_missing_state(w: &mut Worktree) -> io::Result<()> {
-    let marker = key(&w.path.join(".git"));
-    let mut record = None;
-    for entry in std::fs::read_dir(w.repo.join(".git/worktrees"))? {
-        let path = entry?.path();
-        check_path(&path.join("gitdir"))?;
-        let pointer = String::from_utf8(crate::read_bounded(&path.join("gitdir"), 8192)?).map_err(io::Error::other)?;
-        if key(&path.join(pointer.trim_end_matches(['\r', '\n']))) == marker && record.replace(path).is_some() {
-            return Err(io::Error::other("more than one Git index matches this checkout"));
-        }
-    }
-    let record = record.ok_or_else(|| io::Error::other("its per-worktree Git index could not be found"))?;
-    check_path(&record.join("index"))?;
-    let gitdir = record.to_str().ok_or(io::ErrorKind::InvalidData)?;
-    let workdir = w.repo.to_str().ok_or(io::ErrorKind::InvalidData)?;
-    let checkout = ["--git-dir", gitdir, "--work-tree", workdir];
-    check_index(&w.repo, &checkout)?;
-    let staged = git(
-        &w.repo,
-        &[
-            "--git-dir",
-            gitdir,
-            "--work-tree",
-            workdir,
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=all",
-            "--name-only",
-            "-z",
-            &w.head,
-        ],
-    )?;
-    w.changes = staged.split_terminator('\0').count();
-    Ok(())
-}
-
-/// Validate the effective configuration and all locations where a split-index file can live.
-/// These plumbing queries do not load the index.
-fn check_index(dir: &Path, checkout: &[&str]) -> io::Result<()> {
-    let keys = git_output(git_command(dir).args(checkout).args([
-        "config",
-        "--includes",
-        "--null",
-        "--show-scope",
-        "--name-only",
-        "--list",
-    ]))?;
-    let skip_split_index = || io::Error::other("work state not checked (split index)");
-    let mut keys = keys.split_terminator('\0');
-    while let Some(scope) = keys.next() {
-        let key = keys.next().ok_or_else(|| io::Error::other("could not verify Git configuration"))?;
-        // The only command-scope fsmonitor key is our own protective override.
-        if (key == "core.fsmonitor" && scope != "command")
-            || (key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")))
-        {
-            return Err(io::Error::other("work state not checked (filters or fsmonitor configured)"));
-        }
-        if key == "core.splitindex" {
-            return Err(skip_split_index());
-        }
-    }
-    let args = ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "index"];
-    let output = git_output(git_command(dir).args(checkout).args(args))?;
-    let paths: Vec<_> = output.lines().map(Path::new).collect();
-    let [git_dir, common_dir, index] = paths.as_slice() else {
-        return Err(io::Error::other("could not verify Git index locations"));
-    };
-    check_path(index)?;
-    let parent = index.parent().ok_or_else(|| io::Error::other("could not verify the Git index directory"))?;
-    for directory in BTreeSet::from([*git_dir, *common_dir, parent]) {
-        check_path(directory)?;
-        for entry in std::fs::read_dir(directory)? {
-            if entry?.file_name().to_string_lossy().to_ascii_lowercase().starts_with("sharedindex.") {
-                return Err(skip_split_index());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Changes and ignored files, when Git can check them without refreshing a split index.
-fn read_state(w: &mut Worktree) -> io::Result<()> {
-    check_path(&w.path.join(".git"))?;
-    if key(&crate::grouping::project(&w.path).root) != key(&w.repo) {
-        return Err(io::Error::other("the folder no longer belongs to the listed repository"));
-    }
-    check_index(&w.path, &[])?;
-    let tracked = git(&w.path, &["ls-files", "-v", "-z"])?;
-    if tracked.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
-        return Err(io::Error::other("git is skipping files or has unmerged entries"));
-    }
-    let status = git(
-        &w.path,
-        &["status", "--porcelain", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=dirty", "-z"],
-    )?;
-    let mut entries = status.split('\0');
-    let (mut changes, mut ignored) = (0usize, 0usize);
-    while let Some(entry) = entries.next() {
-        if entry.is_empty() && entries.clone().next().is_none() {
-            break;
-        }
-        let (code, rel) = entry
-            .get(..2)
-            .zip(entry.get(3..))
-            .filter(|_| entry.as_bytes().get(2) == Some(&b' '))
-            .ok_or_else(|| io::Error::other("invalid git status"))?;
-        if code == "!!" {
-            let trimmed = rel.trim_end_matches('/');
-            let target = w.path.join("target");
-            let is_own_target = trimmed == "target" && is_target(&target);
-            if !is_own_target {
-                ignored += 1;
-            }
-        } else {
-            changes += 1;
-            if code.starts_with('R') || code.starts_with('C') || code.ends_with('R') || code.ends_with('C') {
-                entries.next().ok_or_else(|| io::Error::other("incomplete git status"))?;
-            }
-        }
-    }
-    w.changes = changes;
-    w.ignored = ignored;
-    let head = git(&w.path, &["rev-parse", "HEAD"])?;
-    let head = head.trim();
-    if head != w.head {
-        return Err(io::Error::other("the checkout changed while Git was reading it"));
-    }
-    Ok(())
-}
-
-fn read_commit_state(w: &mut Worktree) -> io::Result<()> {
-    let head = w.head.as_str();
+fn read_commit_state(w: &mut Worktree, head: &str) -> io::Result<()> {
     if head.is_empty() {
         return Err(io::Error::other("Git did not report the checkout's commit"));
     }
@@ -726,8 +582,8 @@ fn read_commit_state(w: &mut Worktree) -> io::Result<()> {
 
 fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
     let base = format!("refs/heads/{base}");
-    let mut command = git_command(repo);
-    command.args(["merge-base", "--is-ancestor", head, &base]);
+    let mut command = git_command();
+    command.arg("-C").arg(repo).args(["merge-base", "--is-ancestor", head, &base]);
     command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     match command.status()?.code() {
         Some(0) => Ok(true),
@@ -796,37 +652,55 @@ fn is_target(dir: &Path) -> bool {
         })
 }
 
-/// `build.target-dir` from `<folder>/.cargo/config.toml` (or `config`), relative to `folder`.
-fn configured_target(folder: &Path) -> Option<PathBuf> {
-    ["config.toml", "config"].iter().find_map(|name| {
-        let bytes = crate::read_bounded(&folder.join(".cargo").join(name), 256 * 1024).ok()?;
-        target_dir_in(&String::from_utf8_lossy(&bytes)).map(|dir| folder.join(dir))
-    })
+fn environment_target(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    get("CARGO_TARGET_DIR").or_else(|| get("CARGO_BUILD_TARGET_DIR")).map(PathBuf::from)
 }
 
-/// The `target-dir` of a cargo config's `[build]` table (or a dotted `build.target-dir` key).
-fn target_dir_in(text: &str) -> Option<String> {
-    let mut table = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[') {
-            table = name.trim_end_matches(']').trim().to_owned();
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let k = k.trim();
-        if (table == "build" && k == "target-dir") || (table.is_empty() && k == "build.target-dir") {
-            let v = v.trim();
-            let quote = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let inner = &v[1..];
-            let end = inner.find(quote)?;
-            let value = &inner[..end];
-            return Some(if quote == '"' { value.replace("\\\\", "\\") } else { value.to_owned() });
+fn cargo_home(places: &Places) -> Option<PathBuf> {
+    places.cargo_home.clone().or_else(|| places.home.as_ref().map(|home| home.join(".cargo")))
+}
+
+fn configured_target(folder: &Path, places: &Places) -> Option<PathBuf> {
+    if let Some(target) = &places.cargo_target_dir {
+        return (!target.as_os_str().is_empty()).then(|| folder.join(target));
+    }
+    for ancestor in folder.ancestors() {
+        if let Some(path) = target_from_config(&ancestor.join(".cargo")).ok()? {
+            return Some(path);
         }
     }
-    None
+    let cargo_home = folder.join(cargo_home(places)?);
+    target_from_config(&cargo_home).ok().flatten()
 }
 
+/// Cargo selects the extensionless file first and resolves paths from the config directory's parent.
+fn target_from_config(config_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let legacy = config_dir.join("config");
+    let bytes = match crate::read_bounded(&legacy, 256 * 1024) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match crate::read_bounded(&config_dir.join("config.toml"), 256 * 1024) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    let Some(target) = target_dir_in(text)? else { return Ok(None) };
+    Ok(Some(config_dir.parent().unwrap_or(config_dir).join(target)))
+}
+
+fn target_dir_in(text: &str) -> io::Result<Option<PathBuf>> {
+    let config: toml_edit::Document<&str> = toml_edit::Document::parse(text).map_err(io::Error::other)?;
+    let Some(target) = config.get("build").and_then(|build| build.get("target-dir")) else { return Ok(None) };
+    let path = target
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| io::Error::other("invalid Cargo build.target-dir"))?;
+    Ok(Some(PathBuf::from(path)))
+}
 /// "1.4 GB", "820 MB", "12 KB", "0 bytes".
 pub fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];

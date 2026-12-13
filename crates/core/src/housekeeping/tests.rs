@@ -32,17 +32,18 @@ fn run(dir: &Path, args: &[&str]) -> String {
 
 /// A repository `repo` on `main` with one commit, ignoring `target/`.
 fn repo(root: &Path) -> Option<PathBuf> {
-    if let Err(error) = git(root, &["--version"]) {
-        assert!(error.to_string().contains("Git inventory not checked"), "{error}");
+    if let Err(error) = check_git_version() {
+        assert!(error.to_string().contains("requires Git 2.45.1"), "{error}");
         return None;
     }
     let main = root.join("repo");
     std::fs::create_dir_all(&main).unwrap();
+    put(&root.join(".cargo/config.toml"), "build.target-dir = 'fixture-target'");
     run(&main, &["init", "-q", "-b", "main"]);
     put(&main.join(".gitignore"), "target/\n");
     run(&main, &["add", "."]);
     run(&main, &["commit", "-q", "-m", "first"]);
-    canonical(&main)
+    Some(canonical(&main).unwrap())
 }
 
 fn cargo_output(dir: &Path) {
@@ -83,7 +84,7 @@ fn snapshot_files(root: &Path) -> FileSnapshot {
 }
 
 #[test]
-fn worktrees_are_listed_with_the_work_in_them() {
+fn worktree_inventory_reports_history_and_preserves_repository_files() {
     let t = TempDir::new("hk-worktrees");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
@@ -110,15 +111,14 @@ fn worktrees_are_listed_with_the_work_in_them() {
 
     let w = by_name(&found, "clean");
     assert_eq!((w.branch.as_deref(), w.base.as_deref(), w.merged), (Some("clean"), Some("main"), true));
-    assert_eq!(w.kept(), None, "merged, nothing uncommitted: removable");
+    assert!(w.history_error.is_none());
     assert!(w.size >= 5000, "its build output counts: {}", w.size);
-    assert_eq!(by_name(&found, "dirty").kept().as_deref(), Some("1 uncommitted change"));
+    assert!(by_name(&found, "dirty").merged);
     let a = by_name(&found, "ahead");
     assert_eq!((a.merged, a.unpushed), (false, 2), "no remote: the first commit is on none either");
-    assert_eq!(a.kept().as_deref(), Some("2 commits not pushed or merged"));
     let g = by_name(&found, "gone");
-    assert!(g.gone && g.kept().is_none(), "a registration whose folder is gone can go");
-    assert!(by_name(&found, "used").kept().unwrap().contains("running session"));
+    assert!(g.gone && g.merged);
+    assert!(by_name(&found, "used").busy);
     assert!(
         found.builds.iter().any(|b| key(&b.path) == key(&clean.join("target"))),
         "a worktree's target: {:?}",
@@ -144,12 +144,14 @@ fn clean_and_missing_checkouts_are_listed_with_their_commit_state() {
     put(&t.0.join("gone").join("staged.txt"), "staged work");
     run(&t.0.join("gone"), &["add", "staged.txt"]);
     std::fs::remove_dir_all(t.0.join("gone")).unwrap();
+    let before = snapshot_files(&t.0);
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert!(by_name(&found, "clean").kept().is_none());
-    assert!(by_name(&found, "gone").gone);
-    assert_eq!(by_name(&found, "gone").changes, 1, "{:?}", by_name(&found, "gone"));
-    assert!(by_name(&found, "gone-detached").kept().is_some());
-    assert!(by_name(&found, "dirty").changes > 0);
+    assert_eq!(snapshot_files(&t.0), before);
+    assert!(by_name(&found, "clean").merged);
+    let gone = by_name(&found, "gone");
+    assert!(gone.gone && gone.merged);
+    let gone_detached = by_name(&found, "gone-detached");
+    assert!(gone_detached.gone && !gone_detached.merged && gone_detached.history_error.is_none());
 }
 
 #[test]
@@ -199,6 +201,7 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     let roots = t.roots();
     let config = config_with(&roots, &[]);
     let base = canonical(&t.0).unwrap();
+    put(&base.join(".cargo/config.toml"), "build.target-dir = 'fixture-target'");
     let named = base.join("cargo-build");
     cargo_output(&named.join("tiles"));
     cargo_output(&named.join("notes").join("target"));
@@ -216,14 +219,12 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     cargo_output(&elsewhere);
     put(&base.join("configured").join(".cargo").join("config.toml"), "[build]\ntarget-dir = \"../shared-target\"\n");
     let home = t.0.join("home");
-    let from_env = base.join("env-target");
-    cargo_output(&from_env);
     let places = Places {
         folders: vec![project.clone(), base.join("configured")],
         busy: vec![project.join("src")],
         build_roots: vec![named.clone(), single.clone()],
-        cargo_target_dir: Some(from_env.clone()),
         home: Some(home),
+        ..Places::default()
     };
     let found = scan(&places, &roots, &config, &HashSet::new());
     let mut paths: Vec<PathBuf> = found.builds.iter().map(|b| key(&b.path).into()).collect();
@@ -234,7 +235,6 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
         single.clone(),
         project.join("target"),
         base.join("configured").join("../shared-target"),
-        from_env.clone(),
     ]
     .iter()
     .map(|p| key(p).into())
@@ -297,14 +297,87 @@ fn marks_with_missing_transcripts_are_listed_as_orphans() {
 
 #[test]
 fn a_cargo_config_target_dir_is_read_from_its_build_table() {
-    assert_eq!(target_dir_in("[build]\ntarget-dir = \"D:\\\\cargo-build\"\n").as_deref(), Some("D:\\cargo-build"));
     assert_eq!(
-        target_dir_in("[build]\njobs = 2\ntarget-dir = 'E:\\cargo-target'").as_deref(),
-        Some("E:\\cargo-target")
+        target_dir_in("[build]\ntarget-dir = \"D:\\\\cargo-build\"\n").unwrap().as_deref(),
+        Some(Path::new("D:\\cargo-build"))
     );
-    assert_eq!(target_dir_in("build.target-dir = \"out\"").as_deref(), Some("out"));
-    assert_eq!(target_dir_in("[profile.dev]\ntarget-dir = \"no\"\n[build]\nrustflags = []"), None);
-    assert_eq!(target_dir_in(""), None);
+    assert_eq!(
+        target_dir_in("[build]\njobs = 2\ntarget-dir = 'E:\\cargo-target'").unwrap().as_deref(),
+        Some(Path::new("E:\\cargo-target"))
+    );
+    assert_eq!(target_dir_in("build.target-dir = \"out\"").unwrap().as_deref(), Some(Path::new("out")));
+    assert_eq!(target_dir_in("[profile.dev]\ntarget-dir = \"no\"\n[build]\nrustflags = []").unwrap(), None);
+}
+
+#[test]
+fn cargo_target_discovery_prefers_legacy_config_and_the_nearest_value() {
+    let t = TempDir::new("hk-cargo-precedence");
+    let base = canonical(&t.0).unwrap();
+    let project = base.join("project");
+    let nested = project.join("src");
+    let outer = base.join("parent-output");
+    let legacy = project.join("legacy-output");
+    let toml = project.join("toml-output");
+    for output in [&outer, &legacy, &toml] {
+        cargo_output(output);
+    }
+    std::fs::create_dir_all(&nested).unwrap();
+    put(&base.join(".cargo/config.toml"), "build.target-dir = 'parent-output'");
+    put(&project.join(".cargo/config.toml"), "build.target-dir = 'toml-output'");
+    let legacy_config = project.join(".cargo/config");
+    put(&legacy_config, "build.target-dir = 'legacy-output'");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let mut places = places(&[&nested]);
+    let targets = |places: &Places| {
+        scan(places, &roots, &config, &HashSet::new()).builds.into_iter().map(|build| build.path).collect::<Vec<_>>()
+    };
+    assert_eq!(targets(&places), [legacy]);
+    put(&legacy_config, "build.jobs = 2");
+    assert_eq!(targets(&places), [outer]);
+    std::fs::remove_file(legacy_config).unwrap();
+    assert_eq!(targets(&places), [toml]);
+
+    let env_output = nested.join("env-output");
+    cargo_output(&env_output);
+    let get = |key: &str| match key {
+        "CARGO_TARGET_DIR" => Some("env-output".into()),
+        "CARGO_BUILD_TARGET_DIR" => Some("ignored-output".into()),
+        _ => None,
+    };
+    places.cargo_target_dir = environment_target(get);
+    assert_eq!(targets(&places).as_slice(), std::slice::from_ref(&env_output));
+    places.cargo_target_dir = environment_target(|key| (key == "CARGO_BUILD_TARGET_DIR").then(|| "env-output".into()));
+    assert_eq!(targets(&places), [env_output]);
+    places.cargo_target_dir = environment_target(|key| (key == "CARGO_TARGET_DIR").then(std::ffi::OsString::new));
+    assert!(targets(&places).is_empty());
+}
+
+#[test]
+fn git_inventory_requires_a_parsable_version_at_least_2_45_1() {
+    for version in
+        ["git version 2.45.1", "git version 2.45.1.windows.1", "git version 2.55.0.vfs.0.8", "git version 3.0.0"]
+    {
+        assert!(supports_git(version), "{version}");
+    }
+    for version in ["git version 2.45.0", "git version 2.45.1-rc1", "git version 2.45", "git version unknown", ""] {
+        assert!(!supports_git(version), "{version}");
+    }
+}
+
+#[test]
+fn cargo_home_supplies_relative_paths_with_no_sessions() {
+    let t = TempDir::new("hk-cargo-home");
+    let base = canonical(&t.0).unwrap();
+    let home = base.join("cargo-home");
+    let target = base.join("global-output");
+    put(&home.join("config"), "build.target-dir = 'global-output'");
+    cargo_output(&target);
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let places = Places { cargo_home: Some(home), ..Places::default() };
+    let found = scan(&places, &roots, &config, &HashSet::new());
+    assert_eq!(found.builds.iter().map(|build| &build.path).collect::<Vec<_>>(), [&target]);
 }
 
 #[test]
@@ -329,72 +402,6 @@ fn the_porcelain_list_is_read_block_by_block() {
         (l[0].branch.as_deref(), l[1].branch.as_deref(), l[1].locked, l[2].prunable),
         (Some("main"), None, true, true)
     );
-    let w = Worktree {
-        repo: "/r".into(),
-        path: "/w".into(),
-        branch: None,
-        head: "def".into(),
-        base: Some("main".into()),
-        merged: false,
-        changes: 0,
-        ignored: 0,
-        unpushed: 0,
-        locked: true,
-        gone: false,
-        size: 0,
-        busy: false,
-        history_error: None,
-        error: None,
-    };
-    assert_eq!(w.kept().as_deref(), Some("Locked in git"));
-}
-
-#[test]
-fn worktree_reports_untracked_and_ignored_files() {
-    let t = TempDir::new("hk-ignored");
-    let roots = t.roots();
-    let config = config_with(&roots, &[]);
-    let Some(main) = repo(&t.0) else { return };
-    put(&main.join(".gitignore"), "target/\n.env\n*.db\n");
-    run(&main, &["add", ".gitignore"]);
-    run(&main, &["commit", "-q", "-m", "ignore env"]);
-
-    let wt = |name: &str| {
-        let path = t.0.join(name);
-        run(&main, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
-        canonical(&path).unwrap()
-    };
-    let with_env = wt("with-env");
-    let with_cargo = wt("with-cargo");
-    let with_plain_target = wt("with-plain-target");
-    let with_untracked = wt("with-untracked");
-    let with_extra_target_file = wt("with-extra-target-file");
-
-    put(&with_env.join(".env"), "SECRET=1\n");
-    cargo_output(&with_cargo.join("target"));
-    put(&with_plain_target.join("target").join("data.txt"), "not cargo");
-    put(&with_untracked.join("draft.txt"), "work");
-    run(&main, &["config", "status.showUntrackedFiles", "no"]);
-    cargo_output(&with_extra_target_file.join("target"));
-    put(&with_extra_target_file.join("target").join("notes.txt"), "keep my notes");
-
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    let env_wt = by_name(&found, "with-env");
-    assert_eq!(env_wt.ignored, 1);
-    assert_eq!(env_wt.kept().as_deref(), Some("1 ignored file"));
-    assert!(with_env.join(".env").is_file(), "ignored .env must not be deleted");
-
-    let plain_wt = by_name(&found, "with-plain-target");
-    assert_eq!(plain_wt.ignored, 1);
-    assert!(with_plain_target.join("target").join("data.txt").is_file());
-    assert!(with_untracked.join("draft.txt").is_file());
-    assert!(with_extra_target_file.join("target").join("notes.txt").is_file());
-    assert!(by_name(&found, "with-untracked").changes > 0);
-
-    let cargo_wt = by_name(&found, "with-cargo");
-    assert_eq!(cargo_wt.ignored, 0);
-    assert_eq!(cargo_wt.kept(), None);
-    assert!(with_cargo.exists());
 }
 
 fn make_dir_link(link: &Path, target: &Path) {
@@ -498,71 +505,6 @@ fn inventory_includes_transcripts_from_the_saved_import_source() {
 }
 
 #[test]
-fn inventory_does_not_run_clean_filters_or_fsmonitor() {
-    let t = TempDir::new("hk-filters");
-    let roots = t.roots();
-    let config = config_with(&roots, &[]);
-    let Some(main) = repo(&t.0) else { return };
-    let work = t.0.join("work");
-    run(&main, &["worktree", "add", "-qb", "filter-check", work.to_str().unwrap()]);
-    put(&work.join(".gitattributes"), "*.txt filter=audit\n");
-    put(&work.join("tracked.txt"), "first");
-    run(&work, &["add", "."]);
-    run(&work, &["commit", "-qm", "tracked fixture"]);
-    // A same-length edit makes Git read content instead of deciding from the size alone.
-    let edited = work.join("tracked.txt");
-    put(&edited, "other");
-    std::fs::File::options()
-        .write(true)
-        .open(edited)
-        .unwrap()
-        .set_times(
-            std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000)),
-        )
-        .unwrap();
-
-    let clean = "printf invoked > filter-ran; cat";
-    run(&main, &["config", "filter.audit.clean", clean]);
-    let before = snapshot_files(&t.0);
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    let worktree = by_name(&found, "work");
-    assert_eq!(worktree.error.as_deref(), Some("work state not checked (filters or fsmonitor configured)"));
-    assert!(worktree.history_error.is_none());
-    assert_eq!((worktree.merged, worktree.unpushed), (false, 2));
-    assert_eq!(snapshot_files(&t.0), before);
-    assert!(!work.join("filter-ran").exists());
-    // Control: the same checkout, edits and config do invoke the filter with ordinary status.
-    run(&work, &["status", "--porcelain"]);
-    assert!(work.join("filter-ran").is_file());
-    std::fs::remove_file(work.join("filter-ran")).unwrap();
-
-    run(&main, &["config", "--unset", "filter.audit.clean"]);
-    run(&main, &["config", "filter.audit.process", "printf invoked > filter-ran"]);
-    let before = snapshot_files(&t.0);
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(
-        by_name(&found, "work").error.as_deref(),
-        Some("work state not checked (filters or fsmonitor configured)")
-    );
-    assert_eq!(snapshot_files(&t.0), before);
-    assert!(!work.join("filter-ran").exists());
-
-    run(&main, &["config", "--unset", "filter.audit.process"]);
-    run(&main, &["config", "core.fsmonitor", "true"]);
-    let before = snapshot_files(&t.0);
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(
-        by_name(&found, "work").error.as_deref(),
-        Some("work state not checked (filters or fsmonitor configured)")
-    );
-    assert_eq!(snapshot_files(&t.0), before);
-    run(&main, &["config", "--unset", "core.fsmonitor"]);
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(by_name(&found, "work").changes, 1);
-    assert!(!work.join("filter-ran").exists());
-}
-
-#[test]
 fn inventory_ignores_inherited_git_config_and_trace_targets() {
     const CHECKOUT: &str = "SWITCH_HOUSEKEEPING_TEST_REPO";
     if let Some(main) = std::env::var_os(CHECKOUT) {
@@ -573,7 +515,6 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
         let before = snapshot_files(root);
         let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
         let work = by_name(&found, "work");
-        assert_eq!(work.error.as_deref(), Some("work state not checked (filters or fsmonitor configured)"));
         assert!(work.history_error.is_none());
         assert_eq!(snapshot_files(root), before);
         return;
@@ -589,7 +530,6 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
     let global = root.join("global-config");
     let global_trace = root.join("global-trace.json");
     let env_trace = root.join("env-trace.json");
-    run(&main, &["config", "filter.audit.clean", "cat"]);
     run(&main, &["config", "--file", global.to_str().unwrap(), "trace2.eventTarget", global_trace.to_str().unwrap()]);
     for trace_env in [false, true] {
         let mut child = Command::new(std::env::current_exe().unwrap());
@@ -598,6 +538,7 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
             .env(CHECKOUT, &main)
             .env(GLOBAL_CONFIG, &global)
             .env("GIT_CONFIG", &empty)
+            .env("GIT_DIR", &empty)
             .env_remove("GIT_TRACE2_EVENT");
         if trace_env {
             child.env("GIT_TRACE2_EVENT", &env_trace).env("GIT_TRACE", &env_trace);
@@ -616,56 +557,4 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
         .unwrap();
     assert!(out.status.success());
     assert!(global_trace.is_file());
-}
-
-#[test]
-fn inventory_keeps_split_indexes_untouched_for_live_and_missing_checkouts() {
-    let t = TempDir::new("hk-split-index");
-    let roots = t.roots();
-    let config = config_with(&roots, &[]);
-    let Some(main) = repo(&t.0) else { return };
-    let live = t.0.join("live");
-    let gone = t.0.join("gone");
-    for path in [&live, &gone] {
-        run(
-            &main,
-            &["worktree", "add", "-q", "-b", path.file_name().unwrap().to_str().unwrap(), path.to_str().unwrap()],
-        );
-    }
-    let check = || {
-        let before = snapshot_files(&t.0);
-        let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-        for name in ["live", "gone"] {
-            let worktree = by_name(&found, name);
-            assert!(worktree.error.as_deref().is_some_and(|error| error.contains("split index")), "{worktree:?}");
-            assert!(worktree.history_error.is_none());
-            assert!(worktree.merged);
-        }
-        assert_eq!(snapshot_files(&t.0), before);
-        found
-    };
-    run(&main, &["config", "core.splitIndex", "true"]);
-    check();
-    run(&main, &["config", "--unset", "core.splitIndex"]);
-    for path in [&live, &gone] {
-        run(path, &["update-index", "--split-index"]);
-    }
-    let files = snapshot_files(&t.0);
-    let shared_indexes: Vec<_> =
-        files.keys().filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sharedindex.")).collect();
-    assert_eq!(shared_indexes.len(), 2);
-    for path in shared_indexes {
-        // Git can refresh a shared index's mtime on read, without changing its bytes.
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000)),
-            )
-            .unwrap();
-    }
-    std::fs::remove_dir_all(&gone).unwrap();
-    assert!(by_name(&check(), "gone").gone);
 }
