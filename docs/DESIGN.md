@@ -1065,7 +1065,7 @@ synthetic records). Anything else stays hidden rather than shown wrongly:
 | Shown as | Record |
 | --- | --- |
 | Thought | an assistant `thinking` block `{thinking, signature}` with text; about half have none (omitted thinking) and are not shown; thoughts sit inside a tool group without counting as calls. With `"thinkingDisplay":"updates"` on the record, the terminal shows the block's text as an answer line ("· …"), so Chat shows it as answer text |
-| Prompt | a long paste is recorded inside `<pasted_content id="N">` tags, which are taken out (2.1.332); where each tag stood is kept as a byte range (`pastes`), so Switch can align its own record of sent paste cards with the transcript ("Long pastes as cards", 2.1.346 records several in one message, each in its own tags); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
+| Prompt | Claude Code wraps long pastes in newline-delimited tags with matching IDs (recorded in 2.1.332 and 2.1.346). The transcript reader removes the wrappers and keeps the original prompt text for display, Copy, and search; also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
 | Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Both body sources drop the trailing advisory starting at the blank line before `<artifact-content-authored-by-others/>` |
 | Message from an agent | 2.1.330: a `user` record with `isMeta: true`, `turnOrigin: "peer"`, `origin.kind: "peer"`, and `origin.senderTaskId`, with an `<agent-message>` envelope in `message.content`. Show the nonempty `origin.body` and use `origin.name` if recorded. Ordinary mid-turn agent messages in attachments stay hidden |
 | Monitor event | 2.1.332: a task notification (next row) with `<summary>Monitor event: "…"</summary>` naming the monitor and an `<event>` holding its text |
@@ -5163,19 +5163,10 @@ the input shows every segment in order, matching each card's marker separately (
 any point inside `[Pasted text #n +m lines]`, rejecting wrong card counts and never matching short
 typed text to a marker, while also accepting a paste shown verbatim). A JSON tab sends the same
 composed text and names each card's exact text in `inline_pastes`.
-When Switch sends a message with paste cards it pairs it with the prompt written to the transcript
-(`crates/core/src/pastes.rs`, `sent-pastes.json` beside `config.json`, storing only session IDs,
-prompt offsets and byte-range pairs). JSON sends pair by UUID, and terminal sends reserve prompt
-offsets in send order. The record holds up to 500 sessions and 200 prompts each, within 8 MiB after
-merging under the file lock. A worker saves snapshots and retries pending writes. Chat,
-the Session view and the Sessions details reader decide sent-message cards strictly from that
-record, never by guessing from `<pasted_content>` tags: a paste-only message shows as a card, the
-same paste renders identically with or without a caption, typed multi-line messages stay plain text,
-and older messages with no record show as plain text as before. Clicking a sent card opens its
-shared `Arc<str>` in the viewer titled "Pasted text" with Copy, the bubble's Copy gives the full
-message, and Find searches inside cards directly without copying them. Up in the box brings a
-message with cards back as text; the text a rewind puts back is Claude Code's own (not seen with
-cards yet).
+The conversation shows the resulting prompt as ordinary text. Claude Code’s recorded paste wrappers
+are decoded by matching the opening and closing IDs and their line breaks. Literal tags in the
+paste or typed inline stay in the text. The draft-card viewer numbers CR, LF, and CRLF lines, and
+Copy from the draft or its viewer keeps the original line endings.
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
 the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new

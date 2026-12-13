@@ -22,6 +22,13 @@ pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick,
 #[cfg(not(windows))]
 pub(super) use mdshared_ui::platform::clipboard_text as text;
 
+#[cfg(windows)]
+pub(in crate::view) use windows::copy_text;
+#[cfg(not(windows))]
+pub(in crate::view) fn copy_text(text: &str) -> bool {
+    mdshared_ui::platform::set_clipboard_text(text)
+}
+
 pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
 

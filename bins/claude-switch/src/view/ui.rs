@@ -54,8 +54,6 @@ enum Action {
     Group(ItemId),
     Tool(ItemId),
     Picture(ItemId, usize),
-    /// A long paste's card in a sent message: its text in the viewer.
-    Pasted(ItemId, usize),
     File(NamedFile),
     Editor,
     Reading,
@@ -65,9 +63,9 @@ enum Action {
     /// The picture viewer's side buttons: the conversation's picture before or after this one.
     Previous,
     Next,
-    /// A code block's Copy button with the code, or a sent paste's with its text: shared, so a
-    /// big text is not copied on each redraw.
+    /// A code block’s Copy button or a draft paste’s Copy button.
     CopyCode(std::sync::Arc<str>),
+    CopyPaste(Arc<str>),
     /// Under a message: Copy (its text as shown), Rewind to here, Branch.
     CopyMessage(ItemId),
     Rewind(ItemId),
@@ -98,7 +96,7 @@ pub struct Ui {
     tool_expanded: BTreeSet<ItemId>,
     tool_jump: Option<(ItemId, bool)>,
     chat: bool,
-    cache: Option<(u64, u64, f32, f32, Palette)>,
+    cache: Option<(u64, f32, f32, Palette)>,
     generation: Option<u64>,
     offset: f32,
     max: f32,
@@ -117,9 +115,6 @@ pub struct Ui {
     selection: Option<select::Selection>,
     /// Find in the conversation (Chat), while its bar is open.
     find: Option<find::ConvFind>,
-    /// Which parts of the messages Switch sent from the message box were long pastes
-    /// (`claude_switch_core::pastes`), shared with every conversation view.
-    pastes: Option<std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>>,
     /// The conversation's bar is not the one in use (the drawer has the keyboard): no marks, no search.
     find_hidden: bool,
     /// Counts the layouts of the rows: what was found in one names rows of that one only.
@@ -249,16 +244,6 @@ impl Ui {
     pub(super) fn show_details(&mut self, side: super::chat::Side) {
         self.show(Page::Details(side));
     }
-    /// The record of which parts of sent messages were long pastes, which decides where a sent
-    /// message shows a card.
-    pub(in crate::view) fn set_pastes(
-        &mut self,
-        pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
-    ) {
-        self.pastes = Some(pastes);
-        self.cache = None;
-    }
-
     pub fn set_chat(&mut self, chat: bool) {
         if self.chat != chat {
             self.chat = chat;
@@ -675,16 +660,12 @@ impl Ui {
     }
 
     fn layout(&mut self, m: &Model, pal: &Palette, scale: f32) {
-        let pastes_rev = self
-            .pastes
-            .as_ref()
-            .map_or(0, |records| records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revision());
-        let key = (m.revision, pastes_rev, self.body.w, scale, *pal);
+        let key = (m.revision, self.body.w, scale, *pal);
         if self.cache.as_ref() != Some(&key) {
             let anchor =
                 self.rows.iter().find(|r| r.bottom() > self.offset).map(|r| (r.id.clone(), self.offset - r.top));
             let previous =
-                if self.cache.is_some_and(|(_, _, w, s, colors)| w == self.body.w && s == scale && colors == *pal) {
+                if self.cache.is_some_and(|(_, w, s, colors)| w == self.body.w && s == scale && colors == *pal) {
                     self.rows.drain(..).filter_map(|r| Some((r.id, r.body?))).collect()
                 } else {
                     Default::default()
@@ -700,9 +681,7 @@ impl Ui {
                 chat: self.chat,
                 offer: self.offer.map(|(id, _)| id),
                 awaiting: self.awaiting,
-                actions: rows::MessageActions::of(m, self.chat)
-                    // A subagent's transcript holds another file's offsets.
-                    .with_pastes(self.pastes.as_ref(), m.session_id().filter(|_| m.agent.is_none())),
+                actions: rows::MessageActions::of(m, self.chat),
                 cells,
             };
             match self.page {

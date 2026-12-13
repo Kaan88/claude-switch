@@ -187,13 +187,7 @@ impl Drop for Open {
 
 /// Reads the native text through the clipboard guard, preserving CRLF.
 pub(in crate::view::chat) fn text() -> Option<String> {
-    let _open = (0..10).find_map(|_| match Open::new(None) {
-        Ok(open) => Some(open),
-        Err(_) => {
-            std::thread::sleep(Duration::from_millis(10));
-            None
-        }
-    })?;
+    let _open = open_text(None)?;
     // SAFETY: The clipboard is open on this thread. The OS owns the text handle.
     let handle = unsafe { GetClipboardData(UNICODE_TEXT) };
     if handle.is_null() {
@@ -205,6 +199,28 @@ pub(in crate::view::chat) fn text() -> Option<String> {
         let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count) };
         decode_text(units)
     })
+}
+
+fn open_text(owner: Option<&Owner>) -> Option<Open> {
+    (0..10).find_map(|_| match Open::new(owner) {
+        Ok(open) => Some(open),
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(10));
+            None
+        }
+    })
+}
+
+/// Publishes the draft’s original line endings to CF_UNICODETEXT.
+pub(in crate::view) fn copy_text(text: &str) -> bool {
+    let Some(mut entry) = Entry::bytes(UNICODE_TEXT, &encode_text(text)) else { return false };
+    let Ok(owner) = Owner::new() else { return false };
+    let Some(open) = open_text(Some(&owner)) else { return false };
+    open.empty() && entry.publish()
+}
+
+fn encode_text(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
 }
 
 fn decode_text(units: &[u16]) -> String {
@@ -539,6 +555,16 @@ fn drain(mut tick: impl FnMut() -> RestorePoll, mut wait: impl FnMut(Instant)) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copying_draft_text_keeps_lf_and_mixed_endings_in_native_clipboard_data() {
+        for text in ["a\nb\n", "\r\n\u{e000}\tb\rc\n"] {
+            let bytes = super::encode_text(text);
+            let units: Vec<_> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+            assert_eq!(units.last(), Some(&0));
+            assert_eq!(super::decode_text(&units), text);
+        }
+    }
+
     #[test]
     fn unicode_clipboard_text_keeps_crlf_tabs_and_private_use() {
         let text = "\r\n\u{e000}\t\r\n";

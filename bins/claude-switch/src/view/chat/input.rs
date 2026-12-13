@@ -577,21 +577,6 @@ impl AppState {
             redraw |= shown
                 && (changed || catalog || suggested || reported || advanced || collected || recalled || queued || room);
         }
-        let mut paired = Vec::new();
-        for tab in &mut self.tabs.list {
-            let Some(pane) = &mut tab.pane else { continue };
-            let session = pane.pinned_id().map(str::to_owned);
-            pane.chat.pair_pastes(&pane.model, session.as_deref());
-            let found = pane.chat.take_paired_pastes();
-            if !found.is_empty() {
-                paired.push((Some(tab.id) == active, session, found));
-            }
-        }
-        for (shown, session, found) in paired {
-            if self.record_pastes(session.as_deref(), found) && shown {
-                redraw = true;
-            }
-        }
         redraw
     }
 
@@ -1563,7 +1548,7 @@ impl Chat {
     }
 
     pub(super) fn editor_copy(&mut self, cut: bool) {
-        self.editor_copy_to(cut, platform::set_clipboard_text);
+        self.editor_copy_to(cut, clipboard::copy_text);
     }
 
     /// Copy or Cut through `set_clipboard`; Cut removes the selection only once the clipboard took

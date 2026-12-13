@@ -1314,34 +1314,20 @@ fn a_long_paste_is_shown_as_its_text_without_claude_codes_tags() {
 }
 
 #[test]
-fn each_paste_is_noted_where_it_stands_in_the_prompt() {
-    // Claude Code 2.1.346: a typed line, then two pastes, each in its own tags (the same id).
-    let typed = "Fix this, it is a short typed line\n\n";
+fn adjacent_paste_wrappers_leave_the_original_segments_in_place() {
+    // Captured shape from Claude Code 2.1.346: typed text and two adjacent pastes, with one ID.
+    let typed = "Fix this, it is a short typed line";
     let first = "L".repeat(900);
     let raw = format!(
-        "{typed}<pasted_content id=\"c068\">\n{first}\n</pasted_content id=\"c068\">\n\n\n\
+        "{typed}\n\n<pasted_content id=\"c068\">\n{first}\n</pasted_content id=\"c068\">\n\n\n\
          <pasted_content id=\"c068\">\nm\nm\nm\n</pasted_content id=\"c068\">\n"
     );
     let folder = Folder::new();
     let path = folder.session();
-    fs::write(&path, [prompt(&raw), prompt("plain")].concat()).unwrap();
+    fs::write(&path, prompt(&raw)).unwrap();
     let reader = Reader::open(&path, 64 * 1024).unwrap();
-    let prompts: Vec<_> = reader
-        .items()
-        .filter_map(|(_, item)| match &item.kind {
-            ItemKind::Prompt { text, pastes, .. } => Some((text.clone(), pastes.clone())),
-            _ => None,
-        })
-        .collect();
-    let (text, pastes) = &prompts[0];
-    assert_eq!(pastes.len(), 2);
-    assert_eq!(&text[pastes[0].clone()], first);
-    assert_eq!(&text[pastes[1].clone()], "m\nm\nm");
-    assert!(text.starts_with(typed));
-    assert_eq!(prompts[1], ("plain".to_owned(), Vec::new()));
-    // Blocks are joined by a line break, and the ranges move with them.
-    let (joined, ranges) = super::prompt_join(&["a", "b <pasted_content id=\"1\">\nzz\n</pasted_content id=\"1\">"]);
-    assert_eq!((joined.as_str(), &joined[ranges[0].clone()]), ("a\nb zz", "zz"));
+    let (_, item) = reader.items().next().unwrap();
+    assert!(matches!(&item.kind, ItemKind::Prompt { text, .. } if text == &format!("{typed}{first}m\nm\nm")));
 }
 
 #[test]
@@ -1449,9 +1435,9 @@ fn an_enlarged_initial_read_returns_to_the_normal_tail_after_replacement() {
 fn the_notice_switch_put_before_a_message_is_not_part_of_the_prompt() {
     let sent = crate::goal::with_over_notice("Thanks, what changed?");
     assert_eq!(prompt_value(&sent).as_deref(), Some("Thanks, what changed?"));
-    // A paste keeps its tags here; the prompt's text is made without them (`prompt_join`).
+    // The recorded paste wrapper does not enter the displayed prompt.
     let pasted = "<pasted_content id=\"1\">\nx\n</pasted_content id=\"1\">";
-    assert_eq!(prompt_value(pasted).as_deref(), Some(pasted));
+    assert_eq!(prompt_value(pasted).as_deref(), Some("x"));
     assert_eq!(prompt_value("plain").as_deref(), Some("plain"));
     // Only at the start and only with the blank line: the user's own mention stays.
     let quoted = format!("see {}\n\nthis", crate::goal::OVER_NOTICE);
@@ -1632,11 +1618,11 @@ fn wrapped_html_and_xml_are_user_prompts_with_exact_paste_ranges() {
     let prompts: Vec<_> = reader
         .items()
         .filter_map(|(_, item)| match &item.kind {
-            ItemKind::Prompt { text, pastes, queued, .. } => Some((text.as_str(), &text[pastes[0].clone()], *queued)),
+            ItemKind::Prompt { text, queued, .. } => Some((text.as_str(), *queued)),
             _ => None,
         })
         .collect();
-    assert_eq!(prompts, [(html, html, false), (xml, xml, true)]);
+    assert_eq!(prompts, [(html, false), (xml, true)]);
 }
 
 #[test]
@@ -1660,18 +1646,18 @@ fn a_paste_wrapper_midway_through_user_markup_preserves_the_prompt() {
     .unwrap();
     let reader = Reader::open(&path, 4096).unwrap();
     let entries: Vec<_> = reader.items().map(|(_, item)| &item.kind).collect();
-    let [ItemKind::Prompt { text, pastes, .. }] = entries.as_slice() else { panic!("{entries:?}") };
+    let [ItemKind::Prompt { text, .. }] = entries.as_slice() else { panic!("{entries:?}") };
     assert_eq!(text, &format!("<root>{paste}</root>"));
-    assert_eq!(pastes, &std::iter::once(6..6 + paste.len()).collect::<Vec<_>>());
 }
 
 #[test]
-fn a_paste_wrapper_closes_only_on_its_own_id() {
-    let body = "\r\n  </pasted_content>\r\n<pasted_content id=\"other\">\nvalue\n</pasted_content id=\"other\">\t\r\n";
+fn only_newline_delimited_wrappers_are_removed_and_nested_tags_are_literal() {
+    let typed = "example <pasted_content id=\"1\">abc</pasted_content id=\"1\">";
+    let bare = "</pasted_content>";
+    let nested = "<pasted_content id=\"3589\">\ninner\n</pasted_content id=\"3589\">";
+    let other = "</pasted_content id=\"other\">";
+    let body = format!("\r\n{bare}\t\r\n{nested}\n{other}\r\n");
     let raw = format!("before<pasted_content id=\"3589\">\n{body}\n</pasted_content id=\"3589\">after");
-    let (text, pastes) = super::split_pastes(&raw);
-    assert_eq!(text, format!("before{body}after"));
-    let [range] = pastes.as_slice() else { panic!("{pastes:?}") };
-    assert_eq!(&text[range.clone()], body);
-    assert_eq!(super::unwrap_pastes(&raw), text);
+    assert_eq!(prompt_value(typed).as_deref(), Some(typed));
+    assert_eq!(super::unwrap_pastes(&raw), format!("before{body}after"));
 }

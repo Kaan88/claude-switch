@@ -115,11 +115,7 @@ fn queued_messages_are_closed_by_name_by_one_result() {
 fn a_stop_with_cancel_queued_puts_the_queued_text_back() {
     let (s, events) = replay("stop", None);
     // The queued message's `cancelled` frame comes before the Stop's reply (lines 54-55).
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &["Reply with exactly the word five."]))
-    );
+    assert!(events.contains(&Event::PutBack { texts: vec!["Reply with exactly the word five.".into()] }));
     assert!(s.at_rest(), "{:?} {:?}", s.phase(), s.sent());
     assert!(events.iter().any(|e| matches!(e, Event::AskGone { .. })));
 }
@@ -263,7 +259,7 @@ fn replies_after_their_time_are_still_read_and_each_timeout_leaves_controls_usab
     assert!(!s.stopping(), "Stop is usable again");
     s.feed(parse(&lifecycle("u2", "cancelled")), t0());
     let events = s.feed(parse(&reply(&stop, r#"{"still_queued":[],"cancelled":["u2"]}"#)), t0());
-    assert!(events.iter().any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &["queued"])), "{events:?}");
+    assert!(events.contains(&Event::PutBack { texts: vec!["queued".into()] }), "{events:?}");
     // Cancel: the bubble offers its controls again after the time; a late `cancelled` still
     // puts the text back.
     s.say("u3".into(), Content::Text("take back".into()), t0()).unwrap();
@@ -274,7 +270,7 @@ fn replies_after_their_time_are_still_read_and_each_timeout_leaves_controls_usab
     assert_eq!(s.tick(t0() + REPLY_TIME), [Event::NoReply { what: "cancel a message" }]);
     assert!(s.queued().any(|m| m.uuid == "u3" && !m.asked), "Cancel and Send now are back");
     let events = s.feed(parse(&reply(&cancel, r#"{"cancelled":true,"message_uuid":"u3"}"#)), t0());
-    assert!(events.iter().any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &["take back"])), "{events:?}");
+    assert!(events.contains(&Event::PutBack { texts: vec!["take back".into()] }), "{events:?}");
     assert!(!s.queued().any(|m| m.uuid == "u3"));
 }
 
@@ -355,14 +351,14 @@ fn stop_names_its_turn_and_puts_cancelled_messages_back() {
     assert_eq!((turn.as_slice(), *spare_background, *cancel_queued), (&["u1".to_owned()][..], true, true));
     // Recorded order (`stop.jsonl` lines 54-55): the queued message's `cancelled` frame first, then
     // the Stop's reply naming it.
-    assert_eq!(s.feed(parse(&lifecycle("u2", "cancelled")), t0()), [Event::MessageCancelled { uuid: "u2".into() }]);
+    assert!(s.feed(parse(&lifecycle("u2", "cancelled")), t0()).is_empty());
     let events = s.feed(
         parse(&format!(
             r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"still_queued":[],"cancelled":["u2"]}}}}}}"#
         )),
         t0(),
     );
-    assert!(events.iter().any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &["second, queued"])));
+    assert!(events.contains(&Event::PutBack { texts: vec!["second, queued".into()] }));
     assert!(s.stopping(), "until the result");
     s.feed(parse(&result("s1", &["u1"])), t0());
     assert!(!s.stopping());
@@ -560,12 +556,9 @@ fn cancelling_one_queued_message_puts_its_text_back_even_after_its_cancelled_fra
     let (id, body) = last_request(&mut s);
     assert_eq!(body, Request::CancelMessage { message_uuid: "u2".into() });
     // Recorded order (Stage 0): the `cancelled` frame first, then the reply.
-    assert_eq!(s.feed(parse(&lifecycle("u2", "cancelled")), t0()), [Event::MessageCancelled { uuid: "u2".into() }]);
+    assert!(s.feed(parse(&lifecycle("u2", "cancelled")), t0()).is_empty());
     let events = s.feed(parse(&reply(&id, r#"{"cancelled":true,"message_uuid":"u2"}"#)), t0());
-    assert!(
-        events.iter().any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &["take me back"])),
-        "{events:?}"
-    );
+    assert!(events.contains(&Event::PutBack { texts: vec!["take me back".into()] }), "{events:?}");
     assert_eq!(s.queued().map(|m| m.uuid.as_str()).collect::<Vec<_>>(), ["u3"], "the others stay queued");
 }
 
@@ -732,9 +725,7 @@ fn the_end_gives_back_what_claude_code_had_not_taken() {
     s.take_outbox();
     s.say("u1".into(), Content::Text("typed while starting".into()), t0()).unwrap();
     let events = s.ended(Some(1));
-    assert!(
-        matches!(&events[..], [Event::PutBack { texts, .. }, Event::Ended { code: Some(1) }] if texts == &["typed while starting"])
-    );
+    assert_eq!(events, [Event::PutBack { texts: vec!["typed while starting".into()] }, Event::Ended { code: Some(1) }]);
     assert!(s.sent().is_empty() && s.queued().next().is_none(), "no bubble is left with a dead Cancel");
     // Ended in a turn: the queued messages come back, the started one and Switch's own do not.
     let mut s = ready("s1");
@@ -745,7 +736,7 @@ fn the_end_gives_back_what_claude_code_had_not_taken() {
     s.say("u4".into(), Content::Text("confirmed queued".into()), t0()).unwrap();
     s.feed(parse(&lifecycle("u4", "queued")), t0());
     let events = s.ended(None);
-    assert!(matches!(&events[0], Event::PutBack { texts, .. } if texts == &["queued", "confirmed queued"]));
+    assert_eq!(events[0], Event::PutBack { texts: vec!["queued".into(), "confirmed queued".into()] });
     assert!(s.sent().is_empty());
     // Ended at rest with nothing on its way: nothing to give back.
     let mut s = ready("s1");
@@ -931,10 +922,7 @@ fn switchs_own_messages_are_never_given_back() {
     assert!(s.queued().any(|m| m.uuid == "g1" && m.own), "it still shows as queued");
     let stop = s.stop(t0()).unwrap();
     let events = s.feed(parse(&reply(&stop, r#"{"still_queued":[],"cancelled":["u2","g1"]}"#)), t0());
-    assert!(
-        events.iter().any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &["mine, queued"])),
-        "{events:?}"
-    );
+    assert!(events.contains(&Event::PutBack { texts: vec!["mine, queued".into()] }), "{events:?}");
     assert!(s.sent().iter().all(|m| m.uuid == "u1"), "both cancelled ones are gone");
     // Held while starting, then a version refused: only the user's text comes back.
     let mut s = Session::new(Some("s1".into()));

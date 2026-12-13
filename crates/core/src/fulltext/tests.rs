@@ -28,6 +28,8 @@ fn review_search_finds_human_queued_and_pasted_prompts_only() {
         queued("human", json!([{"type":"text","text":"needle two"},{"type":"image","source":{"data":"private"}}])),
         queued("peer", json!("needle private")),
         json!({"type":"user","message":{"content":"<pasted_content id=\"1\">\nneedle three\n</pasted_content id=\"1\">"}}),
+        json!({"type":"user","message":{"content":"<root>\n\n<pasted_content id=\"c068\">\nneedle four\n</pasted_content id=\"c068\">\n</root>"}}),
+        json!({"type":"user","message":{"content":"<ide_selection><pasted_content id=\"c068\">\nneedle private\n</pasted_content id=\"c068\"></ide_selection>"}}),
         json!({"type":"assistant","parentToolUseId":"nested","message":{"content":"needle private"}}),
     ].iter().map(|r| format!("{r}\n")).collect();
     let mut hits = Hits::default();
@@ -36,6 +38,9 @@ fn review_search_finds_human_queued_and_pasted_prompts_only() {
         hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(),
         ["needle one", "needle two", "needle three"]
     );
+    assert_eq!(hits.more, 1);
+    Query::new("needle four").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["<root>needle four</root>"]);
     assert_eq!(hits.more, 0);
 }
 

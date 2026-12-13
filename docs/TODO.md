@@ -44,6 +44,24 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 ## Open
 
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
+- **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
+  `07600189`. The preserved branch has conversation cards, Find, the text viewer, and a
+  `sent-pastes.json` range index. Astra’s review and the preceding sent-side reviews:
+  - Pair JSON sends by UUID. Reserve terminal offsets in send order for plain and card sends,
+    discard confirmed cancellations, and retire missed sends without blocking later cards.
+    Reproduce two identical sends, a cancelled send followed by the same text, a plain send then
+    an identical card plus seven more sends before the transcript catches up, and two pending
+    sends that see an unrelated prompt across separate polls.
+  - Align indented paste-only prompts from byte zero. Consume picture markers only for confirmed
+    pictures. Preserve markup around a paste and its literal closing tags, including a nested
+    wrapper with the same ID. Require Claude Code’s delimiter newlines so a typed inline tag
+    example stays verbatim. Verify pasted XML appears and can be found in search.
+  - Apply retention after merging under the file lock (including the 201st prompt and the 8 MiB
+    limit). Save snapshots outside the renderer mutex and retry pending writes after contention.
+  - On Windows keep LF when copying a sent card or the full sent message. Number CR-only text
+    correctly in the viewer. Carry over the corresponding draft viewer, clipboard, and transcript
+    fixes from PR #45 when reopening this work.
+
 - **"Clean up duplicates…" in the session list** (owner, 2026-12-13): handovers no longer leave duplicates, but copies still collect (Open a copy, forks, `--fork-session`, account copies from before `account_copy.rs`). A manual scan on 2026-12-10 found 8: sessions whose every user and assistant record (matched by content, not uuid) is also in a longer session that begins the same. An action lists them first (name, folder, date, the session that holds it all), then sends the ticked ones to the Recycle Bin through `delete::delete` (transcript and its own folder). Never a running session, nothing changed in the last 15 minutes, and two sessions that went on separately from one handover note are not duplicates (each holds turns the other lacks). The same scan's other rule, an original with no turns after a handover note that names it, is a second category for older leftovers.
 - **A housekeeping page** (owner, 2026-12-13): one place that lists what is left behind, with sizes, and removes it on a click: git worktrees of the session folders' repositories (branch merged or not, uncommitted or unpushed work named, `git worktree remove` only when clean), folders that once were worktrees and are no longer registered, handover notes in `%APPDATA%\\claude-switch\\handover` whose sessions are gone, `marks.json` entries for sessions that no longer exist (67 of 258 on 2026-12-13), and build output (the cargo build folders under `D:\\cargo-build`, `E:\\cargo-target`) with the free space of each drive. Nothing is removed without the list shown first; worktrees with work in them are only listed.
 - **MCP tasks lose their worker, name and effort after a handover** (owner, 2026-12-13): a worker job started before a handover shows in the new session's panel without the worker (agent), the job's label and the effort. Those come only from the `run` call's input (`WorkerCall::from_input`, `crates/core/src/bridge.rs`; `McpTask::worker_call`, `crates/core/src/transcript/background.rs`), and the new session's transcript holds no `run` call: the task is carried from the left session or known only from a later `result` call (`JobSeen`), so `worker_call` is empty. The left transcript may be gone too (the original goes to the Recycle Bin after the handover). Fix: carry the `WorkerCall` with the task when work is carried over from a left session, and keep it beyond that transcript's life (for example per job id in Switch's own state, written when the `run` call is first read), or fill it from the bridge's `list` for the job. Check the new-tab handover as well as the in-place one.
@@ -150,28 +168,14 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 
 ## Completed follow-ups
 
-- **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13; done 2026-12-13 on
-  `todo/paste-cards`): a paste Claude Code would show as its marker (more than 800 UTF-16 units or
-  more than two line breaks, measured on 2.1.346) goes in at the caret, replacing any selection, as
-  a mark in the box and a card sharing the attachment strip above the text (first line, cached
-  "Pasted text · N lines", Show in text field › as one exact undo step, ×, click to view without
-  copying). Both terminal and JSON tabs send the exact same draft byte for byte in position without
-  trimming (terminal: each typed segment and card as its own bracketed paste, echo matching each
-  card's marker separately with wraps anywhere and exact counts; JSON: composed text with
-  `inline_pastes`). Switch records each sent message's pasted byte ranges in `sent-pastes.json`
-  (no text stored) and displays sent cards strictly from that record in Chat, Session view and
-  details (paste-only messages show as cards; older messages with no record stay plain text).
-  Decided: several pastes stay in draft order; rich paste converts first; pictures and files share
-  the strip; commands, shell lines and the subagent composer keep long pastes as plain text; saved
-  drafts expand cards in place; Find searches inside cards without copying. DESIGN.md "Long pastes
-  as cards". Checked: unit tests (threshold, cursor/selection replacement, byte-exact terminal and
-  JSON sends, exact undo of Show in text field, subagent send, sent-paste record & display, wrapped
-  markers and wrong counts, zero-copy viewer & Find), Claude Code 2.1.346 in a terminal by hand
-  (markers, transcript tags, `inline_pastes`), offscreen shots (`chat_shots`, state `pasted`). PR #45
-  rework added regressions for private-use text, CRLF and tabs, completion and shell refusal,
-  whitespace cards, duplicate and cancelled sends, indented pastes, and persistence limits and retry. Not
-  seen: the running app on Windows or macOS against a real Claude Code, and a rewind's text for a
-  message with cards.
+- **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13; done on
+  `todo/paste-cards`): a paste Claude Code would show as its marker goes in at the caret as
+  a pill in the box and a card in the attachment strip. The viewer opens the original text and
+  Copy keeps its line endings. Show in text field and Remove are undoable. Both send paths keep
+  each paste’s original bytes in place. Rich paste converts first, and commands, shell lines,
+  and the subagent composer take plain text. Saved and queued-apart drafts expand cards in place.
+  Sent messages show as ordinary prompts after Claude Code’s paste wrappers are decoded. The
+  separate sent-card entry names the preserved branch. See DESIGN.md “Long pastes as cards.”
 
 - **Session records of ended processes** (owner, 2026-12-13; done 2026-12-13 on
   `todo/ended-records`): Claude Code leaves `sessions/<pid>.json` behind when its process ends

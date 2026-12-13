@@ -1,19 +1,11 @@
-//! Long pastes in the message box: a card instead of the text itself, standing in the draft where
-//! it was pasted, so that Claude Code records it in its own tags and the sent message shows the
-//! same card (owner, 2026-12-13; `ui::rows::PasteCard`).
+//! Long pastes in the composer. Each card stands where its text was pasted.
 //!
 //! A display slot supplies one caret step. Only its recorded byte position identifies a card.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::Arc;
 
-use claude_switch_core::pastes;
-use claude_switch_core::transcript::{ItemId, ItemKind};
-
 use super::Chat;
-use super::submission::screen::PASTES_APART;
-use crate::view::model::Model;
 
 /// Claude Code's own size for its `[Pasted text #n +m lines]` marker (2.1.346, measured): more
 /// than 800 characters (UTF-16 units) or more than two line breaks.
@@ -32,12 +24,12 @@ pub(super) fn long(text: &str) -> bool {
 }
 
 /// CRLF counts as one break. Lone CR and LF each count as one as well.
-pub(super) fn line_breaks(text: &str) -> usize {
+pub(in crate::view) fn line_breaks(text: &str) -> usize {
     text.match_indices(['\r', '\n']).filter(|&(at, ending)| ending == "\n" || !text[at + 1..].starts_with('\n')).count()
 }
 
-/// First nonblank line and line count, shared by drafts and sent cards.
-pub(in crate::view) fn paste_summary(text: &str) -> (&str, usize) {
+/// First nonblank line and line count for a draft card.
+fn paste_summary(text: &str) -> (&str, usize) {
     let first = text.split(['\r', '\n']).map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
     let lines = (line_breaks(text) + usize::from(!text.ends_with(['\r', '\n']))).max(1);
     (first, lines)
@@ -84,49 +76,6 @@ pub(super) enum Part<'a> {
     /// What the user typed, between the pastes.
     Typed(&'a str),
     Paste(&'a Paste),
-}
-
-/// A message waiting for the transcript's record of it: its text as sent, where
-/// its pastes stand in it, the session and reading of the transcript, and where that transcript
-/// ended when it went (only a prompt written after it can be its record).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SentPastes {
-    text: String,
-    pastes: Vec<Range<usize>>,
-    session: Option<String>,
-    generation: u64,
-    floor: u64,
-    source: PasteSource,
-    id: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PasteSource {
-    Terminal,
-    Json(String),
-}
-
-/// How many sent messages wait for their record at most; the oldest go first.
-const MOST_PENDING: usize = 8;
-
-/// What was sent for a draft with cards: the parts between the separators of `expected`, every
-/// second one a paste (`submission::message_bytes`).
-pub(super) fn sent(expected: &str) -> Option<(String, Vec<Range<usize>>)> {
-    if !expected.contains(PASTES_APART) {
-        return None;
-    }
-    let mut text = String::new();
-    let mut pastes = Vec::new();
-    for (i, part) in expected.split(PASTES_APART).enumerate() {
-        // What Switch put in front of the message (goal-over notice) is not part of the prompt.
-        let part = if i == 0 { claude_switch_core::goal::without_over_notice(part) } else { part };
-        let start = text.len();
-        text.push_str(part);
-        if i % 2 == 1 {
-            pastes.push(start..text.len());
-        }
-    }
-    Some((text, pastes))
 }
 
 impl Chat {
@@ -217,103 +166,5 @@ impl Chat {
     #[cfg(test)]
     pub(super) fn send_draft(&self) -> Option<(Vec<u8>, String)> {
         super::submission::message_bytes(&self.chips, &self.parts(), false)
-    }
-
-    /// Terminal sends reserve prompts in order, including those without cards. JSON sends
-    /// have a UUID, so only those with cards need to wait for a prompt.
-    pub(super) fn note_pastes(
-        &mut self,
-        text: String,
-        pastes: Vec<Range<usize>>,
-        session: Option<&str>,
-        generation: u64,
-        floor: u64,
-        source: PasteSource,
-    ) -> Option<u64> {
-        if pastes.is_empty() && matches!(source, PasteSource::Json(_)) {
-            return None;
-        }
-        self.paste_send_id = self.paste_send_id.wrapping_add(1);
-        let id = self.paste_send_id;
-        self.pastes_pending.push(SentPastes {
-            text,
-            pastes,
-            session: session.map(str::to_owned),
-            generation,
-            floor,
-            source,
-            id,
-        });
-        if self.pastes_pending.len() > MOST_PENDING {
-            self.pastes_pending.remove(0);
-        }
-        Some(id)
-    }
-
-    pub(super) fn cancel_json_pastes(&mut self, ids: &[String]) {
-        self.pastes_pending.retain(|sent| {
-            !matches!(&sent.source, PasteSource::Json(uuid) if ids.iter().any(|id| id.eq_ignore_ascii_case(uuid)))
-        });
-    }
-
-    pub(super) fn cancel_terminal_paste(&mut self, id: u64) {
-        self.pastes_pending.retain(|sent| sent.id != id);
-    }
-
-    /// Reserves terminal prompt offsets in send order. JSON prompts carry the sender’s UUID.
-    pub(in crate::view) fn pair_pastes(&mut self, model: &Model, session: Option<&str>) {
-        let Some(session) = session.filter(|_| model.agent.is_none()) else { return };
-        let generation = model.chat.generation;
-        let mut last = self.paste_terminal_offset.filter(|(g, _)| *g == generation).map(|(_, at)| at);
-        let mut terminal_paired = None;
-        let mut expired_at = None;
-        self.pastes_pending.retain(|sent| {
-            if sent.generation != generation || sent.session.as_deref().is_some_and(|s| s != session) {
-                return true;
-            }
-            let terminal = matches!(sent.source, PasteSource::Terminal);
-            let floor = if terminal { sent.floor.max(last.map_or(0, |at| at.saturating_add(1))) } else { sent.floor };
-            // Another terminal send may match the prompt that closed the previous window.
-            let floor = if terminal { floor.max(expired_at.unwrap_or(0)) } else { floor };
-            let from = ItemId { offset: floor, block: 0 };
-            for (id, item) in model.items.range(from..) {
-                let ItemKind::Prompt { text, uuid, pastes, pictures, synthetic: false, queued } = &item.kind else {
-                    continue;
-                };
-                if let PasteSource::Json(sent_uuid) = &sent.source
-                    && !uuid.as_ref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(sent_uuid))
-                {
-                    continue;
-                }
-                if let Some(ranges) = pastes::placed(text, pastes, &sent.text, &sent.pastes, pictures.len()) {
-                    if terminal {
-                        last = Some(id.offset);
-                        terminal_paired = Some(sent.id);
-                    }
-                    if !ranges.is_empty() {
-                        self.pastes_paired.push((id.offset, ranges));
-                    }
-                    return false;
-                }
-                // A terminal send can appear in the running turn’s queue or start the next turn.
-                // Once that turn’s prompt is present, a still-unmatched send has missed its window.
-                if terminal && !queued && expired_at != Some(id.offset) {
-                    expired_at = Some(id.offset);
-                    return false;
-                }
-            }
-            true
-        });
-        // A newer queued send can be recorded before the next turn starts. Its reservation
-        // closes the window for older terminal sends still waiting for a match.
-        if let Some(paired) = terminal_paired {
-            self.pastes_pending.retain(|sent| !matches!(sent.source, PasteSource::Terminal) || sent.id > paired);
-        }
-        self.paste_terminal_offset = last.map(|at| (generation, at));
-    }
-
-    /// The records paired since the last look (`pair_pastes`), for the caller to keep.
-    pub(in crate::view) fn take_paired_pastes(&mut self) -> Vec<(u64, Vec<Range<usize>>)> {
-        std::mem::take(&mut self.pastes_paired)
     }
 }

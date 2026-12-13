@@ -38,7 +38,6 @@ pub mod mcp_servers;
 pub mod meaning;
 mod merge;
 pub mod naming;
-pub mod pastes;
 pub mod pieces;
 #[cfg(unix)]
 pub mod procfs;

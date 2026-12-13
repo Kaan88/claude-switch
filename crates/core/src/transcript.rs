@@ -113,11 +113,6 @@ pub enum NoticeKind {
 pub enum ItemKind {
     Prompt {
         text: String,
-        /// Claude Code writes the stream sender’s UUID on the user record.
-        uuid: Option<String>,
-        /// Where in `text` each long paste stands, in order: Claude Code recorded it inside
-        /// `<pasted_content>` tags, which are taken out. Chat shows each as a card.
-        pastes: Vec<std::ops::Range<usize>>,
         pictures: Vec<Picture>,
         synthetic: bool,
         /// Sent while a turn ran (a `queued_command` record): Claude Code hands it to the running
@@ -1243,18 +1238,10 @@ impl View {
                         }
                         self.chat.observe(offset, ChatPhase::Active);
                     }
-                    let (text, pastes) = prompt_join(&texts);
                     self.add(
                         id(0),
                         timestamp,
-                        ItemKind::Prompt {
-                            text,
-                            uuid: value["uuid"].as_str().map(str::to_owned),
-                            pastes,
-                            pictures,
-                            synthetic,
-                            queued: false,
-                        },
+                        ItemKind::Prompt { text: texts.join("\n"), pictures, synthetic, queued: false },
                         changes,
                     );
                 }
@@ -1388,15 +1375,8 @@ impl View {
                     }
                     if !texts.is_empty() || !pictures.is_empty() {
                         self.chat.observe(offset, ChatPhase::Active);
-                        let (text, pastes) = prompt_join(&texts);
-                        let item = ItemKind::Prompt {
-                            text,
-                            uuid: value["uuid"].as_str().map(str::to_owned),
-                            pastes,
-                            pictures,
-                            synthetic: false,
-                            queued: true,
-                        };
+                        let item =
+                            ItemKind::Prompt { text: texts.join("\n"), pictures, synthetic: false, queued: true };
                         self.add(id(0), timestamp, item, changes);
                     }
                 } else if let Some((kind, text)) = notices::attachment(attachment) {
@@ -1722,94 +1702,75 @@ fn prompt_value(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     // What Switch put in front of the message is not the user's text.
     let text = crate::goal::without_over_notice(text);
-    if !crate::prompt_clean::internal_prefix(text.trim_start()) && paste_wrappers(text).next().is_some() {
-        return Some(Cow::Borrowed(text));
+    if !crate::prompt_clean::internal_prefix(text.trim_start())
+        && let pasted @ Cow::Owned(_) = unwrap_pastes(text)
+    {
+        return Some(pasted);
     }
     prompt_text(text).map(Cow::Borrowed)
 }
 
-/// A prompt's blocks as one text, a line break between them, with the paste tags taken out; and
-/// where in that text each paste's own text stands (owner, 2026-12-13: a paste shows as a card).
-pub(crate) fn prompt_join<S: AsRef<str>>(blocks: &[S]) -> (String, Vec<std::ops::Range<usize>>) {
-    let mut text = String::new();
-    let mut pastes = Vec::new();
-    for (i, block) in blocks.iter().enumerate() {
-        if i > 0 {
-            text.push('\n');
-        }
-        let start = text.len();
-        let (plain, ranges) = split_pastes(block.as_ref());
-        text.push_str(&plain);
-        pastes.extend(ranges.into_iter().map(|r| r.start + start..r.end + start));
-    }
-    (text, pastes)
-}
-
-/// The text with every `<pasted_content …>` tag pair taken out around what it holds.
+/// Removes only Claude Code’s newline-delimited paste wrappers, keeping their contents intact.
 pub(crate) fn unwrap_pastes(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains(PASTE_OPEN) {
+    let mut wrappers = paste_wrappers(text).peekable();
+    if wrappers.peek().is_none() {
         return text.into();
     }
-    split_pastes(text).0.into()
-}
-
-// Recorded by 2.1.332 and 2.1.346. Even the closing tag includes the quoted ID.
-const PASTE_OPEN: &str = "<pasted_content id=\"";
-const PASTE_CLOSE: &str = "</pasted_content id=\"";
-
-fn paste_id(after_prefix: &str) -> Option<(&str, usize)> {
-    let (id, tail) = after_prefix.split_once('"')?;
-    if id.is_empty()
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || !tail.starts_with('>')
-    {
-        return None;
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (wrapper, body) in wrappers {
+        // Ordinary user records enclose each expanded marker in two LF before it and one
+        // after it. Queued transcripts can also contain just the inner envelope.
+        let before = &text[at..wrapper.start];
+        let after = &text[wrapper.end..];
+        if let Some(prefix) = before.strip_suffix("\n\n").filter(|_| after.starts_with('\n')) {
+            out.push_str(prefix);
+            at = wrapper.end + 1;
+        } else {
+            out.push_str(before);
+            at = wrapper.end;
+        }
+        out.push_str(body);
     }
-    Some((id, id.len() + 2))
+    out.push_str(&text[at..]);
+    out.into()
 }
 
-/// Matched outer wrappers, with their contents kept verbatim between the delimiter lines.
-fn paste_wrappers(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
-    let mut closings = HashMap::<&str, Vec<(usize, usize)>>::new();
-    if text.contains(PASTE_OPEN) {
-        for (at, _) in text.match_indices(PASTE_CLOSE) {
-            let prefix_end = at + PASTE_CLOSE.len();
-            if let Some((id, len)) = paste_id(&text[prefix_end..]) {
-                closings.entry(id).or_default().push((at, prefix_end + len));
+/// Outermost wrappers with matching IDs. Track repeated IDs as a stack, so an entire nested
+/// wrapper inside a paste stays part of the pasted text.
+pub(crate) fn paste_wrappers(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    const TAG: &str = "pasted_content id=\"";
+    let mut openings = HashMap::<&str, Vec<usize>>::new();
+    let mut pairs = Vec::new();
+    for (at, _) in text.match_indices(TAG) {
+        let start = at + TAG.len();
+        let Some((id, tail)) = text[start..].split_once('"') else { continue };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            continue;
+        }
+        let end = start + id.len() + 2;
+        if text[..at].ends_with("<") && tail.starts_with(">\n") {
+            openings.entry(id).or_default().push(pairs.len());
+            pairs.push((at - 1, end + 1, None));
+        } else if text[..at].ends_with("\n</")
+            && tail.starts_with('>')
+            && let Some(index) = openings.get_mut(id).and_then(Vec::pop)
+        {
+            let close = at - 3;
+            if pairs[index].1 <= close {
+                pairs[index].2 = Some((close, end));
             }
         }
     }
     let mut end = 0;
-    text.match_indices(PASTE_OPEN).filter_map(move |(at, _)| {
-        if at < end {
+    pairs.into_iter().filter_map(move |(start, body, closing)| {
+        let (close, after) = closing?;
+        if start < end {
             return None;
         }
-        let prefix_end = at + PASTE_OPEN.len();
-        let (id, len) = paste_id(&text[prefix_end..])?;
-        let start = prefix_end + len;
-        let candidates = closings.get(id)?;
-        let &(close, after) = candidates.get(candidates.partition_point(|&(offset, _)| offset < start))?;
         end = after;
-        let body = &text[start..close];
-        let body = body.strip_prefix('\n').unwrap_or(body);
-        let body = body.strip_suffix('\n').unwrap_or(body);
-        Some((at..after, body))
+        Some((start..after, &text[body..close]))
     })
-}
-
-/// Removes matched wrappers and records the byte range of each paste in the result.
-pub(crate) fn split_pastes(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
-    let mut out = String::with_capacity(text.len());
-    let mut ranges = Vec::new();
-    let mut at = 0;
-    for (wrapper, body) in paste_wrappers(text) {
-        out.push_str(&text[at..wrapper.start]);
-        ranges.push(out.len()..out.len() + body.len());
-        out.push_str(body);
-        at = wrapper.end;
-    }
-    out.push_str(&text[at..]);
-    (out, ranges)
 }
 
 /// Claude Code's record of an Esc: `[Request interrupted by user]`, `… for tool use]`.

@@ -46,8 +46,18 @@ pub(crate) fn strip_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> Vec
             start = stop;
         }
     };
-    while let Some(open) = text[offset..].find("<system-reminder") {
-        let open = offset + open;
+    let mut wrappers = crate::transcript::paste_wrappers(&text).peekable();
+    let reminders = text.match_indices("<system-reminder");
+    for (open, _) in reminders {
+        if open < offset {
+            continue;
+        }
+        while wrappers.peek().is_some_and(|(span, _)| span.end <= open) {
+            wrappers.next();
+        }
+        if wrappers.peek().is_some_and(|(span, _)| span.contains(&open)) {
+            continue;
+        }
         keep(offset, open);
         let Some(close) = text[open..].find("</system-reminder>") else { return result };
         offset = open + close + "</system-reminder>".len();
@@ -98,12 +108,19 @@ pub(crate) fn internal_prefix(text: &str) -> bool {
 pub(crate) fn prompt_blocks<'a>(blocks: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = String> {
     let mut cleaned = strip_blocks(blocks);
     for block in &mut cleaned {
-        if let std::borrow::Cow::Owned(text) = crate::transcript::unwrap_pastes(block) {
-            *block = text;
+        let leading = block.trim_start();
+        if internal_prefix(leading) {
+            cleaned.clear();
+            break;
         }
-    }
-    if cleaned.iter().any(|block| block.trim_start().starts_with('<')) {
-        cleaned.clear();
+        match crate::transcript::unwrap_pastes(block) {
+            std::borrow::Cow::Owned(text) => *block = text,
+            std::borrow::Cow::Borrowed(_) if leading.starts_with('<') => {
+                cleaned.clear();
+                break;
+            }
+            std::borrow::Cow::Borrowed(_) => {}
+        }
     }
     cleaned.into_iter().filter(|block| !block.trim().is_empty())
 }

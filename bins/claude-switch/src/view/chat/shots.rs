@@ -230,42 +230,6 @@ fn shot(state: &str, dark: bool, size: Size) -> Bitmap {
                 chat.paste_card(log.collect::<Vec<_>>().join("\n"));
                 chat.chips.push(super::Chip::Path("notes.md".into()));
             }
-            if state == "pasted" {
-                // The first message as typed with a long paste: a card above the typed words,
-                // where Switch recorded the paste.
-                let log = (1..=40)
-                    .map(|n| format!("2026-12-13 09:14:{n:02} WARN tiles: evicted z12 tile {n}"))
-                    .collect::<Vec<_>>();
-                let log = log.join("\n");
-                let typed = "Why does the cache evict this often? The log:";
-                let at = typed.len() + 2;
-                let found = {
-                    let pane = pane(&mut st, id);
-                    let session = pane.model.session_id().map(str::to_owned);
-                    let first = pane
-                        .model
-                        .items
-                        .iter()
-                        .find(|(_, item)| matches!(item.kind, ItemKind::Prompt { .. }))
-                        .map(|(id, _)| *id);
-                    if let Some(item) = first.and_then(|id| pane.model.items.get_mut(&id)) {
-                        let text = format!("{typed}\n\n{log}\n");
-                        item.kind = ItemKind::Prompt {
-                            text,
-                            uuid: None,
-                            pastes: std::iter::once(at..at + log.len()).collect(),
-                            pictures: Vec::new(),
-                            synthetic: false,
-                            queued: false,
-                        };
-                    }
-                    (session, first)
-                };
-                if let (Some(session), Some(id)) = found {
-                    let mut records = st.sent_pastes.lock().unwrap();
-                    records.record(&session, id.offset, std::slice::from_ref(&(at..at + log.len())), 0);
-                }
-            }
             if state == "steps" || state == "long-diff" {
                 // The run of calls with its failed call, and the edit, opened as a click would.
                 let pane = pane(&mut st, id);

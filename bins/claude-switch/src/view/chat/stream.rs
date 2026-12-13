@@ -326,15 +326,10 @@ pub(crate) fn drain(
                 super::question::stream_card::background_failed(&mut pane.chat, what);
             }
             Event::Unconfirmed { .. } => pane.chat.refused(UNCONFIRMED, None),
-            Event::MessageCancelled { uuid } => pane.chat.cancel_json_pastes(std::slice::from_ref(&uuid)),
-            // Stop cancelled queued messages: their text goes back into the box (owner, Q9).
-            Event::PutBack { texts, uuids } => {
-                pane.chat.cancel_json_pastes(&uuids);
-                // Given back: never recorded, so no goal pairs a prompt with them.
+            // Stop cancelled queued messages: their text goes back into the box.
+            Event::PutBack { texts } => {
                 pane.chat.drop_entered_texts(&texts);
-                if !texts.is_empty() {
-                    put_back(&mut pane.chat, texts.join("\n\n"));
-                }
+                put_back(&mut pane.chat, texts.join("\n\n"));
             }
             Event::Ended { .. } => {
                 if let Some((_, line, _)) = st.plan_then.take() {
@@ -464,20 +459,8 @@ fn handover_read(
     true
 }
 
-type TextParts = (String, Vec<std::ops::Range<usize>>);
-
-struct StreamMessage {
-    content: Content,
-    text: String,
-    ranges: Vec<std::ops::Range<usize>>,
-}
-
-/// The composer's message, as the terminal path would send it: attached paths, then the text
-/// with each long paste where its mark stands, and the pasted pictures as image blocks after it
-/// (Stage 0: an image block with text in one message was answered). Nothing is added for
-/// Ultracode: it is Claude Code's own session switch (`/effort ultracode`), as in a terminal tab.
-/// With the message's text and where each long paste stands in it.
-fn message(chat: &super::Chat) -> Result<Option<StreamMessage>, &'static str> {
+/// The composer’s expanded draft with attached paths, then any pictures as image blocks.
+fn message(chat: &super::Chat, text: &str) -> Result<Option<Content>, &'static str> {
     let mut images = Vec::new();
     for chip in &chat.chips {
         match chip {
@@ -496,39 +479,18 @@ fn message(chat: &super::Chat) -> Result<Option<StreamMessage>, &'static str> {
             super::Chip::Loading(_) | super::Chip::PictureFailed => return Err(PICTURE_UNREADABLE),
         }
     }
-    let text = text_of(chat)?;
     if images.is_empty() {
-        return Ok(text.map(|(text, ranges)| StreamMessage { content: Content::Text(text.clone()), text, ranges }));
+        return Ok((!text.trim().is_empty() || chat.pasted()).then(|| Content::Text(text.to_owned())));
     }
-    let (text, ranges) = text.unwrap_or_default();
-    let mut parts: Vec<Part> = (!text.is_empty()).then(|| Part::Text(text.clone())).into_iter().collect();
+    let mut parts: Vec<Part> = (!text.is_empty()).then(|| Part::Text(text.to_owned())).into_iter().collect();
     parts.extend(images);
-    Ok(Some(StreamMessage { content: Content::Parts(parts), text, ranges }))
+    Ok(Some(Content::Parts(parts)))
 }
 
-/// The message's text with its long pastes: attached paths, then the draft as it holds it, each
-/// long paste where its mark stands and exactly as it was pasted (named in `inline_pastes`, so
-/// that Claude Code records it in its tags there, as in a terminal), and where each stands.
-fn text_of(chat: &super::Chat) -> Result<Option<TextParts>, &'static str> {
-    let mut text = String::new();
-    let mut pastes = Vec::new();
-    for part in chat.parts() {
-        match part {
-            super::pasted::Part::Typed(typed) => {
-                if typed.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
-                    return Err(CONTROL);
-                }
-                text.push_str(typed);
-            }
-            super::pasted::Part::Paste(paste) => {
-                if paste.text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
-                    return Err(CONTROL);
-                }
-                let start = text.len();
-                text.push_str(&paste.text);
-                pastes.push(start..text.len());
-            }
-        }
+fn text_of(chat: &super::Chat) -> Result<String, &'static str> {
+    let text = chat.draft_text();
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+        return Err(CONTROL);
     }
     let paths: Vec<_> = chat
         .chips
@@ -538,17 +500,12 @@ fn text_of(chat: &super::Chat) -> Result<Option<TextParts>, &'static str> {
             _ => None,
         })
         .collect();
-    let paths = super::super::attach::paths(&paths);
-    if !paths.is_empty() {
-        if text.is_empty() {
-            text = paths;
-        } else {
-            let at = paths.len() + 1;
-            text = format!("{paths} {text}");
-            pastes.iter_mut().for_each(|range| *range = range.start + at..range.end + at);
-        }
+    let mut payload = super::super::attach::paths(&paths);
+    if !payload.is_empty() && !text.is_empty() {
+        payload.push(' ');
     }
-    Ok((!text.trim().is_empty() || !pastes.is_empty()).then_some((text, pastes)))
+    payload.push_str(&text);
+    Ok(payload)
 }
 
 /// Send from the composer: one message, written at once, also while a turn runs (Claude Code
@@ -561,34 +518,24 @@ pub(super) fn send(tab: &mut Tab, now: Instant) {
     let Tab { stream, pane, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
     let chat = &mut pane.chat;
-    let StreamMessage { content, text, ranges } = match message(chat) {
-        Ok(Some(message)) => message,
+    let text = match text_of(chat) {
+        Ok(text) => text,
+        Err(error) => return chat.refused(error, None),
+    };
+    let content = match message(chat, &text) {
+        Ok(Some(content)) => content,
         Ok(None) => return,
         Err(error) => return chat.refused(error, None),
     };
-    let pastes: Vec<String> = ranges.iter().map(|range| text[range.clone()].to_owned()).collect();
-    // Where each long paste stands, for the transcript's record of the message.
-    let generation = pane.model.chat.generation;
-    let recorded = (!ranges.is_empty()).then(|| (text.clone(), ranges, generation, super::goal::transcript_end(pane)));
     let session = pane.pinned_id().map(str::to_owned);
     let entered =
         (!st.session.at_rest()).then(|| (text, pane.model.chat.generation, super::goal::transcript_end(pane)));
     let chat = &mut pane.chat;
-    let uuid = new_uuid();
-    match st.session.say_pasted(uuid.clone(), content, pastes, now) {
+    let pastes = chat.cards().map(|(_, paste)| paste.text.to_string()).collect();
+    match st.session.say_pasted(new_uuid(), content, pastes, now) {
         Ok(()) => {
             if let Some((text, generation, at)) = entered {
                 chat.note_entered(&text, session.as_deref(), generation, at);
-            }
-            if let Some((text, ranges, generation, floor)) = recorded {
-                chat.note_pastes(
-                    text,
-                    ranges,
-                    session.as_deref(),
-                    generation,
-                    floor,
-                    super::pasted::PasteSource::Json(uuid),
-                );
             }
             chat.submitted();
             st.flush();

@@ -209,7 +209,7 @@ impl Ui {
 
     /// The source used by both the message action and the conversation menu.
     pub(super) fn message_source(&self, id: &Id) -> Option<&str> {
-        self.rows.iter().find(|r| r.id == *id)?.copy_source()
+        self.rows.iter().find(|r| r.id == *id)?.body.as_ref().map(super::rows::Body::raw)
     }
 
     /// The text an item of the menu copies, or `None` for Select all.

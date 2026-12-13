@@ -2349,14 +2349,7 @@ Continue.",
         pane.model.items.insert(
             ItemId { offset: 1, block: 0 },
             Item {
-                kind: ItemKind::Prompt {
-                    text,
-                    uuid: None,
-                    pastes: Vec::new(),
-                    synthetic: false,
-                    queued: false,
-                    pictures: vec![],
-                },
+                kind: ItemKind::Prompt { text, synthetic: false, queued: false, pictures: vec![] },
                 timestamp: None,
             },
         );

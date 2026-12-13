@@ -14,7 +14,7 @@ pub(super) struct Markdown {
     /// The file's full path, or where the text came from.
     subtitle: String,
     source: Option<io::Result<Document>>,
-    /// Text the user sent (a paste): the header has Copy.
+    /// A paste from the composer: the header has Copy.
     copy: bool,
     text_lines: (usize, Vec<CodeLine>),
     line_count: usize,
@@ -39,9 +39,9 @@ impl Markdown {
         Self::with(None, title, subtitle, Some(Ok(Document::Markdown(markdown))))
     }
 
-    /// A paste of a message the user sent, as plain text, with Copy in the header.
+    /// A paste from the composer, as plain text, with Copy in the header.
     pub fn pasted(title: String, subtitle: String, text: std::sync::Arc<str>) -> Self {
-        let line_count = text.bytes().filter(|b| *b == b'\n').count().saturating_add(1);
+        let line_count = super::super::chat::line_breaks(&text) + 1;
         Self { copy: true, line_count, ..Self::with(None, title, subtitle, Some(Ok(Document::Text(text)))) }
     }
 
@@ -274,12 +274,12 @@ impl Ui {
 
     pub(super) fn draw_markdown(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &mut Model) {
         let Some(mut pane) = self.markdown.take() else { return };
-        // A file read for an earlier pane never replaces text the transcript holds.
+        // A file read for an earlier pane never replaces a draft paste.
         if let Some(result) = m.take_markdown().filter(|_| pane.file.is_some()) {
             pane.text_lines = (0, Vec::new());
             pane.highlight = None;
             pane.line_count = match &result {
-                Ok(Document::Text(text)) => text.bytes().filter(|b| *b == b'\n').count().saturating_add(1),
+                Ok(Document::Text(text)) => super::super::chat::line_breaks(text) + 1,
                 _ => 1,
             };
             pane.source = Some(result);
@@ -311,7 +311,7 @@ impl Ui {
             let w = (p.measure(Face::Semibold, 12.0, word) + 18.0).ceil();
             let r = Rect::new(end - w - 6.0, close.y, w, close.h);
             if r.x > area.x + 90.0 {
-                self.button(p, pal, r, word, Action::CopyCode(std::sync::Arc::clone(text)), false);
+                self.button(p, pal, r, word, Action::CopyPaste(std::sync::Arc::clone(text)), false);
                 end = r.x;
             }
         }
@@ -468,9 +468,16 @@ fn language(path: &std::path::Path) -> Option<&str> {
 fn text_lines(text: &str, columns: usize) -> Vec<CodeLine> {
     let columns = columns.max(1);
     let mut rows = Vec::new();
-    let mut start = 0;
-    for (number, raw) in text.split('\n').enumerate() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    let mut rest = Some(text);
+    let lines = std::iter::from_fn(|| {
+        let tail = rest.take()?;
+        let start = text.len() - tail.len();
+        let Some(end) = tail.find(['\r', '\n']) else { return Some((start, tail)) };
+        let break_len = if tail[end..].starts_with("\r\n") { 2 } else { 1 };
+        rest = Some(&tail[end + break_len..]);
+        Some((start, &tail[..end]))
+    });
+    for (number, (start, line)) in lines.enumerate() {
         let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).map(cells).sum::<usize>();
         let hanging = (indent + 2).min(columns.saturating_sub(1) / 2);
         let mut at = 0;
@@ -506,7 +513,6 @@ fn text_lines(text: &str, columns: usize) -> Vec<CodeLine> {
             at = end;
             first = false;
         }
-        start += raw.len() + 1;
     }
     rows
 }
@@ -748,5 +754,18 @@ mod tests {
         if let Ok(path) = std::env::var("CS_SHOT") {
             bmp.write_png(std::path::Path::new(&path)).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn draft_paste_viewer_numbers_cr_lf_and_crlf_without_changing_the_copy_source() {
+    for text in ["  one\rtwo\rthree\rfour", "  one\r\ntwo\nthree\rfour"] {
+        let pane = Markdown::pasted("Pasted text".into(), String::new(), text.into());
+        assert_eq!(pane.line_count, 4);
+        assert!(matches!(pane.source, Some(Ok(Document::Text(copy))) if copy.as_ref() == text));
+        let rows = text_lines(text, 80);
+        assert_eq!(rows.iter().map(|r| r.number.unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(rows.iter().map(|r| &text[r.range.clone()]).collect::<Vec<_>>(), ["  one", "two", "three", "four"]);
     }
 }

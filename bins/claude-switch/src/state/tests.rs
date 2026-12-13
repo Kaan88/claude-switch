@@ -206,32 +206,3 @@ fn settings_changed_again_while_a_save_runs_are_saved_on_top_of_it() {
     assert_eq!(Source::Real(roots).load_config().0.sessions_mode, b);
     assert!(s.info.as_ref().is_none_or(|i| i.severity() != Severity::Error), "no refusal");
 }
-
-#[test]
-fn paste_writer_retries_after_a_contended_file_without_holding_the_ui_lock() {
-    use claude_switch_core::pastes::Records;
-    let scratch = crate::testing::Scratch::created("sent-pastes-writer");
-    let path = scratch.join("sent-pastes.json");
-    let lock = claude_switch_core::hold_lock(&scratch.join("sent-pastes.json.lock")).unwrap();
-    let records = std::sync::Arc::new(std::sync::Mutex::new(Records::default()));
-    let now = 10;
-    let ranges: Vec<_> = std::iter::once(0..1).collect();
-    records.lock().unwrap().record("session", 10, &ranges, now);
-    let writer = super::paste_writer(path.clone(), records.clone());
-    writer.send(()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(350));
-    assert!(!path.exists());
-    records.lock().unwrap().record("session", 20, &ranges, now);
-    // A retry snapshots the latest records even without another wake.
-    drop(lock);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let saved = Records::load(&path);
-        if saved.ranges("session", 20).is_some() {
-            assert_eq!(saved.ranges("session", 10), Some(ranges.as_slice()));
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "pending writes should be retried");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
