@@ -539,7 +539,9 @@ pub fn left_notes(roots: &Roots, present: &dyn Fn(&str) -> bool) -> io::Result<V
         let path = entry?.path();
         let Some(id) = kept_id(roots, &path) else { continue };
         let id = id.to_ascii_lowercase();
-        if present(&id) || !matches!(path.with_extension(UNOPENED).try_exists(), Ok(false)) {
+        if present(&id)
+            || !fs::symlink_metadata(path.with_extension(UNOPENED)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
@@ -567,7 +569,7 @@ pub fn remove_left_note(roots: &Roots, note: &LeftNote, present: &dyn Fn(&str) -
     if present(&id.to_ascii_lowercase()) {
         return Err(io::Error::other("its session is there again"));
     }
-    if !matches!(path.with_extension(UNOPENED).try_exists(), Ok(false)) {
+    if !fs::symlink_metadata(path.with_extension(UNOPENED)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return Err(io::Error::other("it waits to be offered at the next start"));
     }
     let meta = fs::symlink_metadata(path)?;

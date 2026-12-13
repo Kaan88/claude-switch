@@ -14,11 +14,6 @@ pub trait Bin: Send + Sync {
     /// Moves one file or folder (with everything in it) out of the way, recoverably.
     fn recycle(&self, path: &Path) -> io::Result<()>;
 
-    /// Recycles with no permanent-delete fallback. Implementations with a fallback override this.
-    fn recycle_only(&self, path: &Path) -> io::Result<()> {
-        self.recycle(path)
-    }
-
     /// Before anything moves: whether these can go there without the shell asking to delete
     /// them permanently instead (no Recycle Bin on the drive, too large for it). A deletion can
     /// start from a timer (after a handover), where such a question would hold the window: the
@@ -44,44 +39,6 @@ pub fn size_of(path: &Path) -> u64 {
 pub struct RecycleBin;
 
 impl Bin for RecycleBin {
-    #[cfg(windows)]
-    fn recycle_only(&self, path: &Path) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt as _;
-        use windows::Win32::System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-        };
-        use windows::Win32::UI::Shell::{
-            FOF_NO_UI, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem,
-            SHCreateItemFromParsingName,
-        };
-        use windows::core::PCWSTR;
-
-        let plain = shell_path(path);
-        let mut wide: Vec<u16> = plain.as_os_str().encode_wide().collect();
-        if !plain.is_absolute() || wide.contains(&0) || wide.len() >= TOO_LONG {
-            return Err(io::Error::other("the path cannot be sent to the Recycle Bin"));
-        }
-        wide.push(0);
-        // SAFETY: COM is initialized and balanced on this thread. The path is NUL-terminated
-        // and the COM interfaces are released before the apartment is uninitialized.
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(io::Error::other)?;
-            let result = (|| -> windows::core::Result<bool> {
-                let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-                operation.SetOperationFlags(FOF_NO_UI | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE)?;
-                let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
-                operation.DeleteItem(&item, None)?;
-                operation.PerformOperations()?;
-                Ok(operation.GetAnyOperationsAborted()?.as_bool())
-            })();
-            CoUninitialize();
-            if result.map_err(io::Error::other)? {
-                return Err(io::Error::other("the shell did not move it to the Recycle Bin"));
-            }
-        }
-        Ok(())
-    }
-
     #[cfg(windows)]
     fn recycle(&self, path: &Path) -> io::Result<()> {
         use std::os::windows::ffi::OsStrExt as _;

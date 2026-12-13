@@ -507,7 +507,8 @@ impl Marks {
     /// Forgets the entries of `ids` that are still [`Marks::stale`]. How many went.
     pub fn forget_stale(&mut self, ids: &[String], present: &dyn Fn(&str) -> bool) -> usize {
         let still: std::collections::HashSet<String> = self.stale(present).into_iter().collect();
-        ids.iter().filter(|id| still.contains(*id)).filter(|id| self.forget(id)).count()
+        let Some(sessions) = self.data["sessions"].as_object_mut() else { return 0 };
+        ids.iter().filter(|id| still.contains(*id)).filter(|id| sessions.remove(*id).is_some()).count()
     }
 
     pub fn pinned(&self, id: &str) -> bool {

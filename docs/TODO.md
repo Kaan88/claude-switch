@@ -157,15 +157,17 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   no remote branch; folders under a repository's `.claude/worktrees` or beside its worktrees that still name it in
   their `.git` file but are no longer registered; handover notes whose session's transcript is gone (never one not
   yet opened); `marks.json` entries whose session's transcript file is gone (none that waits for a pin or a handover
-  launch); and cargo build output with the free space of each drive it is on. A worktree with work in it, locked, or
-  open in a tab or a running session is only listed, with the reason. Nothing is removed until the ticked items are
-  shown on a confirmation, which says what each removal does; every removal checks its item again first. Clean
-  worktrees go with `git worktree remove` (never `--force`, the branch stays), loose folders to the Recycle Bin,
-  build output and notes for good, marks through `Marks::save`. Build folders are not the owner's drives hard-coded:
+  launch); and cargo build output with drive free space. All Git worktrees, missing worktree
+  registrations and former worktree folders are list-only, with manual commands. Unverified
+  build candidates are list-only too. The removal worker rechecks the approved folder identity,
+  Cargo tag, links and mounts, then permanently deletes the whole verified target. Notes require
+  an absent unopened marker and a complete transcript scan, including retained accounts and
+  linked projects. Marks use the locked writer and remove only the exact verified key.
+  Build folders are configurable:
   a new setting, Settings › Sessions › Build folders (`buildFolders`, `D:\cargo-build; E:\cargo-target` as the
   example), names folders that hold cargo targets, and the page also finds each project's own `target`, a
   `build.target-dir` in `.cargo/config.toml` and `CARGO_TARGET_DIR`; only folders with cargo's `CACHEDIR.TAG` count.
-  Checked: core tests on temp git repositories (clean, dirty, unpushed, busy and removed worktrees, loose folders,
+  Checked: core tests on temp git repositories (clean, dirty, unpushed and missing worktrees, former worktree folders,
   build roots and cargo configs, notes, marks), an app test that removes what is ticked from a temp folder and keeps
   the worktrees with work, the demo's list and confirmation as offscreen screenshots. Not seen: the page in the
   running app and on the owner's real folders, drives and `%APPDATA%\claude-switch`; the Windows free-space and

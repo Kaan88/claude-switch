@@ -32,15 +32,15 @@ fn desktop_owner<'a>(accounts: &'a [Account], host_id: &str) -> Option<&'a Accou
 /// The CLI folders to look in, each with the slug it stands for: every configured account's, then
 /// every `<accounts folder>/<name>/cli` on disk (a removed account's sessions may still run), with the
 /// folder's name as the slug.
-fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf, String)> {
+pub(crate) fn cli_dirs(roots: &Roots, config: &Config, complete: &mut bool) -> Vec<(PathBuf, String)> {
     let mut out: Vec<(PathBuf, String)> = config.accounts.iter().map(|a| (a.cli_dir.clone(), a.slug.clone())).collect();
     match std::fs::read_dir(roots.accounts_dir()) {
         Ok(entries) => {
             let mut found = Vec::new();
             for entry in entries {
                 match entry {
-                    Ok(e) => match e.file_type() {
-                        Ok(t) if t.is_dir() || t.is_symlink() => {
+                    Ok(e) => match std::fs::symlink_metadata(e.path()) {
+                        Ok(m) if m.is_dir() || crate::delete::is_link(&m) => {
                             found.push((e.path().join("cli"), e.file_name().to_string_lossy().into_owned()))
                         }
                         Ok(_) => {}

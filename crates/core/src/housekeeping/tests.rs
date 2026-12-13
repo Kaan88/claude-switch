@@ -2,7 +2,6 @@
 //! are made there, never looked for elsewhere on this machine.
 
 use super::*;
-use crate::delete::FolderBin;
 use crate::util::testing::{TempDir, config_with, put};
 
 const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
@@ -92,7 +91,7 @@ fn worktrees_are_listed_with_the_work_in_them() {
 }
 
 #[test]
-fn only_a_clean_worktree_is_removed_and_its_ignored_build_output_goes_with_it() {
+fn clean_and_missing_checkouts_are_listed_with_their_commit_state() {
     let t = TempDir::new("hk-remove-wt");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
@@ -106,34 +105,15 @@ fn only_a_clean_worktree_is_removed_and_its_ignored_build_output_goes_with_it() 
     std::fs::remove_dir_all(&detached).unwrap();
     cargo_output(&t.0.join("clean").join("target"));
     put(&t.0.join("dirty").join("x.txt"), "work");
+    put(&t.0.join("gone").join("staged.txt"), "staged work");
+    run(&t.0.join("gone"), &["add", "staged.txt"]);
     std::fs::remove_dir_all(t.0.join("gone")).unwrap();
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-
-    assert_eq!(remove_worktree(by_name(&found, "clean"), || Ok(Vec::new())), Ok(()));
-    assert!(!t.0.join("clean").exists(), "removed with its ignored target folder");
-    assert_eq!(remove_worktree(by_name(&found, "gone"), || Ok(Vec::new())), Ok(()));
-    let detached = by_name(&found, "gone-detached");
-    assert!(detached.gone);
-    assert!(remove_worktree(detached, || Ok(Vec::new())).is_err());
-    let dirty = by_name(&found, "dirty");
-    assert_eq!(remove_worktree(dirty, || Ok(Vec::new())), Err("1 uncommitted change".into()));
-    assert!(t.0.join("dirty").join("x.txt").is_file(), "work is never removed");
-    let listed = run(&main, &["worktree", "list", "--porcelain"]);
-    assert!(!listed.contains("branch refs/heads/clean") && !listed.contains("branch refs/heads/gone"), "{listed}");
-    assert!(listed.contains("gone-detached") && listed.contains("dirty"), "{listed}");
-
-    // Clean when listed, then work appeared: read again before removing.
-    run(&main, &["worktree", "add", "-q", t.0.join("later").to_str().unwrap(), "-b", "later"]);
-    let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    let later = by_name(&found, "later").clone();
-    assert_eq!(later.kept(), None);
-    put(&t.0.join("later").join("new.txt"), "work");
-    assert_eq!(remove_worktree(&later, || Ok(Vec::new())), Err("1 uncommitted change".into()));
-    assert_eq!(
-        remove_worktree(&later, || Ok(vec![t.0.join("later")])),
-        Err("A running session or an open tab works in it".into())
-    );
-    assert!(t.0.join("later").join("new.txt").is_file());
+    assert!(by_name(&found, "clean").kept().is_none());
+    assert!(by_name(&found, "gone").gone);
+    assert_eq!(by_name(&found, "gone").changes, 1, "{:?}", by_name(&found, "gone"));
+    assert!(by_name(&found, "gone-detached").kept().is_some());
+    assert!(by_name(&found, "dirty").changes > 0);
 }
 
 #[test]
@@ -174,26 +154,7 @@ fn folders_that_were_worktrees_are_found_beside_them_and_by_their_sessions() {
     );
     let l = found.loose.iter().find(|l| key(&l.path) == key(&beside)).expect("found by its session");
     assert!(l.busy);
-    let bin = FolderBin::new(t.0.join("bin"), t.0.clone());
-    assert!(remove_loose(l, || Ok(vec![beside.join("src")]), &bin).is_err());
     assert!(l.error.is_some());
-    assert!(remove_loose(l, || Ok(Vec::new()), &bin).is_err());
-    assert!(beside.join("src").join("lib.rs").is_file());
-    std::fs::remove_file(claude.join(".gitignore")).unwrap();
-    let empty = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    let empty = empty.loose.iter().find(|l| l.path == claude).unwrap();
-    assert_eq!(remove_loose(empty, || Ok(Vec::new()), &bin), Ok(()));
-    let moved: Vec<String> = bin.moved().iter().map(|p| key(p)).collect();
-    assert_eq!(moved, vec![key(&claude)], "to the Recycle Bin, not deleted");
-    assert!(
-        remove_loose(
-            &Loose { path: kept.clone(), repo: None, size: 0, busy: false, error: None },
-            || Ok(Vec::new()),
-            &bin
-        )
-        .is_err()
-    );
-    assert!(kept.is_dir(), "a registered worktree is never taken as a left-over folder");
 }
 
 #[test]
@@ -201,7 +162,8 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     let t = TempDir::new("hk-builds");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
-    let named = t.0.join("cargo-build");
+    let base = canonical(&t.0).unwrap();
+    let named = base.join("cargo-build");
     cargo_output(&named.join("tiles"));
     cargo_output(&named.join("notes").join("target"));
     std::fs::create_dir_all(named.join("empty")).unwrap();
@@ -210,18 +172,18 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
         &named.join("other").join("CACHEDIR.TAG"),
         "Signature: 8a477f597d28d172789f06886806bc55\n# made by another tool\n",
     );
-    let single = t.0.join("cargo-target");
+    let single = base.join("cargo-target");
     cargo_output(&single);
-    let project = t.0.join("project");
+    let project = base.join("project");
     cargo_output(&project.join("target"));
-    let elsewhere = t.0.join("shared-target");
+    let elsewhere = base.join("shared-target");
     cargo_output(&elsewhere);
-    put(&t.0.join("configured").join(".cargo").join("config.toml"), "[build]\ntarget-dir = \"../shared-target\"\n");
+    put(&base.join("configured").join(".cargo").join("config.toml"), "[build]\ntarget-dir = \"../shared-target\"\n");
     let home = t.0.join("home");
-    let from_env = t.0.join("env-target");
+    let from_env = base.join("env-target");
     cargo_output(&from_env);
     let places = Places {
-        folders: vec![project.clone(), t.0.join("configured")],
+        folders: vec![project.clone(), base.join("configured")],
         busy: vec![project.join("src")],
         build_roots: vec![named.clone(), single.clone()],
         cargo_target_dir: Some(from_env.clone()),
@@ -232,10 +194,12 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     paths.sort();
     let mut want: Vec<PathBuf> = [
         named.join("tiles"),
+        named.join("empty"),
+        named.join("other"),
         named.join("notes").join("target"),
         single.clone(),
         project.join("target"),
-        t.0.join("configured").join("../shared-target"),
+        base.join("configured").join("../shared-target"),
         from_env.clone(),
     ]
     .iter()
@@ -243,17 +207,19 @@ fn build_output_is_found_in_named_folders_projects_and_cargo_configs() {
     .collect();
     want.sort();
     assert_eq!(paths, want);
-    assert!(found.builds.iter().all(|b| b.size >= 5000));
+    assert!(found.builds.iter().filter(|b| b.error.is_none()).all(|b| b.size >= 5000));
     let ours = found.builds.iter().find(|b| key(&b.path) == key(&project.join("target"))).unwrap();
     assert!(ours.busy, "a session works in its project");
-    assert!(remove_build(ours, || Ok(vec![project.join("src")])).is_err());
+    assert!(remove_build(ours, || Ok(vec![project.join("src")]), &mut 0).is_err());
     assert!(project.join("target").is_dir());
     assert_eq!(found.drives.len(), 1, "one drive here: {:?}", found.drives);
     assert!(found.drives[0].total >= found.drives[0].free && found.drives[0].total > 0);
     let tiles = found.builds.iter().find(|b| key(&b.path) == key(&named.join("tiles"))).unwrap();
-    assert_eq!(remove_build(tiles, || Ok(Vec::new())), Ok(()));
+    let mut removed = 0;
+    remove_build(tiles, || Ok(Vec::new()), &mut removed).unwrap();
+    assert_eq!(removed, tiles.size);
     assert!(!named.join("tiles").exists() && named.join("empty").is_dir(), "only the output goes");
-    assert!(remove_build(tiles, || Ok(Vec::new())).is_err(), "it is no longer cargo's");
+    assert!(remove_build(tiles, || Ok(Vec::new()), &mut 0).is_err(), "it is no longer cargo's");
 }
 
 #[test]
@@ -317,6 +283,27 @@ fn marks_of_sessions_whose_transcripts_are_gone_are_listed_and_forgotten() {
 }
 
 #[test]
+fn locked_marks_cleanup_removes_only_the_verified_spelling() {
+    let t = TempDir::new("hk-mark-case");
+    let roots = t.roots();
+    let present = t.0.join("present.jsonl");
+    put(&present, "{}");
+    let data = serde_json::json!({"sessions": {
+        "ABC": { "file": present, "name": "Keep" },
+        "abc": { "file": t.0.join("missing.jsonl"), "name": "Remove" }
+    }});
+    put(&roots.config_file().with_file_name("marks.json"), &data.to_string());
+    let mut marks = crate::marks::Marks::load(&roots).unwrap();
+    let listed = marks.clone();
+    assert_eq!(listed.stale(&|_| false), vec!["abc"]);
+    assert_eq!(marks.save_forgetting_stale(&roots, &listed, &["abc".into()], || Ok(HashSet::new())).unwrap(), 1);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(roots.config_file().with_file_name("marks.json")).unwrap()).unwrap();
+    assert_eq!(saved["sessions"]["ABC"]["name"], "Keep");
+    assert!(saved["sessions"].get("abc").is_none());
+}
+
+#[test]
 fn a_cargo_config_target_dir_is_read_from_its_build_table() {
     assert_eq!(target_dir_in("[build]\ntarget-dir = \"D:\\\\cargo-build\"\n").as_deref(), Some("D:\\cargo-build"));
     assert_eq!(
@@ -370,7 +357,7 @@ fn the_porcelain_list_is_read_block_by_block() {
 }
 
 #[test]
-fn worktree_with_ignored_files_is_kept_unless_only_cargo_target() {
+fn worktree_reports_untracked_and_ignored_files() {
     let t = TempDir::new("hk-ignored");
     let roots = t.roots();
     let config = config_with(&roots, &[]);
@@ -402,28 +389,26 @@ fn worktree_with_ignored_files_is_kept_unless_only_cargo_target() {
     let env_wt = by_name(&found, "with-env");
     assert_eq!(env_wt.ignored, 1);
     assert_eq!(env_wt.kept().as_deref(), Some("1 ignored file"));
-    assert_eq!(remove_worktree(env_wt, || Ok(Vec::new())), Err("1 ignored file".into()));
     assert!(with_env.join(".env").is_file(), "ignored .env must not be deleted");
 
     let plain_wt = by_name(&found, "with-plain-target");
     assert_eq!(plain_wt.ignored, 1);
-    assert!(remove_worktree(plain_wt, || Ok(Vec::new())).is_err(), "non-cargo target/ must not be deleted");
     assert!(with_plain_target.join("target").join("data.txt").is_file());
-    assert!(remove_worktree(by_name(&found, "with-untracked"), || Ok(Vec::new())).is_err());
     assert!(with_untracked.join("draft.txt").is_file());
-    assert!(remove_worktree(by_name(&found, "with-extra-target-file"), || Ok(Vec::new())).is_err());
     assert!(with_extra_target_file.join("target").join("notes.txt").is_file());
+    assert!(by_name(&found, "with-untracked").changes > 0);
 
     let cargo_wt = by_name(&found, "with-cargo");
     assert_eq!(cargo_wt.ignored, 0);
     assert_eq!(cargo_wt.kept(), None);
-    assert_eq!(remove_worktree(cargo_wt, || Ok(Vec::new())), Ok(()));
-    assert!(!with_cargo.exists());
+    assert!(with_cargo.exists());
 }
 
 fn make_dir_link(link: &Path, target: &Path) {
     #[cfg(windows)]
     {
+        let link = canonical(link.parent().unwrap()).unwrap().join(link.file_name().unwrap());
+        let target = canonical(target).unwrap();
         let out = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().expect("mklink /J");
         assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
     }
@@ -445,66 +430,73 @@ fn build_output_refuses_links_and_walker_never_follows_them() {
     cargo_output(&real_parent.join("target"));
     let link_parent = base.join("link-parent");
     make_dir_link(&link_parent, &real_parent);
-    let through_link = Build {
-        path: link_parent.join("target"),
-        projects: Vec::new(),
-        error: None,
-        size: 0,
-        drive: drive_of(&link_parent),
-        busy: false,
-    };
-    assert!(remove_build(&through_link, || Ok(Vec::new())).is_err());
+    assert!(target::inspect(&link_parent.join("target")).is_err());
+    let through_parent = link_parent.join("..").join("real-parent").join("target");
+    assert!(target::inspect(&normalize_lexical(&through_parent)).is_err());
     assert!(real_parent.join("target").join("CACHEDIR.TAG").is_file());
-    let via_parent = Build { path: link_parent.join("..").join("real-parent").join("target"), ..through_link };
-    assert!(remove_build(&via_parent, || Ok(Vec::new())).is_err());
 
     // 2. A real build folder containing a link to `outside`: removes the link, never `outside`.
     let real_build = base.join("real-target");
     cargo_output(&real_build);
     make_dir_link(&real_build.join("escape"), &outside);
-    let b = Build {
-        path: real_build.clone(),
-        projects: Vec::new(),
-        error: None,
-        size: 0,
-        drive: drive_of(&real_build),
-        busy: false,
-    };
-    assert_eq!(remove_build(&b, || Ok(Vec::new())), Ok(()));
+    let (id, size) = target::inspect(&real_build).unwrap();
+    let mut removed = 0;
+    target::remove(&real_build, &id, &mut removed).unwrap();
+    assert_eq!(removed, size);
     assert!(!real_build.exists());
     assert!(outside.join("keep.txt").is_file(), "link target must never be deleted");
 }
 
 #[test]
-fn loose_folder_requires_git_confirmation_and_never_uses_permanent_delete() {
-    let t = TempDir::new("hk-loose-safe");
-    let base = canonical(&t.0).unwrap();
-    let bin = FolderBin::new(base.join("bin"), base.clone());
+fn build_refuses_a_replaced_directory_and_removes_the_whole_verified_target() {
+    let t = TempDir::new("hk-identity");
+    let root = canonical(&t.0).unwrap();
+    let dir = root.join("target");
+    cargo_output(&dir);
+    let (id, _) = target::inspect(&dir).unwrap();
+    std::fs::rename(&dir, root.join("old")).unwrap();
+    cargo_output(&dir);
+    put(&dir.join("custom-profile").join("cache"), "output");
+    assert!(target::remove(&dir, &id, &mut 0).is_err());
+    assert!(dir.join("custom-profile/cache").is_file());
+    let (id, size) = target::inspect(&dir).unwrap();
+    let mut removed = 0;
+    target::remove(&dir, &id, &mut removed).unwrap();
+    assert_eq!(removed, size);
+    assert!(!dir.exists());
+    assert!(root.join("old/debug/app").is_file());
+}
 
-    // 1. Main repo is not a valid git repo -> git worktree list fails -> keep.
-    let fake_repo = base.join("fake-repo");
-    std::fs::create_dir_all(fake_repo.join(".git")).unwrap();
-    let loose = base.join("orphan");
-    put(
-        &loose.join(".git"),
-        &format!("gitdir: {}\n", fake_repo.join(".git").join("worktrees").join("orphan").display()),
-    );
-    let l = Loose { path: loose.clone(), repo: Some(fake_repo.clone()), size: 0, busy: false, error: None };
-    assert!(remove_loose(&l, || Ok(Vec::new()), &bin).is_err(), "git error must keep");
-    assert!(loose.is_dir());
+#[test]
+fn retained_accounts_and_linked_projects_are_checked() {
+    let t = TempDir::new("hk-retained");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let projects = roots.accounts_dir().join("retained/cli/projects");
+    let elsewhere = t.0.join("project");
+    put(&elsewhere.join("present.jsonl"), "{}");
+    std::fs::create_dir_all(&projects).unwrap();
+    make_dir_link(&projects.join("linked"), &elsewhere);
+    assert!(transcript_ids(&roots, &config).unwrap().contains("present"));
+    std::fs::remove_file(elsewhere.join("present.jsonl")).unwrap();
+    std::fs::remove_dir(&elsewhere).unwrap();
+    assert!(transcript_ids(&roots, &config).is_err());
+}
 
-    // 2. On Windows, a path too long for the Recycle Bin is kept rather than deleted for good.
-    #[cfg(windows)]
-    {
-        let main = repo(&base);
-        let base_len = base.to_string_lossy().encode_utf16().count();
-        let wt = base.join("a".repeat(crate::delete::TOO_LONG.saturating_sub(base_len).max(1)));
-        put(&wt.join(".git"), &format!("gitdir: {}\n", main.join(".git/worktrees/long-wt").display()));
-        let l = Loose { path: wt.clone(), repo: Some(main), size: 0, busy: false, error: None };
-        let err = remove_loose(&l, || Ok(Vec::new()), &bin).unwrap_err();
-        assert!(err.contains("Recycle Bin"), "{err}");
-        assert!(wt.is_dir());
-    }
+#[test]
+fn a_dangling_unopened_marker_keeps_a_handover_note() {
+    let t = TempDir::new("hk-unopened-link");
+    let roots = t.roots();
+    let id = "22222222-0000-4000-8000-000000000002";
+    let note = crate::compact::save(&roots, id, "keep me").unwrap();
+    let listed = crate::compact::left_notes(&roots, &|_| false).unwrap().remove(0);
+    let missing = t.0.join("missing");
+    std::fs::create_dir(&missing).unwrap();
+    make_dir_link(&note.with_extension("unopened"), &missing);
+    std::fs::remove_dir(missing).unwrap();
+    assert!(crate::compact::left_notes(&roots, &|_| false).unwrap().is_empty());
+    assert!(crate::compact::remove_left_note(&roots, &listed, &|_| false).is_err());
+    assert!(note.is_file());
 }
 
 #[test]
@@ -538,7 +530,7 @@ fn unreadable_account_projects_is_treated_as_error_not_empty() {
     let gone = "22222222-0000-4000-8000-000000000002";
     crate::compact::save(&roots, gone, "left").unwrap();
 
-    assert!(transcript_ids(&config).is_err());
+    assert!(transcript_ids(&roots, &config).is_err());
     let found = scan(&Places::default(), &roots, &config, &HashSet::new());
     assert!(!found.transcripts_complete);
     assert!(found.notes.is_empty(), "must not list notes when an account could not be read");

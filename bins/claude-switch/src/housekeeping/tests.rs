@@ -2,10 +2,8 @@ use super::*;
 use crate::testing::Scratch;
 use crate::view::chat::readme_shots::{self, Size};
 use claude_switch_core::Roots;
-use claude_switch_core::delete::FolderBin;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Instant;
 
 fn open(st: &mut AppState) -> Box<Housekeeping> {
@@ -51,22 +49,18 @@ fn the_demo_lists_first_confirms_and_removes_nothing() {
     assert!(d.click(&mut st, OK));
     assert_eq!(d.phase, Phase::List, "nothing ticked: no confirmation");
 
-    let cache = line_of(&d, "cache");
+    assert!(!d.removable(line_of(&d, "cache")));
+    assert!(!d.removable(line_of(&d, "tiles-old")));
     let build = line_of(&d, "cargo-build");
-    d.click(&mut st, ROW + cache as u32);
-    // The keyboard: down from the cache worktree skips the one that is only listed.
-    assert!(d.key(&mut st, &KeyName::Down));
-    assert_eq!(d.highlight, Some(line_of(&d, "tiles-old")));
     d.click(&mut st, ROW + build as u32);
-    assert_eq!(d.picked.len(), 2);
     assert!(d.click(&mut st, OK));
     assert_eq!(d.phase, Phase::Confirm);
     let confirm = texts(&d.other).join("\n");
-    assert!(confirm.contains("git worktree remove") && confirm.contains("deleted for good"), "{confirm}");
+    assert!(confirm.contains("deleted for good"), "{confirm}");
     assert!(!confirm.contains("eviction"), "only what is ticked: {confirm}");
     // Enter does not remove: it goes back, with the ticks kept.
     assert!(d.key(&mut st, &KeyName::Enter));
-    assert_eq!((d.phase, d.picked.len()), (Phase::List, 2));
+    assert_eq!((d.phase, d.picked.len()), (Phase::List, 1));
     d.click(&mut st, OK);
     assert!(d.click(&mut st, OK), "Remove");
     assert_eq!(d.phase, Phase::Done);
@@ -83,7 +77,7 @@ fn the_page_draws_its_list_and_its_confirmation() {
     for dark in [true, false] {
         let mut st = readme_shots::window(dark);
         let mut d = open(&mut st);
-        let (cache, dirty) = (line_of(&d, "cache"), line_of(&d, "tiles-eviction"));
+        let (cache, dirty) = (line_of(&d, "3 notes"), line_of(&d, "tiles-eviction"));
         d.toggle(cache);
         st.dialog = Some(Dialog::Housekeeping(d));
         let size = Size { w: 1100.0, h: 760.0, scale: 1.5 };
@@ -147,9 +141,10 @@ fn what_is_ticked_is_removed_and_work_stays() {
     put(&main.join("README"), "repo");
     git(&main, &["add", "."]);
     git(&main, &["commit", "-q", "-m", "first"]);
-    for name in ["done", "busy-work", "was"] {
+    for name in ["done", "busy-work", "was", "missing"] {
         git(&main, &["worktree", "add", "-q", root.join(name).to_str().unwrap(), "-b", name]);
     }
+    std::fs::remove_dir_all(root.join("missing")).unwrap();
     put(&root.join("busy-work").join("draft.txt"), "uncommitted");
     std::fs::remove_dir_all(main.join(".git").join("worktrees").join("was")).unwrap();
     std::fs::remove_file(root.join("was").join("README")).unwrap();
@@ -158,8 +153,6 @@ fn what_is_ticked_is_removed_and_work_stays() {
     put(&named.join("tiles").join("debug").join("tiles"), &"x".repeat(4096));
 
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
-    let bin = Arc::new(FolderBin::new(root.join("bin"), root.clone()));
-    st.recycle = bin.clone();
     st.config.build_folders = vec![named.to_string_lossy().into_owned()];
     let mut s = crate::demo::scan(&st.config).sessions[0].clone();
     s.cwd = main.clone();
@@ -173,8 +166,10 @@ fn what_is_ticked_is_removed_and_work_stays() {
     let all = texts(&d.lines).join("\n");
     assert!(all.contains("1 of 1 entries"), "{all}");
     let removable: Vec<usize> = (0..d.lines.len()).filter(|&at| d.removable(at)).collect();
-    assert_eq!(removable.len(), 5, "done, was, the notes, the marks and the build output:\n{all}");
-    assert!(!d.removable(line_of(&d, "busy-work")));
+    assert_eq!(removable.len(), 3, "the notes, the marks and the build output:\n{all}");
+    for tree in ["done", "busy-work", "was", "missing"] {
+        assert!(!d.removable(line_of(&d, tree)));
+    }
     for at in removable {
         d.click(&mut st, ROW + at as u32);
     }
@@ -182,8 +177,9 @@ fn what_is_ticked_is_removed_and_work_stays() {
     assert!(d.click(&mut st, OK), "Remove");
     assert_eq!(d.phase, Phase::Done, "{:?}", d.outcomes);
     assert!(d.outcomes.iter().all(|o| o.result.is_ok()), "{:?}", d.outcomes);
-    assert!(!root.join("done").exists(), "removed through git");
-    assert_eq!(bin.moved(), vec![root.join("was")], "to the Recycle Bin");
+    assert!(root.join("done/README").is_file());
+    assert!(root.join("was/.git").is_file());
+    assert!(main.join(".git/worktrees/missing/index").is_file());
     assert!(!named.join("tiles").exists() && named.is_dir(), "only the output");
     assert!(!note.exists());
     assert_eq!(st.marks.session_count(), 0);
@@ -245,42 +241,57 @@ fn remove_rechecks_running_sessions_and_transcripts_before_acting() {
         None => root,
     };
     let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
-    let main = root.join("repo");
-    std::fs::create_dir_all(&main).unwrap();
-    git(&main, &["init", "-q", "-b", "main"]);
-    put(&main.join("README"), "repo");
-    git(&main, &["add", "."]);
-    git(&main, &["commit", "-q", "-m", "first"]);
-    let wt = root.join("clean");
-    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "clean"]);
-
+    let wt = root.join("build");
+    put(&wt.join("CACHEDIR.TAG"), CARGO_TAG);
     let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
-    let mut s = crate::demo::scan(&st.config).sessions[0].clone();
-    s.cwd = main.clone();
-    st.sessions = vec![s];
-    st.by_id = st.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    st.config.build_folders = vec![wt.to_string_lossy().into_owned()];
     let gone = "77777777-0000-4000-8000-000000000007";
     let note = claude_switch_core::compact::save(&roots, gone, "the note").unwrap();
 
     let mut d = open(&mut st);
-    let wt_row = line_of(&d, "clean");
+    let wt_row = line_of(&d, &wt.to_string_lossy());
     let note_row = line_of(&d, "1 note");
     d.click(&mut st, ROW + wt_row as u32);
     d.click(&mut st, ROW + note_row as u32);
     d.click(&mut st, OK);
 
-    // Before Remove: a live session starts in `wt`, and the transcript for `gone` appears on disk.
+    // Before Remove: a live session starts in the build folder, and a retained account gains the transcript.
     let pid = std::process::id();
     let cli_dir = &st.config.accounts[0].cli_dir;
     put(
         &cli_dir.join("sessions").join(format!("{pid}.json")),
         &format!(r#"{{"pid":{pid},"sessionId":"{gone}","cwd":{}}}"#, serde_json::to_string(&wt).unwrap()),
     );
-    put(&cli_dir.join("projects").join("-repo").join(format!("{gone}.jsonl")), "{}\n");
+    put(&roots.accounts_dir().join("retained/cli/projects/repo").join(format!("{gone}.jsonl")), "{}\n");
 
     assert!(d.click(&mut st, OK), "Remove");
     assert_eq!(d.phase, Phase::Done);
     assert!(d.outcomes.iter().all(|o| o.result.is_err()), "both must be kept: {:?}", d.outcomes);
-    assert!(wt.is_dir(), "now-busy worktree stays");
+    assert!(wt.is_dir(), "now-busy target stays");
     assert!(note.is_file(), "note of now-present transcript stays");
+}
+
+#[test]
+fn incomplete_transcript_scan_keeps_the_selection() {
+    let scratch = Scratch::created("cs-hk-incomplete");
+    let root = std::fs::canonicalize(&*scratch).unwrap();
+    let root = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(PathBuf::from).unwrap_or(root);
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    let target = root.join("build");
+    put(&target.join("CACHEDIR.TAG"), CARGO_TAG);
+    let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+    st.config.build_folders = vec![target.to_string_lossy().into_owned()];
+    let note = claude_switch_core::compact::save(&roots, "77777777-0000-4000-8000-000000000007", "keep").unwrap();
+    let mut page = open(&mut st);
+    let build = line_of(&page, &target.to_string_lossy());
+    let handover = line_of(&page, "1 note");
+    assert!(page.removable(build) && page.removable(handover));
+    page.toggle(build);
+    page.toggle(handover);
+    page.click(&mut st, OK);
+    put(&roots.accounts_dir().join("retained/cli/projects"), "unreadable as a directory");
+    page.click(&mut st, OK);
+    assert_eq!(page.phase, Phase::Done);
+    assert!(page.outcomes.iter().all(|o| o.result.is_err() && o.size == 0));
+    assert!(target.is_dir() && note.is_file());
 }

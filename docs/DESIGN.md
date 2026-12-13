@@ -4074,7 +4074,7 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 ## Housekeeping
 
 **Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
-what is left behind, with sizes, and removes it on a click. It only reads until the list has been
+what is left behind, with sizes, and removes selected Cargo targets, handover notes and marks. It only reads until the list has been
 shown, ticked and confirmed (`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
 Looking and removing run off the window's thread; the page says "Looking…" and "Removing…" meanwhile.
 If it is closed while a removal runs, a notice says afterwards how it went. `--demo` lists made-up rows
@@ -4090,20 +4090,22 @@ What it lists, in sections:
   ignored files other than a verified cargo `target/` (`status --porcelain --ignored=matching
   --untracked-files=all -z`), locked, and
   whether its folder is gone (git still lists it). Its size includes everything in it (its `target`
-  too). A worktree **with work in it is only listed**, with the reason instead of a tick: uncommitted
-  changes, ignored files other than its own cargo `target/`, commits neither pushed nor merged, a
-  lock, a state git could not give, or a running session or open tab working in it.
+  too). **All worktrees are list-only**, including clean checkouts and registrations whose folder
+  is gone. The page shows work, lock and activity status, and offers a copyable manual Git command.
+  For missing checkouts the page reads the per-worktree index when available and shows a
+  `git worktree prune` dry run, since that index can still hold staged work.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
   record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
   --porcelain` succeeds and confirms the folder is unregistered (on any git error, kept). Looked for
   at the session folders (and above them), beside the repository's linked worktrees, and in Claude
   Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
-  repository. A folder with anything besides the stale `.git` marker is listed with the reason it
-  is kept: Git can no longer verify the work it contains.
+  repository. **Every former worktree is list-only**. Git can no longer verify the work it
+  contains. The row offers a command to open the folder for manual inspection.
 - **Handover notes** of sessions that are gone: kept notes (`handover/<id>-<stamp>.md`) whose
   session has no transcript in any account and is not in the list. A note still marked unopened
   (waiting to be offered at a start) is never listed. If any account's `projects` folder cannot be
-  read, no notes are listed or removed. One row for all of them.
+  verified, no notes are listed or removed. A dangling unopened marker also protects its note.
+  One row covers the eligible notes.
 - **Session marks**: `marks.json` entries whose session has no transcript in any account and is
   not in the list, and whose recorded transcript path is gone from disk ("67 of 258 entries"). An
   entry that records no transcript, or that waits for a handover's new session, is not listed; if
@@ -4125,23 +4127,22 @@ number so reopening the page during a scan drops stale results. There **Back** i
 the current tab folders before each folder removal. For notes and marks it checks transcripts and
 running session IDs again. A failed check keeps the item:
 
-- a worktree: `git worktree remove <path>`, never forced, so git itself refuses one with changes;
-  its branch stays. One whose folder is gone is only forgotten by git. It is read again first, and
-  work or ignored files found since the list (or a session started in it) keeps it.
-- an empty former worktree: to the Recycle Bin, after `git worktree list --porcelain -z` in its
-  main repository confirms it is unregistered. Windows uses a recycle-only shell operation.
-- build output: deleted for good, since cargo builds it again; checked again to be cargo's first,
-  refusing any path that is or goes through a symlink or junction (every component checked), and
-  deleted with the standard library's no-follow walker (removes a link itself, never its target).
-  A cache containing a repository or unrecognized top-level files is kept.
-- handover notes: deleted, each checked again under the handover folder's lock.
-- marks: checked and saved off the window's thread through `save_queue`, using the marks writer's
-  lock and merge. Entries another window changed are kept.
+- build output: the whole verified Cargo target is deleted for good, as with cargo clean.
+  The root must contain Cargo's CACHEDIR.TAG. A candidate that fails verification is list-only.
+  The removal worker compares the root with the directory identity recorded at scan time
+  (Windows volume serial and file index, Unix device and inode), refuses links and junctions
+  in the approved path, and uses a no-follow walker that rechecks directory identities.
+  On Linux and macOS a mount at or below the target keeps the folder.
+- handover notes: each is checked again under the handover folder's lock. A marker is considered
+  absent only when the filesystem returns NotFound without following links.
+- marks: checked and saved through save_queue, using the marks writer's lock and merge. Only
+  the exact verified key can be removed. Entries changed since the scan are kept.
 
-Nothing in a folder that a running session (any account's `sessions/` record) or a tab of this
-window works in, or holds, is removed: such rows are only listed, and the check is made again at
-removal. The results list what was removed and freed and what was kept, with why; **Look again**
-reads everything afresh.
+Before removal the worker reloads the saved account list, includes retained account folders and
+checks linked project folders. An incomplete transcript scan keeps the entire selection. Notes and
+marks check again when each is processed.
+The results report bytes permanently removed. Housekeeping has no Trash operation.
+**Look again** reads everything afresh.
 
 ## Background notices and notification area
 

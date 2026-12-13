@@ -26,7 +26,8 @@ const BACK: u32 = 44;
 const AGAIN: u32 = 45;
 /// A listed line's row is `ROW` plus its place in the list.
 const ROW: u32 = 1000;
-const ROW_H: f32 = 46.0;
+const ROW_H: f32 = 62.0;
+const COPY_ROW: u32 = 1 << 30;
 
 /// What a background job sends the window.
 pub enum Update {
@@ -54,8 +55,7 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
-    Worktree(usize),
-    Loose(usize),
+    Listed,
     Build(usize),
     Notes,
     Marks,
@@ -263,9 +263,9 @@ impl AppState {
     /// How a removal went, when the page was closed before it ended.
     fn housekeeping_notice(&mut self, outcomes: &[Outcome]) {
         let kept = outcomes.iter().filter(|o| o.result.is_err()).count();
-        let freed: u64 = outcomes.iter().filter(|o| o.result.is_ok()).map(|o| o.size).sum();
+        let freed: u64 = outcomes.iter().map(|o| o.size).sum();
         let why = if kept > 0 { format!("; {kept} kept (Housekeeping… lists them again)") } else { String::new() };
-        let text = format!("{} removed, {} freed{why}.", outcomes.len() - kept, size_text(freed));
+        let text = format!("{} removed, {} removed for good{why}.", outcomes.len() - kept, size_text(freed));
         self.note("Housekeeping done", text);
     }
 
@@ -295,13 +295,19 @@ impl AppState {
         let tab_busy = self.tab_busy_folders();
         let proxy = self.proxy.clone();
         let generation = d.generation;
-        let bin = self.recycle.clone();
         let found = d.found.clone();
         let marks_read_only = self.marks_read_only;
         let sent_marks = self.marks.clone();
         let stale_marks = d.marks.clone();
         let marks_when_listed = d.marks_when_listed.clone();
         let job = move || {
+            if let Err(why) = fresh_present(&roots, &config, &known) {
+                return Update::Removed {
+                    generation,
+                    outcomes: vec![Outcome { what: "Selected items".into(), size: 0, result: Err(why) }],
+                    marks_saved: None,
+                };
+            }
             let fresh_busy = || -> Result<Vec<PathBuf>, String> {
                 let (running, gap) = claude_switch_core::running::scan_explained(&roots, &config);
                 if let Some(why) = gap {
@@ -334,24 +340,12 @@ impl AppState {
             let mut marks_saved = None;
             for what in picked {
                 match what {
-                    What::Worktree(i) => {
-                        let w = &found.worktrees[i];
-                        let r = hk::remove_worktree(w, fresh_busy);
-                        out.push(Outcome { what: format!("Worktree {}", w.path.display()), size: w.size, result: r });
-                    }
-                    What::Loose(i) => {
-                        let l = &found.loose[i];
-                        let r = hk::remove_loose(l, fresh_busy, bin.as_ref());
-                        out.push(Outcome { what: format!("Folder {}", l.path.display()), size: l.size, result: r });
-                    }
+                    What::Listed => {}
                     What::Build(i) => {
                         let b = &found.builds[i];
-                        let r = hk::remove_build(b, fresh_busy);
-                        out.push(Outcome {
-                            what: format!("Build output {}", b.path.display()),
-                            size: b.size,
-                            result: r,
-                        });
+                        let mut removed = 0;
+                        let result = hk::remove_build(b, fresh_busy, &mut removed);
+                        out.push(Outcome { what: format!("Build output {}", b.path.display()), size: removed, result });
                     }
                     What::Notes => {
                         let (mut n, mut size, mut errors) = (0, 0, Vec::new());
@@ -445,9 +439,14 @@ fn fresh_present(
     config: &claude_switch_core::Config,
     known: &HashSet<String>,
 ) -> Result<HashSet<String>, String> {
+    let (mut current, damaged) = claude_switch_core::config::load_checked(roots);
+    if damaged {
+        return Err("could not verify the current account settings".into());
+    }
+    current.accounts.extend(config.accounts.iter().cloned());
     let mut present =
-        hk::transcript_ids(config).map_err(|e| format!("could not read all accounts' transcripts: {e}"))?;
-    let (running, gap) = claude_switch_core::running::scan_explained(roots, config);
+        hk::transcript_ids(roots, &current).map_err(|e| format!("could not read all accounts' transcripts: {e}"))?;
+    let (running, gap) = claude_switch_core::running::scan_explained(roots, &current);
     if let Some(why) = gap {
         return Err(format!("could not check running sessions: {why}"));
     }
@@ -520,6 +519,10 @@ impl Housekeeping {
                     Line::Note { text: format!("Removed  {}  ·  {}", o.what, size_text(o.size)), error: false }
                 }
                 Ok(()) => Line::Note { text: format!("Removed  {}", o.what), error: false },
+                Err(e) if o.size > 0 => Line::Note {
+                    text: format!("Partly removed  {}  ·  {}: {e}", o.what, size_text(o.size)),
+                    error: true,
+                },
                 Err(e) => Line::Note { text: format!("Kept  {}: {e}", o.what), error: true },
             })
             .collect();
@@ -553,12 +556,11 @@ impl Housekeeping {
     fn confirm(&mut self) {
         let mut lines = vec![Line::Head {
             title: "Nothing else is touched.".into(),
-            detail: "Worktrees go through git; other folders as said; branches and transcripts stay.".into(),
+            detail: "Only the selected build output, handover notes and marks are eligible.".into(),
         }];
         for item in self.picked_items() {
             let (title, how) = match item.what {
-                What::Worktree(i) => (self.found.worktrees[i].path.display().to_string(), "git worktree remove"),
-                What::Loose(i) => (self.found.loose[i].path.display().to_string(), "to the Recycle Bin"),
+                What::Listed => continue,
                 What::Build(_) => (item.title.clone(), "deleted for good; cargo builds it again"),
                 What::Notes => (item.title.clone(), "deleted for good"),
                 What::Marks => (item.title.clone(), "removed from marks.json"),
@@ -587,12 +589,22 @@ fn section(lines: &mut Vec<Line>, title: &str, items: Vec<Item>, none: &str, ext
     lines.extend(items.into_iter().map(Line::Item));
 }
 
-fn worktree_item(i: usize, w: &Worktree) -> Item {
+fn shell_path(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        format!("'{}'", path.replace('\'', "''"))
+    } else {
+        format!("'{}'", path.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn worktree_item(w: &Worktree) -> Item {
     let branch = w.branch.as_deref().map_or_else(|| "detached".to_owned(), |b| format!("branch {b}"));
     let mut state = Vec::new();
     if w.gone {
         state.push("folder gone, git still lists it".to_owned());
-    } else if w.error.is_none() {
+    }
+    if w.error.is_none() {
         let base = w.base.as_deref().unwrap_or("the main branch");
         state.push(if w.merged { format!("merged into {base}") } else { format!("not merged into {base}") });
         state.push(match w.unpushed {
@@ -600,31 +612,54 @@ fn worktree_item(i: usize, w: &Worktree) -> Item {
             1 => "1 commit on no remote".to_owned(),
             n => format!("{n} commits on no remote"),
         });
-        if w.changes > 0 {
-            state.push(format!("{} uncommitted", w.changes));
-        }
     }
+    if w.changes > 0 {
+        state.push(format!("{} {}", w.changes, if w.gone { "staged" } else { "uncommitted" }));
+    }
+    if w.ignored > 0 {
+        state.push(format!("{} ignored", w.ignored));
+    }
+    state.extend(w.kept());
     state.push(w.path.display().to_string());
+    let command = if w.gone {
+        format!("git -C {} worktree prune --dry-run --verbose --expire now", shell_path(&w.repo))
+    } else {
+        format!("git -C {} worktree remove -- {}", shell_path(&w.repo), shell_path(&w.path))
+    };
     Item {
-        what: What::Worktree(i),
+        what: What::Listed,
         title: format!("{}  ·  {branch}  ·  {}", name(&w.path), name(&w.repo)),
         detail: state.join("  ·  "),
         size: w.size,
-        kept: w.kept(),
+        kept: Some(command),
     }
 }
 
-fn loose_item(i: usize, l: &Loose) -> Item {
+fn loose_item(l: &Loose) -> Item {
     let of = l
         .repo
         .as_deref()
         .map_or_else(|| "its repository is gone".to_owned(), |r| format!("was a worktree of {}", name(r)));
     Item {
-        what: What::Loose(i),
+        what: What::Listed,
         title: name(&l.path),
-        detail: format!("{of}  ·  {}", l.path.display()),
+        detail: format!(
+            "{of}  ·  {}{}",
+            l.error.as_deref().unwrap_or("only the old Git marker remains"),
+            if l.busy { "  ·  in use" } else { "" }
+        ),
         size: l.size,
-        kept: l.error.clone().or_else(|| l.busy.then(|| "A running session or an open tab works in it".into())),
+        kept: Some(format!(
+            "{} {}",
+            if cfg!(windows) {
+                "explorer.exe"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            },
+            shell_path(&l.path)
+        )),
     }
 }
 
@@ -664,9 +699,9 @@ fn plural(n: usize, what: &str) -> String {
 
 fn list_lines(found: &Found, marks: &[String], total: usize) -> Vec<Line> {
     let mut lines = Vec::new();
-    let worktrees = found.worktrees.iter().enumerate().map(|(i, w)| worktree_item(i, w)).collect();
+    let worktrees = found.worktrees.iter().map(worktree_item).collect();
     section(&mut lines, "Git worktrees", worktrees, "None besides the session folders' repositories", None);
-    let loose = found.loose.iter().enumerate().map(|(i, l)| loose_item(i, l)).collect();
+    let loose = found.loose.iter().map(loose_item).collect();
     section(&mut lines, "Folders that once were worktrees", loose, "None", None);
     let notes = if found.notes.is_empty() { Vec::new() } else { vec![notes_item(&found.notes)] };
     section(&mut lines, "Handover notes", notes, "None of sessions that are gone", None);
@@ -713,6 +748,8 @@ fn demo() -> Found {
         busy: false,
         error: None,
     };
+    let mut build = Build::default();
+    (build.path, build.drive, build.size) = (drive.join("cargo-build").join("tiles"), drive.clone(), 14_800_000_000);
     Found {
         worktrees: vec![
             tree("src/tiles/.claude/worktrees/cache", "cache", true, 0, 0, 2_400_000_000),
@@ -725,14 +762,7 @@ fn demo() -> Found {
             busy: false,
             error: None,
         }],
-        builds: vec![Build {
-            path: drive.join("cargo-build").join("tiles"),
-            projects: Vec::new(),
-            error: None,
-            size: 14_800_000_000,
-            drive: drive.clone(),
-            busy: false,
-        }],
+        builds: vec![build],
         drives: vec![Drive { root: drive, free: 61_000_000_000, total: 512_000_000_000 }],
         notes: (0..3)
             .map(|k| LeftNote {
@@ -782,8 +812,8 @@ impl Housekeeping {
             }
             Phase::Confirm => "Removed only after you press Remove; each is checked again first.".to_owned(),
             Phase::Done => {
-                let freed: u64 = self.outcomes.iter().filter(|o| o.result.is_ok()).map(|o| o.size).sum();
-                format!("{} freed", size_text(freed))
+                let freed: u64 = self.outcomes.iter().map(|o| o.size).sum();
+                format!("{} removed for good", size_text(freed))
             }
         };
         p.text(Face::Ui, 12.0, x, card.y + 62.0, &status, pal.muted, width);
@@ -824,13 +854,28 @@ impl Housekeeping {
                     if !size.is_empty() {
                         p.text_right(Face::Ui, 12.0, r.right() - 12.0, r.y + 17.0, &size, pal.muted);
                     }
-                    match &item.kept {
-                        Some(why) => {
-                            let text = format!("Only listed: {why}");
-                            p.text(Face::Ui, 12.0, tx, r.y + 35.0, &text, pal.warn, r.right() - 12.0 - tx);
-                        }
-                        None => {
-                            _ = p.text(Face::Ui, 12.0, tx, r.y + 35.0, &item.detail, pal.muted, r.right() - 12.0 - tx)
+                    p.text(Face::Ui, 12.0, tx, r.y + 35.0, &item.detail, pal.muted, r.right() - 12.0 - tx);
+                    if let Some(why) = &item.kept {
+                        let text = format!("Only listed: {why}");
+                        let copy = item.what == What::Listed;
+                        let space = if copy { 112.0 } else { 12.0 };
+                        p.text(Face::Ui, 12.0, tx, r.y + 52.0, &text, pal.warn, r.right() - space - tx);
+                        if copy {
+                            let button = Rect::new(r.right() - 108.0, r.y + 39.0, 100.0, 22.0);
+                            let target = Target::Dialog(COPY_ROW + k as u32);
+                            if d.hover == Some(target) {
+                                p.rbox(button, 4.0, pal.selection);
+                            }
+                            p.text(
+                                Face::Ui,
+                                12.0,
+                                button.x + 9.0,
+                                button.cy(),
+                                "Copy command",
+                                pal.text,
+                                button.w - 12.0,
+                            );
+                            d.hits.push((button, target));
                         }
                     }
                 }
@@ -857,6 +902,14 @@ impl Housekeeping {
             (_, CANCEL) => return false,
             (Phase::List | Phase::Done, AGAIN) => st.housekeeping_look(self),
             (Phase::List, OK) if !self.picked.is_empty() => self.confirm(),
+            (Phase::List, id) if id >= COPY_ROW => {
+                if let Some(item) = self.item((id - COPY_ROW) as usize)
+                    && item.what == What::Listed
+                    && let Some(command) = &item.kept
+                {
+                    mdshared_ui::platform::set_clipboard_text(command);
+                }
+            }
             (Phase::List, id) if id >= ROW => self.toggle((id - ROW) as usize),
             (Phase::Confirm, BACK) => {
                 self.phase = Phase::List;
