@@ -135,6 +135,11 @@ const CARGO_TAG: &str =
 fn what_is_ticked_is_removed_and_work_stays() {
     let root = Scratch::created("cs-housekeeping");
     let root = std::fs::canonicalize(&*root).unwrap();
+    // Windows canonicalizes to the verbatim form (`\\?\C:\...`), which git cannot take as a path.
+    let root = match root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => root,
+    };
     let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
     let main = root.join("repo");
     std::fs::create_dir_all(&main).unwrap();

@@ -447,7 +447,7 @@ fn sessions(st: &AppState) -> Vec<Row> {
     rows.push(
         Row::text(SET_BUILD_FOLDERS, "Build folders", st.config.build_folders.join("; "))
             .placeholder(BUILD_FOLDERS_EXAMPLE)
-            .help("Where cargo builds: listed by Housekeeping with the session folders' own, and each drive's free space."),
+            .help("Listed by Housekeeping, with free space."),
     );
     rows.push(Row::action(OPEN_HOUSEKEEPING, "Worktrees, notes, marks and build output left behind", "Housekeeping…"));
     rows
