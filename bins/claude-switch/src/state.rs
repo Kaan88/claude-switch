@@ -325,8 +325,10 @@ pub struct AppState {
     pub switch_update: crate::switch_update::SwitchUpdate,
     /// Transcript copies that have yet to return and open their new tabs.
     pub(crate) branch_jobs: usize,
-    /// Codex tabs being opened off the window's thread (`codex_open`).
+    /// Codex tabs being opened off the window's thread (`codex_open`), and the sequence of the
+    /// newest opening started so an older, slower one never steals focus from a newer one.
     pub(crate) codex_openings: Vec<crate::codex_open::Opening>,
+    pub(crate) codex_opening_seq: u64,
     /// Stream tabs' window state (`stream_tab`, docs/JSON-MODE.md).
     pub streams: crate::stream_tab::Streams,
     /// Keeps the saved tabs and window.ini current while the window runs (crash safety).
@@ -485,6 +487,7 @@ impl AppState {
             switch_update: Default::default(),
             branch_jobs: 0,
             codex_openings: Vec::new(),
+            codex_opening_seq: 0,
             streams: Default::default(),
             autosave: Default::default(),
             cell_font: CellFont::new(),

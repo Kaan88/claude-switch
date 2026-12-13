@@ -89,7 +89,11 @@ fn the_demo_opens_a_codex_tab_beside_the_source_and_records_nothing() {
         crate::tabs::NewTab { label: "other".into(), color: [1, 2, 3], session: None, account: None },
         crate::term::Term::empty(st.grid),
     );
-    let tab = st.continue_in_codex(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap().unwrap();
+    let CodexStart::Demo(tab) =
+        st.continue_in_codex(&session, "## Goal\nCarry on", Path::new("demo-handover.md")).unwrap()
+    else {
+        panic!("demo opens immediately");
+    };
     let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();
     let at = ids.iter().position(|&id| id == claude).unwrap();
     assert_eq!(ids[at + 1], tab, "next to the source session's tab");
@@ -138,7 +142,16 @@ fn a_relative_folder_is_one_absolute_path_for_the_process_and_for_cd() {
     assert_eq!(l.args, ["--cd".to_owned(), folder.to_string_lossy().into_owned()], "the same one path as --cd");
     assert_eq!(l.label, "Codex · project");
     let typed = Path::new(".").join("project").join("..").join("project");
-    assert_eq!(codex_launch(program, &typed, None).cwd, Some(folder.to_path_buf()), "cleaned to one spelling");
+    let collapsed = codex_launch(program, &typed, None);
+    let collapsed_cwd = collapsed.cwd.as_deref().expect("a process folder");
+    assert!(collapsed_cwd.is_absolute(), "{}", collapsed_cwd.display());
+    assert_eq!(
+        collapsed.args,
+        ["--cd".to_owned(), collapsed_cwd.to_string_lossy().into_owned()],
+        "cwd and --cd match on every platform"
+    );
+    #[cfg(windows)]
+    assert_eq!(collapsed_cwd, folder, "Windows collapses `..` lexically to one spelling");
     let given = std::env::temp_dir().join("cs-codex folder");
     assert_eq!(codex_launch(program, &given, None).cwd.as_deref(), Some(given.as_path()), "an absolute one is kept");
 }
@@ -159,11 +172,22 @@ fn settled(done: impl Fn() -> bool) {
     }
 }
 
+/// Pushes a synthetic background opening as if started right now with the current shown tab.
+fn push_opening(st: &mut AppState, job: Job<Result<Option<Started>, String>>, beside_session: Option<String>) -> u64 {
+    st.codex_opening_seq += 1;
+    let id = st.codex_opening_seq;
+    let origin_tab = st.tabs.shown_id();
+    let tab_gen = st.tabs.selection_gen();
+    st.codex_openings.push(Opening { id, job, beside_session, origin_tab, tab_gen, review: None });
+    id
+}
+
 #[test]
 fn a_codex_tab_is_prepared_and_started_off_the_window_thread_and_failures_report_back() {
     let scratch = crate::testing::Scratch::created("cs-codex-open");
     let folder = crate::testing::Scratch::created("cs-codex-folder");
     let mut st = real(&scratch);
+    let now = std::time::Instant::now();
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let window = std::thread::current().id();
@@ -176,32 +200,33 @@ fn a_codex_tab_is_prepared_and_started_off_the_window_thread_and_failures_report
             None
         })
         .unwrap();
-    assert_eq!(pending, None, "real opens run on a background thread");
+    assert!(matches!(pending, CodexStart::Queued(_)), "real opens run on a background thread");
     assert!(t0.elapsed() < std::time::Duration::from_secs(2), "the window did not wait for the worker");
     assert_ne!(started_rx.recv().unwrap(), window, "the lookup ran on another thread");
-    assert!(!st.take_codex_openings(), "nothing to take while the worker runs");
+    assert!(!st.take_codex_openings(now), "nothing to take while the worker runs");
     assert!(st.tabs.list.is_empty() && st.info.is_none());
     release.send(()).unwrap();
     settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
-    assert!(st.take_codex_openings());
+    assert!(st.take_codex_openings(now));
     assert!(st.codex_openings.is_empty());
     let error = st.info.as_ref().expect("the failure reached the window");
     assert_eq!(error.title(), "Could not open Codex");
     assert!(error.message().contains("Codex CLI not found on PATH"), "{}", error.message());
     assert!(st.tabs.list.is_empty(), "no tab for a failed start");
-    assert!(!st.take_codex_openings(), "taken once");
+    assert!(!st.take_codex_openings(now), "taken once");
 }
 
 #[test]
 fn a_missing_folder_is_checked_off_the_window_thread_and_reported_back() {
     let scratch = crate::testing::Scratch::created("cs-codex-missing");
     let mut st = real(&scratch);
+    let now = std::time::Instant::now();
     let missing = scratch.join("nowhere");
     let t0 = std::time::Instant::now();
     assert_eq!(st.open_codex_tab(&missing, None).unwrap(), None);
     assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
-    assert!(st.take_codex_openings());
+    assert!(st.take_codex_openings(now));
     let error = st.info.as_ref().expect("the failure is reported");
     assert_eq!(error.title(), "Could not open Codex");
     assert!(error.message().contains("is not an available folder"), "{}", error.message());
@@ -213,6 +238,7 @@ fn a_background_codex_tab_attaches_with_its_folder_beside_the_handovers_source()
     let scratch = crate::testing::Scratch::created("cs-codex-attach");
     let folder = crate::testing::Scratch::created("cs-codex-folder-ok");
     let mut st = real(&scratch);
+    let now = std::time::Instant::now();
     let session = st.sessions[3].clone();
     let claude = st.tabs.open(
         crate::tabs::NewTab {
@@ -230,9 +256,9 @@ fn a_background_codex_tab_attaches_with_its_folder_beside_the_handovers_source()
     let grid = st.grid;
     let started = Started { folder: folder.to_path_buf(), label: codex_label(&folder), term: Term::empty(grid) };
     let job = Job::start(|| {}, move |_, _| Ok(Some(started))).unwrap();
-    st.codex_openings.push(Opening { job, beside_session: Some(session.id.clone()) });
+    push_opening(&mut st, job, Some(session.id.clone()));
     settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
-    assert!(st.take_codex_openings());
+    assert!(st.take_codex_openings(now));
     let tab = st.tabs.shown().expect("the new tab is shown");
     assert!(tab.codex);
     assert_eq!(tab.folder.as_deref(), Some(&*folder), "kept once, in Tab::folder");
@@ -242,4 +268,193 @@ fn a_background_codex_tab_attaches_with_its_folder_beside_the_handovers_source()
     let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();
     let at = ids.iter().position(|&id| id == claude).unwrap();
     assert_eq!(ids[at + 1], tab.id, "placed next to the source session's tab");
+}
+
+#[test]
+fn take_codex_openings_collects_a_finished_job_while_running_is_still_true() {
+    let scratch = crate::testing::Scratch::created("cs-codex-wake-race");
+    let folder = crate::testing::Scratch::created("cs-codex-wake-folder");
+    let mut st = real(&scratch);
+    let now = std::time::Instant::now();
+    let (woken_tx, woken_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let grid = st.grid;
+    let started = Started { folder: folder.to_path_buf(), label: codex_label(&folder), term: Term::empty(grid) };
+    // `Job::Ending::drop` writes the result, invokes `wake`, and only THEN clears `running`.
+    // Holding `wake` at a channel reproduces the exact window where `running()` is still true.
+    let job = Job::start(
+        move || {
+            let _ = woken_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        },
+        move |_, _| Ok(Some(started)),
+    )
+    .unwrap();
+    push_opening(&mut st, job, None);
+    woken_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("final wake fired");
+    assert!(st.codex_openings[0].job.running(), "reproduced the window before running clears");
+    assert!(st.take_codex_openings(now), "take() collects the finished opening despite running == true");
+    assert!(st.codex_openings.is_empty());
+    assert!(st.tabs.shown().is_some_and(|t| t.codex));
+    release_tx.send(()).unwrap();
+}
+
+#[test]
+fn early_pty_output_before_attach_is_drained_and_not_lost_to_coalesced_wakes() {
+    let scratch = crate::testing::Scratch::created("cs-codex-early-pty");
+    let folder = crate::testing::Scratch::created("cs-codex-early-folder");
+    let mut st = real(&scratch);
+    let now = std::time::Instant::now();
+    let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_count = wakes.clone();
+    #[cfg(windows)]
+    let cmd = {
+        let comspec = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        mdshared_pty::Command::new(comspec).args(["/d", "/c", "echo CODEX_EARLY_WAKE"]).cwd(&*folder)
+    };
+    #[cfg(not(windows))]
+    let cmd = mdshared_pty::Command::new("/bin/sh").args(["-c", "echo CODEX_EARLY_WAKE"]).cwd(&*folder);
+    let term = Term::spawn(&cmd, st.grid, move || {
+        wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })
+    .expect("spawn tiny command in PTY");
+    // Wait until the PTY has already sent its coalesced wake (and the child wrote its banner)
+    // BEFORE the tab is attached to `st.tabs`.
+    settled(|| wakes.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    // Give the short echo command a moment so its bytes are buffered in the PTY before attach.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while term.pty.as_ref().is_some_and(mdshared_pty::Pty::running) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let started = Started { folder: folder.to_path_buf(), label: codex_label(&folder), term };
+    let job = Job::start(|| {}, move |_, _| Ok(Some(started))).unwrap();
+    push_opening(&mut st, job, None);
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings(now));
+    let tab = st.tabs.shown().expect("tab attached");
+    let screen: String = (0..tab.term.screen.rows()).map(|r| tab.term.screen.row_text(r)).collect();
+    assert!(screen.contains("CODEX_EARLY_WAKE"), "early PTY output was drained on attach: {screen:?}");
+}
+
+#[test]
+fn a_slow_codex_opening_does_not_steal_focus_after_tab_switch_or_newer_opening() {
+    let scratch = crate::testing::Scratch::created("cs-codex-focus");
+    let folder = crate::testing::Scratch::created("cs-codex-focus-folder");
+    let mut st = real(&scratch);
+    let now = std::time::Instant::now();
+    let a = st.tabs.open(
+        crate::tabs::NewTab { label: "A".into(), color: [1, 2, 3], session: None, account: None },
+        Term::empty(st.grid),
+    );
+    let b = st.tabs.open(
+        crate::tabs::NewTab { label: "B".into(), color: [1, 2, 3], session: None, account: None },
+        Term::empty(st.grid),
+    );
+    st.show_tab(a);
+
+    // 1. User switches from A to B while opening #1 is in flight -> attaches in background.
+    let (rel1, wait1) = std::sync::mpsc::channel::<()>();
+    let started1 = Started { folder: folder.to_path_buf(), label: "Codex · one".into(), term: Term::empty(st.grid) };
+    let job1 = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait1.recv();
+            Ok(Some(started1))
+        },
+    )
+    .unwrap();
+    push_opening(&mut st, job1, None);
+    st.show_tab(b);
+    rel1.send(()).unwrap();
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings(now));
+    assert_eq!(st.tabs.active, Some(b), "switching tabs keeps focus on B");
+    assert!(st.tabs.list.iter().any(|t| t.codex && t.label == "Codex · one"), "tab attached in background");
+
+    // 2. User switches away and back before completion -> still does not steal focus.
+    let (rel2, wait2) = std::sync::mpsc::channel::<()>();
+    let started2 = Started { folder: folder.to_path_buf(), label: "Codex · two".into(), term: Term::empty(st.grid) };
+    let job2 = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait2.recv();
+            Ok(Some(started2))
+        },
+    )
+    .unwrap();
+    push_opening(&mut st, job2, None);
+    st.show_tab(a);
+    st.show_tab(b);
+    rel2.send(()).unwrap();
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings(now));
+    assert_eq!(st.tabs.active, Some(b), "switching away and back still attaches in background");
+
+    // 3. Opening #3 then newer opening #4: #3 finishes first -> background; #4 finishes -> focuses.
+    let (rel3, wait3) = std::sync::mpsc::channel::<()>();
+    let (rel4, wait4) = std::sync::mpsc::channel::<()>();
+    let started3 = Started { folder: folder.to_path_buf(), label: "Codex · three".into(), term: Term::empty(st.grid) };
+    let started4 = Started { folder: folder.to_path_buf(), label: "Codex · four".into(), term: Term::empty(st.grid) };
+    let job3 = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait3.recv();
+            Ok(Some(started3))
+        },
+    )
+    .unwrap();
+    let job4 = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait4.recv();
+            Ok(Some(started4))
+        },
+    )
+    .unwrap();
+    push_opening(&mut st, job3, None);
+    push_opening(&mut st, job4, None);
+    rel3.send(()).unwrap();
+    settled(|| !st.codex_openings[0].job.running());
+    assert!(st.take_codex_openings(now));
+    assert_eq!(st.tabs.active, Some(b), "older opening #3 yields to newer pending opening #4");
+    rel4.send(()).unwrap();
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings(now));
+    assert_eq!(st.tabs.shown().map(|t| t.label.as_str()), Some("Codex · four"), "newest opening takes focus");
+
+    // 4. Reverse order: newer #6 finishes and focuses, then slower #5 finishes in background.
+    let (rel5, wait5) = std::sync::mpsc::channel::<()>();
+    let (rel6, wait6) = std::sync::mpsc::channel::<()>();
+    let started5 = Started { folder: folder.to_path_buf(), label: "Codex · five".into(), term: Term::empty(st.grid) };
+    let started6 = Started { folder: folder.to_path_buf(), label: "Codex · six".into(), term: Term::empty(st.grid) };
+    let job5 = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait5.recv();
+            Ok(Some(started5))
+        },
+    )
+    .unwrap();
+    let job6 = Job::start(
+        || {},
+        move |_, _| {
+            let _ = wait6.recv();
+            Ok(Some(started6))
+        },
+    )
+    .unwrap();
+    push_opening(&mut st, job5, None);
+    push_opening(&mut st, job6, None);
+    rel6.send(()).unwrap();
+    settled(|| !st.codex_openings[1].job.running());
+    assert!(st.take_codex_openings(now));
+    assert_eq!(st.tabs.shown().map(|t| t.label.as_str()), Some("Codex · six"), "faster newer #6 takes focus");
+    rel5.send(()).unwrap();
+    settled(|| st.codex_openings.iter().all(|o| !o.job.running()));
+    assert!(st.take_codex_openings(now));
+    assert_eq!(st.tabs.shown().map(|t| t.label.as_str()), Some("Codex · six"), "slower older #5 stays in background");
+    assert!(st.tabs.list.iter().any(|t| t.label == "Codex · five"));
 }

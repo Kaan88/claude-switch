@@ -8,9 +8,9 @@
 //! CLI, with a first prompt when one is given, and `-C, --cd <DIR>` sets its working root. The
 //! prompt goes after `--`, so a note that starts like an option is never taken for one.
 //!
-//! A Codex tab is not reopened at startup: `codex resume --last` was not checked against the
-//! installed CLI (whether it keeps to the folder, and whether `resume` takes `--cd`), so a saved
-//! tab could resume another folder's session or fail at every start.
+//! A Codex tab is not reopened at startup: `codex resume --last` cannot tell apart two Codex tabs
+//! in the same folder, so restoring tabs that way could open the wrong session in each tab.
+//! Codex keeps its own sessions; `codex resume` in the tab finds them.
 //!
 //! ChatGPT desktop app (the app that took over the Codex app; learn.chatgpt.com, "Commands",
 //! deep links): `codex://new?prompt=<text>&path=<absolute folder>` opens a new local chat in that
@@ -211,13 +211,30 @@ pub fn chatgpt_toast(whole: bool) -> &'static str {
     if whole { CHATGPT_OPENED } else { CHATGPT_OPENED_FILE }
 }
 
+/// What starting a Codex tab did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexStart {
+    /// Demo mode opened the placeholder tab immediately with this tab id.
+    Demo(u64),
+    /// Real mode queued a background opening with this sequence id.
+    Queued(u64),
+}
+
 /// A Codex tab being prepared and started off the window's thread: checking the folder, finding
 /// `codex`, and spawning its terminal all run on the worker so a hanging network share or slow
 /// `PATH` search cannot freeze the window.
 pub(crate) struct Opening {
+    pub(crate) id: u64,
     pub(crate) job: Job<Result<Option<Started>, String>>,
     /// The source session whose tab this new tab should sit beside, for "In Codex CLI".
     beside_session: Option<String>,
+    /// The shown tab and selection generation when this opening began: focus the new tab only if
+    /// neither changed and no newer Codex opening has started since.
+    origin_tab: u64,
+    tab_gen: u64,
+    /// The handover review dialog waiting on "In Codex CLI": marked opened only once the tab
+    /// attaches, and returned to review with the error if starting fails.
+    pub(crate) review: Option<Box<crate::compact_dialog::Compact>>,
 }
 
 pub(crate) struct Started {
@@ -275,7 +292,10 @@ impl AppState {
     /// session checks the folder, finds `codex` and spawns the terminal on a background thread
     /// (`take_codex_openings` attaches the tab or shows the error) and returns `Ok(None)`.
     pub fn open_codex_tab(&mut self, folder: &Path, prompt: Option<&str>) -> Result<Option<u64>, String> {
-        self.start_codex_tab(folder, prompt.map(str::to_owned), None, None, codex_program)
+        match self.start_codex_tab(folder, prompt.map(str::to_owned), None, None, codex_program)? {
+            CodexStart::Demo(id) => Ok(Some(id)),
+            CodexStart::Queued(_) => Ok(None),
+        }
     }
 
     /// [`Self::open_codex_tab`] and [`Self::continue_in_codex`]: `find_program` is the lookup
@@ -287,7 +307,7 @@ impl AppState {
         beside_session: Option<String>,
         missing_message: Option<&'static str>,
         find_program: F,
-    ) -> Result<Option<u64>, String>
+    ) -> Result<CodexStart, String>
     where
         F: FnOnce() -> Option<PathBuf> + Send + 'static,
     {
@@ -296,29 +316,55 @@ impl AppState {
             let mut term = Term::empty(self.grid);
             let what = if prompt.is_some() { "handover as the first prompt" } else { "new session" };
             term.feed(format!("Demo Codex tab ({what}); no program started\r\n").as_bytes());
-            let id =
-                self.attach_codex_tab(Started { label: codex_label(&folder), folder, term }, beside_session.as_deref());
-            return Ok(Some(id));
+            let id = self.attach_codex_tab(
+                Started { label: codex_label(&folder), folder, term },
+                beside_session.as_deref(),
+                true,
+            );
+            return Ok(CodexStart::Demo(id));
         }
         let folder = folder.to_owned();
         let grid = self.grid;
         let term_wake = self.term_wake();
         let job = Job::start(self.wake_fn(), move |cancel, _| {
-            prepare_and_spawn(&folder, prompt.as_deref(), missing_message, grid, term_wake, find_program, cancel)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_and_spawn(&folder, prompt.as_deref(), missing_message, grid, term_wake, find_program, cancel)
+            }))
+            .unwrap_or_else(|_| Err("The Codex launcher stopped unexpectedly.".into()))
         })
         .map_err(|e| format!("Could not start Codex: {e}"))?;
-        self.codex_openings.push(Opening { job, beside_session });
-        Ok(None)
+        self.codex_opening_seq += 1;
+        let id = self.codex_opening_seq;
+        let origin_tab = self.tabs.shown_id();
+        let tab_gen = self.tabs.selection_gen();
+        self.codex_openings.push(Opening { id, job, beside_session, origin_tab, tab_gen, review: None });
+        Ok(CodexStart::Queued(id))
+    }
+
+    /// Ties a handover review dialog to its in-flight Codex opening so the handover is marked
+    /// opened only once the tab attaches and returns to review with the error if starting fails.
+    pub(crate) fn attach_codex_review(&mut self, opening_id: u64, review: Box<crate::compact_dialog::Compact>) {
+        if let Some(opening) = self.codex_openings.iter_mut().find(|o| o.id == opening_id) {
+            opening.review = Some(review);
+        }
     }
 
     /// Attaches an already-started Codex terminal as a tab, optionally beside `beside_session`'s
-    /// tab, and marks it as a Codex tab with its folder in `Tab::folder`.
-    fn attach_codex_tab(&mut self, started: Started, beside_session: Option<&str>) -> u64 {
+    /// tab, marks it as a Codex tab with its folder in `Tab::folder`, and drains any output that
+    /// arrived before the tab joined `self.tabs`.
+    fn attach_codex_tab(&mut self, started: Started, beside_session: Option<&str>, focus: bool) -> u64 {
         let color = self.pal().muted;
-        let id = self.open_started(started.label, color, started.term);
+        let id = self.open_started(started.label, color, started.term, focus);
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.codex = true;
             tab.folder = Some(started.folder);
+            // Drain any bytes the PTY already buffered before this tab was attached, un-coalescing
+            // future PTY output wakes (`mdshared_pty` sends one wake until `take_output` runs).
+            let r = tab.term.pump();
+            tab.term.screen.take_dirty();
+            if let Some(title) = r.title {
+                tab.program_title = title;
+            }
         }
         if let Some(session_id) = beside_session
             && let Some(source) = self.tabs.by_session(session_id, |t| t.id != id).map(|t| t.id)
@@ -328,32 +374,67 @@ impl AppState {
         id
     }
 
-    /// Collects finished background Codex openings: opens each started tab or shows its error.
-    pub fn take_codex_openings(&mut self) -> bool {
+    /// Collects finished background Codex openings: attaches each started tab or reports its error.
+    /// Calls `Job::take()` first so a wake that fires before `running` clears is never missed.
+    pub fn take_codex_openings(&mut self, now: std::time::Instant) -> bool {
         let mut changed = false;
+        let mut attached = false;
         let mut i = 0;
         while i < self.codex_openings.len() {
-            if self.codex_openings[i].job.running() {
-                i += 1;
-                continue;
-            }
+            let outcome = match self.codex_openings[i].job.take() {
+                Some(outcome) => outcome,
+                None if !self.codex_openings[i].job.running() => Err("The Codex launcher stopped unexpectedly.".into()),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
             let opening = self.codex_openings.remove(i);
             changed = true;
-            match opening.job.take() {
-                Some(Ok(Some(started))) => {
-                    self.attach_codex_tab(started, opening.beside_session.as_deref());
+            match outcome {
+                Ok(Some(started)) => {
+                    let focus = opening.id == self.codex_opening_seq
+                        && self.tabs.selection_gen() == opening.tab_gen
+                        && self.tabs.shown_id() == opening.origin_tab;
+                    self.attach_codex_tab(started, opening.beside_session.as_deref(), focus);
+                    attached = true;
+                    if let Some(mut review) = opening.review {
+                        review.opened(self);
+                        if review.delete_original {
+                            self.toast(crate::compact_dialog::ELSEWHERE_KEEPS.into(), now);
+                        }
+                    }
                 }
-                Some(Ok(None)) => {}
-                Some(Err(why)) => self.error("Could not open Codex", why),
-                None => self.error("Could not open Codex", "The Codex launcher stopped unexpectedly.".into()),
+                Ok(None) => {
+                    // Cancelled (e.g. window closing): keep any review unmarked for next startup.
+                }
+                Err(why) => {
+                    if let Some(review) = opening.review {
+                        self.return_failed_codex_review(review, why, now);
+                    } else {
+                        self.error("Could not open Codex", why);
+                    }
+                }
             }
+        }
+        // Post `Msg::Term` after attaching so `term_woke` drains and redraws any output whose
+        // coalesced wake arrived before the tab existed.
+        if attached {
+            (self.term_wake())();
         }
         changed
     }
 
     /// A new Codex CLI tab in the session's folder with the handover as its first prompt, beside
     /// the source session's tab. Nothing is recorded: there is no Claude session to link.
-    pub fn continue_in_codex(&mut self, session: &Session, text: &str, saved: &Path) -> Result<Option<u64>, String> {
+    /// Returns `CodexStart::Demo(tab_id)` in demo mode or `CodexStart::Queued(opening_id)` when
+    /// queued off the window thread.
+    pub(crate) fn continue_in_codex(
+        &mut self,
+        session: &Session,
+        text: &str,
+        saved: &Path,
+    ) -> Result<CodexStart, String> {
         let prompt = crate::compact_open::first_prompt(text, saved)?;
         self.start_codex_tab(
             &session.cwd,
@@ -362,6 +443,22 @@ impl AppState {
             Some("The original session folder is not available."),
             codex_program,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_codex_test_success(
+        &mut self,
+        folder: PathBuf,
+        beside_session: Option<String>,
+        review: Box<crate::compact_dialog::Compact>,
+    ) {
+        let started = Started { label: codex_label(&folder), folder, term: Term::empty(self.grid) };
+        let job = Job::start(|| {}, move |_, _| Ok(Some(started))).unwrap();
+        self.codex_opening_seq += 1;
+        let id = self.codex_opening_seq;
+        let origin_tab = self.tabs.shown_id();
+        let tab_gen = self.tabs.selection_gen();
+        self.codex_openings.push(Opening { id, job, beside_session, origin_tab, tab_gen, review: Some(review) });
     }
 
     /// A new ChatGPT app chat in the session's folder with the handover in its message box.

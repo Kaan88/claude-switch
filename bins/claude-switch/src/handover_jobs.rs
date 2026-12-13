@@ -98,6 +98,10 @@ impl AppState {
     /// goes on in the background; a written one closed without acting on it waits in the strip;
     /// anything else is dropped, its worker cancelled.
     pub(crate) fn compact_closed(&mut self, mut dialog: Box<Compact>, now: Instant) {
+        if let Some(opening_id) = dialog.take_opening_codex() {
+            self.attach_codex_review(opening_id, dialog);
+            return;
+        }
         if dialog.generating() {
             self.clear_stopped_summary(dialog.session_id());
             let id = self.compact.jobs.next_id();
@@ -155,6 +159,9 @@ impl AppState {
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
             offered += 1;
+        }
+        if offered > 0 {
+            self.ensure_codex_offers();
         }
         let text = match offered {
             0 => return false,
@@ -243,8 +250,27 @@ impl AppState {
     }
 
     fn show_review(&mut self, mut dialog: Box<Compact>, settle_from: Option<Instant>) {
+        if !self.source.is_demo() && self.compact.offers.is_none() {
+            self.ensure_codex_offers();
+        }
         dialog.reopened(self, settle_from);
         self.dialog = Some(Dialog::Compact(dialog));
+    }
+
+    /// Returns a handover review whose background "In Codex CLI" opening failed, with the error
+    /// shown in the review so the user can retry or pick another target; parks it as ready to
+    /// open automatically if another modal or menu is currently over the window.
+    pub(crate) fn return_failed_codex_review(&mut self, mut dialog: Box<Compact>, why: String, now: Instant) {
+        dialog.codex_open_failed(why.clone());
+        if self.nothing_over() && !self.usage.popup.open && !self.quit {
+            self.show_review(dialog, Some(now));
+        } else {
+            let id = self.compact.jobs.next_id();
+            self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Finished });
+            if !self.quit {
+                self.error("Could not open Codex", why);
+            }
+        }
     }
 
     /// The background handover of `session`, when one is being written, is written or failed:

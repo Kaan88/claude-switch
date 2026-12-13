@@ -6,6 +6,7 @@ use std::time::Instant;
 use claude_switch_core::App;
 use claude_switch_core::config::ChatEngine;
 use claude_switch_core::sessions::folder_key;
+use mdshared_app::job::{Cancel, Job};
 use mdshared_ui::check::{TICK, Tick, draw_tick};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
@@ -59,6 +60,19 @@ impl FolderOnly {
     }
 }
 
+struct FolderCheck {
+    creating: bool,
+    job: Job<FolderOutcome>,
+}
+
+enum FolderOutcome {
+    Ready(PathBuf),
+    Creatable(PathBuf),
+    Missing,
+    CreateFailed(PathBuf, String),
+    Cancelled,
+}
+
 pub struct NewSession {
     field: TextField,
     hit: Option<FieldHit>,
@@ -69,11 +83,17 @@ pub struct NewSession {
     folder_key: Option<String>,
     focus: u8,
     error: Option<&'static str>,
+    /// The absolute folder the picker shows (opened on, or picked from the list or Browse).
+    /// Relative input resolves against this rather than Switch's launch directory; when `None`,
+    /// relative input is refused with [`FULL_PATH`].
+    base: Option<PathBuf>,
     /// "New OpenCode tab" or "New Codex tab": the folder only; neither has a Claude account or app.
     folder_only: Option<FolderOnly>,
-    /// Start found this folder missing and offered to create it: Start again with the same text
+    /// Start found this folder missing and offered to create it: Start again with the same path
     /// creates it. Any edit of the field withdraws the offer.
     create: Option<PathBuf>,
+    /// Folder validation, missing-folder probe and confirmed creation running off the window thread.
+    checking: Option<FolderCheck>,
     /// "Open in JSON mode" is offered: Settings › Chat talks to Claude Code through the terminal
     /// (on JSON a new session opens in JSON mode anyway), and this is not a folder-only picker.
     json_offered: bool,
@@ -85,6 +105,14 @@ pub struct NewSession {
     desktop_missing: bool,
     /// The account was chosen by the folder's remembered default (not by the user here).
     remembered: bool,
+}
+
+impl Drop for NewSession {
+    fn drop(&mut self) {
+        if let Some(check) = &self.checking {
+            check.job.cancel();
+        }
+    }
 }
 
 impl AppState {
@@ -179,31 +207,124 @@ impl AppState {
             self.dialog = Some(Dialog::NewSession(picker));
         }
     }
+
+    /// Collects the New session picker's background folder check (validation, missing-folder probe
+    /// and confirmed folder creation). Calls `Job::take()` first so a wake arriving before
+    /// `running` clears is never missed.
+    pub fn take_new_session_job(&mut self, now: Instant) -> bool {
+        let Some(Dialog::NewSession(mut picker)) = self.dialog.take_if(|d| matches!(d, Dialog::NewSession(_))) else {
+            return false;
+        };
+        let outcome = match &picker.checking {
+            Some(check) => match check.job.take() {
+                Some(outcome) => outcome,
+                None if !check.job.running() => FolderOutcome::Missing,
+                None => {
+                    self.dialog = Some(Dialog::NewSession(picker));
+                    return false;
+                }
+            },
+            None => {
+                self.dialog = Some(Dialog::NewSession(picker));
+                return false;
+            }
+        };
+        picker.checking = None;
+        match outcome {
+            FolderOutcome::Ready(cwd) => {
+                picker.launch(self, now, &cwd);
+            }
+            FolderOutcome::Creatable(path) => {
+                picker.create = Some(path);
+                picker.error = Some(OFFER);
+                picker.focus = FOLDER;
+                self.dialog = Some(Dialog::NewSession(picker));
+            }
+            FolderOutcome::Missing => {
+                picker.error = Some(MISSING);
+                picker.focus = FOLDER;
+                self.dialog = Some(Dialog::NewSession(picker));
+            }
+            FolderOutcome::CreateFailed(path, err) => {
+                self.error("Could not create the folder", format!("{}: {err}", path.display()));
+                picker.focus = FOLDER;
+                self.dialog = Some(Dialog::NewSession(picker));
+            }
+            FolderOutcome::Cancelled => {
+                self.dialog = Some(Dialog::NewSession(picker));
+            }
+        }
+        true
+    }
 }
 
-fn folder_from_text(text: &str, is_dir: impl FnOnce(&Path) -> bool) -> Result<PathBuf, &'static str> {
+/// Turns `text` into one cleaned absolute path without touching the disk. Relative input resolves
+/// against `base` (the folder the picker shows); when `base` is `None` or not absolute, relative
+/// input is refused with [`FULL_PATH`].
+fn resolve_folder(text: &str, base: Option<&Path>) -> Result<PathBuf, &'static str> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Enter a folder.");
     }
-    // Turn a relative path into one absolute path before it reaches any launch: passing a
-    // relative path as both the child's cwd and an argument (`--cd`, OpenCode's directory) would
-    // apply it twice.
-    let path = match std::path::absolute(trimmed) {
-        Ok(p) => clean(&p),
-        Err(_) => return Err(MISSING),
-    };
-    if path.as_os_str().is_empty() {
-        Err("Enter a folder.")
-    } else if !is_dir(&path) {
-        Err(MISSING)
+    let raw = Path::new(trimmed);
+    let full = if raw.is_absolute() {
+        raw.to_path_buf()
     } else {
-        Ok(path)
+        let Some(base) = base.filter(|p| p.is_absolute()) else {
+            return Err(FULL_PATH);
+        };
+        let joined = base.join(raw);
+        // On Windows, `base.join("D:foo")` keeps the drive-relative path; refuse that too.
+        if !joined.is_absolute() {
+            return Err(FULL_PATH);
+        }
+        joined
+    };
+    let path = clean(&full);
+    if path.as_os_str().is_empty() { Err("Enter a folder.") } else { Ok(path) }
+}
+
+fn folder_from_text(
+    text: &str,
+    base: Option<&Path>,
+    is_dir: impl FnOnce(&Path) -> bool,
+) -> Result<PathBuf, &'static str> {
+    let path = resolve_folder(text, base)?;
+    if !is_dir(&path) { Err(MISSING) } else { Ok(path) }
+}
+
+struct FolderAsk {
+    path: PathBuf,
+    creating: bool,
+    explicit_full: bool,
+}
+
+fn check_folder_with(
+    ask: FolderAsk,
+    cancel: &Cancel,
+    create_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+    is_dir: impl FnOnce(&Path) -> bool,
+    is_creatable: impl FnOnce(&Path) -> bool,
+) -> FolderOutcome {
+    let FolderAsk { path, creating, explicit_full } = ask;
+    if creating && let Err(e) = create_dir(&path) {
+        return FolderOutcome::CreateFailed(path, e.to_string());
     }
+    if cancel.cancelled() {
+        return FolderOutcome::Cancelled;
+    }
+    if is_dir(&path) {
+        return FolderOutcome::Ready(path);
+    }
+    if cancel.cancelled() {
+        return FolderOutcome::Cancelled;
+    }
+    if explicit_full && is_creatable(&path) { FolderOutcome::Creatable(path) } else { FolderOutcome::Missing }
 }
 
 const MISSING: &str = "That folder does not exist or is not accessible.";
 const OFFER: &str = "That folder does not exist. Press Start again to create it.";
+const FULL_PATH: &str = "Type a full path.";
 
 /// Whether a missing `path` may be created: a full path (a drive or a share) that names no file,
 /// under a folder that exists, however deep the missing part goes.
@@ -216,7 +337,9 @@ impl NewSession {
         let accounts: Vec<_> = st.config.accounts.iter().map(|a| (a.slug.clone(), a.name.clone())).collect();
         let mut field = crate::fieldmouse::undoable();
         let selected = st.selected_session().map(|s| &s.cwd).filter(|p| !p.as_os_str().is_empty());
-        field.set_text(&selected.cloned().unwrap_or_else(|| st.source.home()).to_string_lossy());
+        let initial = selected.cloned().unwrap_or_else(|| st.source.home());
+        let base = initial.is_absolute().then(|| clean(&initial));
+        field.set_text(&initial.to_string_lossy());
         field.select_all();
         let mut picker = Self {
             field,
@@ -228,8 +351,10 @@ impl NewSession {
             folder_key: None,
             focus: 0,
             error: None,
+            base,
             folder_only: None,
             create: None,
+            checking: None,
             json_offered: st.config.chat.engine() == ChatEngine::Terminal,
             json: false,
             desktop_missing: st.desktop_missing(),
@@ -241,7 +366,10 @@ impl NewSession {
 
     /// The picker for a folder only, starting an OpenCode or a Codex tab.
     pub(crate) fn folder_only(st: &AppState, kind: FolderOnly) -> Self {
-        Self { folder_only: Some(kind), json_offered: false, ..Self::new(st) }
+        let mut picker = Self::new(st);
+        picker.folder_only = Some(kind);
+        picker.json_offered = false;
+        picker
     }
 
     fn sync_defaults(&mut self, st: &AppState) {
@@ -286,6 +414,9 @@ impl NewSession {
         d.hits.push((fr, Target::Dialog(FIELD)));
         if let Some(error) = self.error.filter(|_| !unused) {
             p.text(Face::Ui, 12.0, x, fr.bottom() + 10.0, error, pal.danger, width);
+        } else if let Some(check) = self.checking.as_ref().filter(|_| !unused) {
+            let note = if check.creating { "Creating folder…" } else { "Checking folder…" };
+            p.text(Face::Ui, 12.0, x, fr.bottom() + 10.0, note, pal.muted, width);
         }
 
         let mut y = card.y + 118.0;
@@ -386,60 +517,97 @@ impl NewSession {
         }
     }
 
+    fn cancel_check(&mut self) {
+        if let Some(check) = self.checking.take() {
+            check.job.cancel();
+        }
+    }
+
+    fn launch(&self, st: &mut AppState, now: Instant, cwd: &Path) {
+        if self.folder_only == Some(FolderOnly::OpenCode) {
+            if let Err(e) = st.open_opencode_tab(cwd, crate::opencode_tab::Start::Fresh) {
+                st.error("Could not open OpenCode", e);
+            }
+        } else if self.folder_only == Some(FolderOnly::Codex) {
+            if let Err(e) = st.open_codex_tab(cwd, None) {
+                st.error("Could not open Codex", e);
+            }
+        } else if let Some((slug, _)) = self.accounts.get(self.account) {
+            st.new_session_now(now, self.app, slug, cwd, self.json_wanted());
+        }
+    }
+
+    fn start_check_with<C, D, R>(
+        &mut self,
+        st: &mut AppState,
+        ask: FolderAsk,
+        create_dir: C,
+        is_dir: D,
+        is_creatable: R,
+    ) where
+        C: FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+        D: FnOnce(&Path) -> bool + Send + 'static,
+        R: FnOnce(&Path) -> bool + Send + 'static,
+    {
+        self.error = None;
+        let creating = ask.creating;
+        match Job::start(st.wake_fn(), move |cancel, _| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_folder_with(ask, cancel, create_dir, is_dir, is_creatable)
+            }))
+            .unwrap_or(FolderOutcome::Missing)
+        }) {
+            Ok(job) => self.checking = Some(FolderCheck { creating, job }),
+            Err(e) => st.error("Could not check the folder", e.to_string()),
+        }
+    }
+
     pub(super) fn click(&mut self, st: &mut AppState, now: Instant, id: u32) -> bool {
         self.sync_defaults(st);
         match id {
             CANCEL => return false,
             OK if self.folder_unused() => {
+                self.cancel_check();
                 // Nothing is checked or created: the desktop app chooses the folder.
                 if let Some((slug, _)) = self.accounts.get(self.account) {
                     st.new_session_now(now, App::Desktop, slug, &st.source.home(), false);
                 }
                 return false;
             }
+            OK if self.checking.is_some() => return true,
             OK => {
-                let text = PathBuf::from(self.field.text().trim());
-                if self.create.as_ref() == Some(&text) && !st.source.is_demo() {
-                    self.create = None;
-                    if let Err(e) = std::fs::create_dir_all(&text) {
-                        st.error("Could not create the folder", format!("{}: {e}", text.display()));
-                        return true;
-                    }
-                }
-                match folder_from_text(self.field.text(), |path| {
-                    if st.source.is_demo() {
+                if st.source.is_demo() {
+                    match folder_from_text(self.field.text(), self.base.as_deref(), |path| {
                         path == st.source.home() || st.all_groups.iter().any(|g| g.cwd == path)
-                    } else {
-                        path.is_dir()
-                    }
-                }) {
-                    Ok(cwd) if self.folder_only == Some(FolderOnly::OpenCode) => {
-                        if let Err(e) = st.open_opencode_tab(&cwd, crate::opencode_tab::Start::Fresh) {
-                            st.error("Could not open OpenCode", e);
+                    }) {
+                        Ok(cwd) => {
+                            self.launch(st, now, &cwd);
+                            return false;
                         }
-                        return false;
-                    }
-                    Ok(cwd) if self.folder_only == Some(FolderOnly::Codex) => {
-                        if let Err(e) = st.open_codex_tab(&cwd, None) {
-                            st.error("Could not open Codex", e);
+                        Err(error) => {
+                            self.error = Some(error);
+                            self.focus = FOLDER;
                         }
-                        return false;
                     }
-                    Ok(cwd) => {
-                        if let Some((slug, _)) = self.accounts.get(self.account) {
-                            st.new_session_now(now, self.app, slug, &cwd, self.json_wanted());
+                } else {
+                    let trimmed = self.field.text().trim();
+                    let explicit_full = Path::new(trimmed).is_absolute();
+                    let path = match resolve_folder(self.field.text(), self.base.as_deref()) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            self.error = Some(error);
+                            self.focus = FOLDER;
+                            return true;
                         }
-                        return false;
-                    }
-                    Err(MISSING) if !st.source.is_demo() && creatable(&text) => {
-                        self.create = Some(text);
-                        self.error = Some(OFFER);
-                        self.focus = FOLDER;
-                    }
-                    Err(error) => {
-                        self.error = Some(error);
-                        self.focus = FOLDER;
-                    }
+                    };
+                    let creating = self.create.take().is_some_and(|c| c == path);
+                    self.start_check_with(
+                        st,
+                        FolderAsk { path, creating, explicit_full },
+                        |p| std::fs::create_dir_all(p),
+                        Path::is_dir,
+                        creatable,
+                    );
                 }
             }
             FIELD => self.focus = FOLDER,
@@ -467,8 +635,10 @@ impl NewSession {
 
     /// Puts the listed folder at `index` into the field, with its folder default.
     fn pick(&mut self, st: &AppState, index: usize) {
-        let Some(path) = self.list.folder(index).map(|f| f.path.to_string_lossy().into_owned()) else { return };
-        self.field.set_text(&path);
+        let Some(folder) = self.list.folder(index).map(|f| f.path.clone()) else { return };
+        self.cancel_check();
+        self.base = folder.is_absolute().then(|| clean(&folder));
+        self.field.set_text(&folder.to_string_lossy());
         self.list.highlight = None;
         self.error = None;
         self.create = None;
@@ -478,6 +648,7 @@ impl NewSession {
 
     /// The field's text was edited: it filters the list.
     fn typed(&mut self, st: &AppState) {
+        self.cancel_check();
         self.error = None;
         self.create = None;
         self.focus = FOLDER;
@@ -547,6 +718,8 @@ impl NewSession {
 
     /// A folder chosen in the system's folder picker.
     pub(crate) fn picked(&mut self, st: &AppState, folder: &Path) {
+        self.cancel_check();
+        self.base = folder.is_absolute().then(|| clean(folder));
         self.field.set_text(&folder.to_string_lossy());
         self.field.select_all();
         self.list.highlight = None;

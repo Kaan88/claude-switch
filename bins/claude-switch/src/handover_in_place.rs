@@ -440,6 +440,9 @@ impl AppState {
                     .into(),
             );
         }
+        if self.codex_openings.iter().any(|o| o.review.as_ref().is_some_and(|r| of(r.session_id()))) {
+            return Some("A handover of this session is already opening in Codex.".into());
+        }
         None
     }
 

@@ -261,12 +261,21 @@ pub struct Tabs {
     /// The Workers tab is in the strip: the bridge's state folder exists.
     pub workers_tab: bool,
     next: u64,
+    /// Bumped whenever the shown tab changes (switching, opening a focused tab, closing the shown
+    /// tab), so a background opening knows not to steal focus even if the user switched away and
+    /// back.
+    selection_gen: u64,
     pub drag: Option<crate::tabcontrols::Drag>,
 }
 
 impl Tabs {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Monotonic counter of shown-tab changes.
+    pub fn selection_gen(&self) -> u64 {
+        self.selection_gen
     }
 
     /// The strip shows: there is a terminal tab or the Workers tab.
@@ -281,9 +290,13 @@ impl Tabs {
 
     /// Puts the Workers tab in the strip or takes it out (showing Sessions if it was shown).
     pub fn set_workers_tab(&mut self, there: bool) {
+        let before = self.shown_id();
         self.workers_tab = there;
         if !there {
             self.workers = false;
+        }
+        if self.shown_id() != before {
+            self.selection_gen += 1;
         }
     }
 
@@ -303,6 +316,15 @@ impl Tabs {
 
     /// Opens a tab and shows it. Its id.
     pub fn open(&mut self, new: NewTab, term: Term) -> u64 {
+        self.open_with_focus(new, term, true)
+    }
+
+    /// Opens a tab without switching focus to it. Its id.
+    pub fn open_background(&mut self, new: NewTab, term: Term) -> u64 {
+        self.open_with_focus(new, term, false)
+    }
+
+    fn open_with_focus(&mut self, new: NewTab, term: Term, focus: bool) -> u64 {
         self.next += 1;
         let id = self.next;
         let NewTab { label, color, session, account } = new;
@@ -348,8 +370,11 @@ impl Tabs {
             mcp_warned: false,
             connectors_warned: false,
         });
-        self.active = Some(id);
-        self.workers = false;
+        if focus {
+            self.active = Some(id);
+            self.workers = false;
+            self.selection_gen += 1;
+        }
         id
     }
 
@@ -385,6 +410,7 @@ impl Tabs {
             if i == 0 {
                 self.workers = self.workers_tab;
             }
+            self.selection_gen += 1;
         }
         Some(tab)
     }
@@ -392,15 +418,22 @@ impl Tabs {
     /// Shows a tab ([`SESSIONS`] or [`WORKERS`] for the fixed ones). False for an id that is
     /// not there.
     pub fn activate(&mut self, id: u64) -> bool {
+        let before = self.shown_id();
         if id == SESSIONS || (id == WORKERS && self.workers_tab) {
             self.active = None;
             self.workers = id == WORKERS;
+            if self.shown_id() != before {
+                self.selection_gen += 1;
+            }
             return true;
         }
         let there = self.index(id).is_some();
         if there {
             self.active = Some(id);
             self.workers = false;
+            if self.shown_id() != before {
+                self.selection_gen += 1;
+            }
         }
         there
     }

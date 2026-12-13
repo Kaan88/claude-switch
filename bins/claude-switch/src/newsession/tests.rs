@@ -173,18 +173,19 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
 #[test]
 fn real_folder_validation_refuses_blank_missing_and_file_paths() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert_eq!(folder_from_text(&here.to_string_lossy(), Path::is_dir), Ok(here.to_owned()));
+    assert_eq!(folder_from_text(&here.to_string_lossy(), None, Path::is_dir), Ok(here.to_owned()));
     let typed = format!(" {}{} ", crate::testing::native(r"C:\work\Sfera"), std::path::MAIN_SEPARATOR);
-    let accepted = folder_from_text(&typed, |_| true).unwrap();
+    let accepted = folder_from_text(&typed, None, |_| true).unwrap();
     assert_eq!(accepted.as_os_str(), crate::testing::native(r"C:\work\Sfera").as_str());
-    assert!(folder_from_text(" ", Path::is_dir).is_err());
+    assert!(folder_from_text(" ", None, Path::is_dir).is_err());
     let file = here.join("Cargo.toml");
-    assert!(folder_from_text(&file.to_string_lossy(), Path::is_dir).is_err());
-    assert!(folder_from_text(&file.join("missing").to_string_lossy(), Path::is_dir).is_err());
-    // A relative folder becomes one absolute path, so a launch never applies it twice.
-    let relative = folder_from_text("project", |_| true).unwrap();
-    assert!(relative.is_absolute(), "{}", relative.display());
-    assert!(relative.ends_with("project"), "{}", relative.display());
+    assert!(folder_from_text(&file.to_string_lossy(), None, Path::is_dir).is_err());
+    assert!(folder_from_text(&file.join("missing").to_string_lossy(), None, Path::is_dir).is_err());
+    // A relative folder resolves against the picker's shown folder (never Switch's launch dir),
+    // and is refused with "Type a full path." when the picker shows none.
+    let shown = PathBuf::from(crate::testing::native(r"C:\shown\root"));
+    assert_eq!(folder_from_text("project", Some(&shown), |_| true), Ok(shown.join("project")));
+    assert_eq!(folder_from_text("project", None, |_| true), Err(FULL_PATH));
 }
 
 #[test]
@@ -626,6 +627,14 @@ fn real_dialog(scratch: &Path) -> AppState {
     st
 }
 
+fn settle_new_session(st: &mut AppState, now: Instant) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !st.take_new_session_job(now) {
+        assert!(Instant::now() < end, "the folder check did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn start_with_open_in_json_mode_opens_a_json_chat_tab_that_is_not_remembered() {
     use crate::stream_tab::SavedEngine;
@@ -635,6 +644,7 @@ fn start_with_open_in_json_mode_opens_a_json_chat_tab_that_is_not_remembered() {
     assert_eq!(picker(&st).app, App::Cli);
     dialogs::click(&mut st, now, JSON_BOX, 0.0);
     dialogs::click(&mut st, now, OK, 0.0);
+    settle_new_session(&mut st, now);
     assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
     assert!(st.toasts.find(|t| t.contains("as Main in JSON mode")).is_some());
     let t = st.tabs.list.iter().find(|t| t.stream.is_some()).expect("a JSON tab");
@@ -709,4 +719,104 @@ fn a_desktop_new_session_neither_checks_nor_remembers_the_folder() {
     assert!(!missing.exists());
     assert_eq!(st.marks.folder_default(&folder_key(&missing)), None);
     assert_eq!(st.marks.folder_default(&folder_key(&st.source.home())), None);
+}
+
+#[test]
+fn relative_input_resolves_against_the_pickers_shown_folder_and_refuses_without_one() {
+    let base = PathBuf::from(crate::testing::native(r"C:\shown\parent"));
+    let child = base.join("project");
+    let mut st = state_with(&[base.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()]);
+    let now = Instant::now();
+    // Pick `base` so the picker shows it, then type a relative subfolder name.
+    dialogs::click(&mut st, now, ROW, 0.0);
+    assert_eq!(picker(&st).base.as_deref(), Some(base.as_path()));
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.field.set_text("project");
+    }
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(st.dialog.is_none(), "{:?}", st.dialog.as_ref().map(|_| "still open"));
+    assert!(st.toasts.find(|t| t.contains("project")).is_some(), "started in the shown folder's child");
+
+    // When the picker shows no folder, relative input is refused with "Type a full path."
+    let mut st = state_with(&[child.to_string_lossy().into_owned()]);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.base = None;
+        picker.field.set_text("project");
+    }
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert_eq!(picker(&st).error, Some(FULL_PATH));
+}
+
+#[test]
+fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
+    let scratch = crate::testing::Scratch::created("cs-new-bg-check");
+    let mut st = real_dialog(&scratch);
+    let now = Instant::now();
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    // 1. A stalled is_dir probe runs on a worker thread without blocking Start.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+    let window = std::thread::current().id();
+    let target = scratch.to_path_buf();
+    let t0 = Instant::now();
+    if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+        picker.start_check_with(
+            &mut st,
+            FolderAsk { path: target.clone(), creating: false, explicit_full: true },
+            |_| unreachable!(),
+            move |_| {
+                worker_tx.send(std::thread::current().id()).unwrap();
+                let _ = wait.recv();
+                true
+            },
+            |_| false,
+        );
+        st.dialog = Some(Dialog::NewSession(picker));
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_ne!(worker_rx.recv().unwrap(), window, "validation runs off the window thread");
+    assert!(!st.take_new_session_job(now), "still checking while the worker is blocked");
+    release.send(()).unwrap();
+    settle_new_session(&mut st, now);
+    assert!(st.dialog.is_none(), "ready folder closed the dialog and started");
+
+    // 2. A missing creatable full path probes off the window thread, offers creation, then
+    //    confirmed Start creates it on the worker thread and proceeds.
+    let mut st = real_dialog(&scratch);
+    let created = scratch.join("made-by-worker").join("nested");
+    st.config.chat.trust(&created);
+    assert!(!created.exists());
+    dialogs::click(&mut st, now, JSON_BOX, 0.0);
+    if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+        picker.field.set_text(&created.to_string_lossy());
+    }
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(picker(&st).checking.is_some(), "Start queued the background probe");
+    settle_new_session(&mut st, now);
+    assert_eq!(picker(&st).error, Some(OFFER), "missing creatable folder offers to create it");
+    assert_eq!(picker(&st).create.as_deref(), Some(created.as_path()));
+    assert!(!created.exists(), "not created before confirmation");
+
+    // Confirm creation: Start runs create_dir_all on the worker, then launches.
+    dialogs::click(&mut st, now, OK, 0.0);
+    assert!(picker(&st).checking.as_ref().is_some_and(|c| c.creating));
+    settle_new_session(&mut st, now);
+    assert!(created.is_dir(), "the worker created the folder");
+    assert!(st.dialog.is_none() && st.info.is_none(), "dialog closed after creating and launching");
+
+    // 3. A failed creation on the worker keeps the dialog open and reports the error.
+    let mut st = real_dialog(&scratch);
+    if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
+        picker.start_check_with(
+            &mut st,
+            FolderAsk { path: scratch.join("cant-make"), creating: true, explicit_full: true },
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+            |_| false,
+            |_| false,
+        );
+        st.dialog = Some(Dialog::NewSession(picker));
+    }
+    settle_new_session(&mut st, now);
+    assert!(st.dialog.is_some(), "dialog stays open on creation failure");
+    assert_eq!(st.info.as_ref().map(|i| i.title()), Some("Could not create the folder"));
 }

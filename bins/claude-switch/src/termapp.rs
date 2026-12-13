@@ -248,14 +248,17 @@ impl AppState {
         Ok(id)
     }
 
-    /// Shows a tab for a terminal already started elsewhere (off the window's thread): not a
-    /// Claude session, so no account, session id or pane.
-    pub(crate) fn open_started(&mut self, label: String, color: [u8; 3], term: Term) -> u64 {
+    /// Attaches a tab for a terminal already started elsewhere (off the window's thread): not a
+    /// Claude session, so no account, session id or pane. Shows it when `focus` is true, else
+    /// opens it in the background without stealing focus.
+    pub(crate) fn open_started(&mut self, label: String, color: [u8; 3], term: Term, focus: bool) -> u64 {
         let new = NewTab { label, color, session: None, account: None };
         let before = self.tabs.active;
-        let id = self.tabs.open(new, term);
-        self.report_switch(before);
-        self.see_shown();
+        let id = if focus { self.tabs.open(new, term) } else { self.tabs.open_background(new, term) };
+        if focus {
+            self.report_switch(before);
+            self.see_shown();
+        }
         id
     }
 

@@ -684,3 +684,127 @@ fn an_imported_session_tells_the_summary_its_paths_fixes_the_note_and_keeps_the_
     assert!(dialog.click(&mut st, now, DELETE_ORIGINAL, 0.0));
     assert!(!dialog.delete_original, "the copied original is never deleted");
 }
+
+#[test]
+fn codex_offers_probe_runs_off_the_window_thread_and_updates_open_and_parked_reviews() {
+    let scratch = crate::testing::Scratch::created("cs-codex-offers-bg");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let mut st = app();
+    st.source = Source::Real(roots);
+    let source = st.selected_session().unwrap().clone();
+    // Constructing the dialog never probes PATH synchronously on the window thread.
+    let open = Compact::new(&st, source.clone(), None);
+    let parked = Compact::new(&st, source, None);
+    assert_eq!(open.offers, crate::codex_open::Offers::default());
+    st.dialog = Some(Dialog::Compact(Box::new(open)));
+    st.compact.jobs.list.push(crate::handover_jobs::Background {
+        id: 1,
+        dialog: Box::new(parked),
+        started: Instant::now(),
+        state: crate::handover_jobs::State::Ready,
+    });
+
+    let (release, wait) = mpsc::channel::<()>();
+    let (worker_tx, worker_rx) = mpsc::channel();
+    let window = std::thread::current().id();
+    let t0 = Instant::now();
+    st.probe_codex_offers_with(move || {
+        worker_tx.send(std::thread::current().id()).unwrap();
+        let _ = wait.recv();
+        crate::codex_open::Offers { codex: true, chatgpt: true }
+    });
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    assert_ne!(worker_rx.recv().unwrap(), window, "Offers::detect runs off the window thread");
+    assert!(!st.take_compact_jobs(), "still probing while the worker is blocked");
+    release.send(()).unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_compact_jobs() {
+        assert!(Instant::now() < end, "offers probe did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let expected = crate::codex_open::Offers { codex: true, chatgpt: true };
+    assert_eq!(st.compact.offers, Some(expected), "cached for future reviews");
+    assert_eq!(compact(&st).offers, expected, "updated the open review");
+    assert_eq!(st.compact.jobs.list[0].dialog.offers, expected, "updated parked reviews too");
+    // A subsequent Compact::new reads the cached value immediately without re-blocking.
+    let next = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    assert_eq!(next.offers, expected);
+}
+
+#[test]
+fn in_codex_marks_handover_opened_only_after_attach_and_returns_to_review_on_failure() {
+    let scratch = crate::testing::Scratch::created("cs-codex-handover-review");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let mut st = app();
+    st.source = Source::Real(roots.clone());
+    let now = Instant::now();
+    let mut source = st.selected_session().unwrap().clone();
+    // Missing folder guarantees the background worker fails without starting a real Codex binary.
+    source.cwd = scratch.join("missing-session-folder");
+    let claude = st.tabs.open(
+        crate::tabs::NewTab {
+            label: "source".into(),
+            color: [1, 2, 3],
+            session: Some(source.id.clone()),
+            account: Some("main".into()),
+        },
+        crate::term::Term::empty(st.grid),
+    );
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: false };
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nCarry on in Codex.".into())));
+    dialog.delete_original = true;
+    let saved = dialog.arrived.clone().expect("saved unopened on arrival");
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), saved.clone())]);
+
+    // Click "In Codex CLI" through the real dialog dispatch (`dialogs::click` -> `compact_closed`).
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    dialogs::click(&mut st, now, CODEX, 0.0);
+    assert!(st.dialog.is_none(), "modal closes while Codex starts");
+    assert_eq!(st.codex_openings.len(), 1);
+    assert!(st.codex_openings[0].review.is_some(), "review rides with the opening");
+    assert_eq!(
+        compact::unopened(&roots).unwrap(),
+        [(source.id.clone(), saved.clone())],
+        "not marked opened while starting"
+    );
+    assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_none(), "no success toast before attach");
+
+    // Background worker fails on missing folder -> review returns with error and stays unopened.
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_codex_openings(now) {
+        assert!(Instant::now() < end, "codex opening did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(st.tabs.list.len() == 1, "no Codex tab created on failure");
+    let returned = compact(&st);
+    assert!(returned.is_review(), "returned to the handover review UI");
+    assert!(returned.parkable(), "remains retryable and parkable");
+    assert!(
+        returned.notice_text().is_some_and(|t| t.contains("not available")),
+        "shows the spawn failure in the review: {:?}",
+        returned.notice_text()
+    );
+    assert_eq!(
+        compact::unopened(&roots).unwrap(),
+        [(source.id.clone(), saved)],
+        "startup offer stays intact after spawn failure"
+    );
+
+    // Now simulate a successful retry: once the Codex tab attaches, mark opened and toast.
+    let folder = crate::testing::Scratch::created("cs-codex-handover-ok");
+    let Some(Dialog::Compact(retry_dialog)) = st.dialog.take() else { panic!("expected returned review") };
+    st.push_codex_test_success(folder.to_path_buf(), Some(source.id.clone()), retry_dialog);
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_codex_openings(now) {
+        assert!(Instant::now() < end, "retry opening did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let tab = st.tabs.shown().expect("Codex tab attached");
+    assert!(tab.codex);
+    let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();
+    let at = ids.iter().position(|&id| id == claude).unwrap();
+    assert_eq!(ids[at + 1], tab.id, "attached beside the source session's tab");
+    assert!(compact::unopened(&roots).unwrap().is_empty(), "marked opened only once the tab attached");
+    assert!(st.toasts.find(|t| t == ELSEWHERE_KEEPS).is_some(), "keeps-original toast shown on attach");
+}

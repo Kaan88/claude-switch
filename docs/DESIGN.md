@@ -584,21 +584,26 @@ A folder that is gone is listed in the "Tabs not reopened" notice.
 (`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
 install whose `codex.cmd` is on the path), the plain shell's sanitized environment and no Codex
 overrides, so the owner's own config applies, run as `codex --cd <folder>` with the same absolute
-folder as the process folder (a relative path turned into one absolute path first so Codex never
-applies it twice). Checking the folder, finding `codex`, and spawning its terminal run on a
-background thread (`codex_open::Opening`), so a hanging share or slow `PATH` search cannot hold the
-window; the started terminal attaches on the next wake (`take_codex_openings`), or its failure
-shows as an error bar. The handover preview's **In Codex CLI** opens the same kind of tab in the
-source session's folder, beside the source's tab, with the note (or the request to read the saved
-file, as for Claude Code) after `--`, so a note that starts like an option is never read as one.
+folder as the process folder (a relative path typed in the picker resolves against the folder the
+picker shows, or is refused with "Type a full path." when none is shown, so it is never resolved
+against Switch's launch directory or applied twice by Codex). Folder validation, missing-folder
+probes and confirmed folder creation in the picker, `Offers::detect` for handover reviews, and
+checking the folder, finding `codex` and spawning its terminal (`codex_open::Opening`) all run on
+background threads so a hanging network share or slow `PATH` search cannot hold the window. Finished
+openings are collected with `Job::take` first, drain any early PTY output and post `Msg::Term` on
+attach, and take focus only when the user has not switched tabs or started a newer opening since
+(otherwise they attach in the background). The handover preview's **In Codex CLI** opens the same
+kind of tab in the source session's folder, beside the source's tab, with the note (or the request
+to read the saved file, as for Claude Code) after `--`, so a note that starts like an option is
+never read as one; the handover is marked opened only once the tab attaches, and a spawn failure
+returns the handover to review with the error while leaving it offered at startup.
 The tab is labelled “Codex · <folder>”, shows the OpenCode tab's terminal glyph (`Tab::codex`) and
 keeps its folder in `Tab::folder`; like an OpenCode tab it has no session id, account or pane,
 so it is never a list row and gets no Chat, Session view, live-record matching, send gate, usage or
 handover. A Codex tab is not saved in `terminal-tabs.json` and does not reopen at startup, as a
-shell tab: `codex resume --last` would bring back the last session, but it was not checked against
-`codex --help` (Codex was not installed where this was built), neither whether it keeps to the
-folder it runs in nor whether `resume` takes `--cd`, so a restored tab could open another folder's
-session or fail at every start. Codex keeps its own sessions; `codex resume` in the tab finds them.
+shell tab: `codex resume --last` cannot tell apart two Codex tabs in the same folder, so restoring
+tabs that way could attach both to the same session or the wrong one. Codex keeps its own sessions;
+`codex resume` in the tab finds them.
 
 **Find in a terminal.** Ctrl+Shift+F while the terminal has the keyboard (Windows Terminal's key;
 Ctrl+F stays the program's), "Find in terminal" in the palette or "Find…" in the tab's menu opens a

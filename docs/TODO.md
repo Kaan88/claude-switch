@@ -155,14 +155,11 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   folder only (`NewSession::folder_only`, shared with New OpenCode tab) and starts
   `codex --cd <folder>` in a terminal tab of its own kind (`Tab::codex` with its folder in
   `Tab::folder`, the terminal glyph, no account, session or pane) with the plain shell's sanitized
-  environment, prepared and started off the window thread (`codex_open.rs` `open_codex_tab`,
-  `take_codex_openings`). **In Codex CLI** now opens the same kind of tab. Saved Codex tabs do not
-  reopen at startup: `codex --help` could not be checked (Codex is not installed in the cloud
-  container), so `codex resume --last` was not relied on (whether it keeps to the folder and takes
-  `--cd`); DESIGN.md "Codex tabs". Checked with the demo tests (the picker opens the tab, the
-  handover tab is the same kind, neither save keeps a Codex tab). Not seen in the running app with
-  a real Codex; the owner can check `codex resume --help` to decide whether tabs should reopen with
-  `codex resume --last --cd <folder>`.
+  environment, with folder validation/creation, `Offers::detect` and Codex spawn all off the window
+  thread (`codex_open.rs` `open_codex_tab`, `take_codex_openings`). **In Codex CLI** opens the same
+  kind of tab and marks the handover opened only once the tab attaches (returning to review on
+  failure). Saved Codex tabs do not reopen at startup because `codex resume --last` cannot tell
+  apart two Codex tabs in the same folder; DESIGN.md "Codex tabs".
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project
