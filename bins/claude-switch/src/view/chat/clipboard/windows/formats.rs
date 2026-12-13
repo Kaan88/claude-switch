@@ -170,7 +170,7 @@ fn bounded(size: usize, left: usize) -> Option<usize> {
     (size != 0 && size <= left).then_some(size)
 }
 
-fn with_global<T>(handle: HGLOBAL, f: impl FnOnce(*mut core::ffi::c_void) -> T) -> Option<T> {
+pub(super) fn with_global<T>(handle: HGLOBAL, f: impl FnOnce(*mut core::ffi::c_void) -> T) -> Option<T> {
     // SAFETY: `handle` is a global block (or GlobalLock fails). It remains locked for `f`.
     let ptr = unsafe { GlobalLock(handle) };
     if ptr.is_null() {

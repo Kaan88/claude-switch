@@ -125,11 +125,19 @@ fn reset_lifecycle_and_replies() {
 
 #[test]
 fn messages_and_requests_are_written_as_the_cli_reads_them() {
-    let say = encode(&Outgoing::Say { uuid: "u1".into(), content: Content::Text("hi\nthere".into()) });
+    let say =
+        encode(&Outgoing::Say { uuid: "u1".into(), content: Content::Text("hi\nthere".into()), pastes: Vec::new() });
     assert_eq!(
         say,
         r#"{"type":"user","message":{"role":"user","content":"hi\nthere"},"parent_tool_use_id":null,"session_id":"","uuid":"u1"}"#
     );
+    // A long paste the text holds, which Claude Code 2.1.346 records in its tags in place.
+    let pasted = encode(&Outgoing::Say {
+        uuid: "u3".into(),
+        content: Content::Text("look:\n\nL1\nL2".into()),
+        pastes: vec!["L1\nL2".into()],
+    });
+    assert!(pasted.contains(r#""inline_pastes":["L1\nL2"]"#), "{pasted}");
     let stop = encode(&Outgoing::Request {
         request_id: "r".into(),
         body: Request::Interrupt { turn: vec!["u1".into()], spare_background: true, cancel_queued: false },
@@ -146,6 +154,7 @@ fn messages_and_requests_are_written_as_the_cli_reads_them() {
             Part::Image { media_type: "image/png".into(), data: "AAAA".into() },
             Part::Text("what?".into()),
         ]),
+        pastes: Vec::new(),
     });
     assert!(pic.contains(r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}"#));
     let refuse = encode(&Outgoing::Refuse { request_id: "q".into(), how: Refusal::Unsupported });

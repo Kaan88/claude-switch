@@ -1,6 +1,10 @@
-//! Composer-only wrapping and pointer geometry. Display hyphens never enter the draft.
+//! Composer-only wrapping and pointer geometry. Display hyphens never enter the draft. A long
+//! paste has a position in the draft and a one-character display slot drawn as a pill.
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut, Range};
+use std::sync::Arc;
+
+use super::pasted::{Paste, Pastes, SLOT};
 
 use mdshared_ui::gfx::{Face, Painter};
 use mdshared_ui::keys::{KeyName, Mods};
@@ -12,11 +16,18 @@ pub(super) const LINE: f32 = 21.0;
 pub(super) const TEXT_SIZE: f32 = 15.0;
 /// The draft is set in the interface face, as the messages are.
 pub(super) const FACE: Face = Face::Ui;
-
+/// A card's pill: its text's face and size, and the room left around the text.
+pub(super) const MARK_FACE: Face = Face::Semibold;
+pub(super) const MARK_SIZE: f32 = 12.0;
+const MARK_PAD: f32 = 14.0;
 #[derive(Default)]
 pub(super) struct ComposerEditor {
     inner: Editor,
     stops: Vec<(Range<usize>, Vec<f32>)>,
+    /// How wide the pill of a card's mark is drawn, for the width the rows were last wrapped at.
+    mark: f32,
+    /// The draft's long pastes, each a card standing in the text by its mark (`pasted.rs`).
+    pub pastes: Pastes,
     metrics: Option<(f32, f32, usize)>,
     row_hint: Option<usize>,
     /// Undo and redo; it outlives `set`, which replaces the rest.
@@ -45,7 +56,14 @@ impl ComposerEditor {
         let changed_width = self.metrics.is_none_or(|(w, hy, _)| (w, hy) != (width, hyphen));
         if self.inner.rows.is_empty() || changed_width {
             let mut advances = HashMap::new();
-            self.inner.rows = wrap(&self.inner.text, width, hyphen, |c| {
+            // A card's mark takes the width of its pill, as far as the row is wide.
+            let mark = (p.measure(MARK_FACE, MARK_SIZE, super::pasted::MARK_LABEL) + MARK_PAD)
+                .min((width - hyphen).max(hyphen));
+            self.mark = mark;
+            self.inner.rows = wrap(&self.inner.text, width, hyphen, &self.pastes, |at, c| {
+                if self.pastes.contains_key(&at) {
+                    return mark;
+                }
                 *advances.entry(c).or_insert_with(|| {
                     let mut utf8 = [0; 4];
                     p.measure(FACE, TEXT_SIZE, if c == '\t' { " " } else { c.encode_utf8(&mut utf8) })
@@ -79,14 +97,77 @@ impl ComposerEditor {
             .iter()
             .skip(self.inner.scroll)
             .take(self.inner.visible)
-            .map(|row| (row.clone(), p.caret_stops(FACE, TEXT_SIZE, &self.inner.text[row.clone()])))
+            .map(|row| {
+                // A mark is drawn as a pill: the stops of the row with a stand-in character in
+                // its place, widened there by what the pill adds.
+                let (stand_in, marks) = stand_in(&self.inner.text[row.clone()], row.start, &self.pastes);
+                let mut stops = p.caret_stops(FACE, TEXT_SIZE, &stand_in);
+                if !marks.is_empty() {
+                    let wider: Vec<f32> = marks.iter().map(|&m| self.mark - (stops[m + 1] - stops[m])).collect();
+                    let (mut shift, mut next) = (0.0, 0);
+                    for (i, stop) in stops.iter_mut().enumerate() {
+                        while marks.get(next).is_some_and(|&m| i > m) {
+                            shift += wider[next];
+                            next += 1;
+                        }
+                        *stop += shift;
+                    }
+                }
+                (row.clone(), stops)
+            })
             .collect();
+    }
+
+    /// How far into the text the byte `at` of the row `row_index` is drawn.
+    pub fn stop_in(&self, row_index: usize, at: usize) -> Option<f32> {
+        let line = row_index.checked_sub(self.inner.scroll)?;
+        let row = self.inner.rows.get(row_index)?;
+        let (_, stops) = self.stops.get(line).filter(|(range, _)| range == row)?;
+        let col = self.inner.text.get(row.start..at)?.chars().count();
+        stops.get(col).copied()
+    }
+
+    /// The width a card's pill is drawn with.
+    pub fn mark_width(&self) -> f32 {
+        self.mark
+    }
+
+    /// A card in place of the selection, as one undo step.
+    pub fn paste_card(&mut self, paste: Arc<Paste>) {
+        let before = self.snapshot();
+        let at = self.selection().start;
+        self.replace_selection(SLOT);
+        self.pastes.insert(at, paste);
+        self.record(before, Kind::Other, "");
+    }
+
+    /// Replaces one range, keeping cards outside that range.
+    pub fn swap(&mut self, range: Range<usize>, text: &str) {
+        let before = self.snapshot();
+        self.inner.move_to(range.start, false);
+        self.inner.move_to(range.end, true);
+        self.replace_selection(text);
+        self.record(before, Kind::Other, "");
+    }
+
+    fn replace_selection(&mut self, text: &str) {
+        let range = self.inner.selection();
+        let mut affected = self.pastes.split_off(&range.start);
+        let after = affected.split_off(&range.end);
+        self.pastes.extend(after.into_iter().map(|(at, paste)| (at - range.end + range.start + text.len(), paste)));
+        self.inner.insert_verbatim(text);
+        self.relaid();
+    }
+
+    fn relaid(&mut self) {
+        self.row_hint = None;
+        self.metrics = None;
     }
 
     /// Replaces the draft (a completion, a recalled prompt, a filled chip): one undo step.
     pub fn set(&mut self, text: String) {
         let before = self.snapshot();
-        self.replace(Snapshot { caret: 0, anchor: 0, text });
+        self.replace(Snapshot { text, ..Snapshot::default() });
         self.record(before, Kind::Other, "");
     }
 
@@ -94,12 +175,17 @@ impl ComposerEditor {
     pub fn keep_as_undo(&mut self, text: String) {
         let draft = self.snapshot();
         let end = text.len();
-        self.history.record(Snapshot { caret: end, anchor: end, text }, &draft, Kind::Other, "");
+        self.history.record(Snapshot { caret: end, anchor: end, text, ..Snapshot::default() }, &draft, Kind::Other, "");
     }
 
     /// The draft with its caret and selection, as undo keeps it.
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { text: self.inner.text.clone(), caret: self.inner.caret, anchor: self.inner.anchor() }
+        Snapshot {
+            text: self.inner.text.clone(),
+            caret: self.inner.caret,
+            anchor: self.inner.anchor(),
+            pastes: self.pastes.clone(),
+        }
     }
 
     /// Puts `draft` back as one undo step (a recalled prompt's draft when browsing ends).
@@ -112,7 +198,7 @@ impl ComposerEditor {
     /// Shows `draft` with its caret and selection; the history is kept and not written.
     fn replace(&mut self, draft: Snapshot) {
         let history = std::mem::take(&mut self.history);
-        *self = Self { history, ..Self::default() };
+        *self = Self { history, pastes: draft.pastes, ..Self::default() };
         let len = draft.text.len();
         self.inner.set(draft.text);
         self.inner.move_to(draft.anchor.min(len), false);
@@ -138,7 +224,8 @@ impl ComposerEditor {
         true
     }
 
-    /// A message was sent: the next draft starts a new history.
+    /// A message was sent: the next draft starts a new history, and the cards of the last are
+    /// not brought back.
     pub fn clear_history(&mut self) {
         self.history.clear();
     }
@@ -146,13 +233,13 @@ impl ComposerEditor {
     /// Pasted text: one undo step, never joined to typing.
     pub fn paste(&mut self, text: &str) {
         let before = self.snapshot();
-        self.put(text);
+        if !text.is_empty() {
+            self.replace_selection(text);
+        }
         self.record(before, Kind::Other, "");
         self.history.close_step();
     }
 
-    /// Inserts typed or pasted text without control characters: Escape and other keys carry one as
-    /// their text, which would show as a box. Line breaks become `\n`; tabs stay.
     /// Typed text; typing one word is one undo step.
     pub fn insert(&mut self, text: &str) {
         let before = self.snapshot();
@@ -165,9 +252,7 @@ impl ComposerEditor {
         if text.is_empty() {
             return;
         }
-        self.inner.insert(&text);
-        self.row_hint = None;
-        self.metrics = None;
+        self.replace_selection(&text);
     }
 
     /// Removes the selected text (Cut). `insert` ignores an empty string, so it cannot do this.
@@ -177,9 +262,7 @@ impl ComposerEditor {
             return false;
         }
         let before = self.snapshot();
-        self.inner.insert("");
-        self.row_hint = None;
-        self.metrics = None;
+        self.replace_selection("");
         self.record(before, Kind::Other, "");
         true
     }
@@ -192,10 +275,17 @@ impl ComposerEditor {
 
     /// Continues a list at the end of a hard line, not at a visual wrap or across a selection.
     fn continue_list(&mut self) -> Option<()> {
-        if !self.selection().is_empty() || !matches!(self.text.as_bytes().get(self.caret), None | Some(b'\n')) {
+        let (before, after) = self.text.split_at(self.caret);
+        if !self.selection().is_empty() || (before.ends_with('\r') && after.starts_with('\n')) {
             return None;
         }
-        let start = self.text[..self.caret].rfind('\n').map_or(0, |at| at + 1);
+        let line_break = match after.as_bytes() {
+            [b'\r', b'\n', ..] => "\r\n",
+            [b'\r', ..] => "\r",
+            [] | [b'\n', ..] => "\n",
+            _ => return None,
+        };
+        let start = before.rfind(['\r', '\n']).map_or(0, |at| at + 1);
         if in_fence(&self.text[..start]) {
             return None;
         }
@@ -217,13 +307,11 @@ impl ComposerEditor {
         let before = self.snapshot();
         if content.trim().is_empty() {
             self.inner.move_to(start + indent, true);
-            self.inner.insert("");
+            self.replace_selection("");
         } else {
-            let text = format!("\n{}{next} ", &line[..indent], next = next?);
-            self.inner.insert(&text);
+            let text = format!("{line_break}{}{next} ", &line[..indent], next = next?);
+            self.replace_selection(&text);
         }
-        self.row_hint = None;
-        self.metrics = None;
         self.record(before, Kind::Other, "");
         Some(())
     }
@@ -249,17 +337,24 @@ impl ComposerEditor {
             KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt && self.continue_list().is_some() => return true,
             KeyName::Backspace | KeyName::Delete | KeyName::Enter => {
                 let before = self.snapshot();
-                self.row_hint = None;
-                self.inner.key(k, mods, None);
-                self.metrics = None;
+                if *k == KeyName::Enter {
+                    self.replace_selection("\n");
+                } else {
+                    if self.selection().is_empty() {
+                        let arrow = if *k == KeyName::Backspace { KeyName::Left } else { KeyName::Right };
+                        self.inner.key(&arrow, Mods { shift: true, ..mods }, None);
+                    }
+                    self.replace_selection("");
+                }
                 // A word removed with Ctrl is a step of its own; plain deleting runs on.
                 let (kind, typed) = match k {
                     KeyName::Enter => (Kind::Typing, "\n"),
                     _ if mods.ctrl => (Kind::Other, ""),
                     _ => (Kind::Deleting, ""),
                 };
-                self.record(before.clone(), kind, typed);
-                return self.text != before.text;
+                let changed = self.text != before.text || self.pastes != before.pastes;
+                self.record(before, kind, typed);
+                return changed;
             }
             _ if !mods.ctrl
                 && !mods.alt
@@ -420,21 +515,69 @@ fn word(text: &str, mut at: usize) -> Range<usize> {
     start..end
 }
 
-pub(super) fn hyphen(text: &str, row: &Range<usize>) -> bool {
+pub(super) fn hyphen(text: &str, row: &Range<usize>, pastes: &Pastes) -> bool {
+    // A row that breaks at a card's mark does not cut a word.
     !row.is_empty()
-        && text[..row.end].chars().next_back().is_some_and(|c| !c.is_whitespace())
-        && text[row.end..].chars().next().is_some_and(|c| !c.is_whitespace())
+        && text[..row.end].char_indices().next_back().is_some_and(|(at, c)| word_char(at, c, pastes))
+        && text[row.end..].chars().next().is_some_and(|c| word_char(row.end, c, pastes))
 }
 
-fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f32) -> Vec<Range<usize>> {
+fn word_char(at: usize, c: char, pastes: &Pastes) -> bool {
+    !c.is_whitespace() && !pastes.contains_key(&at)
+}
+
+/// `span` with each of its marks replaced by a stand-in character, and where they stand (in
+/// characters): its stops are those of `span`, with a pill's width at each mark.
+fn stand_in(span: &str, offset: usize, pastes: &Pastes) -> (String, Vec<usize>) {
+    let mut text = String::with_capacity(span.len());
+    let mut marks = Vec::new();
+    for (count, (at, c)) in span.char_indices().enumerate() {
+        if pastes.contains_key(&(offset + at)) {
+            marks.push(count);
+            text.push('0');
+        } else {
+            text.push(c);
+        }
+    }
+    (text, marks)
+}
+
+/// What a row of the draft draws, in order: its text between the cards, and each card's mark.
+pub(super) enum Piece<'a> {
+    Text(&'a str),
+    /// A card's mark: a pill this wide.
+    Card(f32),
+}
+
+pub(super) fn pieces<'a>(span: &'a str, offset: usize, pastes: &Pastes, mark: f32) -> Vec<Piece<'a>> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for (at, c) in span.char_indices() {
+        if pastes.contains_key(&(offset + at)) {
+            pieces.push(Piece::Text(&span[start..at]));
+            pieces.push(Piece::Card(mark));
+            start = at + c.len_utf8();
+        }
+    }
+    pieces.push(Piece::Text(&span[start..]));
+    pieces
+}
+
+fn wrap(
+    text: &str,
+    width: f32,
+    hyphen: f32,
+    pastes: &Pastes,
+    mut advance: impl FnMut(usize, char) -> f32,
+) -> Vec<Range<usize>> {
     let mut rows = Vec::new();
     let mut start = 0;
     let mut used = 0.0;
     let mut chars = text.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
-        if c == '\n' {
+        if matches!(c, '\n' | '\r') {
             rows.push(start..at);
-            start = at + 1;
+            start = at + if c == '\r' && chars.next_if(|&(_, next)| next == '\n').is_some() { 2 } else { 1 };
             used = 0.0;
         } else if c.is_whitespace() {
             // Single separating spaces may remain as a trailing caret stop; very long runs stay editable.
@@ -443,11 +586,19 @@ fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f3
                 start = at;
                 used = 0.0;
             }
-            used += advance(c);
+            used += advance(at, c);
+        } else if pastes.contains_key(&at) {
+            let w = advance(at, c);
+            if start < at && used + w > width {
+                rows.push(start..at);
+                start = at;
+                used = 0.0;
+            }
+            used += w;
         } else {
-            let mut len = advance(c);
-            while let Some((_, next)) = chars.next_if(|(_, c)| !c.is_whitespace()) {
-                len += advance(next);
+            let mut len = advance(at, c);
+            while let Some((at, next)) = chars.next_if(|&(at, c)| word_char(at, c, pastes)) {
+                len += advance(at, next);
             }
             let end = chars.peek().map_or(text.len(), |(i, _)| *i);
             if start < at && used + len > width {
@@ -458,7 +609,7 @@ fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f3
             if len > width {
                 for (i, ch) in text[at..end].char_indices() {
                     let i = at + i;
-                    let w = advance(ch);
+                    let w = advance(i, ch);
                     if i > start && len > width && used + w + hyphen > width {
                         rows.push(start..i);
                         start = i;
@@ -479,7 +630,7 @@ fn wrap(text: &str, width: f32, hyphen: f32, mut advance: impl FnMut(char) -> f3
 /// Only a matching fence of at least the opening length and with no info string closes a block.
 fn in_fence(before: &str) -> bool {
     let mut open = None;
-    for line in before.lines() {
+    for line in before.split(['\r', '\n']) {
         let line = line.trim_start_matches([' ', '\t']);
         let Some(mark @ (b'`' | b'~')) = line.bytes().next() else { continue };
         let count = line.bytes().take_while(|b| *b == mark).count();
@@ -496,14 +647,14 @@ fn in_fence(before: &str) -> bool {
     open.is_some()
 }
 
-/// Text as the editor keeps it: `\r\n` and a lone `\r` as `\n`, tabs kept, other control
-/// characters dropped.
+/// Key events can carry control characters such as Escape as their typed text.
 fn typed(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
-        return std::borrow::Cow::Borrowed(text);
+    let allowed = |c: char| !c.is_control() || matches!(c, '\r' | '\n' | '\t');
+    if text.chars().all(allowed) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.chars().filter(|&c| allowed(c)).collect())
     }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    std::borrow::Cow::Owned(text.chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect())
 }
 
 #[cfg(test)]
@@ -543,6 +694,22 @@ mod tests {
             assert_eq!(e.text, ended);
             assert!(e.undo());
             assert_eq!(e.text, continued);
+        }
+    }
+
+    #[test]
+    fn shift_enter_continues_a_nonfinal_list_item_with_its_hard_line_ending() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        for ending in ["\r\n", "\r", "\n"] {
+            let mut editor = ComposerEditor::default();
+            let before = format!("Intro{ending}  9. café{ending}  11. later");
+            let caret = format!("Intro{ending}  9. café").len();
+            editor.insert(&before);
+            editor.move_to(caret, false);
+            assert!(editor.key(&KeyName::Enter, shift, None));
+            assert_eq!(editor.text, format!("Intro{ending}  9. café{ending}  10. {ending}  11. later"));
+            assert!(editor.undo());
+            assert_eq!((editor.text.as_str(), editor.caret), (before.as_str(), caret));
         }
     }
 
@@ -599,19 +766,21 @@ mod tests {
         assert!(!editor.key(&KeyName::Escape, Mods::default(), Some("\u{1b}")));
         editor.insert("\u{1b}\u{7f}\u{0}");
         editor.insert("a\r\nb\rc\td");
-        assert_eq!(editor.text, "another, a\nb\nc\td");
+        assert_eq!(editor.text, "another, a\r\nb\rc\td");
     }
 
     #[test]
     fn whole_words_move_to_the_next_row_and_only_long_words_split() {
         let text = "use force\n\nééééééé longer";
-        let rows = wrap(text, 6.0, 1.0, |_| 1.0);
-        let rendered = rows.iter().map(|r| format!("{}{}", &text[r.clone()], if hyphen(text, r) { "-" } else { "" }));
+        let rows = wrap(text, 6.0, 1.0, &Pastes::new(), |_, _| 1.0);
+        let rendered = rows
+            .iter()
+            .map(|r| format!("{}{}", &text[r.clone()], if hyphen(text, r, &Pastes::new()) { "-" } else { "" }));
         assert_eq!(rendered.collect::<Vec<_>>(), ["use ", "force", "", "ééééé-", "éé ", "longer"]);
         assert_eq!(word(text, 6), 4..9);
         assert_eq!(&text[word(text, text.len())], "longer");
         let wide = "go 猫猫";
-        assert_eq!(wrap(wide, 6.0, 1.0, |c| if c == '猫' { 2.0 } else { 1.0 }), [0..3, 3..9]);
+        assert_eq!(wrap(wide, 6.0, 1.0, &Pastes::new(), |_, c| if c == '猫' { 2.0 } else { 1.0 }), [0..3, 3..9]);
     }
 
     #[test]
@@ -666,5 +835,33 @@ mod tests {
         e.extend_words(&first, 92., 6.);
         assert_eq!(&e.text[e.selection()], "three");
         assert!(!e.extend_words(&first, 99., 6.), "nothing changed");
+    }
+
+    #[test]
+    fn card_marks_keep_their_char_positions_wrap_as_pills_and_resolve_stops_when_scrolled() {
+        let span = "abc\u{fffc}de\u{fffc}\u{e000}f";
+        let paste = Arc::new(Paste::new("paste"));
+        let pastes = Pastes::from([(3, Arc::clone(&paste)), (8, Arc::clone(&paste))]);
+        let (plain, marks) = stand_in(span, 0, &pastes);
+        assert_eq!(plain, "abc0de0\u{e000}f");
+        assert_eq!(marks, [3, 6], "mark indices are character indices in the row");
+        let pastes = Pastes::from([(5, paste)]);
+        let rows =
+            wrap("Look:\u{fffc}tail", 6.0, 1.0, &pastes, |at, _| if pastes.contains_key(&at) { 4.0 } else { 1.0 });
+        assert_eq!(
+            rows.iter().map(|r| &"Look:\u{fffc}tail"[r.clone()]).collect::<Vec<_>>(),
+            ["Look:", "\u{fffc}", "tail"]
+        );
+        assert!(!hyphen("Look:\u{fffc}tail", &rows[0], &pastes));
+        assert!(!hyphen("Look:\u{fffc}tail", &rows[1], &pastes));
+        // Scrolled rows still resolve their stops by absolute row index.
+        let mut e = ComposerEditor::default();
+        e.set("row0\nrow1\nrow2".into());
+        e.rows = vec![0..4, 5..9, 10..14];
+        e.scroll = 1;
+        e.stops = vec![(5..9, vec![0., 10., 20., 30., 40.]), (10..14, vec![0., 10., 20., 30., 40.])];
+        assert_eq!(e.stop_in(0, 0), None);
+        assert_eq!(e.stop_in(1, 7), Some(20.));
+        assert_eq!(e.stop_in(2, 13), Some(30.));
     }
 }

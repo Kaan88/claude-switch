@@ -311,12 +311,12 @@ fn paste_bytes_put_paths_before_control_free_prompt_without_an_image_key() {
     let chips = [Chip::Path(PathBuf::from(r"C:\my photo.png")), Chip::Clipboard(clipboard::Picture::sample(1))];
     assert_eq!(
         send_bytes(&chips[..1], "line 1\nline 2\tword").unwrap(),
-        b"\x1b[200~\"C:\\my photo.png\" line 1\rline 2 word\x1b[201~"
+        b"\x1b[200~\"C:\\my photo.png\" line 1\nline 2\tword\x1b[201~"
     );
     assert_eq!(send_bytes(&chips[1..], "").unwrap(), b"");
     assert_eq!(send_bytes(&[], "just text").unwrap(), b"\x1b[200~just text\x1b[201~");
     assert!(send_bytes(&[], "line\x1b[201~\rmenu").is_none());
-    for control in ['\0', '\x07', '\x1b', '\x7f', '\u{009b}', '\r'] {
+    for control in ['\0', '\x07', '\x1b', '\x7f', '\u{009b}'] {
         assert!(send_bytes(&[], &format!("prompt{control}[201~")).is_none());
     }
     assert!(send_bytes(&[], "").is_none());
@@ -817,20 +817,20 @@ fn cut_removes_the_selection_once_the_clipboard_took_it() {
     assert_eq!(chat.editor.selection(), 6..11, "opening the menu keeps the selection");
 
     let mut copied = String::new();
-    assert!(!chat.editor_copy_to(true, |_| false), "a refused clipboard keeps the text");
+    assert!(!chat.editor_copy_to(true, |_| Err("Clipboard busy")), "a refused clipboard keeps the text");
     assert_eq!(chat.editor.text, "hello world");
     assert!(!chat.editor_copy_to(false, |s| {
         copied = s.to_owned();
-        true
+        Ok(())
     }));
     assert_eq!((copied.as_str(), chat.editor.text.as_str()), ("world", "hello world"), "Copy leaves the draft");
     assert!(chat.editor_copy_to(true, |s| {
         copied = s.to_owned();
-        true
+        Ok(())
     }));
     assert_eq!((copied.as_str(), chat.editor.text.as_str()), ("world", "hello "), "Cut removes what it copied");
     assert_eq!((chat.editor.caret, chat.editor.selection()), (6, 6..6));
-    assert!(!chat.editor_copy_to(true, |_| true), "nothing selected, nothing cut");
+    assert!(!chat.editor_copy_to(true, |_| Ok(())), "nothing selected, nothing cut");
 }
 
 #[test]
@@ -846,11 +846,11 @@ fn undo_and_redo_walk_every_kind_of_draft_edit_with_its_caret_and_selection() {
         assert!(chat.edit_key(&KeyName::Char(c), none, Some(&c.to_string())));
     }
     // A paste, then a cut of "world".
-    chat.paste_from(false, || Some(" PASTE".into()), |_| Ok(None));
+    chat.paste_from(false, || Ok(Some(" PASTE".into())), |_| Ok(None));
     assert_eq!(chat.editor.text, "hello world PASTE");
     chat.editor.move_to(6, false);
     chat.editor.move_to(11, true);
-    assert!(chat.editor_copy_to(true, |_| true));
+    assert!(chat.editor_copy_to(true, |_| Ok(())));
     assert_eq!(chat.editor.text, "hello  PASTE");
     // Two Backspaces at the end: one step.
     chat.editor.move_to(chat.editor.text.len(), false);
@@ -1549,4 +1549,244 @@ fn the_palette_offers_set_goal_in_chat_and_edit_goal_once_one_is_set() {
     app.set_tab_chat(id, false);
     app.open_palette();
     assert_eq!(app.palette.as_ref().unwrap().label_of(249), None);
+}
+
+#[test]
+fn a_long_paste_is_a_card_where_it_was_pasted_and_goes_exactly_as_it_was_pasted() {
+    let mut chat = Chat::default();
+    chat.editor.set("Look at this:".into());
+    let end = chat.editor.text.len();
+    chat.editor.move_to(end, false);
+    // A short paste goes into the text, as before.
+    chat.paste_from(false, || Ok(Some(" two\nlines".into())), |_| Ok(None));
+    assert_eq!(chat.editor.text, "Look at this: two\nlines");
+    assert!(!chat.pasted());
+    chat.editor.set("Look at this:".into());
+    let end = chat.editor.text.len();
+    chat.editor.move_to(end, false);
+    // One Claude Code would show as its marker is a card: its mark stands where the paste went
+    // in, and the box keeps what was typed.
+    let log = "\r\nl1\r\nl2\r\nl3\r\nl4\r\n";
+    chat.paste_from(false, || Ok(Some(log.into())), |_| Ok(None));
+    assert!(chat.chips.is_empty(), "the card is no chip: it stands in the text");
+    assert_eq!(chat.editor.text, "Look at this:\u{fffc}");
+    let card = chat.cards().next().unwrap().1.clone();
+    assert_eq!(card.text.as_ref(), log, "CRLF and blank lines are kept");
+    assert_eq!(card.summary(), ("l1", 5), "the blank line before the first line of text is one of them");
+    assert_eq!(card.detail(), "Pasted text · 5 lines");
+    // Sent: what was typed, then the paste as a bracketed paste of its own, in one write: the
+    // paste exactly as it was pasted, including CRLF.
+    let (bytes, _) = chat.send_draft().unwrap();
+    assert_eq!(bytes, b"\x1b[200~Look at this:\x1b[201~\x1b[200~\r\nl1\r\nl2\r\nl3\r\nl4\r\n\x1b[201~".to_vec());
+    // Tabs in typing and in a card both reach the terminal verbatim.
+    chat.editor.set("x\ty".into());
+    chat.editor.move_to(3, false);
+    chat.paste_from(false, || Ok(Some("a\tb\nc\nd\ne".into())), |_| Ok(None));
+    assert_eq!(chat.send_draft().unwrap().0, b"\x1b[200~x\ty\x1b[201~\x1b[200~a\tb\nc\nd\ne\x1b[201~".to_vec());
+    chat.editor.set(String::new());
+    let unsafe_paste = "l\u{1b}1\nl2\nl3\nl\u{e001}4";
+    chat.paste_from(false, || Ok(Some(unsafe_paste.into())), |_| Ok(None));
+    assert_eq!(chat.cards().next().unwrap().1.text.as_ref(), unsafe_paste);
+    assert!(chat.send_draft().is_none(), "an Escape cannot be sent to the terminal as text");
+    // A paste that is long only by the blank lines around it is text, as Claude Code's measure.
+    chat.editor.set(String::new());
+    chat.paste_from(false, || Ok(Some("\n\na\nb\nc\n\n".into())), |_| Ok(None));
+    assert!(!chat.pasted() && chat.editor.text == "\n\na\nb\nc\n\n");
+    // A saved draft keeps each paste where it stood, as text.
+    chat.editor.set("Fix this: ".into());
+    chat.editor.move_to(chat.editor.text.len(), false);
+    chat.paste_from(false, || Ok(Some("p1\np2\np3\np4".into())), |_| Ok(None));
+    assert_eq!(chat.draft().unwrap().text, "Fix this: p1\np2\np3\np4");
+    // A command, a shell line and a subagent's box keep a long paste as text.
+    chat.editor.set("/compact ".into());
+    chat.editor.move_to(chat.editor.text.len(), false);
+    chat.paste_from(false, || Ok(Some("p1\np2\np3\np4".into())), |_| Ok(None));
+    assert!(!chat.pasted() && chat.editor.text == "/compact p1\np2\np3\np4");
+    chat.editor.set(String::new());
+    chat.shell_mode = true;
+    chat.paste_from(false, || Ok(Some("p1\np2\np3\np4".into())), |_| Ok(None));
+    assert!(!chat.pasted() && chat.editor.text == "p1\np2\np3\np4");
+    chat.shell_mode = false;
+    chat.agent_box = true;
+    chat.editor.set(String::new());
+    chat.paste_from(false, || Ok(Some("p1\np2\np3\np4".into())), |_| Ok(None));
+    assert!(!chat.pasted() && chat.editor.text == "p1\np2\np3\np4", "no cards over a subagent's conversation");
+    chat.agent_box = false;
+    // A draft set from outside (a recalled prompt) never stands for a card.
+    chat.editor.set("a \u{e000} of someone else's".into());
+    assert!(!chat.pasted() && chat.editor.text == "a \u{e000} of someone else's");
+}
+
+#[test]
+fn a_long_paste_goes_in_at_the_caret_in_place_of_the_selection_like_any_text() {
+    use mdshared_ui::keys::KeyName;
+    let mut chat = Chat::default();
+    chat.editor.set("before SELECTED after".into());
+    chat.editor.move_to("before ".len(), false);
+    chat.paste_from(false, || Ok(Some("p1\np2\np3\np4".into())), |_| Ok(None));
+    assert_eq!(chat.editor.text, "before \u{fffc}SELECTED after", "at the caret");
+    assert_eq!(chat.draft_text(), "before p1\np2\np3\np4SELECTED after");
+    // Over the selection: the selected text goes, and the card takes its place.
+    let first = "before \u{fffc}".len();
+    chat.editor.move_to(first, false);
+    chat.editor.move_to("before \u{fffc}SELECTED".len(), true);
+    chat.paste_from(false, || Ok(Some("q1\nq2\nq3\nq4".into())), |_| Ok(None));
+    assert_eq!(chat.editor.text, "before \u{fffc}\u{fffc} after");
+    assert_eq!(chat.draft_text(), "before p1\np2\np3\np4q1\nq2\nq3\nq4 after");
+    // Sent in that order, each paste where it stood and as it was pasted.
+    let (bytes, _) = chat.send_draft().unwrap();
+    assert_eq!(
+        bytes,
+        [
+            b"\x1b[200~before \x1b[201~".to_vec(),
+            b"\x1b[200~p1\np2\np3\np4\x1b[201~".to_vec(),
+            b"\x1b[200~q1\nq2\nq3\nq4\x1b[201~".to_vec(),
+            b"\x1b[200~ after\x1b[201~".to_vec(),
+        ]
+        .concat()
+    );
+    // Copy gives the pastes in place of their marks; Cut takes everything, cards too.
+    chat.editor.select_all();
+    chat.editor_copy_to(false, |copied| {
+        assert_eq!(copied, "before p1\np2\np3\np4q1\nq2\nq3\nq4 after");
+        Ok(())
+    });
+    assert_eq!(chat.card_count(), 2);
+    chat.editor_copy_to(true, |_| Ok(()));
+    assert_eq!((chat.editor.text.as_str(), chat.card_count()), ("", 0));
+    // Three undo steps: the cut comes back with its cards, then each paste, the selection the
+    // second one replaced with it.
+    assert!(chat.undo_or_redo(false));
+    assert_eq!((chat.editor.text.as_str(), chat.card_count()), ("before \u{fffc}\u{fffc} after", 2));
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.editor.text, "before \u{fffc}SELECTED after");
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.editor.text, "before SELECTED after");
+    assert!(!chat.pasted());
+    // Back over the second paste, with its card and its text.
+    assert!(chat.undo_or_redo(true));
+    assert_eq!(chat.draft_text(), "before p1\np2\np3\np4SELECTED after");
+    // Deleting a card's mark as typing does takes the card out, and undo brings it back.
+    chat.editor.move_to(first, false);
+    chat.editor.key(&KeyName::Backspace, mdshared_ui::keys::Mods::default(), None);
+    assert_eq!(chat.editor.text, "before SELECTED after");
+    assert!(!chat.pasted());
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.draft_text(), "before p1\np2\np3\np4SELECTED after");
+    // "Show in text field" and × act on a card by its number among the cards, in the order of
+    // the text wherever they were pasted.
+    chat.editor.move_to(0, false);
+    chat.paste_from(false, || Ok(Some("r1\nr2\nr3\nr4".into())), |_| Ok(None));
+    assert_eq!(chat.editor.text, "\u{fffc}before \u{fffc}SELECTED after");
+    chat.remove_card(0);
+    assert_eq!(chat.editor.text, "before \u{fffc}SELECTED after");
+    chat.unpaste(0);
+    assert_eq!(chat.editor.text, "before p1\np2\np3\np4SELECTED after");
+    assert_eq!(chat.card_text(0), None);
+}
+
+#[test]
+fn showing_a_card_in_the_text_field_is_one_undo_step_that_brings_the_card_back_exactly() {
+    let mut chat = Chat::default();
+    chat.editor.set("Look:".into());
+    chat.editor.move_to(chat.editor.text.len(), false);
+    chat.paste_from(false, || Ok(Some("\nl1\nl2\nl3\nl4\n".into())), |_| Ok(None));
+    let pasted = chat.editor.text.clone();
+    assert_eq!(pasted, "Look:\u{fffc}");
+    chat.editor.insert(" and this");
+    chat.editor.move_to(0, false);
+    // "Show in text field": the card's text takes its mark's place, nothing added around it.
+    chat.unpaste(0);
+    assert_eq!(chat.editor.text, "Look:\nl1\nl2\nl3\nl4\n and this");
+    assert_eq!((chat.card_count(), chat.editor.caret), (0, "Look:\nl1\nl2\nl3\nl4\n".len()));
+    // Another card pasted meanwhile takes neither the first one's place nor its text.
+    chat.editor.move_to(chat.editor.text.len(), false);
+    chat.paste_from(false, || Ok(Some("later\npaste\nlines\nhere".into())), |_| Ok(None));
+    assert_eq!(chat.editor.text, "Look:\nl1\nl2\nl3\nl4\n and this\u{fffc}");
+    // Undo: the first card is back where it stood, as it was before "Show in text field".
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.editor.text, "Look:\nl1\nl2\nl3\nl4\n and this");
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.editor.text, "Look:\u{fffc} and this");
+    assert_eq!((chat.editor.caret, chat.card_count()), (0, 1));
+    assert_eq!(chat.draft_text(), "Look:\nl1\nl2\nl3\nl4\n and this");
+    // Redo: the text again, no card; undo once more: the card again, with its own text.
+    assert!(chat.undo_or_redo(true));
+    assert_eq!((chat.editor.text.as_str(), chat.card_count()), ("Look:\nl1\nl2\nl3\nl4\n and this", 0));
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.draft_text(), "Look:\nl1\nl2\nl3\nl4\n and this");
+    assert_eq!(chat.card_text(0).unwrap().1.as_ref(), "\nl1\nl2\nl3\nl4\n");
+}
+
+#[test]
+fn literal_private_use_and_object_replacement_text_round_trip_between_start_and_end_cards() {
+    let mut chat = Chat::default();
+    let first = "  \u{e000}\r\n1\r\n2\r\n3\t";
+    let last = "\nother\ntext\nlast\ncard\n";
+    chat.paste_from(false, || Ok(Some(first.into())), |_| Ok(None));
+    chat.editor.insert("\u{e000}");
+    chat.paste_from(false, || Ok(Some("\t\u{fffc}".into())), |_| Ok(None));
+    chat.paste_from(false, || Ok(Some(last.into())), |_| Ok(None));
+    let whole = format!("{first}\u{e000}\t\u{fffc}{last}");
+    assert_eq!(chat.draft_text(), whole);
+    assert_eq!(chat.card_count(), 2);
+    let (bytes, _) = chat.send_draft().unwrap();
+    assert_eq!(
+        bytes,
+        format!("\x1b[200~{first}\x1b[201~\x1b[200~\u{e000}\t\u{fffc}\x1b[201~\x1b[200~{last}\x1b[201~").as_bytes()
+    );
+    chat.editor.select_all();
+    assert!(chat.editor_copy_to(true, |copied| (copied == whole).then_some(()).ok_or("Unexpected copy")));
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.selected_text(), whole);
+    chat.unpaste(0);
+    assert!(chat.send_draft().unwrap().0.windows(first.len()).any(|body| body == first.as_bytes()));
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.card_count(), 2);
+    chat.editor.set(whole.clone());
+    assert!(!chat.pasted());
+    assert_eq!(chat.draft_text(), whole);
+}
+
+#[test]
+fn appending_a_recovered_draft_preserves_the_live_card_and_its_bytes() {
+    let mut chat = Chat::default();
+    let paste = "  one\r\ntwo\r\nthree\r\nfour\t";
+    chat.paste_card(paste.into());
+    let recovered = "\u{fffc} recovered\r\n";
+    assert!(chat.append_draft(super::Draft { text: recovered.into(), files: vec![], shell: false, unsent: vec![] }));
+    let (bytes, _) = chat.send_draft().unwrap();
+    assert_eq!(bytes, format!("\x1b[200~{paste}\x1b[201~\x1b[200~\n\n{recovered}\x1b[201~").as_bytes());
+    assert_eq!(chat.card_count(), 1);
+    assert!(chat.undo_or_redo(false));
+    assert_eq!(chat.draft_text(), paste);
+}
+
+#[test]
+fn trimming_slash_arguments_refuses_before_rewriting_the_draft() {
+    let mut app = demo();
+    let tab = app.tabs.shown_mut().unwrap();
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    let paste = "one\ntwo\nthree\nfour";
+    chat.editor.insert("/compact ");
+    chat.paste_card(paste.into());
+    chat.editor.insert(" ");
+    let line = chat.editor.text.clone();
+    assert!(crate::state::AppState::prepare_slash(tab, Instant::now(), &line, true).is_none());
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, Some(super::submission::PASTE_IN_COMMAND));
+    assert_eq!(chat.card_count(), 1);
+    assert_eq!(chat.draft_text(), format!("/compact {paste} "));
+}
+
+#[test]
+fn a_lone_cr_or_mixed_breaks_make_a_card_without_rewriting_the_bytes() {
+    for paste in ["one\rtwo\rthree\rfour", "one\r\ntwo\nthree\rfour"] {
+        let mut chat = Chat::default();
+        chat.paste_from(false, || Ok(Some(paste.into())), |_| Ok(None));
+        assert_eq!(chat.cards().next().unwrap().1.summary(), ("one", 4));
+        assert_eq!(chat.draft_text(), paste);
+        assert_eq!(chat.send_draft().unwrap().0, format!("\x1b[200~{paste}\x1b[201~").as_bytes());
+    }
+    assert!(!super::pasted::long("one\r\ntwo\r\nthree"));
 }

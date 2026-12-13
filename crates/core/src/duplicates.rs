@@ -400,7 +400,7 @@ impl Transcript {
                     return;
                 }
                 let content = &v["message"]["content"];
-                let texts = prompt_texts(content);
+                let texts = prompt_texts(content, crate::transcript::PasteEnvelope::User);
                 if texts.is_empty() && !has_human_attachment_block(content) {
                     return;
                 }
@@ -423,7 +423,7 @@ impl Transcript {
                     .then(|| &att["prompt"])
                 });
                 let Some(prompt) = prompt else { return };
-                let texts = prompt_texts(prompt);
+                let texts = prompt_texts(prompt, crate::transcript::PasteEnvelope::Queued);
                 if texts.is_empty() && !has_human_attachment_block(prompt) {
                     return;
                 }
@@ -455,7 +455,7 @@ fn has_human_attachment_block(content: &Value) -> bool {
 
 /// Human-visible text blocks of a user message: runtime reminders and Switch's own over-notice
 /// stripped, `<pasted_content>` unwrapped, and internal command/tool tags filtered out.
-fn prompt_texts(content: &Value) -> Vec<String> {
+fn prompt_texts(content: &Value, envelope: crate::transcript::PasteEnvelope) -> Vec<String> {
     let raw: Vec<&str> = match content {
         Value::String(s) => vec![s.as_str()],
         Value::Array(blocks) => {
@@ -464,7 +464,7 @@ fn prompt_texts(content: &Value) -> Vec<String> {
         _ => return Vec::new(),
     };
     crate::prompt_clean::user_blocks(raw)
-        .map(|block| match crate::transcript::unwrap_pastes(&block) {
+        .map(|block| match crate::transcript::unwrap_pastes(&block, envelope) {
             std::borrow::Cow::Borrowed(_) => block,
             std::borrow::Cow::Owned(unwrapped) => unwrapped,
         })
@@ -572,7 +572,7 @@ fn subsequence(part: &Transcript, whole: &Transcript) -> bool {
 /// line gives the id, or Switch's file-based opening (`Read the handover file at "…"` for
 /// `<id>-<20 digits>.md` in `claude-switch/handover`).
 pub fn note_names(content: &Value) -> Option<String> {
-    prompt_texts(content).into_iter().find_map(|t| note_text_names(&t))
+    prompt_texts(content, crate::transcript::PasteEnvelope::User).into_iter().find_map(|t| note_text_names(&t))
 }
 
 /// [`note_names`] for one cleaned text block.

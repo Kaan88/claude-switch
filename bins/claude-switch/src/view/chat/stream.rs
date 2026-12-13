@@ -326,11 +326,10 @@ pub(crate) fn drain(
                 super::question::stream_card::background_failed(&mut pane.chat, what);
             }
             Event::Unconfirmed { .. } => pane.chat.refused(UNCONFIRMED, None),
-            // Stop cancelled queued messages: their text goes back into the box (owner, Q9).
+            // Stop cancelled queued messages: their text goes back into the box.
             Event::PutBack { texts } => {
-                // Given back: never recorded, so no goal pairs a prompt with them.
                 pane.chat.drop_entered_texts(&texts);
-                put_back(&mut pane.chat, texts.join("\n\n"))
+                put_back(&mut pane.chat, texts.join("\n\n"));
             }
             Event::Ended { .. } => {
                 if let Some((_, line, _)) = st.plan_then.take() {
@@ -393,12 +392,11 @@ pub(crate) fn drain(
 /// Text Claude Code gave back (cancelled messages, a rewound prompt) goes into the box before
 /// what is there.
 pub(super) fn put_back(chat: &mut super::Chat, mut text: String) {
-    let draft = chat.editor.text.clone();
-    if !draft.trim().is_empty() {
+    if !chat.editor.text.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&draft);
     }
-    chat.editor.set(text);
+    chat.editor.swap(0..0, &text);
+    chat.editor.move_to(0, false);
 }
 
 /// The bubbles of a JSON tab's queued messages follow its session. Whether they changed.
@@ -461,11 +459,8 @@ fn handover_read(
     true
 }
 
-/// The composer's message, as the terminal path would send it: attached paths, then the text,
-/// and the pasted pictures as image blocks after it (Stage 0: an image block with text in one
-/// message was answered). Nothing is added for Ultracode: it is Claude Code's own session switch
-/// (`/effort ultracode`), as in a terminal tab.
-fn message(chat: &super::Chat) -> Result<Option<Content>, &'static str> {
+/// The composer’s expanded draft with attached paths, then any pictures as image blocks.
+fn message(chat: &super::Chat, text: &str) -> Result<Option<Content>, &'static str> {
     let mut images = Vec::new();
     for chip in &chat.chips {
         match chip {
@@ -484,19 +479,17 @@ fn message(chat: &super::Chat) -> Result<Option<Content>, &'static str> {
             super::Chip::Loading(_) | super::Chip::PictureFailed => return Err(PICTURE_UNREADABLE),
         }
     }
-    let text = text_of(chat)?;
     if images.is_empty() {
-        return Ok(text.map(Content::Text));
+        return Ok((!text.trim().is_empty() || chat.pasted()).then(|| Content::Text(text.to_owned())));
     }
-    let mut parts: Vec<Part> = text.into_iter().map(Part::Text).collect();
+    let mut parts: Vec<Part> = (!text.is_empty()).then(|| Part::Text(text.to_owned())).into_iter().collect();
     parts.extend(images);
     Ok(Some(Content::Parts(parts)))
 }
 
-/// The message's text: attached paths, then what was typed.
-fn text_of(chat: &super::Chat) -> Result<Option<String>, &'static str> {
-    let text = chat.editor.text.replace('\t', " ");
-    if text.chars().any(|c| c.is_control() && c != '\n') {
+fn text_of(chat: &super::Chat) -> Result<String, &'static str> {
+    let text = chat.draft_text();
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
         return Err(CONTROL);
     }
     let paths: Vec<_> = chat
@@ -512,7 +505,7 @@ fn text_of(chat: &super::Chat) -> Result<Option<String>, &'static str> {
         payload.push(' ');
     }
     payload.push_str(&text);
-    Ok((!payload.trim().is_empty()).then_some(payload))
+    Ok(payload)
 }
 
 /// Send from the composer: one message, written at once, also while a turn runs (Claude Code
@@ -525,18 +518,21 @@ pub(super) fn send(tab: &mut Tab, now: Instant) {
     let Tab { stream, pane, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
     let chat = &mut pane.chat;
-    let content = match message(chat) {
+    let text = match text_of(chat) {
+        Ok(text) => text,
+        Err(error) => return chat.refused(error, None),
+    };
+    let content = match message(chat, &text) {
         Ok(Some(content)) => content,
         Ok(None) => return,
         Err(error) => return chat.refused(error, None),
     };
-    // Into a running turn: Claude Code may record it only once that turn is over (a goal asks).
-    let text = chat.editor.text.clone();
     let session = pane.pinned_id().map(str::to_owned);
     let entered =
         (!st.session.at_rest()).then(|| (text, pane.model.chat.generation, super::goal::transcript_end(pane)));
     let chat = &mut pane.chat;
-    match st.session.say(new_uuid(), content, now) {
+    let pastes = chat.cards().map(|(_, paste)| paste.text.to_string()).collect();
+    match st.session.say_pasted(new_uuid(), content, pastes, now) {
         Ok(()) => {
             if let Some((text, generation, at)) = entered {
                 chat.note_entered(&text, session.as_deref(), generation, at);
@@ -638,6 +634,9 @@ pub(super) fn slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) 
     let Tab { stream, pane, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return };
     let chat = &mut pane.chat;
+    if from_editor && chat.pasted() {
+        return chat.refused(super::submission::PASTE_IN_COMMAND, None);
+    }
     let name = line.trim_start_matches('/').split_whitespace().next().unwrap_or("");
     let offered = (!st.session.slash_commands.is_empty()).then_some(st.session.slash_commands.as_slice());
     match super::commands::json_command(name, offered) {
@@ -751,7 +750,7 @@ fn plan(
         return chat.refused(PLAN_OPEN, None);
     }
     // Attachments are not dropped: Send clears them with the box.
-    if !chat.chips.is_empty() {
+    if !chat.chips.is_empty() || chat.pasted() {
         return chat.refused(PLAN_ATTACHMENTS, None);
     }
     if st.plan_then.is_some() {

@@ -31,9 +31,13 @@ impl Editor {
 
     pub fn insert(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
+        self.insert_verbatim(&text);
+    }
+
+    pub fn insert_verbatim(&mut self, text: &str) {
         let range = self.selection();
         self.caret = range.start + text.len();
-        self.text.replace_range(range, &text);
+        self.text.replace_range(range, text);
         self.anchor = self.caret;
         self.follow = true;
         self.rows.clear();
@@ -130,8 +134,18 @@ impl Editor {
     }
 
     pub fn key(&mut self, k: &KeyName, mods: Mods, text: Option<&str>) {
-        let previous = || self.text[..self.caret].char_indices().next_back().map_or(0, |(i, _)| i);
-        let next = || self.caret + self.text[self.caret..].chars().next().map_or(0, char::len_utf8);
+        let previous = || {
+            let before = &self.text[..self.caret];
+            if before.ends_with("\r\n") {
+                self.caret - 2
+            } else {
+                before.char_indices().next_back().map_or(0, |(i, _)| i)
+            }
+        };
+        let next = || {
+            let after = &self.text[self.caret..];
+            self.caret + if after.starts_with("\r\n") { 2 } else { after.chars().next().map_or(0, char::len_utf8) }
+        };
         let row = self.row_at(self.caret);
         let destination = match k {
             KeyName::Char('a' | 'A') if mods.ctrl => {

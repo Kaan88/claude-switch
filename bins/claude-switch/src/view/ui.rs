@@ -63,8 +63,9 @@ enum Action {
     /// The picture viewer's side buttons: the conversation's picture before or after this one.
     Previous,
     Next,
-    /// A code block's Copy button, with the code.
-    CopyCode(String),
+    /// A code block’s Copy button or a draft paste’s Copy button.
+    CopyCode(std::sync::Arc<str>),
+    CopyPaste(Arc<str>),
     /// Under a message: Copy (its text as shown), Rewind to here, Branch.
     CopyMessage(ItemId),
     Rewind(ItemId),
@@ -135,8 +136,8 @@ pub struct Ui {
     busy_visible: bool,
     mouse: (f32, f32),
     working: Option<Footer>,
-    /// The code block copied last, so its button can say so.
-    copied: Option<String>,
+    /// The code block or paste copied last, so its button can say so without copying big text.
+    copied: Option<Arc<str>>,
     /// The docked Markdown panel's width and reading width, the window's, given by the host.
     panel: markdown::Panel,
     /// The area the panel and the conversation share while the panel is docked: where the
@@ -187,6 +188,7 @@ pub struct Ui {
 pub(super) enum Release {
     Miss,
     Handled,
+    ClipboardError(&'static str),
     Stop(Turn),
     Shell(ItemId),
     ShellList,
@@ -212,6 +214,8 @@ pub(super) fn chat_pad(width: f32) -> f32 {
 const JUMP: f32 = 34.0;
 /// A queued message: its bubble, the word under it and the gap after; then the row of Send now.
 const QUEUED_BUBBLE: f32 = 34.0;
+/// The characters of a queued message its bubble shows at most.
+const BUBBLE_CHARS: usize = 160;
 const QUEUED_ROW: f32 = QUEUED_BUBBLE + 26.0;
 const QUEUED_FOOT: f32 = 34.0;
 
@@ -779,7 +783,12 @@ impl Ui {
             if send_all && i == self.queued.messages.len() {
                 y += QUEUED_FOOT;
             }
-            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            // The start of the message, on one line: a long one (a paste) is not read whole for it.
+            let words = text.split_whitespace().scan(0usize, |chars, word| {
+                *chars += word.chars().count() + 1;
+                (*chars <= BUBBLE_CHARS).then_some(word)
+            });
+            let line = words.collect::<Vec<_>>().join(" ");
             let line = match (picture, line.is_empty()) {
                 (true, true) => "[Picture]".to_owned(),
                 (true, false) => format!("[Picture] {line}"),

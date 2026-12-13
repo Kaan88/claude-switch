@@ -28,6 +28,8 @@ fn review_search_finds_human_queued_and_pasted_prompts_only() {
         queued("human", json!([{"type":"text","text":"needle two"},{"type":"image","source":{"data":"private"}}])),
         queued("peer", json!("needle private")),
         json!({"type":"user","message":{"content":"<pasted_content id=\"1\">\nneedle three\n</pasted_content id=\"1\">"}}),
+        json!({"type":"user","message":{"content":"<root>\n\n<pasted_content id=\"c068\">\nneedle four\n</pasted_content id=\"c068\">\n</root>"}}),
+        json!({"type":"user","message":{"content":"<ide_selection><pasted_content id=\"c068\">\nneedle private\n</pasted_content id=\"c068\"></ide_selection>"}}),
         json!({"type":"assistant","parentToolUseId":"nested","message":{"content":"needle private"}}),
     ].iter().map(|r| format!("{r}\n")).collect();
     let mut hits = Hits::default();
@@ -36,6 +38,9 @@ fn review_search_finds_human_queued_and_pasted_prompts_only() {
         hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(),
         ["needle one", "needle two", "needle three"]
     );
+    assert_eq!(hits.more, 1);
+    Query::new("needle four").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["<root>needle four</root>"]);
     assert_eq!(hits.more, 0);
 }
 
@@ -305,4 +310,132 @@ fn a_phrase_is_matched_whole_not_as_separate_words() {
         .unwrap();
     assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["the exit code was 1"]);
     assert_eq!(hits.shown[0].matches.len(), 1, "one highlight for the phrase");
+}
+
+#[test]
+fn search_keeps_leading_inline_paste_syntax_verbatim_for_human_records() {
+    use serde_json::json;
+    let typed = "<pasted_content id=\"1\">search literal</pasted_content id=\"1\">";
+    let body: String = [
+        json!({"type":"user","message":{"content":typed}}),
+        json!({"type":"user","isMeta":true,"message":{"content":typed}}),
+        json!({"type":"user","message":{"content":format!("<ide_selection>{typed}</ide_selection>")}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt",
+            "origin":{"kind":"peer"},"prompt":typed}}),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect();
+    let mut hits = Hits::default();
+    Query::new("search literal").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [typed]);
+    assert_eq!(hits.more, 0);
+}
+
+#[test]
+fn search_removes_only_reminders_outside_valid_inline_paste_tags() {
+    use serde_json::json;
+    let typed = "<pasted_content id=\"1\"><system-reminder>needle</system-reminder></pasted_content id=\"1\">";
+    let surrounded = format!(
+        "<system-reminder>needle before</system-reminder>{typed}<system-reminder>needle after</system-reminder>"
+    );
+    assert_eq!(crate::prompt_clean::strip_blocks([surrounded.as_str()]), [typed]);
+    let body: String = [
+        surrounded,
+        "<pasted_content id=\"1\"><system-reminder>needle mismatched</system-reminder></pasted_content id=\"2\">"
+            .into(),
+        "plain <pasted_content id=\"1\"><system-reminder>needle unmatched</system-reminder>".into(),
+        "plain <pasted_content id=\"1\">\n<system-reminder>needle split</system-reminder></pasted_content id=\"1\">"
+            .into(),
+    ]
+    .iter()
+    .map(|text| format!("{}\n", json!({"type":"user","message":{"content":text}})))
+    .collect();
+    let mut hits = Hits::default();
+    Query::new("needle").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    let [hit] = hits.shown.as_slice() else { panic!("{hits:?}") };
+    let matched: Vec<_> = hit.matches.iter().map(|range| &hit.line[range.clone()]).collect();
+    assert_eq!(matched, ["needle"]);
+    assert_eq!(hits.more, 0);
+}
+
+#[test]
+fn search_skips_reminder_closers_inside_paste_tags() {
+    for quoted in [
+        r#"<pasted_content id="1"></system-reminder></pasted_content id="1">"#,
+        "<pasted_content id=\"1\">\n</system-reminder>\n</pasted_content id=\"1\">",
+    ] {
+        let text = format!("Hi<system-reminder>Runtime reminder quotes {quoted}\nprivate detail</system-reminder>");
+        let body = format!("{}\n", serde_json::json!({"type":"user","message":{"content":text}}));
+        assert_eq!(crate::prompt_clean::strip_blocks([text.as_str()]), ["Hi"]);
+
+        let mut hits = Hits::default();
+        Query::new("Hi").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["Hi"]);
+        assert_eq!(hits.more, 0);
+        Query::new("private detail")
+            .unwrap()
+            .scan(body.as_bytes(), || false, |hits| panic!("indexed a runtime reminder: {hits:?}"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn search_does_not_pair_paste_tags_across_text_blocks() {
+    use serde_json::json;
+    for (reminder, question) in [
+        (
+            r#"<system-reminder>runtime <pasted_content id="1"></system-reminder>"#,
+            r#"How do I use </pasted_content id="1">?"#,
+        ),
+        (
+            "<system-reminder>runtime <pasted_content id=\"1\">\n</system-reminder>",
+            "How do I use it?\n</pasted_content id=\"1\">",
+        ),
+    ] {
+        let blocks = [json!({"type":"text","text":reminder}), json!({"type":"text","text":question})];
+        let body = format!("{}\n", json!({"type":"user","message":{"content":blocks}}));
+        let mut hits = Hits::default();
+        Query::new("How do I use").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [question.lines().next().unwrap()]);
+    }
+}
+
+#[test]
+fn search_strips_nested_reminders_through_the_outer_closer() {
+    use serde_json::json;
+    for blocks in [
+        vec!["Hi<system-reminder>outer <system-reminder>inner</system-reminder>private</system-reminder>"],
+        vec!["Hi<system-rem", "inder>outer <system-reminder>inner</system-reminder>", "private</system-reminder>"],
+    ] {
+        let blocks: Vec<_> = blocks.iter().map(|text| json!({"type":"text","text":text})).collect();
+        let body = format!("{}\n", json!({"type":"user","message":{"content":blocks}}));
+        let mut hits = Hits::default();
+        Query::new("Hi").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), ["Hi"]);
+        Query::new("private")
+            .unwrap()
+            .scan(body.as_bytes(), || false, |hits| panic!("indexed a runtime reminder: {hits:?}"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn search_keeps_the_question_after_reminders_with_similar_or_self_closing_tags() {
+    use serde_json::json;
+    const QUESTION: &str = "Where is my file?";
+    for reminder in [
+        "<system-reminder>See <system-reminder-example/></system-reminder>",
+        r#"<system-reminder source="runtime > host">See <system-reminder/> or <system-reminder source="example > tag" /></system-reminder >"#,
+        r#"<system-reminder source="runtime">See <system-reminder source='nested > tag'>private</system-reminder> context</system-reminder>"#,
+        "<system-reminder>See <system-reminder unfinished</system-reminder>",
+        r#"<system-reminder>Ignore </system-reminder-example> and </system-reminder source="example"> private</system-reminder>"#,
+    ] {
+        let text = format!("{reminder}{QUESTION}");
+        let body = format!("{}\n", json!({"type":"user","message":{"content":text}}));
+        assert_eq!(crate::prompt_clean::strip_blocks([text.as_str()]), [QUESTION]);
+        let mut hits = Hits::default();
+        Query::new(QUESTION).unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+        assert_eq!(hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(), [QUESTION]);
+    }
 }

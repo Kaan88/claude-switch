@@ -66,7 +66,7 @@ fn says(fake: &Fake) -> Vec<(String, String)> {
     fake.take_sent()
         .into_iter()
         .filter_map(|o| match o {
-            Outgoing::Say { uuid, content: Content::Text(t) } => Some((uuid, t)),
+            Outgoing::Say { uuid, content: Content::Text(t), .. } => Some((uuid, t)),
             _ => None,
         })
         .collect()
@@ -168,6 +168,61 @@ fn only_the_recorded_server_and_tool_warn_and_live_json_evidence_retires_the_ver
         drain(&mut app);
         assert_eq!(warning(&mut app), Some(CALL));
     }
+}
+
+#[test]
+fn a_long_paste_goes_in_the_text_and_is_named_as_a_paste() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.editor.insert("Look\tat \u{e000}this:");
+    chat.paste_card("\r\nl1\r\nl2\tx\r\nl3\r\nl4\r\n\r\n".into());
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    drain(&mut app);
+    let sent: Vec<_> = fake
+        .take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Say { content: Content::Text(t), pastes, .. } => Some((t, pastes)),
+            _ => None,
+        })
+        .collect();
+    // The message is the draft as it stands: the paste exactly as it was pasted (its tab, its
+    // blank lines), where its mark stands; Claude Code wraps it in its tags there
+    // (`inline_pastes`, 2.1.346).
+    let paste = "\r\nl1\r\nl2\tx\r\nl3\r\nl4\r\n\r\n";
+    assert_eq!(sent, [(format!("Look\tat \u{e000}this:{paste}"), vec![paste.to_owned()])]);
+    let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
+    assert!(chat.chips.is_empty() && !chat.pasted(), "sent: the box is empty");
+
+    // Replacing a selection in the middle of typed text sends the exact same draft byte for byte
+    // as a terminal tab would.
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.editor.set("before OLD after".into());
+    chat.editor.move_to("before ".len(), false);
+    chat.editor.move_to("before OLD".len(), true);
+    let mid = "\n\np1\np2\np3\np4\n\n";
+    chat.paste_card(mid.into());
+    let term_text = chat.draft_text();
+    assert_eq!(term_text, format!("before {mid} after"));
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    drain(&mut app);
+    let sent: Vec<_> = fake
+        .take_sent()
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::Say { content: Content::Text(t), pastes, .. } => Some((t, pastes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [(term_text, vec![mid.to_owned()])]);
+
+    let chat = &mut tab(&mut app).pane.as_mut().unwrap().chat;
+    chat.paste_card(paste.into());
+    chat.unpaste(0);
+    AppState::chat_send(tab(&mut app), Instant::now(), false);
+    drain(&mut app);
+    assert!(fake.take_sent().into_iter().any(|o| matches!(o, Outgoing::Say { content: Content::Text(text), pastes, .. } if text == paste && pastes.is_empty())));
 }
 
 #[test]
@@ -2202,7 +2257,7 @@ fn sent_split(fake: &Fake) -> (Vec<(String, String)>, Vec<String>) {
     let (mut says, mut settings) = (Vec::new(), Vec::new());
     for o in fake.take_sent() {
         match o {
-            Outgoing::Say { uuid, content: Content::Text(t) } => says.push((uuid, t)),
+            Outgoing::Say { uuid, content: Content::Text(t), .. } => says.push((uuid, t)),
             Outgoing::Request { request_id, body: Request::GetSettings } => settings.push(request_id),
             _ => {}
         }
@@ -2956,4 +3011,24 @@ fn a_json_tab_says_once_when_its_claude_ai_connectors_are_missing() {
     fake.push(&init("pending"));
     drain(&mut app);
     assert_eq!(notice(&mut app), Some(CONNECTORS), "the shown notice is worded again");
+}
+
+#[test]
+fn shell_mode_with_a_card_refuses_before_a_json_send() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    fake.take_sent();
+    let tab = tab(&mut app);
+    let chat = &mut tab.pane.as_mut().unwrap().chat;
+    let paste = "one\ntwo\nthree\nfour";
+    chat.paste_card(paste.into());
+    chat.editor.move_to(0, false);
+    chat.editor.insert("!");
+    assert!(chat.shell_from_text());
+    AppState::chat_send(tab, Instant::now(), false);
+    assert!(fake.take_sent().is_empty());
+    let chat = &tab.pane.as_ref().unwrap().chat;
+    assert_eq!(chat.error, Some(super::super::submission::PASTE_IN_COMMAND));
+    assert_eq!(chat.card_count(), 1);
+    assert_eq!(chat.draft_text(), paste);
 }

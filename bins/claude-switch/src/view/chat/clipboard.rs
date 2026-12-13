@@ -19,8 +19,26 @@ pub(super) use unix::picture;
 #[cfg(windows)]
 pub(crate) use windows::try_copy_text;
 #[cfg(windows)]
-pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown};
+pub(super) use windows::{Lease, PreparedPicture, picture, prepare, restore_tick, shutdown, text};
 
+#[cfg(not(windows))]
+pub(super) fn text(read_html: bool) -> Result<Option<String>, &'static str> {
+    use mdshared_ui::platform;
+    Ok(platform::clipboard_text()
+        .filter(|text| !text.is_empty())
+        .map(|text| if read_html { super::rich_paste::pasted(text, platform::clipboard_html) } else { text }))
+}
+
+#[cfg(windows)]
+pub(in crate::view) use windows::copy_text;
+#[cfg(not(windows))]
+pub(in crate::view) fn copy_text(text: &str) -> Result<(), &'static str> {
+    mdshared_ui::platform::set_clipboard_text(text).then_some(()).ok_or(COPY_FAILED)
+}
+
+const COPY_FAILED: &str = "The text could not be copied.";
+
+pub(super) const BUSY: &str = "The clipboard is busy. Try again in a moment.";
 pub(super) const UNSAVED: &str = "Some clipboard contents can’t be put back.";
 pub(super) const RESTORE_FAILED: &str = "Chat could not put your clipboard back.";
 

@@ -185,7 +185,9 @@ fn plan(tab: &Tab, now: Instant) -> Result<Step, &'static str> {
     let pane = tab.pane.as_ref().expect("Chat pane");
     let chat = &pane.chat;
     let agent = target(&pane.model).ok_or(UNLISTED)?;
-    let text = chat.editor.text.trim();
+    // A long paste is text here, where its mark stands: an agent's input takes no cards.
+    let draft = chat.draft_text();
+    let text = draft.as_str();
     if chat.shell_mode {
         return Err(SHELL);
     }
@@ -215,7 +217,7 @@ fn plan(tab: &Tab, now: Instant) -> Result<Step, &'static str> {
         row: 0,
         names: Vec::new(),
         stage: Stage::Opening,
-        message: Some((bytes, text.replace('\r', "\n"))),
+        message: Some((bytes, draft)),
         due: now + STEP,
         epoch: chat.output_epoch,
     };

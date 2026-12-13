@@ -141,7 +141,7 @@ impl Ui {
             self.selection = None;
             return true;
         }
-        if matches!(self.pressed, Some(Action::CopyCode(_))) {
+        if matches!(self.pressed, Some(Action::CopyCode(_) | Action::CopyPaste(_))) {
             return false;
         }
         if let Some((row, at, link)) = self.text_at(x, y) {
@@ -390,11 +390,15 @@ impl Ui {
                     self.copied = Some(code);
                 }
             }
+            Action::CopyPaste(text) => match super::super::chat::copy_draft_text(&text) {
+                Ok(()) => self.copied = Some(text),
+                Err(error) => return Release::ClipboardError(error),
+            },
             Action::CopyMessage(id) => {
                 if let Some(source) = self.message_source(&Id::Message(id))
                     && platform::set_clipboard_text(source)
                 {
-                    self.copied = Some(source.to_owned());
+                    self.copied = Some(Arc::from(source));
                 }
             }
             Action::Rewind(id) => return Release::Rewind(id),
@@ -425,6 +429,16 @@ impl Ui {
         self.selection = None;
         self.focused = true;
         self.markdown = Some(markdown::Markdown::text(title, subtitle, markdown));
+    }
+
+    /// A long paste from the composer, as plain text in the viewer with Copy.
+    pub(in crate::view) fn open_pasted(&mut self, subtitle: String, text: std::sync::Arc<str>) {
+        if self.detail_side().is_some() {
+            self.show(Page::Conversation);
+        }
+        self.selection = None;
+        self.focused = true;
+        self.markdown = Some(markdown::Markdown::pasted("Pasted text".into(), subtitle, text));
     }
 
     pub(in crate::view) fn open_output(&mut self, output: Destination, m: &mut Model) {
@@ -1330,7 +1344,7 @@ mod tests {
             ui.hits.iter().find(|(_, a)| *a == Action::CopyMessage(id)).unwrap().0.w
         };
         let copy = draw(&mut ui);
-        ui.copied = Some(ui.message_source(&Id::Message(id)).unwrap().to_owned());
+        ui.copied = Some(Arc::from(ui.message_source(&Id::Message(id)).unwrap()));
         assert!(draw(&mut ui) > copy, "the button now reads Copied");
     }
 

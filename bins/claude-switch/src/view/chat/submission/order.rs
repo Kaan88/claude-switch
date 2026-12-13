@@ -48,6 +48,7 @@ impl Outbox {
     /// text): what the saved tab and a relaunch keep of the queue, each apart (`Draft::unsent`).
     pub(in crate::view::chat) fn unsent(&self) -> Vec<crate::view::chat::Draft> {
         let draft = |text: &str, chips: &[Chip], shell: bool| crate::view::chat::Draft {
+            // A queued draft keeps its cards as text, where they stood.
             text: text.to_owned(),
             files: chips
                 .iter()
@@ -177,7 +178,7 @@ impl Chat {
     }
 
     pub(super) fn enqueue_draft(&mut self) {
-        let text = std::mem::take(&mut self.editor.text);
+        let text = self.draft_text();
         self.enqueue_text(text, Action::Message);
     }
 
@@ -196,6 +197,9 @@ impl AppState {
     /// Only user commands enter the queue. A handover or rename keeps its own checks and timing.
     pub(in crate::view::chat) fn submit_user_slash(tab: &mut Tab, now: Instant, line: &str, from_editor: bool) {
         let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if from_editor && chat.pasted() {
+            return chat.refused(super::PASTE_IN_COMMAND, None);
+        }
         if tab.stream.is_none()
             && (chat.outbox.has_pending_send() || chat.effort_step.is_some())
             && (!from_editor || !chat.editor_locked())

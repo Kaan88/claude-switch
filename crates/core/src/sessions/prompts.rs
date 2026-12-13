@@ -64,12 +64,16 @@ pub(super) fn activity(lines: &Lines) -> (String, bool) {
         let prompt = prompt_of(&v, 500);
         if latest.is_none() {
             latest = if kind == Some("last-prompt") {
-                crate::prompt_clean::prompt_blocks(str_field(&v, "lastPrompt"))
+                crate::prompt_clean::prompt_blocks(str_field(&v, "lastPrompt"), crate::transcript::PasteEnvelope::User)
                     .next()
                     .map(|s| squeeze(&s, 500))
                     .filter(|s| !s.is_empty())
             } else if let Some(content) = crate::prompt_clean::queued_human(&v) {
-                let parts = crate::prompt_clean::prompt_blocks(super::content_texts(content)).collect::<Vec<_>>();
+                let parts = crate::prompt_clean::prompt_blocks(
+                    super::content_texts(content),
+                    crate::transcript::PasteEnvelope::Queued,
+                )
+                .collect::<Vec<_>>();
                 (!parts.is_empty()).then(|| squeeze(&parts.join(" "), 500))
             } else {
                 prompt.clone()

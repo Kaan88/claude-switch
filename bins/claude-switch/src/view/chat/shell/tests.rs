@@ -139,3 +139,22 @@ fn a_long_shell_command_is_read_over_the_rows_it_wraps_onto() {
     let other = format!("cursor 3 2\n@size 40 6\n! echo earlier\n{rule}\n\n> \n{rule}\n");
     assert_eq!(shell_input(&recorded(&other)), None);
 }
+
+#[test]
+fn prefixing_bang_preserves_the_card_and_the_shell_refusal() {
+    let mut f = Live::new();
+    f.show(PLAIN_IDLE);
+    f.pass(SECOND);
+    let paste = "first\nsecond\nthird\nfourth";
+    f.chat().paste_card(paste.into());
+    f.chat().editor.move_to(0, false);
+    f.chat().editor.insert("!");
+    let now = f.now;
+    AppState::chat_send(f.tab(), now, false);
+    assert_eq!(f.chat().error, Some(BANG));
+    assert_eq!(f.chat().draft_text(), paste);
+    AppState::chat_send(f.tab(), now, false);
+    assert_eq!(f.chat().error, Some(crate::view::chat::submission::PASTE_IN_COMMAND));
+    assert_eq!(f.chat().card_count(), 1);
+    assert!(f.writes().is_empty());
+}
