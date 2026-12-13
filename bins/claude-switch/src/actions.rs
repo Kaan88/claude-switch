@@ -1311,6 +1311,20 @@ impl AppState {
         self.open(now, id, account, App::Cli);
     }
 
+    /// Takes what the shell said to openings queued earlier (`shell_open`) and shows it.
+    pub(crate) fn shell_open_failures(&mut self) -> bool {
+        let failures = self.shell_queue.take_failures();
+        self.show_shell_failures(failures)
+    }
+
+    /// Adds `failures` to the shell notice, which has its own bar (and close) apart from `info`
+    /// and so replaces and is replaced by nothing; it grows until the user closes it.
+    pub(crate) fn show_shell_failures(&mut self, failures: Vec<crate::shell_open::Failure>) -> bool {
+        let any = !failures.is_empty();
+        self.shell_notice.failures.extend(failures);
+        any
+    }
+
     /// Opens a session's or tab's working folder in Explorer, or says why not.
     pub(crate) fn open_working_folder(&mut self, now: Instant, folder: &std::path::Path) {
         if self.source.is_demo() {
@@ -1377,3 +1391,47 @@ fn archive_row_item(archived: bool, flags: crate::list::model::Flags) -> Item<u3
 
 #[cfg(test)]
 mod tests;
+
+/// Failures of shell calls kept until the user closes them.
+#[derive(Default)]
+pub struct ShellNotice {
+    pub(crate) failures: Vec<crate::shell_open::Failure>,
+}
+
+impl ShellNotice {
+    /// Every failure in full, for Copy: the bar itself shows only a few.
+    pub(crate) fn full_text(&self) -> String {
+        self.failures.iter().map(|f| format!("{}: {}", f.title, f.detail)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// At most [`SHOWN`] lines, each cut short, then "and N more": the bar cannot take the window.
+    pub(crate) fn bar(&self) -> Option<mdshared_ui::infobar::InfoBar> {
+        use mdshared_ui::infobar::{InfoBar, Severity};
+        let clip = |s: &str| -> String {
+            if s.chars().count() > LINE_MAX {
+                format!("{}…", s.chars().take(LINE_MAX).collect::<String>())
+            } else {
+                s.to_owned()
+            }
+        };
+        match self.failures.as_slice() {
+            [] => None,
+            [one] => Some(InfoBar::new(Severity::Error, one.title, clip(&one.detail)).closable(true).action(1, "Copy")),
+            many => {
+                let mut lines: Vec<String> =
+                    many.iter().take(SHOWN).map(|f| clip(&format!("{}: {}", f.title, f.detail))).collect();
+                if many.len() > SHOWN {
+                    lines.push(format!("and {} more", many.len() - SHOWN));
+                }
+                Some(
+                    InfoBar::new(Severity::Error, "Could not open several things", lines.join("\n"))
+                        .closable(true)
+                        .action(1, "Copy"),
+                )
+            }
+        }
+    }
+}
+
+const SHOWN: usize = 3;
+const LINE_MAX: usize = 200;
