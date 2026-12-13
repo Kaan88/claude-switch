@@ -667,6 +667,8 @@ mod tests {
         // Only the edit keeps its mark; the earlier revision is kept as a file.
         assert_eq!(offered, std::slice::from_ref(&edited), "only the newest revision is recovered");
         assert!(arrival.exists());
+        // A crash (or a busy lock) left the older mark too: both are marked again.
+        std::fs::write(arrival.with_extension("unopened"), "").unwrap();
         // Restart, a successful retry of the recovered edit, a second restart: nothing offered.
         compact::settle_opened(&roots, &edited, None).unwrap();
         compact::release_owner(&roots);

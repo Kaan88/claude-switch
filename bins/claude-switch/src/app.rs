@@ -213,6 +213,10 @@ impl AppState {
             Target::UndoHide => self.undo_hidden(now),
             Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::SearchField(field) => self.pick_field(field),
+            Target::ShellCopy => {
+                mdshared_ui::platform::set_clipboard_text(&self.shell_notice.full_text());
+                self.toast("Copied".into(), std::time::Instant::now());
+            }
             Target::ShellClose => self.shell_notice = Default::default(),
             Target::InfoClose => {
                 self.info = None;

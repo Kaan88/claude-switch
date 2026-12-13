@@ -262,6 +262,7 @@ pub fn draw_below_title_with(
         let hover = match st.hover {
             Some(hit) if hit == close => Some(Hit::Close),
             Some(Target::Info(id)) => Some(Hit::Action(id)),
+            Some(Target::ShellCopy) if close == Target::ShellClose => Some(Hit::Action(SHELL_COPY)),
             _ => None,
         };
         draw_infobar(p, &pal, r, bar, hover);
@@ -270,12 +271,15 @@ pub fn draw_below_title_with(
             st.hits.push((c, close));
         }
         for (id, rr) in parts.actions {
-            st.hits.push((rr, Target::Info(id)));
+            st.hits.push((rr, if close == Target::ShellClose { Target::ShellCopy } else { Target::Info(id) }));
         }
         top = r.bottom() + 8.0;
     }
     (top, moving)
 }
+
+/// The id of the shell bar's Copy action.
+const SHELL_COPY: u32 = 1;
 
 /// The search box's tooltip: what it matches and its field filters.
 pub const SEARCH_TIP: &str = "Names, titles, folders, branches and last prompts; every word must match, \

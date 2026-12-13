@@ -440,22 +440,29 @@ pub fn mark_opened(roots: &Roots, path: &Path) {
 }
 
 /// The kept handover at `path` stays on disk but is no longer offered at the next start (an
-/// edited revision of the same review is). A mark that is already gone is fine.
+/// edited revision of the same review is). Never waits: with the retention lock busy it does
+/// nothing, which is safe because settling a later revision retires every older mark
+/// ([`settle_opened`]). For the window thread.
 pub fn retire_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
     if kept_id(roots, path).is_none() {
         return Ok(());
     }
-    settle_opened(roots, path, None)
+    let dir = directory(roots, false)?;
+    let Ok(_lock) = crate::util::lock_beside(&dir.join("retention")) else { return Ok(()) };
+    check_mark_owner(&dir, path)?;
+    match fs::remove_file(path.with_extension(UNOPENED)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
-/// The handover at `path` was opened: no longer offered, and the earlier copy saved on arrival
-/// (`arrival`, when it is another file) is deleted, both under one retention lock. Waits out a
-/// busy lock for a while; any failure is returned so the caller can say the recovery entry may
-/// be stale.
+/// The handover at `path` was opened: no longer offered, the earlier copy saved on arrival
+/// (`arrival`, when it is another file) is deleted, and the marks of every older unopened
+/// revision of the session are retired, so a leftover mark never outlives a successful open. All
+/// under one retention lock, waiting out a busy one for a while (worker thread only); any failure
+/// is returned so the caller can say the recovery entry may be stale.
 pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::Result<()> {
-    if kept_id(roots, path).is_none() {
-        return Err(io::Error::other("Not a kept handover"));
-    }
+    let Some(session) = kept_id(roots, path) else { return Err(io::Error::other("Not a kept handover")) };
     let dir = directory(roots, false)?;
     let mut tries = 0;
     let _lock = loop {
@@ -468,9 +475,9 @@ pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::
             }
         }
     };
-    // Everything is checked before anything is changed. Then the stale arrival entry is retired
-    // first and the submitted revision's mark is cleared last, so a failure in between leaves
-    // the submitted revision (the newest) as the recovery candidate, never the stale copy.
+    // Everything is checked before anything is changed. Then the stale entries are retired first
+    // and the submitted revision's mark is cleared last, so a failure in between leaves the
+    // submitted revision (the newest) as the recovery candidate, never a stale copy.
     check_mark_owner(&dir, path)?;
     let arrival = arrival.filter(|a| *a != path && kept_id(roots, a).is_some());
     if let Some(arrival) = arrival {
@@ -485,6 +492,15 @@ pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::
     {
         gone(fs::remove_file(arrival.with_extension(UNOPENED)))?;
         gone(fs::remove_file(arrival))?;
+    }
+    // Older revisions (their names sort by time) that another window is not delivering.
+    for older in list(roots, &session)? {
+        if older.file_name() < path.file_name()
+            && older.with_extension(UNOPENED).try_exists()?
+            && check_mark_owner(&dir, &older).is_ok()
+        {
+            gone(fs::remove_file(older.with_extension(UNOPENED)))?;
+        }
     }
     gone(fs::remove_file(path.with_extension(UNOPENED)))
 }

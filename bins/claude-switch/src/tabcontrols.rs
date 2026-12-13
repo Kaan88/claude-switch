@@ -300,6 +300,7 @@ mod tests {
         let text = format!("{:?}", app.shell_notice.bar());
         assert!(text.contains("and 37 more") && !text.contains("code 5 "), "{}", text.len());
         assert!(text.len() < 1500, "{}", text.len());
+        assert!(app.shell_notice.full_text().contains("code 39 ") && text.contains("Copy"), "Copy has them all");
         app.shell_notice = Default::default();
         // An isolated queue: a report wakes the window, and the wake's drain shows it.
         let woke = std::sync::Arc::new(AtomicUsize::new(0));

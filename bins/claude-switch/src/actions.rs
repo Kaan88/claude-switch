@@ -1399,6 +1399,11 @@ pub struct ShellNotice {
 }
 
 impl ShellNotice {
+    /// Every failure in full, for Copy: the bar itself shows only a few.
+    pub(crate) fn full_text(&self) -> String {
+        self.failures.iter().map(|f| format!("{}: {}", f.title, f.detail)).collect::<Vec<_>>().join("\n")
+    }
+
     /// At most [`SHOWN`] lines, each cut short, then "and N more": the bar cannot take the window.
     pub(crate) fn bar(&self) -> Option<mdshared_ui::infobar::InfoBar> {
         use mdshared_ui::infobar::{InfoBar, Severity};
@@ -1411,14 +1416,18 @@ impl ShellNotice {
         };
         match self.failures.as_slice() {
             [] => None,
-            [one] => Some(InfoBar::new(Severity::Error, one.title, clip(&one.detail)).closable(true)),
+            [one] => Some(InfoBar::new(Severity::Error, one.title, clip(&one.detail)).closable(true).action(1, "Copy")),
             many => {
                 let mut lines: Vec<String> =
                     many.iter().take(SHOWN).map(|f| clip(&format!("{}: {}", f.title, f.detail))).collect();
                 if many.len() > SHOWN {
                     lines.push(format!("and {} more", many.len() - SHOWN));
                 }
-                Some(InfoBar::new(Severity::Error, "Could not open several things", lines.join("\n")).closable(true))
+                Some(
+                    InfoBar::new(Severity::Error, "Could not open several things", lines.join("\n"))
+                        .closable(true)
+                        .action(1, "Copy"),
+                )
             }
         }
     }
