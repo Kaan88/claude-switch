@@ -213,14 +213,12 @@ impl AppState {
             Target::UndoHide => self.undo_hidden(now),
             Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::SearchField(field) => self.pick_field(field),
+            Target::ShellClose => self.shell_notice = Default::default(),
             Target::InfoClose => {
-                self.shell_notice_closed();
                 self.info = None;
                 self.check_again = None;
                 // The next notice of Claude Code's update, if one waits (`cc_update`).
                 self.cc_info_closed(now);
-                // A shell failure that waited for the bar comes up now.
-                self.show_shell_notice();
             }
             Target::Info(crate::cc_update::PUT_BACK) => self.cc_put_back(),
             Target::Info(crate::actions::CHECK_AGAIN) => self.check_again(now),

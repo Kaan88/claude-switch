@@ -153,7 +153,11 @@ pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<(String, 
 }
 
 #[cfg(windows)]
-fn open_link(url: &str, saved: &Path, on_ok: Option<Box<dyn FnOnce() + Send>>) -> Result<(), String> {
+fn open_link(
+    url: &str,
+    saved: &Path,
+    on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
+) -> Result<(), String> {
     // Queued off the window thread (`shell_open`); a refusal by the shell is shown when it comes,
     // with where the saved handover is, so it can be tried again.
     let hint = format!("The handover is saved at {}; start it again from there.", saved.display());
@@ -172,7 +176,7 @@ fn open_link(url: &str, saved: &Path, on_ok: Option<Box<dyn FnOnce() + Send>>) -
 }
 
 #[cfg(not(windows))]
-fn open_link(_: &str, _: &Path, _: Option<Box<dyn FnOnce() + Send>>) -> Result<(), String> {
+fn open_link(_: &str, _: &Path, _: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>) -> Result<(), String> {
     Err("The ChatGPT app link opens on Windows only.".into())
 }
 
@@ -222,7 +226,7 @@ impl AppState {
         session: &Session,
         text: &str,
         saved: &Path,
-        on_ok: Option<Box<dyn FnOnce() + Send>>,
+        on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     ) -> Result<(String, bool), String> {
         if !self.source.is_demo() && !session.cwd.is_dir() {
             return Err("The original session folder is not available.".into());

@@ -889,7 +889,8 @@ impl Compact {
         compact_open::validate_prompt(&self.preview.text)?;
         let saved = match &st.source {
             Source::Real(roots) => {
-                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+                let saved =
+                    compact_open::keep_unopened(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
                 self.saved = Some(saved.clone());
                 saved
             }
@@ -913,7 +914,8 @@ impl Compact {
         compact_open::validate_prompt(&self.preview.text)?;
         Ok(match &st.source {
             Source::Real(roots) => {
-                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+                let saved =
+                    compact_open::keep_unopened(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
                 self.saved = Some(saved.clone());
                 saved
             }
@@ -928,15 +930,10 @@ impl Compact {
         let saved = self.keep_for_elsewhere(st)?;
         let mut deferred = false;
         if chatgpt {
-            let on_ok: Option<Box<dyn FnOnce() + Send>> = match &st.source {
+            let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
                 Source::Real(roots) => {
                     let (roots, kept, arrived) = (roots.clone(), saved.clone(), self.arrived.clone());
-                    Some(Box::new(move || {
-                        compact::mark_opened(&roots, &kept);
-                        if let Some(arrived) = arrived.filter(|a| a != &kept) {
-                            let _ = compact::discard_unopened(&roots, &arrived);
-                        }
-                    }))
+                    Some(Box::new(move || compact::settle_opened(&roots, &kept, arrived.as_deref())))
                 }
                 Source::Demo => None,
             };

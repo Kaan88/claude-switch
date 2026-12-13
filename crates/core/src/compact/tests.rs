@@ -866,3 +866,19 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
         assert!(file.is_file());
     }
 }
+
+#[test]
+fn settling_an_opened_handover_clears_it_and_its_arrival_copy_together() {
+    let t = TempDir::new("compact-settle");
+    let roots = t.roots();
+    let arrival = save_unopened(&roots, "session", "arrived").unwrap();
+    let edited = save_unopened(&roots, "session", "edited").unwrap();
+    // A refused open settles nothing: both stay offered, the edited one included.
+    release_owner(&roots);
+    assert_eq!(unopened_left(&roots).unwrap().len(), 2);
+    settle_opened(&roots, &edited, Some(&arrival)).unwrap();
+    assert!(!arrival.exists() && edited.exists());
+    release_owner(&roots);
+    assert!(unopened_left(&roots).unwrap().is_empty());
+    assert!(settle_opened(&roots, &t.roots().home.join("nope.md"), None).is_err());
+}

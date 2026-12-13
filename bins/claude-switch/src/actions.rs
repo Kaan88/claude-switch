@@ -1317,34 +1317,12 @@ impl AppState {
         self.show_shell_failures(failures)
     }
 
-    /// Adds `failures` to the shell notice and shows it. The notice never replaces another bar
-    /// (a "Check again" stays): it waits and comes up when that one is closed, and it stays,
-    /// growing, until it is closed itself.
+    /// Adds `failures` to the shell notice, which has its own bar (and close) apart from `info`
+    /// and so replaces and is replaced by nothing; it grows until the user closes it.
     pub(crate) fn show_shell_failures(&mut self, failures: Vec<crate::shell_open::Failure>) -> bool {
+        let any = !failures.is_empty();
         self.shell_notice.failures.extend(failures);
-        self.show_shell_notice()
-    }
-
-    /// Puts the shell notice up when the bar is free or already its own. True when it changed.
-    pub(crate) fn show_shell_notice(&mut self) -> bool {
-        let Some(bar) = self.shell_notice.bar() else { return false };
-        let ours = self.shell_notice.owns(self.info.as_ref());
-        if self.info.is_some() && !ours {
-            return false;
-        }
-        if ours && self.info.as_ref().is_some_and(|b| b.title() == bar.title() && b.message() == bar.message()) {
-            return false;
-        }
-        self.shell_notice.shown = Some(bar.title().to_owned());
-        self.info = Some(bar);
-        true
-    }
-
-    /// The bar was closed: if it was the shell's, its failures are gone; else theirs may come up.
-    pub(crate) fn shell_notice_closed(&mut self) {
-        if self.shell_notice.owns(self.info.as_ref()) {
-            self.shell_notice = Default::default();
-        }
+        any
     }
 
     /// Opens a session's or tab's working folder in Explorer, or says why not.
@@ -1418,12 +1396,10 @@ mod tests;
 #[derive(Default)]
 pub struct ShellNotice {
     pub(crate) failures: Vec<crate::shell_open::Failure>,
-    /// The title of the bar this notice put up, to know it again.
-    shown: Option<String>,
 }
 
 impl ShellNotice {
-    fn bar(&self) -> Option<mdshared_ui::infobar::InfoBar> {
+    pub(crate) fn bar(&self) -> Option<mdshared_ui::infobar::InfoBar> {
         use mdshared_ui::infobar::{InfoBar, Severity};
         match self.failures.as_slice() {
             [] => None,
@@ -1433,9 +1409,5 @@ impl ShellNotice {
                 Some(InfoBar::new(Severity::Error, "Could not open several things", lines.join("\n")).closable(true))
             }
         }
-    }
-
-    fn owns(&self, bar: Option<&mdshared_ui::infobar::InfoBar>) -> bool {
-        matches!((bar, &self.shown), (Some(b), Some(t)) if b.title() == t)
     }
 }

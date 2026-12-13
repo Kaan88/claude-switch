@@ -82,6 +82,23 @@ pub fn keep(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Res
     compact::save(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))
 }
 
+/// [`keep`] for a handover about to be opened by a call that can fail later (the shell's): the
+/// exact text is saved marked as not yet opened, so a failure leaves it offered at the next
+/// start. The caller marks it opened on success.
+pub fn keep_unopened(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Result<PathBuf, String> {
+    let same = previous.filter(|path| {
+        compact::list(roots, id).is_ok_and(|files| files.iter().any(|f| f == *path))
+            && std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes())
+    });
+    match same {
+        Some(path) => {
+            compact::mark_unopened(roots, path).map_err(|e| format!("Could not keep the handover: {e}"))?;
+            Ok(path.to_owned())
+        }
+        None => compact::save_unopened(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}")),
+    }
+}
+
 /// A new handover process's own arguments: its session ID and its first message; when that
 /// message asks Claude to read the saved file, permission to read exactly that file, which lies
 /// outside the project folder (Claude Code 2.1.332 asks first otherwise, in manual mode).
@@ -622,6 +639,25 @@ mod tests {
 
     mod fixture {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/opencode/tests/support/mod.rs"));
+    }
+
+    #[test]
+    fn an_edited_handover_is_saved_unopened_and_a_refused_open_leaves_it_offered() {
+        let scratch = crate::testing::Scratch::new("cs-handover-edited-refused");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let arrival = compact::save_unopened(&roots, "session", "arrived").unwrap();
+        // The same text keeps the arrival copy; an edit is saved as its own unopened revision.
+        assert_eq!(keep_unopened(&roots, "session", "arrived", Some(&arrival)).unwrap(), arrival);
+        let edited = keep_unopened(&roots, "session", "edited", Some(&arrival)).unwrap();
+        assert_ne!(edited, arrival);
+        // The shell refused: nothing was settled. After a restart the edited copy is offered.
+        compact::release_owner(&roots);
+        let offered: Vec<_> = compact::unopened_left(&roots).unwrap().into_iter().map(|(_, f)| f).collect();
+        assert!(offered.contains(&edited), "{offered:?}");
+        // An accepted open settles the edited copy and the arrival copy together.
+        compact::settle_opened(&roots, &edited, Some(&arrival)).unwrap();
+        assert!(compact::unopened_left(&roots).unwrap().is_empty());
+        assert!(!arrival.exists());
     }
 
     #[test]

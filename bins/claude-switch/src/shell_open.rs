@@ -30,8 +30,9 @@ pub enum Outcome {
 pub struct Opts {
     /// Said after the shell's own words when the call fails.
     pub hint: Option<String>,
-    /// Run on the worker thread after the call succeeded (and never after a failure).
-    pub on_ok: Option<Box<dyn FnOnce() + Send>>,
+    /// Run on the worker thread after the call succeeded (and never after a failure). Its own
+    /// failure is shown like the call's, under "Could not finish opening".
+    pub on_ok: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
 /// A shell call that failed, to be shown to the user.
@@ -85,8 +86,14 @@ impl Queue {
                 lock(&queue.in_flight).retain(|t| t != &target);
                 match result {
                     Ok(()) => {
-                        if let Some(done) = on_ok {
-                            done();
+                        if let Some(done) = on_ok
+                            && let Err(e) = done()
+                        {
+                            let detail = match &hint {
+                                Some(h) => format!("{e}. {h}"),
+                                None => e.to_string(),
+                            };
+                            lock(&queue.failed).push(Failure { title: "Could not finish opening", detail });
                         }
                     }
                     Err(e) => {
@@ -268,12 +275,24 @@ mod tests {
         let q = Arc::new(Queue::default());
         let flag = ran.clone();
         let ok = |_: &'static str, _: &OsString| Ok(());
-        let opts = Opts { hint: None, on_ok: Some(Box::new(move || flag.store(true, Ordering::SeqCst))) };
+        let opts = Opts {
+            hint: None,
+            on_ok: Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
         q.submit(ok, "t", "open", "ok".into(), opts).unwrap();
         assert!(wait_for(|| ran.load(Ordering::SeqCst)), "ran after the success");
         let flag = ran.clone();
         ran.store(false, Ordering::SeqCst);
-        let opts = Opts { hint: None, on_ok: Some(Box::new(move || flag.store(true, Ordering::SeqCst))) };
+        let opts = Opts {
+            hint: None,
+            on_ok: Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
         q.submit(refused, "t", "open", "no".into(), opts).unwrap();
         assert!(wait_for(|| !q.take_failures().is_empty()));
         assert!(!ran.load(Ordering::SeqCst), "never after a refusal");

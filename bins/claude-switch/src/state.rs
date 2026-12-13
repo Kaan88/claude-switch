@@ -120,6 +120,8 @@ pub enum Target {
     Handovers,
     Info(u32),
     InfoClose,
+    /// The close of the shell failures' own bar.
+    ShellClose,
     /// A button of a background handover in the Sessions strip or the details pane, by its id.
     HandoverJob(u64, crate::handover_jobs::Act),
     /// A control of the open dialog, by the dialog's own number.

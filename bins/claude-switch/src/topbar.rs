@@ -248,20 +248,26 @@ pub fn draw_below_title_with(
         )
         .closable(false)
     });
-    for bar in [recovery.as_ref(), pending.as_ref().or(st.info.as_ref())].into_iter().flatten() {
+    let shell = st.shell_notice.bar();
+    let bars = [
+        (recovery.as_ref(), Target::InfoClose),
+        (pending.as_ref().or(st.info.as_ref()), Target::InfoClose),
+        (shell.as_ref(), Target::ShellClose),
+    ];
+    for (bar, close) in bars.into_iter().filter_map(|(bar, close)| bar.map(|bar| (bar, close))) {
         let r = Rect::new(8.0, top + 8.0, w - 16.0, bar.height(p, w - 16.0));
         if let Some(s) = terminal {
             p.fill(Rect::new(0.0, top, w, r.bottom() + 8.0 - top), s.background);
         }
         let hover = match st.hover {
-            Some(Target::InfoClose) => Some(Hit::Close),
+            Some(hit) if hit == close => Some(Hit::Close),
             Some(Target::Info(id)) => Some(Hit::Action(id)),
             _ => None,
         };
         draw_infobar(p, &pal, r, bar, hover);
         let parts = bar.parts(p, r);
         if let Some(c) = parts.close {
-            st.hits.push((c, Target::InfoClose));
+            st.hits.push((c, close));
         }
         for (id, rr) in parts.actions {
             st.hits.push((rr, Target::Info(id)));

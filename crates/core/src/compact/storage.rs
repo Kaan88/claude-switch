@@ -439,6 +439,42 @@ pub fn mark_opened(roots: &Roots, path: &Path) {
     }
 }
 
+/// The handover at `path` was opened: no longer offered, and the earlier copy saved on arrival
+/// (`arrival`, when it is another file) is deleted, both under one retention lock. Waits out a
+/// busy lock for a while; any failure is returned so the caller can say the recovery entry may
+/// be stale.
+pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::Result<()> {
+    if kept_id(roots, path).is_none() {
+        return Err(io::Error::other("Not a kept handover"));
+    }
+    let dir = directory(roots, false)?;
+    let mut tries = 0;
+    let _lock = loop {
+        match crate::util::lock_beside(&dir.join("retention")) {
+            Ok(lock) => break lock,
+            Err(e) if tries >= 100 => return Err(io::Error::other(e)),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    };
+    check_mark_owner(&dir, path)?;
+    let gone = |r: io::Result<()>| match r {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    gone(fs::remove_file(path.with_extension(UNOPENED)))?;
+    if let Some(arrival) = arrival.filter(|a| *a != path && kept_id(roots, a).is_some()) {
+        check_mark_owner(&dir, arrival)?;
+        if arrival.with_extension(UNOPENED).try_exists()? {
+            gone(fs::remove_file(arrival))?;
+            gone(fs::remove_file(arrival.with_extension(UNOPENED)))?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes a handover saved by [`save_unopened`] and never opened (its review was discarded).
 /// Only a file of this app's handover folder that is still marked unopened is deleted.
 pub fn discard_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
