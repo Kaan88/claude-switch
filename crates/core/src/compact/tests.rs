@@ -868,23 +868,42 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
 }
 
 #[test]
-fn settling_an_opened_handover_clears_it_and_its_arrival_copy_together() {
+fn settling_an_opened_handover_retires_exactly_the_chain_it_supersedes() {
     let t = TempDir::new("compact-settle");
     let roots = t.roots();
+    let marked = |f: &std::path::Path| f.with_extension("unopened").exists();
+    // An unrelated older review of the same session, then arrival, edit one, edit two.
+    let unrelated = save_unopened(&roots, "session", "other review").unwrap();
     let arrival = save_unopened(&roots, "session", "arrived").unwrap();
-    let edited = save_unopened(&roots, "session", "edited").unwrap();
-    // A refused open settles nothing: both stay offered, the edited one included.
+    let one = save_unopened_replacing(&roots, "session", "edit one", &arrival).unwrap();
+    let two = save_unopened_replacing(&roots, "session", "edit two", &one).unwrap();
     release_owner(&roots);
-    assert_eq!(unopened_left(&roots).unwrap().len(), 2);
-    settle_opened(&roots, &edited, Some(&arrival)).unwrap();
-    assert!(!arrival.exists() && edited.exists());
-    // Retiring a mark keeps the file and is fine twice.
-    let third = save_unopened(&roots, "session", "third").unwrap();
-    retire_unopened(&roots, &edited).unwrap();
-    retire_unopened(&roots, &edited).unwrap();
-    assert!(edited.exists() && !edited.with_extension("unopened").exists() && third.exists());
-    settle_opened(&roots, &third, None).unwrap();
+    assert_eq!(unopened_left(&roots).unwrap().len(), 4);
+    settle_opened(&roots, &two).unwrap();
+    assert!(!marked(&two) && !marked(&one) && !marked(&arrival), "the whole chain is retired");
+    assert!(marked(&unrelated), "an unrelated review keeps its mark");
+    assert!(arrival.exists() && one.exists(), "files stay");
     release_owner(&roots);
-    assert!(unopened_left(&roots).unwrap().is_empty());
-    assert!(settle_opened(&roots, &t.roots().home.join("nope.md"), None).is_err());
+    assert_eq!(unopened_left(&roots).unwrap(), [("session".into(), unrelated.clone())]);
+
+    // A missing link stops the walk without an error: what lies beyond it keeps its mark.
+    let a = save_unopened(&roots, "chain", "a").unwrap();
+    let b = save_unopened_replacing(&roots, "chain", "b", &a).unwrap();
+    let c = save_unopened_replacing(&roots, "chain", "c", &b).unwrap();
+    fs::remove_file(b.with_extension("unopened")).unwrap();
+    settle_opened(&roots, &c).unwrap();
+    assert!(!marked(&c) && marked(&a));
+
+    // An unreadable mark in the chain is an error and the submitted mark stays.
+    let x = save_unopened(&roots, "bad", "x").unwrap();
+    let y = save_unopened_replacing(&roots, "bad", "y", &x).unwrap();
+    fs::write(y.with_extension("unopened"), [0xff, 0xfe]).unwrap();
+    assert!(settle_opened(&roots, &y).is_err());
+    assert!(marked(&y) && marked(&x));
+
+    // Retiring a mark keeps the file and is fine twice; a non-handover is refused.
+    retire_unopened(&roots, &unrelated).unwrap();
+    retire_unopened(&roots, &unrelated).unwrap();
+    assert!(unrelated.exists() && !marked(&unrelated));
+    assert!(settle_opened(&roots, &t.roots().home.join("nope.md")).is_err());
 }

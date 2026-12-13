@@ -97,8 +97,11 @@ pub fn keep_unopened(roots: &Roots, id: &str, text: &str, previous: Option<&Path
             Ok(path.to_owned())
         }
         None => {
-            let saved =
-                compact::save_unopened(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+            let saved = match previous {
+                Some(older) => compact::save_unopened_replacing(roots, id, text, older),
+                None => compact::save_unopened(roots, id, text),
+            }
+            .map_err(|e| format!("Could not keep the handover: {e}"))?;
             // The edit is on disk with its mark: the earlier revision of this review keeps its
             // file but no longer its mark, so only the newest is ever recovered.
             if let Some(older) = previous {
@@ -670,7 +673,7 @@ mod tests {
         // A crash (or a busy lock) left the older mark too: both are marked again.
         std::fs::write(arrival.with_extension("unopened"), "").unwrap();
         // Restart, a successful retry of the recovered edit, a second restart: nothing offered.
-        compact::settle_opened(&roots, &edited, None).unwrap();
+        compact::settle_opened(&roots, &edited).unwrap();
         compact::release_owner(&roots);
         assert!(compact::unopened_left(&roots).unwrap().is_empty());
     }

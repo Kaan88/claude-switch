@@ -214,8 +214,11 @@ impl AppState {
             Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::SearchField(field) => self.pick_field(field),
             Target::ShellCopy => {
-                mdshared_ui::platform::set_clipboard_text(&self.shell_notice.full_text());
-                self.toast("Copied".into(), std::time::Instant::now());
+                if mdshared_ui::platform::set_clipboard_text(&self.shell_notice.full_text()) {
+                    self.toast("Copied".into(), std::time::Instant::now());
+                } else {
+                    self.error("Could not copy", "The clipboard did not take the text.".into());
+                }
             }
             Target::ShellClose => self.shell_notice = Default::default(),
             Target::InfoClose => {

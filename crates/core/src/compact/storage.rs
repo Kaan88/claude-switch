@@ -264,10 +264,10 @@ pub fn list(roots: &Roots, id: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 pub fn save(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
-    save_revision(roots, id, text, false)
+    save_revision(roots, id, text, None, false)
 }
 
-fn save_revision(roots: &Roots, id: &str, text: &str, unopened: bool) -> io::Result<PathBuf> {
+fn save_revision(roots: &Roots, id: &str, text: &str, replaces: Option<&Path>, unopened: bool) -> io::Result<PathBuf> {
     if !valid_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid session id"));
     }
@@ -284,7 +284,7 @@ fn save_revision(roots: &Roots, id: &str, text: &str, unopened: bool) -> io::Res
         // Publish the mark first. A crash can leave a mark without a file, never a
         // completed handover invisible to recovery. The orphan sweep shares this lock.
         if unopened {
-            write_mark(&path)?;
+            write_mark(&path, replaces)?;
         }
         crate::util::write_new_private(&path, text.as_bytes()).map_err(io::Error::other)?;
         crate::util::settle(&path);
@@ -374,33 +374,59 @@ pub fn release_owner(roots: &Roots) {
 
 /// Writes the mark beside the kept handover at `path`, naming this window. The mark counts even
 /// when the name could not be written (it then belongs to no window).
-fn write_mark(path: &Path) -> io::Result<()> {
+/// With `replaces`, the mark also says which kept file this revision supersedes (a second line,
+/// `supersedes: <file name>`), so settling this revision retires exactly that chain of marks.
+fn write_mark(path: &Path, replaces: Option<&Path>) -> io::Result<()> {
     let name = path.parent().and_then(owner).ok_or_else(|| io::Error::other("Could not claim the handover lock"))?;
-    crate::util::write_recovery_file(&path.with_extension(UNOPENED), name.as_bytes()).map_err(io::Error::other)
+    let mut text = name;
+    if let Some(file) = replaces.and_then(Path::file_name).and_then(|f| f.to_str()) {
+        text.push_str(&format!("\n{SUPERSEDES}{file}"));
+    }
+    crate::util::write_recovery_file(&path.with_extension(UNOPENED), text.as_bytes()).map_err(io::Error::other)
 }
 
-/// None for an absent or legacy mark. A sharing violation is not evidence that
-/// the owner has gone away.
-fn marked_owner(file: &Path) -> io::Result<Option<String>> {
-    match crate::read_bounded(&file.with_extension(UNOPENED), 128) {
+const SUPERSEDES: &str = "supersedes: ";
+
+/// The file name `file`'s mark says it supersedes. An absent mark or none named is `None`; a mark
+/// that cannot be read is an error, never taken for "none".
+fn marked_supersedes(file: &Path) -> io::Result<Option<String>> {
+    match crate::read_bounded(&file.with_extension(UNOPENED), 512) {
         Ok(bytes) => {
-            let name = String::from_utf8(bytes).map_err(io::Error::other)?;
-            Ok(owner_name(name.trim()).then(|| name.trim().to_owned()))
+            let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+            Ok(text.lines().find_map(|l| l.strip_prefix(SUPERSEDES)).map(|n| n.trim().to_owned()))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn check_mark_owner(dir: &Path, file: &Path) -> io::Result<()> {
-    if let Some(name) = marked_owner(file)?
-        && crate::util::lock_held(&dir.join(&name))
+/// None for an absent or legacy mark. A sharing violation is not evidence that
+/// the owner has gone away.
+fn marked_owner(file: &Path) -> io::Result<Option<String>> {
+    match crate::read_bounded(&file.with_extension(UNOPENED), 512) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+            let name = text.lines().next().unwrap_or("").trim();
+            Ok(owner_name(name).then(|| name.to_owned()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether another live window delivers `file`. An unreadable mark is an error, not an answer.
+fn held_by_other(dir: &Path, file: &Path) -> io::Result<bool> {
+    let Some(name) = marked_owner(file)? else { return Ok(false) };
+    Ok(crate::util::lock_held(&dir.join(&name))
         && !OWNERS
             .lock()
             .map_err(|_| io::Error::other("Could not check the handover owner"))?
             .iter()
-            .any(|(held, mine, _)| held == dir && mine == &name)
-    {
+            .any(|(held, mine, _)| held == dir && mine == &name))
+}
+
+fn check_mark_owner(dir: &Path, file: &Path) -> io::Result<()> {
+    if held_by_other(dir, file)? {
         return Err(io::Error::other("Another window is delivering this handover"));
     }
     Ok(())
@@ -409,7 +435,13 @@ fn check_mark_owner(dir: &Path, file: &Path) -> io::Result<()> {
 /// Saves a handover the moment it is written, marked as not yet opened, so a crash before it is
 /// opened or kept loses nothing: [`unopened`] finds it again. Returns its file.
 pub fn save_unopened(roots: &Roots, id: &str, text: &str) -> io::Result<PathBuf> {
-    save_revision(roots, id, text, true)
+    save_revision(roots, id, text, None, true)
+}
+
+/// [`save_unopened`] for an edit of the handover at `replaces`: its mark says so, so that
+/// settling this revision retires the mark of what it replaced, also after a crash.
+pub fn save_unopened_replacing(roots: &Roots, id: &str, text: &str, replaces: &Path) -> io::Result<PathBuf> {
+    save_revision(roots, id, text, Some(replaces), true)
 }
 
 /// Marks the kept handover at `path` as not yet opened again: an in-place handover took it and
@@ -425,18 +457,14 @@ pub fn mark_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
         return Err(io::Error::other("The saved handover is not a regular file"));
     }
     check_mark_owner(&dir, path)?;
-    write_mark(path)
+    write_mark(path, None)
 }
 
 /// The handover at `path` was opened or kept: it is no longer offered at the next start.
+/// It never waits and does nothing when it cannot (for the window thread); the marks of what it
+/// superseded go with it ([`settle_opened`]).
 pub fn mark_opened(roots: &Roots, path: &Path) {
-    if kept_id(roots, path).is_some()
-        && let Some(dir) = path.parent()
-        && let Ok(_lock) = crate::util::lock_beside(&dir.join("retention"))
-        && check_mark_owner(dir, path).is_ok()
-    {
-        let _ = fs::remove_file(path.with_extension(UNOPENED));
-    }
+    let _ = settle(roots, path, false);
 }
 
 /// The kept handover at `path` stays on disk but is no longer offered at the next start (an
@@ -456,18 +484,27 @@ pub fn retire_unopened(roots: &Roots, path: &Path) -> io::Result<()> {
     }
 }
 
-/// The handover at `path` was opened: no longer offered, the earlier copy saved on arrival
-/// (`arrival`, when it is another file) is deleted, and the marks of every older unopened
-/// revision of the session are retired, so a leftover mark never outlives a successful open. All
-/// under one retention lock, waiting out a busy one for a while (worker thread only); any failure
-/// is returned so the caller can say the recovery entry may be stale.
-pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::Result<()> {
-    let Some(session) = kept_id(roots, path) else { return Err(io::Error::other("Not a kept handover")) };
+/// The handover at `path` was opened: no longer offered, and the marks of exactly the files its
+/// own mark says it supersedes (and theirs in turn, `save_unopened_replacing`) are retired, so a
+/// leftover mark never outlives a successful open and an unrelated review's mark is never
+/// touched. All under one retention lock, waiting out a busy one for a while (worker thread
+/// only). The chain is read before anything is changed; a mark that cannot be read stops with the
+/// error and the submitted mark kept. A missing link ends the walk quietly, and a file another
+/// live window delivers is left alone.
+pub fn settle_opened(roots: &Roots, path: &Path) -> io::Result<()> {
+    settle(roots, path, true)
+}
+
+fn settle(roots: &Roots, path: &Path, wait: bool) -> io::Result<()> {
+    if kept_id(roots, path).is_none() {
+        return Err(io::Error::other("Not a kept handover"));
+    }
     let dir = directory(roots, false)?;
     let mut tries = 0;
     let _lock = loop {
         match crate::util::lock_beside(&dir.join("retention")) {
             Ok(lock) => break lock,
+            Err(_) if !wait => return Ok(()),
             Err(e) if tries >= 100 => return Err(io::Error::other(e)),
             Err(_) => {
                 tries += 1;
@@ -475,32 +512,30 @@ pub fn settle_opened(roots: &Roots, path: &Path, arrival: Option<&Path>) -> io::
             }
         }
     };
-    // Everything is checked before anything is changed. Then the stale entries are retired first
-    // and the submitted revision's mark is cleared last, so a failure in between leaves the
-    // submitted revision (the newest) as the recovery candidate, never a stale copy.
     check_mark_owner(&dir, path)?;
-    let arrival = arrival.filter(|a| *a != path && kept_id(roots, a).is_some());
-    if let Some(arrival) = arrival {
-        check_mark_owner(&dir, arrival)?;
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut current = path.to_owned();
+    while chain.len() < 100 {
+        let Some(name) = marked_supersedes(&current)? else { break };
+        let next = dir.join(&name);
+        let plain = Path::new(&name).file_name().is_some_and(|f| f == name.as_str());
+        if !plain || kept_id(roots, &next).is_none() || chain.contains(&next) || next == path {
+            break;
+        }
+        if !next.with_extension(UNOPENED).try_exists()? || held_by_other(&dir, &next)? {
+            break;
+        }
+        chain.push(next.clone());
+        current = next;
     }
     let gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     };
-    if let Some(arrival) = arrival
-        && arrival.with_extension(UNOPENED).try_exists()?
-    {
-        gone(fs::remove_file(arrival.with_extension(UNOPENED)))?;
-        gone(fs::remove_file(arrival))?;
-    }
-    // Older revisions (their names sort by time) that another window is not delivering.
-    for older in list(roots, &session)? {
-        if older.file_name() < path.file_name()
-            && older.with_extension(UNOPENED).try_exists()?
-            && check_mark_owner(&dir, &older).is_ok()
-        {
-            gone(fs::remove_file(older.with_extension(UNOPENED)))?;
-        }
+    // Oldest first, the submitted mark last: a failure in between leaves the newest as the
+    // recovery candidate, never a stale copy.
+    for older in chain.iter().rev() {
+        gone(fs::remove_file(older.with_extension(UNOPENED)))?;
     }
     gone(fs::remove_file(path.with_extension(UNOPENED)))
 }

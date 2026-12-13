@@ -932,9 +932,9 @@ impl Compact {
         if chatgpt {
             let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
                 Source::Real(roots) => {
-                    let (roots, kept, arrived) = (roots.clone(), saved.clone(), self.arrived.clone());
+                    let (roots, kept) = (roots.clone(), saved.clone());
                     Some(Box::new(move || {
-                        compact::settle_opened(&roots, &kept, arrived.as_deref()).map_err(|e| {
+                        compact::settle_opened(&roots, &kept).map_err(|e| {
                             std::io::Error::other(format!(
                                 "ChatGPT was opened, but the handover could not be tidied up ({e}). Do not open it again; the saved handover is {}",
                                 kept.display()
