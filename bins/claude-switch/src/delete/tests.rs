@@ -866,14 +866,20 @@ fn a_new_tab_handovers_original_waits_until_no_tab_runs_it() {
 }
 
 #[test]
-fn recycling_an_intermediate_handover_keeps_its_parent_mark_until_calls_carry_forward() {
+fn recycling_an_intermediate_handover_keeps_only_its_parent_link_and_drops_childless_or_keeps_when_locked() {
     use claude_switch_core::bridge::{WorkerCall, calls::Calls};
 
-    // Chain: OTHER (A) -> ID (B, recycled) -> NEW (C).
-    let mut r = real("carry-forward-locked");
+    // 1. Chain: OTHER (A) -> ID (B, recycled) -> NEW (C, written by another window).
+    let mut r = real("recycle-with-child");
+    r.st.marks.rename(ID, &r.transcript, "Middle");
+    r.st.marks.set_topic(ID, &r.transcript, "Work");
     assert!(r.st.marks.set_parent(ID, OTHER));
-    assert!(r.st.marks.set_parent(NEW, ID));
     r.st.marks.save(&r.roots).unwrap();
+
+    // Another window records child C -> B after this window loaded marks.json.
+    let mut other_window = Marks::load(&r.roots).unwrap();
+    assert!(other_window.set_parent(NEW, ID));
+    other_window.save(&r.roots).unwrap();
 
     let call = Arc::new(WorkerCall {
         label: Some("review".into()),
@@ -886,35 +892,43 @@ fn recycling_an_intermediate_handover_keeps_its_parent_mark_until_calls_carry_fo
     assert!(calls.remember(OTHER, "job_ab_1-review", &call, 10));
     calls.save(&calls_path).unwrap();
 
-    // Another window holds worker-calls.json's lock while B is recycled.
-    let lock = claude_switch_core::lock_app_file(&calls_path).unwrap();
-    let result = r.st.delete_session(ID);
-    assert!(matches!(result, Deleted::Partly(_)));
+    assert_eq!(r.st.delete_session(ID), Deleted::Done);
     r.deleted();
-    assert_eq!(r.st.pending_carry_forward, vec![ID.to_owned()]);
-
-    // B's parent link stays durable in marks.json while the copy is not yet on disk, so even a
-    // restart right now still reaches A's call from C.
     let disk_marks = Marks::load(&r.roots).unwrap();
-    assert_eq!(disk_marks.parent(ID), Some(OTHER));
+    assert_eq!(disk_marks.parent(ID), Some(OTHER), "B's bare parent link stays for C");
+    assert_eq!(disk_marks.name(ID), None, "B's name is gone");
+    assert_eq!(disk_marks.topic(ID), None, "B's topic is gone");
+    assert!(!disk_marks.pinned(ID));
     assert_eq!(
         Calls::load(&calls_path)
             .get_for(&claude_switch_core::bridge::calls::lineage(Some(NEW), &disk_marks), "job_ab_1-review"),
         Some(call.clone()),
-        "C is not stranded while B's parent mark is kept"
+        "C still finds A's call through B's kept parent link"
     );
 
-    // Once the lock is free, the retry copies A's call to C durably and forgets B's mark.
+    // 2. Recycling B with no child forgets B completely.
+    let mut r2 = real("recycle-no-child");
+    r2.st.marks.rename(ID, &r2.transcript, "Leaf");
+    assert!(r2.st.marks.set_parent(ID, OTHER));
+    r2.st.marks.save(&r2.roots).unwrap();
+    assert_eq!(r2.st.delete_session(ID), Deleted::Done);
+    r2.deleted();
+    let disk_marks = Marks::load(&r2.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), None, "childless B is fully forgotten");
+    assert_eq!(disk_marks.name(ID), None);
+
+    // 3. Busy marks lock: B's link stays intact on disk and in memory, with no retry queue.
+    let mut r3 = real("recycle-marks-locked");
+    r3.st.marks.rename(ID, &r3.transcript, "Locked");
+    assert!(r3.st.marks.set_parent(ID, OTHER));
+    assert!(r3.st.marks.set_parent(NEW, ID));
+    r3.st.marks.save(&r3.roots).unwrap();
+    let marks_path = r3.roots.config_file().with_file_name("marks.json");
+    let lock = claude_switch_core::lock_app_file(&marks_path).unwrap();
+    assert!(matches!(r3.st.delete_session(ID), Deleted::Partly(_)));
+    r3.deleted();
+    assert_eq!(r3.st.marks.parent(ID), Some(OTHER));
     drop(lock);
-    r.st.retry_worker_call_carry_forward();
-    r.st.drain_marks();
-    assert!(r.st.pending_carry_forward.is_empty());
-    let disk_marks = Marks::load(&r.roots).unwrap();
-    assert_eq!(disk_marks.parent(ID), None, "B's mark is forgotten once the copy is durable");
-    let disk_calls = Calls::load(&calls_path);
-    assert_eq!(disk_calls.get(NEW, "job_ab_1-review"), Some(call.clone()));
-    assert_eq!(
-        disk_calls.get_for(&claude_switch_core::bridge::calls::lineage(Some(NEW), &disk_marks), "job_ab_1-review"),
-        Some(call)
-    );
+    let disk_marks = Marks::load(&r3.roots).unwrap();
+    assert_eq!(disk_marks.parent(ID), Some(OTHER), "busy marks lock leaves B's parent link intact");
 }

@@ -60,7 +60,7 @@ static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Keeps the calls under `roots` from now on. Never called in the demo, which then fills nothing.
 pub(crate) fn init(roots: Roots) {
-    if let Ok(mut store) = STORE.lock() {
+    if let Ok(mut store) = STORE.try_lock() {
         *store = Some(Store::new(roots));
         HAS_PENDING.store(false, Ordering::Release);
     }
@@ -78,42 +78,19 @@ fn is_job(job: &str) -> bool {
 /// rebuild), and gives the others the call kept for their job in `session` or its handover
 /// ancestors. On idle polls (`record == false`), only refreshes displayed details and retries
 /// pending writes so panes with over `KEPT` calls never evict and rewrite on every poll.
-pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) {
+///
+/// Uses `try_lock` so contention skips this tick without blocking; returns `false` only when
+/// skipped due to lock contention.
+pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) -> bool {
     if tasks.is_empty() && !has_pending() {
-        return;
+        return true;
     }
-    let Ok(mut guard) = STORE.lock() else { return };
+    let Ok(mut guard) = STORE.try_lock() else { return false };
     if let Some(store) = guard.as_mut() {
         store.fill(tasks, session, record, &bridge::folder(), claude_switch_core::usage::now_ms());
         HAS_PENDING.store(store.has_pending(), Ordering::Release);
     }
-}
-
-/// Copies any saved calls reachable through `removed` onto its direct handover children while
-/// holding the `worker-calls.json` lock. Returns `true` when the copy is durable on disk (or
-/// there is no handover child / nothing to copy), and `false` when the lock is busy or writing
-/// fails.
-pub(crate) fn carry_forward(roots: &Roots, removed: &str, marks: &Marks) -> bool {
-    if !Calls::has_handover_children(removed, marks) {
-        return true;
-    }
-    let now_ms = claude_switch_core::usage::now_ms();
-    if let Ok(mut guard) = STORE.lock()
-        && let Some(store) = guard.as_mut()
-        && store.roots == *roots
-    {
-        let durable = store.carry_forward(removed, marks, now_ms);
-        HAS_PENDING.store(store.has_pending(), Ordering::Release);
-        return durable;
-    }
-    let path = Calls::path(roots);
-    match Calls::carry_forward_file(&path, &Calls::default(), removed, marks, now_ms) {
-        Ok(_) => true,
-        Err(e) => {
-            eprintln!("claude-switch: worker-calls.json: {e}");
-            false
-        }
-    }
+    true
 }
 
 impl Store {
@@ -135,7 +112,13 @@ impl Store {
     }
 
     fn reload_calls(&mut self, path: &Path, stamp: Option<FileStamp>) {
-        let mut disk = Calls::load(path);
+        let Ok(mut disk) = Calls::try_load(path) else {
+            // Keep the last known in-memory cache rather than treating a read error as empty.
+            if self.calls.is_none() {
+                self.calls = Some(self.pending.clone());
+            }
+            return;
+        };
         if !self.pending.is_empty() {
             let mut combined = self.pending.clone();
             combined.merge(disk);
@@ -146,7 +129,13 @@ impl Store {
     }
 
     fn reload_marks(&mut self, stamp: Option<FileStamp>) {
-        self.marks = Some(Marks::load(&self.roots).unwrap_or_default());
+        let Ok(marks) = Marks::load(&self.roots) else {
+            if self.marks.is_none() {
+                self.marks = Some(Marks::default());
+            }
+            return;
+        };
+        self.marks = Some(marks);
         self.marks_stamp = stamp;
     }
 
@@ -181,22 +170,6 @@ impl Store {
         call
     }
 
-    fn carry_forward(&mut self, removed: &str, marks: &Marks, now_ms: u64) -> bool {
-        let calls_path = Calls::path(&self.roots);
-        match Calls::carry_forward_file(&calls_path, &self.pending, removed, marks, now_ms) {
-            Ok(on_disk) => {
-                self.calls = Some(on_disk);
-                self.pending = Calls::default();
-                self.calls_stamp = file_stamp(&calls_path);
-                true
-            }
-            Err(e) => {
-                eprintln!("claude-switch: worker-calls.json: {e}");
-                false
-            }
-        }
-    }
-
     pub(crate) fn fill(
         &mut self,
         tasks: &mut [McpTask],
@@ -211,11 +184,9 @@ impl Store {
         let calls_path = Calls::path(&self.roots);
         let stamp = file_stamp(&calls_path);
         let mut reloaded_calls = false;
-        let mut external_reload = false;
         if self.calls.is_none() || self.calls_stamp != stamp {
             self.reload_calls(&calls_path, stamp);
             reloaded_calls = true;
-            external_reload = true;
         }
         if record && let Some(session) = session {
             let calls = self.calls.as_mut().expect("loaded above");
@@ -240,7 +211,6 @@ impl Store {
             if self.marks.is_none() || self.marks_stamp != mstamp {
                 self.reload_marks(mstamp);
                 reloaded_marks = true;
-                external_reload = true;
             }
             bridge::calls::lineage(session, self.marks.as_ref().expect("loaded above"))
         } else {
@@ -259,13 +229,11 @@ impl Store {
                         let stamp = file_stamp(&calls_path);
                         self.reload_calls(&calls_path, stamp);
                         reloaded_calls = true;
-                        external_reload = true;
                     }
                     if session.is_some() && !reloaded_marks {
                         let mstamp = file_stamp(&marks_path);
                         self.reload_marks(mstamp);
                         reloaded_marks = true;
-                        external_reload = true;
                         lineage = bridge::calls::lineage(session, self.marks.as_ref().expect("loaded above"));
                     }
                     self.last_miss_reload =
@@ -273,21 +241,8 @@ impl Store {
                     found = self.calls.as_ref().expect("loaded above").get_for(&lineage, &task.job);
                 }
             }
-            if let Some(call) = &found {
-                // Persist inherited details under this descendant when recording or after a fresh
-                // external reload, so recycling an intermediate session does not break a later
-                // handover's lookup without rewriting on unchanged idle polls.
-                if (record || external_reload)
-                    && let Some(session) = session
-                    && self.calls.as_ref().expect("loaded above").get(session, &task.job).is_none()
-                    && self.calls.as_mut().expect("loaded above").remember(session, &task.job, call, now_ms)
-                {
-                    self.pending.remember(session, &task.job, call, now_ms);
-                }
-            }
             task.worker_call = found.or_else(|| self.bridge_call(bridge_dir, &task.job));
         }
-        self.flush_pending(&calls_path);
     }
 }
 
@@ -302,7 +257,6 @@ mod tests {
 
     const S1: &str = "11111111-1111-4111-8111-111111111111";
     const S2: &str = "22222222-2222-4222-8222-222222222222";
-    const S3: &str = "33333333-3333-4333-8333-333333333333";
     const S9: &str = "99999999-9999-4999-8999-999999999999";
 
     struct TestEnv {
@@ -332,12 +286,6 @@ mod tests {
         fn link_handover(&self, child: &str, parent: &str) {
             let mut marks = Marks::load(&self.roots).unwrap();
             assert!(marks.set_parent(child, parent));
-            marks.save(&self.roots).unwrap();
-        }
-
-        fn forget_mark(&self, id: &str) {
-            let mut marks = Marks::load(&self.roots).unwrap();
-            assert!(marks.forget(id));
             marks.save(&self.roots).unwrap();
         }
     }
@@ -502,47 +450,6 @@ mod tests {
             unrelated[0].worker_call, None,
             "an unrelated session does not inherit another session's saved call"
         );
-    }
-
-    #[test]
-    fn inherited_calls_survive_recycling_an_intermediate_handover() {
-        // Path 1: S1 -> S2 -> S3 where S2 displays the job before S2 is recycled.
-        let env = TestEnv::new("chain-shown");
-        env.link_handover(S2, S1);
-        env.link_handover(S3, S2);
-        let call = WorkerCall {
-            label: Some("review".into()),
-            worker: Some("deep".into()),
-            effort: Some("high".into()),
-            directory: None,
-        };
-        let mut run = [task("job_ab_1-review", Some(call.clone()))];
-        env.store().fill(&mut run, Some(S1), true, &env.bridge_dir, 5);
-
-        let mut middle = [task("job_ab_1-review", None)];
-        env.store().fill(&mut middle, Some(S2), true, &env.bridge_dir, 6);
-        assert_eq!(middle[0].worker_call.as_deref(), Some(&call));
-
-        // Recycling S2 removes S2's parentSessionId mark, leaving only S3 -> S2.
-        env.forget_mark(S2);
-        let mut grand = [task("job_ab_1-review", None)];
-        env.store().fill(&mut grand, Some(S3), true, &env.bridge_dir, 7);
-        assert_eq!(grand[0].worker_call.as_deref(), Some(&call), "S3 still gets S1's call via S2's persisted copy");
-
-        // Path 2: S1 -> S2 -> S3 where S2 never viewed the job, and carry_forward runs before S2 is forgotten.
-        let env2 = TestEnv::new("chain-carried");
-        env2.link_handover(S2, S1);
-        env2.link_handover(S3, S2);
-        let mut run2 = [task("job_ab_1-review", Some(call.clone()))];
-        env2.store().fill(&mut run2, Some(S1), true, &env2.bridge_dir, 5);
-
-        let marks = Marks::load(&env2.roots).unwrap();
-        assert!(carry_forward(&env2.roots, S2, &marks));
-        env2.forget_mark(S2);
-
-        let mut grand2 = [task("job_ab_1-review", None)];
-        env2.store().fill(&mut grand2, Some(S3), true, &env2.bridge_dir, 7);
-        assert_eq!(grand2[0].worker_call.as_deref(), Some(&call), "S3 gets the carried-forward call");
     }
 
     #[test]

@@ -4,8 +4,7 @@
 //! left, or only from a later `result` call. The left transcript may be gone by then (the original
 //! of a handover goes to the Recycle Bin), so the call is written down the first time a transcript
 //! shows it, and read back only for that session and the sessions that follow it by handover
-//! (`marks.json`), never for an unrelated session that happens to mention the same job id. A
-//! missing or unreadable file is an empty store: it is only a cache.
+//! (`marks.json`), never for an unrelated session that happens to mention the same job id.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -40,9 +39,8 @@ impl Calls {
         roots.config_file().with_file_name("worker-calls.json")
     }
 
-    pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = crate::read_bounded(path, crate::APP_FILE_LIMIT) else { return Self::default() };
-        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return Self::default() };
+    fn parse(bytes: &[u8]) -> Self {
+        let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Self::default() };
         if v["version"].as_u64() != Some(2) {
             return Self::default();
         }
@@ -70,21 +68,40 @@ impl Calls {
         calls
     }
 
+    /// Reads `path`, returning an empty store only when the file does not exist (`NotFound`).
+    /// Any other read error fails so callers that save after loading never overwrite existing data
+    /// with an empty baseline.
+    pub fn try_load(path: &Path) -> Result<Self, crate::Refusal> {
+        crate::util::regular_target(path)?;
+        let bytes = match crate::read_bounded(path, crate::APP_FILE_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(crate::util::io_refusal("read", path, &e)),
+        };
+        Ok(Self::parse(&bytes))
+    }
+
+    /// Best-effort read for display: a missing, unreadable or unrecognized file reads as empty.
+    pub fn load(path: &Path) -> Self {
+        Self::try_load(path).unwrap_or_default()
+    }
+
     /// Saves `self` to `path` under the cross-process lock (`lock_beside`), merging in any entries
-    /// another window wrote before this save.
+    /// another window wrote before this save. Refuses on a read error so existing entries are
+    /// never wiped.
     pub fn save(&mut self, path: &Path) -> Result<(), crate::Refusal> {
         let _lock = crate::util::lock_beside(path)?;
-        self.merge(Self::load(path));
+        self.merge(Self::try_load(path)?);
         self.write_locked(path)
     }
 
     /// Merges `additions` (what this window just read) onto what is on disk under the cross-process
     /// lock (`lock_beside`), writes the combined store, and returns it. Refused while another
-    /// window holds the lock; nothing is written then.
+    /// window holds the lock or if reading the existing file fails; nothing is written then.
     pub fn save_additions(path: &Path, additions: &Self) -> Result<Self, crate::Refusal> {
         let _lock = crate::util::lock_beside(path)?;
         let mut merged = additions.clone();
-        merged.merge(Self::load(path));
+        merged.merge(Self::try_load(path)?);
         merged.write_locked(path)?;
         Ok(merged)
     }
@@ -122,66 +139,6 @@ impl Calls {
     /// the pane's own session, then each handover parent in turn).
     pub fn get_for(&self, sessions: &[String], job: &str) -> Option<Arc<WorkerCall>> {
         sessions.iter().find_map(|session| self.get(session, job))
-    }
-
-    /// True when `removed` has at least one direct acyclic handover child in `marks`.
-    pub fn has_handover_children(removed: &str, marks: &Marks) -> bool {
-        let Some(removed_lower) = session_id(removed) else { return false };
-        acyclic_parents(marks).values().any(|parent| *parent == removed_lower)
-    }
-
-    /// Acquires the cross-process lock on `path`, loads the current store from disk, merges
-    /// `pending`, computes and applies every call carried forward from `removed` to its direct
-    /// handover children while holding the lock, and writes the file back if anything changed.
-    /// Returns the durable store on disk, or `Err` while another window holds the lock.
-    pub fn carry_forward_file(
-        path: &Path,
-        pending: &Self,
-        removed: &str,
-        marks: &Marks,
-        now_ms: u64,
-    ) -> Result<Self, crate::Refusal> {
-        let _lock = crate::util::lock_beside(path)?;
-        let mut on_disk = pending.clone();
-        on_disk.merge(Self::load(path));
-        let added = on_disk.carry_forward(removed, marks, now_ms);
-        if !added.is_empty() || !pending.is_empty() {
-            on_disk.write_locked(path)?;
-        }
-        Ok(on_disk)
-    }
-
-    /// Copies every call reachable through `removed`'s handover lineage onto each direct handover
-    /// child of `removed` (when the child has no entry of its own for that job), so recycling an
-    /// intermediate session B in A -> B -> C does not strand C without A's calls. Returns the
-    /// entries newly added.
-    pub fn carry_forward(&mut self, removed: &str, marks: &Marks, now_ms: u64) -> Self {
-        let mut added = Self::default();
-        let Some(removed_lower) = session_id(removed) else { return added };
-        let parents = acyclic_parents(marks);
-        let children: Vec<String> =
-            parents.iter().filter(|&(_, parent)| *parent == removed_lower).map(|(child, _)| child.clone()).collect();
-        if children.is_empty() {
-            return added;
-        }
-        let ancestors = lineage_from(&removed_lower, &parents);
-        // Closest ancestor wins if multiple sessions in the chain have an entry for the same job.
-        let mut reachable: BTreeMap<String, Arc<WorkerCall>> = BTreeMap::new();
-        for ancestor in &ancestors {
-            for ((session, job), (_, call)) in &self.calls {
-                if session == ancestor {
-                    reachable.entry(job.clone()).or_insert_with(|| call.clone());
-                }
-            }
-        }
-        for child in &children {
-            for (job, call) in &reachable {
-                if self.get(child, job).is_none() && self.remember(child, job, call, now_ms) {
-                    added.remember(child, job, call, now_ms);
-                }
-            }
-        }
-        added
     }
 
     /// Keeps `call` for `(session, job)`, first seen at `now_ms`. True when that changed what is
@@ -406,57 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn carrying_forward_keeps_calls_for_grandchild_after_middle_session_is_forgotten() {
-        let mut calls = Calls::default();
-        let call_a = call("deep", Some("high"));
-        assert!(calls.remember(S1, "job_ab_1-review", &call_a, 10));
-
-        let mut marks = Marks::default();
-        assert!(marks.set_parent(S2, S1));
-        assert!(marks.set_parent(S3, S2));
-
-        let added = calls.carry_forward(S2, &marks, 20);
-        assert_eq!(added.get(S3, "job_ab_1-review"), Some(call_a.clone()));
-
-        assert!(marks.forget(S2));
-        assert_eq!(lineage(Some(S3), &marks), vec![S3.to_owned(), S2.to_owned()]);
-        assert_eq!(
-            calls.get_for(&lineage(Some(S3), &marks), "job_ab_1-review"),
-            Some(call_a),
-            "C still gets A's call after B's parent mark is gone"
-        );
-    }
-
-    #[test]
-    fn carry_forward_file_computes_copies_under_lock_and_refuses_when_locked() {
-        let t = TempDir::new("worker-calls-carry-lock");
-        let path = t.0.join("worker-calls.json");
-        let call_a = call("deep", Some("high"));
-
-        let mut marks = Marks::default();
-        assert!(marks.set_parent(S2, S1));
-        assert!(marks.set_parent(S3, S2));
-        assert!(Calls::has_handover_children(S2, &marks));
-        assert!(!Calls::has_handover_children(S3, &marks));
-
-        // While another window holds the lock, carry_forward_file refuses and writes nothing.
-        let lock = crate::util::lock_beside(&path).unwrap();
-        assert!(Calls::carry_forward_file(&path, &Calls::default(), S2, &marks, 10).is_err());
-        assert!(!path.exists());
-        drop(lock);
-
-        // Another window saves A's call on disk; carry_forward_file loads it while holding the
-        // lock and writes C's durable copy in one locked step.
-        let mut writer = Calls::default();
-        assert!(writer.remember(S1, "job_ab_1-review", &call_a, 15));
-        writer.save(&path).unwrap();
-
-        let durable = Calls::carry_forward_file(&path, &Calls::default(), S2, &marks, 20).unwrap();
-        assert_eq!(durable.get(S3, "job_ab_1-review"), Some(call_a.clone()));
-        assert_eq!(Calls::load(&path).get(S3, "job_ab_1-review"), Some(call_a));
-    }
-
-    #[test]
     fn saving_refuses_while_another_window_holds_the_lock() {
         let t = TempDir::new("worker-calls-locked");
         let path = t.0.join("worker-calls.json");
@@ -471,6 +377,49 @@ mod tests {
 
         calls.save(&path).unwrap();
         assert_eq!(Calls::load(&path), calls);
+    }
+
+    #[test]
+    fn read_error_fails_load_and_save_instead_of_treating_file_as_empty() {
+        let t = TempDir::new("worker-calls-read-err");
+        // Missing file -> NotFound -> empty store.
+        let missing = t.0.join("missing.json");
+        assert_eq!(Calls::try_load(&missing).unwrap(), Calls::default());
+
+        // Non-regular target (directory) -> read error on all platforms, never treated as empty.
+        let as_dir = t.0.join("as-dir.json");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(Calls::try_load(&as_dir).is_err());
+        let mut fresh = Calls::default();
+        fresh.remember(S2, "job_b_1", &call("flash", None), 20);
+        assert!(fresh.save(&as_dir).is_err());
+        assert!(Calls::save_additions(&as_dir, &fresh).is_err());
+
+        // Oversized file -> read_bounded fails with InvalidData (not NotFound), never wiped on save.
+        let big = t.0.join("oversized.json");
+        std::fs::write(&big, vec![b' '; crate::APP_FILE_LIMIT + 1]).unwrap();
+        assert!(Calls::try_load(&big).is_err());
+        assert!(fresh.save(&big).is_err());
+        assert!(Calls::save_additions(&big, &fresh).is_err());
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), (crate::APP_FILE_LIMIT + 1) as u64);
+
+        // Windows sharing violation on an existing valid file: save must fail and leave it intact.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let existing = t.0.join("worker-calls.json");
+            let mut initial = Calls::default();
+            initial.remember(S1, "job_a_1", &call("deep", Some("high")), 10);
+            initial.save(&existing).unwrap();
+
+            let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&existing).unwrap();
+            assert!(Calls::try_load(&existing).is_err(), "sharing violation must fail try_load");
+            assert!(fresh.save(&existing).is_err(), "save must not wipe existing entries on read error");
+            assert!(Calls::save_additions(&existing, &fresh).is_err());
+            drop(held);
+
+            assert_eq!(Calls::load(&existing), initial, "existing entry stays intact after failed save");
+        }
     }
 
     #[test]
