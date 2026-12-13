@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.23 (2026-12-14)
+
+- **Long pastes become cards in Chat's message box.** A paste that Claude Code would show as `[Pasted text #n +m lines]` (more than 800 characters or more than two line breaks) waits as a card above what you type, with its first line, the number of lines, **Show in text field ›**, × and a click that opens it in the viewer. Claude Code still gets the whole text, as a paste of its own after what you typed.
+- **Sent messages render as Markdown in Chat.** Headings, lists and task boxes, quotes and notes, tables, emphasis, strikethrough, links and code show as they would in an answer. A message whose characters Markdown would swallow (`pkg/__init__.py`, `2*3*4`) stays as typed. Copy still gives what you typed.
+- **Run the tabs on Switch's own checked Claude Code** (Settings › Claude Code › Updates › "Run the tabs on Switch's own copy"). The start-up update then installs the version that passed the compatibility check into Switch's settings folder, and every `claude` Switch starts runs that copy; the system's Claude Code is never installed over. The copy is checked against its signed release before it runs, and a copy that does not match is installed again instead of run. Saved tabs wait while the copy is checked.
+- **Clean up duplicates…** (the session list's archive menu and the palette) finds copies of a session (Open a copy, forks, older account copies) and sessions that were handed over and never continued, and hides the ones you tick. Hidden sessions can be restored or forgotten; nothing is deleted. On Linux and macOS it lists them but does not hide them yet.
+- **Housekeeping…** (main menu, palette, Settings › Sessions) lists what sessions leave behind, with sizes: git worktrees of your session folders (branch, merged or not, unpushed commits), folders that once were worktrees, cargo build folders, handover notes and marks of sessions that are gone. It only lists, and gives the command to clean each one yourself.
+- **New Codex tab…** in the palette opens Codex CLI in a folder you pick, as a tab of its own. In Codex CLI from a handover opens the same kind of tab.
+- **Claude Code 2.1.341 and 2.1.346 work in Chat again.** Their lower-case prompt and rewind footers are read, so permission prompts can be answered from Chat.
+- A worker job started before a handover keeps its worker, name and effort in the new session's Agents panel.
+- Records of Claude Code processes that ended without cleaning up no longer make Open, the archive check or the account checks refuse; Switch removes them.
+- Opening a folder, a chat folder link or the ChatGPT link no longer freezes the window when Explorer does not answer.
+- Restore and Forget in Clean up duplicates no longer leave Switch busy (which blocked quitting and the update restart).
+- On Windows, copying text in Chat while a picture is being sent waits instead of replacing the picture.
+- Saved tabs that fail to reopen stay offered for another try, also those without a draft.
+- On Linux and macOS, filtering the folder picker's recent folders by a path with slashes (`switch/bins`) finds them again.
+- With reopening set to Never, tabs and drafts that an update reopens survive a crash during that reopen, and Dismiss on the recovery bar clears only the tabs it shows.
+- Retrying a failed OpenCode tab no longer attaches it to the conversation another open OpenCode tab of that folder uses.
+
 ## 0.1.22 (2026-12-13)
 
 - **The Workers tab shows Codex jobs again.** Since claude-workers bridge 4.2.0, Codex workers log in the `codex app-server` format, which the Workers tab skipped, so their jobs looked empty. It now reads that format as well as the older `codex exec --json` one: the worker's messages, commands while they run and when they end (with a short output preview), file edits, tool calls, plan steps and errors. A turn that ends without completing shows as failed.
