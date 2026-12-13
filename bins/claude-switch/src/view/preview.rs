@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -240,27 +240,13 @@ fn table_fits(doc: &Document, table: u32) -> bool {
     rows.saturating_mul(columns) <= MAX_TABLE_CELLS
 }
 
-/// A sent message renders as the answers do, every block kind and emphasis included (owner,
-/// 2026-12-13), when nothing typed would be lost: check the parsed structure first (no HTML, no
-/// picture, footnote or math, links only to the web, tables within the renderer's column and size
-/// caps), then check what the renderer would show against the source ([`faithful`]). Returns the
-/// source with single-word `__name__` runs escaped so they render literally ([`protect_dunders`]).
-fn renderable(raw: &str) -> Option<String> {
-    let in_code = code_block_lines(raw);
-    let source = typed_lines_with(raw, &in_code);
-    let protected = protect_dunders(&source, &in_code);
-    let doc = safe_document(&protected);
-    let mut marked = false;
+/// Whether `doc` uses only block and span kinds a sent bubble renders safely and completely
+/// (no HTML, picture, footnote, math, non-web link, or table past the renderer's caps).
+fn validate_structure(doc: &Document) -> bool {
     for (index, block) in doc.blocks.iter().enumerate() {
         match block.kind {
-            BlockKind::Paragraph { .. } => {}
-            BlockKind::Table => {
-                if !table_fits(&doc, index as u32) {
-                    return None;
-                }
-                marked = true;
-            }
-            BlockKind::Plain
+            BlockKind::Paragraph { .. }
+            | BlockKind::Plain
             | BlockKind::Heading { .. }
             | BlockKind::BlockQuote
             | BlockKind::Alert(_)
@@ -269,8 +255,13 @@ fn renderable(raw: &str) -> Option<String> {
             | BlockKind::CodeBlock { .. }
             | BlockKind::ThematicBreak
             | BlockKind::TableRow { .. }
-            | BlockKind::TableCell { .. } => marked = true,
-            _ => return None,
+            | BlockKind::TableCell { .. } => {}
+            BlockKind::Table => {
+                if !table_fits(doc, index as u32) {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
     for span in &doc.spans {
@@ -283,14 +274,57 @@ fn renderable(raw: &str) -> Option<String> {
                     || link.title.len != 0
                     || !web_address(doc.str(link.dest))
                 {
-                    return None;
+                    return false;
                 }
             }
-            _ => return None,
+            _ => return false,
         }
-        marked = true;
     }
-    (marked && faithful(&source, &doc)).then_some(protected)
+    true
+}
+
+/// Whether `doc` carries any Markdown structure beyond plain paragraphs.
+fn has_markdown(doc: &Document) -> bool {
+    !doc.spans.is_empty() || doc.blocks.iter().any(|b| !matches!(b.kind, BlockKind::Paragraph { .. }))
+}
+
+/// Insert `\` before each sorted byte offset in `at` so the parser keeps those delimiters literal.
+fn escape_at_bytes(source: &str, at: &[usize]) -> String {
+    let mut out = String::with_capacity(source.len() + at.len());
+    let mut prev = 0;
+    for &byte in at {
+        out.push_str(&source[prev..byte]);
+        out.push('\\');
+        prev = byte;
+    }
+    out.push_str(&source[prev..]);
+    out
+}
+
+/// A sent message renders as the answers do, every block kind and emphasis included (owner,
+/// 2026-12-13), when nothing typed would be lost: parse the message first, verify its structure
+/// (no HTML, picture, footnote, math, non-web link or oversized table), align the parsed document
+/// against the source ([`align_and_dunders`]) to locate any single-word `__name__` emphasis spans,
+/// and turn only those spans back into literal text while rendering the rest as Markdown.
+fn renderable(raw: &str) -> Option<String> {
+    let in_code = code_block_lines(raw);
+    let source = typed_lines_with(raw, &in_code);
+    let doc = safe_document(&source);
+    if !validate_structure(&doc) {
+        return None;
+    }
+    let escape_bytes = align_and_dunders(&source, &doc)?;
+    if escape_bytes.is_empty() {
+        return has_markdown(&doc).then_some(source);
+    }
+    let escaped = escape_at_bytes(&source, &escape_bytes);
+    let doc = safe_document(&escaped);
+    if !validate_structure(&doc) || !has_markdown(&doc) {
+        return None;
+    }
+    // Re-verify against the unescaped source: every restored `__name__` now matches `source`
+    // character-for-character and no single-word `__name__` emphasis spans remain.
+    faithful(&source, &doc).then_some(escaped)
 }
 
 /// The same web addresses that `build` makes actionable.
@@ -298,41 +332,332 @@ fn web_address(dest: &str) -> bool {
     links::url(dest)
 }
 
-/// Read both texts in order, allowing only fence lines, block marks (a quote's `>`, a list's
-/// bullet or number, a task box, a heading's `#`, a rule, a table's pipes and its delimiter row),
-/// emphasis marks that stand at a word's edge ([`line_marks`]), link and code delimiters, link
-/// destinations and whitespace to disappear. Path and glob characters must survive.
+/// Classification of a character in [`line_marks`]: block-level Markdown syntax (`>`, list bullets,
+/// task boxes, alerts, `#`, rules, underlines, table delimiters/pipes) vs inline emphasis runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    Block,
+    Emphasis,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AlignWork {
+    steps: usize,
+    link_target_steps: usize,
+}
+
+/// Whether `doc` matches `source` without losing typed text (and with no un-restored single-word
+/// `__name__` emphasis spans remaining).
 fn faithful(source: &str, doc: &Document) -> bool {
-    let Some((raw, marks)) = without_fences(source, doc) else { return false };
-    let shown: Vec<char> = doc.text.chars().collect();
-    let (mut i, mut j) = (0, 0);
-    while i < raw.len() || j < shown.len() {
+    align_and_dunders(source, doc).is_some_and(|escape| escape.is_empty())
+}
+
+/// Read `source` (without code fences) and `doc.text` in lockstep, matching every parsed `Strong`
+/// and `Emphasis` span to its exact opening and closing delimiters in `source`. Returns `None` if
+/// any non-mark character would be lost or changed; otherwise returns the sorted byte offsets in
+/// `source` of the `_` delimiters of any single-word `__name__` spans to turn back into literal
+/// text. Code, links and URLs produce no emphasis spans and are untouched by construction.
+fn align_and_dunders(source: &str, doc: &Document) -> Option<Vec<usize>> {
+    align_and_dunders_inner(source, doc).map(|(escape, _)| escape)
+}
+
+#[cfg(test)]
+fn align_and_dunders_work(source: &str, doc: &Document) -> Option<(Vec<usize>, AlignWork)> {
+    align_and_dunders_inner(source, doc)
+}
+
+#[cfg(not(test))]
+fn align_and_dunders_inner(source: &str, doc: &Document) -> Option<(Vec<usize>, ())> {
+    let (mut steps, mut link_steps) = (0usize, 0usize);
+    align_and_dunders_core(source, doc, &mut steps, &mut link_steps).map(|escape| (escape, ()))
+}
+
+#[cfg(test)]
+fn align_and_dunders_inner(source: &str, doc: &Document) -> Option<(Vec<usize>, AlignWork)> {
+    let mut work = AlignWork::default();
+    align_and_dunders_core(source, doc, &mut work.steps, &mut work.link_target_steps).map(|escape| (escape, work))
+}
+
+fn align_and_dunders_core(
+    source: &str,
+    doc: &Document,
+    steps: &mut usize,
+    link_steps: &mut usize,
+) -> Option<Vec<usize>> {
+    let Stripped { raw, bytes: raw_bytes, marks, .. } = without_fences_inner(source, doc)?;
+    let (shown, shown_bytes): (Vec<char>, Vec<usize>) = doc.text.char_indices().map(|(b, c)| (c, b)).unzip();
+    // Propagate whether any span contains a non-emphasis descendant (such as `Code` or `Link` in
+    // `__`code`__` or `__[a](url)__`) in one reverse pass over preorder `doc.spans`.
+    let mut has_non_emph_child = vec![false; doc.spans.len()];
+    for (idx, span) in doc.spans.iter().enumerate().rev() {
+        let non_emph = !matches!(span.kind, SpanKind::Emphasis | SpanKind::Strong) || has_non_emph_child[idx];
+        if non_emph && span.parent != mdview_core::model::NONE {
+            has_non_emph_child[span.parent as usize] = true;
+        }
+    }
+    let emph_spans: Vec<usize> = doc
+        .spans
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.kind, SpanKind::Emphasis | SpanKind::Strong) && s.start < s.end)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    struct OpenEmph {
+        span_idx: usize,
+        end: usize,
+        delim: char,
+        width: usize,
+        open_start: usize,
+        open_ok: bool,
+    }
+    struct MatchedEmph {
+        span_idx: usize,
+        start: usize,
+        end: usize,
+        delim: char,
+        width: usize,
+        open_raw: Range<usize>,
+        close_raw: Range<usize>,
+        marks_ok: bool,
+    }
+
+    let mut open_stack: Vec<OpenEmph> = Vec::new();
+    let mut matched: Vec<MatchedEmph> = Vec::new();
+    let mut nested_escapes: Vec<usize> = Vec::new();
+    let (mut i, mut j, mut next_emph) = (0usize, 0usize, 0usize);
+
+    while i < raw.len() || j < shown.len() || !open_stack.is_empty() {
+        let cur_byte = shown_bytes.get(j).copied().unwrap_or(doc.text.len());
+        // 1. Close open emphasis/strong spans ending at `cur_byte` (LIFO: innermost first).
+        if let Some(top) = open_stack.pop_if(|s| s.end == cur_byte) {
+            // Skip closing marks of inner non-emphasis spans (`Code`, `Link`, `Strike`).
+            while let Some(&c) = raw.get(i) {
+                let next = match c {
+                    _ if c.is_whitespace() => Some(i + 1),
+                    '`' => Some(i + 1),
+                    ']' if raw.get(i + 1) == Some(&'(') => link_target(&raw, i + 1, link_steps),
+                    ']' => Some(i + 1),
+                    _ if marks[i] == Mark::Block || (marks[i] == Mark::Emphasis && c == '~') => Some(i + 1),
+                    _ => None,
+                };
+                match next {
+                    Some(n) => {
+                        i = n;
+                        *steps += 1;
+                    }
+                    None => break,
+                }
+            }
+            if raw.get(i..i + top.width).is_some_and(|s| s.iter().all(|&c| c == top.delim)) {
+                let close_ok = marks[i..i + top.width].iter().all(|&m| m == Mark::Emphasis);
+                let span = doc.spans[top.span_idx];
+                matched.push(MatchedEmph {
+                    span_idx: top.span_idx,
+                    start: span.start as usize,
+                    end: span.end as usize,
+                    delim: top.delim,
+                    width: top.width,
+                    open_raw: top.open_start..top.open_start + top.width,
+                    close_raw: i..i + top.width,
+                    marks_ok: top.open_ok && close_ok,
+                });
+                i += top.width;
+                *steps += 1;
+                continue;
+            }
+            return None;
+        }
+        // 2. Open emphasis/strong spans starting at `cur_byte` (preorder: outermost first).
+        if let Some(&span_idx) = emph_spans.get(next_emph)
+            && doc.spans[span_idx].start as usize == cur_byte
+        {
+            next_emph += 1;
+            // Skip block marks (`>`, `*`, `#`, `***`, `|`) and non-emphasis inline openers (`[`, `` ` ``, `~~`).
+            while let Some(&c) = raw.get(i) {
+                let next = match c {
+                    _ if c.is_whitespace() => Some(i + 1),
+                    '`' | '[' => Some(i + 1),
+                    ']' if raw.get(i + 1) == Some(&'(') => link_target(&raw, i + 1, link_steps),
+                    ']' => Some(i + 1),
+                    _ if marks[i] == Mark::Block || (marks[i] == Mark::Emphasis && c == '~') => Some(i + 1),
+                    _ => None,
+                };
+                match next {
+                    Some(n) => {
+                        i = n;
+                        *steps += 1;
+                    }
+                    None => break,
+                }
+            }
+            let width = if doc.spans[span_idx].kind == SpanKind::Strong { 2 } else { 1 };
+            let &delim = raw.get(i).filter(|&&c| matches!(c, '*' | '_'))?;
+            if !raw.get(i..i + width).is_some_and(|s| s.iter().all(|&c| c == delim)) {
+                return None;
+            }
+            let open_ok = marks[i..i + width].iter().all(|&m| m == Mark::Emphasis);
+            open_stack.push(OpenEmph {
+                span_idx,
+                end: doc.spans[span_idx].end as usize,
+                delim,
+                width,
+                open_start: i,
+                open_ok,
+            });
+            i += width;
+            *steps += 1;
+            continue;
+        }
+        // 3. Nested `Strong` inside an already-open `Strong` is flattened by `mdview-core`
+        // (`parse.rs:1841`), leaving no inner `Span` for `**__init__**` or `__one __init__ two__`.
+        if open_stack.iter().any(|s| s.width == 2)
+            && raw.get(i..i + 2) == Some(&['_', '_'])
+            && shown.get(j) != Some(&'_')
+            && !i.checked_sub(1).is_some_and(|p| raw[p].is_alphanumeric())
+        {
+            let lead = raw[i..].iter().take_while(|&&c| c == '_').count();
+            let word_start = i + lead;
+            let mut k = word_start;
+            while k < raw.len() && (raw[k].is_alphanumeric() || raw[k] == '_') {
+                k += 1;
+            }
+            let trail = raw[word_start..k].iter().rev().take_while(|&&c| c == '_').count();
+            let word_end = k - trail;
+            let inner = &raw[word_start..word_end];
+            if lead >= 2
+                && trail >= 2
+                && !inner.is_empty()
+                && inner.iter().any(|c| c.is_alphanumeric())
+                && shown.get(j..j + inner.len()) == Some(inner)
+            {
+                for r in (i..word_start).chain(word_end..k) {
+                    nested_escapes.push(raw_bytes[r]);
+                }
+                *steps += k - i;
+                i = k;
+                j += inner.len();
+                continue;
+            }
+        }
+        // 4. Normal character matching.
         if i < raw.len() && j < shown.len() && raw[i] == shown[j] {
             (i, j) = (i + 1, j + 1);
+            *steps += 1;
+            continue;
+        }
+        if raw.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+            *steps += 1;
+            continue;
+        }
+        // Advance past synthetic block/cell whitespace in `doc.text` before skipping marks in `raw`
+        // so emphasis openers on the next cell (`| **a** | **b** |`) stay aligned with their span.
+        if shown.get(j).is_some_and(|c| c.is_whitespace()) {
+            j += 1;
+            *steps += 1;
             continue;
         }
         if let Some(&c) = raw.get(i) {
             let skip = match c {
-                _ if c.is_whitespace() => Some(i + 1),
                 '`' | '[' => Some(i + 1),
-                ']' if raw.get(i + 1) == Some(&'(') => link_target(&raw, i + 1),
+                ']' if raw.get(i + 1) == Some(&'(') => link_target(&raw, i + 1, link_steps),
                 ']' => Some(i + 1),
-                _ if marks[i] => Some(i + 1),
+                _ if marks[i] != Mark::None => Some(i + 1),
                 _ => None,
             };
             if let Some(next) = skip {
                 i = next;
+                *steps += 1;
                 continue;
             }
         }
-        // A line end or space the renderer put between blocks.
-        if shown.get(j).is_some_and(|c| c.is_whitespace()) {
-            j += 1;
-            continue;
-        }
-        return false;
+        return None;
     }
-    true
+
+    // Decide which matched spans are single-word `__name__` runs to restore to literal text.
+    let is_single_word = |m: &MatchedEmph| {
+        if has_non_emph_child[m.span_idx] {
+            return false;
+        }
+        let text = &doc.text[m.start..m.end];
+        !text.is_empty()
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && text.chars().any(char::is_alphanumeric)
+    };
+    let mut restore = vec![false; matched.len()];
+    // For each restored single-word `(start, end)` range, track the contiguous `_` delimiter bounds
+    // `(open_lo, open_hi, close_lo, close_hi)` so `___name___` also restores its touching `_` Emph.
+    let mut restored_bounds: HashMap<(usize, usize), (usize, usize, usize, usize)> = HashMap::new();
+    for (idx, m) in matched.iter().enumerate() {
+        if m.delim == '_' && m.width == 2 && is_single_word(m) {
+            restore[idx] = true;
+            restored_bounds
+                .entry((m.start, m.end))
+                .and_modify(|(ol, oh, cl, ch)| {
+                    *ol = (*ol).min(m.open_raw.start);
+                    *oh = (*oh).max(m.open_raw.end);
+                    *cl = (*cl).min(m.close_raw.start);
+                    *ch = (*ch).max(m.close_raw.end);
+                })
+                .or_insert((m.open_raw.start, m.open_raw.end, m.close_raw.start, m.close_raw.end));
+        }
+    }
+    if !restored_bounds.is_empty() {
+        for (idx, m) in matched.iter().enumerate() {
+            if !restore[idx]
+                && m.delim == '_'
+                && is_single_word(m)
+                && let Some(&(ol, oh, cl, ch)) = restored_bounds.get(&(m.start, m.end))
+                && (m.open_raw.end == ol || m.open_raw.start == oh)
+                && (m.close_raw.start == ch || m.close_raw.end == cl)
+            {
+                restore[idx] = true;
+            }
+        }
+    }
+    // Every kept emphasis/strong span must have valid emphasis marks (paths/globs stay plain).
+    for (idx, m) in matched.iter().enumerate() {
+        if !restore[idx] && !m.marks_ok {
+            return None;
+        }
+    }
+    let mut escape_bytes = nested_escapes;
+    for (idx, m) in matched.iter().enumerate() {
+        if restore[idx] {
+            for r in m.open_raw.clone().chain(m.close_raw.clone()) {
+                escape_bytes.push(raw_bytes[r]);
+            }
+        }
+    }
+    escape_bytes.sort_unstable();
+    escape_bytes.dedup();
+    Some(escape_bytes)
+}
+
+/// The end of a link's `(target)` that starts at `open`, when it is a web address.
+fn link_target(raw: &[char], open: usize, steps: &mut usize) -> Option<usize> {
+    let mut depth = 0;
+    for (k, &c) in raw.iter().enumerate().skip(open) {
+        *steps += 1;
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner: String = raw[open + 1..k].iter().collect();
+                    let dest = inner.trim();
+                    let dest = dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest);
+                    return web_address(dest).then_some(k + 1);
+                }
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Strip leading quote (`>`) and list-item (`- `, `1. `) prefixes from a non-code line, reusing
@@ -369,56 +694,63 @@ fn strip_line_prefixes(line: &str) -> (usize, bool, bool) {
 }
 
 /// Which characters of a line outside code may be Markdown's marks rather than text: the quote,
-/// list, task box and heading marks at its start (and a heading's closing `#`s, a note's
-/// `[!NOTE]`); a line that (after container prefixes) is only a rule, a heading's underline or a
-/// table's delimiter row; a table row's pipes; and runs of `*`, `_` and `~` at a word's edge. A
-/// run is not a mark beside a `/` or `\` (`src/**/foo`, `~/x`), between two letters or digits
-/// (`2*3*4`), or as the `__` of a single-word name (`__init__`, `__init_subclass__`, `__bold__`,
-/// kept literal by [`protect_dunders`]).
-fn line_marks(raw_line: &str, line: &[char], table_row: bool) -> Vec<bool> {
-    let mut marks = vec![false; line.len()];
+/// list, task box and heading marks at its start (allowing up to three leading spaces before `#`,
+/// plus a heading's closing `#`s and a note's `[!NOTE]`); a line that (after container prefixes)
+/// is only a rule, a heading's underline or a table's delimiter row; a table row's pipes; and runs
+/// of `*`, `_` and `~` at a word's edge. A run is not a mark beside a `/` or `\` (`src/**/foo`,
+/// `~/x`) or between two letters or digits (`2*3*4`).
+fn line_marks(raw_line: &str, line: &[char], table_row: bool) -> Vec<Mark> {
+    let mut marks = vec![Mark::None; line.len()];
     let (prefix_bytes, quoted, item) = strip_line_prefixes(raw_line);
     let mut at = raw_line[..prefix_bytes].chars().count();
-    marks[..at].fill(true);
+    marks[..at].fill(Mark::Block);
     let body = |c: &char| !c.is_whitespace();
     if line[at..].iter().any(body) && line[at..].iter().all(|c| c.is_whitespace() || "|:-=*_".contains(*c)) {
-        marks[at..].fill(true);
+        marks[at..].fill(Mark::Block);
         return marks;
     }
     let space = |at: usize| line.get(at).is_none_or(|c| c.is_whitespace());
     let rest: String = line[at..].iter().collect();
     let rest = rest.trim_end();
     if item && ["[ ]", "[x]", "[X]"].iter().any(|b| rest.starts_with(b)) && space(at + 3) {
-        marks[at..at + 3].fill(true);
+        marks[at..at + 3].fill(Mark::Block);
         at += 3;
     } else if quoted
         && let Some(kind) = rest.strip_prefix("[!").and_then(|r| r.strip_suffix(']'))
         && !kind.is_empty()
         && kind.chars().all(|c| c.is_ascii_alphabetic())
     {
-        marks[at..].fill(true);
+        marks[at..].fill(Mark::Block);
         return marks;
     }
-    let hashes = line[at..].iter().take_while(|&&c| c == '#').count();
-    if (1..=6).contains(&hashes) && space(at + hashes) {
-        marks[at..at + hashes].fill(true);
-        at += hashes;
-        // A closing sequence: `#`s after a space at the line's end.
-        let mut end = line.len();
-        while end > at && line[end - 1].is_whitespace() {
-            end -= 1;
-        }
-        let mut close = end;
-        while close > at && line[close - 1] == '#' {
-            close -= 1;
-        }
-        if close < end && (close == at || line[close - 1].is_whitespace()) {
-            marks[close..end].fill(true);
+    // CommonMark allows up to three leading spaces before an ATX heading's `#`s.
+    let heading_indent = line[at..].iter().take_while(|&&c| c == ' ').count();
+    if heading_indent <= 3 {
+        let h_start = at + heading_indent;
+        let hashes = line[h_start..].iter().take_while(|&&c| c == '#').count();
+        if (1..=6).contains(&hashes) && space(h_start + hashes) {
+            at = h_start;
+            marks[at..at + hashes].fill(Mark::Block);
+            at += hashes;
+            // A closing sequence: `#`s after a space at the line's end.
+            let mut end = line.len();
+            while end > at && line[end - 1].is_whitespace() {
+                end -= 1;
+            }
+            let mut close = end;
+            while close > at && line[close - 1] == '#' {
+                close -= 1;
+            }
+            if close < end && (close == at || line[close - 1].is_whitespace()) {
+                marks[close..end].fill(Mark::Block);
+            }
         }
     }
     if table_row {
         for (i, c) in line.iter().enumerate().skip(at) {
-            marks[i] |= *c == '|';
+            if *c == '|' {
+                marks[i] = Mark::Block;
+            }
         }
     }
     let emphasis = |c: char| matches!(c, '*' | '_' | '~');
@@ -445,277 +777,10 @@ fn line_marks(raw_line: &str, line: &[char], table_row: bool) -> Vec<bool> {
         let mark =
             !path(before) && !path(after) && !(word(before) && word(after)) && (opens(before) || ends(after, next));
         if mark {
-            // Keep any opening or closing `__` of a single-word name unmarked (preserved literally
-            // by `protect_dunders`), while `*` or `~` wrapping it (`**__init__**`) remains a mark.
-            let mut from = start;
-            let mut to = i;
-            let lead = line[start..i].iter().take_while(|&&c| c == '_').count();
-            let trail = line[start..i].iter().rev().take_while(|&&c| c == '_').count();
-            if word(before) && is_dunder_run(line, at, start, start + lead) {
-                from += lead;
-            }
-            if word(after) && is_dunder_run(line, at, i - trail, i) {
-                to = to.saturating_sub(trail);
-            }
-            if from < to {
-                marks[from..to].fill(true);
-            }
+            marks[start..i].fill(Mark::Emphasis);
         }
     }
     marks
-}
-
-/// Whether `line[from..to]` is an opening or closing run of two or more `_`s around a single word
-/// of letters, digits and underscores (`__init__`, `__init_subclass__`, `__bold__`).
-fn is_dunder_run(line: &[char], at: usize, from: usize, to: usize) -> bool {
-    if to - from < 2 || !line[from..to].iter().all(|&c| c == '_') {
-        return false;
-    }
-    let word_char = |c: char| c.is_alphanumeric() || c == '_';
-    let mut low = from;
-    while low > at && word_char(line[low - 1]) {
-        low -= 1;
-    }
-    let mut high = to;
-    while high < line.len() && word_char(line[high]) {
-        high += 1;
-    }
-    (low == from || high == to)
-        && line[low..high].starts_with(&['_', '_'])
-        && line[low..high].ends_with(&['_', '_'])
-        && line[low..high].iter().any(|c| c.is_alphanumeric())
-}
-
-/// Find the closing run of exactly `ticks` backticks in `s[from..]`, stopping at a blank line or
-/// a code-block line (a paragraph boundary in CommonMark). Returns `(byte_after_close, line_idx)`.
-fn closing_backticks(
-    s: &str,
-    from: usize,
-    ticks: usize,
-    mut line_idx: usize,
-    in_code: &[bool],
-) -> Option<(usize, usize)> {
-    let bytes = s.as_bytes();
-    let mut i = from;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'`' => {
-                let start = i;
-                while i < bytes.len() && bytes[i] == b'`' {
-                    i += 1;
-                }
-                if i - start == ticks {
-                    return Some((i, line_idx));
-                }
-            }
-            b'\n' => {
-                i += 1;
-                line_idx += 1;
-                if in_code.get(line_idx).copied().unwrap_or(false) {
-                    return None;
-                }
-                let mut k = i;
-                while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r') {
-                    k += 1;
-                }
-                if k == bytes.len() || bytes[k] == b'\n' {
-                    return None;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// How far a bare URL (`http(s)://`, `ftp://`, `www.`) extends in `s` before whitespace or
-/// Markdown syntax that ends it (mirroring `mdview-core`'s `autolink::url_extent`).
-fn bare_url_len(s: &str) -> usize {
-    let (mut parens, mut brackets) = (0i32, 0i32);
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        match b {
-            b' ' | b'\t' | b'\n' | b'\r' | b'<' | b'>' | b'|' | b'`' | b'\\' | 0x0b | 0x0c => return i,
-            b'(' => parens += 1,
-            b'[' => brackets += 1,
-            b')' if parens == 0 => return i,
-            b')' => parens -= 1,
-            b']' if brackets == 0 => return i,
-            b']' => brackets -= 1,
-            _ => {}
-        }
-    }
-    s.len()
-}
-
-/// Escape the outer `__` of single-word `__name__` runs (`__init__`, `__init_subclass__`,
-/// `__bold__`) outside code blocks, inline code spans, link destinations, bare URLs and tags so
-/// they render literally without forcing the rest of the message to plain text. `**bold**`, `_a_`
-/// and `__two words__` stay emphasis.
-fn protect_dunders(source: &str, in_code: &[bool]) -> String {
-    if !source.contains("__") {
-        return source.to_owned();
-    }
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len() + 16);
-    let mut pos = 0;
-    let mut line_idx = 0;
-    let mut prev_word_char = false;
-    while pos < bytes.len() {
-        if in_code.get(line_idx).copied().unwrap_or(false) {
-            let end = source[pos..].find('\n').map_or(bytes.len(), |n| pos + n + 1);
-            out.push_str(&source[pos..end]);
-            if end <= bytes.len() && bytes[end - 1] == b'\n' {
-                line_idx += 1;
-            }
-            pos = end;
-            prev_word_char = false;
-            continue;
-        }
-        match bytes[pos] {
-            b'\n' => {
-                out.push('\n');
-                pos += 1;
-                line_idx += 1;
-                prev_word_char = false;
-            }
-            b'\\' => {
-                // Keep existing backslashes (and the character after them) untouched so user
-                // escapes like `\__init__` or Windows paths stay rejected by `faithful`.
-                out.push('\\');
-                pos += 1;
-                if pos < bytes.len() && bytes[pos] != b'\n' {
-                    let ch = source[pos..].chars().next().unwrap();
-                    out.push(ch);
-                    pos += ch.len_utf8();
-                    prev_word_char = ch.is_alphanumeric() || ch == '_';
-                } else {
-                    prev_word_char = false;
-                }
-            }
-            b'`' => {
-                let start = pos;
-                while pos < bytes.len() && bytes[pos] == b'`' {
-                    pos += 1;
-                }
-                let ticks = pos - start;
-                if let Some((end, next_line)) = closing_backticks(source, pos, ticks, line_idx, in_code) {
-                    out.push_str(&source[start..end]);
-                    pos = end;
-                    line_idx = next_line;
-                } else {
-                    out.push_str(&source[start..pos]);
-                }
-                prev_word_char = false;
-            }
-            b']' if bytes.get(pos + 1) == Some(&b'(') => {
-                let mut depth = 0usize;
-                let mut end = None;
-                for (k, &b) in bytes.iter().enumerate().skip(pos + 1) {
-                    match b {
-                        b'(' => depth += 1,
-                        b')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = Some(k + 1);
-                                break;
-                            }
-                        }
-                        b'\n' => break,
-                        _ => {}
-                    }
-                }
-                if let Some(end) = end {
-                    out.push_str(&source[pos..end]);
-                    pos = end;
-                } else {
-                    out.push(']');
-                    pos += 1;
-                }
-                prev_word_char = false;
-            }
-            b'<' if bytes.get(pos + 1).is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?')) => {
-                let rest = &source[pos..];
-                let limit = rest.find('\n').unwrap_or(rest.len());
-                if let Some(close) = rest[..limit].find('>') {
-                    let end = pos + close + 1;
-                    out.push_str(&source[pos..end]);
-                    pos = end;
-                } else {
-                    out.push('<');
-                    pos += 1;
-                }
-                prev_word_char = false;
-            }
-            b'_' if !prev_word_char && bytes.get(pos + 1) == Some(&b'_') => {
-                let mut end = pos;
-                for ch in source[pos..].chars() {
-                    if ch.is_alphanumeric() || ch == '_' {
-                        end += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                let word = &source[pos..end];
-                let lead = word.bytes().take_while(|&b| b == b'_').count();
-                let trail = word.bytes().rev().take_while(|&b| b == b'_').count();
-                if trail >= 2 && lead + trail < word.len() {
-                    for _ in 0..lead {
-                        out.push_str("\\_");
-                    }
-                    out.push_str(&word[lead..word.len() - trail]);
-                    for _ in 0..trail {
-                        out.push_str("\\_");
-                    }
-                } else {
-                    out.push_str(word);
-                }
-                pos = end;
-                prev_word_char = false;
-            }
-            _ => {
-                let rest = &source[pos..];
-                if !prev_word_char
-                    && (rest.starts_with("https://")
-                        || rest.starts_with("http://")
-                        || rest.starts_with("ftp://")
-                        || rest.starts_with("www."))
-                {
-                    let len = bare_url_len(rest);
-                    out.push_str(&rest[..len]);
-                    pos += len;
-                    prev_word_char = false;
-                    continue;
-                }
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                pos += ch.len_utf8();
-                prev_word_char = ch.is_alphanumeric() || ch == '_';
-            }
-        }
-    }
-    out
-}
-
-/// The end of a link's `(target)` that starts at `open`, when it is a web address.
-fn link_target(raw: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0;
-    for (k, &c) in raw.iter().enumerate().skip(open) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    let inner: String = raw[open + 1..k].iter().collect();
-                    let dest = inner.trim();
-                    let dest = dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest);
-                    return web_address(dest).then_some(k + 1);
-                }
-            }
-            '\n' => return None,
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Leading space columns (`' '` = 1, `'\t'` = to the next 4-column tab stop) at `pos`, starting
@@ -951,29 +1016,35 @@ struct TableRowWork {
     lookups: usize,
 }
 
+struct Stripped {
+    raw: Vec<char>,
+    bytes: Vec<usize>,
+    marks: Vec<Mark>,
+    #[cfg(test)]
+    rows: TableRows,
+}
+
 /// Remove only a parsed code block's fences (and its enclosing quote/list prefixes on code lines),
-/// and mark which characters left may be Markdown's marks ([`line_marks`]; none inside code). The
-/// model doesn't distinguish indented code from fenced code, and stores only the first info word,
-/// so check the actual opening line as the parser reads it.
-fn without_fences(source: &str, doc: &Document) -> Option<(Vec<char>, Vec<bool>)> {
-    without_fences_inner(source, doc).map(|(raw, marks, _)| (raw, marks))
-}
-
+/// recording each surviving char's byte offset in `source` and its [`Mark`] class (none inside
+/// code). The model doesn't distinguish indented code from fenced code, and stores only the first
+/// info word, so check the actual opening line as the parser reads it.
 #[cfg(test)]
-fn without_fences_work(source: &str, doc: &Document) -> Option<(Vec<char>, Vec<bool>, TableRowWork)> {
-    without_fences_inner(source, doc).map(|(raw, marks, rows)| {
-        (raw, marks, TableRowWork { block_visits: rows.block_visits, lookups: rows.lookups.get() })
-    })
+fn without_fences_work(source: &str, doc: &Document) -> Option<(Vec<char>, Vec<Mark>, TableRowWork)> {
+    without_fences_inner(source, doc)
+        .map(|s| (s.raw, s.marks, TableRowWork { block_visits: s.rows.block_visits, lookups: s.rows.lookups.get() }))
 }
 
-fn without_fences_inner(source: &str, doc: &Document) -> Option<(Vec<char>, Vec<bool>, TableRows)> {
+fn without_fences_inner(source: &str, doc: &Document) -> Option<Stripped> {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let mut blocks =
         doc.blocks.iter().enumerate().filter(|(_, b)| matches!(b.kind, BlockKind::CodeBlock { .. })).peekable();
     let rows = TableRows::new(doc);
     let mut fence: Option<(u8, usize, Vec<CodeContainer>)> = None;
-    let (mut raw, mut marks) = (Vec::new(), Vec::new());
+    let (mut raw, mut raw_bytes, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+    let mut line_byte = 0usize;
     for (i, &line) in lines.iter().enumerate() {
+        let base = line_byte;
+        line_byte += line.len();
         let line_no = i as u32 + 1;
         if let Some((idx, _)) = blocks.next_if(|(_, b)| b.line == line_no) {
             let containers = code_containers(doc, &lines, idx)?;
@@ -992,19 +1063,32 @@ fn without_fences_inner(source: &str, doc: &Document) -> Option<(Vec<char>, Vec<
                 {
                     fence = None;
                 } else {
-                    raw.extend(line[pos..].chars());
-                    marks.resize(raw.len(), false);
+                    for (off, ch) in line[pos..].char_indices() {
+                        raw.push(ch);
+                        raw_bytes.push(base + pos + off);
+                    }
+                    marks.resize(raw.len(), Mark::None);
                 }
                 continue;
             }
             // The enclosing quote or list item ended before a closing fence; this line is outside.
             fence = None;
         }
-        let chars: Vec<char> = line.chars().collect();
+        let mut chars = Vec::new();
+        for (off, ch) in line.char_indices() {
+            chars.push(ch);
+            raw_bytes.push(base + off);
+        }
         marks.extend(line_marks(line, &chars, rows.contains(line_no)));
         raw.extend(chars);
     }
-    Some((raw, marks, rows))
+    Some(Stripped {
+        raw,
+        bytes: raw_bytes,
+        marks,
+        #[cfg(test)]
+        rows,
+    })
 }
 
 /// Which 0-based lines of `raw` belong to a parsed code block (fenced or indented, top-level or
@@ -1715,8 +1799,108 @@ mod tests {
             shown("[__init__](https://example.test/__init__) and https://example.test/__init_subclass__").as_deref(),
             Some("__init__ and https://example.test/__init_subclass__")
         );
+        // Uppercase URL scheme with a dunder in its path keeps the full URL as the link destination.
+        let empty_files = links::Files::new();
+        let upper = "See HTTPS://example.test/__init__/docs now";
+        let upper_preview =
+            Preview::sent(upper, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, Some(&empty_files)).unwrap();
+        assert_eq!(upper_preview.text().trim_end(), upper);
+        let dests: Vec<&str> = upper_preview.doc.links.iter().map(|l| upper_preview.doc.str(l.dest)).collect();
+        assert_eq!(dests, ["HTTPS://example.test/__init__/docs"]);
+        assert_eq!(upper_preview.doc.spans.iter().map(|s| s.kind).collect::<Vec<_>>(), [SpanKind::Link(0)]);
+        let hit_links: std::collections::BTreeSet<&str> =
+            (0..600).filter_map(|x| upper_preview.point(x as f32, 8.0).1).collect();
+        assert_eq!(hit_links, ["HTTPS://example.test/__init__/docs"].into());
+        // Link label with a dunder and uppercase URL destination both stay intact.
+        let linked = Preview::sent(
+            "See [__init__](HTTPS://example.test/__init__/docs) now",
+            &LIGHT,
+            [235, 235, 235],
+            1.0,
+            600.0,
+            15.0,
+            Some(&empty_files),
+        )
+        .unwrap();
+        assert_eq!(linked.text().trim_end(), "See __init__ now");
+        assert_eq!(
+            linked.doc.links.iter().map(|l| linked.doc.str(l.dest)).collect::<Vec<_>>(),
+            ["HTTPS://example.test/__init__/docs"]
+        );
+        assert_eq!(linked.doc.spans.iter().map(|s| s.kind).collect::<Vec<_>>(), [SpanKind::Link(0)]);
+        // A stray backtick in one list item does not pair across items with inline code in the next.
+        let stray = "- a ` b\n- `__init__` and __main__";
+        let stray_preview = Preview::sent(stray, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).unwrap();
+        assert_eq!(stray_preview.text().trim_end(), "a ` b\n__init__ and __main__");
+        let stray_spans: Vec<(SpanKind, &str)> = stray_preview
+            .doc
+            .spans
+            .iter()
+            .map(|s| (s.kind, &stray_preview.doc.text[s.start as usize..s.end as usize]))
+            .collect();
+        assert_eq!(stray_spans, [(SpanKind::Code, "__init__")]);
+        let stray_only_code = "- a ` b\n- `__init__`";
+        let stray_only_preview =
+            Preview::sent(stray_only_code, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).unwrap();
+        assert_eq!(stray_only_preview.text().trim_end(), "a ` b\n__init__");
+        // Non-ASCII before a dunder, asterisk bullets with bold, tables with emphasis/dunders,
+        // and dunders nested inside multi-word emphasis all preserve exact text and spans.
+        assert_eq!(
+            shown("Türkçe __init_subclass__ ve **kalın**").as_deref(),
+            Some("Türkçe __init_subclass__ ve kalın")
+        );
+        assert_eq!(shown("* **a**\n* __init__").as_deref(), Some("a\n__init__"));
+        assert_eq!(shown("***\n\n**bold** and __init__").as_deref(), Some("bold and __init__"));
+        assert_eq!(shown("| **a** | **b** |\n|---|---|\n| __init__ | _x_ |").as_deref(), Some("a\nb\n__init__\nx"));
+        assert_eq!(shown("__one __init__ two__").as_deref(), Some("one __init__ two"));
+        assert_eq!(shown("**__init__**").as_deref(), Some("__init__"));
+        assert_eq!(shown("**bold pkg/__init_subclass__.py**").as_deref(), Some("bold pkg/__init_subclass__.py"));
+        assert_eq!(shown("**bold** and ___init_subclass___").as_deref(), Some("bold and ___init_subclass___"));
         // Backslash-escaped user input still falls back to plain text so no backslash is eaten.
         assert_eq!(shown(r"**bold** and \__init__"), None);
+    }
+
+    #[test]
+    fn thousands_of_unmatched_link_closers_with_a_dunder_run_in_linear_work() {
+        let mut raw = "](".repeat(10_000);
+        raw.push_str(" __init_subclass__ and **bold**");
+        assert!(raw.len() <= MAX_SENT);
+        let source = typed_lines(&raw);
+        let doc = safe_document(&source);
+        let (escape, work) = align_and_dunders_work(&source, &doc).unwrap();
+        assert_eq!(escape.len(), 4, "opening and closing __ of __init_subclass__");
+        assert_eq!(work.link_target_steps, 0, "unmatched `](` never triggers link_target scans");
+        assert!(
+            work.steps <= source.len() + doc.text.len(),
+            "alignment steps {} exceeded linear bound {}",
+            work.steps,
+            source.len() + doc.text.len()
+        );
+        let preview = Preview::sent(&raw, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).unwrap();
+        assert!(preview.text().ends_with(" __init_subclass__ and bold\n"));
+        assert_eq!(preview.doc.spans.len(), 1);
+        assert_eq!(preview.doc.spans[0].kind, SpanKind::Strong);
+    }
+
+    #[test]
+    fn indented_atx_headings_up_to_three_spaces_render_as_markdown() {
+        for (raw, expected) in [
+            (" # Title", "Title"),
+            ("  # Title", "Title"),
+            ("   ### Sub ###", "Sub"),
+            (">   # Quoted", "Quoted"),
+            ("  # Rename __init__ to __main__", "Rename __init__ to __main__"),
+        ] {
+            assert_eq!(shown(raw).as_deref(), Some(expected), "{raw:?}");
+            let preview = Preview::sent(raw, &LIGHT, [235, 235, 235], 1.0, 600.0, 15.0, None).unwrap();
+            assert_eq!(preview.text().trim_end(), expected, "{raw:?}");
+            assert!(
+                preview.doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Heading { .. })),
+                "{raw:?}: expected Heading block"
+            );
+        }
+        // Four leading spaces is an indented code block, not an ATX heading, so it stays plain.
+        assert_eq!(shown("    # Not a heading"), None);
     }
 
     #[test]
@@ -1885,7 +2069,7 @@ mod tests {
         let non_code_lines = 2 + body_rows + 1; // header, delimiter, body rows, blank line before fence
         assert_eq!(work.block_visits, doc.blocks.len(), "one visit per block to index table rows");
         assert_eq!(work.lookups, non_code_lines, "one lookup per non-code line");
-        assert!(marks.iter().filter(|&&m| m).count() >= 2 * (1 + body_rows));
+        assert!(marks.iter().filter(|&&m| m != Mark::None).count() >= 2 * (1 + body_rows));
         let text: String = chars.into_iter().collect();
         assert!(text.contains("|x|\n") && text.contains("ignored\n"));
         assert!(!text.contains("```"));

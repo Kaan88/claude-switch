@@ -969,9 +969,10 @@ keep their typed line ends (outside parsed code blocks, including fences inside 
 and fit their widest line, with 4 px for a code span's background
 (32 px more when a quote's or a table's box would otherwise wrap its text). A fenced block uses
 the available width. A fence inside a quote or a list item is read as the parser reads it, behind
-the `>` or the item's indent, and renders as code too. Single-word `__name__` runs with no spaces
-(`__init__`, `__init_subclass__`, `__bold__`) are escaped before parsing so they show literally as
-typed without forcing the rest of the message to plain text, while `**bold**`, `_a_` and
+the `>` or the item's indent, and renders as code too. After parsing, single-word `__name__`
+emphasis runs with no whitespace (`__init__`, `__init_subclass__`, `__bold__`) are turned back
+into literal text from the parsed spans' source positions without forcing the rest of the message
+to plain text (so code, links and URLs are untouched by construction), while `**bold**`, `_a_` and
 `__two words__` stay emphasis. The bubble ends at the last line, code box,
 table, quote or rule, without the gap below it, and starts at a first heading's text, without the
 room above a heading.
