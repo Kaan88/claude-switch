@@ -3900,13 +3900,17 @@ logged in to the CLI matches). The app is still the folder default's. With no ow
 owner that is none of Switch's, both Open and Open a copy take the folder default. Shift+double-click's
 JSON mode, **Open as…**, **Open in CLI** and **Open in Desktop** keep their previous behaviour
 (Claude Code then asks when accounts differ, and `account_copy.rs` adopts the copy). Only an
-automatic switch to the session's owner keeps the folder's default account (the app is still
-remembered); explicit choices such as **Open as…** still remember the chosen account as the
-folder's default. The owner is read during the background session scan (`sessions.rs`, bounded
-from the end of the file, falling back to the head already in memory) and cached on `Session` in
-`ScanCache`; just before starting, Switch re-checks each account's live `oauthAccount.accountUuid`
-(`accounts::account_uuid`, never opening credentials) so a sign-in change after the scan cannot
-pick the wrong account. The demo reads none.
+automatic switch to the session's owner keeps the folder's default account (storing only the app
+when the folder has no saved account, including on Desktop handoff completion); explicit choices
+such as **Open as…** still remember the chosen account as the folder's default. The owner is read
+during the background session scan (`sessions.rs`, scanning backwards in chunks until the newest
+complete `session-owner` record is found or the head is reached, with offset caching so later
+appends scan only new bytes, and updated when the activity poll advances the stamp; Import skips
+owner discovery). Just before starting (and again after any confirmation, folder-selection or
+retry deferral, reconfirming if the target changed), Switch re-checks each account's live
+`oauthAccount.accountUuid` (`accounts::account_uuid`, bounded read deserializing only that field,
+never opening credentials) so a sign-in change after the scan cannot pick the wrong account. The
+demo reads none.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever

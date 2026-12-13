@@ -139,6 +139,10 @@ fn a_foreign_claude_folder_is_scanned_as_the_main_window_does() {
         &copied.join("projects/-home-kaan-src-x/66666666-2222-3333-4444-555555555555.jsonl"),
         &(r#"{"type":"custom-title","customTitle":"Named one"}"#.to_owned() + "\n" + &line("hi") + "\n"),
     );
+    put(
+        &copied.join("projects/-home-kaan-src-x/77777777-2222-3333-4444-555555555555.jsonl"),
+        &(line("owned") + "\n" + r#"{"type":"session-owner","accountUuid":"u-import"}"# + "\n"),
+    );
     put(&copied.join(".credentials.json"), "{}");
     let listing = |dir: &Path| -> Vec<String> {
         let mut all: Vec<_> = walk(dir);
@@ -150,8 +154,11 @@ fn a_foreign_claude_folder_is_scanned_as_the_main_window_does() {
         let mut found = scan_folder(&picked, &config).unwrap();
         found.sort_by(|a, b| a.title.cmp(&b.title));
         let titles: Vec<_> = found.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(titles, ["Fix the parser", "Named one"]);
+        assert_eq!(titles, ["Fix the parser", "Named one", "owned"]);
         assert_eq!(found[0].cwd, PathBuf::from("/home/kaan/src/x"));
+        // Import never launches these: owner discovery (up to MiB of reads per large transcript)
+        // is skipped, on the window's thread.
+        assert!(found.iter().all(|s| s.owner_uuid.is_none()));
     }
     assert_eq!(listing(&copied), before, "nothing was written in the picked folder");
     assert!(scan_folder(&t.0, &config).is_err());

@@ -58,6 +58,7 @@ pub struct ActivityUpdate {
     pub stamp: Stamp,
     pub prompt: String,
     pub ended: bool,
+    pub owner: Option<Option<String>>,
 }
 
 impl Source {
@@ -150,8 +151,16 @@ impl Source {
             watch.extend(running.iter().map(|r| r.session_id.clone()));
             for id in watch {
                 let Some((file, previous)) = files.remove(&id) else { continue };
-                if let Some((stamp, prompt, ended)) = sessions::changed_row_activity(&file, previous) {
-                    updates.push(ActivityUpdate { id, file, previous, stamp, prompt, ended });
+                if let Some(a) = sessions::changed_row_activity_full(&file, previous) {
+                    updates.push(ActivityUpdate {
+                        id,
+                        file,
+                        previous,
+                        stamp: a.stamp,
+                        prompt: a.prompt,
+                        ended: a.ended,
+                        owner: a.owner,
+                    });
                 }
             }
         }

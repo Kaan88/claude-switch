@@ -425,8 +425,8 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
     let owner = |u: &str| json!({"type":"session-owner","accountUuid":u}).to_string();
     let quoted = json!({"type":"user","message":{"role":"user","content":"\"session-owner\" u-fake"}}).to_string();
 
-    // A >64 MiB transcript whose newest session-owner is outside the last 256 KiB tail chunk
-    // (inside OWNER_SCAN) and beats an older record at the head; quoted text is ignored.
+    // A >64 MiB transcript whose newest session-owner is outside the old 4 MiB window (5 MiB from
+    // the end) and beats an older record at the head; quoted text is ignored.
     let huge = folder.join("huge.jsonl");
     std::fs::create_dir_all(&folder).unwrap();
     {
@@ -435,8 +435,9 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
         writeln!(f, "{}", owner("u-head")).unwrap();
         f.seek(SeekFrom::Start(65 * 1024 * 1024)).unwrap();
         writeln!(f, "\n{}", owner("u-recent")).unwrap();
-        let pad = assistant(&"x".repeat(1000));
-        for _ in 0..320 {
+        let pad = assistant(&"x".repeat(4000));
+        // >5 MiB of assistant turns after `u-recent`, well past a 4 MiB tail window.
+        for _ in 0..1400 {
             writeln!(f, "{pad}").unwrap();
         }
         writeln!(f, "{quoted}").unwrap();
@@ -447,16 +448,67 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
     let first = cache.scan(&roots, &config);
     let s = first.iter().find(|s| s.id == "huge").unwrap();
     assert_eq!(s.owner_uuid.as_deref(), Some("u-recent"));
-    // Cached with the session on the next scan without re-reading the file.
+    assert!(cache.owner_scan_bytes > 4 * 1024 * 1024, "walked past 4 MiB to find u-recent");
+    // Unchanged file: cached with zero body reads or owner scans.
     let second = cache.scan(&roots, &config);
     assert_eq!(second.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
+    assert_eq!(cache.owner_scan_bytes, 0);
 
-    // A session-owner record straddling the tail chunk's cut boundary (len - CHUNK - 1) is still read.
+    // Appending new turns (smaller than CHUNK) scans zero extra owner bytes and keeps u-recent.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        writeln!(f, "{}", assistant("short follow-up")).unwrap();
+    }
+    let third = cache.scan(&roots, &config);
+    assert_eq!(third.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
+    assert_eq!(cache.owner_scan_bytes, 0, "new bytes fit inside lines.tail");
+
+    // Appending >CHUNK of turns without a new owner only scans the newly appended bytes.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        let pad = assistant(&"p".repeat(4000));
+        for _ in 0..100 {
+            writeln!(f, "{pad}").unwrap();
+        }
+    }
+    let fourth = cache.scan(&roots, &config);
+    assert_eq!(fourth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
+    assert!(
+        cache.owner_scan_bytes > 0 && cache.owner_scan_bytes < 512 * 1024,
+        "only newly appended bytes scanned, got {}",
+        cache.owner_scan_bytes
+    );
+
+    // Appending a new owner updates the cached owner immediately on the next scan.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        writeln!(f, "{}", owner("u-newest")).unwrap();
+    }
+    let fifth = cache.scan(&roots, &config);
+    assert_eq!(fifth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-newest"));
+    assert_eq!(cache.owner_scan_bytes, 0);
+
+    // A session-owner record whose `accountUuid` value is split right across `len - CHUNK - 1`
+    // is reconstructed and read; assert the exact cut offset inside `accountUuid`.
     let cut = folder.join("cut-owner.jsonl");
-    let rec = owner("u-cut");
-    let tail_pad = assistant(&"z".repeat(CHUNK as usize - rec.len() / 2));
-    put(&cut, &format!("{}\n{}\n{rec}\n{tail_pad}\n", user("hi"), assistant(&"y".repeat(2 * CHUNK as usize))));
-    assert_eq!(read_transcript(&cut).unwrap().owner_uuid.as_deref(), Some("u-cut"));
+    let rec = owner("u-cut-boundary");
+    let uuid_start_in_rec = rec.find("u-cut-boundary").unwrap();
+    let uuid_mid_in_rec = uuid_start_in_rec + 5;
+    let rec_after_cut = rec.len() - uuid_mid_in_rec;
+    let shell_len = assistant("").len();
+    let pad_len = CHUNK as usize - rec_after_cut - shell_len - 1;
+    let tail_pad = assistant(&"z".repeat(pad_len));
+    let prefix = format!("{}\n{}\n", user("hi"), assistant(&"y".repeat(2 * CHUNK as usize)));
+    let body = format!("{prefix}{rec}\n{tail_pad}\n");
+    let cut_offset = body.len() - CHUNK as usize - 1;
+    let uuid_start = prefix.len() + uuid_start_in_rec;
+    let uuid_end = uuid_start + "u-cut-boundary".len();
+    assert!(
+        (uuid_start..uuid_end).contains(&cut_offset),
+        "cut {cut_offset} must land inside accountUuid ({uuid_start}..{uuid_end})"
+    );
+    put(&cut, &body);
+    assert_eq!(read_transcript(&cut).unwrap().owner_uuid.as_deref(), Some("u-cut-boundary"));
 
     // A large single-sitting transcript with session-owner only at the head still finds it.
     let head_only = folder.join("head-only.jsonl");
@@ -464,7 +516,7 @@ fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
         let mut f = std::fs::File::create(&head_only).unwrap();
         writeln!(f, "{}", user("start")).unwrap();
         writeln!(f, "{}", owner("u-single")).unwrap();
-        f.seek(SeekFrom::Start(OWNER_SCAN + 2 * CHUNK)).unwrap();
+        f.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
         writeln!(f, "\n{}", assistant("done")).unwrap();
     }
     assert_eq!(read_transcript(&head_only).unwrap().owner_uuid.as_deref(), Some("u-single"));

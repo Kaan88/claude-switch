@@ -30,8 +30,8 @@ pub(crate) struct OpenIntent {
     /// The folder chosen for a session whose folder is gone (`None` inside: the home folder),
     /// so trying it again does not ask a second time.
     pub(crate) folder: Option<Option<PathBuf>>,
-    /// True when plain Open switched to the session's owning account automatically.
-    pub(crate) by_owner: bool,
+    /// True for an automatic plain Open (owner → folder default), so retries re-resolve live.
+    pub(crate) automatic: bool,
 }
 
 pub const NEW_SESSION: u32 = 1;
@@ -317,7 +317,7 @@ impl AppState {
                 if let Some(id) = self.selected_session().map(|s| s.id.clone())
                     && let Some((account, app, by_owner)) = self.session_open_live(&id)
                 {
-                    self.open_with(now, &id, account, app, by_owner);
+                    self.open_with(now, &id, account, app, true, by_owner);
                 }
             }
             OPEN_AS => {
@@ -498,7 +498,7 @@ impl AppState {
             app: App::Cli,
             json: true,
             folder: chosen,
-            by_owner: false,
+            automatic: false,
         };
         self.begin_opening(intent);
         // Not remembered as the folder's default either: a plain double-click goes on as before.
@@ -544,10 +544,18 @@ impl AppState {
 
     /// Opens a session: asks first for a cold cache or a Desktop record when opening in the CLI.
     pub fn open(&mut self, now: Instant, id: &str, account: String, app: App) {
-        self.open_with(now, id, account, app, false);
+        self.open_with(now, id, account, app, false, false);
     }
 
-    pub(crate) fn open_with(&mut self, now: Instant, id: &str, account: String, app: App, by_owner: bool) {
+    pub(crate) fn open_with(
+        &mut self,
+        now: Instant,
+        id: &str,
+        account: String,
+        app: App,
+        automatic: bool,
+        by_owner: bool,
+    ) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
         if self.focus_tab_of(now, id) {
@@ -560,11 +568,42 @@ impl AppState {
         }
         match self.resume_warning(&session, &account, app) {
             Some((title, text)) => {
-                let then = Pending::Open { id: id.to_string(), account, app, by_owner };
+                let then = Pending::Open { id: id.to_string(), account, app, automatic };
                 self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
             }
-            None => self.open_now(now, id, &account, app, by_owner),
+            None => self.open_now(now, id, &account, app, automatic, by_owner),
         }
+    }
+
+    /// Resumes an opening after a deferral (confirmation dialog, folder picker, or unverified
+    /// retry). For automatic openings, re-resolves the live account and asks for confirmation
+    /// again if the target account changed.
+    pub(crate) fn resume_deferred_open(&mut self, now: Instant, id: &str, account: &str, app: App, automatic: bool) {
+        let Some(&i) = self.by_id.get(id) else { return };
+        if self.focus_tab_of(now, id) {
+            return;
+        }
+        if !automatic {
+            return self.open_now(now, id, account, app, false, false);
+        }
+        let Some((live_account, _, by_owner)) = self.session_open_live(id) else { return };
+        if live_account != account {
+            let session = self.sessions[i].clone();
+            let (title, text) = self.resume_warning(&session, &live_account, app).unwrap_or_else(|| {
+                let name = self.account_name(&live_account);
+                (
+                    format!("Open as {name}?"),
+                    format!(
+                        "The account for this session changed while waiting. Open it as {name} instead of {}?",
+                        self.account_name(account)
+                    ),
+                )
+            });
+            let then = Pending::Open { id: id.to_string(), account: live_account, app, automatic: true };
+            self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
+            return;
+        }
+        self.open_now(now, id, &live_account, app, true, by_owner);
     }
 
     /// Opens a copy of a session (a fork, a new session) in the CLI using the same account choice
@@ -572,31 +611,71 @@ impl AppState {
     /// default): safe while the original runs anywhere. The carry warning applies to it too.
     pub fn open_copy(&mut self, now: Instant, id: &str) {
         let Some((account, _, by_owner)) = self.session_open_live(id) else { return };
-        self.open_copy_with(now, id, account, by_owner);
+        self.open_copy_with(now, id, account, true, by_owner);
     }
 
     pub fn open_copy_as(&mut self, now: Instant, id: &str, account: String) {
-        self.open_copy_with(now, id, account, false);
+        self.open_copy_with(now, id, account, false, false);
     }
 
-    fn open_copy_with(&mut self, now: Instant, id: &str, account: String, by_owner: bool) {
+    fn open_copy_with(&mut self, now: Instant, id: &str, account: String, automatic: bool, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
         match self.source.carry_warning(&self.config, &session, &account) {
             Some(text) => {
                 let title = format!("Open a copy as {}?", self.account_name(&account));
-                let then = Pending::Copy { id: id.to_string(), account, delete: false, by_owner };
+                let then = Pending::Copy { id: id.to_string(), account, delete: false, automatic };
                 self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
             }
-            None => self.copy_now_then(now, id, &account, false, by_owner),
+            None => self.copy_now_then(now, id, &account, false, automatic, by_owner),
         }
     }
 
+    /// Resumes an Open a copy after a deferral (confirmation dialog or folder picker). For
+    /// automatic copies, re-resolves the live account and asks again if the target changed.
+    pub(crate) fn resume_deferred_copy(
+        &mut self,
+        now: Instant,
+        id: &str,
+        account: &str,
+        delete: bool,
+        automatic: bool,
+    ) {
+        let Some(&i) = self.by_id.get(id) else { return };
+        if !automatic {
+            return self.copy_now_then(now, id, account, delete, false, false);
+        }
+        let Some((live_account, _, by_owner)) = self.session_open_live(id) else { return };
+        if live_account != account {
+            let session = self.sessions[i].clone();
+            let name = self.account_name(&live_account);
+            let text = self.source.carry_warning(&self.config, &session, &live_account).unwrap_or_else(|| {
+                format!(
+                    "The account for this session changed while waiting. Open a copy as {name} instead of {}?",
+                    self.account_name(account)
+                )
+            });
+            let title = format!("Open a copy as {name}?");
+            let then = Pending::Copy { id: id.to_string(), account: live_account, delete, automatic: true };
+            self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
+            return;
+        }
+        self.copy_now_then(now, id, &live_account, delete, true, by_owner);
+    }
+
     /// Opens a copy; with `delete`, the original is deleted once the copy's transcript is written.
-    pub fn copy_now_then(&mut self, now: Instant, id: &str, account: &str, delete: bool, by_owner: bool) {
+    pub fn copy_now_then(
+        &mut self,
+        now: Instant,
+        id: &str,
+        account: &str,
+        delete: bool,
+        automatic: bool,
+        by_owner: bool,
+    ) {
         let Some(&i) = self.by_id.get(id) else { return };
         let mut session = self.sessions[i].clone();
-        let then = Pending::Copy { id: id.to_string(), account: account.to_string(), delete, by_owner };
+        let then = Pending::Copy { id: id.to_string(), account: account.to_string(), delete, automatic };
         if self.folder_gone(&mut session, then).is_none() {
             return;
         }
@@ -612,7 +691,8 @@ impl AppState {
                 }
                 let name = self.account_name(account);
                 let done = format!("Opened a copy of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
-                if self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli))) {
+                if self.start_with_result(now, &l, None, Some(account), done, Some((&session.cwd, App::Cli, by_owner)))
+                {
                     self.remember_open(&session.cwd, account, App::Cli, by_owner);
                     if delete && self.source.is_demo() {
                         self.toast("Demo: the original was not deleted".into(), now);
@@ -701,7 +781,7 @@ impl AppState {
         }
         let name = self.account_name(&account);
         let done = format!("Opened a branch of \u{201c}{}\u{201d} as {name}", self.title_of(&session));
-        if self.start_with_result(now, &launch, None, Some(&account), done, Some((&session.cwd, App::Cli))) {
+        if self.start_with_result(now, &launch, None, Some(&account), done, Some((&session.cwd, App::Cli, false))) {
             self.remember_folder_open(&session.cwd, &account, App::Cli);
         } else if !self.source.is_demo() {
             self.marks.clear_parent(&new_id);
@@ -711,7 +791,7 @@ impl AppState {
     }
 
     /// Reads the running sessions again, then resumes and starts.
-    pub fn open_now(&mut self, now: Instant, id: &str, account: &str, app: App, by_owner: bool) {
+    pub fn open_now(&mut self, now: Instant, id: &str, account: &str, app: App, automatic: bool, by_owner: bool) {
         let Some(&i) = self.by_id.get(id) else { return };
         let mut session = self.sessions[i].clone();
         if self.focus_tab_of(now, id) {
@@ -720,7 +800,7 @@ impl AppState {
         let chosen = self.folder_choice_of(id);
         // The desktop app keeps its own folder for a session.
         let picked = if app == App::Cli {
-            let then = Pending::Open { id: id.into(), account: account.into(), app, by_owner };
+            let then = Pending::Open { id: id.into(), account: account.into(), app, automatic };
             let Some(picked) = self.folder_gone(&mut session, then) else { return };
             picked
         } else {
@@ -735,7 +815,7 @@ impl AppState {
             Ok(l) => {
                 let done = resume_status(app, self.title_of(&session), &self.account_name(account));
                 let intent =
-                    OpenIntent { id: id.into(), account: account.into(), app, json: false, folder: chosen, by_owner };
+                    OpenIntent { id: id.into(), account: account.into(), app, json: false, folder: chosen, automatic };
                 self.begin_opening(intent);
                 let started = self.start_with_result(
                     now,
@@ -743,7 +823,7 @@ impl AppState {
                     Some((id, account)),
                     Some(account),
                     done,
-                    Some((&session.cwd, app)),
+                    Some((&session.cwd, app, by_owner)),
                 );
                 self.opening = None;
                 if started {
@@ -775,7 +855,7 @@ impl AppState {
         if intent.json {
             self.open_json_now(now, &intent.id, &intent.account);
         } else {
-            self.open_now(now, &intent.id, &intent.account, intent.app, intent.by_owner);
+            self.resume_deferred_open(now, &intent.id, &intent.account, intent.app, intent.automatic);
         }
         self.settled_for = None;
     }
@@ -864,7 +944,7 @@ impl AppState {
         note: Option<(&str, &str)>,
         account: Option<&str>,
         done: String,
-        folder: Option<(&Path, App)>,
+        folder: Option<(&Path, App, bool)>,
     ) -> bool {
         if !self.source.is_demo() && crate::run::needs_desktop_worker(l) {
             if self.desktop_job.is_some() {
@@ -876,7 +956,7 @@ impl AppState {
                 .desktop_job
                 .as_ref()
                 .and(folder.zip(account))
-                .map(|((cwd, app), slug)| (cwd.to_owned(), slug.to_owned(), app));
+                .map(|((cwd, app, by_owner), slug)| (cwd.to_owned(), slug.to_owned(), app, by_owner));
             return false; // Pending is not success; do not persist a folder preference yet.
         }
         let in_tab = self.cli_in_tabs() && l.place == Place::Terminal;
@@ -967,8 +1047,8 @@ impl AppState {
         match self.desktop_job.take().and_then(|job| job.take()) {
             Some(Ok(done)) => {
                 self.toast(done, now);
-                if let Some((cwd, account, app)) = folder {
-                    self.remember_folder_open(&cwd, &account, app);
+                if let Some((cwd, account, app, by_owner)) = folder {
+                    self.remember_open(&cwd, &account, app, by_owner);
                 }
             }
             Some(Err(error)) => self.error("Desktop handoff", error),
@@ -1021,7 +1101,7 @@ impl AppState {
                     format!("Started a new session in {folder} as {name} in {where_}")
                 };
                 // The desktop app asks for its own folder: nothing is remembered for `cwd`.
-                let at = (!desktop).then_some((cwd, app));
+                let at = (!desktop).then_some((cwd, app, false));
                 let started = if json {
                     let refused = self.json_once_refused();
                     let done = match refused {
@@ -1289,14 +1369,26 @@ impl AppState {
 
     /// The opening held by [`Pending::FolderGone`], after the folder was chosen.
     pub(crate) fn run_folder_pending(&mut self, now: Instant, then: Pending) {
+        let session = pending_session(&then).map(str::to_owned);
         match then {
-            Pending::Open { id, account, app, by_owner } => self.open_now(now, &id, &account, app, by_owner),
+            Pending::Open { id, account, app, automatic } => {
+                self.resume_deferred_open(now, &id, &account, app, automatic)
+            }
             Pending::OpenJson { id, account } => self.open_json_now(now, &id, &account),
-            Pending::Copy { id, account, delete, by_owner } => self.copy_now_then(now, &id, &account, delete, by_owner),
+            Pending::Copy { id, account, delete, automatic } => {
+                self.resume_deferred_copy(now, &id, &account, delete, automatic)
+            }
             Pending::Branch { tab, item, .. } => self.branch_at(now, tab, item),
             _ => {}
         }
-        self.gone_folder_choice = None;
+        // Keep the chosen folder if target-changed reconfirmation opened a dialog for the same session.
+        let reconfirming = matches!(
+            (&self.dialog, session.as_deref()),
+            (Some(Dialog::Confirm { then, .. }), Some(id)) if pending_session(then) == Some(id)
+        );
+        if !reconfirming {
+            self.gone_folder_choice = None;
+        }
     }
 
     /// Continues session `id` in `folder` as the current account: Claude Code resumes it there and

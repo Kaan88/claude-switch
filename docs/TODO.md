@@ -154,17 +154,19 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   done 2026-12-13 on `todo/open-owner-account`): the plain Open (double-click, Enter, the details
   pane's button, the palette) and Open a copy now take the account named by the transcript's last
   `session-owner` record when it matches one of Switch's accounts by `oauthAccount.accountUuid`
-  (read during the background session scan in `sessions.rs`, bounded from the end of the file, and
-  cached on `Session` in `ScanCache`; live account ids are re-checked via `accounts::account_uuid`
-  just before starting). The details pane's "Open in … as …" names that account from cached state
-  with no disk I/O on the window thread. With no owner record or an unknown owner both Open and
-  Open a copy fall back to the folder default. An automatic launch as the owner keeps the folder's
-  account and remembers only the app, so new sessions there still start as the folder default;
+  (read during the background session scan in `sessions.rs` backwards in chunks with offset caching
+  for appends, updated on activity polls, and skipped by Import; live account ids are re-checked
+  via bounded field-only `accounts::account_uuid` before starting and after confirm/folder/retry
+  deferrals). The details pane's "Open in … as …" names that account from cached state with no disk
+  I/O on the window thread. With no owner record or an unknown owner both Open and Open a copy fall
+  back to the folder default. An automatic launch as the owner (CLI or Desktop handoff) keeps any
+  existing folder account or leaves the account preference absent and stores only the app;
   Shift+double-click, Open as…, Open in CLI and Open in Desktop keep their previous behaviour
   (including remembering the account chosen in Open as…). Checked with fixture transcripts (>64 MiB
-  bounded tail scan, cut boundary, head fallback, quoted text, live re-check after sign-in change,
-  Open a copy folder-default fallback, Shift+double-click and Open as… remembering). Not seen in
-  the running app against the owner's real sessions and accounts.
+  deep backwards scan + append offset cache, cut-in-uuid boundary, activity poll owner update,
+  import skip, app-only folder default, Desktop handoff `by_owner`, deferred confirm/folder/retry
+  re-resolution, bounded field-only live check, Open a copy folder-default fallback, Shift+double-click
+  and Open as… remembering). Not seen in the running app against the owner's real sessions and accounts.
 - **In-place handovers still fail often and leave an empty session** (owner, 2026-12-07, 0.1.19;
   done 2026-12-09 on `todo/in-place-handover`): the session's last records named a subfolder
   (`Documents\Sfera\1031774`), so its tab ran there while its transcript stayed in the project

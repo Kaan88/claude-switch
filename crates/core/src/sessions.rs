@@ -13,7 +13,7 @@ mod cache;
 mod grouping;
 mod prompts;
 pub use archive_excerpts::archive_excerpts;
-pub use cache::{ScanCache, Stamp, changed_row_activity};
+pub use cache::{RowActivity, ScanCache, Stamp, changed_row_activity, changed_row_activity_full};
 pub use prompts::{TurnActivity, naming_prompts, row_activity, turn_activity};
 
 /// How much of a transcript is read at its start and at its end.
@@ -245,9 +245,6 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
     Some((session, from))
 }
 
-/// How far back from a transcript's end the session scan looks for a `session-owner` record.
-const OWNER_SCAN: u64 = 4 * 1024 * 1024;
-
 /// The last `session-owner` record in `buf`: `Some(Some(uuid))` when it names an account,
 /// `Some(None)` when the newest record has no `accountUuid`, or `None` when none is there.
 fn owner_in_buf(buf: &[u8]) -> Option<Option<String>> {
@@ -259,31 +256,64 @@ fn owner_in_buf(buf: &[u8]) -> Option<Option<String>> {
         .map(|v| str_field(&v, "accountUuid").map(str::to_owned))
 }
 
-/// The account (`session-owner.accountUuid`) last recorded in `f`, looking backwards from the end
-/// (bounded by [`OWNER_SCAN`]) and falling back to the head already in memory when no record
-/// appears in that tail window.
-fn read_owner(f: &mut File, len: u64, lines: &Lines) -> std::io::Result<Option<String>> {
-    read_owner_within(f, len, lines, OWNER_SCAN)
+/// Cached owner-scan progress for one transcript in [`ScanCache`]: remembers how far into the file
+/// complete lines were already checked so a later append scans only the new bytes.
+#[derive(Clone, Debug)]
+struct OwnerCache {
+    owner: Option<String>,
+    /// Byte offset right after the last `\n` covered by the cached scan (0 when none).
+    checked_end: u64,
+    /// Prefix length and hash of `lines.head`, to detect in-place rewrites that kept the file id.
+    head_fp_len: usize,
+    head_fp: u64,
 }
 
-fn read_owner_within(f: &mut File, len: u64, lines: &Lines, limit: u64) -> std::io::Result<Option<String>> {
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn head_fingerprint(head: &[u8]) -> (usize, u64) {
+    let n = head.len().min(4096);
+    (n, hash_bytes(&head[..n]))
+}
+
+/// The byte offset right after the last `\n` covered by `lines` (0 when none).
+fn checked_end_of(len: u64, lines: &Lines) -> u64 {
     if lines.whole {
-        return Ok(owner_in_buf(&lines.head).flatten());
+        lines.head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i as u64 + 1)
+    } else if let Some(i) = lines.tail.iter().rposition(|&b| b == b'\n') {
+        len.saturating_sub(lines.tail.len() as u64) + i as u64 + 1
+    } else if !lines.tail.is_empty() {
+        len.saturating_sub(lines.tail.len() as u64)
+    } else {
+        0
     }
-    if let Some(found) = owner_in_buf(&lines.tail) {
-        return Ok(found);
-    }
-    let head_end = lines.head.len() as u64;
-    let floor = head_end.max(len.saturating_sub(limit));
-    let mut end = len.saturating_sub(CHUNK + 1);
-    let mut carry = lines.tail_cut.clone();
+}
+
+/// Scans backwards in `f` from `end` down to `floor` in [`CHUNK`]-byte steps, carrying `carry`
+/// (the trailing bytes of a line cut at `end`, containing no `\n`). `floor_is_line_start` is true
+/// when `floor == 0` or byte `floor - 1` is known to be `\n`. Stops as soon as the newest
+/// `session-owner` record is found, returning `(found, bytes_read)`.
+fn scan_owner_backwards(
+    f: &mut File,
+    mut end: u64,
+    floor: u64,
+    floor_is_line_start: bool,
+    mut carry: Vec<u8>,
+) -> std::io::Result<(Option<Option<String>>, u64)> {
+    let mut read_bytes = 0u64;
     while end > floor {
         let start = end.saturating_sub(CHUNK).max(floor);
-        let mut buf = vec![0; (end - start) as usize];
+        let n = (end - start) as usize;
+        let mut buf = vec![0; n];
         f.seek(SeekFrom::Start(start))?;
         f.read_exact(&mut buf)?;
+        read_bytes += n as u64;
         buf.extend_from_slice(&carry);
-        let at_line_start = start == 0 || (start == head_end && head_end > 0);
+        let at_line_start = start == 0 || (start == floor && floor_is_line_start);
         let (first, whole) = if at_line_start {
             (Vec::new(), &buf[..])
         } else if let Some(i) = buf.iter().position(|&b| b == b'\n') {
@@ -292,19 +322,100 @@ fn read_owner_within(f: &mut File, len: u64, lines: &Lines, limit: u64) -> std::
             (Vec::new(), &[][..])
         };
         if let Some(found) = owner_in_buf(whole) {
-            return Ok(found);
+            return Ok((Some(found), read_bytes));
         }
         carry = first;
         end = start;
     }
-    if end == head_end
-        && head_end > 0
+    if end == floor
+        && floor_is_line_start
         && !carry.is_empty()
         && let Some(found) = owner_in_buf(&carry)
     {
-        return Ok(found);
+        return Ok((Some(found), read_bytes));
     }
-    Ok(owner_in_buf(&lines.head).flatten())
+    Ok((None, read_bytes))
+}
+
+/// The account (`session-owner.accountUuid`) last recorded in `f`, scanning backwards in chunks
+/// until the newest complete record is found or the head is reached. When `previous` is from an
+/// earlier scan of the same grown file, only bytes after `previous.checked_end` are scanned.
+fn read_owner_cached(
+    f: &mut File,
+    len: u64,
+    lines: &Lines,
+    previous: Option<&OwnerCache>,
+) -> std::io::Result<(OwnerCache, u64)> {
+    let (head_fp_len, head_fp) = head_fingerprint(&lines.head);
+    let checked_end = checked_end_of(len, lines);
+    if lines.whole {
+        let owner = owner_in_buf(&lines.head).flatten();
+        return Ok((OwnerCache { owner, checked_end, head_fp_len, head_fp }, 0));
+    }
+    if let Some(found) = owner_in_buf(&lines.tail) {
+        return Ok((OwnerCache { owner: found, checked_end, head_fp_len, head_fp }, 0));
+    }
+    if let Some(prev) = previous
+        && prev.checked_end > 0
+        && prev.checked_end <= len
+        && lines.head.len() >= prev.head_fp_len
+        && hash_bytes(&lines.head[..prev.head_fp_len]) == prev.head_fp
+    {
+        let tail_start = len.saturating_sub(lines.tail.len() as u64);
+        if !lines.tail.is_empty() && prev.checked_end >= tail_start {
+            return Ok((OwnerCache { owner: prev.owner.clone(), checked_end, head_fp_len, head_fp }, 0));
+        }
+        let (found, bytes) =
+            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), prev.checked_end, true, lines.tail_cut.clone())?;
+        let owner = match found {
+            Some(found) => found,
+            None => prev.owner.clone(),
+        };
+        return Ok((OwnerCache { owner, checked_end, head_fp_len, head_fp }, bytes));
+    }
+    let head_end = lines.head.len() as u64;
+    let floor_is_line_start = head_end == 0 || lines.head.last() == Some(&b'\n');
+    let (found, bytes) =
+        scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), head_end, floor_is_line_start, lines.tail_cut.clone())?;
+    let owner = match found {
+        Some(found) => found,
+        None => owner_in_buf(&lines.head).flatten(),
+    };
+    Ok((OwnerCache { owner, checked_end, head_fp_len, head_fp }, bytes))
+}
+
+/// Owner update for a transcript whose stamp moved during an activity poll.
+/// Returns `None` when the file only grew and no `session-owner` record appeared in the new bytes
+/// (keeping the previously cached owner), or `Some(owner)` with the new `owner_uuid`.
+fn activity_owner_update(
+    f: &mut File,
+    len: u64,
+    lines: &Lines,
+    same_file_grew: bool,
+    previous_size: u64,
+) -> std::io::Result<Option<Option<String>>> {
+    if lines.whole {
+        return Ok(Some(owner_in_buf(&lines.head).flatten()));
+    }
+    if let Some(found) = owner_in_buf(&lines.tail) {
+        return Ok(Some(found));
+    }
+    if same_file_grew {
+        let tail_start = len.saturating_sub(lines.tail.len() as u64);
+        // Include a small overlap before `previous_size` in case a `session-owner` line was
+        // still half-written when the previous stamp was taken.
+        const OVERLAP: u64 = 4096;
+        let floor = previous_size.saturating_sub(OVERLAP);
+        if !lines.tail.is_empty() && tail_start <= floor {
+            return Ok(None);
+        }
+        let (found, _) =
+            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), floor, floor == 0, lines.tail_cut.clone())?;
+        Ok(found)
+    } else {
+        let (found, _) = scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), 0, true, lines.tail_cut.clone())?;
+        Ok(Some(found.flatten()))
+    }
 }
 
 /// The JSON files two folder levels under `<desktop_dir>/claude-code-sessions` (account, organisation).
@@ -346,7 +457,19 @@ pub fn scan(roots: &Roots, config: &Config) -> Vec<Session> {
     ScanCache::default().scan(roots, config)
 }
 
-fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mut ScanCache) -> Vec<Session> {
+/// Like [`scan`], skipping `session-owner` discovery: used by Import, which runs on the window
+/// thread and never launches the imported transcripts directly.
+pub(crate) fn scan_without_owners(roots: &Roots, config: &Config) -> Vec<Session> {
+    ScanCache::default().scan_with_owners(roots, config, false)
+}
+
+fn scan_cached(
+    roots: &Roots,
+    config: &Config,
+    cached: &mut ScanCache,
+    next: &mut ScanCache,
+    read_owners: bool,
+) -> Vec<Session> {
     let _ = roots;
     let mut found: HashMap<String, (Session, TitleFrom)> = HashMap::new();
     let mut seen = HashSet::new();
@@ -379,7 +502,7 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
                 if !file.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
-                let Some((s, from)) = cached.transcript(file.path(), next) else { continue };
+                let Some((s, from)) = cached.transcript(file.path(), next, read_owners) else { continue };
                 if crate::naming::is_private_folder(&s.cwd) {
                     continue;
                 }

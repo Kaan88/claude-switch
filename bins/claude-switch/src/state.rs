@@ -182,7 +182,7 @@ pub struct AppState {
     /// A save of the settings under way on the writer thread (`save_config`).
     pub(crate) config_job: Option<recovery::ConfigJob>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
-    pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
+    pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
     /// A launch refused because the running check could not read everything, for "Check again".
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
     /// The opening being started, and whether the running check already settled for it.

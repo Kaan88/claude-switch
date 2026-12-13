@@ -62,15 +62,34 @@ fn assume_login(keychain: Result<bool, crate::keychain::ReadError>) -> bool {
     keychain.unwrap_or(true)
 }
 
+/// Cap for reading `.claude.json` during the live identity check (same limit as `cc_status`).
+const CLAUDE_JSON_LIMIT: usize = 4 * crate::APP_FILE_LIMIT;
+
 /// The account's CLI `oauthAccount.accountUuid`, when it has a saved login. Never opens
-/// `.credentials.json`; reads only `.claude.json`.
+/// `.credentials.json`; reads `.claude.json` up to [`CLAUDE_JSON_LIMIT`] and deserializes only
+/// `oauthAccount.accountUuid`, skipping all other fields.
 pub fn account_uuid(roots: &Roots, account: &Account) -> Option<String> {
     if !has_saved_login(roots, &account.cli_dir) {
         return None;
     }
-    let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
-    let oauth = json.get("oauthAccount").filter(|v| v.is_object())?;
-    str_field(oauth, "accountUuid").map(str::to_string)
+    account_uuid_from_file(&claude_json(roots, account), CLAUDE_JSON_LIMIT)
+}
+
+fn account_uuid_from_file(path: &std::path::Path, limit: usize) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Root {
+        #[serde(rename = "oauthAccount", default)]
+        oauth: Option<OAuth>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OAuth {
+        #[serde(rename = "accountUuid", default)]
+        account_uuid: Option<String>,
+    }
+    let bytes = crate::read_bounded(path, limit).ok()?;
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let root: Root = serde_json::from_slice(bytes).ok()?;
+    root.oauth?.account_uuid.filter(|s| !s.is_empty())
 }
 
 /// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
@@ -403,6 +422,12 @@ mod tests {
         assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-1"));
         put(&roots.home.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"u-2"}}"#);
         assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-2"));
+        // UTF-8 BOM and unrelated large keys are skipped; oversized files past the cap return None.
+        let with_bom =
+            format!("\u{feff}{{\"extra\":\"{}\",\"oauthAccount\":{{\"accountUuid\":\"u-3\"}}}}", "x".repeat(4096));
+        put(&roots.home.join(".claude.json"), &with_bom);
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-3"));
+        assert_eq!(account_uuid_from_file(&roots.home.join(".claude.json"), 1024), None, "respects size cap");
         std::fs::remove_file(main.cli_dir.join(".credentials.json")).unwrap();
         assert_eq!(account_uuid(&roots, &main), None, "signed out");
     }

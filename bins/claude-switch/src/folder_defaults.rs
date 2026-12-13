@@ -83,11 +83,17 @@ impl AppState {
 
     /// After a session in `cwd` started as `account` in `app`: remembers both, except when
     /// `by_owner` is true (plain Open or Open a copy switched to the session's owner on its own),
-    /// which keeps the folder's account and remembers only the app. Explicit choices ("Open as…",
-    /// "Open in CLI/Desktop") pass `by_owner: false` and remember both as before.
+    /// which keeps any existing saved folder account (or leaves the account preference absent) and
+    /// remembers only the app. Explicit choices ("Open as…", "Open in CLI/Desktop") pass
+    /// `by_owner: false` and remember both as before.
     pub fn remember_open(&mut self, cwd: &Path, account: &str, app: App, by_owner: bool) {
-        let account = if by_owner { self.folder_open(cwd, app).0.to_owned() } else { account.to_owned() };
-        self.remember_folder_open(cwd, &account, app);
+        let key = folder_key(cwd);
+        let saved_account = if by_owner {
+            self.marks.folder_default(&key).map(|(a, _)| a.to_owned())
+        } else {
+            Some(account.to_owned())
+        };
+        self.set_folder_open_parts(&key, Some((saved_account.as_deref(), app)));
     }
 
     pub fn remember_folder_open(&mut self, cwd: &Path, account: &str, app: App) {
@@ -95,11 +101,15 @@ impl AppState {
     }
 
     fn set_folder_open(&mut self, key: &str, value: Option<(&str, App)>) {
-        if key.is_empty() || self.marks.folder_default(key) == value {
+        self.set_folder_open_parts(key, value.map(|(account, app)| (Some(account), app)));
+    }
+
+    fn set_folder_open_parts(&mut self, key: &str, value: Option<(Option<&str>, App)>) {
+        if key.is_empty() || self.marks.folder_default_parts(key) == value {
             return;
         }
         let before = self.marks.clone();
-        if self.marks.set_folder_default(key, value) && !self.save_marks() {
+        if self.marks.set_folder_default_parts(key, value) && !self.save_marks() {
             self.marks = before;
         }
     }
@@ -111,7 +121,7 @@ impl AppState {
         let accounts: Vec<_> = self.config.accounts.iter().map(|a| (a.slug.clone(), a.name.clone())).collect();
         let account = accounts.iter().position(|(a, _)| a == slug).unwrap_or(0);
         self.dialog = Some(Dialog::FolderOpen(Box::new(Editor {
-            saved: self.marks.folder_default(&key).is_some(),
+            saved: self.marks.folder_default_parts(&key).is_some(),
             key,
             folder: s.cwd.display().to_string(),
             accounts,
@@ -342,7 +352,7 @@ mod tests {
         st.command(now, crate::actions::OPEN_LAST, None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, by_owner: false }, .. })
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
                 if target == id && account == "main"
         ));
 
@@ -372,7 +382,7 @@ mod tests {
         st.open_copy(now, &id);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Copy { id: target, account, delete: false, by_owner: false }, .. })
+            Some(Dialog::Confirm { then: Pending::Copy { id: target, account, delete: false, automatic: true }, .. })
                 if target == id && account == "work"
         ));
     }
@@ -396,15 +406,15 @@ mod tests {
                 if target == id && account == "main"
         ));
 
-        // Plain Open marks `by_owner: true` so starting keeps the folder's account.
+        // Plain Open marks `automatic: true` so starting keeps the folder's account.
         st.command(now, crate::actions::OPEN_LAST, None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, by_owner: true }, .. })
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
                 if target == id && account == "work"
         ));
 
-        // Choosing the owner (`Work` → `CLI`) through "Open as…" marks `by_owner: false`.
+        // Choosing the owner (`Work` → `CLI`) through "Open as…" marks `automatic: false`.
         st.command(now, crate::actions::OPEN_AS, None);
         let (_, menu) = st.menu.take().unwrap();
         let work_heading = menu.items.iter().position(|item| item.label == "Work").unwrap();
@@ -413,7 +423,7 @@ mod tests {
         st.command(now, work_cli, None);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, by_owner: false }, .. })
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: false }, .. })
                 if target == id && account == "work"
         ));
 
@@ -424,12 +434,168 @@ mod tests {
         let running: Vec<String> = demo.running.iter().map(|r| r.session_id.clone()).collect();
         let free = demo.sessions.iter().find(|s| !running.contains(&s.id)).unwrap().clone();
         demo.remember_folder_open(&free.cwd, "main", App::Cli);
-        demo.open_now(now, &free.id, "work", App::Cli, true);
+        demo.open_now(now, &free.id, "work", App::Cli, true, true);
         assert_eq!(demo.folder_open(&free.cwd, App::Cli), ("main", App::Cli));
         // Close the tab so we can open again via `by_owner: false`.
         demo.tabs.list.clear();
         demo.tabs.active = None;
-        demo.open_now(now, &free.id, "work", App::Cli, false);
+        demo.open_now(now, &free.id, "work", App::Cli, false, false);
         assert_eq!(demo.folder_open(&free.cwd, App::Cli), ("work", App::Cli));
+    }
+
+    /// Review finding 2: completing a Desktop handoff uses `remember_open` with `by_owner`, so an
+    /// automatic Work-owned Desktop launch in a Main folder keeps Main as the folder default.
+    #[test]
+    fn desktop_handoff_completion_respects_by_owner_for_folder_defaults() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let cwd = st.sessions[7].cwd.clone();
+        let now = Instant::now();
+        st.remember_folder_open(&cwd, "main", App::Cli);
+
+        let finish = |st: &mut AppState, by_owner: bool| {
+            st.desktop_folder_open = Some((cwd.clone(), "work".into(), App::Desktop, by_owner));
+            let job = mdshared_app::job::Job::start(|| {}, |_, _| Ok("Asked Desktop".to_owned())).unwrap();
+            while job.running() {
+                std::thread::yield_now();
+            }
+            st.desktop_job = Some(job);
+            assert!(st.take_desktop_job(now));
+        };
+
+        finish(&mut st, true);
+        assert_eq!(st.folder_open(&cwd, App::Cli), ("main", App::Desktop), "by_owner keeps Main and saves Desktop");
+        finish(&mut st, false);
+        assert_eq!(st.folder_open(&cwd, App::Cli), ("work", App::Desktop), "explicit launch saves Work");
+    }
+
+    /// Review finding 3: with no saved folder account, an automatic owner launch stores only the
+    /// app and leaves the folder's account preference absent so it still follows the selected account.
+    #[test]
+    fn automatic_owner_launch_without_saved_folder_account_stores_only_the_app() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.apply_scan(crate::demo::scan(&st.config));
+        let cwd = std::path::PathBuf::from(r"C:\work\fresh-folder");
+        let key = folder_key(&cwd);
+        assert_eq!(st.marks.folder_default_parts(&key), None);
+        assert_eq!(st.current().slug, "main");
+
+        st.remember_open(&cwd, "work", App::Desktop, true);
+        assert_eq!(st.marks.folder_default(&key), None, "no account was stored");
+        assert_eq!(st.marks.folder_default_parts(&key), Some((None, App::Desktop)));
+        assert_eq!(st.folder_open(&cwd, App::Cli), ("main", App::Desktop));
+
+        // Switching the global selected account still flows through because no folder account is pinned.
+        st.config.current = "work".into();
+        assert_eq!(st.folder_open(&cwd, App::Cli), ("work", App::Desktop));
+    }
+
+    /// Review finding 4: confirm, folder-selection and unverified-retry deferrals re-resolve the
+    /// live account for automatic requests and reconfirm when the target account changed.
+    #[test]
+    fn deferred_open_and_copy_reresolve_live_account_and_reconfirm_on_change() {
+        let (mut st, scratch, id) = real_owner_app("open-owner-deferred", Some("u-work"));
+        let roots = st.source.roots().unwrap().clone();
+        let i = st.by_id[&id];
+        let cwd = st.sessions[i].cwd.clone();
+        st.sessions[i].desktop_id = Some("local_1".into());
+        st.remember_folder_open(&cwd, "main", App::Cli);
+        let now = Instant::now();
+
+        // Click 1: `work` is `u-work`, so plain Open shows Confirm targeting `work`.
+        st.command(now, crate::actions::OPEN_LAST, None);
+        assert!(matches!(
+            &st.dialog,
+            Some(Dialog::Confirm { then: Pending::Open { account, automatic: true, .. }, .. }) if account == "work"
+        ));
+
+        // While the dialog sits open, `work` signs in as someone else (`u-other`).
+        let work_json = claude_switch_core::accounts::claude_json(&roots, &st.config.accounts[1]);
+        std::fs::write(&work_json, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+
+        // 1) Confirm dialog OK re-resolves to `main` and asks for confirmation again instead of starting as `work`.
+        crate::dialogs::click(&mut st, now, crate::dialogs::OK, 0.0);
+        assert!(matches!(
+            st.dialog.take(),
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
+                if target == id && account == "main"
+        ));
+
+        // 2) Confirm dialog OK for automatic Open a copy also re-resolves and reconfirms.
+        st.dialog = Some(Dialog::Confirm {
+            title: "Open a copy as Work?".into(),
+            text: "cold cache".into(),
+            ok: "Continue".into(),
+            then: Pending::Copy { id: id.clone(), account: "work".into(), delete: false, automatic: true },
+        });
+        crate::dialogs::click(&mut st, now, crate::dialogs::OK, 0.0);
+        assert!(matches!(
+            st.dialog.take(),
+            Some(Dialog::Confirm { then: Pending::Copy { id: target, account, delete: false, automatic: true }, .. })
+                if target == id && account == "main"
+        ));
+
+        // 3) Folder-selection deferral (`run_folder_pending`) re-resolves, reconfirms, and keeps the chosen folder.
+        let picked = scratch.join("picked");
+        std::fs::create_dir_all(&picked).unwrap();
+        st.gone_folder_choice = Some((id.clone(), Some(picked.clone())));
+        st.run_folder_pending(
+            now,
+            Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli, automatic: true },
+        );
+        assert!(matches!(
+            st.dialog.take(),
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
+                if target == id && account == "main"
+        ));
+        assert_eq!(st.gone_folder_choice, Some((id.clone(), Some(picked))), "chosen folder is kept for confirmation");
+        st.gone_folder_choice = None;
+
+        // 4) Unverified retry (`reopen`) re-resolves and reconfirms when the live target changed.
+        st.reopen(
+            now,
+            crate::actions::OpenIntent {
+                id: id.clone(),
+                account: "work".into(),
+                app: App::Cli,
+                json: false,
+                folder: None,
+                automatic: true,
+            },
+            true,
+        );
+        assert!(matches!(
+            st.dialog.take(),
+            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true }, .. })
+                if target == id && account == "main"
+        ));
+    }
+
+    /// Review finding 5: when the activity poll advances a session's transcript stamp, an appended
+    /// `session-owner` record updates `Session::owner_uuid` without waiting for a full refresh.
+    #[test]
+    fn activity_poll_updates_cached_session_owner_when_stamp_advances() {
+        use std::io::Write;
+        let (mut st, _scratch, id) = real_owner_app("open-owner-poll", Some("u-main"));
+        let i = st.by_id[&id];
+        let cwd = st.sessions[i].cwd.clone();
+        let file = st.sessions[i].file.clone();
+        st.remember_folder_open(&cwd, "main", App::Cli);
+        assert_eq!(st.sessions[i].owner_uuid.as_deref(), Some("u-main"));
+        assert_eq!(st.session_open(&id), Some(("main".into(), App::Cli)));
+
+        // Append a new owner record (`u-work`) and run the background activity poll.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, r#"{{"type":"session-owner","accountUuid":"u-work"}}"#).unwrap();
+        }
+        let stamp = *st.grouping.transcript_stamps.get(&id).unwrap();
+        let files = [(id.clone(), (file, stamp))].into();
+        let watch = [id.clone()].into();
+        let activity = st.source.activity(&st.config, files, watch, false);
+        assert!(st.apply_activity(activity));
+
+        assert_eq!(st.sessions[st.by_id[&id]].owner_uuid.as_deref(), Some("u-work"));
+        assert_eq!(st.session_open(&id), Some(("work".into(), App::Cli)));
     }
 }
