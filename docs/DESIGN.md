@@ -50,8 +50,34 @@ session). The default desktop data dir is `%APPDATA%\Claude`.
 
 **Running sessions.** `<config dir>/sessions/<pid>.json`:
 `{"pid":…, "sessionId":"<transcript id>", "cwd":"…", "kind":"interactive", "entrypoint":"claude-desktop"|…,
-"hostSessionId":"local_…"}`. The file can outlive its process: a session counts as running only while
-that pid is alive.
+"hostSessionId":"local_…", "version":"…", "pidDomain":"…", "procStart":"…", "startedAt":…}`. The file can outlive its process (Claude Code leaves it behind when it
+ends without cleaning up): a session counts as running only while that pid is alive and its process
+started before the record was last written, so a pid the system has since given to another program
+does not count (`running::record_pid_state`: the process's start time, on Windows, Linux and macOS;
+whether the process exists is checked before reading the record file or its metadata, so a record
+of a confirmed-dead pid removed during a scan never leaves a gap, while a live process's record that
+vanishes mid-read can still report "could not tell").
+Such a record is never a reason to refuse: unreadable or naming no session, it does not leave the
+running-session scan incomplete as a record being written does. On Windows, each full scan removes
+the records whose `"pidDomain"` matches this machine's (`win32:<lowercase DNS hostname>`, as Claude
+Code derives it) and whose process is confirmed gone (and, when the record names another process,
+that one too), in configured accounts' own CLI folders only and never following a symbolic link or
+junction (`running::remove_ended`): one cleanup per folder at a time under a lock file in Switch's
+own state folder (`ended-locks/<hash>.lock`, so nothing is ever written or renamed inside Claude
+Code's `sessions` folder). Right before deleting, Switch re-checks that every parent folder down to
+`sessions` is still a plain directory, opens the record with `DELETE` access and read-only sharing
+(no write or delete sharing, `FILE_FLAG_OPEN_REPARSE_POINT`), re-reads and verifies it is
+byte-for-byte identical to the content judged dead through that handle, confirms the process is
+still dead and the parents are still plain, and deletes through the same handle via
+`SetFileInformationByHandle` with `FileDispositionInfoEx` (`FILE_DISPOSITION_FLAG_DELETE |
+FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`), so the path is never resolved again and another open
+reader does not leave the name delete-pending for Claude Code; if `FileDispositionInfoEx` fails
+(an older Windows, or a filesystem without POSIX delete support such as FAT or some network
+shares), Switch drops the handle and keeps the record. If anything differs, lacks a matching
+`pidDomain`, or cannot be read, the record is kept. Off Windows (Linux, macOS and others) Switch
+does not delete session records at all: ended records are still treated as not running for scans,
+Open and account checks. A record whose pid now belongs to another program is kept until that
+program ends, and so is any record whose process may still be alive or cannot be read.
 
 **Accounts.**
 
@@ -3021,7 +3047,8 @@ this.", and **Check again** reads again after they were closed. "May run" is any
   `%USERPROFILE%\.claude` and holds `%USERPROFILE%\.claude.json` (`running::live_folders` keeps
   the folder each record was found in);
 - a running-session scan that could not read everything, or found a live process whose record
-  names no session yet (one that is starting): then nothing tells that the account is free;
+  names no session yet (one that is starting; not a record written before that process started,
+  which an ended process left behind): then nothing tells that the account is free;
 - a program in one of this window's tabs for that account (a Claude tab or a sign-in tab that
   started seconds ago may not have written its record yet).
 
@@ -3410,10 +3437,10 @@ changing the program).
 ### The version each tab runs, and Claude Code's own updater
 
 Claude Code writes its version into its record of a running session (`<config
-folder>/sessions/<pid>.json`, `"version"`). At each look at the running sessions, Switch reads it
-for each tab's new process (`cc_update/versions.rs`); a record not written yet (Claude Code writes
-it a moment after it starts) is read again at the next looks, up to five times; ended processes
-are forgotten. The tab's tip ends with
+folder>/sessions/<pid>.json`, `"version"`). `running::scan` reads `"version"` together with the
+session id into `Running::version`, and `cc_update/versions.rs` takes each tab's version from that
+already-read record rather than re-reading or caching by pid alone (so pid reuse never credits one
+session's version to another tab). The tab's tip ends with
 "Claude Code 2.1.333", or "Claude Code 2.1.340, newer than the checked 2.1.335"; Settings › Claude
 Code › Updates lists the versions the open tabs run; and a tab on a version newer than the newest
 passed one (Claude Code updated itself, or by hand) gets one warning per version and run: Chat may
