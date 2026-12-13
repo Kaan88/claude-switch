@@ -1,4 +1,4 @@
-//! Housekeeping: what is left behind, with sizes, and its removal (DESIGN.md "Housekeeping").
+//! Housekeeping: a read-only inventory of what is left behind, with sizes (DESIGN.md "Housekeeping").
 //!
 //! [`scan`] only reads: the git worktrees of the session folders' repositories, folders that once
 //! were worktrees and are no longer registered, cargo build output (in the folders the owner named,
@@ -67,6 +67,8 @@ pub struct Worktree {
     pub size: u64,
     /// A running session or an open tab works in it.
     pub busy: bool,
+    /// A failure to read commit history, independent of the working tree check.
+    pub history_error: Option<String>,
     /// Its state could not be read (git's words).
     pub error: Option<String>,
 }
@@ -267,143 +269,7 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
 }
 
 /// The ids of transcripts in account and saved import projects, in lower case.
-pub fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<String>> {
-    scan_transcript_ids(roots, config, &[], |_| Ok(()))
-}
-
-/// Tracks the inputs read by cleanup, so the writer can reject an out-of-date scan without
-/// repeating discovery on the shared queue.
-#[derive(Default)]
-pub struct PresenceInputs {
-    stamps: BTreeMap<PathBuf, Option<(std::time::SystemTime, u64)>>,
-    #[cfg(windows)]
-    directories: Vec<(PathBuf, DirectoryChanges)>,
-}
-
-// Some Windows filesystems return an unchanged directory mtime after a new entry appears.
-// Keep the notification armed from before enumeration through the commit check.
-#[cfg(windows)]
-struct DirectoryChanges(usize);
-
-#[cfg(windows)]
-impl DirectoryChanges {
-    fn watch(path: &Path) -> io::Result<Self> {
-        use std::os::windows::ffi::OsStrExt as _;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FindFirstChangeNotificationW,
-        };
-        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: the path is NUL-terminated and the returned notification is owned by Self.
-        let handle = unsafe {
-            FindFirstChangeNotificationW(name.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME)
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(handle as usize))
-    }
-
-    fn unchanged(&self) -> bool {
-        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
-        // SAFETY: self owns the notification and a zero timeout only polls it.
-        (unsafe { WaitForSingleObject(self.0 as _, 0) }) == WAIT_TIMEOUT
-    }
-}
-
-#[cfg(windows)]
-impl Drop for DirectoryChanges {
-    fn drop(&mut self) {
-        // SAFETY: this is the unique owner of the notification handle.
-        unsafe { windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0 as _) };
-    }
-}
-
-fn input_stamp(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-impl PresenceInputs {
-    pub fn watch(&mut self, path: &Path) -> io::Result<()> {
-        if !self.stamps.contains_key(path) {
-            #[cfg(windows)]
-            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
-                self.directories.push((path.to_owned(), DirectoryChanges::watch(path)?));
-            }
-            self.stamps.insert(path.to_owned(), input_stamp(path)?);
-        }
-        Ok(())
-    }
-
-    pub fn verify(&self) -> Result<(), String> {
-        #[cfg(windows)]
-        for (path, watch) in &self.directories {
-            if !watch.unchanged() {
-                return Err(format!("{} changed during discovery. Look again before removing marks.", path.display()));
-            }
-        }
-        for (path, before) in &self.stamps {
-            if !input_stamp(path).is_ok_and(|now| &now == before) {
-                return Err(format!("{} changed during discovery. Look again before removing marks.", path.display()));
-            }
-        }
-        Ok(())
-    }
-
-    /// Watch session record filenames and updates before checking the running process list.
-    pub fn watch_sessions(&mut self, roots: &Roots, config: &Config) -> io::Result<()> {
-        let mut complete = true;
-        let dirs = crate::running::cli_dirs(roots, config, &mut complete);
-        if !complete {
-            return Err(io::Error::other("could not read the retained accounts"));
-        }
-        let mut seen = HashSet::new();
-        for (cli, _) in dirs {
-            let sessions = cli.join("sessions");
-            self.watch(&sessions)?;
-            let Ok(sessions) = std::fs::canonicalize(sessions) else { continue };
-            if seen.insert(sessions.clone()) {
-                self.watch(&sessions)?;
-                for record in std::fs::read_dir(sessions)? {
-                    let path = record?.path();
-                    if path.extension().is_some_and(|ext| ext == "json") {
-                        self.watch(&path)?;
-                        if std::fs::symlink_metadata(&path).is_ok_and(|meta| is_link(&meta)) {
-                            self.watch(&std::fs::canonicalize(&path)?)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn transcript_ids(
-        &mut self,
-        roots: &Roots,
-        config: &Config,
-        additional_imports: &[String],
-    ) -> io::Result<HashSet<String>> {
-        let accounts = roots.accounts_dir();
-        self.watch(&accounts)?;
-        if let Ok(canonical) = std::fs::canonicalize(&accounts) {
-            self.watch(&canonical)?;
-        }
-        scan_transcript_ids(roots, config, additional_imports, |path| self.watch(path))
-    }
-}
-
-fn scan_transcript_ids(
-    roots: &Roots,
-    config: &Config,
-    additional_imports: &[String],
-    mut watch: impl FnMut(&Path) -> io::Result<()>,
-) -> io::Result<HashSet<String>> {
+fn transcript_ids(roots: &Roots, config: &Config) -> io::Result<HashSet<String>> {
     let mut ids = HashSet::new();
     let mut seen_roots = HashSet::new();
     let mut seen_projects = HashSet::new();
@@ -413,12 +279,12 @@ fn scan_transcript_ids(
         return Err(io::Error::other("could not read the retained accounts"));
     }
     let mut projects_dirs: Vec<_> = dirs.into_iter().map(|(cli, _)| (cli.join("projects"), false)).collect();
-    for import in std::iter::once(&config.import_folder).chain(additional_imports).filter(|p| !p.trim().is_empty()) {
-        let picked = Path::new(import);
+    if !config.import_folder.trim().is_empty() {
+        let picked = Path::new(&config.import_folder);
         if !picked.is_absolute() {
             return Err(io::Error::other(format!("import source is not absolute: {}", picked.display())));
         }
-        watch(picked)?;
+
         let cli = crate::import::claude_dir(picked)
             .ok_or_else(|| io::Error::other(format!("could not read import source {}", picked.display())))?;
         projects_dirs.push((cli.join("projects"), true));
@@ -426,7 +292,6 @@ fn scan_transcript_ids(
     for (projects, required) in projects_dirs {
         // A broken link on the way to projects is an error, not absence.
         for ancestor in projects.ancestors() {
-            watch(ancestor)?;
             match std::fs::symlink_metadata(ancestor) {
                 Ok(_) if !std::fs::metadata(ancestor)?.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
                 Ok(_) => break,
@@ -448,14 +313,14 @@ fn scan_transcript_ids(
         if !seen_roots.insert(canonical.clone()) {
             continue;
         }
-        watch(&canonical)?;
+
         for folder in std::fs::read_dir(canonical)? {
             let folder = folder?;
             let meta = std::fs::symlink_metadata(folder.path())?;
             if !meta.is_dir() && !is_link(&meta) {
                 continue;
             }
-            watch(&folder.path())?;
+
             let project = std::fs::canonicalize(folder.path())?;
             if !std::fs::metadata(&project)?.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
@@ -463,7 +328,7 @@ fn scan_transcript_ids(
             if !seen_projects.insert(project.clone()) {
                 continue;
             }
-            watch(&project)?;
+
             for file in std::fs::read_dir(project)? {
                 let path = file?.path();
                 if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
@@ -684,8 +549,10 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
         locked: l.locked,
         gone,
         size: 0,
+        history_error: None,
         error: (l.prunable && !gone).then(|| "Git marks this existing folder as prunable".into()),
     };
+    w.history_error = read_commit_state(&mut w).err().map(|e| e.to_string());
     if w.error.is_some() {
         return w;
     }
@@ -698,7 +565,6 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
 
 /// A missing checkout can still have staged changes in its linked-worktree index.
 fn read_missing_state(w: &mut Worktree) -> io::Result<()> {
-    read_commit_state(w)?;
     let marker = key(&w.path.join(".git"));
     let mut record = None;
     for entry in std::fs::read_dir(w.repo.join(".git/worktrees"))? {
@@ -713,6 +579,8 @@ fn read_missing_state(w: &mut Worktree) -> io::Result<()> {
     check_path(&record.join("index"))?;
     let gitdir = record.to_str().ok_or(io::ErrorKind::InvalidData)?;
     let workdir = w.repo.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    let checkout = ["--git-dir", gitdir, "--work-tree", workdir];
+    check_index(&w.repo, &checkout)?;
     let staged = git(
         &w.repo,
         &[
@@ -734,21 +602,47 @@ fn read_missing_state(w: &mut Worktree) -> io::Result<()> {
     Ok(())
 }
 
-/// Changes, ignored files, merged and unpushed, read again.
+/// Validate the effective configuration and all locations where a split-index file can live.
+/// These plumbing queries do not load the index.
+fn check_index(dir: &Path, checkout: &[&str]) -> io::Result<()> {
+    let keys =
+        git_output(git_command(dir).args(checkout).args(["config", "--includes", "--null", "--name-only", "--list"]))?;
+    if keys.split_terminator('\0').any(|key| {
+        key == "core.fsmonitor"
+            || (key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")))
+    }) {
+        return Err(io::Error::other("work state not checked (filters or fsmonitor configured)"));
+    }
+    let skip_split_index = || io::Error::other("work state not checked (split index)");
+    if keys.split_terminator('\0').any(|key| key == "core.splitindex") {
+        return Err(skip_split_index());
+    }
+    let args = ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "index"];
+    let output = git_output(git_command(dir).args(checkout).args(args))?;
+    let paths: Vec<_> = output.lines().map(Path::new).collect();
+    let [git_dir, common_dir, index] = paths.as_slice() else {
+        return Err(io::Error::other("could not verify Git index locations"));
+    };
+    check_path(index)?;
+    let parent = index.parent().ok_or_else(|| io::Error::other("could not verify the Git index directory"))?;
+    for directory in BTreeSet::from([*git_dir, *common_dir, parent]) {
+        check_path(directory)?;
+        for entry in std::fs::read_dir(directory)? {
+            if entry?.file_name().to_string_lossy().to_ascii_lowercase().starts_with("sharedindex.") {
+                return Err(skip_split_index());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Changes and ignored files, when Git can check them without refreshing a split index.
 fn read_state(w: &mut Worktree) -> io::Result<()> {
     check_path(&w.path.join(".git"))?;
     if key(&crate::grouping::project(&w.path).root) != key(&w.repo) {
         return Err(io::Error::other("the folder no longer belongs to the listed repository"));
     }
-    // Read effective config, including includes and worktree-specific settings, with no overrides.
-    // An unreadable config also stops the status check.
-    let keys = git_output(git_command(&w.path).args(["config", "--includes", "--null", "--name-only", "--list"]))?;
-    if keys.split_terminator('\0').any(|key| {
-        key == "core.fsmonitor"
-            || (key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process")))
-    }) {
-        return Err(io::Error::other("work state not checked (filters configured)"));
-    }
+    check_index(&w.path, &[])?;
     let tracked = git(&w.path, &["ls-files", "-v", "-z"])?;
     if tracked.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
         return Err(io::Error::other("git is skipping files or has unmerged entries"));
@@ -789,7 +683,7 @@ fn read_state(w: &mut Worktree) -> io::Result<()> {
     if head != w.head {
         return Err(io::Error::other("the checkout changed while Git was reading it"));
     }
-    read_commit_state(w)
+    Ok(())
 }
 
 fn read_commit_state(w: &mut Worktree) -> io::Result<()> {

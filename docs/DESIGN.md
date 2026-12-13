@@ -4095,12 +4095,11 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 ## Housekeeping
 
 **Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
-what is left behind, with sizes. Worktrees, former worktrees, Cargo build output and handover
-notes are list-only. The page removes only exact verified marks entries after confirmation
-(`claude_switch_core::housekeeping`, `bins/claude-switch/src/housekeeping.rs`).
-Looking and removing run off the window's thread; the page says "Looking…" and "Removing…" meanwhile.
-If it is closed while a removal runs, a notice says afterwards how it went. `--demo` lists made-up rows
-and removes nothing.
+what is left behind, with sizes (`claude_switch_core::housekeeping`,
+`bins/claude-switch/src/housekeeping.rs`). It is a read-only inventory. It never writes, moves or
+deletes files. Scans run off the window thread while the page says "Looking…". Each scan carries a
+generation number so reopening the page drops stale results. **Look again** starts a fresh scan.
+`--demo` lists made-up rows.
 
 What it lists, in sections:
 
@@ -4114,11 +4113,13 @@ What it lists, in sections:
   whether its folder is gone (git still lists it). Its size includes everything in it (its `target`
   too). **All worktrees are list-only**, including clean checkouts and registrations whose folder
   is gone. The page shows work, lock and activity status, and offers a copyable manual Git command.
-  When effective Git configuration contains a clean or process filter or fsmonitor, the page reports
-  that the work state was not checked and skips content status. Status on other checkouts
-  skips submodule working-directory checks, and inventory runs with optional Git locks disabled.
-  For missing checkouts the page reads the per-worktree index when available and shows a
-  `git worktree prune` dry run, since that index can still hold staged work.
+  Commit history is checked independently of the index. The page skips index checks when Git
+  configures a clean or process filter, fsmonitor or `core.splitIndex`, or when a
+  `sharedindex.*` file is present. The row explains why the work state was not checked and
+  still shows any available history. Status skips submodule working-directory checks, and
+  inventory runs with optional Git locks disabled. When a missing checkout's per-worktree index
+  can be read under these rules, the page reports staged changes. It offers a copyable
+  `git worktree prune` dry-run command.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
   record that is confirmed missing (`NotFound`) and whose main repository's `git worktree list
   --porcelain` succeeds and confirms the folder is unregistered (on any git error, kept). Looked for
@@ -4130,12 +4131,13 @@ What it lists, in sections:
   a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
   link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
   attempting delivery.
-- **Session marks**: saved `marks.json` entries whose session has no transcript in an account or
-  known Import sessions source and is
-  not in the list, and whose recorded transcript path is gone from disk ("67 of 258 entries"). An
-  entry that records no transcript, or that waits for a handover's new session, is not listed; if
-  any account's `projects` folder cannot be read, none are listed or removed.
-  (These also expire by themselves after 90 days of absence: "Recent sessions and local marks".)
+- **Session marks**: a count of saved `marks.json` entries whose session is absent from the
+  session list and whose transcript was not found at its recorded path, in configured or
+  retained accounts, or in the saved Import sessions source. The section lists each session's
+  saved name or ID. It excludes entries without a recorded transcript and entries waiting for
+  a handover's new session. If an account or saved import source cannot be read, the page
+  reports the incomplete scan. Normal session refreshes prune marks after at least 90 days of
+  observed absence (see "Recent sessions and local marks").
 - **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
   folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
   Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
@@ -4145,19 +4147,6 @@ What it lists, in sections:
   free space and size. Each verified Cargo-tagged folder is list-only and offers its exact path
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
   folder and its contents.
-
-The verified stale marks group has the only checkbox. **Remove…** shows the selection before
-**Remove** saves off the window's thread. **Back** is the default on Enter. Each scan carries a
-generation number so reopening the page drops stale results.
-
-The Housekeeping worker checks transcripts and running sessions, including retained accounts,
-linked projects and saved Import sessions sources. An incomplete check keeps the selection.
-The shared writer locks and reads the current marks document, checks for changes to the scanned
-inputs and recorded transcript paths, and removes only exact entries that still match the
-selection. On Windows, directory change notifications detect new or moved files even when a
-directory timestamp is unchanged. Pending window edits stay in memory. The result counts entries
-removed from disk.
-**Look again** reads everything afresh.
 
 ## Background notices and notification area
 

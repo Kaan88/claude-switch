@@ -48,6 +48,30 @@ fn by_name<'a>(found: &'a Found, name: &str) -> &'a Worktree {
     found.worktrees.iter().find(|w| w.path.file_name().is_some_and(|n| n == name)).unwrap_or_else(|| panic!("{name}"))
 }
 
+type FileSnapshot = BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime, Option<std::time::SystemTime>)>;
+
+fn snapshot_files(root: &Path) -> FileSnapshot {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let metadata = entry.metadata().unwrap();
+                files.insert(
+                    path.clone(),
+                    (std::fs::read(path).unwrap(), metadata.modified().unwrap(), metadata.created().ok()),
+                );
+            }
+        }
+    }
+    files
+}
+
 #[test]
 fn worktrees_are_listed_with_the_work_in_them() {
     let t = TempDir::new("hk-worktrees");
@@ -68,7 +92,9 @@ fn worktrees_are_listed_with_the_work_in_them() {
     std::fs::remove_dir_all(&gone).unwrap();
     let mut places = places(&[&main.join("src-not-there"), &main]);
     places.busy = vec![used.join("sub")];
+    let before = snapshot_files(&t.0);
     let found = scan(&places, &roots, &config, &HashSet::new());
+    assert_eq!(snapshot_files(&t.0), before);
     assert!(found.problems.is_empty(), "{:?}", found.problems);
     assert_eq!(found.worktrees.len(), 5, "the main worktree is not listed");
 
@@ -236,7 +262,7 @@ fn saved_handover_notes_are_listed_with_their_marker_status() {
 }
 
 #[test]
-fn marks_of_sessions_whose_transcripts_are_gone_are_listed_and_forgotten() {
+fn marks_with_missing_transcripts_are_listed_as_orphans() {
     let t = TempDir::new("hk-marks");
     let roots = t.roots();
     let there = t.0.join("there.jsonl");
@@ -257,29 +283,6 @@ fn marks_of_sessions_whose_transcripts_are_gone_are_listed_and_forgotten() {
     std::fs::remove_file(t.0.join("gone.jsonl")).unwrap();
     assert_eq!(marks.stale(&present), vec!["b-gone"]);
     assert!(marks.folder_hidden("folder"), "folders are not touched");
-}
-
-#[test]
-fn locked_marks_cleanup_removes_only_the_verified_spelling() {
-    let t = TempDir::new("hk-mark-case");
-    let roots = t.roots();
-    let present = t.0.join("present.jsonl");
-    put(&present, "{}");
-    let data = serde_json::json!({"sessions": {
-        "ABC": { "file": present, "name": "Keep" },
-        "abc": { "file": t.0.join("missing.jsonl"), "name": "Remove" }
-    }});
-    put(&roots.config_file().with_file_name("marks.json"), &data.to_string());
-    let listed = crate::marks::Marks::load(&roots).unwrap();
-    assert_eq!(listed.stale(&|_| false), vec!["abc"]);
-    let removed =
-        crate::marks::Marks::save_forgetting_stale(&roots, &listed, &["abc".into()], &HashSet::new(), || Ok(()))
-            .unwrap();
-    assert_eq!(removed, ["abc"]);
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(roots.config_file().with_file_name("marks.json")).unwrap()).unwrap();
-    assert_eq!(saved["sessions"]["ABC"]["name"], "Keep");
-    assert!(saved["sessions"].get("abc").is_none());
 }
 
 #[test]
@@ -330,6 +333,7 @@ fn the_porcelain_list_is_read_block_by_block() {
         gone: false,
         size: 0,
         busy: false,
+        history_error: None,
         error: None,
     };
     assert_eq!(w.kept().as_deref(), Some("Locked in git"));
@@ -468,7 +472,7 @@ fn unreadable_account_projects_is_treated_as_error_not_empty() {
 }
 
 #[test]
-fn rejects_marks_cleanup_when_import_projects_change_after_discovery() {
+fn inventory_includes_transcripts_from_the_saved_import_source() {
     let t = TempDir::new("hk-import-presence");
     let roots = t.roots();
     let mut config = config_with(&roots, &[]);
@@ -476,11 +480,8 @@ fn rejects_marks_cleanup_when_import_projects_change_after_discovery() {
     let project = import.join("projects/copied");
     std::fs::create_dir_all(&project).unwrap();
     config.import_folder = import.to_string_lossy().into_owned();
-    let mut inputs = PresenceInputs::default();
-    assert!(inputs.transcript_ids(&roots, &config, &[]).unwrap().is_empty());
-    assert_eq!(inputs.verify(), Ok(()));
+    assert!(transcript_ids(&roots, &config).unwrap().is_empty());
     put(&project.join("moved.jsonl"), "{}");
-    assert!(inputs.verify().is_err());
     assert!(transcript_ids(&roots, &config).unwrap().contains("moved"));
     config.import_folder = t.0.join("unavailable").to_string_lossy().into_owned();
     assert!(transcript_ids(&roots, &config).is_err());
@@ -512,8 +513,13 @@ fn inventory_does_not_run_clean_filters_or_fsmonitor() {
 
     let clean = "printf invoked > filter-ran; cat";
     run(&main, &["config", "filter.audit.clean", clean]);
+    let before = snapshot_files(&t.0);
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(by_name(&found, "work").error.as_deref(), Some("work state not checked (filters configured)"));
+    let worktree = by_name(&found, "work");
+    assert_eq!(worktree.error.as_deref(), Some("work state not checked (filters or fsmonitor configured)"));
+    assert!(worktree.history_error.is_none());
+    assert_eq!((worktree.merged, worktree.unpushed), (false, 2));
+    assert_eq!(snapshot_files(&t.0), before);
     assert!(!work.join("filter-ran").exists());
     // Control: the same checkout, edits and config do invoke the filter with ordinary status.
     run(&work, &["status", "--porcelain"]);
@@ -522,16 +528,78 @@ fn inventory_does_not_run_clean_filters_or_fsmonitor() {
 
     run(&main, &["config", "--unset", "filter.audit.clean"]);
     run(&main, &["config", "filter.audit.process", "printf invoked > filter-ran"]);
+    let before = snapshot_files(&t.0);
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(by_name(&found, "work").error.as_deref(), Some("work state not checked (filters configured)"));
+    assert_eq!(
+        by_name(&found, "work").error.as_deref(),
+        Some("work state not checked (filters or fsmonitor configured)")
+    );
+    assert_eq!(snapshot_files(&t.0), before);
     assert!(!work.join("filter-ran").exists());
 
     run(&main, &["config", "--unset", "filter.audit.process"]);
     run(&main, &["config", "core.fsmonitor", "true"]);
+    let before = snapshot_files(&t.0);
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(by_name(&found, "work").error.as_deref(), Some("work state not checked (filters configured)"));
+    assert_eq!(
+        by_name(&found, "work").error.as_deref(),
+        Some("work state not checked (filters or fsmonitor configured)")
+    );
+    assert_eq!(snapshot_files(&t.0), before);
     run(&main, &["config", "--unset", "core.fsmonitor"]);
     let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
     assert_eq!(by_name(&found, "work").changes, 1);
     assert!(!work.join("filter-ran").exists());
+}
+
+#[test]
+fn inventory_keeps_split_indexes_untouched_for_live_and_missing_checkouts() {
+    let t = TempDir::new("hk-split-index");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let main = repo(&t.0);
+    let live = t.0.join("live");
+    let gone = t.0.join("gone");
+    for path in [&live, &gone] {
+        run(
+            &main,
+            &["worktree", "add", "-q", "-b", path.file_name().unwrap().to_str().unwrap(), path.to_str().unwrap()],
+        );
+    }
+    let check = || {
+        let before = snapshot_files(&t.0);
+        let found = scan(&places(&[&main]), &roots, &config, &HashSet::new());
+        for name in ["live", "gone"] {
+            let worktree = by_name(&found, name);
+            assert!(worktree.error.as_deref().is_some_and(|error| error.contains("split index")), "{worktree:?}");
+            assert!(worktree.history_error.is_none());
+            assert!(worktree.merged);
+        }
+        assert_eq!(snapshot_files(&t.0), before);
+        found
+    };
+    run(&main, &["config", "core.splitIndex", "true"]);
+    check();
+    run(&main, &["config", "--unset", "core.splitIndex"]);
+    for path in [&live, &gone] {
+        run(path, &["update-index", "--split-index"]);
+    }
+    let files = snapshot_files(&t.0);
+    let shared_indexes: Vec<_> =
+        files.keys().filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sharedindex.")).collect();
+    assert_eq!(shared_indexes.len(), 2);
+    for path in shared_indexes {
+        // Git can refresh a shared index's mtime on read, without changing its bytes.
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10_000_000)),
+            )
+            .unwrap();
+    }
+    std::fs::remove_dir_all(&gone).unwrap();
+    assert!(by_name(&check(), "gone").gone);
 }

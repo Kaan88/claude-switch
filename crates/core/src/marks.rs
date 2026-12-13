@@ -85,16 +85,11 @@ pub struct ContinuationMarks([Option<Value>; 3]);
 
 const LINK_FIELDS: [&str; 3] = ["name", "parentSessionId", "handoverFrom"];
 
-fn decode_document(path: &Path, bytes: &[u8]) -> Result<Value, Refusal> {
-    let data: Value = serde_json::from_slice(bytes).map_err(|e| io_refusal("decode", path, &e))?;
+fn decode(path: &Path, bytes: &[u8]) -> Result<Value, Refusal> {
+    let mut data: Value = serde_json::from_slice(bytes).map_err(|e| io_refusal("decode", path, &e))?;
     if !data.is_object() || ["sessions", "folders"].iter().any(|k| data.get(k).is_some_and(|v| !v.is_object())) {
         return Err(Refusal::Io(format!("The structure of {} is not recognized.", path.display())));
     }
-    Ok(data)
-}
-
-fn decode(path: &Path, bytes: &[u8]) -> Result<Value, Refusal> {
-    let mut data = decode_document(path, bytes)?;
     // An earlier version's merge could leave `"id": null`, which refused every mark for that
     // entry; it holds nothing, so it is dropped (other unrecognized entries are kept as they are).
     for group in ["sessions", "folders"] {
@@ -191,46 +186,6 @@ impl Marks {
         let _lock = lock_beside(&path)?;
         self.take_disk(&path)?;
         self.write_locked(&path)
-    }
-
-    /// Removes exact entries from the saved document. Window edits are never part of this write.
-    pub fn save_forgetting_stale(
-        roots: &Roots,
-        listed: &Self,
-        ids: &[String],
-        present: &std::collections::HashSet<String>,
-        verify: impl FnOnce() -> Result<(), String>,
-    ) -> Result<Vec<String>, Refusal> {
-        let path = path(roots);
-        let _lock = lock_beside(&path)?;
-        let Some(bytes) = read(&path)? else { return Ok(Vec::new()) };
-        let mut document = decode_document(&path, &bytes)?;
-        let Some(sessions) = document.get_mut("sessions").and_then(Value::as_object_mut) else { return Ok(Vec::new()) };
-        let removed: Vec<_> = ids
-            .iter()
-            .filter(|id| {
-                sessions.get(*id).is_some_and(|entry| {
-                    entry == &listed.data["sessions"][*id] && is_stale(id, entry, &|id| present.contains(id))
-                }) && sessions.remove(*id).is_some()
-            })
-            .cloned()
-            .collect();
-        if !removed.is_empty() {
-            verify().map_err(Refusal::Io)?;
-            write_private(&path, &json_bytes(&path, &document)?)?;
-        }
-        Ok(removed)
-    }
-
-    /// Reflect a completed disk cleanup without replacing any unrelated or newer window edits.
-    pub fn adopt_housekeeping_removals(&mut self, listed: &Self, removed: &[String]) {
-        if let Some(sessions) = self.data.get_mut("sessions").and_then(Value::as_object_mut) {
-            for id in removed {
-                if sessions.get(id) == listed.data["sessions"].get(id) {
-                    sessions.remove(id);
-                }
-            }
-        }
     }
 
     /// Takes in what a save made of `sent`, a copy of these marks handed to another thread:
@@ -513,11 +468,6 @@ impl Marks {
     /// How many sessions have an entry.
     pub fn session_count(&self) -> usize {
         self.data["sessions"].as_object().map_or(0, serde_json::Map::len)
-    }
-
-    /// A pending edit to a selected entry should survive a Housekeeping request.
-    pub fn has_pending_session_edit(&self, id: &str) -> bool {
-        self.data["sessions"].get(id) != self.base["sessions"].get(id)
     }
 
     /// The sessions whose entries are left behind (Housekeeping): `present` does not know the id
