@@ -276,18 +276,22 @@ fn a_folder_that_is_not_on_disk_is_dropped_once_the_worker_has_looked() {
 
 #[test]
 fn the_filter_takes_every_word_then_falls_back_to_a_fuzzy_match() {
+    use crate::testing::native;
+
     let st = state(&[
-        (r"C:\Users\d\Desktop\kweb-mail", 1),
-        (r"C:\Users\d\Documents\Sfera", 2),
-        (r"C:\Users\d\Desktop\claude-switch\bins", 3),
-        (r"C:\Users\d\Desktop\mail-notes", 4),
+        (&native(r"C:\Users\d\Desktop\kweb-mail"), 1),
+        (&native(r"C:\Users\d\Documents\Sfera"), 2),
+        (&native(r"C:\Users\d\Desktop\claude-switch\bins"), 3),
+        (&native(r"C:\Users\d\Desktop\mail-notes"), 4),
     ]);
     let all = st.recent_folders();
     let names = |q: &str| matching(&all, q).into_iter().map(|i| all[i].name.clone()).collect::<Vec<_>>();
     assert_eq!(names(" "), ["kweb-mail", "Sfera", "bins", "mail-notes"]);
     assert_eq!(names("MAIL"), ["kweb-mail", "mail-notes"], "newest first, whatever the case");
     assert_eq!(names("desktop mail"), ["kweb-mail", "mail-notes"]);
-    assert_eq!(names("switch/bins/"), ["bins"], "either separator");
+    assert_eq!(names("switch/bins/"), ["bins"], "forward slashes, including a trailing separator");
+    #[cfg(windows)]
+    assert_eq!(names(r"switch\bins\"), ["bins"], "Windows backslashes work too");
     assert_eq!(names("sfr"), ["Sfera"], "letters in order");
     assert!(names("zzzz").is_empty());
 }
