@@ -1,18 +1,21 @@
 # Where this stands and what is next
 
-Updated 2026-12-13. Read `DESIGN.md` first.
+Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.22 (tag `v0.1.22`, 2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
+- **Last release:** 0.1.23 (tag `v0.1.23`, 2026-12-14; #49 and #57 merged after it). 0.1.22 (2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
   sessions; 0.1.21 Claude Code 2.1.340's screens, goals that end on MET, your own Claude Code version; 0.1.22 Codex
   app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.
 - **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
   top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
-- **Compatibility issues #40 and #42:** Claude Code
-  2.1.341 and 2.1.346 failing the daily check (readers fixed on `todo/cc-compat`; a live `cli-compat` run of
-  2.1.346 against that branch on 2026-12-13 read 222 of 227 states; the two scripts left are changed there and wait
-  for another live run, which needs the owner's go-ahead).
+- **Compatibility issues #40 and #42:** Claude Code 2.1.341 and 2.1.346 failed the daily check against 0.1.22;
+  the readers are fixed in 0.1.23. The scheduled run skips versions it has checked, so once 0.1.23 is published,
+  start `cli-compat` by hand from `main` to check and publish 2.1.346 again, then close both issues.
+- **DeepSeek for the check was tried and dropped (2026-12-14, PR #58 closed, issue #59):** Claude Code runs on
+  DeepSeek's Anthropic-compatible API and all nine JSON-mode scenarios passed, but 34 of 37 terminal scripts differ
+  (model and billing footer, picker, first-party settings), so it cannot stand in for the real screens. The secret
+  `DEEPSEEK_API_KEY` stays in the repository, unused.
 - **In a cloud session (Linux container, no Windows desktop):** `cargo build`, `cargo test --workspace`, clippy and
   fmt run there (the Linux port is in `main`); the Windows and macOS halves are checked by CI's other jobs, so push a
   branch, open a PR and let CI pass before merging. Not available there: the running app on the owner's PC, the
@@ -45,6 +48,12 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 
 ## Open
 
+- **Chat may not read the idle prompt when Claude Code is billed through an API key or another provider**
+  (2026-12-14). In the DeepSeek trial run of `cli-compat` (issue #59, run 49182674037) the most common difference
+  was Chat reading the idle prompt as `unknown`; the footer there shows the model and "API Usage Billing" instead
+  of a plan. Confirm first with a real Anthropic API key (no subscription) in a terminal-backed Chat tab, using the
+  recordings in that run's artifact; if it reproduces, teach the prompt reader that footer and add those screens to
+  the recorder's fixtures. Not checked on Bedrock, Vertex or a proxy.
 - **Windows session-naming test can miss its startup file.** The 10 s cancellation fallback can fire before PowerShell writes `started.txt`. Wait for the file instead of reading it once after cancellation (`crates/core/src/naming.rs:428-434`).
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
