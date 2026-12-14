@@ -3,7 +3,13 @@
 ## Unreleased
 
 - **Long pastes sent from Chat stay as cards in the conversation.** Each sent paste card opens in the viewer with Copy, Find searches inside it, the bubble's Copy still gives the full message (keeping original line endings on Windows), and `sent-pastes.json` remembers the ranges without storing message text.
+- **Housekeeping… explains why every group stays list-only.** No group's removal can be proved to preserve work through path-based Recycle Bin/Trash calls without writing Git commands or risking unmarked handover notes, repurposed build folders or forgotten import sources, so Housekeeping keeps all five kinds read-only and states the reason in each group's hint.
+- **Housekeeping… groups findings by kind, largest first.** A summary line at the top shows total size and the biggest groups; each group is a collapsible section (small and empty groups start collapsed, and toggles stay remembered while the page is open) with items sorted by size, a plain safety hint from what the scan knows, and non-destructive Open folder and Copy actions.
+- **Handed-over sessions are removed once their successor is done.** Automatic handovers keep the old session while the new one works (so it can read the old transcript), and Switch moves the old session to the Recycle Bin (or Trash on Linux and macOS) once its successor ends or hands over again, including older sessions in a handover chain. Pinned sessions, originals that gained new turns, and sessions whose successor never started stay. Controlled by Settings › Handovers › "Remove a handed-over session once its successor is done" (on by default).
+- **Offer a handover after a long idle.** When a tab holding at least 80K tokens (configurable in Settings › Handovers) is used again after its prompt cache has expired (1 hour on subscription plans; 5 minutes when the transcript reports 5m caching), Switch shows a non-modal bar offering to hand over in place from the transcript alone instead of rewriting the whole context to the cache.
+- **Automatic handover is chosen by the agent unless you say otherwise.** Settings › Handovers › Automatic handover moment now defaults to "Chosen by the agent" (a config without the choice gets it); "At the threshold" stays one click away and a saved choice is kept. It only matters where automatic handover is on.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
+- A ChatGPT handover whose link the shell refuses stays offered at the next start (with the exact text submitted), and retrying it clears its earlier revisions' marks without touching unrelated reviews.
 
 ## 0.1.23 (2026-12-14)
 

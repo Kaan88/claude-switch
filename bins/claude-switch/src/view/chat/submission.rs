@@ -319,6 +319,11 @@ impl Chat {
         self.queue.is_some() || self.waiting().is_some() || self.enter_only()
     }
 
+    /// True while Chat is working or has queued/staged sends (suppresses the idle handover offer).
+    pub(crate) fn idle_busy(&self) -> bool {
+        self.locked() || !self.outbox.is_empty() || self.last_gate == Some(Gate::Running)
+    }
+
     pub(super) fn editor_locked(&self) -> bool {
         self.effort_step.is_none() && self.locked()
     }

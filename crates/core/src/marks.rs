@@ -659,6 +659,10 @@ impl Marks {
         self.data["sessions"][id]["pendingPinFile"].as_str().map(Path::new) == Some(file)
     }
 
+    pub fn has_pending_handover_pin(&self, id: &str) -> bool {
+        self.data["sessions"][id].get("pendingPinFile").is_some_and(Value::is_string)
+    }
+
     /// Re-read, judge the pin, and move it under the same lock. A second window or a restart
     /// may have completed the move, or the user may have removed the pin in between.
     pub fn finish_handover_pin(&mut self, roots: &Roots, id: &str, file: &Path) -> Result<(), Refusal> {

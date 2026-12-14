@@ -178,11 +178,20 @@ pub fn chatgpt_link(folder: &Path, text: &str, saved: &Path) -> Result<(String, 
 }
 
 #[cfg(windows)]
-fn open_link(url: &str, saved: &Path) -> Result<(), String> {
+fn open_link(
+    url: &str,
+    saved: &Path,
+    on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
+) -> Result<(), String> {
     // Queued off the window thread (`shell_open`); a refusal by the shell is shown when it comes,
     // with where the saved handover is, so it can be tried again.
     let hint = format!("The handover is saved at {}; start it again from there.", saved.display());
-    match crate::shell_open::open("Could not open the ChatGPT app", "open", url.into(), Some(hint)) {
+    match crate::shell_open::open(
+        "Could not open the ChatGPT app",
+        "open",
+        url.into(),
+        crate::shell_open::Opts { hint: Some(hint), on_ok },
+    ) {
         Ok(crate::shell_open::Outcome::Queued) => Ok(()),
         Ok(crate::shell_open::Outcome::Pending) => {
             Err("The ChatGPT app is already being asked to open this chat; wait for Windows to answer.".into())
@@ -192,7 +201,7 @@ fn open_link(url: &str, saved: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn open_link(_: &str, _: &Path) -> Result<(), String> {
+fn open_link(_: &str, _: &Path, _: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>) -> Result<(), String> {
     Err("The ChatGPT app link opens on Windows only.".into())
 }
 
@@ -483,20 +492,22 @@ impl AppState {
     }
 
     /// A new ChatGPT app chat in the session's folder with the handover in its message box.
-    /// The demo builds the link and opens nothing.
+    /// The demo builds the link and opens nothing. `on_ok` runs on the shell thread only after
+    /// the shell accepted the link, and never after a refusal.
     /// Answers the link and whether it carries the note itself (`chatgpt_link`).
     pub fn continue_in_chatgpt(
         &mut self,
         session: &Session,
         text: &str,
         saved: &Path,
+        on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     ) -> Result<(String, bool), String> {
         if !self.source.is_demo() && !session.cwd.is_dir() {
             return Err("The original session folder is not available.".into());
         }
         let (url, whole) = chatgpt_link(&session.cwd, text, saved)?;
         if !self.source.is_demo() {
-            open_link(&url, saved)?;
+            open_link(&url, saved, on_ok)?;
         }
         Ok((url, whole))
     }

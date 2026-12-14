@@ -1294,7 +1294,7 @@ impl View {
                 }
             }
             LineKind::Assistant => {
-                self.chat.usage(offset, &value["message"]);
+                self.chat.usage(offset, &value);
                 let phase = match value["message"]["stop_reason"].as_str() {
                     Some("end_turn") if !blocks(content).any(|b| b["type"] == "tool_use") => ChatPhase::EndTurn,
                     Some("tool_use") => ChatPhase::Active,

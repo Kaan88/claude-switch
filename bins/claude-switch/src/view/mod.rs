@@ -444,6 +444,10 @@ impl Pane {
         self.verified_path.as_deref()
     }
 
+    pub(crate) fn chat_info(&self) -> &claude_switch_core::transcript::ChatInfo {
+        &self.model.chat
+    }
+
     /// Where the transcript of `id`, the session this pane is pinned to, is or will be written:
     /// its verified file, else the file Claude Code is awaited to write (after `/clear`, in the
     /// project folder of the folder it runs in, or beside the session it came from).

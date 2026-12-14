@@ -1193,6 +1193,21 @@ impl AppState {
             self.chat_run_slash(cx, line, true);
             return;
         }
+        // Before sending an ordinary message into a cold, large context: hold the draft while the
+        // idle handover offer is active so the user can choose Hand over or Continue here without
+        // paying the full cache rewrite first.
+        let check_idle = control == Control::Send && !chat.editor_locked() && !chat.shell_mode;
+        if check_idle && self.shown_idle_offer(cx.now()).is_some() {
+            self.toast(
+                "This tab's prompt cache has expired: choose Hand over or Continue here above.".into(),
+                cx.now(),
+            );
+            cx.request_redraw_all();
+            return;
+        }
+        let Some(tab) = self.tabs.shown_mut() else { return };
+        let Some(pane) = &mut tab.pane else { return };
+        let chat = &mut pane.chat;
         match control {
             Control::Drawer => chat.toggle_drawer(),
             Control::Open if chat.drawer == Drawer::Closed => chat.open_drawer(),

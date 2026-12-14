@@ -28,6 +28,7 @@ pub mod folder_defaults;
 pub mod fulltext;
 pub mod goal;
 pub mod grouping;
+pub mod handed_over;
 pub mod helpers;
 pub mod housekeeping;
 pub mod import;
