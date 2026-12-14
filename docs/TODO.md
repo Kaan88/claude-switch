@@ -49,8 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Shell calls on the window thread** (owner, 2026-12-13: next release): the toolkit's `open_file` and `open_url`, the Recycle Bin deletes and the tray icon still call the shell on the window thread and can freeze Switch; move them off it as `shell_open.rs` did for the ChatGPT link.
-  - Move launch preparation's settings sync, which parses whole profiles, off the window thread (`launch.rs`, `settings_sync/plan.rs`).
 - **Saved tabs and the checked Claude Code copy** (next release): carry forward #49's launch-time reservation
   for deferred JSON tabs. To see the race on 0.1.23, restore a background JSON tab, wait for its initial
   reservation to expire, open the session in another window, then show the restored tab
@@ -152,6 +150,11 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Shell calls off the window thread** (owner, 2026-12-13; merged 2026-12-14, PR #68): file and link opens, Recycle
+  Bin deletes (at most 4 at once, the session kept listed until success), every `Shell_NotifyIconW` call (one ordered
+  worker) and pre-launch settings sync (only when a stamp changed, launches deduplicated) run off the window thread.
+  Checked: `cargo test --workspace` (3,296 passed after merging #62), CI on Windows and Linux, CodeQL. Not checked: a
+  real stuck Explorer.
 - **A notification opens a second Claude Desktop** (owner, 2026-12-14; closed 2026-12-14, PR #71, docs only): a further
   account's Desktop runs with `--user-data-dir`; Claude Desktop always sets the AppUserModelID
   `Claude_pzs8sxrjxfjjc!Claude` and its toasts carry no profile, so a click starts the package in the default profile
