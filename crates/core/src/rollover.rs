@@ -3,9 +3,9 @@
 //! "handover").
 //!
 //! Two ways to choose the moment (Settings › Handovers, `compact.auto.trigger`):
-//! - [`Mode::Fixed`], the default and the behaviour before the redesign: an ended turn at or past
-//!   the threshold rolls over.
-//! - [`Mode::Agent`]: the agent ends a turn with [`MARKER`] at a natural break inside the window
+//! - [`Mode::Fixed`], the behaviour before the redesign: an ended turn at or past the threshold
+//!   rolls over.
+//! - [`Mode::Agent`], the default (owner, 2026-12-14): the agent ends a turn with [`MARKER`] at a natural break inside the window
 //!   (90 to 100% of the threshold) and its own note goes on top of the generated handover; at or
 //!   past the threshold an ended turn rolls over without a marker as before, after the agent was
 //!   asked once for its note; a turn that does not end is stopped at the forced point.
@@ -37,10 +37,10 @@ pub const CHAIN_SPAN: Duration = Duration::from_secs(30 * 60);
 /// Who chooses the moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// The threshold alone, as before the redesign (the default until the owner switches).
-    #[default]
+    /// The threshold alone, as before the redesign.
     Fixed,
-    /// The agent, inside the window around the threshold.
+    /// The agent, inside the window around the threshold (the default since 2026-12-14).
+    #[default]
     Agent,
 }
 
@@ -57,7 +57,7 @@ impl Mode {
     }
 
     pub fn parse(key: &str) -> Self {
-        Self::OPTIONS.iter().find(|(_, k, _)| *k == key).map_or(Self::Fixed, |(mode, _, _)| *mode)
+        Self::OPTIONS.iter().find(|(_, k, _)| *k == key).map_or(Self::default(), |(mode, _, _)| *mode)
     }
 }
 

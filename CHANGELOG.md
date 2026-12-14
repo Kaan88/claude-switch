@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Housekeeping… groups findings by kind, largest first.** A summary line at the top shows total size and the biggest groups; each group is a collapsible section (small and empty groups start collapsed, and toggles stay remembered while the page is open) with items sorted by size, a plain safety hint from what the scan knows, and non-destructive Open folder and Copy actions.
+- **Automatic handover is chosen by the agent unless you say otherwise.** Settings › Handovers › Automatic handover moment now defaults to "Chosen by the agent" (a config without the choice gets it); "At the threshold" stays one click away and a saved choice is kept. It only matters where automatic handover is on.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 
 ## 0.1.23 (2026-12-14)
