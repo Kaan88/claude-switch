@@ -1710,6 +1710,19 @@ started for a session and was dropped or stopped is not started or offered again
 context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
 eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
 
+**Per-tab handover point** (owner, 2026-12-14). Any Claude tab can override the global **Hand over
+at** point (`TabAuto::point`, `Option<HardPoint>`) from the tab's context menu (**Hand over at…**),
+the command palette (**Hand over at…**), or by right-clicking the Context chip in Chat. The popup
+offers **Use the setting** (clears the override) and the same token, percentage, and Claude Code
+choices as **Settings → Handovers → Hand over at**. When set, the override replaces the global
+setting for that tab in both triggers (the fixed threshold and the agent window around it, including
+goal checks, hooks, notices, and start-log lines), and changing the global setting leaves overridden
+tabs alone. The Chat Context chip shows the override beside the token count (e.g., `120K / 400K`)
+with an accent highlight, and both the Context chip tooltip and the tab tooltip note the override.
+The override follows the tab across its own handover (both in place and into a new successor tab),
+across sleep/wake relaunches, and across saved/restored tabs (`handoverPoint` in
+`terminal-tabs.json`).
+
 **Claude Code would compact** shows, for the current account, where Claude Code's own compaction
 would come for the same two models and what in its settings decides it (its compaction window,
 an override, or its defaults). It matters only in tabs started without automatic handover:

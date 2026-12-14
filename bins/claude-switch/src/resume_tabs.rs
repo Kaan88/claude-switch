@@ -89,6 +89,8 @@ struct Entry {
     /// `Some(true)` also remembers the replacement after a successful spawn.
     chosen_folder: Option<bool>,
     folder_default: Option<(PathBuf, App, bool)>,
+    /// Per-tab automatic handover point override (`TabAuto::point`); `None` uses the setting.
+    handover_point: Option<claude_switch_core::compact::HardPoint>,
 }
 
 type RestoreTarget = (String, String);
@@ -384,6 +386,7 @@ impl Entry {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         }
     }
 }
@@ -437,6 +440,9 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     opencode: false,
                     offered: offered_of(&row),
                     engine: row.get("engine").and_then(crate::stream_tab::SavedEngine::read),
+                    handover_point: row
+                        .get("handoverPoint")
+                        .and_then(claude_switch_core::compact::HardPoint::from_json),
                     ..Entry::opencode(cwd, active)
                 });
             }
@@ -467,6 +473,9 @@ fn decode(text: &str) -> VecDeque<Entry> {
                     ),
                     chosen_folder: row["chosenFolder"].as_bool(),
                     folder_default: folder_default_of(&row),
+                    handover_point: row
+                        .get("handoverPoint")
+                        .and_then(claude_switch_core::compact::HardPoint::from_json),
                 },
             )
         })
@@ -507,6 +516,9 @@ fn encode(rows: impl IntoIterator<Item = Entry>) -> String {
                 }
                 if let Some(engine) = row.engine.filter(|_| !row.opencode) {
                     v["engine"] = json!(engine.key());
+                }
+                if let Some(point) = row.handover_point.filter(|_| !row.opencode) {
+                    v["handoverPoint"] = point.to_json();
                 }
                 if let Some(owner) = row.expected_owner.filter(|o| !o.is_empty() && !row.opencode && !row.id.is_empty())
                 {
@@ -582,6 +594,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             approval,
             chosen_folder: t.open_folders.as_ref().map(crate::actions::OpenFolders::remembers_choice),
             folder_default: t.open_folders.as_ref().and_then(|folders| folders.default.clone()),
+            handover_point: t.auto.point,
         })
     };
     // The exit's save keeps only verified sessions, with one exception: a tab whose session is
@@ -610,6 +623,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             approval,
             chosen_folder: t.open_folders.as_ref().map(crate::actions::OpenFolders::remembers_choice),
             folder_default: t.open_folders.as_ref().and_then(|folders| folders.default.clone()),
+            handover_point: t.auto.point,
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -630,6 +644,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             draft: Some(draft),
             opencode: false,
             engine: crate::stream_tab::SavedEngine::of(t),
+            handover_point: t.auto.point,
             ..Entry::opencode(t.cwd.clone()?, tabs.active == Some(t.id))
         })
     };
@@ -1158,6 +1173,7 @@ impl AppState {
                     approval: None,
                     chosen_folder: None,
                     folder_default: None,
+                    handover_point: None,
                 })
                 .collect();
         } else if !self.autosave.unread
@@ -1725,6 +1741,9 @@ impl AppState {
     /// was still to send, which waits for an idle prompt as before.
     fn restore_tab_extras(&mut self, id: u64, item: &Entry) {
         let Some(tab) = self.tabs.get_mut(id) else { return };
+        if let Some(point) = item.handover_point {
+            tab.auto.point = Some(point);
+        }
         if let Some((name, after_handover)) = &item.rename
             && tab.cli_rename.is_none()
         {
@@ -2050,6 +2069,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         // Through the file and back, as an older build's row without panes too.
         let text = encode([entry.clone()]);
@@ -2098,6 +2118,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         app.restore.pending = [entry.clone()].into();
         assert!(!app.restore_tabs_if_always(Instant::now()), "Never reopens nothing by itself");
@@ -2158,6 +2179,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         std::fs::write(&file, encode([original.clone()])).unwrap();
         app.restore.load_snapshot(&file).unwrap();
@@ -2196,6 +2218,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         let invalid = Entry { id: "--bogus".into(), ..entry.clone() };
         let text = encode([entry.clone(), invalid, entry.clone()]);
@@ -2232,6 +2255,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         let text = encode(rows.iter().cloned().chain([claude.clone()]));
         assert!(!text.contains("--prompt") && !text.contains("Goal"), "the prompt is not saved: {text}");
@@ -2401,6 +2425,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         std::fs::write(&file, encode([saved.clone()])).unwrap();
         let open = |second: bool| {
@@ -2457,6 +2482,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         };
         std::fs::write(&file, encode([first.clone()])).unwrap();
         let open = |tab: bool| {
@@ -2579,6 +2605,7 @@ mod tests {
             approval: None,
             chosen_folder: None,
             folder_default: None,
+            handover_point: None,
         }
     }
 
@@ -2780,5 +2807,37 @@ mod tests {
         app.refresh_launch_profiles_for_test();
         assert!(app.start_stream_tab(id, Instant::now()), "the tab can start after the owner signs back in");
         assert!(app.streams.spawned.is_some());
+    }
+
+    #[test]
+    fn per_tab_handover_point_survives_save_and_restore() {
+        use claude_switch_core::compact::HardPoint;
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        let folder = std::env::temp_dir();
+        let tab_a = app.tabs.open(
+            NewTab { label: "a".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        app.tabs.get_mut(tab_a).unwrap().cwd = Some(folder.clone());
+        app.tabs.get_mut(tab_a).unwrap().auto.set_point(Some(HardPoint::Percent(40)));
+        let tab_b = app.tabs.open(
+            NewTab { label: "b".into(), color: [0; 3], session: Some(B.into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        app.tabs.get_mut(tab_b).unwrap().cwd = Some(folder);
+
+        let saved = rows(&app.tabs, true);
+        let decoded = decode(&encode(saved));
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].handover_point, Some(HardPoint::Percent(40)));
+        assert_eq!(decoded[1].handover_point, None);
+
+        // Restoring the decoded entry applies the saved per-tab override to the reopened tab.
+        let reopened = app.tabs.open(
+            NewTab { label: "reopened".into(), color: [0; 3], session: Some(A.into()), account: Some("main".into()) },
+            Term::empty((8, 4)),
+        );
+        app.restore_tab_extras(reopened, &decoded[0]);
+        assert_eq!(app.tabs.get(reopened).unwrap().auto.point, Some(HardPoint::Percent(40)));
     }
 }

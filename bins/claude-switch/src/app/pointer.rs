@@ -193,10 +193,15 @@ impl AppState {
                                 });
                                 // The rename's word first: it is the one that asks for something.
                                 let version = self.cc_tab_version_tip(tab);
-                                match (status.or(goal), version) {
-                                    (Some(said), Some(version)) => Some(format!("{said} · {version}")),
-                                    (said, version) => said.or(version),
-                                }
+                                let handover = tab.auto.point.map(|p| {
+                                    format!(
+                                        "Hand over at {} (tab override)",
+                                        crate::auto_handover::point_short_label(p)
+                                    )
+                                });
+                                let parts: Vec<String> =
+                                    [status.or(goal), handover, version].into_iter().flatten().collect();
+                                (!parts.is_empty()).then(|| parts.join(" · "))
                             })?
                     }
                     Layer::Dialog => self.dialog_tip(key)?,

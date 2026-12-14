@@ -67,6 +67,8 @@ pub(super) struct Draw<'a> {
     /// The box sends to this subagent (its conversation is shown): its name and colour, which the
     /// box's edge and placeholder take.
     pub agent: Option<(String, mdshared_ui::gfx::Rgb)>,
+    /// This tab's per-tab handover point override (`None` when using the global setting).
+    pub handover_override: Option<claude_switch_core::compact::HardPoint>,
 }
 
 /// The chips in their default order.
@@ -757,19 +759,34 @@ impl Draw<'_> {
         let effort = chat.effort_label(info);
         let compacted = info.compacted;
         let after = info.compacted_size.map_or_else(|| "—".to_owned(), tokens);
-        let context = match info.context {
-            _ if compacted => format!("Context {after} after compact"),
-            Some(n) => format!("Context {}", tokens(n)),
-            None => "Context —".into(),
+        let context = match (info.context, self.handover_override) {
+            (_, Some(point)) => {
+                let limit = crate::auto_handover::point_short_label(point);
+                if compacted {
+                    format!("After {after} / {limit}")
+                } else if let Some(n) = info.context {
+                    format!("{} / {limit}", tokens(n))
+                } else {
+                    format!("Context / {limit}")
+                }
+            }
+            (_, None) if compacted => format!("After {after}"),
+            (Some(n), None) => format!("Context {}", tokens(n)),
+            (None, None) => "Context —".into(),
         };
         // Reserve fixed widths for values so a change cannot move adjacent controls.
         let level = effort.trim_end_matches(" (default)");
         let effort = format!("{level} ▾");
-        let context = if compacted { format!("After {after}") } else { context };
+        let context_w = if self.handover_override.is_some() {
+            (p.measure(Face::Semibold, PILL_FONT, &context) + 12.0).ceil().max(CONTEXT_CHIP_MAX)
+        } else {
+            CONTEXT_CHIP_MAX
+        };
+        let extra_context = if self.chips.contains(&Control::Context) { context_w - CONTEXT_CHIP_MAX } else { 0.0 };
         let pill = self.queue_pill(chat);
         let base = TOOLBAR_RIGHT + if self.wide { DETAILS_W } else { 0.0 };
         let right = if l.stacked { 0.0 } else { base + if pill { QUEUE_W - SEND } else { 0.0 } };
-        let room = r.w - right - left_group(self.chips);
+        let room = r.w - right - left_group(self.chips) - extra_context;
         // The permission mode, when the row has room left for it.
         let mode = chat.mode_label();
         let mode_shown = room >= MODE_W + 4.0;
@@ -785,7 +802,7 @@ impl Draw<'_> {
                 Control::Clear => "Clear",
                 _ => "/ …",
             };
-            let w = chip_width(control);
+            let w = if control == Control::Context { context_w } else { chip_width(control) };
             if x + w > r.right() - right {
                 continue;
             }
@@ -798,7 +815,8 @@ impl Draw<'_> {
                     chip,
                     label,
                     Target::Chat(control),
-                    control == Control::Commands && chat.commands.open,
+                    (control == Control::Commands && chat.commands.open)
+                        || (control == Control::Context && self.handover_override.is_some()),
                     true,
                 );
             }
@@ -1182,6 +1200,7 @@ mod tests {
             stop: None,
             welcome: false,
             agent: None,
+            handover_override: None,
         }
         .notice(&mut p, chat, &ChatInfo::default());
         let [(rect, target)] = &hits[..] else { panic!("only the explicit clipboard choice should be shown") };
@@ -1282,6 +1301,7 @@ mod tests {
                                 stop: None,
                                 welcome: false,
                                 agent: None,
+                                handover_override: None,
                             }
                             .toolbar(&mut p, &chat, &info, false);
                             let what = format!("{width} px at {scale}x, panel {panel}, {start:?} {model} {mode:?}");
@@ -1348,6 +1368,7 @@ mod tests {
             stop: None,
             welcome: false,
             agent: None,
+            handover_override: None,
         }
         .toolbar(&mut p, &chat, &ChatInfo::default(), false);
         let order: Vec<_> = hits.iter().map(|(_, t)| *t).collect();
@@ -1390,6 +1411,7 @@ mod tests {
             stop: None,
             welcome: false,
             agent: None,
+            handover_override: None,
         }
         .toolbar(&mut p, &chat, &ChatInfo::default(), false);
         for (r, t) in &hits {
@@ -1430,6 +1452,7 @@ mod tests {
                 stop: turn,
                 welcome: false,
                 agent: None,
+                handover_override: None,
             }
             .composer(&mut p, &mut chat, &ChatInfo::default(), None, None, false);
             let find = |t: Target| hits.iter().find_map(|(r, hit)| (*hit == t).then_some(*r));
@@ -1492,6 +1515,7 @@ mod tests {
                     stop: None,
                     welcome: false,
                     agent: None,
+                    handover_override: None,
                 }
                 .toolbar(&mut p, &chat, &info, false);
                 positions.push(hits);
@@ -1550,6 +1574,7 @@ mod tests {
                 stop: None,
                 welcome: false,
                 agent: None,
+                handover_override: None,
             }
             .composer(&mut p, &mut chat, &info, suggestions, None, false);
             let tool = hits.iter().filter(|(r, _)| layout.toolbar.contains(r.cx(), r.cy())).collect::<Vec<_>>();
@@ -1576,6 +1601,45 @@ mod tests {
                 && let Some(root) = std::env::var_os("CS_COMPOSER_SHOTS")
             {
                 bitmap.write_png(&std::path::Path::new(&root).join("chat-composer-dark.png")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn overridden_context_chip_fits_all_point_kinds() {
+        use claude_switch_core::compact::HardPoint;
+        let mut gfx = Gfx::new();
+        let app = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        let pal = app.pal();
+        let chat = Chat {
+            layout: Layout::new(Rect::new(0.0, 0.0, 960.0, 480.0), false, false, None, false, false),
+            ..Default::default()
+        };
+        let mut bitmap = Bitmap::new(960, 480);
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        for point in [HardPoint::Tokens(400_000), HardPoint::Percent(40), HardPoint::Claude] {
+            for (context, compacted) in [(None, false), (Some(180_000), false), (Some(999_949), true)] {
+                let mut info = ChatInfo::default();
+                info.context = context;
+                info.compacted = compacted;
+                info.compacted_size = compacted.then_some(12_000);
+                let mut hits = Vec::new();
+                Draw {
+                    pal,
+                    focused: true,
+                    wide: true,
+                    hover: None,
+                    hits: &mut hits,
+                    pins: &[],
+                    chips: &DEFAULT_CHIPS,
+                    own: &[],
+                    stop: None,
+                    welcome: false,
+                    agent: None,
+                    handover_override: Some(point),
+                }
+                .toolbar(&mut p, &chat, &info, false);
+                assert!(hits.iter().any(|(_, t)| *t == Target::Chat(Control::Context)));
             }
         }
     }

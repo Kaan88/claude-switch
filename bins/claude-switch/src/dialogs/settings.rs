@@ -160,8 +160,6 @@ fn build_folders(text: &str) -> Vec<String> {
     text.split([';', '\n']).map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect()
 }
 const CLAUDE_POINT: u32 = 172;
-const TOKEN_STEPS: [u64; 6] = [150_000, 200_000, 250_000, 300_000, 400_000, 500_000];
-const AUTO_STEPS: [u8; 6] = [25, 30, 40, 50, 60, 70];
 
 /// The models the page names the points for: one with a 1M context and one with 200K.
 const SHOWN_MODELS: [&str; 2] = ["claude-opus-5-5", "claude-sonnet-4-6"];
@@ -205,35 +203,11 @@ fn claude_points(st: &AppState) -> (String, String) {
 /// The hard point's choices: token counts (the default 250K among them), then percentages of
 /// the model's context, then Claude Code's own point; a saved one not among them is added.
 fn auto_points(st: &AppState) -> Vec<HardPoint> {
-    let mut steps: Vec<_> = TOKEN_STEPS
-        .map(HardPoint::Tokens)
-        .into_iter()
-        .chain(AUTO_STEPS.map(HardPoint::Percent))
-        .chain([HardPoint::Claude])
-        .collect();
-    let saved = st.config.compact.auto_point;
-    if !steps.contains(&saved) {
-        let at = steps
-            .iter()
-            .position(|step| match (step, saved) {
-                (HardPoint::Tokens(a), HardPoint::Tokens(b)) => *a > b,
-                (HardPoint::Percent(a), HardPoint::Percent(b)) => *a > b,
-                (HardPoint::Percent(_) | HardPoint::Claude, HardPoint::Tokens(_)) => true,
-                (HardPoint::Claude, HardPoint::Percent(_)) => true,
-                _ => false,
-            })
-            .unwrap_or(steps.len());
-        steps.insert(at, saved);
-    }
-    steps
+    crate::auto_handover::point_choices([st.config.compact.auto_point])
 }
 
 fn point_text(point: HardPoint) -> String {
-    match point {
-        HardPoint::Tokens(t) => format!("{} tokens", crate::auto_handover::tokens_label(t)),
-        HardPoint::Percent(p) => format!("{p}% of the model's context"),
-        HardPoint::Claude => "Where Claude Code would compact".to_owned(),
-    }
+    crate::auto_handover::point_choice_label(point)
 }
 
 fn update_handover_prefs(st: &mut AppState, change: impl FnOnce(&mut claude_switch_core::compact::Preferences)) {

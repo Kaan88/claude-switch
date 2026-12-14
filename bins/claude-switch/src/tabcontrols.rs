@@ -25,6 +25,8 @@ const GOAL: u32 = 100_010;
 const GOAL_END: u32 = GOAL + 3;
 /// A JSON-mode tab's protocol log (`stream_tab`).
 const COPY_PROTOCOL: u32 = 100_020;
+/// Per-tab automatic handover point override (`tab_handover_point_menu`).
+const HANDOVER_POINT: u32 = 100_021;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -105,8 +107,15 @@ impl AppState {
         if let Some(first) = goal.first_mut() {
             first.separator_before = true;
         }
+        items.push(Item::new(COMPACT, "Hand over as…").enabled(tab.resume_id.is_some()));
+        if tab.pane.is_some() {
+            let hint = match tab.auto.point {
+                Some(p) => crate::auto_handover::point_short_label(p),
+                None => "setting".to_owned(),
+            };
+            items.push(Item::new(HANDOVER_POINT, "Hand over at…").hint(hint));
+        }
         items.extend([
-            Item::new(COMPACT, "Hand over as…").enabled(tab.resume_id.is_some()),
             Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
             Item::new(FIND, "Find…").hint("Ctrl+Shift+F"),
             Item::new(SPLIT_RIGHT, "Split right").enabled(self.can_split(id)),
@@ -163,6 +172,10 @@ impl AppState {
             }
             COMPACT => {
                 self.ask_tab_compact(id, None);
+            }
+            HANDOVER_POINT => {
+                let anchor = self.rect_of(Target::Tab(id)).unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0));
+                self.tab_handover_point_menu(id, anchor);
             }
             GOAL..GOAL_END => self.goal_chosen(id, item - GOAL),
             COPY_PROTOCOL => {
@@ -228,6 +241,57 @@ impl AppState {
         if live {
             self.toast("Renamed in Switch. Claude Code gets the name when its prompt is idle.".into(), now);
         }
+    }
+
+    /// Choices offered in the per-tab "Hand over at…" menu: the same choices as Settings ›
+    /// Handovers › "Hand over at", plus any custom saved global or per-tab point.
+    pub(crate) fn tab_handover_point_choices(&self, id: u64) -> Vec<claude_switch_core::compact::HardPoint> {
+        let override_point = self.tabs.get(id).and_then(|t| t.auto.point);
+        crate::auto_handover::point_choices(std::iter::once(self.config.compact.auto_point).chain(override_point))
+    }
+
+    /// Opens the per-tab "Hand over at…" popup menu for Claude tab `id`.
+    pub fn tab_handover_point_menu(&mut self, id: u64, anchor: Rect) {
+        let Some(tab) = self.tabs.get(id).filter(|t| t.pane.is_some()) else { return };
+        let current = tab.auto.point;
+        let global = self.config.compact.auto_point;
+        let choices = self.tab_handover_point_choices(id);
+        let mut items = Vec::with_capacity(choices.len() + 1);
+        items.push(
+            Item::new(0, "Use the setting")
+                .hint(crate::auto_handover::point_short_label(global))
+                .checked(current.is_none()),
+        );
+        for (i, &point) in choices.iter().enumerate() {
+            let mut item = Item::new(i as u32 + 1, crate::auto_handover::point_choice_label(point))
+                .checked(current == Some(point));
+            if i == 0 {
+                item = item.sep();
+            }
+            items.push(item);
+        }
+        self.menu = Some((MenuKind::TabHandoverPoint(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
+    }
+
+    /// Applies a selection from the per-tab "Hand over at…" menu (0 = "Use the setting").
+    pub fn tab_handover_point_chosen(&mut self, now: Instant, id: u64, item: u32) {
+        if item == 0 {
+            self.set_tab_handover_point(now, id, None);
+        } else if let Some(&point) = self.tab_handover_point_choices(id).get((item - 1) as usize) {
+            self.set_tab_handover_point(now, id, Some(point));
+        }
+    }
+
+    /// Sets or clears (`None` = use the setting) tab `id`'s automatic handover point override.
+    pub fn set_tab_handover_point(
+        &mut self,
+        now: Instant,
+        id: u64,
+        point: Option<claude_switch_core::compact::HardPoint>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(id).filter(|t| t.pane.is_some()) else { return };
+        tab.auto.set_point(point);
+        self.autosave_soon(now);
     }
 
     pub fn close_other_tabs(&mut self, keep: u64) {
@@ -431,5 +495,64 @@ mod tests {
         dialogs::click(&mut app, now, dialogs::OK, 0.0);
         assert_eq!(app.tabs.get(tab).unwrap().rename.as_deref(), Some("custom label"));
         assert_eq!(app.selected, selected);
+    }
+
+    #[test]
+    fn tab_handover_point_menu_sets_and_clears_override() {
+        use claude_switch_core::compact::HardPoint;
+        let mut app = AppState::new(Source::Demo, Some(false), Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        let session = app.sessions.iter().find(|s| s.desktop_id.is_none()).unwrap().clone();
+        let tab = app.tabs.open(
+            NewTab { label: "tab".into(), color: [0; 3], session: Some(session.id.clone()), account: None },
+            Term::empty((8, 4)),
+        );
+        let pane = app.new_session_pane(crate::view::model::Source::Demo(session.file.clone()), session.cwd.clone());
+        app.tabs.get_mut(tab).unwrap().pane = Some(pane);
+        app.config.compact.auto_point = HardPoint::Tokens(250_000);
+        let now = Instant::now();
+
+        // Tab menu includes "Hand over at…" for Claude tabs and opens the choices menu.
+        app.tab_menu(tab, Rect::new(0.0, 0.0, 100.0, 24.0));
+        let Some((MenuKind::Tab(menu_tab), menu)) = &app.menu else { panic!("tab menu did not open") };
+        assert_eq!(*menu_tab, tab);
+        assert!(menu.items.iter().any(|item| item.id == HANDOVER_POINT && item.label == "Hand over at…"));
+
+        app.tab_menu_chosen(now, tab, HANDOVER_POINT);
+        let choices = app.tab_handover_point_choices(tab);
+        let idx_400k = choices.iter().position(|p| *p == HardPoint::Tokens(400_000)).unwrap();
+        {
+            let Some((MenuKind::TabHandoverPoint(menu_tab), menu)) = &app.menu else {
+                panic!("handover point menu did not open")
+            };
+            assert_eq!(*menu_tab, tab);
+            assert_eq!(menu.items[0].label, "Use the setting");
+            assert!(menu.items[0].checked);
+            assert!(!menu.items[idx_400k + 1].checked);
+        }
+
+        // Choosing 400K sets the tab override and updates the Context chip tooltip.
+        app.tab_handover_point_chosen(now, tab, idx_400k as u32 + 1);
+        assert_eq!(app.tabs.get(tab).unwrap().auto.point, Some(HardPoint::Tokens(400_000)));
+        let tip = app.session_tip(Target::Chat(crate::view::chat::Control::Context)).unwrap();
+        assert!(tip.contains("400K") && tip.contains("override"), "{tip}");
+
+        // Changing the global setting leaves the overridden tab alone.
+        app.config.compact.auto_point = HardPoint::Percent(30);
+        assert_eq!(app.tabs.get(tab).unwrap().auto.point, Some(HardPoint::Tokens(400_000)));
+        assert_eq!(
+            app.tabs.get(tab).unwrap().auto.effective_point(app.config.compact.auto_point),
+            HardPoint::Tokens(400_000)
+        );
+
+        // Choosing "Use the setting" (item 0) clears the override and reverts to the global setting.
+        app.tab_handover_point_chosen(now, tab, 0);
+        assert_eq!(app.tabs.get(tab).unwrap().auto.point, None);
+        assert_eq!(
+            app.tabs.get(tab).unwrap().auto.effective_point(app.config.compact.auto_point),
+            HardPoint::Percent(30)
+        );
+        let tip = app.session_tip(Target::Chat(crate::view::chat::Control::Context)).unwrap();
+        assert!(tip.contains("30%") && tip.contains("setting"), "{tip}");
     }
 }
