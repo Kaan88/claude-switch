@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
+
 ## 0.1.23 (2026-12-14)
 
 - **Long pastes become cards in Chat's message box.** A paste that Claude Code would show as `[Pasted text #n +m lines]` (more than 800 characters or more than two line breaks) waits as a card above what you type, with its first line, the number of lines, **Show in text field ›**, × and a click that opens it in the viewer. Claude Code still gets the whole text, as a paste of its own after what you typed.

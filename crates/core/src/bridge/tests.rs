@@ -376,6 +376,93 @@ fn expected_entry(kind: Kind, title: &str, text: &str) -> Entry {
 }
 
 #[test]
+fn agy_tools_appear_while_running_and_in_history_after_completion() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-agy-tools");
+    let path = t.0.join("job_a_1.jsonl");
+    let fixture = include_str!("fixtures/agy-tools.jsonl");
+    let (start, rest) = fixture.split_at(fixture.split_inclusive('\n').take(7).map(str::len).sum());
+    put(&path, start);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(
+        tail.pending.rows(true),
+        [expected_entry(Kind::Tool, "Running run_command", "Write-Output 'sample  output'")]
+    );
+    assert_eq!(
+        tail.pending.rows(false),
+        [expected_entry(Kind::Error, "Did not finish run_command", "Write-Output 'sample  output'")]
+    );
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(rest.as_bytes()).unwrap();
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty());
+    let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Tool, "read_file", r"C:\example\project\sample file.txt"),
+            (Kind::Tool, "run_command", "Write-Output 'sample  output'"),
+            (Kind::Note, "Output", "sample output"),
+            (Kind::Tool, "write_file", "target.txt"),
+            (Kind::Tool, "write_file", "file.txt"),
+            (Kind::Tool, "write_file", "path.txt"),
+            (Kind::Error, "write_file", r"C:\example\locked.txt — Example file is locked."),
+        ]
+    );
+}
+
+#[test]
+fn agy_joins_deltas_and_reads_each_result_after_its_line_arrives() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-agy-turns");
+    let path = t.0.join("job_a_1.jsonl");
+    let fixture = include_str!("fixtures/agy-turns.jsonl");
+    let (_, records) = fixture.split_once('\n').unwrap(); // A tail can begin after init.
+    let mut lines = records.split_inclusive('\n');
+    let active: String = lines.by_ref().take(2).collect();
+    let (partial, rest) = lines.next().unwrap().split_at(40);
+    put(&path, &format!("{active}{partial}"));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.pending.rows(true), [expected_entry(Kind::Text, "", "First example")]);
+    assert!(!tail.read().unwrap());
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(rest.as_bytes()).unwrap();
+    for line in lines {
+        file.write_all(line.as_bytes()).unwrap();
+    }
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty());
+    let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Text, "", "First example."),
+            (Kind::Result, "Answer", "First example."),
+            (Kind::Text, "", "Follow-up example."),
+            (Kind::Result, "Answer", "Follow-up example."),
+            (Kind::Error, "Error", "Example response interrupted."),
+            (Kind::Error, "Turn failed", "Example turn interrupted."),
+        ]
+    );
+}
+
+#[test]
+fn agy_init_is_a_known_stream_before_any_visible_steps() {
+    let t = TempDir::new("bridge-agy-init");
+    let path = t.0.join("job_a_1.jsonl");
+    let opening: String = include_str!("fixtures/agy-tools.jsonl").split_inclusive('\n').take(2).collect();
+    put(&path, &opening);
+    let mut tail = Tail::new(&path);
+    assert!(!tail.read().unwrap());
+    assert_eq!(tail.empty_message(), "No output yet.");
+}
+
+#[test]
 fn codex_app_server_items_render_in_order_and_clear_running_commands() {
     use std::io::Write as _;
     let t = TempDir::new("bridge-codex-app-server");

@@ -9,9 +9,12 @@
 //! `claude -p --output-format stream-json` messages: `system` (`init`, `api_retry`), `assistant`
 //! and `user` with `message.content` blocks, and the closing `result`. Codex writes app-server
 //! JSON-RPC frames or `codex exec --json` events. Both count as the same worker format.
+//! Antigravity writes `agy --output-format stream-json` events with `init`, `step_update` and
+//! `result` payloads.
 
+mod agy;
 mod codex;
-pub use codex::Pending;
+mod display;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -116,11 +119,17 @@ enum Format {
     OpenCode,
     ClaudeCode,
     Codex,
+    Antigravity,
     Mixed,
 }
 
 impl Format {
     fn event(v: &Value) -> Self {
+        if let Some(event @ ("init" | "step_update" | "result")) = str_field(v, "event")
+            && v[event].is_object()
+        {
+            return Self::Antigravity;
+        }
         if v.get("method").is_some() {
             return Self::Codex;
         }
@@ -178,6 +187,21 @@ impl Entry {
             text.to_owned()
         };
         Self { kind, title: title.into(), text: text.trim().to_owned() }
+    }
+}
+
+/// In-progress rows displayed below the job's history.
+#[derive(Clone, Default)]
+pub struct Pending {
+    codex: codex::Pending,
+    agy: agy::Pending,
+}
+
+impl Pending {
+    pub fn rows(&self, live: bool) -> Vec<Entry> {
+        let mut rows = self.codex.rows(live);
+        rows.extend(self.agy.rows(live));
+        rows
     }
 }
 
@@ -418,8 +442,19 @@ impl Tail {
             }
         }
         if show && let Some(v) = event {
-            let mut rows = entries(&v, format);
-            if format == Format::Codex && self.pending.observe(&v, &mut rows) {
+            let mut rows = Vec::new();
+            let pending_changed = match format {
+                Format::Antigravity => self.pending.agy.observe(&v, &mut rows),
+                Format::Codex => {
+                    rows = codex::entries(&v);
+                    self.pending.codex.observe(&v, &mut rows)
+                }
+                _ => {
+                    rows = entries(&v, format);
+                    false
+                }
+            };
+            if pending_changed {
                 self.revision += 1;
             }
             for entry in rows {
@@ -448,6 +483,11 @@ pub fn parse_line(line: &[u8]) -> Vec<Entry> {
 fn entries(v: &Value, format: Format) -> Vec<Entry> {
     match format {
         Format::Codex => return codex::entries(v),
+        Format::Antigravity => {
+            let mut rows = Vec::new();
+            agy::Pending::default().observe(v, &mut rows);
+            return rows;
+        }
         Format::ClaudeCode | Format::OpenCode => {}
         _ => return Vec::new(),
     }

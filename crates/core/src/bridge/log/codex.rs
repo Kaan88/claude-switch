@@ -1,5 +1,6 @@
 //! Entries from Codex app-server frames and `codex exec --json` events. An item completion
 //! carries the whole item, so it can also be shown when its start fell outside the tail.
+use super::display::{display_chars, line, output_tail};
 use super::{Entry, Kind, Value, squeeze, str_field};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -7,7 +8,7 @@ use std::collections::VecDeque;
 /// Codex items seen in the tail that have yet to deliver a completion. Keep calls in start
 /// order, and only the latest snapshot of the plan. Neither belongs to the permanent history.
 #[derive(Clone, Default)]
-pub struct Pending {
+pub(super) struct Pending {
     calls: VecDeque<(String, String)>,
     plan: Option<(String, Vec<Entry>)>,
 }
@@ -63,7 +64,7 @@ impl Pending {
         }
     }
 
-    pub fn rows(&self, live: bool) -> Vec<Entry> {
+    pub(super) fn rows(&self, live: bool) -> Vec<Entry> {
         let (kind, title) = if live { (Kind::Tool, "Running") } else { (Kind::Error, "Did not finish") };
         let mut rows: Vec<_> = self.calls.iter().map(|(_, label)| Entry::new(kind, title, label)).collect();
         if let Some((_, steps)) = &self.plan {
@@ -194,7 +195,8 @@ pub(super) fn entries(event: &Value) -> Vec<Entry> {
                 )
             };
             out.push(Entry::new(kind, title, &command_line(item)));
-            let preview = output_tail(str_field(item, "aggregatedOutput").unwrap_or_else(|| text("aggregated_output")));
+            let output = str_field(item, "aggregatedOutput").unwrap_or_else(|| text("aggregated_output"));
+            let preview = output_tail(display_chars(output, false));
             if !preview.is_empty() {
                 out.push(Entry::new(Kind::Note, "Output", &preview));
             }
@@ -327,82 +329,6 @@ fn unquote(body: &str, shell: Shell) -> Option<String> {
         out.push(c);
     }
     None
-}
-
-fn display_chars(mut value: &str, multiline: bool) -> impl Iterator<Item = char> {
-    std::iter::from_fn(move || {
-        while value.starts_with('\u{1b}') {
-            value = &value[crate::transcript::escape_len(value)..];
-        }
-        let c = value.chars().next()?;
-        value = &value[c.len_utf8()..];
-        if multiline && matches!(c, '\r' | '\n') {
-            if c == '\r' {
-                value = value.strip_prefix('\n').unwrap_or(value);
-            }
-            return Some('\n');
-        }
-        Some(if c.is_control() { ' ' } else { c })
-    })
-}
-
-/// Preserve spaces inside quoted arguments and file names while keeping the row on one line.
-fn line(value: &str, limit: usize) -> String {
-    display_chars(value, false).take(limit).collect()
-}
-
-/// Combining marks, joiners and variation selectors, which belong to the character before them.
-fn continues_grapheme(c: char) -> bool {
-    matches!(
-        c,
-        '\u{300}'..='\u{36F}'
-            | '\u{483}'..='\u{489}'
-            | '\u{591}'..='\u{5BD}'
-            | '\u{5BF}' | '\u{5C1}'..='\u{5C2}' | '\u{5C4}'..='\u{5C5}' | '\u{5C7}'
-            | '\u{610}'..='\u{61A}'
-            | '\u{64B}'..='\u{65F}'
-            | '\u{670}'
-            | '\u{6D6}'..='\u{6DC}'
-            | '\u{6DF}'..='\u{6E4}'
-            | '\u{900}'..='\u{903}'
-            | '\u{93A}'..='\u{93C}'
-            | '\u{93E}'..='\u{94F}'
-            | '\u{E31}' | '\u{E34}'..='\u{E3A}' | '\u{E47}'..='\u{E4E}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{200C}'..='\u{200D}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FE20}'..='\u{FE2F}'
-            | '\u{1F3FB}'..='\u{1F3FF}'
-    )
-}
-
-/// Keep the final 300 characters after squeezing whitespace, even for multi-MiB output.
-fn output_tail(value: &str) -> String {
-    const LIMIT: usize = 300;
-    let mut tail = VecDeque::with_capacity(LIMIT);
-    let mut space = false;
-    let mut truncated = false;
-    for c in display_chars(value, false) {
-        if c.is_whitespace() {
-            space = !tail.is_empty();
-            continue;
-        }
-        for visible in space.then_some(' ').into_iter().chain([c]) {
-            if tail.len() == LIMIT {
-                tail.pop_front();
-                truncated = true;
-            }
-            tail.push_back(visible);
-        }
-        space = false;
-    }
-    // The cut may have taken the base of a grapheme: do not begin with what only goes onto one.
-    while truncated && tail.front().is_some_and(|&c| c == ' ' || continues_grapheme(c)) {
-        tail.pop_front();
-    }
-    truncated.then_some('…').into_iter().chain(tail).collect()
 }
 
 fn error(value: &Value) -> Vec<Entry> {

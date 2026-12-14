@@ -508,6 +508,12 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   Each file change gets an **Edited** line with its path and kind. Searches and errors have
   their own lines. Warnings about ignored unrecognized configuration
   settings are skipped. Thread and turn boundaries are quiet, like OpenCode's step boundaries.
+  Antigravity's `agy --output-format stream-json` logs are recognized by their `init`,
+  `step_update` or `result` records. Response deltas are joined by step index and
+  shown as they arrive. Active tools show their name and path or command below the history.
+  Finished tools move into the history, with errors and short command output tails where
+  available. The PowerShell `InitializeDefaultDrives` startup warning is skipped. Each turn's
+  result shows its final answer and any failure, including turns added by follow-up messages.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
 - **Cancel** (after a confirm whose Enter is Cancel): reads the job's file again, and refuses
