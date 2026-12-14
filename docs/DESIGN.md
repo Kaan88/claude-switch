@@ -475,7 +475,8 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   It looks back up to one more 4 MiB line and its delimiter, in 64 KiB chunks. It decodes the
   window and subsequent appends at most 1 MiB at a time. A line over 4 MiB is skipped, an entry
   keeps at most 8 KiB of text and at most 2 000 history entries are kept. A file that shrank or was
-  replaced is read again from its tail. The first recognizable complete event identifies the
+  replaced is read again from its tail. An ended job's last complete record can omit its newline.
+  The first recognizable complete event identifies the
   format. For a large file the reader also checks complete opening records in the first 8 KiB.
   Unknown records are skipped. A `system` record counts as Claude Code's only with its
   `subtype`, a `result` only with its `subtype` or `is_error`. Once the format is known, a line
@@ -508,12 +509,14 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   Each file change gets an **Edited** line with its path and kind. Searches and errors have
   their own lines. Warnings about ignored unrecognized configuration
   settings are skipped. Thread and turn boundaries are quiet, like OpenCode's step boundaries.
-  Antigravity's `agy --output-format stream-json` logs are recognized by their `init`,
-  `step_update` or `result` records. Response deltas are joined by step index and
-  shown as they arrive. Active tools show their name and path or command below the history.
-  Finished tools move into the history, with errors and short command output tails where
-  available. The PowerShell `InitializeDefaultDrives` startup warning is skipped. Each turn's
-  result shows its final answer and any failure, including turns added by follow-up messages.
+  Antigravity's `agy --output-format stream-json` logs are recognized by provider-specific `init`,
+  `step_update` or `result` records. Response deltas are joined by step index and shown as they
+  arrive. Active tools show their name and path or command below the history. Read steps include
+  their line range. Finished tools move into the history, with nonzero command exits shown as
+  errors and short output tails where available. A matching tool completion header can still
+  finish a call when the full line is over 4 MiB. The PowerShell `InitializeDefaultDrives`
+  startup warning is skipped. Waiting and running results keep tools active. A turn's final
+  answer appears once when it matches the last streamed message.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
 - **Cancel** (after a confirm whose Enter is Cancel): reads the job's file again, and refuses

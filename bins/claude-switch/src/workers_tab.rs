@@ -144,8 +144,9 @@ impl Output {
             return;
         }
         let Some(mut tail) = self.tail.take() else { return };
+        let live = self.live;
         match Job::start(wake, move |_, _| {
-            let result = tail.read();
+            let result = if live { tail.read() } else { tail.read_finished() };
             let behind = result.is_ok() && tail.behind();
             (tail, result, behind)
         }) {
