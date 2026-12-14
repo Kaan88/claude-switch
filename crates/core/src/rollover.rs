@@ -200,6 +200,18 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// A successor tab opened from `from` with no prior chain history: its first verified sample
+    /// sets the growth-guard baseline.
+    pub fn following(from: &str) -> Self {
+        Self { times: Vec::new(), from: Some(from.to_owned()), base: None }
+    }
+
+    /// Carries this tab's rollover history to a successor tab opened from `from`, resetting the
+    /// growth-guard baseline so the successor's first verified sample sets it.
+    pub fn carry(&self, from: &str) -> Self {
+        Self { times: self.times.clone(), from: Some(from.to_owned()), base: None }
+    }
+
     /// A rollover of `from` was started now. A second start for the same session (its summary
     /// was dropped and made again) is the same rollover: it counts once for the loop guard.
     pub fn rolled(&mut self, from: &str, now: Instant) {
@@ -838,5 +850,25 @@ mod tests {
         assert_eq!(idle_offer(&base, &fresh, now + Duration::from_secs(10)), None);
         let grown = IdleFacts { context: 160_000, ..base };
         assert!(idle_offer(&grown, &fresh, now + Duration::from_secs(10)).is_some());
+    }
+
+    #[test]
+    fn carried_and_following_chains_guard_successor_until_it_grows() {
+        let now = Instant::now();
+        let mut source = Chain::default();
+        source.rolled(T, now);
+        let mut carried = source.carry(T);
+        // First verified sample sets the baseline; below +20K stays guarded, at +20K opens.
+        carried.observe(S, 140_000);
+        assert!(!carried.grown(S, 159_999));
+        assert_eq!(idle_offer(&idle_facts(159_999, 2 * 3600, CACHE_TTL_1H), &carried, now), None);
+        assert!(carried.grown(S, 160_000));
+        assert!(idle_offer(&idle_facts(160_000, 2 * 3600, CACHE_TTL_1H), &carried, now).is_some());
+
+        // A successor with no open source tab starts with provenance too.
+        let mut following = Chain::following(T);
+        following.observe(S, 100_000);
+        assert!(!following.grown(S, 119_999));
+        assert!(following.grown(S, 120_000));
     }
 }

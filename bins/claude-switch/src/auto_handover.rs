@@ -122,8 +122,8 @@ pub struct TabAuto {
 pub(crate) struct IdleSample {
     pub session: String,
     pub stamp: Stamp,
-    pub context: u64,
-    pub usage_ms: i64,
+    pub context: Option<u64>,
+    pub usage_ms: Option<i64>,
     pub cache_ttl: Option<Duration>,
     pub ended: bool,
 }
@@ -1943,6 +1943,15 @@ impl AppState {
 
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        for tab in &mut self.tabs.list {
+            if let Some(session) = tab.resume_id.as_deref()
+                && let Some(pane) = tab.pane.as_ref()
+                && pane.verified_transcript().is_some()
+                && let Some(context) = pane.chat_info().effective_context()
+            {
+                tab.auto.chain.observe(session, context);
+            }
+        }
         if self.take_auto_samples(now) | self.tell_unwatched() {
             cx.request_redraw_all();
         }
@@ -2069,8 +2078,8 @@ impl AppState {
                         return None;
                     }
                     let chat = Reader::chat_tail(&file, TAIL).ok()?;
-                    let context = chat.effective_context()?;
-                    let usage_ms = chat.usage_ms?;
+                    let context = chat.effective_context();
+                    let usage_ms = chat.usage_ms;
                     let ended = chat.pending.is_none() && chat.turn_closed();
                     (stamp(&file) == Some(sampled)).then_some((
                         tab,
@@ -2260,6 +2269,9 @@ impl AppState {
             && let Some(tab) = self.tabs.get_mut(tab_id)
             && tab.resume_id.as_deref() == Some(sample.session.as_str())
         {
+            if let Some(context) = sample.context {
+                tab.auto.chain.observe(&sample.session, context);
+            }
             tab.auto.idle_sample = Some(sample);
             changed = true;
         }
@@ -2297,9 +2309,7 @@ impl AppState {
             // Decided per sample from the same window as the trigger, so a model change counts.
             let agent = rollover::effective(self.config.compact.trigger, &band) == rollover::Mode::Agent;
             toasts.extend(small_window_notice(tab, self.config.compact.trigger, &band));
-            if agent {
-                tab.auto.chain.observe(&sample.session, sample.context);
-            }
+            tab.auto.chain.observe(&sample.session, sample.context);
             let points = point(sample.model.as_deref(), sample.context, &limits, set);
             if !tab.auto.regrown(&sample.session, sample.context, points) {
                 continue;
@@ -3122,8 +3132,8 @@ impl AppState {
             self.auto_in_place_or_keep(source_tab, session, (from.to_owned(), name), text, (basis, sampled));
             return Ok(true);
         }
-        let saved =
-            compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+        let saved = compact::save_unopened(&roots, &session.id, text)
+            .map_err(|e| format!("Could not keep the handover: {e}"))?;
         let percent = self.tabs.get_mut(source_tab).and_then(|t| t.handover_card.as_mut()).and_then(|card| {
             card.advance(HandoverPhase::Fresh, Instant::now());
             card.percent
@@ -3198,7 +3208,7 @@ impl AppState {
             .idle_sample
             .as_ref()
             .filter(|s| s.session.eq_ignore_ascii_case(session))
-            .map(|s| (s.context, s.usage_ms, s.cache_ttl, s.ended));
+            .and_then(|s| s.context.zip(s.usage_ms).map(|(c, ms)| (c, ms, s.cache_ttl, s.ended)));
         let (context, usage_ms, cache_ttl, ended) = match (from_chat, from_sample) {
             (Some(a), Some(b)) => {
                 if a.1 >= b.1 {

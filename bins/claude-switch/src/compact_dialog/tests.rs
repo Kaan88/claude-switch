@@ -872,3 +872,32 @@ fn quitting_does_not_attach_codex_or_clear_unopened_and_cancelled_exit_returns_r
     assert_eq!(st.compact.jobs.list.len(), 1);
     assert_eq!(st.compact.jobs.list[0].state, crate::handover_jobs::State::Ready);
 }
+
+#[test]
+fn failed_opencode_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
+    let scratch = crate::testing::Scratch::created("cs-opencode-fail-chatgpt-covers");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let mut st = app();
+    st.source = Source::Real(roots.clone());
+    let mut source = st.selected_session().unwrap().clone();
+    // Point the session folder at a non-existent path so `open_in_opencode` fails after saving.
+    source.cwd = scratch.join("missing-folder");
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nOriginal arrival.".into())));
+    let original = dialog.arrived.clone().expect("original saved unopened");
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), original.clone())]);
+
+    // Edit the preview and try OpenCode: `self.saved` advances to the edited file while
+    // `self.arrived` still names `original`, then OpenCode fails.
+    dialog.preview.set("## Goal\n\nEdited before OpenCode.".into());
+    assert!(dialog.open_in_opencode(&mut st).is_err());
+    assert_ne!(dialog.saved.as_ref(), Some(&original));
+    assert_eq!(dialog.arrived.as_ref(), Some(&original));
+
+    // Now submit to ChatGPT (`keep_for_elsewhere`): the newly marked file must cover `original`
+    // and retire `original`'s mark immediately, and settling it leaves nothing unopened.
+    let submitted = dialog.keep_for_elsewhere(&mut st).unwrap();
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), submitted.clone())]);
+    compact::settle_opened(&roots, &submitted).unwrap();
+    assert!(compact::unopened(&roots).unwrap().is_empty(), "settling retires the whole covered set");
+}
