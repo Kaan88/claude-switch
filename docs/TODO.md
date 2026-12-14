@@ -49,6 +49,19 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Handover offer after a long idle** (owner, 2026-12-14; `docs/research/plan-usage/study-2026-12-14.md` §3.2,
+  feature #4): when a tab with a large context (above about 80K) is used again after more than the cache's TTL (1 h
+  on the owner's plans), its first request rewrites the whole context to the cache. Offer a handover at that moment
+  instead. The handover must come from the transcript alone, or from a note that already exists: asking the agent
+  for a note is itself a request on the cold context and pays the rewrite it means to avoid. Measured on the owner's
+  transcripts: 567 such resumes were 3.5–4.2% of all usage, and about 70% of that is saveable (2–3% of total).
+  Claude Code's SessionStart hook on `resume` carries `prompt_cache_likely_expired` and `context_tokens`; the
+  watcher can also tell from the transcript's last timestamp.
+- **Rollover point: 250K against 400K** (owner, 2026-12-14: measure before deciding; study §3.1, feature #5): whether
+  an earlier rollover saves depends on whether cache reads count against the plan, which nothing published says.
+  Run a trial on the owner's accounts, 250K against the current 400K, and compare the plan percentage used per
+  comparable piece of work from the usage readings Switch already saves (no new reads of the private endpoint).
+  Change the setting only if 250K clearly uses less.
 - **Housekeeping is one long list** (owner, 2026-12-14): the page is "pretty useless as it's just a gigantic
   list". Rework it so it helps decide what to clean up (grouped, sorted by size, what is safe to remove first),
   not one list of everything found.
