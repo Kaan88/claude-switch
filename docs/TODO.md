@@ -64,7 +64,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   Pinned sessions and ones whose successor never started stay. Measured on the owner's transcripts (2026-12-14,
   88 handovers in four accounts): 40 successors read the old transcript (224 tool calls), all within 219 minutes of
   the handover (median 37), none after a pause of 4 hours or more, so a resumed session looking back did not occur.
-- **Windows session-naming test can miss its startup file.** The 10 s cancellation fallback can fire before PowerShell writes `started.txt`. Wait for the file instead of reading it once after cancellation (`crates/core/src/naming.rs:428-434`).
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
   `07600189`. The preserved branch has conversation cards, Find, the text viewer, and a
@@ -220,6 +219,9 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Windows session-naming test waits for its startup file** (merged 2026-12-14, PR #65): `run()` runs in a scoped
+  thread and the test waits up to 30 s for `started.txt` before cancelling. Checked: the naming tests 5 times in a
+  row, the full suite, CI on Windows and Linux, CodeQL.
 - **Handover offer after a long idle** (owner, 2026-12-14; merged 2026-12-14, PR #63): a tab of at least 80K
   tokens used again after its cache TTL shows Hand over or Continue here; the handover comes from the transcript or
   an existing note and never asks the cold session. Checked: `cargo test --workspace` (3,232 passed), CI on Windows
