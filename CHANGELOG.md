@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Offer a handover after a long idle.** When a tab holding at least 80K tokens (configurable in Settings › Handovers) is used again after its prompt cache has expired (1 hour on subscription plans; 5 minutes when the transcript reports 5m caching), Switch shows a non-modal bar offering to hand over in place from the transcript alone instead of rewriting the whole context to the cache.
+- **Automatic handover is chosen by the agent unless you say otherwise.** Settings › Handovers › Automatic handover moment now defaults to "Chosen by the agent" (a config without the choice gets it); "At the threshold" stays one click away and a saved choice is kept. It only matters where automatic handover is on.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 - A ChatGPT handover whose link the shell refuses stays offered at the next start (with the exact text submitted), and retrying it clears its earlier revisions' marks without touching unrelated reviews.
 
