@@ -1,3 +1,4 @@
+#Requires -Version 7
 # Checks that Chat still reads the screens of the Claude Code installed on this machine: records
 # them from the real CLI with one of the signed-in accounts and runs Chat's readers over the
 # recordings. A run is a few Haiku requests. See tools/screen-recorder/README.md, "After a Claude
