@@ -48,6 +48,14 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **Housekeeping is one long list** (owner, 2026-12-14): the page is "pretty useless as it's just a gigantic
+  list". Rework it so it helps decide what to clean up (grouped, sorted by size, what is safe to remove first),
+  not one list of everything found.
+- **Clean up duplicates misses real duplicates** (owner, 2026-12-14): the dupe finder "does not find actual
+  dupes". The owner's example: two sessions both titled "barbican", folder `barbican`, one active today ("yeah but
+  future maybe, not next release…"), one yesterday that starts with a previous session's handover note ("## The
+  previous session's own handover note (unverified)…"). Find out what the owner counts as a duplicate (a rollover
+  pair, the same conversation copied, the same title and folder) and why the scan's rule does not match it.
 - **Chat may not read the idle prompt when Claude Code is billed through an API key or another provider**
   (2026-12-14). In the DeepSeek trial run of `cli-compat` (issue #59, run 49182674037) the most common difference
   was Chat reading the idle prompt as `unknown`; the footer there shows the model and "API Usage Billing" instead
