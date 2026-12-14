@@ -114,6 +114,39 @@ program ends, and so is any record whose process may still be alive or cannot be
   (`second-instance`). Read from desktop app 7.37095.0 (`app.asar`, `AppxManifest.xml`), not run.
   That launch does not use the account's CLI, so its CLI sign-in is not required (only the desktop
   app's own sign-in in that window, which Switch cannot see).
+- **Desktop toast notifications and second instances** (read from desktop app 19.9903.1.0,
+  `AppxManifest.xml` and `app.asar`, 2026-12-14): Switch's own notices only watch Switch's
+  terminal/JSON tabs and `notice_clicked` (`bins/claude-switch/src/attention.rs`) never starts
+  Claude Desktop; a toast from a Desktop session is posted by Claude Desktop itself via Electron's
+  `Notification` (`index.chunk-CuEwp1H5.js`). Every instance of the packaged app unconditionally
+  calls `app.setAppUserModelId("Claude_pzs8sxrjxfjjc!Claude")` regardless of `--user-data-dir`,
+  `AppxManifest.xml` registers only `Claude` (and `ClaudeDirect` for unvirtualized default-profile
+  handoff) with no COM toast activator, and Electron's Windows toast XML carries no
+  `--user-data-dir` or profile identifier. For the **first account**, Switch launches
+  `claude-desktop.exe` (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` (or via
+  `claude --desktop --resume <id>` → `claude://resume?session=<id>` → `Claude_pzs8sxrjxfjjc!Claude`
+  with no `--user-data-dir`), which uses the same default `userData`
+  (`%LOCALAPPDATA%\Claude-Data\Claude_pzs8sxrjxfjjc`, excluded from MSIX write virtualization in
+  `AppxManifest.xml`, or `%APPDATA%\Claude`) and the same Chromium single-instance lock as a Windows
+  toast activation, so clicking a toast reaches the running instance and exits. For a **further
+  account**, Switch must pass `--user-data-dir=<desktop_dir>` so its profile stays separate from the
+  first account's; `index.pre.js` keeps that folder (`chosen: true`) and acquires
+  `app.requestSingleInstanceLock()` on `<desktop_dir>`, not on the default profile. When Windows
+  activates a toast from that further-account instance (for example after the banner times out into
+  Notification Center, where `nZa` removes it from `activeNotifications` on `close` with
+  `reason: "timedOut"`), Windows starts `Claude_pzs8sxrjxfjjc!Claude` with no `--user-data-dir`.
+  That new process locks the default profile instead of `<desktop_dir>`, succeeds because the first
+  account is not running there, and opens a second Claude Desktop window. That second window can
+  show the **same session** when the default profile is signed in to the same Claude.ai login (its
+  cloud/remote sessions and last-viewed session match) or lists the session from the shared
+  `%USERPROFILE%\.claude\projects` transcript folder while the first process's in-process click
+  handler also brings the original window to it. **What Switch can and cannot do:** Switch is not on
+  the toast-activation path, cannot override the MSIX package's AppUserModelID (Claude Desktop
+  resets it to `${packageFamilyName}!Claude` on startup and MSIX only permits manifest-declared
+  AUMIDs; `CLAUDE_USER_DATA_DIR` is also ignored in signed builds), and cannot give a further
+  account the default `userData` without breaking per-account separation. Fixing this requires
+  Claude Desktop itself (for example routing toast activations by profile or supporting multi-account
+  profiles within one `userData` / single-instance lock).
 - The same session open in two places at once loses messages. Never start a session that is running.
 - Resuming under another account works on the same transcript, but the prompt cache belongs to the
   account: the first request re-reads the whole conversation at full price.
@@ -487,7 +520,10 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   state file is read whole up to 1 MiB and parsed again only when its size or modification time
   changed (`bridge::Scanner`); its fields are listed in the module. The list shows queued and
   running jobs first, then the 150 most recently ended, each newest first: the label (else the id),
-  worker and model, folder, running time and last tool (the call in flight while one runs). A job
+  worker, model and effort (the state file's `effort` when present, else the worker's `effort` in
+  `workers.json`, else the runner's known default such as `high (default)` for Antigravity Neon or
+  `medium (default)` for other Antigravity models, else `default`), folder, running time and last
+  tool (the call in flight while one runs). A job
   whose file says queued or running but whose `owner` pid has exited, or now belongs to a process
   created after the job, is **Owner gone** (the bridge's "lost"); its time stops at its last save.
   The folder and the shown output are read off the window's thread once a second while the tab
@@ -1722,6 +1758,19 @@ from**) is gone, as it started handovers from 200K while subagents still ran. A 
 started for a session and was dropped or stopped is not started or offered again until the
 context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
 eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
+
+**Per-tab handover point** (owner, 2026-12-14). Any Claude tab can override the global **Hand over
+at** point (`TabAuto::point`, `Option<HardPoint>`) from the tab's context menu (**Hand over at…**),
+the command palette (**Hand over at…**), or by right-clicking the Context chip in Chat. The popup
+offers **Use the setting** (clears the override) and the same token, percentage, and Claude Code
+choices as **Settings → Handovers → Hand over at**. When set, the override replaces the global
+setting for that tab in both triggers (the fixed threshold and the agent window around it, including
+goal checks, hooks, notices, and start-log lines), and changing the global setting leaves overridden
+tabs alone. The Chat Context chip shows the override beside the token count (e.g., `120K / 400K`)
+with an accent highlight, and both the Context chip tooltip and the tab tooltip note the override.
+The override follows the tab across its own handover (both in place and into a new successor tab),
+across sleep/wake relaunches, and across saved/restored tabs (`handoverPoint` in
+`terminal-tabs.json`).
 
 **Claude Code would compact** shows, for the current account, where Claude Code's own compaction
 would come for the same two models and what in its settings decides it (its compaction window,

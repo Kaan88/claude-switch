@@ -182,8 +182,14 @@ impl AppState {
 
     /// The tooltip of a control of the shown tab's session view.
     pub(crate) fn session_tip(&self, target: Target) -> Option<String> {
-        let Target::Chat(Control::Detail(hit)) = target else { return None };
         let tab = self.tabs.shown()?;
+        if target == Target::Chat(Control::Context) {
+            let point = tab.auto.effective_point(self.config.compact.auto_point);
+            let label = crate::auto_handover::point_short_label(point);
+            let source = if tab.auto.point.is_some() { "this tab's override" } else { "setting" };
+            return Some(format!("Hand over at {label} ({source}) · Right-click to change"));
+        }
+        let Target::Chat(Control::Detail(hit)) = target else { return None };
         let pane = tab.pane.as_ref()?;
         (hit.tab() == tab.id).then(|| super::side::Details::tip(&pane.model, hit)).flatten()
     }

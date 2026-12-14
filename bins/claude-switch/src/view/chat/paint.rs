@@ -209,6 +209,7 @@ impl AppState {
             stop: look.stop,
             welcome: look.welcome,
             agent: look.agent,
+            handover_override: None,
         }
         .field(p, chat);
         true
@@ -286,6 +287,7 @@ impl AppState {
         let banner = self.tabs.shown().filter(greets).and_then(|t| super::welcome::banner(&t.term.screen));
         // An asleep JSON tab has no terminal drawer either (it wakes as a JSON tab).
         let stream = self.tabs.shown().is_some_and(|t| t.stream.is_some() || t.memory.asleep().is_some_and(|a| a.json));
+        let handover_override = self.tabs.shown().and_then(|t| t.auto.point);
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
         let chat = &mut pane.chat;
         let l = chat.layout;
@@ -502,6 +504,7 @@ impl AppState {
             agent: super::question::agent_send::target(&pane.model).map(|a| {
                 (a.agent_type.clone().unwrap_or_else(|| "the agent".into()), crate::view::agent_status::colour(a))
             }),
+            handover_override,
         }
         .composer(p, chat, &pane.model.chat, suggestions, popup, stream);
         frame

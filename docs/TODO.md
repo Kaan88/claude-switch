@@ -65,8 +65,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   pinned through spawn using the platform's file or process APIs (`bins/claude-switch/src/cc_update/own.rs`,
   `Probe::run` and `guard_spawn`; `bins/claude-switch/src/cc_update/lookup.rs`, `version_command`;
   `bins/claude-switch/src/term.rs`, `Term::spawn`; `bins/claude-switch/src/stream_tab.rs`, `spawn_stream`).
-- **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner (2026-12-14): a session started in the desktop app from Switch; clicking a notification from that running session opens another desktop instance of the same session.
-
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
 Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
@@ -154,6 +152,15 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **A notification opens a second Claude Desktop** (owner, 2026-12-14; closed 2026-12-14, PR #71, docs only): a further
+  account's Desktop runs with `--user-data-dir`; Claude Desktop always sets the AppUserModelID
+  `Claude_pzs8sxrjxfjjc!Claude` and its toasts carry no profile, so a click starts the package in the default profile
+  and opens a second window. Switch cannot change that without merging accounts; the fix belongs in Claude Desktop
+  (DESIGN.md). Owner may check: was it a further account, and does it happen with only `main` running.
+- **Handover point per tab** (owner, 2026-12-14; merged 2026-12-14, PR #73): Hand over at… in the tab menu, the
+  palette and on the Context chip overrides the setting for that tab (both triggers), shown on the chip, carried to
+  the successor and kept across sleep, wake and restore. Checked: `cargo test --workspace` (0 failed), CI on Windows
+  and Linux, CodeQL. Not checked: the live window and a live handover at an overridden point.
 - **Two accounts on one login, and naming a session's missing owner** (owner, 2026-12-14; merged 2026-12-14, PR #62):
   the account selector and the Accounts dialog name both accounts and offer the right sign-in; Open names the login
   that started a session no account has, with sign back in, open as another account, or Open as…. Reads only the

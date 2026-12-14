@@ -740,7 +740,10 @@ impl Compact {
             .get(self.account)
             .and_then(|(slug, _)| claude_switch_core::account(&st.config, slug).ok())
             .map(|a| a.cli_dir.clone());
-        let set = st.config.compact.auto_point;
+        let set = self
+            .source_tab
+            .and_then(|tab| st.tabs.get(tab))
+            .map_or(st.config.compact.auto_point, |t| t.auto.effective_point(st.config.compact.auto_point));
         crate::auto_handover::log_handover(roots, "dialog", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         let roots = roots.clone();
@@ -789,7 +792,10 @@ impl Compact {
             .get(self.account)
             .and_then(|(slug, _)| claude_switch_core::account(&st.config, slug).ok())
             .map(|a| a.cli_dir.clone());
-        let set = st.config.compact.auto_point;
+        let set = self
+            .source_tab
+            .and_then(|tab| st.tabs.get(tab))
+            .map_or(st.config.compact.auto_point, |t| t.auto.effective_point(st.config.compact.auto_point));
         crate::auto_handover::log_handover(roots, "dialog, Claude", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         self.job = Job::start(st.wake_fn(), move |cancel, _| {

@@ -510,3 +510,77 @@ fn copied_output_holds_each_entry_as_the_pane_shows_it() {
     assert!(output_text(&entries, true).starts_with("(Earlier output is not shown.)\n\nReading"));
     assert_eq!(output_text(&VecDeque::new(), true), "");
 }
+
+#[test]
+fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
+    use claude_switch_core::workers::{self, Defaults};
+    use serde_json::json;
+
+    let scratch = crate::testing::Scratch::created("cs-workers-effort");
+    let config = json!({"workers": {
+        "agy-neon-edit": {"runs": "antigravity", "model": "gemini-4-neon"},
+        "agy-flash": {"runs": "agy", "model": "gemini-4-flash"},
+        "codex-hi": {"runs": "codex", "model": "gpt-6", "effort": "high"},
+        "codex-def": {"runs": "codex", "model": "gpt-6"},
+        "cc-max": {"runs": "claude", "model": "opus", "effort": "max"},
+        "cc-def": {"runs": "claude", "model": "sonnet"},
+        "oc-low": {"runs": "opencode", "agent": "flash", "effort": "low"},
+        "oc-def": {"runs": "opencode", "agent": "flash"}
+    }});
+    crate::workers_page::remember(crate::workers_page::Known {
+        installed: true,
+        workers: workers::list(&config),
+        defaults: Defaults::default(),
+    });
+
+    let parse = |worker: Option<&str>, model: Option<&str>, effort: Option<&str>| {
+        let mut v = json!({
+            "id": "job_e_1", "status": "running", "started": 1_000,
+            "directory": "C:\\work\\app"
+        });
+        if let Some(w) = worker {
+            v["worker"] = json!(w);
+        }
+        if let Some(m) = model {
+            v["model"] = json!(m);
+        }
+        if let Some(e) = effort {
+            v["effort"] = json!(e);
+        }
+        BridgeJob::parse("job_e_1", v.to_string().as_bytes(), &scratch, 1_000).unwrap()
+    };
+    let detail_effort =
+        |job: &BridgeJob| detail_facts(job, 2_000).into_iter().find(|(k, _)| *k == "Effort").map(|(_, v)| v).unwrap();
+
+    let cases = [
+        // Explicit effort in state file wins.
+        (Some("agy-neon-edit"), Some("gemini-4-neon"), Some("xhigh"), "xhigh"),
+        (Some("codex-def"), Some("gpt-6"), Some("medium"), "medium"),
+        // Missing effort: Antigravity Neon -> high (default), other Antigravity -> medium (default).
+        (Some("agy-neon-edit"), Some("gemini-4-neon"), None, "high (default)"),
+        (Some("agy-flash"), Some("gemini-4-flash"), None, "medium (default)"),
+        (Some("agy-neon-unlisted"), Some("antigravity/neon"), None, "high (default)"),
+        (Some("agy-other-unlisted"), Some("antigravity/flash"), None, "medium (default)"),
+        // Missing effort: Codex, Claude Code, OpenCode -> workers.json effort if set, else "default".
+        (Some("codex-hi"), Some("gpt-6"), None, "high"),
+        (Some("codex-def"), Some("gpt-6"), None, "default"),
+        (Some("cc-max"), Some("claude-code/opus"), None, "max"),
+        (Some("cc-def"), Some("claude-code/sonnet"), None, "default"),
+        (Some("oc-low"), Some("deepseek/flash"), None, "low"),
+        (Some("oc-def"), Some("deepseek/flash"), None, "default"),
+        // Unlisted worker / missing fields -> "default", never "unknown".
+        (Some("removed-worker"), Some("other/model"), None, "default"),
+        (None, None, None, "default"),
+    ];
+    for (worker, model, effort, expected) in cases {
+        let job = parse(worker, model, effort);
+        let who = row_who(&job);
+        let fact = detail_effort(&job);
+        assert_eq!(fact, expected, "worker={worker:?} model={model:?} effort={effort:?}");
+        assert!(who.ends_with(expected), "row_who={who:?} expected suffix {expected:?}");
+        assert!(!fact.contains("unknown"), "effort must never be unknown: {fact:?}");
+        assert!(!who.contains("unknown"), "row must never show unknown effort: {who:?}");
+    }
+
+    crate::workers_page::remember(crate::workers_page::Known::default());
+}

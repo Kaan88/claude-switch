@@ -338,6 +338,10 @@ impl AppState {
             && let Some(source) = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id)
         {
             self.tabs.place_after(tab, source);
+            let carried_point = self.tabs.get(source).and_then(|t| t.auto.point);
+            if let Some(t) = self.tabs.get_mut(tab) {
+                t.auto.point = carried_point;
+            }
             if let Some(t) = self.tabs.get_mut(source) {
                 t.handover_card.take_if(|c| c.source == request.parent && c.failure.is_some());
             }
@@ -948,5 +952,40 @@ mod tests {
         assert_eq!(&a[14..15], "4");
         assert!(matches!(&a[19..20], "8" | "9" | "a" | "b"));
         assert_ne!(a, session_id().unwrap());
+    }
+
+    #[test]
+    fn new_tab_handover_carries_per_tab_override_to_successor() {
+        let scratch = crate::testing::Scratch::created("cs-handover-carry-point");
+        let root = scratch.to_path_buf();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots), None, Default::default());
+        let parent = session_id().unwrap();
+        let id = session_id().unwrap();
+        let account = st.config.current.clone();
+        let source_tab = st.tabs.open(
+            crate::tabs::NewTab {
+                label: "Source".into(),
+                color: [0; 3],
+                session: Some(parent.clone()),
+                account: Some(account.clone()),
+            },
+            crate::term::Term::empty((80, 24)),
+        );
+        st.tabs.get_mut(source_tab).unwrap().auto.set_point(Some(compact::HardPoint::Tokens(400_000)));
+        let request = NewHandover {
+            launch: launch::shell(&root),
+            id: id.clone(),
+            parent: parent.clone(),
+            from: "Source".into(),
+            name: "Source · continued".into(),
+            account,
+            pin_file: root.join("new.jsonl"),
+            expected_marks: None,
+            handover: claude_switch_core::goal::Handover::new("", String::new()),
+        };
+        st.open_handover_tab(request).unwrap();
+        let successor = st.tabs.by_session(&id, |t| t.id != source_tab).expect("successor tab opened");
+        assert_eq!(successor.auto.point, Some(compact::HardPoint::Tokens(400_000)));
     }
 }

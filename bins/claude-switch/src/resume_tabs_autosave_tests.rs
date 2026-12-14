@@ -66,6 +66,7 @@ fn row(id: &str) -> Entry {
         approval: None,
         chosen_folder: None,
         folder_default: None,
+        handover_point: None,
     }
 }
 

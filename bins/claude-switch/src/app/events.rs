@@ -195,6 +195,14 @@ impl AppState {
                     Some(Target::Chat(crate::view::chat::Control::Editor)) if button == Button::Right => {
                         self.chat_editor_menu(x, y);
                     }
+                    Some(Target::Chat(crate::view::chat::Control::Context)) if button == Button::Right => {
+                        if let Some(id) = self.tabs.active {
+                            let anchor = self
+                                .rect_of(Target::Chat(crate::view::chat::Control::Context))
+                                .unwrap_or(Rect::new(x, y, 0.0, 0.0));
+                            self.tab_handover_point_menu(id, anchor);
+                        }
+                    }
                     Some(Target::Entry(e) | Target::Pin(e) | Target::ArchivePick(e)) if button == Button::Right => {
                         self.mouse = (x, y);
                         self.row_anchor = None;
