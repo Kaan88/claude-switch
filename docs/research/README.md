@@ -4,10 +4,9 @@ Read this page first. The folders below hold five studies (2026-12-13/14) on Cla
 
 ## What to do
 
-Two items, both in `docs/TODO.md`:
+One item, in `docs/TODO.md`:
 
 1. **A handover offer after a long idle.** A big tab that is used again after more than an hour rewrites its whole context to the cache. Measured on the owner's transcripts, this is 3.5–4.2% of all usage, about 70% of it saveable. The handover must come from the transcript alone, not from an agent's note.
-2. **Settle the cache-read weight before moving the rollover point.** Rolling over at 250K instead of 400K saves about 3–7% if cache reads count against the plan, and costs about 3% if they do not. One controlled half-hour test decides it; a weeks-long trial cannot.
 
 ## Already done
 
@@ -27,6 +26,7 @@ Two items, both in `docs/TODO.md`:
 | Magic Context, Thalamus and other request-rewriting proxies | On a subscription they must hold the claude.ai login and rewrite every request, which the terms forbid. |
 | Code Mode | Saves on bulk MCP or data jobs only, and costs more on ordinary file work. |
 | Overhead switches | Already off (above). |
+| Moving the rollover point (250K against 400K) | Worth 3–7% only if cache reads count against the plan, about −3% if not. Settling that needs a controlled test; the owner scrapped it (2026-12-14), so the point stays where the owner sets it. |
 
 ## Optional, for handover quality rather than usage
 
