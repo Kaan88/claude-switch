@@ -637,6 +637,7 @@ impl AppState {
         let mut ui = ui::Ui::default();
         ui.set_chat(chat.enabled);
         ui.set_panel(self.session_view.markdown);
+        ui.set_pastes(std::sync::Arc::clone(&self.sent_pastes));
         Pane {
             model,
             wake,
@@ -732,6 +733,19 @@ impl AppState {
             return;
         }
         let area = self.session_view.pane_area;
+        // Messages sent with cards are paired with the transcript's records of them, and kept
+        // (`chat::pasted`): every conversation view reads the same record.
+        let Some((collected, session, paired)) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()).map(|pane| {
+            let collected = pane.model.collect();
+            let session = pane.pinned_id().map(str::to_owned);
+            pane.chat.pair_pastes(&pane.model, session.as_deref());
+            let paired = pane.chat.take_paired_pastes();
+            (collected, session, paired)
+        }) else {
+            self.chat_input_tick(cx);
+            return;
+        };
+        let recorded = self.record_pastes(session.as_deref(), paired);
         let Some(tab) = self.tabs.shown_mut() else {
             self.chat_input_tick(cx);
             return;
@@ -740,11 +754,10 @@ impl AppState {
             self.chat_input_tick(cx);
             return;
         };
-        let collected = pane.model.collect();
         if collected && let Some(st) = &tab.stream {
             chat::mcp_warning::on_model(pane, st, &mut tab.mcp_warned);
         }
-        if pane.sync_parent(&tab.term) || collected {
+        if pane.sync_parent(&tab.term) || collected || recorded {
             if pane.chat.enabled || pane.ui.overlay_open() || area.w <= 0.0 {
                 cx.request_redraw_all();
             } else {

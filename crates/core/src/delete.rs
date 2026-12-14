@@ -14,12 +14,23 @@ pub trait Bin: Send + Sync {
     /// Moves one file or folder (with everything in it) out of the way, recoverably.
     fn recycle(&self, path: &Path) -> io::Result<()>;
 
+    /// Moves one file to the Recycle Bin only, never falling back to a permanent delete.
+    fn recycle_only(&self, path: &Path) -> io::Result<()> {
+        self.recycle(path)
+    }
+
     /// Before anything moves: whether these can go there without the shell asking to delete
     /// them permanently instead (no Recycle Bin on the drive, too large for it). A deletion can
     /// start from a timer (after a handover), where such a question would hold the window: the
     /// session is then kept, with the reason (release review of 0.1.17, 4).
     fn check(&self, _paths: &[&Path]) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Checks whether a single file can go to the Recycle Bin without ever falling back to a
+    /// permanent delete.
+    fn check_recycle_only(&self, path: &Path) -> io::Result<()> {
+        self.check(&[path])
     }
 }
 
@@ -41,11 +52,6 @@ pub struct RecycleBin;
 impl Bin for RecycleBin {
     #[cfg(windows)]
     fn recycle(&self, path: &Path) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt as _;
-        use windows_sys::Win32::UI::Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-            SHFILEOPSTRUCTW, SHFileOperationW,
-        };
         let plain = shell_path(path);
         if !plain.is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
@@ -56,27 +62,13 @@ impl Bin for RecycleBin {
         if longest_path(path) >= TOO_LONG {
             return remove_for_good(path);
         }
-        // A list of paths, each ended by a NUL, the whole list by another.
-        let mut from: Vec<u16> = plain.as_os_str().encode_wide().collect();
-        if from.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"));
-        }
-        from.extend([0, 0]);
-        let mut op = SHFILEOPSTRUCTW {
-            wFunc: FO_DELETE,
-            pFrom: from.as_ptr(),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16,
-            ..Default::default()
-        };
-        // SAFETY: `op` points at `from`, a double-NUL-terminated list that outlives the call.
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if op.fAnyOperationsAborted != 0 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "it was not moved (cancelled)"));
-        }
-        if code != 0 {
-            return Err(io::Error::other(format!("the shell refused it (code 0x{code:x})")));
-        }
-        Ok(())
+        recycle_windows_shell(&plain)
+    }
+
+    #[cfg(windows)]
+    fn recycle_only(&self, path: &Path) -> io::Result<()> {
+        let plain = exact_shell_path(path)?;
+        recycle_windows_shell(&plain)
     }
 
     /// The freedesktop Trash (`~/.local/share/Trash`, or the drive's own `.Trash-<uid>`).
@@ -120,11 +112,30 @@ impl Bin for RecycleBin {
         let _ = paths;
         Ok(())
     }
+
+    fn check_recycle_only(&self, path: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let plain = exact_shell_path(path)?;
+            if let Some(why) = windows_bin::refuses(&plain, size_of(path)) {
+                return Err(io::Error::other(why));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+        Ok(())
+    }
 }
 
-/// Past this full-path length (UTF-16 units) the Recycle Bin refuses a name: MAX_PATH less room
-/// for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
+/// Past this full-path length (UTF-16 units) the Recycle Bin refuses a folder tree: MAX_PATH less
+/// room for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
 pub const TOO_LONG: usize = 200;
+
+/// Maximum single-file path length (UTF-16 units) accepted by `SHFileOperationW` (`MAX_PATH - 1`).
+/// A single recycled file is stored flat as `$Rxxxxxx.<ext>` inside `$Recycle.Bin`, so only the
+/// input path itself is bounded by `MAX_PATH`.
+#[cfg(windows)]
+pub(crate) const MAX_SHELL_FILE_PATH: usize = 259;
 
 /// The longest full path in `path` and below it (links not followed).
 pub fn longest_path(path: &Path) -> usize {
@@ -252,6 +263,140 @@ fn shell_path(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+#[cfg(windows)]
+fn recycle_windows_shell(plain: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+    // A list of paths, each ended by a NUL, the whole list by another.
+    let mut from: Vec<u16> = plain.as_os_str().encode_wide().collect();
+    if from.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"));
+    }
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16,
+        ..Default::default()
+    };
+    // SAFETY: `op` points at `from`, a double-NUL-terminated list that outlives the call.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if op.fAnyOperationsAborted != 0 {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "it was not moved (cancelled)"));
+    }
+    if code != 0 {
+        return Err(io::Error::other(format!("the shell refused it (code 0x{code:x})")));
+    }
+    Ok(())
+}
+
+/// Strips `\\?\` for the Windows shell only when Win32 path normalization preserves every
+/// component's exact spelling (no trailing dot or space, no reserved device name, no UNC,
+/// and within [`MAX_SHELL_FILE_PATH`]).
+#[cfg(windows)]
+pub(crate) fn exact_shell_path(path: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::Component;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"));
+    }
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC: [u16; 8] =
+        [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16, b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+    if wide.starts_with(&VERBATIM_UNC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "network paths cannot safely be sent to the Recycle Bin",
+        ));
+    }
+    let stripped_wide = wide.strip_prefix(&VERBATIM).unwrap_or(&wide);
+    let stripped = PathBuf::from(OsString::from_wide(stripped_wide));
+    if !stripped.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
+    }
+    // Require a local drive prefix (`X:\`) so Win32 never treats it as UNC or device syntax.
+    if !(stripped_wide.len() >= 3
+        && is_ascii_alpha_u16(stripped_wide[0])
+        && stripped_wide[1] == b':' as u16
+        && stripped_wide[2] == b'\\' as u16)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only local drive paths can safely be sent to the Recycle Bin",
+        ));
+    }
+    for component in stripped.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {}
+            Component::CurDir | Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "relative path components cannot safely be sent to the Recycle Bin",
+                ));
+            }
+            Component::Normal(part) => {
+                let units: Vec<u16> = part.encode_wide().collect();
+                if units.is_empty()
+                    || matches!(units.last().copied(), Some(u) if u == b'.' as u16 || u == b' ' as u16)
+                    || is_windows_device_name(part)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the path requires verbatim Windows spelling and cannot safely be sent to the Recycle Bin",
+                    ));
+                }
+            }
+        }
+    }
+    if stripped_wide.len() > MAX_SHELL_FILE_PATH {
+        return Err(io::Error::other("the path is too long for the Recycle Bin"));
+    }
+    Ok(stripped)
+}
+
+#[cfg(windows)]
+fn is_ascii_alpha_u16(u: u16) -> bool {
+    (b'A' as u16..=b'Z' as u16).contains(&u) || (b'a' as u16..=b'z' as u16).contains(&u)
+}
+
+#[cfg(windows)]
+fn is_windows_device_name(part: &std::ffi::OsStr) -> bool {
+    let Some(text) = part.to_str() else { return false };
+    let stem = text.split('.').next().unwrap_or(text).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// What deleting a session moves.

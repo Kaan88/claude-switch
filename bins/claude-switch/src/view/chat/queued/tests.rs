@@ -44,7 +44,14 @@ fn queue(f: &mut Live, text: &str, shown: &str) {
 
 /// The transcript records a message as Claude Code hands it in.
 fn handed_in(f: &mut Live, offset: u64, text: &str) {
-    let kind = ItemKind::Prompt { text: text.into(), pictures: Vec::new(), synthetic: false, queued: true };
+    let kind = ItemKind::Prompt {
+        text: text.into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: true,
+    };
     f.tab().pane.as_mut().unwrap().model.items.insert(ItemId { offset, block: 0 }, Item { timestamp: None, kind });
 }
 
@@ -134,8 +141,14 @@ fn a_message_claude_code_sends_as_the_next_prompt_goes_too() {
     // (`queued-esc`): an ordinary prompt.
     let mut f = running_call();
     queue(&mut f, TYPED_WHILE_BUSY, PLAIN_WORKING_TYPED);
-    let kind =
-        ItemKind::Prompt { text: TYPED_WHILE_BUSY.into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: TYPED_WHILE_BUSY.into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     f.tab().pane.as_mut().unwrap().model.items.insert(ItemId { offset: 990, block: 0 }, Item { timestamp: None, kind });
     f.pass(SECOND / 10);
     assert!(shown(&mut f).is_empty());
@@ -325,7 +338,14 @@ fn a_message_that_ends_with_the_word_ultracode_matches_as_it_is() {
 fn prompts(texts: &[(u64, &str)]) -> Model {
     let mut model = Model::new(crate::view::model::Source::File(Default::default()), Default::default(), || {});
     for (offset, text) in texts {
-        let kind = ItemKind::Prompt { text: (*text).into(), pictures: Vec::new(), synthetic: false, queued: false };
+        let kind = ItemKind::Prompt {
+            text: (*text).into(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        };
         model.items.insert(ItemId { offset: *offset, block: 0 }, Item { timestamp: None, kind });
     }
     model
@@ -371,7 +391,14 @@ fn pairing_looks_on_from_where_it_stopped_and_finds_a_prompt_recorded_later() {
     chat.note_entered("continue", A, generation, 100);
     chat.pair_entered(&model, A);
     assert_eq!(chat.entered_at(A, generation, 180), None, "other words");
-    let kind = ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "continue".into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 250, block: 0 }, Item { timestamp: None, kind });
     chat.pair_entered(&model, A);
     assert_eq!(chat.entered_at(A, generation, 250), Some(100));

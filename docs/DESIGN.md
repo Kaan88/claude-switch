@@ -1131,7 +1131,7 @@ synthetic records). Anything else stays hidden rather than shown wrongly:
 | Shown as | Record |
 | --- | --- |
 | Thought | an assistant `thinking` block `{thinking, signature}` with text; about half have none (omitted thinking) and are not shown; thoughts sit inside a tool group without counting as calls. With `"thinkingDisplay":"updates"` on the record, the terminal shows the block's text as an answer line ("· …"), so Chat shows it as answer text |
-| Prompt | Claude Code wraps long pastes in newline-delimited tags with matching IDs (recorded in 2.1.332 and 2.1.346). The transcript reader removes the wrappers and keeps the original prompt text for display, Copy, and search; also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
+| Prompt | Claude Code wraps long pastes in newline-delimited `<pasted_content id="N">` tags with matching IDs (2.1.332 and 2.1.346); the transcript reader removes the wrappers (preserving literal or nested tags and keeping the original prompt text for display, Copy and search) and records each paste's byte range (`pastes`) so Switch can align its own record of sent paste cards with the transcript ("Long pastes as cards"); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
 | Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Both body sources drop the trailing advisory starting at the blank line before `<artifact-content-authored-by-others/>` |
 | Message from an agent | 2.1.330: a `user` record with `isMeta: true`, `turnOrigin: "peer"`, `origin.kind: "peer"`, and `origin.senderTaskId`, with an `<agent-message>` envelope in `message.content`. Show the nonempty `origin.body` and use `origin.name` if recorded. Ordinary mid-turn agent messages in attachments stay hidden |
 | Monitor event | 2.1.332: a task notification (next row) with `<summary>Monitor event: "…"</summary>` naming the monitor and an `<event>` holding its text |
@@ -4523,11 +4523,33 @@ absent and a file at the original name stays listed. Switch checks it with a rea
 handle that allows concurrent reads, writes and renames on Windows. A size or
 modification-time change during the read leaves the row unverified. Switch calls it the
 visible transcript only after verifying both identity and digest. Choose **Forget this record** to remove
-that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
-and Forget also share an operation lock, so Forget cannot remove a record while its file
-is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping.
+that entry without touching the file. Index writes use a dedicated lock. Hide, Restore,
+Remove and Forget also share an operation lock, so Forget cannot remove a record while its file
+is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping
+(including a record whose removal was interrupted while staged).
 When the hidden index cannot be read, Switch skips pruning for that scan and Housekeeping
 reports that it could not verify the marks.
+
+**Removing hidden duplicates for good.** In **Hidden duplicates**, no row is ticked by default.
+Tick the entries to remove and choose **Remove…**; a confirmation dialog (with Cancel as the
+default button) names the chosen entries and explains that they are moved to the Recycle Bin,
+never hard-deleted. On Windows, removal runs on a background worker under the operation lock:
+Switch opens the project folder using its exact verbatim spelling without traversing symlinks or
+junctions, verifies the hidden file's saved identity and SHA-256 through an exclusive handle,
+checks that the path can be passed to the shell without stripping a trailing dot, trailing space,
+reserved device name or exceeding the Recycle Bin length limit (never falling back to a permanent
+delete), and checks that the drive's Recycle Bin accepts it. Before moving anything, Switch
+records a unique per-attempt staged filename (`<uuid>.rm-<nonce>`) in
+`hidden-duplicates.json`, renames the verified handle to that staged name, atomically reopens the
+same handle with read access and delete sharing (denying write sharing so bytes cannot change),
+re-checks the staged path right before recycling, moves it to the Recycle Bin, and verifies
+through the still-open guard handle that the exact file left the project directory with unchanged
+identity and digest before clearing the record. Whenever exact identity and content cannot be
+proved — including on Linux and macOS, where POSIX Trash APIs take a path and cannot exclude
+concurrent writers — Switch keeps the file and its record. Interrupted removals are recovered on
+later scans using only the record's saved provenance (never suffix-scanning directories, never
+traversing links or junctions, and verifying identity and digest before renaming back); entries
+on an offline drive stay recorded and retryable on subsequent scans without requiring a restart.
 Ordinary session-list Delete uses its existing implementation.
 
 ## Background notices and notification area
@@ -5627,10 +5649,22 @@ the input shows every segment in order, matching each card's marker separately (
 any point inside `[Pasted text #n +m lines]`, rejecting wrong card counts and never matching short
 typed text to a marker, while also accepting a paste shown verbatim). A JSON tab sends the same
 composed text and names each card's exact text in `inline_pastes`.
-The conversation shows the resulting prompt as ordinary text. Claude Code’s recorded paste wrappers
-are decoded by matching the opening and closing IDs and their line breaks. Literal tags in the
-paste or typed inline stay in the text. The draft-card viewer numbers CR, LF, and CRLF lines, and
-Copy from the draft or its viewer keeps the original line endings.
+When Switch sends a message with paste cards it pairs it with the prompt written to the transcript
+(`crates/core/src/pastes.rs`, `sent-pastes.json` beside `config.json`, storing only session IDs,
+prompt offsets and byte-range pairs). JSON sends pair by UUID, and terminal sends reserve prompt
+offsets in send order (keeping plain sends in the queue so later identical cards cannot steal their
+offset, discarding confirmed cancellations, and advancing past unrelated prompts so missed sends
+retire without blocking later cards). The record holds up to 500 sessions and 200 prompts each,
+within 8 MiB after merging under the file lock. A worker saves snapshots outside the UI lock and
+retries pending writes after contention. Chat, the Session view and the Sessions details reader
+decide sent-message cards strictly from that record, never by guessing from `<pasted_content>` tags:
+a paste-only message shows as a card, the same paste renders identically with or without a caption,
+typed multi-line messages stay plain text, and older messages with no record show as plain text as
+before. Clicking a sent or draft card opens its shared `Arc<str>` in the viewer titled "Pasted text"
+(numbering CR, LF and CRLF lines) with Copy, the bubble's Copy and right-click Copy message give the
+full message (all keeping original line endings on Windows), and Find searches inside cards directly
+without copying them. Up in the box brings a message with cards back as text; the text a rewind puts
+back is Claude Code's own (not seen with cards yet).
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
 the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new
