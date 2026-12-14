@@ -71,6 +71,67 @@ impl Directory {
         self.open_transcript(name, false)
     }
 
+    #[cfg(windows)]
+    pub fn open_for_recycle_check(&self, name: &str) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        let file = File::options()
+            .access_mode(FILE_GENERIC_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.path.join(name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || is_reparse(&meta) {
+            return Err(io::Error::other("The transcript must be a plain file"));
+        }
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    pub fn create_private_subdir(&self, name: &str) -> io::Result<Self> {
+        let target = self.path.join(name);
+        std::fs::create_dir(&target)?;
+        match self.open_subdir(name) {
+            Ok(dir) => Ok(dir),
+            Err(e) => {
+                let _ = std::fs::remove_dir(&target);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn open_subdir(&self, name: &str) -> io::Result<Self> {
+        let target = self.path.join(name);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            let file = File::options()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&target)?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() || is_reparse(&meta) {
+                return Err(io::Error::other("Staging directory must be a plain directory"));
+            }
+            if final_path(&file)? != target {
+                return Err(io::Error::other("Staging directory path did not match"));
+            }
+            Ok(Self { path: target, _parents: vec![file] })
+        }
+        #[cfg(unix)]
+        {
+            let handle = open_at(&self.handle, name.as_ref(), libc::O_DIRECTORY)?;
+            Ok(Self { path: target, handle })
+        }
+    }
+
     fn open_transcript(&self, name: &str, for_rename: bool) -> io::Result<File> {
         #[cfg(windows)]
         let file = {
@@ -117,23 +178,29 @@ impl Directory {
 
     #[cfg(unix)]
     pub fn rename(&self, file: &File, from: &str, to: &str) -> io::Result<()> {
+        self.rename_from(self, file, from, to)
+    }
+
+    #[cfg(unix)]
+    pub fn rename_from(&self, from_dir: &Directory, file: &File, from: &str, to: &str) -> io::Result<()> {
         use std::ffi::CString;
         use std::os::fd::AsRawFd as _;
-        if identity(&self.open_file(from)?)? != identity(file)? {
+        if identity(&from_dir.open_file(from)?)? != identity(file)? {
             return Err(io::Error::other("The transcript name now refers to another file"));
         }
-        let fd = self.handle.as_raw_fd();
+        let from_fd = from_dir.handle.as_raw_fd();
+        let to_fd = self.handle.as_raw_fd();
         let from = CString::new(from)?;
         let to = CString::new(to)?;
-        // SAFETY: both names are NUL-terminated and relative to the live directory handle.
+        // SAFETY: both names are NUL-terminated and relative to the live directory handles.
         #[cfg(target_os = "linux")]
-        let result = unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
-        // SAFETY: same directory handle and valid names; RENAME_EXCL refuses an occupied name.
+        let result = unsafe { libc::renameat2(from_fd, from.as_ptr(), to_fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        // SAFETY: live directory handles and valid names; RENAME_EXCL refuses an occupied name.
         #[cfg(target_os = "macos")]
-        let result = unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
+        let result = unsafe { libc::renameatx_np(from_fd, from.as_ptr(), to_fd, to.as_ptr(), libc::RENAME_EXCL) };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let result = {
-            let _ = (fd, from, to);
+            let _ = (from_fd, to_fd, from, to);
             return Err(io::Error::new(io::ErrorKind::Unsupported, "No no-overwrite rename on this platform"));
         };
         if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
@@ -141,12 +208,22 @@ impl Directory {
 
     #[cfg(windows)]
     pub fn rename(&self, file: &File, _from: &str, to: &str) -> io::Result<()> {
+        self.rename_to_path(file, &self.path.join(to))
+    }
+
+    #[cfg(windows)]
+    pub fn rename_from(&self, _from_dir: &Directory, file: &File, _from: &str, to: &str) -> io::Result<()> {
+        self.rename_to_path(file, &self.path.join(to))
+    }
+
+    #[cfg(windows)]
+    pub fn rename_to_path(&self, file: &File, target: &Path) -> io::Result<()> {
         use std::mem::{offset_of, size_of};
         use std::os::windows::{ffi::OsStrExt as _, io::AsRawHandle as _};
         use std::ptr;
         use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle};
 
-        let name: Vec<u16> = self.path.join(to).as_os_str().encode_wide().chain([0]).collect();
+        let name: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
         let offset = offset_of!(FILE_RENAME_INFO, FileName);
         let size = offset + size_of_val(name.as_slice());
         let mut buffer = vec![FILE_RENAME_INFO::default(); size.div_ceil(size_of::<FILE_RENAME_INFO>())];

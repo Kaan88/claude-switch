@@ -4642,21 +4642,27 @@ default button) names the chosen entries and explains that they are moved to the
 never hard-deleted. On Windows, removal runs on a background worker under the operation lock:
 Switch opens the project folder using its exact verbatim spelling without traversing symlinks or
 junctions, verifies the hidden file's saved identity and SHA-256 through an exclusive handle,
-checks that the path can be passed to the shell without stripping a trailing dot, trailing space,
-reserved device name or exceeding the Recycle Bin length limit (never falling back to a permanent
-delete), and checks that the drive's Recycle Bin accepts it. Before moving anything, Switch
-records a unique per-attempt staged filename (`<uuid>.rm-<nonce>`) in
-`hidden-duplicates.json`, renames the verified handle to that staged name, atomically reopens the
-same handle with read access and delete sharing (denying write sharing so bytes cannot change),
-re-checks the staged path right before recycling, moves it to the Recycle Bin, and verifies
-through the still-open guard handle that the exact file left the project directory with unchanged
-identity and digest before clearing the record. Whenever exact identity and content cannot be
-proved — including on Linux and macOS, where POSIX Trash APIs take a path and cannot exclude
-concurrent writers — Switch keeps the file and its record. Interrupted removals are recovered on
-later scans using only the record's saved provenance (never suffix-scanning directories, never
-traversing links or junctions, and verifying identity and digest before renaming back); entries
-on an offline drive stay recorded and retryable on subsequent scans without requiring a restart.
-Ordinary session-list Delete uses its existing implementation.
+checks that both the hidden path and the staged path can be passed to the shell without stripping a
+trailing dot, trailing space, reserved device name or reaching the 200 UTF-16 unit Recycle Bin
+limit (`TOO_LONG`, never falling back to a permanent delete), and checks that the drive's Recycle
+Bin accepts it. Before moving anything, Switch records a unique per-attempt staging folder name
+(`.rm-<nonce>`) in `hidden-duplicates.json`, creates that private staging folder and holds it open
+without delete sharing so it cannot be renamed or swapped for a link, moves the verified handle
+into it by handle (as `<uuid>.jsonl`), atomically reopens the same handle with read access and
+delete sharing (denying write sharing so bytes cannot change), opens and keeps a verifying handle
+on the staged path through the shell call, moves it to the Recycle Bin through `IFileOperation`
+with `FOFX_RECYCLEONDELETE` and an `IFileOperationProgressSink` that aborts any non-recycling
+delete and requires a recycled item, and verifies through the still-open guard handle that the
+exact file landed inside the Recycle Bin (same drive `$Recycle.Bin` `$R…` entry with its `$I…`
+metadata file, not merely outside the project directory) with unchanged identity and digest before
+removing the empty staging folder and clearing the record. Whenever exact identity, Recycle Bin
+placement or content cannot be proved — including on Linux and macOS, where POSIX Trash APIs take a
+path and cannot exclude concurrent writers — Switch keeps the file and its record. Interrupted
+removals are recovered on later scans using only the record's saved provenance (never
+suffix-scanning directories, never traversing links or junctions, and verifying identity and digest
+before renaming back from the staging folder); entries on an offline drive stay recorded and
+retryable on subsequent scans without requiring a restart. Ordinary session-list Delete uses its
+existing implementation.
 
 ## Background notices and notification area
 
