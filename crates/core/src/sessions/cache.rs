@@ -1,6 +1,9 @@
 //! Scan-local parsed entries, reusable only when the open file still matches their stamp.
 
-use super::{CHUNK, Lines, TitleFrom, prompts, read_inner, scan_cached, str_field, transcript_id};
+use super::{
+    CHUNK, Lines, OwnerCache, TailCheck, TitleFrom, activity_owner_update, prompts, read_inner, read_owner_cached,
+    scan_cached, str_field, transcript_id,
+};
 use crate::{Config, Roots, Session};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -54,6 +57,10 @@ impl Stamp {
         Some(Self { identity, size: meta.len(), modified })
     }
 
+    pub fn read_file(file: &File) -> Option<Self> {
+        Self::read(file)
+    }
+
     pub fn size(self) -> u64 {
         self.size
     }
@@ -79,6 +86,7 @@ fn checked<T>(file: &mut File, before: Stamp, read: impl FnOnce(&mut File) -> Op
     (Stamp::read(file)? == before).then_some(body)
 }
 
+#[cfg(test)]
 pub(super) fn transcript_snapshot(path: &Path) -> Option<(Stamp, Lines)> {
     transcript_id(path)?;
     let mut file = File::open(path).ok()?;
@@ -87,10 +95,75 @@ pub(super) fn transcript_snapshot(path: &Path) -> Option<(Stamp, Lines)> {
     Some((stamp, lines))
 }
 
+type TranscriptEntry = (Session, TitleFrom, Option<OwnerCache>);
+
+fn read_transcript_handle(
+    path: &Path,
+    f: &mut File,
+    stamp: Stamp,
+    read_owners: bool,
+    previous_owner: Option<&OwnerCache>,
+) -> Option<(Option<TranscriptEntry>, u64)> {
+    checked(f, stamp, |f| {
+        let lines = Lines::read_from(f, stamp.size, CHUNK)?;
+        let Some((mut session, from)) = read_inner(path, stamp, &lines) else {
+            return Some((None, 0));
+        };
+        if !read_owners {
+            return Some((Some((session, from, None)), 0));
+        }
+        let (owner_cache, bytes) = read_owner_cached(f, stamp.size, &lines, previous_owner).ok()?;
+        session.owner_uuid = owner_cache.owner.clone();
+        Some((Some((session, from, Some(owner_cache))), bytes))
+    })
+}
+
+pub(super) fn read_transcript_entry(path: &Path) -> Option<(Session, TitleFrom)> {
+    transcript_id(path)?;
+    let mut file = File::open(path).ok()?;
+    let stamp = Stamp::read(&file)?;
+    let (entry, _) = read_transcript_handle(path, &mut file, stamp, true, None)?;
+    entry.map(|(s, from, _)| (s, from))
+}
+
+/// Updated fields from a changed transcript during an activity poll.
+pub struct RowActivity {
+    pub stamp: Stamp,
+    pub prompt: String,
+    pub ended: bool,
+    /// `Some(owner)` when the owner was rediscovered, including `Some(None)` when no record was
+    /// found. `None` when a validated anchor still identifies the newest owner record.
+    pub owner: Option<Option<String>>,
+    /// Pre-newline tail fingerprint for verifying growth on the next poll.
+    pub tail_check: TailCheck,
+}
+
 /// Read a changed row's tail only. A changing or unreadable snapshot never advances the caller's
 /// baseline, so a later poll can try again.
 pub fn changed_row_activity(path: &Path, previous: Stamp) -> Option<(Stamp, String, bool)> {
     changed_row_activity_with(path, previous, |f, size| Lines::read_from(f, size, 0))
+}
+
+/// Like [`changed_row_activity`], also checking for an appended or rewritten `session-owner` record
+/// so the cached owner stays current when the activity poll advances the stamp.
+pub fn changed_row_activity_full(
+    path: &Path,
+    previous: Stamp,
+    previous_tail: Option<TailCheck>,
+) -> Option<RowActivity> {
+    let mut file = File::open(path).ok()?;
+    let stamp = Stamp::read(&file)?;
+    if stamp == previous {
+        return None;
+    }
+    let same_file_grew = stamp.identity.is_some() && stamp.identity == previous.identity && stamp.size > previous.size;
+    let (lines, owner, tail_check) = checked(&mut file, stamp, |f| {
+        let lines = Lines::read_from(f, stamp.size, 0)?;
+        let (owner, tail_check) = activity_owner_update(f, stamp.size, &lines, same_file_grew, previous_tail).ok()?;
+        Some((lines, owner, tail_check))
+    })?;
+    let (prompt, ended) = prompts::activity(&lines);
+    Some(RowActivity { stamp, prompt, ended, owner, tail_check })
 }
 
 fn changed_row_activity_with(
@@ -112,7 +185,7 @@ type Entries<T> = HashMap<PathBuf, (Stamp, Option<T>)>;
 
 #[derive(Default)]
 pub struct ScanCache {
-    transcripts: Entries<(Session, TitleFrom)>,
+    transcripts: Entries<TranscriptEntry>,
     desktop: Entries<Value>,
     /// The last scan could not read a folder it found (a link that does not resolve for a moment,
     /// a permission error): sessions may be missing from it that exist. Not set for a folder
@@ -123,13 +196,19 @@ pub struct ScanCache {
     ambiguous_ids: HashSet<String>,
     #[cfg(test)]
     body_reads: usize,
+    #[cfg(test)]
+    pub(super) owner_scan_bytes: u64,
 }
 
 impl ScanCache {
     /// Only entries visited during this scan survive; errors and unstable reads are not cached.
     pub fn scan(&mut self, roots: &Roots, config: &Config) -> Vec<Session> {
+        self.scan_with_owners(roots, config, true)
+    }
+
+    pub(super) fn scan_with_owners(&mut self, roots: &Roots, config: &Config, read_owners: bool) -> Vec<Session> {
         let mut next = Self::default();
-        let sessions = scan_cached(roots, config, self, &mut next);
+        let sessions = scan_cached(roots, config, self, &mut next, read_owners);
         *self = next;
         sessions
     }
@@ -156,18 +235,44 @@ impl ScanCache {
         self.transcripts.get(path).map(|(stamp, _)| *stamp)
     }
 
-    pub(super) fn transcript(&mut self, path: PathBuf, next: &mut Self) -> Option<(Session, TitleFrom)> {
+    pub fn transcript_tail_check(&self, path: &Path) -> Option<TailCheck> {
+        self.transcripts.get(path)?.1.as_ref()?.2.as_ref().map(|o| o.tail)
+    }
+
+    pub(super) fn transcript(
+        &mut self,
+        path: PathBuf,
+        next: &mut Self,
+        read_owners: bool,
+    ) -> Option<(Session, TitleFrom)> {
         transcript_id(&path)?;
-        #[cfg(test)]
-        let reads = &mut next.body_reads;
-        cached_entry(path, &mut self.transcripts, &mut next.transcripts, |path, f, stamp| {
-            #[cfg(test)]
-            {
-                *reads += 1;
+        let mut file = File::open(&path).ok()?;
+        let stamp = Stamp::read(&file)?;
+        let value = match self.transcripts.remove(&path) {
+            Some((old, value)) if stamp.identity.is_some() && old == stamp => value,
+            earlier => {
+                #[cfg(test)]
+                {
+                    next.body_reads += 1;
+                }
+                let prev_owner = earlier.as_ref().and_then(|(old, entry)| {
+                    (stamp.identity.is_some() && old.identity == stamp.identity && stamp.size > old.size)
+                        .then(|| entry.as_ref().and_then(|(_, _, owner)| owner.as_ref()))
+                        .flatten()
+                });
+                let (entry, owner_bytes) = read_transcript_handle(&path, &mut file, stamp, read_owners, prev_owner)?;
+                #[cfg(test)]
+                {
+                    next.owner_scan_bytes += owner_bytes;
+                }
+                #[cfg(not(test))]
+                let _ = owner_bytes;
+                entry
             }
-            let lines = checked(f, stamp, |f| Lines::read_from(f, stamp.size, CHUNK))?;
-            Some(read_inner(path, stamp, lines))
-        })
+        };
+        let result = value.as_ref().map(|(s, from, _)| (s.clone(), *from));
+        next.transcripts.insert(path, (stamp, value));
+        result
     }
 
     pub(super) fn desktop(&mut self, path: PathBuf, next: &mut Self) -> Option<Value> {

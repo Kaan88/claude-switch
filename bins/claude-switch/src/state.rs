@@ -192,7 +192,8 @@ pub struct AppState {
     /// A save of the settings under way on the writer thread (`save_config`).
     pub(crate) config_job: Option<recovery::ConfigJob>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
-    pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App)>,
+    pub(crate) desktop_approval: Option<crate::actions::DesktopApproval>,
+    pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
     /// A launch refused because the running check could not read everything, for "Check again".
     pub(crate) check_again: Option<crate::actions::OpenIntent>,
     /// Failures of shell calls (`shell_open`), shown until dismissed, apart from `info`.
@@ -220,6 +221,9 @@ pub struct AppState {
     pub by_id: HashMap<String, usize>,
     pub running: Vec<Running>,
     pub statuses: HashMap<String, AccountStatus>,
+    /// Verified `.claude.json` stamp per account from the last background scan, so live identity
+    /// checks only re-read `.claude.json` when its stamp changed.
+    pub(crate) launch_profiles: crate::launch_profiles::Profiles,
     pub usage: crate::usage::Usage,
     pub usage_warnings: crate::usage_warnings::Warnings,
     pub notifications: crate::attention::Notifications,
@@ -403,6 +407,7 @@ impl AppState {
             config_damaged,
             config_job: None,
             desktop_job: None,
+            desktop_approval: None,
             desktop_folder_open: None,
             check_again: None,
             shell_notice: Default::default(),
@@ -420,6 +425,7 @@ impl AppState {
             by_id: HashMap::new(),
             running: Vec::new(),
             statuses: HashMap::new(),
+            launch_profiles: Default::default(),
             usage,
             usage_warnings,
             notifications: Default::default(),
@@ -620,8 +626,12 @@ impl AppState {
         }
         let (source, config) = (self.source.clone(), self.config.clone());
         let stamps = &self.grouping.transcript_stamps;
-        let files =
-            self.sessions.iter().filter_map(|s| Some((s.id.clone(), (s.file.clone(), *stamps.get(&s.id)?)))).collect();
+        let tails = &self.grouping.transcript_tails;
+        let files = self
+            .sessions
+            .iter()
+            .filter_map(|s| Some((s.id.clone(), (s.file.clone(), *stamps.get(&s.id)?, tails.get(&s.id).copied()))))
+            .collect();
         let watch = self
             .running
             .iter()
@@ -687,13 +697,16 @@ impl AppState {
         }
         self.grouping.projects = scan.projects;
         self.grouping.transcript_stamps = scan.transcript_stamps;
+        self.grouping.transcript_tails = scan.transcript_tails;
         self.cancel_related();
         self.grouping.related_index = scan.related;
         self.running = scan.running;
         self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();
+        self.install_launch_profiles(scan.launch_profiles);
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.follow_started_owners();
         self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
         if !self.scanned && self.source.is_demo() {
             crate::demo::seed_marks(&mut self.marks, &self.sessions);

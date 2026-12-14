@@ -93,10 +93,11 @@ Updated 2026-12-13. Read `DESIGN.md` first.
   an LFS clean filter through `includeIf.onbranch` and write an object. Any future removal
   must also respect Cargo's extensionless config precedence when finding configured targets.
 
-- **Open resumes a session in the folder's account, not the one that owns it** (owner, 2026-12-11): "mdapps" (`52f1cea5`, `markdown-editor-ai`) was started as kaankasim (every `session-owner` record names that account), but the folder's `openDefault` is `main` (kaankasim88), so the plain Open resumed it as kaankasim88 and Claude Code asked "This session belongs to another account". Open picks `folders[..].openDefault`, else the selected account (DESIGN.md "Folder launch defaults and local archive"), and never reads the owner. **Open a copy** (`launch::fork`, `--fork-session`) does the same (owner, 2026-12-11). The mdapps transcript itself was fixed by hand on 2026-12-11 (its 22 `session-owner` records rewritten to kaankasim88). Fix: when the transcript's last `session-owner.accountUuid` is one of Switch's accounts (match each account's `.claude.json` `oauthAccount.accountUuid`), Open and Open a copy use that account; the folder default stays for new sessions and for sessions with no owner record; **Open as…** still chooses on purpose (Claude Code then asks, and `account_copy.rs` handles the copy). `account_copy.rs` already reads the owner (`facts`, `head_owner`).
+
 - **Warn when two accounts are signed in to the same login** (owner, 2026-12-14): Switch's "main" account was signed in as kaankasim88 until 2026-12-13 about 16:23, then as the same login as "idiot"; how it changed is not known (Switch's settings sync does not touch `oauthAccount`). Sessions started as kaankasim88 then opened as "main" and Claude Code said "This session belongs to another account", and #49 cannot help because no account in Switch has that owner any more. Show it in the account list and in Settings › Accounts when two accounts' `.claude.json` `oauthAccount.accountUuid` are equal (name both, say which login), and offer the account's sign-in.
 - **Name the owner when no account in Switch has it** (owner, 2026-12-14): when a session's last `session-owner.accountUuid` matches no current account, Open says which login started it ("Started as kaankasim88@gmail.com, which no account in Switch is signed in to") instead of leaving Claude Code's bare "another account" dialog. The address can come from the account's own `.claude.json` backups (`~/.claude/backups/.claude.json.backup.*`, `<config>/backups/`) or Switch's settings backups; remember uuid to address per account when Switch sees it. Offer: sign this account back in, open as another account (Claude Code then offers its copy), or Open as….
 - **Shell calls on the window thread** (owner, 2026-12-13: next release): the toolkit's `open_file` and `open_url`, the Recycle Bin deletes and the tray icon still call the shell on the window thread and can freeze Switch; move them off it as `shell_open.rs` did for the ChatGPT link.
+  - Move launch preparation's settings sync, which parses whole profiles, off the window thread (`launch.rs`, `settings_sync/plan.rs`).
 - **Saved tabs and the checked Claude Code copy** (next release): carry forward #49's launch-time reservation
   for deferred JSON tabs. To see the race on 0.1.23, restore a background JSON tab, wait for its initial
   reservation to expire, open the session in another window, then show the restored tab
@@ -209,6 +210,30 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 
 ## Completed follow-ups
 
+- **Open resumes a session in the folder's account, not the one that owns it** (owner, 2026-12-11;
+  done 2026-12-13 on `todo/open-owner-account`): the plain Open (double-click, Enter, the details
+  pane's button, the palette) and Open a copy now take the account named by the transcript's last
+  `session-owner` record when it matches one of Switch's accounts by `oauthAccount.accountUuid`
+  (read during the background session scan in `sessions.rs` backwards in chunks with offset,
+  pre-newline tail hash and owner-record anchor caching scanning down to the validated anchor on
+  growth, updated on activity polls, and skipped by Import; live account ids reuse the background
+  scan's `.claude.json` stamp via `accounts::live_account_uuid`, re-reading only
+  `oauthAccount.accountUuid` up to 32 MiB when the stamp changed and asking before falling back if
+  a changed file exceeds the cap, before starting and after confirm/folder/retry deferrals, and CLI
+  resume, fork and saved-tab restore via `expectedOwner` also verify the live status's
+  `accountUuid` matches the expected owner). The details pane's "Open in … as …" names that account
+  from cached state with no disk I/O on the window thread. With no owner record or an unknown owner
+  both Open and Open a copy fall back to the folder default. An automatic launch as the owner (CLI
+  or Desktop handoff) keeps any existing folder account or leaves the account preference absent and
+  stores only the app; Shift+double-click, Open as…, Open in CLI and Open in Desktop keep their
+  previous behaviour (including remembering the account chosen in Open as…). Checked with fixture
+  transcripts (>64 MiB deep backwards scan + append offset cache + in-place rewrite rescan + long
+  final line `checked_end`, cut-in-uuid boundary, activity poll owner update, import skip, app-only
+  folder default, Desktop handoff `by_owner`, deferred confirm/folder/retry re-resolution with both
+  account names and cancelled-folder discard, stamp-cached >32 MiB `.claude.json` + changed-file
+  fallback prompt, Open a copy folder-default fallback, Shift+double-click and Open as…
+  remembering). Not seen in the running app against the owner's real sessions and accounts.
+  - Original report. "mdapps" (`52f1cea5`, `markdown-editor-ai`) was started as kaankasim (every `session-owner` record names that account), but the folder's `openDefault` is `main` (kaankasim88), so the plain Open resumed it as kaankasim88 and Claude Code asked "This session belongs to another account". Open picks `folders[..].openDefault`, else the selected account (DESIGN.md "Folder launch defaults and local archive"), and never reads the owner. **Open a copy** (`launch::fork`, `--fork-session`) does the same (owner, 2026-12-11). The mdapps transcript itself was fixed by hand on 2026-12-11 (its 22 `session-owner` records rewritten to kaankasim88). Fix: when the transcript's last `session-owner.accountUuid` is one of Switch's accounts (match each account's `.claude.json` `oauthAccount.accountUuid`), Open and Open a copy use that account; the folder default stays for new sessions and for sessions with no owner record; **Open as…** still chooses on purpose (Claude Code then asks, and `account_copy.rs` handles the copy). `account_copy.rs` already reads the owner (`facts`, `head_owner`).
 - **Long pastes as an attachment card, as ChatGPT does** (owner, 2026-12-13; done on
   `todo/paste-cards`): a paste Claude Code would show as its marker goes in at the caret as
   a pill in the box and a card in the attachment strip. The viewer opens the original text and
@@ -282,6 +307,8 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   (pictures in both themes looked at with `CS_SHOT_DIR`), fmt, clippy, the workspace tests. Not
   seen in the running app; a selection across rendered blocks copies the shown text, not the
   Markdown (as before).
+  - Original report. pasted Markdown (headings, lists, bold, tables) shows as plain source in the sent bubble. Today, by design, a sent bubble renders only links and code (`Preview::sent`, `preview::faithful`; DESIGN.md "The user's own messages, rendered"), and any heading, list, emphasis, quote or table keeps the whole message as typed, so that `pkg/__init__.py` or `src/**/foo` is never shown wrong. Wanted: sent bubbles rendered with the answers' Markdown renderer for every block kind, keeping the plain fallback only where rendering would lose characters (underscores and stars inside paths and words); Copy gives the source as now. The message box stays plain text (owner, 2026-12-13: render in Chat, not in the input).
+
 - **New Codex tab, like New OpenCode tab** (owner, 2026-12-09; done 2026-12-13 on
   `todo/new-codex-tab`): the palette's **New Codex tab…** opens the New session picker with the
   folder only (`NewSession::folder_only`, shared with New OpenCode tab) and starts
@@ -344,6 +371,7 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   program ends), and any whose process may run or cannot be read are kept (a pid whose start time
   cannot be read still leaves the scan incomplete, as before). Tested with temp-folder fixtures on
   Windows.
+
 - **Claude Code 2.1.341 and 2.1.346 fail the daily check** (issues #40 and #42, owner, 2026-12-13;
   done 2026-12-12 on `todo/cc-compat`): Claude Code 2.1.341 writes its footers' hints in lower case
   ("tab to amend · esc to cancel", "↑/↓ to navigate · enter to continue · esc to cancel", "tab to

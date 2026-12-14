@@ -294,6 +294,7 @@ fn session(id: &str, cwd: &str, at: u64) -> Session {
         archived: false,
         worker: false,
         file: PathBuf::new(),
+        owner_uuid: None,
     }
 }
 
@@ -413,4 +414,225 @@ fn the_newest_agent_setting_wins_in_a_large_transcript() {
     // Rewritten shorter: read again from the end.
     let file = transcript(&dir.0, "big", &[setting("short")]);
     assert_eq!(agent_setting(&file).as_deref(), Some("short"));
+}
+
+#[test]
+fn the_session_scan_reads_the_last_owner_from_the_end_even_past_64_mib() {
+    use std::io::Write;
+    let t = TempDir::new("ses-owner-large");
+    let (roots, config) = setup_scan(&t);
+    let folder = roots.primary_cli_dir().join("projects").join("C--work");
+    let owner = |u: &str| json!({"type":"session-owner","accountUuid":u}).to_string();
+    let quoted = json!({"type":"user","message":{"role":"user","content":"\"session-owner\" u-fake"}}).to_string();
+
+    // A >64 MiB transcript whose newest session-owner is outside the old 4 MiB window (5 MiB from
+    // the end) and beats an older record at the head; quoted text is ignored.
+    let huge = folder.join("huge.jsonl");
+    std::fs::create_dir_all(&folder).unwrap();
+    {
+        let mut f = std::fs::File::create(&huge).unwrap();
+        writeln!(f, "{}", user("start")).unwrap();
+        writeln!(f, "{}", owner("u-head")).unwrap();
+        f.seek(SeekFrom::Start(65 * 1024 * 1024)).unwrap();
+        writeln!(f, "\n{}", owner("u-recent")).unwrap();
+        let pad = assistant(&"x".repeat(4000));
+        // >5 MiB of assistant turns after `u-recent`, well past a 4 MiB tail window.
+        for _ in 0..1400 {
+            writeln!(f, "{pad}").unwrap();
+        }
+        writeln!(f, "{quoted}").unwrap();
+    }
+    assert!(std::fs::metadata(&huge).unwrap().len() > 64 * 1024 * 1024);
+
+    let mut cache = ScanCache::default();
+    let first = cache.scan(&roots, &config);
+    let s = first.iter().find(|s| s.id == "huge").unwrap();
+    assert_eq!(s.owner_uuid.as_deref(), Some("u-recent"));
+    assert!(cache.owner_scan_bytes > 4 * 1024 * 1024, "walked past 4 MiB to find u-recent");
+    // Unchanged file: cached with zero body reads or owner scans.
+    let second = cache.scan(&roots, &config);
+    assert_eq!(second.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
+    assert_eq!(cache.owner_scan_bytes, 0);
+
+    // Appending new turns stops at the validated anchor offset (5.5 MiB from end), never scanning
+    // the 65 MiB before the anchor.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        writeln!(f, "{}", assistant("short follow-up")).unwrap();
+    }
+    let third = cache.scan(&roots, &config);
+    assert_eq!(third.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-recent"));
+    assert!(
+        cache.owner_scan_bytes < 8 * 1024 * 1024,
+        "stopped at validated anchor, did not scan 65 MiB head gap: {}",
+        cache.owner_scan_bytes
+    );
+
+    // Appending a new owner updates the cached owner immediately inside `lines.tail` (0 extra scan).
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        writeln!(f, "{}", owner("u-newest")).unwrap();
+    }
+    let fourth = cache.scan(&roots, &config);
+    assert_eq!(fourth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-newest"));
+    assert_eq!(cache.owner_scan_bytes, 0);
+
+    // Appending >CHUNK of turns after `u-newest` only scans back to `u-newest`'s anchor offset.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&huge).unwrap();
+        let pad = assistant(&"p".repeat(4000));
+        for _ in 0..100 {
+            writeln!(f, "{pad}").unwrap();
+        }
+    }
+    let fifth = cache.scan(&roots, &config);
+    assert_eq!(fifth.iter().find(|s| s.id == "huge").unwrap().owner_uuid.as_deref(), Some("u-newest"));
+    assert!(
+        cache.owner_scan_bytes > 0 && cache.owner_scan_bytes < 512 * 1024,
+        "only scanned back to u-newest anchor, got {}",
+        cache.owner_scan_bytes
+    );
+
+    // A session-owner record whose `accountUuid` value is split right across `len - CHUNK - 1`
+    // is reconstructed and read; assert the exact cut offset inside `accountUuid`.
+    let cut = folder.join("cut-owner.jsonl");
+    let rec = owner("u-cut-boundary");
+    let value_start_in_rec = rec.find("u-cut-boundary").unwrap();
+    let rec_after_cut = rec.len() - (value_start_in_rec + 5);
+    let shell_len = assistant("").len();
+    let pad_len = CHUNK as usize - rec_after_cut - shell_len - 1;
+    let tail_pad = assistant(&"z".repeat(pad_len));
+    let prefix = format!("{}\n{}\n", user("hi"), assistant(&"y".repeat(2 * CHUNK as usize)));
+    let body = format!("{prefix}{rec}\n{tail_pad}\n");
+    let cut_offset = body.len() - CHUNK as usize - 1;
+    let value_start = prefix.len() + value_start_in_rec;
+    let value_end = value_start + "u-cut-boundary".len();
+    assert!((value_start..value_end).contains(&cut_offset), "chunk boundary must split the fixture owner value");
+    put(&cut, &body);
+    assert_eq!(read_transcript(&cut).unwrap().owner_uuid.as_deref(), Some("u-cut-boundary"));
+
+    // A large single-sitting transcript with session-owner only at the head still finds it.
+    let head_only = folder.join("head-only.jsonl");
+    {
+        let mut f = std::fs::File::create(&head_only).unwrap();
+        writeln!(f, "{}", user("start")).unwrap();
+        writeln!(f, "{}", owner("u-single")).unwrap();
+        f.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
+        writeln!(f, "\n{}", assistant("done")).unwrap();
+    }
+    assert_eq!(read_transcript(&head_only).unwrap().owner_uuid.as_deref(), Some("u-single"));
+
+    // A newer session-owner record without an accountUuid clears an older head owner.
+    let cleared = folder.join("cleared-owner.jsonl");
+    put(
+        &cleared,
+        &format!(
+            "{}\n{}\n{}\n{}\n",
+            user("hi"),
+            owner("u-old"),
+            assistant(&"w".repeat(2 * CHUNK as usize)),
+            r#"{"type":"session-owner"}"#
+        ),
+    );
+    assert_eq!(read_transcript(&cleared).unwrap().owner_uuid, None);
+}
+
+#[test]
+fn in_place_rewrite_keeping_head_and_growing_triggers_full_owner_rescan() {
+    use std::io::Write;
+    let t = TempDir::new("ses-owner-rewrite");
+    let (roots, config) = setup_scan(&t);
+    let folder = roots.primary_cli_dir().join("projects").join("C--work");
+    let owner = |u: &str| json!({"type":"session-owner","accountUuid":u}).to_string();
+    let head = format!("{}\n{}\n", user("start"), assistant(&"h".repeat(5000)));
+    let pad_a = format!("{}\n", assistant(&"a".repeat(4000)));
+    let pad_b = format!("{}\n", assistant(&"b".repeat(4000)));
+    let file = folder.join("rewritten.jsonl");
+    put(&file, &format!("{head}{}\n{}", owner("u-a"), pad_a.repeat(200)));
+
+    let mut cache = ScanCache::default();
+    let first = cache.scan(&roots, &config);
+    assert_eq!(first[0].owner_uuid.as_deref(), Some("u-a"));
+    let prev_stamp = cache.transcript_stamp(&file).unwrap();
+    let prev_tail = cache.transcript_tail_check(&file);
+    assert!(prev_tail.and_then(|t| t.owner_anchor).is_some());
+
+    // 1) Reviewer's case: same-length in-place swap of `u-a` -> `u-b` in the middle, followed by
+    // an append, keeping BOTH the first 4 KiB and the 4 KiB before `checked_end` byte-identical.
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+        write!(f, "{head}{}\n{}", owner("u-b"), pad_a.repeat(240)).unwrap();
+    }
+    let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+    assert_eq!(activity.owner, Some(Some("u-b".into())));
+    let second = cache.scan(&roots, &config);
+    assert_eq!(second[0].owner_uuid.as_deref(), Some("u-b"));
+
+    // 2) In-place rewrite with different filler after the head also triggers a full rescan.
+    let prev_stamp = cache.transcript_stamp(&file).unwrap();
+    let prev_tail = cache.transcript_tail_check(&file);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+        write!(f, "{head}{}\n{}", owner("u-c"), pad_b.repeat(260)).unwrap();
+    }
+    let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+    assert_eq!(activity.owner, Some(Some("u-c".into())));
+    let third = cache.scan(&roots, &config);
+    assert_eq!(third[0].owner_uuid.as_deref(), Some("u-c"));
+
+    // 3) Keep the head and pre-checked_end bytes identical, with and without an existing owner
+    // anchor. Replace a bookkeeping line outside the last 256 KiB with an equal-length owner line,
+    // then append a turn.
+    let owner_d = owner("u-d");
+    let bookkeeping_shell = r#"{"type":"progress","pad":""}"#;
+    let bookkeeping =
+        format!("{{\"type\":\"progress\",\"pad\":\"{}\"}}", "z".repeat(owner_d.len() - bookkeeping_shell.len()));
+    assert_eq!(bookkeeping.len(), owner_d.len());
+    for initial in [Some("u-c"), None] {
+        let initial_line = initial.map_or_else(String::new, |u| format!("{}\n", owner(u)));
+        put(&file, &format!("{head}{initial_line}{}{bookkeeping}\n{}", pad_a.repeat(20), pad_a.repeat(180)));
+        let mut cache = ScanCache::default();
+        assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), initial);
+        let prev_stamp = cache.transcript_stamp(&file).unwrap();
+        let prev_tail = cache.transcript_tail_check(&file);
+        assert_eq!(prev_tail.and_then(|t| t.owner_anchor).is_some(), initial.is_some());
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&file).unwrap();
+            write!(f, "{head}{initial_line}{}{owner_d}\n{}", pad_a.repeat(20), pad_a.repeat(181)).unwrap();
+        }
+        let activity = changed_row_activity_full(&file, prev_stamp, prev_tail).unwrap();
+        assert_eq!(activity.owner, Some(Some("u-d".into())));
+        assert_eq!(cache.scan(&roots, &config)[0].owner_uuid.as_deref(), Some("u-d"));
+    }
+}
+
+#[test]
+fn final_line_over_chunk_with_newline_at_eof_keeps_checked_end() {
+    use std::io::Write;
+    let t = TempDir::new("ses-owner-long-final");
+    let (roots, config) = setup_scan(&t);
+    let folder = roots.primary_cli_dir().join("projects").join("C--work");
+    let file = folder.join("long-final.jsonl");
+    let body = format!(
+        "{}\n{}\n{}\n",
+        user("start"),
+        assistant(&"m".repeat(400 * 1024)),
+        assistant(&"e".repeat(CHUNK as usize + 4096)),
+    );
+    put(&file, &body);
+    let len = std::fs::metadata(&file).unwrap().len();
+
+    let mut cache = ScanCache::default();
+    let first = cache.scan(&roots, &config);
+    assert_eq!(first[0].owner_uuid, None);
+    assert_eq!(cache.transcript_tail_check(&file).unwrap().checked_end, len);
+
+    // Without an anchor the changed file is searched to the beginning.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, "{}", assistant("short")).unwrap();
+    }
+    let second = cache.scan(&roots, &config);
+    assert_eq!(second[0].owner_uuid, None);
+    assert!(cache.owner_scan_bytes > 400 * 1024);
 }

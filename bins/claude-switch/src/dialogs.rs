@@ -67,11 +67,29 @@ pub enum Pending {
         id: String,
         account: String,
         app: App,
+        /// True for an automatic plain Open (owner → folder default), so deferred steps
+        /// re-resolve the account live before starting.
+        automatic: bool,
+        /// Replacement folder chosen when the session's folder was gone (`Some(Some(path))` =
+        /// picked folder, `Some(None)` = home folder), discarded if this confirmation is cancelled.
+        folder: Option<Option<std::path::PathBuf>>,
+        approval: Option<crate::resume_tabs::ResumeApproval>,
+    },
+    OpenFallback {
+        id: String,
+        account: String,
+        app: App,
+        folder: Option<Option<std::path::PathBuf>>,
+        owner: String,
+        login: claude_switch_core::accounts::LiveUuid,
+    },
+    ApproveWaitingResume {
+        tab: u64,
+        approval: crate::resume_tabs::ResumeApproval,
     },
     /// Open a session in JSON mode for this opening, as an account (`AppState::open_json`).
     OpenJson {
-        id: String,
-        account: String,
+        approval: crate::resume_tabs::ResumeApproval,
     },
     /// Open a copy (a fork) of a session as an account.
     Copy {
@@ -79,6 +97,12 @@ pub enum Pending {
         account: String,
         /// Delete the original once the copy is written (`delete`).
         delete: bool,
+        /// True for an automatic Open a copy (owner → folder default), so deferred steps
+        /// re-resolve the account live before starting.
+        automatic: bool,
+        /// Replacement folder chosen when the session's folder was gone, discarded on cancel.
+        folder: Option<Option<std::path::PathBuf>>,
+        approval: Option<crate::resume_tabs::ResumeApproval>,
     },
     /// Delete a session (to the Recycle Bin).
     Delete {
@@ -798,9 +822,13 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
-            (OK, Pending::Open { id, account, app }) => st.open_now(now, &id, &account, app),
-            (OK, Pending::OpenJson { id, account }) => st.open_json_now(now, &id, &account),
-            (OK, Pending::Copy { id, account, delete }) => st.copy_now_then(now, &id, &account, delete),
+            (OK, then @ Pending::Open { .. }) => st.run_folder_pending(now, then),
+            (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {
+                st.open_fallback(now, &id, &account, app, folder, (owner, login))
+            }
+            (OK, Pending::ApproveWaitingResume { tab, approval }) => st.approve_waiting_resume(now, tab, approval),
+            (OK, then @ Pending::OpenJson { .. }) => st.run_folder_pending(now, then),
+            (OK, then @ Pending::Copy { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),

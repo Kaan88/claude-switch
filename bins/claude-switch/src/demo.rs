@@ -210,6 +210,7 @@ fn sessions() -> Vec<Session> {
             archived: i % 13 == 12,
             worker: i % 9 == 4,
             file: under_home(&format!(".claude/projects/demo/{i}.jsonl")),
+            owner_uuid: None,
         });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));

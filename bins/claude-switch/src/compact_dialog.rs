@@ -882,9 +882,8 @@ impl Compact {
             }
             return Ok(());
         }
-        let request = compact_open::prepare(
-            roots,
-            &st.config,
+        let request = compact_open::prepare_in_window(
+            st,
             &self.session,
             (self.name.clone(), &name),
             account,

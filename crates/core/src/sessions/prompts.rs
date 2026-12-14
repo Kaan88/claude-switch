@@ -176,7 +176,16 @@ mod tests {
 
     #[test]
     fn waiting_ignores_bookkeeping_but_not_tool_calls_or_results() {
-        let check = |s: &str| activity(&Lines { head: s.as_bytes().to_vec(), tail: vec![], whole: true }).1;
+        let check = |s: &str| {
+            activity(&Lines {
+                head: s.as_bytes().to_vec(),
+                tail: vec![],
+                tail_cut: vec![],
+                tail_check: Default::default(),
+                whole: true,
+            })
+            .1
+        };
         let ended = r#"{"type":"assistant","message":{"content":"Done","stop_reason":"end_turn"}}"#;
         assert!(check(&format!("{ended}\n{{\"type\":\"last-prompt\",\"lastPrompt\":\"go\"}}")));
         for next in [

@@ -13,7 +13,7 @@ mod cache;
 mod grouping;
 mod prompts;
 pub use archive_excerpts::archive_excerpts;
-pub use cache::{ScanCache, Stamp, changed_row_activity};
+pub use cache::{RowActivity, ScanCache, Stamp, changed_row_activity, changed_row_activity_full};
 pub use prompts::{TurnActivity, naming_prompts, row_activity, turn_activity};
 
 /// How much of a transcript is read at its start and at its end.
@@ -29,10 +29,41 @@ enum TitleFrom {
     Custom,
 }
 
+/// Byte span and hash of the newest `session-owner` line found in a transcript, so a same-length
+/// in-place edit of that record (followed by an append) is detected cheaply without rescanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerAnchor {
+    /// Byte offset where the `session-owner` line starts (`0` or right after `\n`).
+    pub offset: u64,
+    /// Byte length of the line (without trailing `\r` or `\n`).
+    pub len: usize,
+    /// Hash of `file[offset .. offset + len]`.
+    pub hash: u64,
+}
+
+/// A small fingerprint of the bytes immediately before `checked_end` (up to 4 KiB) plus the newest
+/// `session-owner` record's anchor, used to verify that a grown transcript was appended to rather
+/// than rewritten in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TailCheck {
+    /// Byte offset right after the last `\n` covered by the read (`0` when none).
+    pub checked_end: u64,
+    /// Number of bytes hashed immediately before `checked_end` (`<= 4096`).
+    pub fp_len: usize,
+    /// Hash of `file[checked_end - fp_len .. checked_end]`.
+    pub fp: u64,
+    /// Span and hash of the newest `session-owner` record, when one was found.
+    pub owner_anchor: Option<OwnerAnchor>,
+}
+
 /// The lines of the head and the tail of a file, in file order, partial lines at the cut dropped.
 struct Lines {
     head: Vec<u8>,
     tail: Vec<u8>,
+    /// The cut tail half of the line straddling the start of `tail`, carried into a backwards scan.
+    tail_cut: Vec<u8>,
+    /// Last newline offset and 4 KiB pre-newline hash recorded before trimming `tail`.
+    tail_check: TailCheck,
     whole: bool,
 }
 
@@ -49,7 +80,12 @@ impl Lines {
         if len <= head_len + CHUNK {
             let mut all = Vec::with_capacity(len as usize);
             f.take(len).read_to_end(&mut all).ok()?;
-            return Some(Lines { head: all, tail: Vec::new(), whole: true });
+            let checked_end = all.iter().rposition(|&b| b == b'\n').map_or(0, |i| i as u64 + 1);
+            let fp_len = checked_end.min(4096) as usize;
+            let fp =
+                if fp_len == 0 { 0 } else { hash_bytes(&all[checked_end as usize - fp_len..checked_end as usize]) };
+            let tail_check = TailCheck { checked_end, fp_len, fp, owner_anchor: None };
+            return Some(Lines { head: all, tail: Vec::new(), tail_cut: Vec::new(), tail_check, whole: true });
         }
         let mut head = vec![0; head_len as usize];
         f.read_exact(&mut head).ok()?;
@@ -60,16 +96,38 @@ impl Lines {
         }
         // One byte more than the chunk: when it is the end of a line, only it is dropped, and the line
         // that starts at the chunk's first byte is kept.
-        f.seek(SeekFrom::Start(len - CHUNK - 1)).ok()?;
+        let tail_origin = len - CHUNK - 1;
+        f.seek(SeekFrom::Start(tail_origin)).ok()?;
         let mut tail = Vec::with_capacity(CHUNK as usize + 1);
         f.take(CHUNK + 1).read_to_end(&mut tail).ok()?;
-        match tail.iter().position(|&b| b == b'\n') {
+        // Record the last newline offset and pre-newline fingerprint before trimming `tail`, so a
+        // final line longer than CHUNK whose only newline is at EOF still keeps `checked_end = len`.
+        let checked_end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| tail_origin + i as u64 + 1);
+        let fp_len = checked_end.min(4096) as usize;
+        let fp = if fp_len == 0 {
+            0
+        } else if checked_end - tail_origin >= fp_len as u64 {
+            let end_in_tail = (checked_end - tail_origin) as usize;
+            hash_bytes(&tail[end_in_tail - fp_len..end_in_tail])
+        } else {
+            f.seek(SeekFrom::Start(checked_end - fp_len as u64)).ok()?;
+            let mut fp_buf = vec![0; fp_len];
+            f.read_exact(&mut fp_buf).ok()?;
+            hash_bytes(&fp_buf)
+        };
+        let tail_check = TailCheck { checked_end, fp_len, fp, owner_anchor: None };
+        let tail_cut = match tail.iter().position(|&b| b == b'\n') {
             Some(start) => {
+                let cut = tail[..start].to_vec();
                 tail.drain(..=start);
+                cut
             }
-            None => tail.clear(),
-        }
-        Some(Lines { head, tail, whole: false })
+            None => {
+                tail.clear();
+                Vec::new()
+            }
+        };
+        Some(Lines { head, tail, tail_cut, tail_check, whole: false })
     }
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = &[u8]> + '_ {
@@ -156,10 +214,10 @@ fn transcript_id(file: &Path) -> Option<&str> {
     (file.extension().is_some_and(|e| e == "jsonl") && !id.is_empty()).then_some(id)
 }
 
-fn read_inner(file: &Path, stamp: Stamp, lines: Lines) -> Option<(Session, TitleFrom)> {
+fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, TitleFrom)> {
     let id = file.file_stem()?.to_str()?.to_string();
     let transcript_ms = stamp.modified_ms();
-    let (last_prompt, turn_ended) = prompts::activity(&lines);
+    let (last_prompt, turn_ended) = prompts::activity(lines);
     let grouping = grouping::head(&lines.head, &id);
     let (mut custom, mut ai, mut prompt) = (None::<String>, None::<String>, None::<String>);
     let mut is_session = false;
@@ -234,9 +292,286 @@ fn read_inner(file: &Path, stamp: Stamp, lines: Lines) -> Option<(Session, Title
         archived: false,
         worker: entrypoint.as_deref().is_some_and(|e| e.starts_with("sdk")),
         file: file.to_path_buf(),
+        owner_uuid: None,
         id,
     };
     Some((session, from))
+}
+
+struct OwnerHit {
+    owner: Option<String>,
+    /// Byte offset of the line's first byte inside the searched buffer.
+    start: usize,
+    /// Byte length of the line (without trailing `\r` or `\n`).
+    len: usize,
+    /// Hash of `buf[start .. start + len]`.
+    hash: u64,
+}
+
+impl OwnerHit {
+    fn anchor(&self, buf_origin: u64) -> OwnerAnchor {
+        OwnerAnchor { offset: buf_origin + self.start as u64, len: self.len, hash: self.hash }
+    }
+}
+
+/// The last `session-owner` record in `buf` together with its byte span inside `buf`.
+fn owner_in_buf(buf: &[u8]) -> Option<OwnerHit> {
+    let mut end = buf.len();
+    loop {
+        let start = buf[..end].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let raw = &buf[start..end];
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if contains(line, b"\"session-owner\"")
+            && let Some(v) = parse(line)
+            && str_field(&v, "type") == Some("session-owner")
+        {
+            return Some(OwnerHit {
+                owner: str_field(&v, "accountUuid").map(str::to_owned),
+                start,
+                len: line.len(),
+                hash: hash_bytes(line),
+            });
+        }
+        if start == 0 {
+            return None;
+        }
+        end = start - 1;
+    }
+}
+
+/// Cached owner-scan progress for one transcript in [`ScanCache`]. A validated anchor bounds the
+/// backwards scan when the transcript grows. Without an anchor, search to the beginning.
+#[derive(Clone, Debug)]
+struct OwnerCache {
+    owner: Option<String>,
+    tail: TailCheck,
+    /// Prefix length and hash of `lines.head`, to detect in-place rewrites that kept the file id.
+    head_fp_len: usize,
+    head_fp: u64,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn head_fingerprint(head: &[u8]) -> (usize, u64) {
+    let n = head.len().min(4096);
+    (n, hash_bytes(&head[..n]))
+}
+
+/// Checks whether the bytes immediately before `prev.checked_end` still match `prev.fp`.
+fn tail_matches(f: &mut File, len: u64, lines: &Lines, prev: TailCheck) -> std::io::Result<bool> {
+    if prev.checked_end == 0 || prev.checked_end > len || prev.fp_len == 0 {
+        return Ok(false);
+    }
+    let start = prev.checked_end - prev.fp_len as u64;
+    if !lines.whole && !lines.tail.is_empty() {
+        let tail_start = len.saturating_sub(lines.tail.len() as u64);
+        if start >= tail_start {
+            let from = (start - tail_start) as usize;
+            return Ok(hash_bytes(&lines.tail[from..from + prev.fp_len]) == prev.fp);
+        }
+    }
+    let mut buf = vec![0; prev.fp_len];
+    f.seek(SeekFrom::Start(start))?;
+    f.read_exact(&mut buf)?;
+    Ok(hash_bytes(&buf) == prev.fp)
+}
+
+/// Checks whether the previously found `session-owner` record is still intact at its exact offset
+/// and line boundaries.
+fn anchor_matches(f: &mut File, len: u64, a: OwnerAnchor) -> std::io::Result<bool> {
+    let Some(end) = a.offset.checked_add(a.len as u64) else { return Ok(false) };
+    if end > len {
+        return Ok(false);
+    }
+    let lead = usize::from(a.offset > 0);
+    let trail = usize::from(end < len);
+    let mut buf = vec![0; lead + a.len + trail];
+    f.seek(SeekFrom::Start(a.offset - lead as u64))?;
+    f.read_exact(&mut buf)?;
+    if lead == 1 && buf[0] != b'\n' {
+        return Ok(false);
+    }
+    if trail == 1 && !matches!(buf[lead + a.len], b'\n' | b'\r') {
+        return Ok(false);
+    }
+    Ok(hash_bytes(&buf[lead..lead + a.len]) == a.hash)
+}
+
+type FoundOwner = (Option<String>, OwnerAnchor);
+
+/// Scans backwards in `f` from `end` down to `floor` in [`CHUNK`]-byte steps, carrying `carry`
+/// (the trailing bytes of a line cut at `end`, containing no `\n`). `floor_is_line_start` is true
+/// when `floor == 0` or byte `floor - 1` is known to be `\n`. Stops as soon as the newest
+/// `session-owner` record is found, returning `(found, bytes_read)`.
+fn scan_owner_backwards(
+    f: &mut File,
+    mut end: u64,
+    floor: u64,
+    floor_is_line_start: bool,
+    mut carry: Vec<u8>,
+) -> std::io::Result<(Option<FoundOwner>, u64)> {
+    let mut read_bytes = 0u64;
+    while end > floor {
+        let start = end.saturating_sub(CHUNK).max(floor);
+        let n = (end - start) as usize;
+        let mut buf = vec![0; n];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut buf)?;
+        read_bytes += n as u64;
+        buf.extend_from_slice(&carry);
+        let at_line_start = start == 0 || (start == floor && floor_is_line_start);
+        let (first, whole, whole_origin) = if at_line_start {
+            (Vec::new(), &buf[..], start)
+        } else if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            (buf[..i].to_vec(), &buf[i + 1..], start + i as u64 + 1)
+        } else {
+            (Vec::new(), &[][..], start)
+        };
+        if let Some(hit) = owner_in_buf(whole) {
+            let anchor = hit.anchor(whole_origin);
+            return Ok((Some((hit.owner, anchor)), read_bytes));
+        }
+        carry = first;
+        end = start;
+    }
+    if end == floor
+        && floor_is_line_start
+        && !carry.is_empty()
+        && let Some(hit) = owner_in_buf(&carry)
+    {
+        let anchor = hit.anchor(floor);
+        return Ok((Some((hit.owner, anchor)), read_bytes));
+    }
+    Ok((None, read_bytes))
+}
+
+/// The account (`session-owner.accountUuid`) last recorded in `f`, scanning backwards in chunks
+/// until the newest complete record is found or the head is reached. When `previous` is from an
+/// earlier scan of the same grown file whose head, pre-`checked_end` bytes and cached owner record
+/// are all unchanged, scans backwards down to the validated anchor's offset. Without an anchor,
+/// a changed transcript may have gained its first owner in an earlier line, so search to the head.
+fn read_owner_cached(
+    f: &mut File,
+    len: u64,
+    lines: &Lines,
+    previous: Option<&OwnerCache>,
+) -> std::io::Result<(OwnerCache, u64)> {
+    let (head_fp_len, head_fp) = head_fingerprint(&lines.head);
+    let mut tail = lines.tail_check;
+    if lines.whole {
+        let hit = owner_in_buf(&lines.head);
+        tail.owner_anchor = hit.as_ref().map(|h| h.anchor(0));
+        return Ok((OwnerCache { owner: hit.and_then(|h| h.owner), tail, head_fp_len, head_fp }, 0));
+    }
+    let tail_start = len.saturating_sub(lines.tail.len() as u64);
+    if let Some(hit) = owner_in_buf(&lines.tail) {
+        tail.owner_anchor = Some(hit.anchor(tail_start));
+        return Ok((OwnerCache { owner: hit.owner, tail, head_fp_len, head_fp }, 0));
+    }
+    if let Some(prev) = previous
+        && let Some(anchor) = prev.tail.owner_anchor
+        && lines.head.len() >= prev.head_fp_len
+        && hash_bytes(&lines.head[..prev.head_fp_len]) == prev.head_fp
+        && tail_matches(f, len, lines, prev.tail)?
+        && anchor_matches(f, len, anchor)?
+    {
+        let floor = anchor.offset;
+        if !lines.tail.is_empty() && floor >= tail_start {
+            tail.owner_anchor = prev.tail.owner_anchor;
+            return Ok((OwnerCache { owner: prev.owner.clone(), tail, head_fp_len, head_fp }, 0));
+        }
+        let (found, bytes) =
+            scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), floor, true, lines.tail_cut.clone())?;
+        let owner = match found {
+            Some((owner, anchor)) => {
+                tail.owner_anchor = Some(anchor);
+                owner
+            }
+            None => {
+                tail.owner_anchor = prev.tail.owner_anchor;
+                prev.owner.clone()
+            }
+        };
+        return Ok((OwnerCache { owner, tail, head_fp_len, head_fp }, bytes));
+    }
+    let head_end = lines.head.len() as u64;
+    let floor_is_line_start = head_end == 0 || lines.head.last() == Some(&b'\n');
+    let (found, bytes) =
+        scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), head_end, floor_is_line_start, lines.tail_cut.clone())?;
+    let owner = match found {
+        Some((owner, anchor)) => {
+            tail.owner_anchor = Some(anchor);
+            owner
+        }
+        None => {
+            let hit = owner_in_buf(&lines.head);
+            tail.owner_anchor = hit.as_ref().map(|h| h.anchor(0));
+            hit.and_then(|h| h.owner)
+        }
+    };
+    Ok((OwnerCache { owner, tail, head_fp_len, head_fp }, bytes))
+}
+
+/// Owner update for a transcript whose stamp moved during an activity poll.
+/// Returns `(owner_update, tail_check)` where `owner_update` is `None` when the file only grew
+/// (verified by `previous_tail`'s pre-`checked_end` hash and cached owner record anchor) and no
+/// newer `session-owner` record appeared after the anchor, or `Some(owner)` with the new
+/// `owner_uuid`.
+fn activity_owner_update(
+    f: &mut File,
+    len: u64,
+    lines: &Lines,
+    same_file_grew: bool,
+    previous_tail: Option<TailCheck>,
+) -> std::io::Result<(Option<Option<String>>, TailCheck)> {
+    let mut tail = lines.tail_check;
+    if lines.whole {
+        let hit = owner_in_buf(&lines.head);
+        tail.owner_anchor = hit.as_ref().map(|h| h.anchor(0));
+        return Ok((Some(hit.and_then(|h| h.owner)), tail));
+    }
+    let tail_start = len.saturating_sub(lines.tail.len() as u64);
+    if let Some(hit) = owner_in_buf(&lines.tail) {
+        tail.owner_anchor = Some(hit.anchor(tail_start));
+        return Ok((Some(hit.owner), tail));
+    }
+    if same_file_grew
+        && let Some(prev) = previous_tail
+        && let Some(anchor) = prev.owner_anchor
+        && tail_matches(f, len, lines, prev)?
+        && anchor_matches(f, len, anchor)?
+    {
+        let floor = anchor.offset;
+        if !lines.tail.is_empty() && floor >= tail_start {
+            tail.owner_anchor = prev.owner_anchor;
+            return Ok((None, tail));
+        }
+        let (found, _) = scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), floor, true, lines.tail_cut.clone())?;
+        return Ok(match found {
+            Some((owner, anchor)) => {
+                tail.owner_anchor = Some(anchor);
+                if Some(anchor) == prev.owner_anchor { (None, tail) } else { (Some(owner), tail) }
+            }
+            None => {
+                tail.owner_anchor = prev.owner_anchor;
+                (None, tail)
+            }
+        });
+    }
+    let (found, _) = scan_owner_backwards(f, len.saturating_sub(CHUNK + 1), 0, true, lines.tail_cut.clone())?;
+    let owner = match found {
+        Some((owner, anchor)) => {
+            tail.owner_anchor = Some(anchor);
+            owner
+        }
+        None => None,
+    };
+    Ok((Some(owner), tail))
 }
 
 /// The JSON files two folder levels under `<desktop_dir>/claude-code-sessions` (account, organisation).
@@ -278,7 +613,19 @@ pub fn scan(roots: &Roots, config: &Config) -> Vec<Session> {
     ScanCache::default().scan(roots, config)
 }
 
-fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mut ScanCache) -> Vec<Session> {
+/// Like [`scan`], skipping `session-owner` discovery: used by Import, which runs on the window
+/// thread and never launches the imported transcripts directly.
+pub(crate) fn scan_without_owners(roots: &Roots, config: &Config) -> Vec<Session> {
+    ScanCache::default().scan_with_owners(roots, config, false)
+}
+
+fn scan_cached(
+    roots: &Roots,
+    config: &Config,
+    cached: &mut ScanCache,
+    next: &mut ScanCache,
+    read_owners: bool,
+) -> Vec<Session> {
     let _ = roots;
     let mut found: HashMap<String, (Session, TitleFrom)> = HashMap::new();
     let mut paths_by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -345,7 +692,7 @@ fn scan_cached(roots: &Roots, config: &Config, cached: &mut ScanCache, next: &mu
                 if !index_transcript {
                     continue;
                 }
-                let Some((s, from)) = cached.transcript(path, next) else { continue };
+                let Some((s, from)) = cached.transcript(path, next, read_owners) else { continue };
                 if crate::naming::is_private_folder(&s.cwd) {
                     continue;
                 }
@@ -520,8 +867,7 @@ pub fn ambiguous_transcript_ids(config: &Config) -> (HashSet<String>, bool) {
 /// One transcript read alone (head and tail only, see `docs/DESIGN.md`), without desktop records.
 /// `None` when the file is not a session's transcript.
 pub fn read_transcript(file: &Path) -> Option<Session> {
-    let (stamp, lines) = cache::transcript_snapshot(file)?;
-    read_inner(file, stamp, lines).map(|(s, _)| s)
+    cache::read_transcript_entry(file).map(|(s, _)| s)
 }
 
 /// The sessions of one working folder.

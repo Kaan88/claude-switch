@@ -4034,6 +4034,55 @@ Open action uses the session’s last app when there is no folder preference; Ne
 CLI in that case. A removed account falls back to the selected account without changing the
 preferred app. Defaults do not change the global account selection.
 
+**A session opens as the account that owns it (owner, 2026-12-11).** Claude Code records the
+account a session runs as (`session-owner` records, `accountUuid`) and asks "This session belongs
+to another account" when it is resumed as another. So the plain Open (double-click, Enter, the
+details pane's primary button, the palette) and **Open a copy** (`launch::fork`, `--fork-session`)
+take the account named by the transcript's last `session-owner` record when it is one of Switch's
+accounts, matched by each account's `.claude.json` `oauthAccount.accountUuid` (so only an account
+logged in to the CLI matches). The app is still the folder default's. With no owner record, or an
+owner that is none of Switch's, both Open and Open a copy take the folder default. Shift+double-click's
+JSON mode, **Open as…**, **Open in CLI** and **Open in Desktop** keep their previous behaviour
+(Claude Code then asks when accounts differ, and `account_copy.rs` adopts the copy). Only an
+automatic switch to the session's owner keeps the folder's default account (storing only the app
+when the folder has no saved account, including on Desktop handoff completion); explicit choices
+such as **Open as…** still remember the chosen account as the folder's default. The background
+session scan (`sessions.rs`) searches backwards in chunks for the newest complete `session-owner`
+record. When a transcript grows, it uses cached offsets and fingerprints to validate the owner
+anchor and bound the search. Without a validated anchor, a changed transcript is searched back to
+the beginning. The activity poll updates the owner when the stamp changes, and Import skips owner
+discovery.
+
+### Session launch approvals
+
+An approval names the session the child will run, the account slug and its login UUID, and the
+indexed transcript owner seen when the opening was approved. A copy also names its source session
+and binds the owner of that transcript. An owner-selected opening requires the login UUID to match
+the owner. An explicit opening can approve a different login for that owner. A folder selection is
+the launch directory, and a pending folder default records the app and whether to remember the
+chosen account. Folder writes take effect after successful spawn. A JSON trust approval applies to
+the actual launch directory. It cannot change the approved login, session, or copy source.
+
+| Entry point | What is bound | Where it is checked |
+| --- | --- | --- |
+| Open | Resumed session, indexed owner, resolved account and login, launch folder, pending default | Resolve ownership on Open. Recheck after the warning, folder picker, or running-record retry and at spawn. Ask before using an unverified fallback. |
+| Open as…, Open in CLI, and one-off JSON | Resumed session, indexed owner, requested account and login, launch folder. One-off JSON leaves the default alone. | Recheck when confirming, focusing a waiting tab, and spawning. A changed target or login requires another approval. |
+| Desktop handoff | Resumed session, indexed owner, account, approved login and profile stamp, applicable folder default | The worker rechecks the indexed owner and profile stamp after taking the reservation and again after executable verification, just before spawn. A refusal releases the reservation and leaves the default unsaved. |
+| Open a copy, including delete after copy | New session and source session, indexed source owner, selected account and login, chosen launch folder and pending default | Confirm the exact source owner and login, including for a fallback. Check the source again at spawn, even after trust or private Claude Code verification. A fork does not reserve the original session. Once either engine starts the copy, the approval refers only to the copy. |
+| New CLI session | New session, account and login, launch folder and applicable default | Bind before launch preparation. If settings sync changes the profile stamp, wait for a worker refresh and recheck the same login. The first transcript owner becomes the owner for subsequent resumes if it matches the starting login, including while the tab is asleep or waiting for folder trust during an engine switch. |
+| Startup restore | Saved session and copy source if present, account, owner, login, withdrawn approval, chosen folder and pending default | A withdrawn or stale approval requires confirmation. A paused batch carries the same approval until spawn. A saved fresh draft binds its login before preparation and keeps it through private Claude Code verification and profile refresh. |
+| Wake and engine switch | The tab's bound launch identity and folder work. A new tab retains its original launch. | Recheck before either engine spawns. An existing session needs a resume reservation at spawn. An unstarted new session keeps its launch arguments and composer. |
+| Retry, including running-record settling | The waiting opening's approval, folder and pending default | Retry with the same approval, repeating account selection and asking again if its result changed. No reservation is held while waiting. |
+| Folder trust | The waiting tab and its launch folder, with its existing identity and default | Trust sends the tab through the same spawn check. It does not renew an approval. |
+| Private Claude Code verification and profile refresh | The original waiting action, including its account, owner, login, folder and default once approved | Completion only makes the action eligible to retry. Recheck the current profile stamp and identity before spawn, using the currently shown tab for delayed JSON starts. |
+
+For approval and trust checks, the window thread checks profile metadata. A worker reads
+`.claude.json` and caches the CLI login status and trusted project paths together with the profile
+stamp, without reading credentials. A malformed or truncated profile leaves the login unknown.
+On a stale or missing result, the opening waits for the worker. A stamp change invalidates both
+login and trust information. The final spawn check compares the current stamp with the worker's
+result. The demo reads no profile data.
+
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever
 Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say.

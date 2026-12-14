@@ -596,8 +596,16 @@ impl Marks {
         crate::folder_defaults::decode(&self.data["folders"][key]["openDefault"])
     }
 
+    pub fn folder_default_parts(&self, key: &str) -> Option<(Option<&str>, crate::App)> {
+        crate::folder_defaults::decode_parts(&self.data["folders"][key]["openDefault"])
+    }
+
     pub fn set_folder_default(&mut self, key: &str, value: Option<(&str, crate::App)>) -> bool {
         !key.is_empty() && self.set("folders", key, "openDefault", crate::folder_defaults::encode(value))
+    }
+
+    pub fn set_folder_default_parts(&mut self, key: &str, value: Option<(Option<&str>, crate::App)>) -> bool {
+        !key.is_empty() && self.set("folders", key, "openDefault", crate::folder_defaults::encode_parts(value))
     }
 
     pub fn unseen(&self, id: &str, modified: u64) -> bool {

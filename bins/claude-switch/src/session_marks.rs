@@ -124,12 +124,17 @@ impl AppState {
                 s.last_active_ms = s.last_active_ms.max(at);
                 s.last_prompt = update.prompt;
                 s.turn_ended = update.ended;
+                if let Some(owner) = update.owner {
+                    s.owner_uuid = owner;
+                }
                 updated = true;
                 selected_updated |= self.selected.as_ref() == Some(&update.id);
-                self.grouping.transcript_stamps.insert(update.id, update.stamp);
+                self.grouping.transcript_stamps.insert(update.id.clone(), update.stamp);
+                self.grouping.transcript_tails.insert(update.id, update.tail_check);
             }
         }
         if updated {
+            self.follow_started_owners();
             self.all_groups = group_by_folder(&self.sessions);
             if selected_updated && let Some(id) = self.selected.clone() {
                 self.load_details(&id, true);

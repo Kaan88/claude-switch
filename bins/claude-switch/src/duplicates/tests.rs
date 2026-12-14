@@ -678,7 +678,7 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
     {
         let t = f.st.tabs.get_mut(tab_id).unwrap();
         t.term = Term::empty((8, 4));
-        t.memory.put_asleep_for_move(COPY.into(), "main".into());
+        t.memory.put_asleep_for_move(COPY.into(), "main".into(), None);
     }
     f.st.ask_duplicates();
     finish_jobs(&mut f.st);

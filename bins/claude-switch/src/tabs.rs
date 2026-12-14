@@ -72,6 +72,12 @@ pub struct Tab {
     /// Current session for list routing, badges and seen marks; never the pane's pinned identity.
     pub session: Option<String>,
     pub account: Option<String>,
+    /// Expected `oauthAccount.accountUuid` when this tab was opened automatically as the session's
+    /// owner, persisted across restart so restore refuses to reopen under a different login.
+    pub expected_owner: Option<String>,
+    pub(crate) resume_approval: Option<crate::resume_tabs::ResumeApproval>,
+    pub(crate) resume_withdrawn: bool,
+    pub(crate) open_folders: Option<crate::actions::OpenFolders>,
     pub signing_in: bool,
     /// Launch folder for a Claude session; shell and sign-in tabs leave it unset.
     pub cwd: Option<PathBuf>,
@@ -115,6 +121,10 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn waiting_to_resume(&self) -> bool {
+        self.memory.asleep().is_some() || self.stream.as_ref().is_some_and(|stream| stream.waiting.is_some())
+    }
+
     /// A Claude tab whose terminal ended and whose process is still to be looked for, or is
     /// lost and still running: the running poll identifies tabs while one is there.
     pub(crate) fn lost_unsettled(&self) -> bool {
@@ -353,6 +363,10 @@ impl Tabs {
             copy_checked: None,
             session,
             account,
+            expected_owner: None,
+            resume_approval: None,
+            resume_withdrawn: false,
+            open_folders: None,
             signing_in: false,
             cwd: None,
             term,

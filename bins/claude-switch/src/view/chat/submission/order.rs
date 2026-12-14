@@ -80,6 +80,17 @@ impl Outbox {
         }
     }
 
+    pub(in crate::view::chat) fn take_unsent_from(&mut self, previous: &mut Self) {
+        for (_, request) in previous.items.drain(..) {
+            let (text, chips, shell) = match request {
+                Request::Draft { text, chips, shell, .. } => (text, chips, shell),
+                Request::Shortcut(line) => (line, Vec::new(), false),
+                Request::Effort(_) => continue,
+            };
+            self.push(Request::Draft { text, chips, shell, action: Action::Restore });
+        }
+    }
+
     /// A queued draft holds a picture that lives in memory only (`Chat::holds_pictures`).
     pub(in crate::view::chat) fn holds_pictures(&self) -> bool {
         self.items.iter().any(|(_, request)| {

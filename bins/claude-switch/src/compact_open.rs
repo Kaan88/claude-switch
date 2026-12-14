@@ -196,6 +196,46 @@ fn prepare_with(
     (text, saved): (&str, &Path),
     program: Result<PathBuf, &str>,
 ) -> Result<NewHandover, String> {
+    prepare_checked(roots, config, session, (from, name), account, (text, saved), program, |selected| {
+        if accounts::status(roots, selected).cli_logged_in {
+            Ok(())
+        } else {
+            Err(format!("Sign in to Claude Code as {} first.", selected.name))
+        }
+    })
+}
+
+pub(crate) fn prepare_in_window(
+    st: &mut AppState,
+    session: &Session,
+    names: (String, &str),
+    account: &str,
+    text: &str,
+    saved: &Path,
+) -> Result<NewHandover, String> {
+    if !st.profiles_ready(Some(account)) {
+        return Err(
+            "The Claude Code profile is being refreshed. Try opening the handover again once it is ready.".into()
+        );
+    }
+    let roots = st.source.roots().ok_or("There is no Claude Code profile in the demo.")?;
+    let program = crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?;
+    prepare_checked(roots, &st.config, session, names, account, (text, saved), Ok(program), |selected| {
+        st.check_launch_login(selected, None).map_err(|e| e.to_string())
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // The prepared session and its program use the caller's login check.
+fn prepare_checked(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    (from, name): (String, &str),
+    account: &str,
+    (text, saved): (&str, &Path),
+    program: Result<PathBuf, &str>,
+    check_login: impl FnOnce(&claude_switch_core::Account) -> Result<(), String>,
+) -> Result<NewHandover, String> {
     let id = session_id()?;
     let pin_file = crate::view::handover_transcript(&selected_dir(config, account)?, &session.cwd, &id);
     let mut args = first_args(&id, text, saved)?;
@@ -205,9 +245,7 @@ fn prepare_with(
     }
     let program = program?;
     let selected = claude_switch_core::account(config, account).map_err(|e| e.to_string())?;
-    if !accounts::status(roots, selected).cli_logged_in {
-        return Err(format!("Sign in to Claude Code as {} first.", selected.name));
-    }
+    check_login(selected)?;
     // The account's new session, with the handover's program and arguments. Its environment stays
     // as the core made it: the account's folder and, for a linked account, where its memory is.
     let mut launch = launch::new_session(roots, config, account, App::Cli, &session.cwd).map_err(|e| e.to_string())?;
@@ -233,6 +271,11 @@ impl AppState {
     }
 
     pub(crate) fn open_handover_tab_at(&mut self, request: NewHandover, percent: Option<u8>) -> Result<(), String> {
+        if !self.profiles_ready(Some(&request.account)) {
+            return Err(
+                "The Claude Code profile is being refreshed. Try opening the handover again once it is ready.".into()
+            );
+        }
         let Source::Real(roots) = &self.source else { return Ok(()) };
         let roots = roots.clone();
         let roots = &roots;

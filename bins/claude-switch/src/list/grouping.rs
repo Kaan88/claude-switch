@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use claude_switch_core::grouping::{self, Activity, Mode, Project};
-use claude_switch_core::sessions::{ScanCache, Stamp, folder_key, folder_name};
+use claude_switch_core::sessions::{ScanCache, Stamp, TailCheck, folder_key, folder_name};
 use mdshared_app::job::Job;
 
 use crate::list::model::{self, BUCKETS, Calendar, Filter, SessionFields};
@@ -19,6 +19,7 @@ pub struct Grouping {
     pub scan_cache: Arc<Mutex<ScanCache>>,
     pub projects: HashMap<String, Project>,
     pub transcript_stamps: HashMap<String, Stamp>,
+    pub transcript_tails: HashMap<String, TailCheck>,
     pub related_index: Arc<RelatedIndex>,
     roots: Vec<usize>,
     threads: HashMap<usize, Vec<usize>>,

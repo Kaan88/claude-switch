@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use claude_switch_core::grouping::{Project, projects_for_scan};
-use claude_switch_core::sessions::{self, ScanCache, Stamp};
+use claude_switch_core::sessions::{self, ScanCache, Stamp, TailCheck};
 use claude_switch_core::share::{self, ShareState};
 use claude_switch_core::{
     Account, AccountStatus, App, Config, Launch, Refusal, Roots, Running, Session, accounts, config, launch, running,
@@ -30,8 +30,10 @@ pub struct Scan {
     pub sessions: Vec<Session>,
     pub running: Vec<Running>,
     pub statuses: Vec<(String, AccountStatus)>,
+    pub launch_profiles: Vec<(PathBuf, accounts::LaunchProfile)>,
     pub projects: HashMap<String, Project>,
     pub transcript_stamps: HashMap<String, Stamp>,
+    pub transcript_tails: HashMap<String, TailCheck>,
     pub related: Arc<RelatedIndex>,
     /// The scan could not read some folder it found: a session missing from it may still exist.
     pub partial: bool,
@@ -61,6 +63,8 @@ pub struct ActivityUpdate {
     pub stamp: Stamp,
     pub prompt: String,
     pub ended: bool,
+    pub owner: Option<Option<String>>,
+    pub tail_check: TailCheck,
 }
 
 impl Source {
@@ -112,14 +116,28 @@ impl Source {
                 let projects = projects_for_scan(sessions.iter().map(|s| s.cwd.as_path()));
                 let transcript_stamps =
                     sessions.iter().filter_map(|s| Some((s.id.clone(), cache.transcript_stamp(&s.file)?))).collect();
+                let transcript_tails = sessions
+                    .iter()
+                    .filter_map(|s| Some((s.id.clone(), cache.transcript_tail_check(&s.file)?)))
+                    .collect();
+                let mut statuses = Vec::with_capacity(c.accounts.len());
+                let mut launch_profiles = Vec::new();
+                for a in &c.accounts {
+                    if let Some(profile) = accounts::read_launch_profile(roots, a) {
+                        statuses.push((a.slug.clone(), profile.status.clone()));
+                        launch_profiles.push((accounts::claude_json(roots, a), profile));
+                    }
+                }
                 Scan {
                     partial: cache.partial(),
                     ambiguous_ids: cache.ambiguous_ids().clone(),
                     sessions,
                     projects,
                     transcript_stamps,
+                    transcript_tails,
                     running: running::scan(roots, c),
-                    statuses: c.accounts.iter().map(|a| (a.slug.clone(), accounts::status(roots, a))).collect(),
+                    statuses,
+                    launch_profiles,
                     hidden_duplicates,
                     ..Scan::default()
                 }
@@ -148,7 +166,7 @@ impl Source {
     pub fn activity(
         &self,
         c: &Config,
-        mut files: HashMap<String, (PathBuf, Stamp)>,
+        mut files: HashMap<String, (PathBuf, Stamp, Option<TailCheck>)>,
         mut watch: HashSet<String>,
         processes: bool,
     ) -> ActivityScan {
@@ -159,9 +177,18 @@ impl Source {
         if !self.is_demo() {
             watch.extend(running.iter().map(|r| r.session_id.clone()));
             for id in watch {
-                let Some((file, previous)) = files.remove(&id) else { continue };
-                if let Some((stamp, prompt, ended)) = sessions::changed_row_activity(&file, previous) {
-                    updates.push(ActivityUpdate { id, file, previous, stamp, prompt, ended });
+                let Some((file, previous, previous_tail)) = files.remove(&id) else { continue };
+                if let Some(a) = sessions::changed_row_activity_full(&file, previous, previous_tail) {
+                    updates.push(ActivityUpdate {
+                        id,
+                        file,
+                        previous,
+                        stamp: a.stamp,
+                        prompt: a.prompt,
+                        ended: a.ended,
+                        owner: a.owner,
+                        tail_check: a.tail_check,
+                    });
                 }
             }
         }
@@ -182,33 +209,49 @@ impl Source {
         }
     }
 
-    pub fn resume(&self, c: &Config, s: &Session, account: &str, app: App, run: &[Running]) -> Result<Launch, Refusal> {
+    #[allow(clippy::too_many_arguments)] // Mirrors the core resume preparation.
+    pub fn resume_checked(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        app: App,
+        run: &[Running],
+        moved: bool,
+        check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::resume(roots, c, s, account, app, run),
+            Source::Real(roots) => launch::resume_checked(roots, c, s, account, app, run, moved, check_login),
             Source::Demo => demo::resume(s, account, app, run),
         }
     }
 
-    /// [`Source::resume`] for a move between engines (`launch::resume_moved`).
-    pub fn resume_moved(&self, c: &Config, s: &Session, account: &str, run: &[Running]) -> Result<Launch, Refusal> {
+    pub fn fork_checked(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        new_id: &str,
+        check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::resume_moved(roots, c, s, account, run),
-            Source::Demo => demo::resume(s, account, App::Cli, run),
-        }
-    }
-
-    pub fn fork(&self, c: &Config, s: &Session, account: &str, new_id: &str) -> Result<Launch, Refusal> {
-        match self {
-            Source::Real(roots) => launch::fork(roots, c, s, account, new_id),
+            Source::Real(roots) => launch::fork_checked(roots, c, s, account, new_id, check_login),
             Source::Demo => Ok(demo::fork(s, account)),
         }
     }
 
     /// What resumes a branch of `s` under `new_id` once its transcript copy is written
     /// (`claude_switch_core::branch`; the demo has no transcripts to copy).
-    pub fn branch(&self, c: &Config, s: &Session, account: &str, new_id: &str) -> Result<Launch, Refusal> {
+    pub fn branch_checked(
+        &self,
+        c: &Config,
+        s: &Session,
+        account: &str,
+        new_id: &str,
+        check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+    ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::branch(roots, c, s, account, new_id),
+            Source::Real(roots) => launch::branch_checked(roots, c, s, account, new_id, check_login),
             Source::Demo => Ok(demo::branch(new_id, account)),
         }
     }

@@ -112,12 +112,15 @@ impl AppState {
     /// are written as ignored once more than they were read.
     pub(super) fn rows_to_save(&self, own: Vec<Entry>) -> Vec<Entry> {
         let ignored = u8::from(self.offer_waits() && !own.is_empty());
-        let offer = self
-            .restore
-            .paused_row()
-            .into_iter()
-            .chain(&self.restore.pending)
-            .map(|row| Entry { offered: row.offered.saturating_add(ignored), ..row.clone() });
+        let offer = self.restore.paused_row().into_iter().chain(&self.restore.pending).map(|row| {
+            let mut row = row.clone();
+            row.offered = row.offered.saturating_add(ignored);
+            // A fresh draft's approval is valid for retries in this batch, not a later startup.
+            if row.fresh() {
+                row.approval = None;
+            }
+            row
+        });
         let rest = self
             .restore
             .waiting

@@ -1,6 +1,93 @@
 use super::*;
 
 #[test]
+fn desktop_handoff_refuses_an_owner_change_indexed_before_reservation() {
+    use std::io::Write as _;
+
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-desktop-handoff-owner");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let approval = app.resume_approval(ID, "work", Some("u-work"));
+    app.check_resume_approval(&approval).unwrap();
+    let approval = DesktopApproval::new(approval);
+    app.desktop_approval = Some(approval.clone());
+    let work = claude_switch_core::account(&app.config, "work").unwrap().clone();
+    let stamp = app.launch_profile_stamp(&work).unwrap();
+
+    let path = app.sessions[app.by_id[ID]].file.clone();
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        r#"{{"type":"session-owner","accountUuid":"u-new-owner"}}"#
+    )
+    .unwrap();
+    let files =
+        [(ID.into(), (path, app.grouping.transcript_stamps[ID], app.grouping.transcript_tails.get(ID).copied()))]
+            .into();
+    let activity = app.source.activity(&app.config, files, [ID.into()].into(), false);
+    assert!(app.apply_activity(activity));
+    assert_eq!(app.indexed_owner(ID), Some("u-new-owner"));
+    assert_eq!(app.launch_profile_stamp(&work).unwrap(), stamp);
+
+    let cwd = &app.sessions[app.by_id[ID]].cwd;
+    let mut launch = claude_switch_core::launch::shell(cwd);
+    launch.program = scratch.join("must-not-start");
+    app.start_desktop_handoff(
+        launch,
+        Some(approval),
+        "Started".into(),
+        Some((work, stamp)),
+        crate::run::native_program,
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    while !app.take_desktop_job(Instant::now()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
+    let reservation = app.source.reserve_now(&app.config, ID, "work").unwrap().unwrap();
+    reservation.finish(false).unwrap();
+}
+
+#[test]
+fn desktop_handoff_checks_the_owner_again_after_executable_verification() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-desktop-owner-during-verification");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let approval = DesktopApproval::new(app.resume_approval(ID, "work", Some("u-work")));
+    let work = claude_switch_core::account(&app.config, "work").unwrap().clone();
+    let stamp = app.launch_profile_stamp(&work).unwrap();
+    let mut launch = claude_switch_core::launch::shell(&scratch);
+    launch.program = std::env::current_exe().unwrap();
+    launch.args = vec!["--list".into()];
+    let (verifying, started_verification) = std::sync::mpsc::channel();
+    let (finish, finish_verification) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(8);
+    app.start_desktop_handoff(launch, Some(approval), "Started".into(), Some((work, stamp)), move |program| {
+        verifying.send(()).unwrap();
+        finish_verification.recv_timeout(timeout).unwrap();
+        crate::run::native_program(program)
+    });
+
+    started_verification.recv_timeout(timeout).unwrap();
+    let session = &app.sessions[app.by_id[ID]];
+    let mut transcript = std::fs::read_to_string(&session.file).unwrap();
+    transcript.push_str("{\"type\":\"session-owner\",\"accountUuid\":\"u-new-owner\"}\n");
+    std::fs::write(&session.file, transcript).unwrap();
+    let scan = app.source.scan(&app.config, &mut claude_switch_core::sessions::ScanCache::default());
+    app.apply_scan(scan);
+    assert_eq!(app.indexed_owner(ID), Some("u-new-owner"));
+    finish.send(()).unwrap();
+
+    let deadline = Instant::now() + timeout;
+    while !app.take_desktop_job(Instant::now()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(app.info.as_ref().unwrap().message().contains("owner changed"));
+    app.source.reserve_now(&app.config, ID, "work").unwrap().unwrap().finish(false).unwrap();
+}
+
+#[test]
 fn archive_row_explains_each_block_and_does_not_block_unarchiving() {
     for (pinned, running, hint) in
         [(false, false, ""), (true, false, "Pinned"), (false, true, "Running"), (true, true, "Pinned and running")]
@@ -41,6 +128,29 @@ fn terminal_palette_uses_the_visible_verified_tab_not_the_identically_named_sele
     app.tabs.get_mut(tab).unwrap().resume_id = None;
     app.command(Instant::now(), crate::compact_dialog::COMMAND, None);
     assert_eq!(app.compact_source(), None);
+}
+
+#[test]
+fn demo_owner_launches_leave_the_existing_tab_untouched() {
+    let mut app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    app.config.embedded_terminal = true;
+    app.apply_scan(crate::demo::scan(&app.config));
+    let i = app
+        .sessions
+        .iter()
+        .position(|s| s.last_app == App::Cli && app.running.iter().all(|r| r.session_id != s.id))
+        .unwrap();
+    let id = app.sessions[i].id.clone();
+    app.sessions[i].owner_uuid = Some("u-work".into());
+    let tab = app.tabs.open(
+        crate::tabs::NewTab { label: "Existing".into(), color: [0; 3], session: None, account: None },
+        crate::term::Term::empty((80, 24)),
+    );
+
+    app.open_now(Instant::now(), &id, "work", App::Cli, true, true);
+    assert_eq!(app.tabs.get(tab).unwrap().expected_owner, None);
+    app.copy_now_then(Instant::now(), &id, "work", false, true, true);
+    assert_eq!(app.tabs.get(tab).unwrap().expected_owner, None);
 }
 
 #[test]
@@ -96,7 +206,7 @@ fn a_desktop_session_opened_in_the_cli_asks_first_and_a_cli_one_does_not() {
 
     s.open(Instant::now(), &desk, "work".into(), App::Cli);
     match &s.dialog {
-        Some(Dialog::Confirm { text, then: Pending::Open { id, account, app: App::Cli }, .. }) => {
+        Some(Dialog::Confirm { text, then: Pending::Open { id, account, app: App::Cli, .. }, .. }) => {
             assert_eq!((id, account.as_str()), (&desk, "work"));
             assert!(text.contains("full price") && text.ends_with(DESKTOP_WARNING));
         }
@@ -118,7 +228,17 @@ fn a_desktop_session_opened_in_the_cli_asks_first_and_a_cli_one_does_not() {
     assert!(s.info.is_none());
     // Enter chooses the primary button: Cancel for closing, Continue for opening.
     assert!(!Pending::Quit.ok_is_primary() && !Pending::CloseTab(1).ok_is_primary());
-    assert!(Pending::Copy { id: cli.clone(), account: "main".into(), delete: false }.ok_is_primary());
+    assert!(
+        Pending::Copy {
+            id: cli.clone(),
+            account: "main".into(),
+            delete: false,
+            automatic: false,
+            folder: None,
+            approval: None
+        }
+        .ok_is_primary()
+    );
 }
 
 #[test]
@@ -273,8 +393,8 @@ fn the_row_menu_switches_its_open_entries_to_json_mode_in_place_while_shift_is_h
     s.command(Instant::now(), work, None);
     // Main's session as Work: the same cold-cache question as "Open as…", then JSON mode.
     match &s.dialog {
-        Some(Dialog::Confirm { text, then: Pending::OpenJson { id: target, account }, .. }) => {
-            assert_eq!((target, account.as_str()), (&id, "work"));
+        Some(Dialog::Confirm { text, then: Pending::OpenJson { approval }, .. }) => {
+            assert_eq!((&approval.session, approval.account.as_str()), (&id, "work"));
             assert!(text.contains("full price"));
         }
         _ => panic!("expected the cold-cache question"),
@@ -295,7 +415,7 @@ fn shift_drops_the_highlight_from_open_in_desktop_and_open_in_json_mode_keeps_th
     let account = s.current().slug.clone();
     s.command(Instant::now(), OPEN_JSON_CLI, None);
     let opened = s.toasts.find(|t| t.contains("JSON mode")).is_some()
-        || matches!(&s.dialog, Some(Dialog::Confirm { then: Pending::OpenJson { account: a, .. }, .. }) if *a == account);
+        || matches!(&s.dialog, Some(Dialog::Confirm { then: Pending::OpenJson { approval }, .. }) if approval.account == account);
     assert!(opened, "Open in JSON mode opens as the current account");
 }
 
@@ -337,7 +457,14 @@ fn gone_folder_app() -> (AppState, crate::testing::Scratch, String) {
 fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
     let (mut app, scratch, id) = gone_folder_app();
     let original = app.sessions[app.by_id[&id]].clone();
-    let then = || crate::dialogs::Pending::Copy { id: id.clone(), account: "main".into(), delete: false };
+    let then = || crate::dialogs::Pending::Copy {
+        id: id.clone(),
+        account: "main".into(),
+        delete: false,
+        automatic: false,
+        folder: None,
+        approval: None,
+    };
     let mut session = original.clone();
     assert!(app.folder_gone(&mut session, then()).is_none(), "asks first");
     assert!(matches!(
@@ -363,7 +490,14 @@ fn a_copy_into_a_chosen_folder_leaves_the_original_alone() {
 fn a_folder_picked_for_another_session_is_dropped() {
     let (mut app, scratch, id) = gone_folder_app();
     let before = app.sessions[app.by_id[&id]].cwd.clone();
-    let then = crate::dialogs::Pending::Open { id: id.clone(), account: "work".into(), app: App::Cli };
+    let then = crate::dialogs::Pending::Open {
+        id: id.clone(),
+        account: "work".into(),
+        app: App::Cli,
+        automatic: false,
+        folder: None,
+        approval: None,
+    };
     assert_eq!(pending_session(&then), Some(id.as_str()), "the opening keeps its session and account");
     app.session_folder_picked(Instant::now(), "someone-else".into(), scratch.join("x"), Some(then));
     assert!(app.gone_folder_choice.is_none() && app.dialog.is_none() && app.info.is_none());
@@ -371,11 +505,126 @@ fn a_folder_picked_for_another_session_is_dropped() {
 }
 
 #[test]
+fn a_refused_json_resume_saves_its_chosen_folder_only_after_a_successful_spawn() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-json-failed-resume-folder");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let original = app.sessions[app.by_id[ID]].cwd.clone();
+    std::fs::remove_dir(&original).unwrap();
+    let chosen = scratch.join("chosen");
+    std::fs::create_dir_all(&chosen).unwrap();
+    let history = claude_switch_core::launch::history_file(app.source.roots().unwrap());
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(&history, "{").unwrap();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.config.chat.trust(&chosen);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    app.gone_folder_choice = Some((ID.into(), Some(chosen.clone())));
+
+    let now = Instant::now();
+    app.open_now(now, ID, "work", App::Cli, false, false);
+    assert!(app.streams.spawned.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("read launch history"));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, original);
+    let key = claude_switch_core::sessions::folder_key(&chosen);
+    assert!(app.marks.folder(ID).is_none());
+    assert!(app.marks.folder_default_parts(&key).is_none());
+
+    std::fs::write(history, "{}").unwrap();
+    assert!(app.start_stream_tab(app.tabs.active.unwrap(), now));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, chosen);
+    assert_eq!(app.marks.folder_default_parts(&key), Some((Some("work"), App::Cli)));
+}
+
+#[test]
+#[cfg(windows)]
+fn switching_a_waiting_resume_keeps_the_chosen_folder_and_checks_the_owner() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-waiting-folder-engine-switch");
+    let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+    let old = app.sessions[app.by_id[ID]].cwd.clone();
+    std::fs::remove_dir(&old).unwrap();
+    let chosen = scratch.join("replacement");
+    std::fs::create_dir_all(&chosen).unwrap();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    app.gone_folder_choice = Some((ID.into(), Some(chosen.clone())));
+    let now = Instant::now();
+    app.open_now(now, ID, "work", App::Cli, true, true);
+    let tab = app.tabs.active.unwrap();
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    assert!(app.move_for_layout(tab, false, now));
+    app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
+    app.refresh_launch_profiles_for_test();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(!app.wake_tab(tab, now), "a terminal wake must refuse the changed login too");
+    assert!(app.tabs.get(tab).unwrap().term.pty.is_none());
+    assert!(app.info.as_ref().unwrap().message().contains("no longer signed in"));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, old);
+
+    std::fs::write(login, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
+    app.refresh_launch_profiles_for_test();
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(tab, now));
+    assert!(app.tabs.get(tab).unwrap().term.pty.is_some());
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()), Some(chosen.clone()));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, chosen);
+}
+
+#[test]
+#[cfg(windows)]
+fn one_off_json_home_choice_survives_switching_to_terminal() {
+    const ID: &str = "11111111-0000-0000-0000-000000000000";
+    let scratch = crate::testing::Scratch::created("cs-waiting-home-engine-switch");
+    let (mut app, _) = crate::testing::owner_session(&scratch, ID);
+    let original = app.sessions[app.by_id[ID]].cwd.clone();
+    let home = app.source.home();
+    std::fs::remove_dir(&original).unwrap();
+    app.config.embedded_terminal = true;
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+
+    let now = Instant::now();
+    app.open_json_now(now, ID, "work");
+    let Some(Dialog::Confirm { then: Pending::FolderGone(then), .. }) = app.dialog.take() else {
+        panic!("expected a folder choice for the missing project");
+    };
+    app.open_in_home_folder(now, *then);
+    let tab = app.tabs.active.unwrap();
+    assert!(matches!(app.dialog, Some(Dialog::Confirm { then: Pending::TrustFolder(id), .. }) if id == tab));
+    dialogs::click(&mut app, now, dialogs::CANCEL, 0.0);
+    assert!(app.streams.spawned.is_none());
+
+    // The project came back, but the pending opening was approved for Home.
+    std::fs::create_dir_all(&original).unwrap();
+    assert!(app.move_for_layout(tab, false, now));
+    app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(tab, now));
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()), Some(home));
+    assert_eq!(app.sessions[app.by_id[ID]].cwd, original);
+    assert!(app.marks.folder(ID).is_none());
+}
+
+#[test]
 fn an_unverified_refusal_after_settling_offers_check_again_for_the_same_opening() {
     let mut app = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     app.apply_scan(crate::demo::scan(&app.config));
-    let intent =
-        OpenIntent { id: app.sessions[0].id.clone(), account: "work".into(), app: App::Cli, json: false, folder: None };
+    let intent = OpenIntent {
+        id: app.sessions[0].id.clone(),
+        account: "work".into(),
+        app: App::Cli,
+        json: false,
+        folder: None,
+        automatic: false,
+        approval: None,
+    };
     app.opening = Some((intent.clone(), true));
     app.refused_unverified(Refusal::Unverified("The record of running process 7 could not be read.".into()));
     assert_eq!(app.check_again.as_ref(), Some(&intent));
@@ -408,8 +657,15 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
     app.apply_scan(crate::demo::scan(&app.config));
     let id = app.sessions[0].id.clone();
     let folder = Some(PathBuf::from(r"C:\chosen"));
-    let intent =
-        OpenIntent { id: id.clone(), account: "main".into(), app: App::Cli, json: false, folder: Some(folder) };
+    let intent = OpenIntent {
+        id: id.clone(),
+        account: "main".into(),
+        app: App::Cli,
+        json: false,
+        folder: Some(folder),
+        automatic: false,
+        approval: None,
+    };
     app.dialog = Some(Dialog::About);
     app.open_settled(Instant::now(), intent.clone());
     assert_eq!(app.held_open.front(), Some(&intent), "held, nothing opened under the dialog");
@@ -425,7 +681,15 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
     assert!(app.gone_folder_choice.is_none(), "the opening took the choice made before");
     assert!(!matches!(app.dialog, Some(Dialog::Confirm { .. })), "the folder question is not asked again");
     app.held_open.clear();
-    app.held_open.push_back(OpenIntent { id, account: "main".into(), app: App::Cli, json: false, folder: None });
+    app.held_open.push_back(OpenIntent {
+        id,
+        account: "main".into(),
+        app: App::Cli,
+        json: false,
+        folder: None,
+        automatic: false,
+        approval: None,
+    });
     assert!(app.release_held_open(Instant::now()));
     assert!(app.held_open.is_empty());
 }

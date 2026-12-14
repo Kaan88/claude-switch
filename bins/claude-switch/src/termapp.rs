@@ -124,7 +124,7 @@ impl AppState {
 
     /// What a Claude tab's launch `l` runs as, its pane, whether automatic handover watches it and
     /// whether it has the rollover hooks (`rollover_hook`): the launch as [`open_tab`](Self::open_tab)
-    /// and [`relaunch_tab`](Self::relaunch_tab) start it.
+    /// and [`relaunch_terminal_tab`](Self::relaunch_terminal_tab) start it.
     fn tab_launch(
         &self,
         l: &Launch,
@@ -163,6 +163,8 @@ impl AppState {
             l.program =
                 std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
             l.args = vec!["/d".into(), "/c".into(), "exit".into(), "0".into()];
+            #[cfg(all(test, windows))]
+            RESTORE_TEST_CWD.with(|cwd| cwd.replace(l.cwd.clone()));
         }
         if substitute || !crate::cc_update::own::is_own(&l.program) {
             l.program = crate::run::native_program(&l.program)?;
@@ -176,32 +178,48 @@ impl AppState {
         Ok((l, pane, managed, hooks))
     }
 
-    /// Starts a sleeping tab's session again in that tab (`tab_memory`): a new Claude Code for
+    /// Starts a sleeping terminal tab's session again in that tab (`tab_memory`): a new Claude Code for
     /// `session` with `--resume`, and a new pane as a reopened tab gets, with what the old pane's
     /// message box held and its layout. The tab keeps its place, name, goal and split panes.
-    pub(crate) fn relaunch_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
+    pub(crate) fn relaunch_terminal_tab(
+        &mut self,
+        id: u64,
+        l: &Launch,
+        session: &str,
+        account: &str,
+        fresh: bool,
+    ) -> Result<(), claude_switch_core::Refusal> {
+        use claude_switch_core::Refusal;
         let mut l = l.clone();
         if l.cwd.is_none() {
             // The demo's launches name no folder; the session ran in the tab's.
             l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
         }
-        // JSON mode: a Chat-layout tab wakes as a stream tab, and a move follows the layout.
-        if let Some(woke) = self.try_relaunch_stream_tab(id, &l, session, account) {
-            return woke;
-        }
-        let (l, pane, managed, hooks) = self.tab_launch(&l, Some(session), Some(account), false)?;
-        let Some(mut pane) = pane else { return Err(io::Error::other("the session's transcript was not found")) };
+        let (l, pane, managed, hooks) =
+            self.tab_launch(&l, Some(session), Some(account), false).map_err(|e| Refusal::Io(e.to_string()))?;
+        let Some(mut pane) = pane else {
+            return Err(Refusal::Invalid("The session's transcript was not found.".into()));
+        };
         let offset = pane.launch_transcript_offset();
         pane.launched_at(session, offset);
-        let term = Term::spawn(&term::command(&l), self.grid, self.term_wake())?;
+        let Some(tab) = self.tabs.get(id) else { return Ok(()) };
+        let reservation = self.reserve_tab_resume(tab, session, Some(account), !fresh)?;
+        let term = Term::spawn(&term::command(&l), self.grid, self.term_wake());
+        if let Some(reservation) = reservation
+            && let Err(error) = reservation.finish(term.is_ok())
+        {
+            self.error("Could not finish the launch record", error.to_string());
+        }
+        let term = term.map_err(|e| Refusal::Io(e.to_string()))?;
         let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
-        if let Some(old) = &tab.pane {
+        if let Some(old) = &mut tab.pane {
             pane.restore_chat_layout(old.chat.enabled);
-            if let Some(draft) = old.chat.draft() {
-                pane.chat.restore_draft(draft);
-            }
+            pane.chat.take_composer_from(&mut old.chat);
         }
         tab.term = term;
+        if let Some(approval) = &mut tab.resume_approval {
+            approval.copy_started();
+        }
         tab.program_title.clear();
         tab.auto = tab.auto.relaunched(managed, hooks);
         tab.auto.attach(session, || offset, None, false);
@@ -209,6 +227,9 @@ impl AppState {
         tab.resume_id = Some(session.to_owned());
         tab.attention.clear_transcript();
         tab.pane = Some(pane);
+        if let Some(folders) = tab.open_folders.take() {
+            self.finish_open_folders(account, folders);
+        }
         self.show_closed_request(id);
         Ok(())
     }
@@ -217,11 +238,26 @@ impl AppState {
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         // Settings › Chat on JSON: a Chat-layout session opens as a stream tab (`stream_tab`).
         let restoring = self.streams.restoring.is_some();
-        if let Some(opened) = self.try_open_stream_tab(l, session, account) {
-            self.sync_duplicates_dialog();
+        if let Some(opened) = self.try_open_stream_tab(l, session, account, None) {
             return opened;
         }
+        self.open_terminal_tab(l, session, account, None, restoring)
+    }
+
+    pub(crate) fn open_terminal_tab(
+        &mut self,
+        l: &Launch,
+        session: Option<&str>,
+        account: Option<&str>,
+        approval: Option<crate::resume_tabs::ResumeApproval>,
+        restoring: bool,
+    ) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
+        let mut approval = approval.or_else(|| {
+            account
+                .filter(|_| !signing_in && term::is_claude_program(&l.program))
+                .map(|account| self.resume_approval(session.unwrap_or_default(), account, None))
+        });
         let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account, restoring)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
         match (pane.as_mut(), session) {
@@ -229,7 +265,13 @@ impl AppState {
             (Some(pane), None) => pane.launched_new(),
             (None, _) => {}
         }
+        if let Some(approval) = &approval {
+            self.check_resume_approval(approval).map_err(io::Error::other)?;
+        }
         let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
+        if let Some(approval) = &mut approval {
+            approval.copy_started();
+        }
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.auto.managed = managed;
             tab.auto.hooks = hooks;
@@ -242,6 +284,8 @@ impl AppState {
             tab.folder = l.cwd.clone();
             tab.pane = pane;
             tab.signing_in = signing_in;
+            tab.expected_owner = approval.as_ref().and_then(|a| a.owner.clone());
+            tab.resume_approval = approval;
         }
         self.show_closed_request(id);
         self.see_shown();
@@ -959,9 +1003,12 @@ impl AppState {
     /// The tab a session is open in, as the safeguard sees it.
     pub fn tab_of_session(&self, session: &str) -> Option<u64> {
         self.tabs
-            // A sleeping tab holds its session: it resumes it when shown (`tab_memory`).
+            // Sleeping and waiting tabs hold their session while its process is stopped.
             .by_session(session, |t| {
-                t.term.running() || t.memory.asleep().is_some() || self.source.is_demo() && t.term.ended.is_none()
+                t.term.running()
+                    || t.memory.asleep().is_some()
+                    || t.stream.as_ref().is_some_and(|stream| stream.waiting.is_some())
+                    || self.source.is_demo() && t.term.ended.is_none()
             })
             .map(|t| t.id)
     }
@@ -985,6 +1032,7 @@ impl AppState {
 #[cfg(all(test, windows))]
 thread_local! {
     pub(crate) static RESTORE_TEST_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static RESTORE_TEST_CWD: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 mod paint;

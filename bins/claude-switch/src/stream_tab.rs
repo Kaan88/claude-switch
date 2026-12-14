@@ -13,11 +13,12 @@
 //! (owner, Q3), because `-p` skips Claude Code's.
 
 use crate::dialogs::{Dialog, Pending};
+use crate::resume_tabs::ResumeApproval;
 use crate::state::AppState;
 use crate::tabs::NewTab;
 use crate::term::Term;
 use claude_switch_core::config::ChatEngine;
-use claude_switch_core::{Launch, Place};
+use claude_switch_core::{Launch, Place, Refusal};
 use claude_switch_stream::child::{Child, Link, Spawn};
 use claude_switch_stream::log::Log;
 use claude_switch_stream::session::Session;
@@ -179,8 +180,31 @@ pub struct Waiting {
     /// The question was asked (or the start failed) and nothing starts it by itself: Send asks
     /// again.
     pub asked: bool,
-    /// A private executable's version probe is running off the window thread.
-    checking: Option<crate::cc_update::own::VerificationPending>,
+    /// The session this tab must reserve at spawn time when resuming.
+    resume: Option<String>,
+    /// The original launch to use if this new conversation is moved before starting.
+    terminal_launch: Option<Launch>,
+    account: Option<String>,
+    /// Verification or running-record settling is in progress on a worker.
+    pause: Option<StreamPause>,
+    profile_pending: bool,
+    settled: bool,
+    /// Retry state for a wake whose spawn may still be refused.
+    pub(crate) wake: Option<crate::tab_memory::Asleep>,
+    /// The replacement pane is installed only once the new process is running.
+    relaunch: Option<StreamRelaunch>,
+}
+
+enum StreamPause {
+    Version(crate::cc_update::own::VerificationPending),
+    Records(mdshared_app::job::Job<()>),
+}
+
+struct StreamRelaunch {
+    pane: crate::view::Pane,
+    managed: bool,
+    hooks: bool,
+    offset: u64,
 }
 
 /// After a reset: the new session's transcript must name the old one in `derived-from`.
@@ -310,7 +334,13 @@ impl StreamTab {
     }
 
     /// A tab whose process starts later ([`AppState::start_stream_tab`]).
-    pub fn waiting(spawn: Spawn, folder: PathBuf, id: Option<String>, first: Option<String>) -> StreamTab {
+    pub fn waiting(
+        spawn: Spawn,
+        folder: PathBuf,
+        id: Option<String>,
+        first: Option<String>,
+        account: Option<&str>,
+    ) -> StreamTab {
         StreamTab {
             mcp_support_pending: false,
             switch_when_idle: false,
@@ -325,7 +355,19 @@ impl StreamTab {
             exit_seen: None,
             leaving: None,
             next_check: None,
-            waiting: Some(Box::new(Waiting { spawn, folder, asked: false, checking: None })),
+            waiting: Some(Box::new(Waiting {
+                spawn,
+                folder,
+                asked: false,
+                resume: None,
+                terminal_launch: None,
+                account: account.map(str::to_owned),
+                pause: None,
+                profile_pending: false,
+                settled: false,
+                wake: None,
+                relaunch: None,
+            })),
             derived: None,
             owner_recorded: None,
             offered: Vec::new(),
@@ -583,10 +625,8 @@ impl AppState {
         if self.config.chat.trusts(folder) {
             return false;
         }
-        // The demo has no Claude Code to ask: it trusts nothing.
-        let crate::source::Source::Real(roots) = &self.source else { return true };
         let Ok(account) = claude_switch_core::account(&self.config, account) else { return true };
-        claude_switch_core::accounts::folder_trusted(roots, account, folder) != Some(true)
+        !self.profile_trusts(account, folder).unwrap_or(false)
     }
 
     /// Opens `l` as a stream tab when [`AppState::stream_wanted`]; `None` otherwise (the caller
@@ -596,6 +636,7 @@ impl AppState {
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
+        approval: Option<&ResumeApproval>,
     ) -> Option<io::Result<u64>> {
         let restoring = self.streams.restoring.take();
         let once = restoring.is_none() && self.streams.json_once == Some(JsonOnce::Asked);
@@ -608,7 +649,9 @@ impl AppState {
         if once {
             self.streams.json_once = Some(JsonOnce::Opened);
         }
-        Some(self.open_stream_tab(l, session, account, restoring.is_some(), once))
+        let opened = self.open_stream_tab(l, session, account, approval, restoring.is_some(), once);
+        self.sync_duplicates_dialog();
+        Some(opened)
     }
 
     fn open_stream_tab(
@@ -616,6 +659,7 @@ impl AppState {
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
+        approval: Option<&ResumeApproval>,
         restored: bool,
         once: bool,
     ) -> io::Result<u64> {
@@ -633,8 +677,18 @@ impl AppState {
             session: Some(built.id.clone()),
             account: account.map(str::to_owned),
         };
+        let approved =
+            approval.cloned().or_else(|| account.map(|account| self.resume_approval(&built.id, account, None)));
+        let approved = approved.map(|mut approval| {
+            if approval.session.is_empty() {
+                approval.session.clone_from(&built.id);
+            }
+            approval
+        });
         let tab_id = self.tabs.open(new, Term::empty(self.grid));
         if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.resume_approval = approved;
+            tab.expected_owner = tab.resume_approval.as_ref().and_then(|a| a.owner.clone());
             tab.cwd = built.cwd.clone();
             tab.folder = built.cwd.clone();
             tab.pane = Some(built.pane);
@@ -672,25 +726,13 @@ impl AppState {
     }
 
     fn relaunch_stream_tab(&mut self, id: u64, l: &Launch, session: &str, account: &str) -> io::Result<()> {
-        let built = self.build_stream(l, Some(session), Some(account))?;
-        let grid = self.grid;
+        let mut built = self.build_stream(l, Some(session), Some(account))?;
         let Some(tab) = self.tabs.get_mut(id) else { return Ok(()) };
-        let mut pane = built.pane;
-        if let Some(old) = &tab.pane {
-            pane.restore_chat_layout(old.chat.enabled);
-            if let Some(draft) = old.chat.draft() {
-                pane.chat.restore_draft(draft);
-            }
-        }
-        tab.term = Term::empty(grid);
-        tab.program_title.clear();
         let (managed, hooks, offset, _) = built.auto;
-        tab.auto = tab.auto.relaunched(managed, hooks);
-        tab.auto.attach(session, || offset, None, false);
-        tab.session = Some(session.to_owned());
-        tab.resume_id = Some(session.to_owned());
-        tab.attention.clear_transcript();
-        tab.pane = Some(pane);
+        if let Some(waiting) = built.stream.waiting.as_mut() {
+            waiting.wake = tab.memory.take_asleep();
+            waiting.relaunch = Some(StreamRelaunch { pane: built.pane, managed, hooks, offset });
+        }
         tab.stream = Some(built.stream);
         self.start_stream_tab(id, Instant::now());
         Ok(())
@@ -744,28 +786,13 @@ impl AppState {
         };
         self.mark_opened_in_tab(&id, file.as_deref());
         let folder = stream.cwd.clone().unwrap_or_default();
-        let tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first);
-        Ok(Built {
-            stream: tab,
-            id,
-            pane,
-            label: stream.label.clone(),
-            cwd: stream.cwd.clone(),
-            auto: (managed, hooks, offset, resumed.is_some()),
-        })
-    }
-
-    /// [`AppState::prepare_resume`] for a move between engines: the 20-second launch guard is
-    /// skipped (`launch::resume_moved`); the running check is not.
-    pub(crate) fn prepare_resume_moved(
-        &mut self,
-        session: &claude_switch_core::Session,
-        account: &str,
-    ) -> Result<Launch, claude_switch_core::Refusal> {
-        self.running = self.source.running_now(&self.config);
-        self.index_running();
-        self.rebuild_view();
-        self.source.resume_moved(&self.config, session, account, &self.running)
+        let mut tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first, account);
+        let auto = (managed, hooks, offset, resumed.is_some());
+        if let Some(waiting) = tab.waiting.as_mut() {
+            waiting.terminal_launch = resumed.is_none().then(|| l.clone());
+            waiting.resume = resumed;
+        }
+        Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: stream.cwd.clone(), auto })
     }
 
     /// Read any news that arrived between drawing a button and pressing it.
@@ -889,12 +916,13 @@ impl AppState {
         }
         if !chat {
             let Some(st) = tab.stream.as_mut() else { return true };
-            if st.waiting.is_some() {
+            if let Some(waiting) = &mut st.waiting {
                 // Never started: the tab wakes as a terminal at once.
+                let launch = waiting.terminal_launch.take();
                 st.ended = true;
                 tab.stream = None;
                 if let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) {
-                    tab.memory.put_asleep_for_move(session, account);
+                    tab.memory.put_asleep_for_move(session, account, launch);
                 }
             } else if !self.sleep_tab_as(id, now, true) {
                 return false;
@@ -942,9 +970,24 @@ impl AppState {
     /// Starts a stream tab that has not started: after Switch's own trust question when Claude
     /// Code does not trust the folder. Whether it started.
     pub(crate) fn start_stream_tab(&mut self, id: u64, now: Instant) -> bool {
+        let Some(account) =
+            self.tabs.get(id).and_then(|tab| tab.stream.as_ref()?.waiting.as_ref().and(tab.account.clone()))
+        else {
+            return false;
+        };
+        if !self.profiles_ready(Some(&account)) {
+            if let Some(waiting) = self.tabs.get_mut(id).and_then(|tab| tab.stream.as_mut()?.waiting.as_mut()) {
+                waiting.profile_pending = true;
+                waiting.asked = false;
+            }
+            return false;
+        }
         let Some(tab) = self.tabs.get(id) else { return false };
-        let (Some(st), Some(account)) = (tab.stream.as_ref(), tab.account.clone()) else { return false };
+        let Some(st) = tab.stream.as_ref() else { return false };
         let Some(waiting) = st.waiting.as_ref() else { return false };
+        if waiting.pause.is_some() {
+            return false;
+        }
         let folder = waiting.folder.clone();
         if self.stream_needs_trust(&account, &folder) {
             if self.dialog.is_some() {
@@ -964,11 +1007,69 @@ impl AppState {
             return false;
         }
         let suggestions = self.config.chat.prompt_suggestions;
-        let spawned = self.spawn_stream(id, suggestions);
+        let spawn = match self.prepare_stream_spawn(waiting, suggestions) {
+            Ok(spawn) => spawn,
+            Err(error) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&error) {
+                    self.pause_stream_start(id, StreamPause::Version(probe));
+                } else {
+                    self.set_waiting_asked(id, Some(START_FAILED));
+                    self.warn("Claude Code could not be started", error.to_string());
+                }
+                return false;
+            }
+        };
+        let Some(session) = waiting.resume.as_deref().or(tab.session.as_deref()) else { return false };
+        let reservation =
+            match self.reserve_tab_resume(tab, session, waiting.account.as_deref(), waiting.resume.is_some()) {
+                Ok(reservation) => reservation,
+                Err(refusal) => {
+                    if matches!(refusal, Refusal::Unverified(_))
+                        && !waiting.settled
+                        && let Some(pause) = self.settle_restore_records()
+                    {
+                        self.pause_stream_start(id, StreamPause::Records(pause));
+                    } else if let Some(wake) =
+                        self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()?.wake.take())
+                    {
+                        self.requeue_stream_wake(id, wake, now, refusal);
+                    } else {
+                        self.set_waiting_asked(id, Some(START_FAILED));
+                        self.error("Could not start JSON mode", refusal.to_string());
+                    }
+                    return false;
+                }
+            };
+        let spawned = self.spawn_stream(spawn);
+        if let Some(reservation) = reservation
+            && let Err(error) = reservation.finish(spawned.is_ok())
+        {
+            self.error("Could not finish the launch record", error.to_string());
+        }
         let closed_requests = self.closed_requests();
+        let grid = self.grid;
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         match spawned {
             Ok(link) => {
+                if let Some(approval) = &mut tab.resume_approval {
+                    approval.copy_started();
+                }
+                if let Some(StreamRelaunch { mut pane, managed, hooks, offset }) =
+                    tab.stream.as_mut().and_then(|s| s.waiting.as_mut()?.relaunch.take())
+                {
+                    if let Some(old) = &mut tab.pane {
+                        pane.restore_chat_layout(old.chat.enabled);
+                        pane.chat.take_composer_from(&mut old.chat);
+                    }
+                    tab.pane = Some(pane);
+                    tab.term = Term::empty(grid);
+                    tab.program_title.clear();
+                    tab.auto = tab.auto.relaunched(managed, hooks);
+                    if let Some(session) = tab.resume_id.as_deref() {
+                        tab.auto.attach(session, || offset, None, false);
+                    }
+                    tab.attention.clear_transcript();
+                }
                 tab.term.program = Some(link.clone());
                 tab.term.started_ms = claude_switch_core::usage::now_ms() as i64;
                 if let Some(st) = tab.stream.as_mut() {
@@ -981,20 +1082,24 @@ impl AppState {
                 if let Some(pane) = tab.pane.as_mut() {
                     pane.chat.clear_json_refusal();
                 }
+                if let Some(folders) = tab.open_folders.take() {
+                    self.finish_open_folders(&account, folders);
+                }
                 self.show_closed_request(id);
                 true
             }
             Err(e) => {
-                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
-                    if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
-                        waiting.checking = Some(probe);
-                    }
-                } else {
-                    self.set_waiting_asked(id, Some(START_FAILED));
-                    self.warn("Claude Code could not be started", e.to_string());
-                }
+                self.set_waiting_asked(id, Some(START_FAILED));
+                self.warn("Claude Code could not be started", e.to_string());
                 false
             }
+        }
+    }
+
+    fn pause_stream_start(&mut self, id: u64, pause: StreamPause) {
+        if let Some(waiting) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
+            waiting.settled |= matches!(pause, StreamPause::Records(_));
+            waiting.pause = Some(pause);
         }
     }
 
@@ -1002,29 +1107,32 @@ impl AppState {
         let Some(tab) = self.tabs.get_mut(id) else { return };
         if let Some(waiting) = tab.stream.as_mut().and_then(|st| st.waiting.as_mut()) {
             waiting.asked = true;
-            waiting.checking = None;
+            waiting.profile_pending = false;
+            waiting.pause = None;
+            waiting.settled = false;
         }
         if let (Some(notice), Some(pane)) = (notice, tab.pane.as_mut()) {
             pane.chat.stream_notice(notice);
         }
     }
 
-    fn spawn_stream(&mut self, id: u64, suggestions: bool) -> io::Result<Arc<dyn Link + Sync>> {
-        let mut spawn = self
-            .tabs
-            .get(id)
-            .and_then(|t| t.stream.as_ref())
-            .and_then(|st| st.waiting.as_ref())
-            .map(|w| spawn_now(&w.spawn, suggestions))
-            .ok_or_else(|| io::Error::other("started already"))?;
+    fn prepare_stream_spawn(&self, waiting: &Waiting, suggestions: bool) -> io::Result<Spawn> {
+        let mut spawn = spawn_now(&waiting.spawn, suggestions);
         spawn.env = json_env(spawn.env, |name| std::env::var_os(name).is_some());
+        #[cfg(test)]
+        if self.streams.fake.is_some() {
+            return Ok(spawn);
+        }
+        resolve_spawn(spawn, self.stream_wake())
+    }
+
+    fn spawn_stream(&mut self, spawn: Spawn) -> io::Result<Arc<dyn Link + Sync>> {
         #[cfg(test)]
         if let Some(fake) = &self.streams.fake {
             let fake = fake.clone();
             self.streams.spawned = Some(spawn);
             return Ok(fake);
         }
-        let spawn = resolve_spawn(spawn, self.stream_wake())?;
         crate::cc_update::own::guard_spawn(&spawn.program)?;
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
         Ok(Arc::new(child))
@@ -1053,37 +1161,45 @@ impl AppState {
     /// that means for Chat. Off the key path: it runs on the stream's own wakes and the Chat tick,
     /// never because a key was pressed. Whether to redraw.
     pub(crate) fn drain_stream_tabs(&mut self, now: Instant) -> bool {
-        let active = self.tabs.active;
         // The shown tab starts if it has not (a restored tab, owner Q8), unless the user already
         // answered no to the trust question or the start failed: then Send asks again.
         let mut redraw = self.continue_paused_restore(now);
-        let checking: Vec<_> = self
+        let active = self.tabs.active;
+        let profiles_busy = self.launch_profiles.busy();
+        let ready: Vec<_> = self
             .tabs
             .list
-            .iter()
+            .iter_mut()
             .filter_map(|tab| {
-                let probe = tab.stream.as_ref()?.waiting.as_ref()?.checking.as_ref()?;
-                probe.finished().then(|| (tab.id, probe.timeout()))
+                let waiting = tab.stream.as_mut()?.waiting.as_mut()?;
+                if waiting.profile_pending && profiles_busy {
+                    return None;
+                }
+                waiting.profile_pending = false;
+                let shown = Some(tab.id) == active;
+                match &waiting.pause {
+                    Some(StreamPause::Version(probe)) if probe.finished() => {
+                        let timeout = probe.timeout();
+                        waiting.pause = None;
+                        (shown || timeout.is_some()).then_some((tab.id, timeout))
+                    }
+                    Some(StreamPause::Records(job)) if job.take().is_some() || !job.running() => {
+                        waiting.pause = None;
+                        shown.then_some((tab.id, None))
+                    }
+                    None if shown && !waiting.asked => Some((tab.id, None)),
+                    _ => None,
+                }
             })
             .collect();
-        for (id, timeout) in checking {
+        for (id, timeout) in ready {
             if let Some(why) = timeout {
                 self.set_waiting_asked(id, Some(START_FAILED));
                 self.warn("Claude Code could not be started", why.into());
                 redraw = true;
             } else {
-                redraw |= self.start_stream_tab(id, now);
+                redraw |= self.start_stream_tab(id, now) || self.dialog.is_some() || self.info.is_some();
             }
-        }
-        if let Some(id) = active
-            && self
-                .tabs
-                .get(id)
-                .and_then(|t| t.stream.as_ref())
-                .and_then(|st| st.waiting.as_ref())
-                .is_some_and(|w| !w.asked && w.checking.is_none())
-        {
-            redraw |= self.start_stream_tab(id, now) | self.dialog.is_some();
         }
         let attended = self.window_focused;
         let mut drained = Vec::new();

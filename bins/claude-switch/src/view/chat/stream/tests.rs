@@ -663,16 +663,34 @@ fn the_setting_off_or_the_demo_never_opens_a_stream_tab() {
 
 /// The demo's tab made a stream tab that has not started, in `folder`; the fake its start uses.
 fn waiting_app(folder: &std::path::Path) -> (AppState, u64, Arc<Fake>) {
+    waiting_app_for(folder, SID)
+}
+
+fn waiting_app_for(folder: &std::path::Path, session: &str) -> (AppState, u64, Arc<Fake>) {
     let mut app = super::super::tests::demo();
     let fake = Arc::new(Fake::new());
     app.streams.fake = Some(fake.clone());
+    let approval = app.resume_approval(session, "main", None);
     let tab = app.tabs.shown_mut().unwrap();
     tab.term = crate::term::Term::empty((80, 24));
-    tab.account = Some("main".into());
-    let spawn = claude_switch_stream::child::Spawn::default();
-    tab.stream = Some(StreamTab::waiting(spawn, folder.to_owned(), Some(SID.into()), None));
+    install_waiting_stream(tab, folder, session, approval);
     let id = tab.id;
     (app, id, fake)
+}
+
+fn install_waiting_stream(
+    tab: &mut Tab,
+    folder: &std::path::Path,
+    session: &str,
+    approval: crate::resume_tabs::ResumeApproval,
+) {
+    let account = "main";
+    tab.session = Some(session.into());
+    tab.resume_id = Some(session.into());
+    tab.account = Some(account.into());
+    tab.resume_approval = Some(approval);
+    let spawn = claude_switch_stream::child::Spawn::default();
+    tab.stream = Some(StreamTab::waiting(spawn, folder.to_owned(), Some(session.into()), None, Some(account)));
 }
 
 fn started(fake: &Fake) -> bool {
@@ -686,7 +704,6 @@ fn closing_with_a_pending_request_explains_the_denial_on_the_next_open() {
     let open = || {
         let (mut app, id, fake) = waiting_app(&scratch);
         app.source = crate::source::Source::Real(roots.clone());
-        tab(&mut app).resume_id = Some(SID.into());
         app.config.chat.trust(&scratch);
         assert!(app.start_stream_tab(id, Instant::now()));
         (app, fake)
@@ -711,9 +728,8 @@ fn another_session_never_shows_a_closed_request_notice_and_a_lost_identity_files
     let roots = claude_switch_core::Roots { home: scratch.to_owned(), appdata: scratch.to_owned() };
     let other = "00000000-0000-4000-8000-0000000000bb";
     let open = |session: &str| {
-        let (mut app, id, fake) = waiting_app(&scratch);
+        let (mut app, id, fake) = waiting_app_for(&scratch, session);
         app.source = crate::source::Source::Real(roots.clone());
-        tab(&mut app).resume_id = Some(session.into());
         app.config.chat.trust(&scratch);
         assert!(app.start_stream_tab(id, Instant::now()));
         (app, fake)
@@ -856,6 +872,108 @@ fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mo
     let t = app.tabs.get(id).unwrap();
     assert!(t.stream.is_none() && t.term.program.is_none(), "gone: the tab holds no process");
     assert!(!t.term.running());
+}
+
+#[test]
+fn a_new_json_tab_wakes_after_its_first_owner_record_matches_the_starting_login() {
+    use claude_switch_core::{App, config::ChatEngine};
+    let scratch = crate::testing::Scratch::created("cs-first-json-owner-wake");
+    let (mut app, _) = crate::testing::owner_session(&scratch, SID);
+    let cwd = app.sessions[app.by_id[SID]].cwd.clone();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    let fake = Arc::new(Fake::new());
+    app.streams.fake = Some(fake.clone());
+    let now = Instant::now();
+    app.new_session_now(now, App::Cli, "work", &cwd, false);
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    let (id, session) = (t.id, t.session.clone().unwrap());
+    assert!(t.resume_approval.as_ref().unwrap().transcript_owner.is_none());
+    let path = t.pane.as_ref().unwrap().transcript_source.find_file().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let prompt = serde_json::json!({"type":"user", "cwd":cwd, "entrypoint":"sdk-cli",
+        "message":{"role":"user","content":"one"}});
+    std::fs::write(&path, format!("{prompt}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n")).unwrap();
+    let scan = app.source.scan(&app.config, &mut claude_switch_core::sessions::ScanCache::default());
+    app.apply_scan(scan);
+    assert_eq!(app.indexed_owner(&session), Some("u-work"));
+    tab(&mut app).apply_live_identity(Some(&session));
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    let sample = std::fs::metadata(path).unwrap();
+    pane.model.loaded = true;
+    pane.model.chat.pending = None;
+    pane.model.chat.sample = Some((sample.len(), sample.modified().unwrap()));
+    pane.chat.identity_unverified = false;
+    pane.chat.awaiting_transcript = false;
+    app.show_sessions();
+    assert_eq!(app.sleep_hold(id, now), None);
+    app.sleep_tab(id, now);
+    app.finish_leaving(now);
+    assert!(fake.was_left());
+    app.show_tab(id);
+    app.streams.spawned = None;
+    app.streams.fake = Some(Arc::new(Fake::new()));
+    assert!(app.wake_tab(id, now));
+    assert!(
+        app.streams.spawned.as_ref().unwrap().args.windows(2).any(|args| args[0] == "--resume" && args[1] == session)
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_json_tab_accepts_its_first_owner_while_asleep_between_engines() {
+    use claude_switch_core::{App, config::ChatEngine};
+
+    let scratch = crate::testing::Scratch::created("cs-first-owner-during-engine-switch");
+    let (mut app, _) = crate::testing::owner_session(&scratch, SID);
+    let cwd = app.sessions[app.by_id[SID]].cwd.clone();
+    app.config.embedded_terminal = true;
+    app.win_file.chat_default = true;
+    app.config.chat.engine = Some(ChatEngine::Json);
+    app.config.chat.trust(&cwd);
+    let fake = Arc::new(Fake::new());
+    app.streams.fake = Some(fake.clone());
+    let now = Instant::now();
+    app.new_session_now(now, App::Cli, "work", &cwd, false);
+    answer_initialize(&mut app, &fake);
+    let t = tab(&mut app);
+    let (id, session) = (t.id, t.session.clone().unwrap());
+    let path = t.pane.as_ref().unwrap().transcript_source.find_file().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let prompt = serde_json::json!({"type":"user", "cwd":cwd, "entrypoint":"sdk-cli",
+        "message":{"role":"user","content":"one"}});
+    std::fs::write(&path, format!("{prompt}\n")).unwrap();
+    let mut cache = claude_switch_core::sessions::ScanCache::default();
+    app.apply_scan(app.source.scan(&app.config, &mut cache));
+    assert!(app.by_id.contains_key(&session));
+    assert_eq!(app.indexed_owner(&session), None);
+    let t = tab(&mut app);
+    t.apply_live_identity(Some(&session));
+    let pane = t.pane.as_mut().unwrap();
+    let sample = std::fs::metadata(&path).unwrap();
+    pane.model.loaded = true;
+    pane.model.chat.pending = None;
+    pane.model.chat.sample = Some((sample.len(), sample.modified().unwrap()));
+    pane.chat.identity_unverified = false;
+    pane.chat.awaiting_transcript = false;
+    assert_eq!(app.sleep_hold(id, now), None);
+    assert!(app.move_for_layout(id, false, now));
+    app.tabs.get_mut(id).unwrap().pane.as_mut().unwrap().restore_chat_layout(false);
+    app.finish_leaving(now);
+    assert!(app.tabs.get(id).unwrap().memory.asleep().is_some());
+    assert!(fake.was_left());
+
+    std::fs::write(path, format!("{prompt}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n")).unwrap();
+    app.apply_scan(app.source.scan(&app.config, &mut cache));
+    assert_eq!(app.indexed_owner(&session), Some("u-work"));
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    assert!(app.wake_tab(id, now));
+    let t = app.tabs.get(id).unwrap();
+    assert!(t.term.pty.is_some());
+    assert_eq!(t.resume_approval.as_ref().unwrap().transcript_owner.as_deref(), Some("u-work"));
 }
 
 fn switch_during_turn() -> (AppState, Arc<Fake>, u64) {
@@ -1012,8 +1130,8 @@ fn a_new_process_started_in_the_tab_drops_the_old_version_refusal() {
     drain(&mut app);
     assert!(tab(&mut app).pane.as_ref().unwrap().chat.json_refusal.is_some());
     // The tab starts again (a new process, as after Send on a waiting tab).
-    let spawn = claude_switch_stream::child::Spawn::default();
-    tab(&mut app).stream = Some(StreamTab::waiting(spawn, std::env::temp_dir(), Some(SID.into()), None));
+    let approval = app.resume_approval(SID, "main", None);
+    install_waiting_stream(tab(&mut app), &std::env::temp_dir(), SID, approval);
     assert!(app.start_stream_tab(id, Instant::now()));
     let chat = &tab(&mut app).pane.as_ref().unwrap().chat;
     assert_eq!((chat.json_refusal.as_deref(), chat.error), (None, None));
@@ -1807,8 +1925,7 @@ fn a_json_rollover_request_is_sent_once_without_a_terminal_echo() {
 fn rewind_app() -> (AppState, Arc<Fake>, std::path::PathBuf) {
     let (mut app, fake) = stream_app();
     answer_initialize(&mut app, &fake);
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("jm-rewind-{}-{nonce}", std::process::id()));
+    let dir = crate::testing::unique("jm-rewind");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("{SID}.jsonl"));
     let row = |v: serde_json::Value| format!("{v}\n");
@@ -2049,15 +2166,19 @@ fn append(app: &mut AppState, dir: &std::path::Path, rows: &[serde_json::Value],
 
 /// "Rewind to here…" on the prompt `text`, its preview answered with `files` changed; the card's
 /// choices.
+#[track_caller]
 fn offered(app: &mut AppState, fake: &Fake, text: &str, files: &str) -> Vec<String> {
     let id = tab(app).id;
     let item = prompt_item(app, text);
     assert!(app.rewind_from_menu(id, item, Instant::now()));
-    let preview = rewinds(fake).remove(0).0;
+    let sent = rewinds(fake);
+    let [(preview, Request::RewindFiles { dry_run: true, .. })] = &sent[..] else {
+        panic!("expected one rewind preview for {text:?}, sent {sent:?}, card {:?}", rewind_card(app));
+    };
     reply(
         app,
         fake,
-        &preview,
+        preview,
         &format!(r#"{{"canRewind":true,"filesChanged":[{files}],"insertions":1,"deletions":1}}"#),
     );
     rewind_card(app).expect("the card").2
@@ -2560,7 +2681,7 @@ fn a_one_off_json_opening_that_cannot_be_one_opens_through_the_terminal_and_says
     app.marks_read_only = true;
     app.streams.json_once = Some(JsonOnce::Asked);
     // `try_open_stream_tab` alone: `open_tab` would go on to start a terminal.
-    assert!(app.try_open_stream_tab(&l, Some(&session), Some("main")).is_none());
+    assert!(app.try_open_stream_tab(&l, Some(&session), Some("main"), None).is_none());
     assert_eq!(app.streams.json_once, Some(JsonOnce::Terminal(MARKS_READ_ONLY)));
 }
 

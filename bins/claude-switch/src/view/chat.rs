@@ -516,6 +516,19 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Moves a live composer to a replacement pane, including pictures omitted from disk drafts.
+    pub(crate) fn take_composer_from(&mut self, previous: &mut Chat) {
+        self.editor = std::mem::take(&mut previous.editor);
+        self.chips = std::mem::take(&mut previous.chips);
+        self.shell_mode = previous.shell_mode;
+        self.outbox.take_unsent_from(&mut previous.outbox);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_test_picture(&mut self) {
+        self.chips.push(Chip::Clipboard(clipboard::Picture::sample_png(255)));
+    }
+
     pub(super) fn set_clipboard_wake(&mut self, wake: super::Wake) {
         self.clipboard_wake = Some(wake);
     }

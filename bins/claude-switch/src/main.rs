@@ -47,6 +47,7 @@ mod helpers_offer;
 mod housekeeping;
 mod import_dialog;
 mod keytrace;
+mod launch_profiles;
 mod list;
 mod list_bar;
 mod local_clock;

@@ -65,6 +65,8 @@ pub struct Asleep {
     pub carry: Vec<String>,
     /// A JSON-mode tab put to sleep where it stands (not moving): Chat has no terminal drawer.
     pub json: bool,
+    /// A JSON tab moved before it ever spawned. Its id names a new session.
+    fresh_launch: Option<Box<claude_switch_core::Launch>>,
 }
 
 /// A gentle end: `/exit` typed at the idle, empty prompt, Enter a moment later (as one write it
@@ -95,6 +97,10 @@ const LEAVE_STEP: Duration = Duration::from_secs(1);
 const LEAVE_ECHO: Duration = Duration::from_secs(3);
 
 impl Asleep {
+    /// An unstarted launch being moved has no transcript of its own yet.
+    pub(crate) fn has_started(&self) -> bool {
+        self.fresh_launch.is_none()
+    }
     #[cfg(test)]
     pub(crate) fn for_test(failing_since: Instant) -> Self {
         Self {
@@ -107,6 +113,7 @@ impl Asleep {
             moving: false,
             carry: Vec::new(),
             json: false,
+            fresh_launch: None,
         }
     }
 
@@ -151,9 +158,18 @@ impl Rest {
         self.asleep.as_ref()
     }
 
+    pub(crate) fn take_asleep(&mut self) -> Option<Asleep> {
+        self.asleep.take()
+    }
+
     /// A JSON-mode tab whose process never started moves to the terminal: nothing to end, it
     /// wakes in the engine its layout asks for at the next look (`stream_tab`).
-    pub(crate) fn put_asleep_for_move(&mut self, session: String, account: String) {
+    pub(crate) fn put_asleep_for_move(
+        &mut self,
+        session: String,
+        account: String,
+        fresh_launch: Option<claude_switch_core::Launch>,
+    ) {
         self.asleep = Some(Asleep {
             session,
             account,
@@ -164,6 +180,7 @@ impl Rest {
             moving: true,
             carry: Vec::new(),
             json: false,
+            fresh_launch: fresh_launch.map(Box::new),
         });
     }
 
@@ -342,8 +359,19 @@ impl AppState {
         if self.sleep_hold(id, now).is_some() {
             return false;
         }
-        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        let Some(tab) = self.tabs.get(id) else { return false };
         let (Some(session), Some(account)) = (tab.resume_id.clone(), tab.account.clone()) else { return false };
+        let approval = if tab.resume_withdrawn {
+            None
+        } else {
+            tab.resume_approval.as_ref().filter(|a| a.account == account).map(|a| {
+                let mut approval = a.clone();
+                approval.follow_running_session(&session, self.indexed_owner(&session));
+                approval
+            })
+        };
+        let Some(tab) = self.tabs.get_mut(id) else { return false };
+        tab.resume_approval = approval;
         let mut asleep = Asleep {
             session,
             account,
@@ -354,6 +382,7 @@ impl AppState {
             moving,
             carry: Vec::new(),
             json: tab.stream.is_some() && !moving,
+            fresh_launch: None,
         };
         if let Some(st) = tab.stream.as_mut() {
             // JSON mode: stdin closed, the process followed until it has gone (`finish_leaving`).
@@ -511,18 +540,52 @@ impl AppState {
         self.memory_look = Some(now + WAKE_RETRY);
     }
 
-    /// Resumes a sleeping tab's session in it (`relaunch_tab`): the same launch as reopening the
+    /// A JSON wake reached its spawn check, but the session could not be reserved yet.
+    pub(crate) fn requeue_stream_wake(
+        &mut self,
+        id: u64,
+        mut asleep: Asleep,
+        now: Instant,
+        refusal: claude_switch_core::Refusal,
+    ) {
+        use claude_switch_core::Refusal;
+
+        let Some(tab) = self.tabs.get_mut(id) else { return };
+        asleep.failed = Some(now);
+        let since = *asleep.failing_since.get_or_insert(now);
+        let report = !asleep.reported
+            && !(matches!(refusal, Refusal::AlreadyRunning(_) | Refusal::Unverified(_))
+                && now.saturating_duration_since(since) < STILL_RUNNING);
+        asleep.reported |= report;
+        let next = now + asleep.retry_after(now);
+        tab.memory.asleep = Some(asleep);
+        tab.stream = None;
+        self.memory_look = Some(self.memory_look.map_or(next, |at| at.min(next)));
+        if report {
+            self.error("Could not wake the tab", format!("Claude Code was not started again: {refusal}"));
+        }
+    }
+
+    /// Resumes a sleeping tab's session in it: the same launch as reopening the
     /// session, so the safeguard against a session open twice applies. The new Claude Code is sent
     /// nothing until its prompt is idle, as for any reopened tab. A wake that fails leaves the tab
     /// asleep with its pane and draft, and is tried again while the tab is wanted; only a refusal
     /// that is not about the old process still ending is reported, once.
     pub(crate) fn wake_tab(&mut self, id: u64, now: Instant) -> bool {
+        let Some(account) = self.tabs.get(id).and_then(|tab| tab.memory.asleep()).map(|asleep| asleep.account.clone())
+        else {
+            return false;
+        };
+        if !self.profiles_ready(Some(&account)) {
+            return false;
+        }
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         let Some(asleep) = tab.memory.asleep.as_mut() else { return false };
         // Noted before the launch: nothing it calls can start a second one meanwhile.
         asleep.failed = Some(now);
         let since = *asleep.failing_since.get_or_insert(now);
         let asleep = asleep.clone();
+        let pending_cwd = tab.open_folders.as_ref().and(tab.cwd.clone());
         let refused = |refusal: claude_switch_core::Refusal| match refusal {
             // The ended process may still be on its way out: said only if it lasts.
             claude_switch_core::Refusal::AlreadyRunning(_) if now.saturating_duration_since(since) < STILL_RUNNING => {
@@ -534,27 +597,41 @@ impl AppState {
             other => Some(other.to_string()),
         };
         let session = self.by_id.get(&asleep.session).and_then(|&i| self.sessions.get(i)).cloned();
-        let result = match session {
-            None => Err(Some("its session is no longer listed".to_owned())),
-            Some(session) => {
-                let prepared = if asleep.moving {
-                    self.prepare_resume_moved(&session, &asleep.account)
-                } else {
-                    self.prepare_resume(&session, &asleep.account, claude_switch_core::App::Cli)
-                };
-                prepared.map_err(refused).and_then(|mut launch| {
-                    launch.args.extend(asleep.carry.iter().cloned());
-                    // As every launch of a session: checked and noted under the launch lock.
-                    let reservation =
-                        self.source.reserve_now(&self.config, &asleep.session, &asleep.account).map_err(refused)?;
-                    let started = self.relaunch_tab(id, &launch, &asleep.session, &asleep.account);
-                    if let Some(Err(error)) = reservation.map(|r| r.finish(started.is_ok())) {
-                        self.error("Could not finish the launch record", error.to_string());
-                    }
-                    started.map_err(|e| Some(e.to_string()))
-                })
+        use claude_switch_core::{App, Refusal};
+        let prepared = if let Some(folder) = pending_cwd.as_ref().filter(|folder| !folder.is_dir()) {
+            Err(Refusal::Invalid(format!(
+                "The chosen folder {} is unavailable. Choose a folder before opening again.",
+                folder.display()
+            )))
+        } else if let Some(mut launch) = asleep.fresh_launch.as_deref().cloned() {
+            if let Some(at) = launch.args.windows(2).position(|pair| pair[0] == "--session-id") {
+                launch.args.drain(at..at + 2);
             }
+            // Name the same new conversation and let the pane predict its transcript by that id.
+            launch.args.splice(..0, ["--session-id".into(), asleep.session.clone()]);
+            Ok(launch)
+        } else if let Some(mut session) = session {
+            if let Some(folder) = pending_cwd {
+                session.cwd = folder;
+            }
+            self.prepare_resume_mode(&session, &asleep.account, App::Cli, None, asleep.moving)
+        } else {
+            Err(Refusal::Invalid("its session is no longer listed".into()))
         };
+        let result = prepared.map_err(refused).and_then(|mut launch| {
+            launch.args.extend(asleep.carry.iter().cloned());
+            // A JSON wake can wait for trust or verification, and reserves at spawn.
+            if let Some(started) = self.try_relaunch_stream_tab(id, &launch, &asleep.session, &asleep.account) {
+                started.map_err(|e| Some(e.to_string()))?;
+                return if self.tabs.get(id).is_some_and(|tab| tab.memory.asleep().is_some()) {
+                    Err(None)
+                } else {
+                    Ok(())
+                };
+            }
+            self.relaunch_terminal_tab(id, &launch, &asleep.session, &asleep.account, asleep.fresh_launch.is_some())
+                .map_err(refused)
+        });
         let Some(tab) = self.tabs.get_mut(id) else { return false };
         match result {
             Ok(()) => {

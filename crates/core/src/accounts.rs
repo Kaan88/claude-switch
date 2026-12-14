@@ -2,6 +2,8 @@
 
 use crate::util::{io_refusal, str_field};
 use crate::{Account, AccountStatus, Config, Refusal, Roots, WorkersUse};
+use std::collections::HashSet;
+use std::io::BufReader;
 use std::path::PathBuf;
 
 /// The colours given to accounts in order of adding; the first is the first account's.
@@ -28,15 +30,108 @@ pub fn claude_json(roots: &Roots, account: &Account) -> PathBuf {
 /// trust record. `-p` skips the trust dialog and runs a folder's project hooks and MCP servers
 /// (docs/JSON-MODE.md, Stage 0), so a stream tab starts only in a trusted folder.
 pub fn folder_trusted(roots: &Roots, account: &Account, folder: &std::path::Path) -> Option<bool> {
-    let json = crate::cc_config::read(&claude_json(roots, account)).ok()??;
-    let projects = json.get("projects")?.as_object()?;
-    let key = crate::config::path_key;
-    let trusted: Vec<String> = projects
-        .iter()
-        .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
-        .map(|(k, _)| key(k))
-        .collect();
-    Some(folder.ancestors().any(|p| trusted.contains(&key(&p.to_string_lossy()))))
+    let bytes = crate::read_bounded(&claude_json(roots, account), CLAUDE_JSON_LIMIT).ok()?;
+    let json = crate::settings_sync::parse_object(&bytes)?;
+    Some(trusted_paths(json.get("projects")?)?.contains_folder(folder))
+}
+
+#[derive(Clone, Debug, Default)]
+struct TrustedPaths(std::sync::Arc<HashSet<String>>);
+
+impl TrustedPaths {
+    fn contains_folder(&self, folder: &std::path::Path) -> bool {
+        folder.ancestors().any(|p| self.0.contains(&crate::config::path_key(&p.to_string_lossy())))
+    }
+}
+
+fn trusted_paths(projects: &serde_json::Value) -> Option<TrustedPaths> {
+    Some(TrustedPaths(std::sync::Arc::new(
+        projects
+            .as_object()?
+            .iter()
+            .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
+            .map(|(k, _)| crate::config::path_key(k))
+            .collect(),
+    )))
+}
+
+/// Metadata sufficient to invalidate a launch profile without reading its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileStamp {
+    Missing,
+    Unreadable,
+    Present(crate::sessions::Stamp, bool),
+}
+
+pub fn profile_stamp(roots: &Roots, account: &Account) -> ProfileStamp {
+    match std::fs::File::open(claude_json(roots, account)) {
+        Ok(file) => stamp_profile(&file, account),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProfileStamp::Missing,
+        Err(_) => ProfileStamp::Unreadable,
+    }
+}
+
+fn stamp_profile(file: &std::fs::File, account: &Account) -> ProfileStamp {
+    match crate::sessions::Stamp::read_file(file) {
+        Some(stamp) => ProfileStamp::Present(stamp, account.cli_dir.join(".credentials.json").exists()),
+        None => ProfileStamp::Unreadable,
+    }
+}
+
+/// The login and folder trust from the same verified .claude.json version. Built on a worker.
+#[derive(Clone, Debug)]
+pub struct LaunchProfile {
+    pub stamp: ProfileStamp,
+    pub status: AccountStatus,
+    pub login: LiveUuid,
+    trust: TrustedPaths,
+}
+
+impl LaunchProfile {
+    pub fn trusts(&self, folder: &std::path::Path) -> bool {
+        self.trust.contains_folder(folder)
+    }
+}
+
+/// Reads one profile on a worker. Returns no data if the file changes during the read.
+pub fn read_launch_profile(roots: &Roots, account: &Account) -> Option<LaunchProfile> {
+    use std::io::{BufRead as _, Read as _};
+    #[derive(serde::Deserialize)]
+    struct Fields {
+        #[serde(rename = "oauthAccount", default)]
+        oauth: Option<serde_json::Value>,
+        #[serde(default)]
+        projects: serde_json::Value,
+    }
+    let mut status = desktop_status(account);
+    let Ok(file) = std::fs::File::open(claude_json(roots, account)) else {
+        let stamp = profile_stamp(roots, account);
+        if matches!(stamp, ProfileStamp::Present(..)) {
+            return None;
+        }
+        let login = if stamp == ProfileStamp::Missing { LiveUuid::Known(None) } else { LiveUuid::Unknown };
+        return Some(LaunchProfile { stamp, status, login, trust: TrustedPaths::default() });
+    };
+    let stamp = stamp_profile(&file, account);
+    let mut reader = BufReader::new(file);
+    if reader.fill_buf().ok()?.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        reader.consume(3);
+    }
+    // Deserialize only login fields and project trust from the worker's file handle.
+    let fields = serde_json::from_reader::<_, Fields>(reader.by_ref()).ok();
+    if stamp_profile(reader.get_ref(), account) != stamp || profile_stamp(roots, account) != stamp {
+        return None;
+    }
+    let Some(fields) = fields else {
+        return Some(LaunchProfile { stamp, status, login: LiveUuid::Unknown, trust: TrustedPaths::default() });
+    };
+    if let Some(oauth) = fields.oauth.filter(serde_json::Value::is_object)
+        && has_saved_login(roots, &account.cli_dir)
+    {
+        fill_status(&mut status, &oauth);
+    }
+    let login = LiveUuid::Known(status.account_uuid.clone());
+    Some(LaunchProfile { stamp, status, login, trust: trusted_paths(&fields.projects).unwrap_or_default() })
 }
 
 /// Whether the CLI folder has a saved login: `.credentials.json` in it, or on macOS, where Claude
@@ -62,17 +157,34 @@ fn assume_login(keychain: Result<bool, crate::keychain::ReadError>) -> bool {
     keychain.unwrap_or(true)
 }
 
-/// What the files say about the account's login. Never fails: whatever cannot be read is `false`/`None`.
-/// Never opens `.credentials.json`; only asks whether it exists.
+/// Cap for the standalone folder trust lookup.
+const CLAUDE_JSON_LIMIT: usize = 4 * crate::APP_FILE_LIMIT;
+
+/// Result of checking an account's live `oauthAccount.accountUuid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveUuid {
+    /// Verified from the recorded profile version.
+    Known(Option<String>),
+    /// The profile could not be verified.
+    Unknown,
+}
+
+/// The account's CLI OAuth UUID, for standalone callers. The window uses stamped worker results.
+pub fn account_uuid(roots: &Roots, account: &Account) -> Option<String> {
+    read_launch_profile(roots, account)?.status.account_uuid
+}
+
+/// Status for standalone callers. The window reads it on the background scan.
 pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
+    read_launch_profile(roots, account).map_or_else(|| desktop_status(account), |profile| profile.status)
+}
+fn desktop_status(account: &Account) -> AccountStatus {
     let desktop = &account.desktop_dir;
     let desktop_used = desktop.join("claude-code-sessions").is_dir() || desktop.join("Local State").is_file();
-    let mut status = AccountStatus { desktop_used, ..AccountStatus::default() };
-    if !has_saved_login(roots, &account.cli_dir) {
-        return status;
-    }
-    let Ok(Some(json)) = crate::cc_config::read(&claude_json(roots, account)) else { return status };
-    let Some(oauth) = json.get("oauthAccount").filter(|v| v.is_object()) else { return status };
+    AccountStatus { desktop_used, ..AccountStatus::default() }
+}
+
+fn fill_status(status: &mut AccountStatus, oauth: &serde_json::Value) {
     let field = |k: &str| str_field(oauth, k).map(str::to_string);
     status.cli_logged_in = true;
     status.account_uuid = field("accountUuid");
@@ -80,7 +192,6 @@ pub fn status(roots: &Roots, account: &Account) -> AccountStatus {
     status.display_name = field("displayName");
     status.organization = field("organizationName");
     status.plan = field("planDisplayName");
-    status
 }
 
 /// The longest a slug is before a number is appended, well inside what the settings file accepts.
@@ -336,6 +447,26 @@ mod tests {
     }
 
     #[test]
+    fn folder_trust_asks_when_the_profile_is_too_large_for_the_window() {
+        use std::io::Read as _;
+        let t = TempDir::new("acc-trust-limit");
+        let roots = t.roots();
+        let main = crate::config::load(&roots).accounts.remove(0);
+        let folder = roots.home.join("project");
+        let path = claude_json(&roots, &main);
+        put(
+            &path,
+            &serde_json::json!({"projects": {folder.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
+        );
+        assert_eq!(folder_trusted(&roots, &main, &folder), Some(true));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // Trailing JSON whitespace leaves the trust entry valid.
+        std::io::copy(&mut std::io::repeat(b' ').take(CLAUDE_JSON_LIMIT as u64), &mut file).unwrap();
+        drop(file);
+        assert_eq!(folder_trusted(&roots, &main, &folder), None);
+    }
+
+    #[test]
     fn a_login_needs_both_the_credentials_file_and_the_oauth_account() {
         let t = TempDir::new("acc-status");
         let roots = t.roots();
@@ -377,6 +508,36 @@ mod tests {
         put(&main.cli_dir.join(".credentials.json"), "{}");
         put(&roots.home.join(".claude.json"), "{not json");
         assert!(!status(&roots, &main).cli_logged_in);
+    }
+
+    #[test]
+    fn account_uuid_tracks_live_login_without_reading_credentials() {
+        let t = TempDir::new("acc-uuid-live");
+        let roots = t.roots();
+        let main = crate::config::load(&roots).accounts.remove(0);
+        assert_eq!(account_uuid(&roots, &main), None);
+        put(&roots.home.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"u-1"}}"#);
+        assert_eq!(account_uuid(&roots, &main), None, "no saved login yet");
+        // Unparseable credentials file proves it is never opened, only checked for existence.
+        put(&main.cli_dir.join(".credentials.json"), "not json");
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-1"));
+        put(&roots.home.join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"u-2"}}"#);
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-2"));
+        // The worker handles a UTF-8 BOM and skips unrelated keys.
+        let with_bom =
+            format!("\u{feff}{{\"extra\":\"{}\",\"oauthAccount\":{{\"accountUuid\":\"u-3\"}}}}", "x".repeat(4096));
+        put(&roots.home.join(".claude.json"), &with_bom);
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-3"));
+        let profile = read_launch_profile(&roots, &main).unwrap();
+        assert_eq!(profile.login, LiveUuid::Known(Some("u-3".into())));
+        assert_eq!(profile.stamp, profile_stamp(&roots, &main));
+        let bigger =
+            format!("\u{feff}{{\"extra\":\"{}\",\"oauthAccount\":{{\"accountUuid\":\"u-4\"}}}}", "y".repeat(5000));
+        put(&roots.home.join(".claude.json"), &bigger);
+        assert_ne!(profile.stamp, profile_stamp(&roots, &main));
+        assert_eq!(account_uuid(&roots, &main).as_deref(), Some("u-4"));
+        std::fs::remove_file(main.cli_dir.join(".credentials.json")).unwrap();
+        assert_eq!(account_uuid(&roots, &main), None, "signed out");
     }
 
     #[test]

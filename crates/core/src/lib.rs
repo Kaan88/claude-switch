@@ -229,6 +229,8 @@ pub struct Session {
     pub worker: bool,
     /// The transcript file.
     pub file: PathBuf,
+    /// The account (`session-owner.accountUuid`) last recorded in the transcript, when found.
+    pub owner_uuid: Option<String>,
 }
 
 /// A session that is running now.

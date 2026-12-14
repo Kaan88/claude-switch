@@ -74,6 +74,37 @@ impl Drop for Scratch {
     }
 }
 
+/// A real-source fixture with one transcript owned by the signed-in Work account and its login
+/// settings path, so tests can change the UUID under the same slug without running Claude Code.
+pub(crate) fn owner_session(scratch: &Path, id: &str) -> (crate::state::AppState, PathBuf) {
+    use claude_switch_core::{Roots, accounts, sessions::ScanCache};
+    let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let cwd = scratch.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut app = crate::state::AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
+    let folder = roots.primary_cli_dir().join("projects").join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let work = accounts::add_sharing(&roots, &mut app.config, "Work", true).unwrap();
+    std::fs::create_dir_all(&work.cli_dir).unwrap();
+    // The login check only tests the marker's existence. Create it without opening that path.
+    let marker = work.cli_dir.join("fixture-marker");
+    std::fs::write(&marker, "").unwrap();
+    std::fs::rename(marker, work.cli_dir.join(".credentials.json")).unwrap();
+    let login = accounts::claude_json(&roots, &work);
+    std::fs::write(&login, r#"{"oauthAccount":{"accountUuid":"u-work"}}"#).unwrap();
+    let user = serde_json::json!({
+        "type": "user", "cwd": cwd, "entrypoint": "cli", "message": {"role": "user", "content": "hi"}
+    });
+    std::fs::write(
+        folder.join(format!("{id}.jsonl")),
+        format!("{user}\n{{\"type\":\"session-owner\",\"accountUuid\":\"u-work\"}}\n"),
+    )
+    .unwrap();
+    let scan = app.source.scan(&app.config, &mut ScanCache::default());
+    app.apply_scan(scan);
+    (app, login)
+}
+
 #[test]
 fn a_scratch_folder_is_its_own_and_goes_when_dropped() {
     let (a, b) = (Scratch::created("cs-scratch"), Scratch::new("cs-scratch"));

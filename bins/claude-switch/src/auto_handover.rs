@@ -2993,16 +2993,9 @@ impl AppState {
             found,
             account,
         );
-        let request = crate::compact_open::prepare(
-            &roots,
-            &self.config,
-            session,
-            (from.to_owned(), &name),
-            account,
-            text,
-            &saved,
-        )?
-        .with_agent(agent.as_deref())?;
+        let request =
+            crate::compact_open::prepare_in_window(self, session, (from.to_owned(), &name), account, text, &saved)?
+                .with_agent(agent.as_deref())?;
         let id = request.id.clone();
         self.open_handover_tab_at(request, percent)?;
         // As the dialog's default: the original goes to the Recycle Bin once the new session's

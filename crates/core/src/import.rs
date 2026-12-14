@@ -44,7 +44,7 @@ pub fn scan_folder(picked: &Path, config: &Config) -> Result<Vec<Session>, Strin
     account.desktop_dir = dir.join("projects").join("\u{0}none");
     config.accounts = vec![account];
     let roots = Roots { home: dir.clone(), appdata: dir };
-    Ok(crate::sessions::scan(&roots, &config))
+    Ok(crate::sessions::scan_without_owners(&roots, &config))
 }
 
 /// The folder the transcript ran in: the `cwd` most of its records name (the first seen wins a
