@@ -102,6 +102,7 @@ pub(crate) fn owner_session(scratch: &Path, id: &str) -> (crate::state::AppState
     .unwrap();
     let scan = app.source.scan(&app.config, &mut ScanCache::default());
     app.apply_scan(scan);
+    app.refresh_launch_profiles_for_test();
     (app, login)
 }
 

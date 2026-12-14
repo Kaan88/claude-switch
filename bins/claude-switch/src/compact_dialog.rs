@@ -1141,9 +1141,10 @@ impl Compact {
             }
             id if id >= OPTION && self.phase == Phase::History => {
                 if let Some(path) = self.history.get((id - OPTION) as usize)
-                    && !platform::open_file(path, &["md"])
+                    && let Err(e) =
+                        crate::shell_open::open_file("Could not open that Markdown file", path, &["md"], None)
                 {
-                    self.error("Could not open that Markdown file.".into());
+                    self.error(format!("Could not open that Markdown file ({e})."));
                 }
             }
             id if id >= OPTION => self.choose(st, (id - OPTION) as usize),

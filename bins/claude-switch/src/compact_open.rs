@@ -436,12 +436,16 @@ impl AppState {
                 self.compact.left_deletes.push((id, name, stamp));
                 continue;
             }
-            let result = if self.original_unchanged(&id, stamp) {
-                self.delete_session(&id)
+            if self.original_unchanged(&id, stamp) {
+                self.start_delete(std::time::Instant::now(), &id, name, true, Some("The handover session started."));
             } else {
-                crate::delete::Deleted::Kept("the original has turns the handover does not cover.".into())
-            };
-            self.report_delete(std::time::Instant::now(), &name, result, Some("The handover session started."));
+                self.report_delete(
+                    std::time::Instant::now(),
+                    &name,
+                    crate::delete::Deleted::Kept("the original has turns the handover does not cover.".into()),
+                    Some("The handover session started."),
+                );
+            }
             said = true;
         }
         said

@@ -66,14 +66,22 @@ fn real(tag: &str) -> Real {
 }
 
 impl Real {
-    fn kept(&self) {
+    fn kept(&mut self) {
+        self.st.settle_delete_jobs(Instant::now());
         assert!(self.bin.moved().is_empty(), "{:?}", self.bin.moved());
         assert!(self.transcript.is_file() && self.folder.is_dir());
         assert!(self.st.by_id.contains_key(ID));
     }
 
-    fn deleted(&self) {
-        assert_eq!(self.bin.moved().len(), 2, "the transcript and its folder");
+    fn deleted(&mut self) {
+        self.st.settle_delete_jobs(Instant::now());
+        assert_eq!(
+            self.bin.moved().len(),
+            2,
+            "the transcript and its folder: {:?} / {:?}",
+            self.bin.moved(),
+            self.info()
+        );
         assert!(!self.transcript.exists() && !self.folder.exists());
         assert!(!self.st.by_id.contains_key(ID) && self.st.by_id.contains_key(OTHER));
         assert_eq!(std::fs::read_to_string(&self.neighbour).unwrap(), "keep");
@@ -268,6 +276,7 @@ fn a_folder_that_does_not_move_is_reported_not_silent() {
     r.st.recycle = Arc::new(bin);
     r.st.delete_action(DELETE_ROW);
     dialogs::click(&mut r.st, Instant::now(), OK, 0.0);
+    r.st.settle_delete_jobs(Instant::now());
     assert!(!r.transcript.exists() && r.folder.is_dir());
     let (title, text) = r.info();
     assert_eq!(title, "Session partly deleted");
@@ -931,4 +940,75 @@ fn recycling_an_intermediate_handover_keeps_only_its_parent_link_and_drops_child
     drop(lock);
     let disk_marks = Marks::load(&r3.roots).unwrap();
     assert_eq!(disk_marks.parent(ID), Some(OTHER), "busy marks lock leaves B's parent link intact");
+}
+
+#[test]
+fn a_slow_recycle_bin_does_not_block_updates_the_list_only_on_success_and_blocks_double_delete() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct BlockingBin {
+        inner: FolderBin,
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+    impl Bin for BlockingBin {
+        fn recycle(&self, path: &Path) -> std::io::Result<()> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.inner.recycle(path)
+        }
+    }
+
+    let mut r = real("async-order");
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    r.st.recycle = Arc::new(BlockingBin {
+        inner: FolderBin::new(r.root.join("bin"), r.root.clone()),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+
+    let now = Instant::now();
+    let start = Instant::now();
+    r.st.delete_confirmed(now, ID);
+    assert!(start.elapsed() < Duration::from_secs(2), "delete_confirmed returns without waiting for the shell");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "worker started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // While the Recycle Bin call is in flight, the session stays in the list and cannot be deleted twice.
+    assert!(r.st.by_id.contains_key(ID), "list does not drop the session before the delete succeeds");
+    assert_eq!(r.st.delete_block(ID), Some("Deleting"));
+    assert!(!r.st.take_delete_jobs(now));
+
+    release.store(true, Ordering::SeqCst);
+    r.st.settle_delete_jobs(now);
+    assert!(!r.st.by_id.contains_key(ID), "list drops the session once the delete succeeds");
+    assert!(!r.transcript.exists() && !r.folder.exists());
+    assert!(r.st.toasts.find(|t| t.contains("Recycle Bin")).is_some());
+}
+
+#[test]
+fn a_failing_recycle_bin_keeps_the_session_in_the_list_and_delivers_the_error() {
+    struct FailingBin;
+    impl Bin for FailingBin {
+        fn recycle(&self, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("Explorer refused the delete"))
+        }
+    }
+
+    let mut r = real("async-fail");
+    r.st.recycle = Arc::new(FailingBin);
+    let now = Instant::now();
+    r.st.delete_confirmed(now, ID);
+    r.st.settle_delete_jobs(now);
+    assert!(r.st.by_id.contains_key(ID), "failed delete keeps the session in the list");
+    assert!(r.transcript.is_file() && r.folder.is_dir());
+    let (title, detail) = r.info();
+    assert_eq!(title, "Not deleted");
+    assert!(detail.contains("Explorer refused the delete"), "{detail}");
 }

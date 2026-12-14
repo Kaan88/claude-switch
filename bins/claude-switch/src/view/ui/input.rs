@@ -308,7 +308,9 @@ impl Ui {
             && link == target
         {
             if links::url(&target) {
-                platform::open_url(&target);
+                if let Err(e) = crate::shell_open::open_url("Could not open the link", &target) {
+                    crate::shell_open::global().report("Could not open the link", e.to_string());
+                }
             } else if let Some(file) = row.body.as_ref().and_then(|text| text.files.get(&target)).cloned() {
                 if mods.ctrl || mods.shift || !file.markdown() {
                     file.open(mods.ctrl || mods.shift);
@@ -447,7 +449,9 @@ impl Ui {
         }
         match output {
             Destination::Web(url, _) if links::url(&url) => {
-                platform::open_url(&url);
+                if let Err(e) = crate::shell_open::open_url("Could not open the link", &url) {
+                    crate::shell_open::global().report("Could not open the link", e.to_string());
+                }
             }
             // Outside the session and not its own: shown in its folder, as its link would be.
             Destination::File(file) if file.reveal_only() => {

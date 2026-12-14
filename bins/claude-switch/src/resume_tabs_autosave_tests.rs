@@ -393,6 +393,7 @@ fn restart_owner_fixture(before: AppState) -> AppState {
     drop(before);
     let scan = after.source.scan(&after.config, &mut claude_switch_core::sessions::ScanCache::default());
     after.apply_scan(scan);
+    after.refresh_launch_profiles_for_test();
     after
 }
 

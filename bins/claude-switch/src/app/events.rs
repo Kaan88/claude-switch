@@ -524,6 +524,7 @@ impl AppState {
                     | time("take_new_session_job", || self.take_new_session_job(cx.now()))
                     | time("take_codex_openings", || self.take_codex_openings(cx.now()))
                     | time("take_duplicates_jobs", || self.take_duplicates_jobs(cx.now()))
+                    | time("take_delete_jobs", || self.take_delete_jobs(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("cc_update_tick", || self.cc_update_tick(cx.now()))
                     | time("cc_after_event", || self.cc_after_event(cx.now()))

@@ -228,6 +228,36 @@ pub fn resume_checked(
     ended_by_caller: bool,
     check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
 ) -> Result<Launch, Refusal> {
+    resume_checked_with_sync(roots, config, session, account, app, running, ended_by_caller, true, check_login)
+}
+
+/// As [`resume_checked`], for callers that already ran [`sync_settings_for`] off the window thread.
+#[allow(clippy::too_many_arguments)]
+pub fn resume_checked_without_sync(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    app: App,
+    running: &[Running],
+    ended_by_caller: bool,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
+    resume_checked_with_sync(roots, config, session, account, app, running, ended_by_caller, false, check_login)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_checked_with_sync(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    app: App,
+    running: &[Running],
+    ended_by_caller: bool,
+    run_sync: bool,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     if let Some(r) = crate::running::find(running, &session.id) {
         return Err(Refusal::AlreadyRunning(r.clone()));
@@ -243,7 +273,9 @@ pub fn resume_checked(
         check_login(account)?;
     }
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
-    sync_settings(roots, config, account);
+    if run_sync {
+        sync_settings(roots, config, account);
+    }
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let folder = folder_name(&session.cwd);
     Ok(match app {
@@ -351,6 +383,30 @@ pub fn fork_checked(
     new_id: &str,
     check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
 ) -> Result<Launch, Refusal> {
+    fork_checked_with_sync(roots, config, session, account, new_id, true, check_login)
+}
+
+/// As [`fork_checked`], for callers that already ran [`sync_settings_for`] off the window thread.
+pub fn fork_checked_without_sync(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
+    fork_checked_with_sync(roots, config, session, account, new_id, false, check_login)
+}
+
+fn fork_checked_with_sync(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    run_sync: bool,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     validate_session_id(new_id)?;
     if session.id.eq_ignore_ascii_case(new_id) {
@@ -359,7 +415,9 @@ pub fn fork_checked(
     let account = find_account(config, account)?;
     check_login(account)?;
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
-    sync_settings(roots, config, account);
+    if run_sync {
+        sync_settings(roots, config, account);
+    }
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Copy", account.name, folder_name(&session.cwd));
     Ok(session_launch(
@@ -396,6 +454,30 @@ pub fn branch_checked(
     new_id: &str,
     check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
 ) -> Result<Launch, Refusal> {
+    branch_checked_with_sync(roots, config, session, account, new_id, true, check_login)
+}
+
+/// As [`branch_checked`], for callers that already ran [`sync_settings_for`] off the window thread.
+pub fn branch_checked_without_sync(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
+    branch_checked_with_sync(roots, config, session, account, new_id, false, check_login)
+}
+
+fn branch_checked_with_sync(
+    roots: &Roots,
+    config: &Config,
+    session: &Session,
+    account: &str,
+    new_id: &str,
+    run_sync: bool,
+    check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
+) -> Result<Launch, Refusal> {
     validate_session_id(&session.id)?;
     validate_session_id(new_id)?;
     if session.id.eq_ignore_ascii_case(new_id) {
@@ -404,10 +486,26 @@ pub fn branch_checked(
     let account = find_account(config, account)?;
     check_login(account)?;
     crate::share::prepare_cli(roots, account, Some(session), config.settings_share.is_separate(&account.slug))?;
-    sync_settings(roots, config, account);
+    if run_sync {
+        sync_settings(roots, config, account);
+    }
     let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
     let label = format!("{} · {} · Branch", account.name, folder_name(&session.cwd));
     Ok(session_launch(roots, config, account, &["--resume", new_id], cwd, Place::Terminal, label))
+}
+
+/// Cheap metadata stamp of the files a launch's settings sync would read, or `None` when no sync
+/// is needed.
+pub fn settings_sync_stamp(roots: &Roots, config: &Config) -> Option<crate::settings_sync::SyncStamp> {
+    crate::settings_sync::sync_stamp(roots, config, &config.settings_share)
+}
+
+/// Runs the pre-launch settings sync for `account` (or all sharing accounts if `None`). Returns
+/// `true` when the sync completed without error. Intended for a worker thread before calling the
+/// `*_without_sync` launch builders on the window thread.
+pub fn sync_settings_for(roots: &Roots, config: &Config, account: Option<&str>) -> bool {
+    let seed = account.and_then(|slug| find_account(config, slug).ok()).map(|a| a.slug.as_str());
+    crate::settings_sync::sync_for(roots, config, &config.settings_share, seed).is_ok()
 }
 
 /// Settings shared between accounts are brought in line before Claude Code starts, as it reads
@@ -443,12 +541,36 @@ pub fn session_agent_args(name: &str) -> Result<[&str; 2], Refusal> {
 /// A new session as `account` in `cwd`: `claude` in a terminal, or the desktop app for
 /// [`App::Desktop`] (the same as [`open_desktop`]; the folder is chosen there).
 pub fn new_session(roots: &Roots, config: &Config, account: &str, app: App, cwd: &Path) -> Result<Launch, Refusal> {
+    new_session_with_sync(roots, config, account, app, cwd, true)
+}
+
+/// As [`new_session`], for callers that already ran [`sync_settings_for`] off the window thread.
+pub fn new_session_without_sync(
+    roots: &Roots,
+    config: &Config,
+    account: &str,
+    app: App,
+    cwd: &Path,
+) -> Result<Launch, Refusal> {
+    new_session_with_sync(roots, config, account, app, cwd, false)
+}
+
+fn new_session_with_sync(
+    roots: &Roots,
+    config: &Config,
+    account: &str,
+    app: App,
+    cwd: &Path,
+    run_sync: bool,
+) -> Result<Launch, Refusal> {
     if app == App::Desktop {
         return open_desktop(config, account);
     }
     let account = find_account(config, account)?;
     crate::share::prepare_cli(roots, account, None, config.settings_share.is_separate(&account.slug))?;
-    sync_settings(roots, config, account);
+    if run_sync {
+        sync_settings(roots, config, account);
+    }
     let label = format!("{} · {} · New", account.name, folder_name(cwd));
     Ok(session_launch(roots, config, account, &[], cwd.to_path_buf(), Place::Terminal, label))
 }
@@ -518,9 +640,20 @@ pub const FILE_CHECKPOINTING: (&str, &str) = ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECK
 
 /// `claude auth login` for the account, in a terminal.
 pub fn login(roots: &Roots, config: &Config, account: &str) -> Result<Launch, Refusal> {
+    login_with_sync(roots, config, account, true)
+}
+
+/// As [`login`], for callers that already ran [`sync_settings_for`] off the window thread.
+pub fn login_without_sync(roots: &Roots, config: &Config, account: &str) -> Result<Launch, Refusal> {
+    login_with_sync(roots, config, account, false)
+}
+
+fn login_with_sync(roots: &Roots, config: &Config, account: &str, run_sync: bool) -> Result<Launch, Refusal> {
     let account = find_account(config, account)?;
     crate::share::prepare_cli(roots, account, None, config.settings_share.is_separate(&account.slug))?;
-    sync_settings(roots, config, account);
+    if run_sync {
+        sync_settings(roots, config, account);
+    }
     let label = format!("{} · Sign in", account.name);
     Ok(cli_launch(account, &["auth", "login"], roots.home.clone(), Place::Terminal, label))
 }

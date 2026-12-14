@@ -576,7 +576,7 @@ impl AppState {
         else {
             return false;
         };
-        if !self.profiles_ready(Some(&account)) {
+        if !self.launch_ready(Some(&account)) {
             return false;
         }
         let Some(tab) = self.tabs.get_mut(id) else { return false };

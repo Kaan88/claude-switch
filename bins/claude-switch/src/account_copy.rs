@@ -165,12 +165,22 @@ impl AppState {
         }
         let title = self.title_of(original).to_owned();
         self.carry_to_copy(&original.id, &title, &copy.id, &copy.file);
-        let result = if self.original_unchanged(&original.id, stamp) {
-            self.delete_session(&original.id)
+        if self.original_unchanged(&original.id, stamp) {
+            self.start_delete(
+                std::time::Instant::now(),
+                &original.id,
+                title,
+                true,
+                Some("It continues under the new account."),
+            );
         } else {
-            crate::delete::Deleted::Kept("it has turns the copy was not checked against.".into())
-        };
-        self.report_delete(std::time::Instant::now(), &title, result, Some("It continues under the new account."));
+            self.report_delete(
+                std::time::Instant::now(),
+                &title,
+                crate::delete::Deleted::Kept("it has turns the copy was not checked against.".into()),
+                Some("It continues under the new account."),
+            );
+        }
         self.rebuild_view();
     }
 }

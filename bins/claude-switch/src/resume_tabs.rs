@@ -1438,7 +1438,7 @@ impl AppState {
         while let Some(front) = self.restore.pending.front() {
             if !front.opencode {
                 let account = front.account.clone();
-                if !self.profiles_ready(Some(&account)) {
+                if !self.launch_ready(Some(&account)) {
                     self.restore.profile_wait = true;
                     return;
                 }
@@ -1552,7 +1552,7 @@ impl AppState {
     pub fn confirm_restore_tab(&mut self, now: Instant, proceed: bool) {
         if proceed
             && let Some(account) = self.restore.waiting.as_ref().map(|row| row.account.clone())
-            && self.defer_for_profiles(Some(&account), |st, now| st.confirm_restore_tab(now, true))
+            && self.defer_for_launch(Some(&account), None, |st, now| st.confirm_restore_tab(now, true))
         {
             return;
         }

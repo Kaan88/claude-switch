@@ -301,8 +301,10 @@ impl Welcome {
                 if let Some(Extra { action: Action::Open(url), .. }) =
                     extras(self.found.as_ref()).get((id - EXTRA) as usize)
                 {
-                    mdshared_ui::platform::open_url(url);
-                    st.toast(format!("Opened {url}"), now);
+                    match crate::shell_open::open_url("Could not open the link", url) {
+                        Ok(_) => st.toast(format!("Opened {url}"), now),
+                        Err(e) => st.warn("Could not open the link", e.to_string()),
+                    }
                 }
                 true
             }

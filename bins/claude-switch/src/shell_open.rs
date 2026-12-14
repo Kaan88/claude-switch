@@ -1,4 +1,5 @@
-//! Shell calls (`ShellExecuteW`) made off the window thread.
+//! Shell calls (`ShellExecuteExW`, and `open_file`/`open_url` on every OS) made off the window
+//! thread.
 //!
 //! `ShellExecuteW` pumps messages and waits on Explorer; with Explorer wedged it never returns.
 //! Called from the window procedure that froze the whole window (WinDbg, 2026-12-13: stuck in
@@ -8,6 +9,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// How many shell calls may be waiting at once behind a dead Explorer.
@@ -55,6 +57,19 @@ impl Queue {
         target: OsString,
         hint: Option<String>,
     ) -> io::Result<Outcome> {
+        let arg = target.clone();
+        self.submit_task(title, target, hint, move || call(verb, &arg))
+    }
+
+    /// Runs `run` on a new thread and returns at once, keyed by `target` for deduplication and
+    /// bounded by [`MAX_IN_FLIGHT`].
+    pub fn submit_task(
+        self: &Arc<Self>,
+        title: &'static str,
+        target: OsString,
+        hint: Option<String>,
+        run: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Outcome> {
         // The reservation is held through the spawn and its rollback, so no other submit sees a
         // target that never got a thread. It is let go before any shell call.
         let mut busy = lock(&self.in_flight);
@@ -71,7 +86,7 @@ impl Queue {
         let spawned = std::thread::Builder::new().name("shell-open".into()).spawn({
             let target = target.clone();
             move || {
-                let result = call(verb, &target);
+                let result = run();
                 lock(&queue.in_flight).retain(|t| t != &target);
                 if let Err(e) = result {
                     let detail = match &hint {
@@ -121,6 +136,112 @@ pub fn global() -> &'static Arc<Queue> {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn open(title: &'static str, verb: &'static str, target: OsString, hint: Option<String>) -> io::Result<Outcome> {
     global().submit(shell_execute, title, verb, target, hint)
+}
+
+fn check_file(path: &Path, allowed_extensions: &[&str]) -> io::Result<()> {
+    if path.as_os_str().to_string_lossy().contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "The file path is not valid."));
+    }
+    let allowed = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| allowed_extensions.iter().any(|ok| ext.eq_ignore_ascii_case(ok)));
+    if !allowed {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "That file type is not opened directly."));
+    }
+    if !path.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "The file is no longer there."));
+    }
+    Ok(())
+}
+
+fn check_url(url: &str) -> io::Result<()> {
+    let lower = url.to_ascii_lowercase();
+    let http = lower.starts_with("http://") || lower.starts_with("https://");
+    if !http || url.chars().any(char::is_control) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Only http and https links can be opened."));
+    }
+    Ok(())
+}
+
+/// Opens `path` in its default app off the window thread after checking its extension and that it
+/// is an existing file.
+pub fn open_file(
+    title: &'static str,
+    path: &Path,
+    allowed_extensions: &'static [&'static str],
+    hint: Option<String>,
+) -> io::Result<Outcome> {
+    check_file(path, allowed_extensions)?;
+    let target = path.as_os_str().to_os_string();
+    #[cfg(windows)]
+    {
+        global().submit(shell_execute, title, "open", target, hint)
+    }
+    #[cfg(not(windows))]
+    {
+        let owned = path.to_path_buf();
+        global().submit_task(title, target, hint, move || {
+            if mdshared_ui::platform::open_file(&owned, allowed_extensions) {
+                Ok(())
+            } else {
+                Err(io::Error::other("the system refused to open the file"))
+            }
+        })
+    }
+}
+
+/// Opens a temporary exported file off the window thread, removing it if queuing or the shell fails.
+pub fn open_temp_file(
+    title: &'static str,
+    path: PathBuf,
+    allowed_extensions: &'static [&'static str],
+) -> io::Result<Outcome> {
+    if let Err(e) = check_file(&path, allowed_extensions) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    let target = path.as_os_str().to_os_string();
+    let cleanup = path.clone();
+    let submitted = global().submit_task(title, target.clone(), None, move || {
+        #[cfg(windows)]
+        let res = shell_execute("open", &target);
+        #[cfg(not(windows))]
+        let res = if mdshared_ui::platform::open_file(&path, allowed_extensions) {
+            Ok(())
+        } else {
+            Err(io::Error::other("the system refused to open the file"))
+        };
+        if res.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        res
+    });
+    if submitted.is_err() {
+        let _ = std::fs::remove_file(&cleanup);
+    }
+    submitted
+}
+
+/// Opens an `http://` or `https://` URL off the window thread.
+pub fn open_url(title: &'static str, url: &str) -> io::Result<Outcome> {
+    check_url(url)?;
+    let target = OsString::from(url);
+    #[cfg(windows)]
+    {
+        global().submit(shell_execute, title, "open", target, None)
+    }
+    #[cfg(not(windows))]
+    {
+        let owned = url.to_owned();
+        global().submit_task(title, target, None, move || {
+            if mdshared_ui::platform::open_url(&owned) {
+                Ok(())
+            } else {
+                Err(io::Error::other("the system refused to open the link"))
+            }
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -232,5 +353,25 @@ mod tests {
         assert_eq!(failures[0].detail, "the shell refused it (code 2). Try again.");
         assert!(q.take_failures().is_empty());
         assert!(lock(&q.in_flight).is_empty(), "the target is free again");
+    }
+
+    #[test]
+    fn check_file_and_check_url_refuse_disallowed_targets_without_calling_the_shell() {
+        assert!(check_url("https://example.com/a").is_ok());
+        assert!(check_url("http://example.com").is_ok());
+        assert!(check_url("file:///C:/Windows/win.ini").is_err());
+        assert!(check_url("javascript:alert(1)").is_err());
+        assert!(check_url("https://example.com/\nfoo").is_err());
+
+        let dir = std::env::temp_dir().join(format!("cs-shell-open-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let md = dir.join("note.md");
+        let exe = dir.join("app.exe");
+        std::fs::write(&md, "# ok").unwrap();
+        std::fs::write(&exe, "no").unwrap();
+        assert!(check_file(&md, &["md"]).is_ok());
+        assert!(check_file(&exe, &["md"]).is_err(), "disallowed extension is refused");
+        assert!(check_file(&dir.join("missing.md"), &["md"]).is_err(), "missing file is refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

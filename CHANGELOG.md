@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Opening documents, pictures and links, moving sessions to the Recycle Bin, updating the Windows tray icon, and syncing shared settings before a launch no longer run shell calls or parse whole profiles on the window thread.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 
 ## 0.1.23 (2026-12-14)

@@ -1,6 +1,6 @@
 //! Stamped login and folder trust for the launch paths. Only the worker opens the profile body.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,8 +13,27 @@ use crate::state::{AppState, PollJob, poll_job};
 type ReadProfiles = Vec<(PathBuf, LaunchProfile)>;
 type Continue = Box<dyn FnOnce(&mut AppState, Instant)>;
 
+struct ProfileWork {
+    did_sync: bool,
+    sync_account: Option<String>,
+    synced_stamp: Option<claude_switch_core::settings_sync::SyncStamp>,
+    profiles: ReadProfiles,
+}
+
+/// Identifies a deferred launch so a second launch of the same session, tab, or login does not
+/// queue behind and race the first while settings sync or profile reading is in flight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchKey {
+    Session(String),
+    Tab(u64),
+    NewSession(String, PathBuf),
+    Login(String),
+}
+
 struct Deferred {
     account: Option<String>,
+    key: Option<LaunchKey>,
+    sync: bool,
     run: Continue,
 }
 
@@ -48,11 +67,11 @@ mod tests {
         app.config.chat.trust(&cwd);
         let now = Instant::now();
         app.new_session_now(now, App::Cli, "work", &cwd, false);
-        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
-        assert_eq!(synced["verbose"], true);
-        assert!(app.launch_profiles.busy());
+        assert!(app.launch_profiles.busy(), "settings sync runs off the window thread");
         assert!(app.streams.spawned.is_none());
         app.settle_profile_jobs(now);
+        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
+        assert_eq!(synced["verbose"], true);
         assert!(app.streams.spawned.is_some());
         let approval = app.tabs.shown().unwrap().resume_approval.as_ref().unwrap();
         assert_eq!(approval.login, LiveUuid::Known(Some("u-work".into())));
@@ -128,18 +147,46 @@ mod tests {
         assert!(tab.resume_approval.is_none());
         assert!(!app.launch_profiles.busy());
     }
+
+    #[test]
+    fn a_second_launch_of_the_same_session_while_settings_sync_runs_does_not_double_launch() {
+        let (_scratch, mut app, login, cwd) = fixture("cs-no-double-launch-sync");
+        app.config.settings_share.set_separate("work", false);
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        let profile = accounts::claude_json(app.source.roots().unwrap(), main);
+        std::fs::write(profile, r#"{"verbose":true}"#).unwrap();
+        app.config.chat.trust(&cwd);
+        let now = Instant::now();
+        app.open_now(now, ID, "work", App::Cli, true, true);
+        assert!(app.launch_profiles.busy(), "settings sync is running on the worker");
+        assert_eq!(app.launch_profiles.openings.len(), 1);
+        // A second launch of the same session while the first is waiting must not queue a duplicate.
+        app.open_now(now, ID, "work", App::Cli, true, true);
+        assert_eq!(app.launch_profiles.openings.len(), 1, "duplicate launch was dropped");
+        app.settle_profile_jobs(now);
+        assert_eq!(app.tabs.list.len(), 1, "only one tab was opened");
+        let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
+        assert_eq!(synced["verbose"], true);
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Profiles {
     cached: HashMap<PathBuf, LaunchProfile>,
-    job: Option<Job<ReadProfiles>>,
+    job: Option<Job<ProfileWork>>,
     openings: VecDeque<Deferred>,
+    synced_stamp: Option<claude_switch_core::settings_sync::SyncStamp>,
+    synced_accounts: HashSet<String>,
+    synced_any: bool,
 }
 
 impl Profiles {
     pub(crate) fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    pub(crate) fn with_synced_stamp(synced_stamp: Option<claude_switch_core::settings_sync::SyncStamp>) -> Self {
+        Self { synced_stamp, ..Self::default() }
     }
 }
 
@@ -171,7 +218,7 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn refresh_launch_profiles_for_test(&mut self) {
-        self.profiles_ready(None);
+        self.launch_ready(None);
         self.settle_profile_jobs(Instant::now());
     }
 
@@ -213,9 +260,30 @@ impl AppState {
         claude_switch_core::launch::check_cli_status(account, owner, logged_in, &login)
     }
 
-    /// Start one worker for the stale profiles this action needs. The caller retains its request.
-    pub(crate) fn profiles_ready(&mut self, account: Option<&str>) -> bool {
+    fn sync_satisfied(&self, account: Option<&str>) -> bool {
+        self.launch_profiles.synced_any
+            || account.is_some_and(|slug| self.launch_profiles.synced_accounts.contains(slug))
+    }
+
+    fn consume_sync(&mut self, account: Option<&str>) {
+        if let Some(slug) = account {
+            if !self.launch_profiles.synced_accounts.remove(slug) {
+                self.launch_profiles.synced_any = false;
+            }
+        } else {
+            self.launch_profiles.synced_any = false;
+        }
+    }
+
+    /// Start one worker for the stale profiles (and, when `with_sync`, pre-launch settings sync)
+    /// this action needs. The caller retains its request.
+    fn prepare_ready(&mut self, account: Option<&str>, with_sync: bool, consume: bool) -> bool {
         let Some(roots) = self.source.roots() else { return true };
+        let current_sync_stamp =
+            if with_sync { claude_switch_core::launch::settings_sync_stamp(roots, &self.config) } else { None };
+        let need_sync = current_sync_stamp.is_some()
+            && self.launch_profiles.synced_stamp != current_sync_stamp
+            && !self.sync_satisfied(account);
         let stale: Vec<_> = self
             .config
             .accounts
@@ -227,22 +295,65 @@ impl AppState {
             })
             .cloned()
             .collect();
-        if stale.is_empty() {
+        if !need_sync && stale.is_empty() {
+            if with_sync && consume {
+                self.consume_sync(account);
+            }
             return true;
         }
         if self.launch_profiles.job.is_none() {
             let roots = roots.clone();
+            let config = self.config.clone();
+            let sync_account = account.map(str::to_owned);
+            let cached_stamps: HashMap<PathBuf, ProfileStamp> =
+                self.launch_profiles.cached.iter().map(|(p, prof)| (p.clone(), prof.stamp)).collect();
             match Job::start(self.wake_fn(), move |_, _| {
-                stale
-                    .iter()
+                let synced_stamp = if need_sync {
+                    let ok = claude_switch_core::launch::sync_settings_for(&roots, &config, sync_account.as_deref());
+                    if ok { claude_switch_core::launch::settings_sync_stamp(&roots, &config) } else { None }
+                } else {
+                    None
+                };
+                let to_read: Vec<&Account> = if need_sync {
+                    config
+                        .accounts
+                        .iter()
+                        .filter(|a| sync_account.as_deref().is_none_or(|slug| a.slug == slug))
+                        .filter(|a| {
+                            let path = accounts::claude_json(&roots, a);
+                            let stamp = accounts::profile_stamp(&roots, a);
+                            matches!(stamp, ProfileStamp::Present(..)) && cached_stamps.get(&path) != Some(&stamp)
+                        })
+                        .collect()
+                } else {
+                    stale.iter().collect()
+                };
+                let profiles = to_read
+                    .into_iter()
                     .filter_map(|a| Some((accounts::claude_json(&roots, a), accounts::read_launch_profile(&roots, a)?)))
-                    .collect()
+                    .collect();
+                ProfileWork { did_sync: need_sync, sync_account, synced_stamp, profiles }
             }) {
                 Ok(job) => self.launch_profiles.job = Some(job),
                 Err(error) => self.error("Could not refresh Claude Code profiles", error.to_string()),
             }
         }
         false
+    }
+
+    /// Start one worker for the stale profiles this action needs. The caller retains its request.
+    pub(crate) fn profiles_ready(&mut self, account: Option<&str>) -> bool {
+        self.prepare_ready(account, false, false)
+    }
+
+    /// Ensures pre-launch settings sync and profile reads have finished off the window thread.
+    /// Consumes the one-shot sync token when returning `true`.
+    pub(crate) fn launch_ready(&mut self, account: Option<&str>) -> bool {
+        self.prepare_ready(account, true, true)
+    }
+
+    fn launch_ready_peek(&mut self, account: Option<&str>) -> bool {
+        self.prepare_ready(account, true, false)
     }
 
     pub(crate) fn defer_for_profiles(
@@ -253,7 +364,38 @@ impl AppState {
         if self.profiles_ready(account) {
             return false;
         }
-        self.launch_profiles.openings.push_back(Deferred { account: account.map(str::to_owned), run: Box::new(run) });
+        self.launch_profiles.openings.push_back(Deferred {
+            account: account.map(str::to_owned),
+            key: None,
+            sync: false,
+            run: Box::new(run),
+        });
+        true
+    }
+
+    /// Defers a launch until pre-launch settings sync and profile reads finish off the window
+    /// thread. A second launch with the same `key` while the first is waiting is dropped rather
+    /// than racing it.
+    pub(crate) fn defer_for_launch(
+        &mut self,
+        account: Option<&str>,
+        key: Option<LaunchKey>,
+        run: impl FnOnce(&mut Self, Instant) + 'static,
+    ) -> bool {
+        if let Some(k) = &key
+            && self.launch_profiles.openings.iter().any(|d| d.key.as_ref() == Some(k))
+        {
+            return true;
+        }
+        if self.launch_ready(account) {
+            return false;
+        }
+        self.launch_profiles.openings.push_back(Deferred {
+            account: account.map(str::to_owned),
+            key,
+            sync: true,
+            run: Box::new(run),
+        });
         true
     }
 
@@ -262,9 +404,21 @@ impl AppState {
         if let Some(job) = &self.launch_profiles.job {
             match poll_job(job) {
                 PollJob::Pending => {}
-                PollJob::Done(profiles) => {
+                PollJob::Done(work) => {
                     self.launch_profiles.job = None;
-                    self.install_launch_profiles(profiles);
+                    self.install_launch_profiles(work.profiles);
+                    if work.did_sync {
+                        if let Some(stamp) = work.synced_stamp {
+                            self.launch_profiles.synced_stamp = Some(stamp);
+                        } else {
+                            match work.sync_account {
+                                Some(slug) => {
+                                    self.launch_profiles.synced_accounts.insert(slug);
+                                }
+                                None => self.launch_profiles.synced_any = true,
+                            }
+                        }
+                    }
                     changed = true;
                 }
                 PollJob::Panicked => {
@@ -277,7 +431,12 @@ impl AppState {
         }
         while !self.quit && self.nothing_over() {
             let Some(opening) = self.launch_profiles.openings.pop_front() else { break };
-            if !self.profiles_ready(opening.account.as_deref()) {
+            let ready = if opening.sync {
+                self.launch_ready_peek(opening.account.as_deref())
+            } else {
+                self.profiles_ready(opening.account.as_deref())
+            };
+            if !ready {
                 self.launch_profiles.openings.push_front(opening);
                 break;
             }
