@@ -60,7 +60,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   Decided (owner, 2026-12-14): the old session is deleted by itself, to the Recycle Bin with Delete session's
   checks, once its successor no longer needs it: the successor's tab has ended, or the successor has itself
   handed over. Not at the handover itself, as the new session's note sends it to the old transcript for details.
-  Pinned sessions and ones whose successor never started stay.
+  Pinned sessions and ones whose successor never started stay. Measured on the owner's transcripts (2026-12-14,
+  88 handovers in four accounts): 40 successors read the old transcript (224 tool calls), all within 219 minutes of
+  the handover (median 37), none after a pause of 4 hours or more, so a resumed session looking back did not occur.
 - **Chat may not read the idle prompt when Claude Code is billed through an API key or another provider**
   (2026-12-14). In the DeepSeek trial run of `cli-compat` (issue #59, run 49182674037) the most common difference
   was Chat reading the idle prompt as `unknown`; the footer there shows the model and "API Usage Billing" instead
