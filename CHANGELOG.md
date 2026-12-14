@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Warnings when two accounts share a login, and named owners when no account has a session's login.** When two accounts are signed in to the same Claude Code login, Switch warns in the account list, the main window bar and Accounts, naming both accounts and the email with Sign in right beside it. When plain Open is asked to resume a session whose recorded owner matches no current account, Switch names the login's email (from its remembered logins or `.claude.json` backups) and offers to sign that account back in, open as another account, or choose with Open as….
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 
 ## 0.1.23 (2026-12-14)

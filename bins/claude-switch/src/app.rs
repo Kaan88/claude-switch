@@ -221,6 +221,12 @@ impl AppState {
                 }
             }
             Target::ShellClose => self.shell_notice = Default::default(),
+            Target::DuplicateLoginClose => {
+                let dups = self.duplicate_logins();
+                if !dups.is_empty() {
+                    self.duplicate_login_dismissed = Some(AppState::duplicate_login_signature(&dups));
+                }
+            }
             Target::InfoClose => {
                 self.info = None;
                 self.check_again = None;
@@ -232,6 +238,14 @@ impl AppState {
             Target::Info(crate::cc_update::COPY_INSTALL) => self.cc_copy_install(),
             Target::Info(crate::switch_update::RESTART) => self.switch_update_action(now),
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
+            Target::Info(topbar::DUPLICATE_SIGN_IN) => {
+                if let Some(slug) = self.duplicate_login_sign_in_slug() {
+                    dialogs::sign_in(self, now, &slug);
+                }
+            }
+            Target::Info(topbar::DUPLICATE_ACCOUNTS) => {
+                self.dialog = Some(dialogs::accounts(self, now));
+            }
             Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
             Target::Info(crate::resume_tabs::REREAD) => self.autosave_reread(now, true),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
