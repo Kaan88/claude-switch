@@ -49,14 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Handover offer after a long idle** (owner, 2026-12-14; `docs/research/plan-usage/study-2026-12-14.md` §3.2,
-  feature #4): when a tab with a large context (above about 80K) is used again after more than the cache's TTL (1 h
-  on the owner's plans), its first request rewrites the whole context to the cache. Offer a handover at that moment
-  instead. The handover must come from the transcript alone, or from a note that already exists: asking the agent
-  for a note is itself a request on the cold context and pays the rewrite it means to avoid. Measured on the owner's
-  transcripts: 567 such resumes were 3.5–4.2% of all usage, and about 70% of that is saveable (2–3% of total).
-  Claude Code's SessionStart hook on `resume` carries `prompt_cache_likely_expired` and `context_tokens`; the
-  watcher can also tell from the transcript's last timestamp.
 - **Housekeeping is one long list** (owner, 2026-12-14): the page is "pretty useless as it's just a gigantic
   list". Rework it so it helps decide what to clean up (grouped, sorted by size, what is safe to remove first),
   not one list of everything found.
@@ -228,6 +220,13 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Handover offer after a long idle** (owner, 2026-12-14; merged 2026-12-14, PR #63): a tab of at least 80K
+  tokens used again after its cache TTL shows Hand over or Continue here; the handover comes from the transcript or
+  an existing note and never asks the cold session. Checked: `cargo test --workspace` (3,232 passed), CI on Windows
+  and Linux, CodeQL. Not checked: a live tab idled past an hour against real Claude Code.
+- **"Chosen by the agent" is the default automatic handover moment** (owner, 2026-12-14; merged 2026-12-14, PR #60):
+  a saved "fixed" is kept. Checked: CI on Windows and Linux, CodeQL. Not checked: the local full suite (hung in
+  `opencode-cli` that run).
 - **Self-update on macOS and Linux** (owner, 2026-12-14: they work): checked by the owner on real machines.
 - **Open resumes a session in the folder's account, not the one that owns it** (owner, 2026-12-11;
   done 2026-12-13 on `todo/open-owner-account`): the plain Open (double-click, Enter, the details
