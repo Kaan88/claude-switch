@@ -9,7 +9,7 @@ Updated 2026-12-13. Read `DESIGN.md` first.
   app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.
 - **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
   top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
-- **Open pull requests:** Dependabot's cargo update (#44, superseding #41). **Open issues:** #40 and #42, Claude Code
+- **Compatibility issues #40 and #42:** Claude Code
   2.1.341 and 2.1.346 failing the daily check (readers fixed on `todo/cc-compat`; a live `cli-compat` run of
   2.1.346 against that branch on 2026-12-13 read 222 of 227 states; the two scripts left are changed there and wait
   for another live run, which needs the owner's go-ahead).
@@ -98,6 +98,20 @@ Updated 2026-12-13. Read `DESIGN.md` first.
 - **Name the owner when no account in Switch has it** (owner, 2026-12-14): when a session's last `session-owner.accountUuid` matches no current account, Open says which login started it ("Started as kaankasim88@gmail.com, which no account in Switch is signed in to") instead of leaving Claude Code's bare "another account" dialog. The address can come from the account's own `.claude.json` backups (`~/.claude/backups/.claude.json.backup.*`, `<config>/backups/`) or Switch's settings backups; remember uuid to address per account when Switch sees it. Offer: sign this account back in, open as another account (Claude Code then offers its copy), or Open as….
 - **Shell calls on the window thread** (owner, 2026-12-13: next release): the toolkit's `open_file` and `open_url`, the Recycle Bin deletes and the tray icon still call the shell on the window thread and can freeze Switch; move them off it as `shell_open.rs` did for the ChatGPT link.
   - Move launch preparation's settings sync, which parses whole profiles, off the window thread (`launch.rs`, `settings_sync/plan.rs`).
+- **Saved tabs and the checked Claude Code copy** (next release): carry forward #49's launch-time reservation
+  for deferred JSON tabs. To see the race on 0.1.23, restore a background JSON tab, wait for its initial
+  reservation to expire, open the session in another window, then show the restored tab
+  (`bins/claude-switch/src/resume_tabs.rs`, `start_launch`, and `bins/claude-switch/src/stream_tab.rs`, `start_stream_tab`).
+  Offer a verified, non-withdrawn previous private release when the active copy is broken and reinstalling is
+  unavailable offline. With a previous copy present, remove the active binary and start offline to see the current
+  refusal (`bins/claude-switch/src/cc_update/own.rs`, `launch_program`). Move private-copy selection and file metadata
+  reads off the window thread too. An unresponsive redirected settings folder can stall those reads on startup or
+  when opening a tab (`bins/claude-switch/src/cc_update/own.rs`, `launch_program`, and
+  `bins/claude-switch/src/state/recovery.rs`, `cc_follow_own`). Bind verification to process creation:
+  replacing the executable after the final file check can change what runs. Keep the verified file
+  pinned through spawn using the platform's file or process APIs (`bins/claude-switch/src/cc_update/own.rs`,
+  `Probe::run` and `guard_spawn`; `bins/claude-switch/src/cc_update/lookup.rs`, `version_command`;
+  `bins/claude-switch/src/term.rs`, `Term::spawn`; `bins/claude-switch/src/stream_tab.rs`, `spawn_stream`).
 - **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above.
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner to check: whose notification it was, which account's window was open, and whether the new window is the first account's.
 
@@ -269,8 +283,11 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   running state changes (sleeping tabs stay listed disabled). Conflicting holders ticked alongside
   their copies are unticked with a notice. Hide verifies transcript and folder coverage
   and writes a record in `<appdata>/claude-switch/hidden-duplicates.json` before renaming
-  the transcript to `*.jsonl.switch-duplicate` in place. A changed digest after the rename
-  triggers a no-overwrite rollback. The sibling folder, marks and summaries stay in place.
+  the transcript to `*.jsonl.switch-duplicate` in place on Windows. A changed digest after the
+  rename triggers a no-overwrite rollback of the same verified file if the original name is free.
+  Linux and macOS leave candidates visible and refuse Hide because Switch cannot exclude writers
+  or rename by verified handle there. Existing hidden records still support Restore. The sibling
+  folder, marks and summaries stay in place.
   The dialog's **Hidden duplicates** list refreshes from the records on a worker and
   restores the selected transcript without overwriting an original or following links.
   Unreachable records stay available for later scans. DESIGN.md “Clean up duplicates”.
@@ -305,7 +322,9 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - **A checked Claude Code of Switch's own** (owner, 2026-12-09; done on `todo/checked-cc`):
   Settings › Claude Code › Updates › "Run the tabs on Switch's own copy" is off by default.
   Switch downloads Anthropic's exact passed release into staging, checks size, SHA-256 and
-  `--version`, then atomically selects it and keeps the previous good copy. A settings change
+  `--version`, then atomically selects it and keeps the previous good copy. It saves the signed
+  manifest with the release and checks it and the executable's SHA-256 on a worker before running
+  `--version`. A changed file invalidates that result. A settings change
   cancels the pending update. If the private copy is missing or broken, Claude tabs show a
   reason and reinstall instructions. See DESIGN.md, "Switch's own checked copy", for the
   native installer's documented behavior and the private installation.
@@ -335,8 +354,9 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
   record was written, and whether the process exists is now checked before reading the record file
   or its metadata so a confirmed-dead pid's record removed during a scan never blocks Open (a live
   process's record that vanishes mid-read can still say "could not tell"). An unreadable record, or
-  one naming no session, does the same instead of leaving the scan incomplete (which refused Open
-  and the account changes) or being waited for. On Windows, each full scan removes the records
+  one naming no session, still leaves the scan incomplete when its process may be live. Waiting
+  scans retry these records, and an unresolved record can block Open and account changes. On
+  Windows, the background app refresh removes the records
   whose `"pidDomain"` matches this machine's (`win32:<lowercase DNS hostname>`) and whose process
   is confirmed gone (`running::remove_ended`, the item's first choice, as the housekeeping page
   does not list them) in configured accounts' own folders only without following any symbolic link

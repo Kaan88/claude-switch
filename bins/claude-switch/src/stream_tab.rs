@@ -13,7 +13,7 @@
 //! (owner, Q3), because `-p` skips Claude Code's.
 
 use crate::dialogs::{Dialog, Pending};
-use crate::resume_tabs::{RestorePause, ResumeApproval};
+use crate::resume_tabs::ResumeApproval;
 use crate::state::AppState;
 use crate::tabs::NewTab;
 use crate::term::Term;
@@ -161,7 +161,7 @@ pub(crate) fn spawn_now(spawn: &Spawn, suggestions: bool) -> Spawn {
 
 pub(crate) fn resolve_spawn(mut spawn: Spawn, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Spawn> {
     use crate::cc_update::own;
-    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake))) {
+    if let Some(program) = own::program_for_with_wake(&spawn.program, Some(Box::new(wake)), None) {
         spawn.program = program?;
         let (name, value) = own::NO_SELF_UPDATE;
         spawn.env.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
@@ -186,13 +186,18 @@ pub struct Waiting {
     terminal_launch: Option<Launch>,
     account: Option<String>,
     /// Verification or running-record settling is in progress on a worker.
-    pause: Option<RestorePause>,
+    pause: Option<StreamPause>,
     profile_pending: bool,
     settled: bool,
     /// Retry state for a wake whose spawn may still be refused.
     pub(crate) wake: Option<crate::tab_memory::Asleep>,
     /// The replacement pane is installed only once the new process is running.
     relaunch: Option<StreamRelaunch>,
+}
+
+enum StreamPause {
+    Version(crate::cc_update::own::VerificationPending),
+    Records(mdshared_app::job::Job<()>),
 }
 
 struct StreamRelaunch {
@@ -1006,7 +1011,7 @@ impl AppState {
             Ok(spawn) => spawn,
             Err(error) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&error) {
-                    self.pause_stream_start(id, RestorePause::Version(probe));
+                    self.pause_stream_start(id, StreamPause::Version(probe));
                 } else {
                     self.set_waiting_asked(id, Some(START_FAILED));
                     self.warn("Claude Code could not be started", error.to_string());
@@ -1023,7 +1028,7 @@ impl AppState {
                         && !waiting.settled
                         && let Some(pause) = self.settle_restore_records()
                     {
-                        self.pause_stream_start(id, pause);
+                        self.pause_stream_start(id, StreamPause::Records(pause));
                     } else if let Some(wake) =
                         self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()?.wake.take())
                     {
@@ -1091,9 +1096,9 @@ impl AppState {
         }
     }
 
-    fn pause_stream_start(&mut self, id: u64, pause: RestorePause) {
+    fn pause_stream_start(&mut self, id: u64, pause: StreamPause) {
         if let Some(waiting) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
-            waiting.settled |= matches!(pause, RestorePause::Records(_));
+            waiting.settled |= matches!(pause, StreamPause::Records(_));
             waiting.pause = Some(pause);
         }
     }
@@ -1128,6 +1133,7 @@ impl AppState {
             self.streams.spawned = Some(spawn);
             return Ok(fake);
         }
+        crate::cc_update::own::guard_spawn(&spawn.program)?;
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
         Ok(Arc::new(child))
     }
@@ -1170,18 +1176,30 @@ impl AppState {
                     return None;
                 }
                 waiting.profile_pending = false;
+                let shown = Some(tab.id) == active;
                 match &waiting.pause {
-                    Some(pause) if pause.ready() => {
+                    Some(StreamPause::Version(probe)) if probe.finished() => {
+                        let timeout = probe.timeout();
                         waiting.pause = None;
-                        (Some(tab.id) == active).then_some(tab.id)
+                        (shown || timeout.is_some()).then_some((tab.id, timeout))
                     }
-                    None if Some(tab.id) == active && !waiting.asked => Some(tab.id),
+                    Some(StreamPause::Records(job)) if job.take().is_some() || !job.running() => {
+                        waiting.pause = None;
+                        shown.then_some((tab.id, None))
+                    }
+                    None if shown && !waiting.asked => Some((tab.id, None)),
                     _ => None,
                 }
             })
             .collect();
-        for id in ready {
-            redraw |= self.start_stream_tab(id, now) || self.dialog.is_some() || self.info.is_some();
+        for (id, timeout) in ready {
+            if let Some(why) = timeout {
+                self.set_waiting_asked(id, Some(START_FAILED));
+                self.warn("Claude Code could not be started", why.into());
+                redraw = true;
+            } else {
+                redraw |= self.start_stream_tab(id, now) || self.dialog.is_some() || self.info.is_some();
+            }
         }
         let attended = self.window_focused;
         let mut drained = Vec::new();

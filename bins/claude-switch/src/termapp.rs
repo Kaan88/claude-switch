@@ -130,6 +130,7 @@ impl AppState {
         l: &Launch,
         session: Option<&str>,
         account: Option<&str>,
+        restoring: bool,
     ) -> io::Result<(Launch, Option<crate::view::Pane>, bool, bool)> {
         let mut pane = self.pane_for_launch(l, session, account);
         let signing_in = claude_switch_core::launch::is_login(l);
@@ -143,7 +144,12 @@ impl AppState {
                 pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&l, &self.source.home()));
             }
         }
-        let selected = crate::cc_update::own::program_for_with_wake(&l.program, Some(Box::new(self.stream_wake())));
+        let batch_timeouts = restoring.then_some(&self.restore.timed_out_programs);
+        let selected = crate::cc_update::own::program_for_with_wake(
+            &l.program,
+            Some(Box::new(self.stream_wake())),
+            batch_timeouts,
+        );
         if let Some(program) = selected {
             l.program = program?;
         }
@@ -190,7 +196,7 @@ impl AppState {
             l.cwd = self.tabs.get(id).and_then(|tab| tab.cwd.clone());
         }
         let (l, pane, managed, hooks) =
-            self.tab_launch(&l, Some(session), Some(account)).map_err(|e| Refusal::Io(e.to_string()))?;
+            self.tab_launch(&l, Some(session), Some(account), false).map_err(|e| Refusal::Io(e.to_string()))?;
         let Some(mut pane) = pane else {
             return Err(Refusal::Invalid("The session's transcript was not found.".into()));
         };
@@ -231,10 +237,11 @@ impl AppState {
     /// Opens a tab that runs `l` and shows it.
     pub fn open_tab(&mut self, l: &Launch, session: Option<&str>, account: Option<&str>) -> io::Result<u64> {
         // Settings › Chat on JSON: a Chat-layout session opens as a stream tab (`stream_tab`).
+        let restoring = self.streams.restoring.is_some();
         if let Some(opened) = self.try_open_stream_tab(l, session, account, None) {
             return opened;
         }
-        self.open_terminal_tab(l, session, account, None)
+        self.open_terminal_tab(l, session, account, None, restoring)
     }
 
     pub(crate) fn open_terminal_tab(
@@ -243,6 +250,7 @@ impl AppState {
         session: Option<&str>,
         account: Option<&str>,
         approval: Option<crate::resume_tabs::ResumeApproval>,
+        restoring: bool,
     ) -> io::Result<u64> {
         let signing_in = claude_switch_core::launch::is_login(l);
         let mut approval = approval.or_else(|| {
@@ -250,7 +258,7 @@ impl AppState {
                 .filter(|_| !signing_in && term::is_claude_program(&l.program))
                 .map(|account| self.resume_approval(session.unwrap_or_default(), account, None))
         });
-        let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account)?;
+        let (l, mut pane, managed, hooks) = self.tab_launch(l, session, account, restoring)?;
         let offset = pane.as_ref().filter(|_| session.is_some()).map_or(0, |p| p.launch_transcript_offset());
         match (pane.as_mut(), session) {
             (Some(pane), Some(session)) => pane.launched_at(session, offset),

@@ -55,6 +55,7 @@ pub fn run_checked(
     if launch.place == Place::Detached {
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     }
+    crate::cc_update::own::guard_spawn(&program)?;
     before_spawn()?;
     cmd.spawn().map(drop)
 }
@@ -82,6 +83,7 @@ pub fn run_unseen(
     let mut launch = launch.clone();
     launch.program = resolve_native(&launch.program)?;
     let command = crate::term::command(&launch);
+    crate::cc_update::own::guard_spawn(&launch.program)?;
     before_spawn()?;
     let mut pty = mdshared_pty::Pty::spawn(&command, 200, 30, || {})?;
     let start = Instant::now();

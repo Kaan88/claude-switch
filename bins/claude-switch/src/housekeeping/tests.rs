@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn marks_with_an_unreadable_hidden_transcript_are_reported_as_uncertain() {
+    let found = Found {
+        transcripts_complete: true,
+        uncertain_transcripts: HashSet::from(["hidden".into()]),
+        ..Found::default()
+    };
+    let lines = list_lines(&found, &[("hidden".into(), Some("Hidden session".into())), ("gone".into(), None)], 2);
+    let text = texts(&lines).join("\n");
+    assert!(text.contains("1 of 2 entries have missing transcripts") && text.contains("1 uncertain"), "{text}");
+    assert!(text.contains("hidden · Uncertain: could not verify the hidden transcript"));
+}
 use crate::testing::Scratch;
 use crate::view::chat::readme_shots::{self, Size};
 use claude_switch_core::Roots;

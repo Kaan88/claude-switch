@@ -390,7 +390,7 @@ impl Ui {
                     self.copied = Some(code);
                 }
             }
-            Action::CopyPaste(text) => match super::super::chat::copy_draft_text(&text) {
+            Action::CopyPaste(text) => match super::super::chat::copy_text(&text) {
                 Ok(()) => self.copied = Some(text),
                 Err(error) => return Release::ClipboardError(error),
             },

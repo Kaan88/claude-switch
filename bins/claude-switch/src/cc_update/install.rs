@@ -112,7 +112,7 @@ fn run_own(plan: &Plan, own: &OwnPlan, cancel: &Cancel, progress: &Progress, sha
         if cancelled() {
             return Err("the update was cancelled".into());
         }
-        super::own::verify_version(&staged, &plan.version, lookup::VERSION_LIMIT)?;
+        super::own::verify_version(&staged, &plan.version, lookup::VERSION_LIMIT).map_err(|e| e.to_string())?;
         still_counts(&plan.version, &plan.counting)?;
         let permission = plan.confirm_settings();
         if !*permission || cancel.cancelled() {

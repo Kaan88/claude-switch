@@ -3513,7 +3513,7 @@ The startup update can create this copy even when Claude Code is absent from the
   Malformed hashed subpackets, unsupported critical types and an issuer fingerprint that
   differs from the pin stop verification. A missing, unsupported or invalid signature stops
   the download. Switch streams the asset into a staging folder under
-  `claude-code/versions`, checks its size and SHA-256, then requires the staged program to exit
+  `claude-code/versions`, saves the signed manifest beside it, checks its size and SHA-256, then requires the staged program to exit
   successfully and report the expected version to `--version`. The probe uses the release folder
   for its home, config and temporary files and turns off self-updates. The OS and architecture must have a recognized Windows,
   macOS or Linux asset.
@@ -3533,9 +3533,12 @@ The startup update can create this copy even when Claude Code is absent from the
   the launch with a reason. A missing or broken copy also gets reinstall instructions. Only a
   release selected by `active.json` counts, so the old private installer layout requires a fresh
   startup install. With startup updates off, the existing checked copy remains selected. Switch
-  resolves the binary and its environment when a deferred JSON tab starts. Version probes
-  run on workers, with results cached by the executable's path, modification time and size.
-  Terminal restore keeps its pending row and resumes the batch when its probe finishes.
+  resolves the binary and its environment when a deferred JSON tab starts. Workers authenticate
+  the stored manifest and hash the installed executable before the version probe. Switch reuses the
+  result while the executable and proof files match their verified identities, sizes and timestamps,
+  including filesystem change time. It checks the file stamps again at launch. Existing copies
+  without the signed files need reinstalling. Terminal restore keeps its pending row until the probe
+  finishes, and a failed reopen leaves the saved tab available for retry.
   Switch starts this copy with `DISABLE_AUTOUPDATER=1`, including headless requests, and leaves the system installation, shell profiles
   and persistent PATH alone.
 
@@ -4352,7 +4355,9 @@ another ticked row cannot be hidden in the same batch: pressing **Hide** unticks
 conflicting holder with an inline notice and hides nothing until reviewed again (the worker also
 refuses such a holder as defense in depth).
 
-**Hide** runs on a worker under the launch lock. It rechecks pins, running state, account
+**Hide** runs on Windows on a worker under the launch lock. Linux and macOS list the findings
+and leave transcripts visible because Switch cannot exclude concurrent writers there. The worker
+rechecks pins, running state, account
 identity, the holder's scanned prefix, the candidate's whole-file SHA-256 and the sibling
 folder's content coverage. Holder growth requires a newline at the scanned boundary.
 Switch leaves the session's folder, marks and summaries in place.
@@ -4363,12 +4368,10 @@ directory, original and hidden filenames, verified byte count and ring SHA-256, 
 holder session ID and hide time. The transcript stays in its own project directory as
 `<uuid>.jsonl.switch-duplicate`. Windows renames the same open file that Switch verified
 while denying write and delete sharing. Open ancestor directories deny delete sharing
-to keep the checked path in place. The other supported systems use a no-overwrite
-rename. Switch checks the identity of the file at the hidden path before hashing it.
-If that identity still matches but the digest changed, Windows tries a no-overwrite
-rollback through the open handle. On Linux and macOS Switch keeps the hidden file and
-its record and reports both paths. Windows also preserves the names and record when
-the identity cannot be verified or a rollback fails, and reports both paths.
+to keep the checked path in place. Switch checks the identity of the file at the hidden path before
+hashing it. If that identity still matches but the digest changed, Switch tries a no-overwrite
+rollback through the open handle. It preserves the names and record when the identity cannot be
+verified or a rollback fails, and reports both paths.
 
 Switch indexes only files ending in `.jsonl`. An isolated Claude Code 2.1.340
 `claude --resume` picker check showed the ordinary `.jsonl` control and excluded the
@@ -4390,8 +4393,9 @@ modification-time change during the read leaves the row unverified. Switch calls
 visible transcript only after verifying both identity and digest. Choose **Forget this record** to remove
 that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
 and Forget also share an operation lock, so Forget cannot remove a record while its file
-is being moved. Recorded hidden sessions count as present for mark pruning.
-When the hidden index cannot be read, Switch skips pruning for that scan.
+is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping.
+When the hidden index cannot be read, Switch skips pruning for that scan and Housekeeping
+reports that it could not verify the marks.
 Ordinary session-list Delete uses its existing implementation.
 
 ## Background notices and notification area

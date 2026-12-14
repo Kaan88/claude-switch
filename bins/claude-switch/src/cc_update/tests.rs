@@ -572,6 +572,39 @@ fn an_address_that_does_not_answer_lets_the_tabs_open_after_five_seconds() {
 }
 
 #[test]
+fn a_listed_private_copy_check_can_outlast_the_plain_version_guard() {
+    let dir = Scratch::created("cs-cc-hash-guard");
+    let mut app = window(seams(&dir, None, Vec::new()));
+    let ask = ask(&dir, "https://updates.example/cs".into(), None, no_fetch(), 0);
+    let (reported, ready) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let job = Job::start(
+        || {},
+        move |_, progress| {
+            progress.report(1, 1);
+            let _ = reported.send(());
+            let _ = wait.recv();
+            lookup::run(&ask, || {})
+        },
+    )
+    .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let started = Instant::now();
+    let version_limit = Duration::from_secs(15);
+    let guard = lookup_guard(version_limit, true);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.cc_update.phase = Phase::Looking { job, started, listed: false, guard, cancel: cancel.clone() };
+    app.cc_update_tick(started + lookup_guard(version_limit, false));
+    assert!(app.cc_update.holds(), "still giving the installed copy time to verify");
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+    app.cc_update_tick(started + guard);
+    assert!(!app.cc_update.holds(), "a stuck check still has a backstop");
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    drop(release);
+}
+
+#[test]
 fn skip_this_time_ends_the_installer_and_opens_the_tabs_on_the_installed_version() {
     let dir = Scratch::created("cs-cc-skip");
     let program = stand_in(&dir, "2.1.333");
@@ -1386,7 +1419,7 @@ fn own_seams(dir: &Path, download: own::Download) -> Seams {
 
 fn fake_release(version: &Version, path: &Path, _: &dyn Fn() -> bool) -> Result<(), String> {
     saying(path, &format!("{version} (Claude Code)"));
-    Ok(())
+    own::record_for_test(path, version)
 }
 
 fn own_window(dir: &Path, version: &str, download: own::Download) -> AppState {
@@ -1424,10 +1457,10 @@ fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_cop
         let mut app = own_window(
             &dir,
             "2.1.340",
-            Arc::new(move |_, staged, _| {
+            Arc::new(move |version, staged, _| {
                 assert_ne!(staged, current(&own::Own { home: staged.ancestors().nth(3).unwrap().to_owned() }));
                 saying(staged, "2.1.339 (Claude Code)");
-                if failed { Err("stand-in download failed".into()) } else { Ok(()) }
+                if failed { Err("stand-in download failed".into()) } else { own::record_for_test(staged, version) }
             }),
         );
         until_released(&mut app);
@@ -1453,6 +1486,90 @@ fn own_install_publishes_only_a_verified_release_and_keeps_the_previous_good_cop
     assert!(second.is_file());
     assert_eq!(std::fs::read(&system).unwrap(), system_bytes);
     assert!(calls(&system_dir).is_empty());
+}
+
+#[test]
+fn a_private_copy_hash_timeout_allows_a_fresh_launch_check_without_downloading() {
+    let dir = Scratch::created("cs-cc-own-retry-hash");
+    let target = own::Own { home: dir.join("own") };
+    let version = v("2.1.335");
+    let stage = target.stage().unwrap();
+    let program = own::Own::staged_program(&stage);
+    program_at(
+        &program,
+        "@echo ran>executed.txt\r\n@echo 2.1.335 (Claude Code)\r\n",
+        "echo ran > executed.txt\necho '2.1.335 (Claude Code)'\n",
+    );
+    own::record_for_test(&program, &version).unwrap();
+    target.publish(&target.snapshot().unwrap(), false, stage, &version).unwrap();
+    let marker = program.with_file_name("executed.txt");
+    own::time_out_hash_once(program.clone());
+
+    let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = downloads.clone();
+    let mut app = own_window(
+        &dir,
+        "2.1.335",
+        Arc::new(move |version, program, cancel| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            fake_release(version, program, cancel)
+        }),
+    );
+    until_released(&mut app);
+    assert_eq!(app.cc_update.outcome.as_deref(), Some(own::HASH_TIMEOUT));
+    assert_eq!(current(&target), program);
+    assert!(!marker.exists(), "timing out never executes the private copy");
+
+    own::follow(Some(target.clone()), true);
+    let result = own::program_for_worker(Path::new("claude")).unwrap();
+    let guard = own::guard_spawn(&program);
+    own::follow(None, false);
+    assert_eq!(result.unwrap(), program);
+    guard.unwrap();
+    assert!(marker.is_file(), "a fresh verification ran the same executable");
+    assert_eq!(downloads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn modified_private_executable_is_never_probed_and_startup_repairs_it() {
+    let dir = Scratch::created("cs-cc-own-tamper");
+    let target = own::Own { home: dir.join("own") };
+    let write = |path: &Path, flag: u8| {
+        program_at(
+            path,
+            &format!("@if {flag}==1 echo ran>executed.txt\r\n@echo 2.1.335 (Claude Code)\r\n"),
+            &format!("if [ {flag} = 1 ]; then echo ran > executed.txt; fi\necho '2.1.335 (Claude Code)'\n"),
+        );
+    };
+    let mut app = own_window(
+        &dir,
+        "2.1.335",
+        Arc::new(move |version, path, _| {
+            write(path, 0);
+            own::record_for_test(path, version)
+        }),
+    );
+    until_released(&mut app);
+    let old = current(&target);
+    let marker = old.with_file_name("executed.txt");
+    assert!(!marker.exists());
+    own::follow(Some(target.clone()), true);
+    assert_eq!(own::program_for_worker(Path::new("claude")).unwrap().unwrap(), old);
+    let before = std::fs::metadata(&old).unwrap();
+    write(&old, 1);
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    assert_eq!(std::fs::metadata(&old).unwrap().len(), before.len());
+    assert!(own::guard_spawn(&old).is_err(), "the previous verification no longer authorizes the path");
+    let error = own::program_for_worker(Path::new("claude")).unwrap().unwrap_err().to_string();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert!(!marker.exists(), "the replacement was not run even though it prints the expected version");
+    own::follow(None, false);
+
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    assert_ne!(current(&target), old, "a hash mismatch repairs even the same release version");
+    assert_eq!(app.cc_update.installed, Some(v("2.1.335")));
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -1560,7 +1677,7 @@ fn a_missing_or_broken_own_copy_refuses_launches_with_a_reinstall_hint() {
         let err = launch().unwrap_err();
         (err.kind() != std::io::ErrorKind::WouldBlock).then(|| err.to_string())
     });
-    assert!(error.contains("reported 2.1.334, expected 2.1.335") && error.contains(own::REINSTALL), "{error}");
+    assert!(error.contains("SHA-256") && error.contains(own::REINSTALL), "{error}");
     own::follow(Some(target), false);
     assert!(own::is_own(&program), "an already selected private path still disables self-updates");
     assert!(own::program_for(Path::new("claude")).is_none());

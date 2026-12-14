@@ -75,7 +75,7 @@ impl Stamp {
 
     /// Reads the handle stamp for `file`: its filesystem identity, size and precise modification
     /// time.
-    pub(crate) fn of_file(file: &File) -> Option<Self> {
+    pub fn of_file(file: &File) -> Option<Self> {
         Self::read(file)
     }
 }

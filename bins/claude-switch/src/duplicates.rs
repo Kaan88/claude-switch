@@ -16,7 +16,7 @@ use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
 
 use crate::dialogs::{CANCEL, Dialog, Draw, OK};
 use crate::source::Source;
-use crate::state::{AppState, Target};
+use crate::state::{AppState, PollJob, Target, poll_job};
 
 pub const COMMAND: u32 = 251;
 pub const LABEL: &str = "Clean up duplicates…";
@@ -252,6 +252,10 @@ impl AppState {
             Some(block)
         } else if !kind.hideable() {
             Some("Report only \u{2014} summary only")
+        } else if !self.source.is_demo()
+            && let Some(reason) = hidden::hide_unavailable()
+        {
+            Some(reason)
         } else if paths.is_none() {
             Some("Could not verify both transcript paths. Scan again.")
         } else {
@@ -469,38 +473,39 @@ impl AppState {
     /// Collects completed duplicate scan and hide background jobs. True when state changed.
     pub fn take_duplicates_jobs(&mut self, now: Instant) -> bool {
         let mut changed = false;
-        if let Some((generation, job)) = &self.duplicates.scan {
-            if let Some((found, hidden)) = job.take() {
-                let generation = *generation;
-                self.duplicates.scan = None;
+        if let Some((generation, job)) = &self.duplicates.scan
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
+        {
+            let generation = *generation;
+            self.duplicates.scan = None;
+            if let PollJob::Done((found, hidden)) = outcome {
                 self.apply_hidden_duplicates(hidden);
                 self.duplicates_found(generation, found);
-                changed = true;
-            } else if !job.running() {
-                let generation = *generation;
-                self.duplicates.scan = None;
+            } else {
                 self.duplicates_found(generation, Vec::new());
-                changed = true;
             }
+            changed = true;
         }
-        if let Some(job) = &self.duplicates.deleting {
-            if let Some(report) = job.take() {
-                self.duplicates.deleting = None;
+        if let Some(job) = &self.duplicates.deleting
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
+        {
+            self.duplicates.deleting = None;
+            if let PollJob::Done(report) = outcome {
                 self.finish_delete_duplicates(now, report);
-                changed = true;
-            } else if !job.running() {
-                self.duplicates.deleting = None;
+            } else {
                 self.error("Duplicates not hidden", "The duplicate hide worker stopped unexpectedly.".into());
-                changed = true;
             }
+            changed = true;
         }
         if let Some((action, job)) = &self.duplicates.editing_hidden
-            && !job.running()
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
         {
             let action = *action;
-            let result = job.take();
             self.duplicates.editing_hidden = None;
-            if let Some((result, entries)) = result {
+            if let PollJob::Done((result, entries)) = outcome {
                 self.apply_hidden_duplicates(entries);
                 if action == HiddenAction::Restore {
                     self.refresh(now);

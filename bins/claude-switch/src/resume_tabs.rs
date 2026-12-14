@@ -214,15 +214,15 @@ impl RestoreApproval {
     }
 }
 
-pub(crate) enum RestorePause {
-    Version(crate::cc_update::own::VerificationPending),
+enum RestorePause {
+    Version(Box<Entry>, crate::cc_update::own::VerificationPending),
     Records(Job<()>),
 }
 
 impl RestorePause {
-    pub(crate) fn ready(&self) -> bool {
+    fn ready(&self) -> bool {
         match self {
-            Self::Version(probe) => probe.finished(),
+            Self::Version(_, probe) => probe.finished(),
             Self::Records(job) => job.take().is_some() || !job.running(),
         }
     }
@@ -313,16 +313,18 @@ pub struct Restore {
     waiting: Option<Entry>,
     pause: Option<RestorePause>,
     profile_wait: bool,
+    /// A terminal restore batch skips private executables whose verification timed out.
+    pub(crate) timed_out_programs: HashSet<PathBuf>,
     /// The exact login and owner offered in the outstanding restore question.
     offered_approval: Option<ResumeApproval>,
     /// The binding selected for each saved session/account while its opening can pause.
     approved: HashMap<RestoreTarget, RestoreApproval>,
     /// A running-record check already got its off-thread settling pass for this target.
     settled: HashSet<RestoreTarget>,
-    /// Rows that could not be reopened and held a draft (`keep_draft`): saved beside the open
-    /// tabs until they reopen or the offer is dismissed.
+    /// Rows that could not be reopened, or whose drafts could not be put back. Saved beside the
+    /// open tabs until they reopen or the offer is dismissed.
     kept: Vec<Entry>,
-    /// Expired or previously failed drafts. Only an explicit recovery request opens them.
+    /// Expired drafts and failed saved tabs. Only an explicit recovery request opens them.
     deferred: VecDeque<Entry>,
     /// Exact orphan rows already handled while the main snapshot was unreadable.
     answered_unread: HashSet<String>,
@@ -332,8 +334,6 @@ pub struct Restore {
     started: bool,
     verified_owners: HashSet<(u64, String)>,
     external_owners: ownership::PendingOwners,
-    /// Folders whose OpenCode tab this restore already reopened with `--continue`.
-    opencode_continued: HashSet<String>,
     /// The last process list the running poll read off the window's thread (`identify_tabs`).
     pub(crate) processes: Option<process::Snapshot>,
 }
@@ -818,6 +818,7 @@ impl AppState {
         in_tab: bool,
     ) -> Result<Started, Refusal> {
         let session = approval.as_ref().map(|approved| approved.session.as_str()).filter(|id| !id.is_empty());
+        let restoring = self.streams.restoring.is_some();
         if in_tab && let Some(opened) = self.try_open_stream_tab(launch, session, account, approval.as_ref()) {
             return Ok((opened.map(Some), Ok(())));
         }
@@ -836,7 +837,7 @@ impl AppState {
             .transpose()?
             .flatten();
         let started = if in_tab && !self.source.is_demo() {
-            self.open_terminal_tab(launch, session.filter(|_| !fork), account, approval.clone()).map(Some)
+            self.open_terminal_tab(launch, session.filter(|_| !fork), account, approval.clone(), restoring).map(Some)
         } else {
             self.source.run(launch).map(|()| None)
         };
@@ -1120,7 +1121,16 @@ impl AppState {
         }
         let file = path(&self.source);
         if self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update {
-            // Nothing is reopened: what such windows left is only removed.
+            // Only failed update-forced reopens are offered for manual recovery in this mode.
+            if let Some(text) = self.restore.baseline.as_deref() {
+                let retry = self
+                    .restore
+                    .without_paused(decode(text).into())
+                    .into_iter()
+                    .filter(|row| row.offered == offer::UPDATE_RETRY)
+                    .collect();
+                self.restore.deferred = autosave::union(retry, std::mem::take(&mut self.restore.deferred)).into();
+            }
             file.iter().flat_map(|file| side::orphans(file)).for_each(|(_, left)| left.remove());
             return;
         }
@@ -1173,8 +1183,9 @@ impl AppState {
                 autosave::union(std::mem::take(&mut self.restore.pending).into(), decode(&text)).into();
             self.autosave.adopt(left);
         }
-        self.restore.pending =
-            offer::partition(std::mem::take(&mut self.restore.pending).into(), &mut self.restore.deferred).into();
+        let pending = std::mem::take(&mut self.restore.pending);
+        let pending = self.restore.without_paused(pending.into());
+        self.restore.pending = offer::partition(pending, &mut self.restore.deferred).into();
     }
 
     /// Whether the running poll should read the process list for [`Self::identify_tabs`]: a
@@ -1242,7 +1253,7 @@ impl AppState {
         }
         let Some(file) = path(&self.source) else { return Ok(()) };
         if self.win_file.restore_tabs == RestoreTabs::Never && !restarting && !self.restore.after_update {
-            return self.commit_tab_rows(&file, Vec::new());
+            return self.commit_tab_rows(&file, self.update_retry_rows());
         }
         if self.tabs.list.iter().any(|tab| tab.cwd.is_some())
             && let Source::Real(roots) = &self.source
@@ -1324,17 +1335,25 @@ impl AppState {
     }
 
     pub fn dismiss_tab_restore(&mut self) {
+        self.dismiss_saved_tabs(false);
+    }
+
+    /// Changing the reopen setting to Never clears the whole previous offer.
+    pub(crate) fn clear_tab_restore(&mut self) {
+        self.dismiss_saved_tabs(true);
+    }
+
+    fn dismiss_saved_tabs(&mut self, all: bool) {
         self.autosave_drain();
-        let reset_all = self.win_file.restore_tabs == RestoreTabs::Never
-            || self.restore.pending.is_empty() && self.restore.deferred.is_empty();
+        let reset_all = all || self.restore.pending.is_empty() && self.restore.retry_count() == 0;
         if self.autosave.unread {
-            self.restore.answered_unread.extend(self.restore.pending.iter().map(Entry::answer_key));
+            let paused = self.restore.paused_row().map(Entry::answer_key);
+            self.restore.answered_unread.extend(self.restore.pending.iter().map(Entry::answer_key).chain(paused));
         }
-        if self.win_file.restore_tabs == RestoreTabs::Never {
+        if all {
             self.restore.deferred.clear();
         } else if self.restore.pending.is_empty() {
-            let n = self.restore.deferred.len().min(offer::OFFER_CAP);
-            self.restore.deferred.drain(..n);
+            self.restore.take_retry_rows();
         }
         self.restore.pending.clear();
         self.restore.waiting = None;
@@ -1355,7 +1374,7 @@ impl AppState {
             self.checkpoint_input(Instant::now());
         } else if let Some(file) = path(&self.source) {
             let own = if self.win_file.restore_tabs == RestoreTabs::Never {
-                Vec::new()
+                self.update_retry_rows()
             } else {
                 self.rows_to_save(rows(&self.tabs, true))
             };
@@ -1380,8 +1399,10 @@ impl AppState {
             // A crash inside a launch must not launch the same batch at every startup.
             // Commit a manual-only copy first; if that fails, leave the offer manual.
             if let Some(file) = path(&self.source) {
+                let offered =
+                    if self.win_file.restore_tabs == RestoreTabs::Never { offer::UPDATE_RETRY } else { offer::MANUAL };
                 for row in &mut self.restore.pending {
-                    row.offered = offer::MANUAL;
+                    row.offered = offered;
                 }
                 let snapshot = self.rows_to_save(rows(&self.tabs, true));
                 if let Err(e) = self.commit_tab_rows(&file, snapshot) {
@@ -1402,12 +1423,12 @@ impl AppState {
             return;
         }
         if !self.restore.started && self.scanned && self.restore.pending.is_empty() {
-            let count = self.restore.deferred.len().min(offer::OFFER_CAP);
-            self.restore.pending.extend(self.restore.deferred.drain(..count));
+            self.restore.pending = self.restore.take_retry_rows();
         }
         if !self.scanned || self.restore.started || self.restore.pending.is_empty() {
             return;
         }
+        self.restore.timed_out_programs.clear();
         self.restore.initial = self.tabs.active;
         self.restore.started = true;
         self.next_restore_tab(now);
@@ -1484,7 +1505,6 @@ impl AppState {
         self.restore.settled.clear();
         self.restore.active = None;
         self.restore.initial = None;
-        self.restore.opencode_continued.clear();
         if !failures.is_empty() {
             self.toast(format!("{TOAST_PREFIX}{}", failures.join("; ")), now);
         }
@@ -1504,18 +1524,27 @@ impl AppState {
     }
 
     fn pause_restore(&mut self, entry: Entry, pause: RestorePause) {
-        self.restore.pending.push_front(entry);
+        if matches!(pause, RestorePause::Records(_)) {
+            self.restore.pending.push_front(entry);
+        }
         self.restore.pause = Some(pause);
     }
 
     pub(crate) fn continue_paused_restore(&mut self, now: Instant) -> bool {
-        if self.restore.pause.is_none() || self.quit || !self.nothing_over() || self.picture_overlay() {
+        if self.quit || !self.nothing_over() || self.picture_overlay() {
             return false;
         }
         if !self.restore.pause.as_ref().is_some_and(RestorePause::ready) {
             return false;
         }
-        self.restore.pause = None;
+        if let Some(RestorePause::Version(entry, probe)) = self.restore.pause.take() {
+            if let Some(why) = probe.timeout() {
+                self.restore.timed_out_programs.insert(probe.program().to_owned());
+                self.restore_failed(&entry, why);
+            } else {
+                self.restore.pending.push_front(*entry);
+            }
+        }
         self.next_restore_tab(now);
         true
     }
@@ -1635,7 +1664,10 @@ impl AppState {
             }
             Ok((Err(e), _)) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
-                    return Some(RestorePause::Version(probe));
+                    return Some(RestorePause::Version(Box::new(item.clone()), probe));
+                }
+                if let Some(program) = crate::cc_update::own::timed_out_program(&e) {
+                    self.restore.timed_out_programs.insert(program.to_owned());
                 }
                 self.restore_failed(item, &e.to_string());
                 None
@@ -1645,7 +1677,7 @@ impl AppState {
                     && self.restore.settled.insert(item.target())
                     && let Some(pause) = self.settle_restore_records()
                 {
-                    return Some(pause);
+                    return Some(RestorePause::Records(pause));
                 }
                 self.restore_failed(item, &e.to_string());
                 None
@@ -1679,14 +1711,13 @@ impl AppState {
         None
     }
 
-    pub(crate) fn settle_restore_records(&self) -> Option<RestorePause> {
+    pub(crate) fn settle_restore_records(&self) -> Option<Job<()>> {
         let roots = self.source.roots()?.clone();
         let config = self.config.clone();
         Job::start(self.wake_fn(), move |_, _| {
             claude_switch_core::running::settle(&roots, &config);
         })
         .ok()
-        .map(RestorePause::Records)
     }
 
     /// What a reopened tab gets back beside its session: the draft in Chat's message box (only
@@ -1748,10 +1779,15 @@ impl AppState {
             Ok((Ok(id), _)) => id,
             Ok((Err(e), _)) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
-                    self.pause_restore(item, RestorePause::Version(probe));
+                    self.restore.pause = Some(RestorePause::Version(Box::new(item), probe));
                     return true;
                 }
-                self.restore_fresh_failed(&item, &e.to_string());
+                if let Some(program) = crate::cc_update::own::timed_out_program(&e) {
+                    self.restore.timed_out_programs.insert(program.to_owned());
+                    self.restore_failed(&item, &e.to_string());
+                } else {
+                    self.restore_fresh_failed(&item, &e.to_string());
+                }
                 None
             }
             Err(e) => {
@@ -1782,10 +1818,7 @@ impl AppState {
 
     fn restore_fresh_failed(&mut self, item: &Entry, reason: &str) {
         let folder = claude_switch_core::sessions::folder_name(&item.cwd);
-        let mut draft = item.clone();
-        // A later manual restore is a new attempt. Only automatic retries in this batch retain the approval.
-        draft.approval = None;
-        let kept = if self.keep_draft(&draft, reason) { "; its draft is kept" } else { "" };
+        let kept = if self.keep_draft(item, reason) { "; its draft is kept" } else { "" };
         self.restore.failures.push(format!("new session in {folder} with a draft ({reason}{kept})"));
     }
 
@@ -1810,11 +1843,10 @@ impl AppState {
     fn restore_opencode(&mut self, item: &Entry) {
         // `--continue` is the folder's last session: only one tab per folder may take it, or two
         // tabs would show the same session. The others start fresh.
-        let start = if self.restore.opencode_continued.insert(folder_key(&item.cwd)) {
-            crate::opencode_tab::Start::Continue
-        } else {
-            crate::opencode_tab::Start::Fresh
-        };
+        let folder = folder_key(&item.cwd);
+        let already_open =
+            self.tabs.list.iter().filter_map(|tab| tab.opencode.as_deref()).any(|cwd| folder_key(cwd) == folder);
+        let start = if already_open { crate::opencode_tab::Start::Fresh } else { crate::opencode_tab::Start::Continue };
         match self.open_opencode_tab(&item.cwd, start) {
             Ok(id) => {
                 if let Some(panes) = &item.panes {
@@ -1825,6 +1857,7 @@ impl AppState {
                 }
             }
             Err(e) => {
+                self.defer_failed_tab(item);
                 let label = crate::opencode_tab::label(&item.cwd);
                 self.restore.failures.push(format!("{label} ({e})"));
             }
@@ -1853,9 +1886,15 @@ impl AppState {
             }
         }
         let mut row = item.clone();
-        if self.win_file.restore_tabs == RestoreTabs::Always {
-            row.offered = offer::OFFERS_MAX;
+        // A later manual restore starts a new attempt. Automatic retries retain their original binding.
+        if row.fresh() {
+            row.approval = None;
         }
+        row.offered = match self.win_file.restore_tabs {
+            RestoreTabs::Never => offer::UPDATE_RETRY,
+            RestoreTabs::Always => offer::OFFERS_MAX,
+            RestoreTabs::Ask => row.offered,
+        };
         // No session to resume, or none that this row may take: a new conversation in its folder
         // with the draft, which no open tab can shadow.
         if [GONE, ALREADY_OPEN, NO_PANE].contains(&reason) {
@@ -1866,8 +1905,14 @@ impl AppState {
     }
 
     fn restore_failed(&mut self, item: &Entry, reason: &str) {
-        let reason =
-            if self.keep_draft(item, reason) { format!("{reason}; its draft is kept") } else { reason.to_owned() };
+        let reason = if self.keep_draft(item, reason) {
+            format!("{reason}; its draft is kept")
+        } else {
+            if reason != ALREADY_OPEN {
+                self.defer_failed_tab(item);
+            }
+            reason.to_owned()
+        };
         let name = self
             .by_id
             .get(&item.id)
@@ -1882,6 +1927,12 @@ impl AppState {
             |name| format!("{name} ({reason})"),
         );
         self.restore.failures.push(text);
+    }
+
+    fn defer_failed_tab(&mut self, item: &Entry) {
+        let offered =
+            if self.win_file.restore_tabs == RestoreTabs::Never { offer::UPDATE_RETRY } else { offer::MANUAL };
+        self.restore.kept.push(Entry { offered, ..item.clone() });
     }
 }
 
@@ -2224,8 +2275,27 @@ mod tests {
             .map(|t| (t.opencode.clone().unwrap(), t.term.screen.row_text(0).contains("--continue")))
             .collect();
         assert_eq!(starts, [(a.clone(), true), (a, false), (b, true)]);
-        // A later restore (another window run) starts its own count.
-        assert!(app.restore.opencode_continued.is_empty());
+    }
+
+    #[test]
+    fn retrying_an_opencode_tab_starts_fresh_if_the_first_tab_reopened() {
+        let dir = crate::testing::Scratch::new("cs-opencode-retry");
+        let folder = dir.join("missing");
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.scanned = true;
+        app.restore.pending.push_back(Entry::opencode(folder.clone(), false));
+        app.begin_tab_restore(Instant::now());
+        assert!(app.tabs.list[0].term.screen.row_text(0).contains("--continue"));
+
+        // The second attempt fails before spawning because the folder is unavailable.
+        app.source = Source::Real(claude_switch_core::Roots { home: dir.to_path_buf(), appdata: dir.to_path_buf() });
+        app.restore.pending.push_back(Entry::opencode(folder, true));
+        app.begin_tab_restore(Instant::now());
+        assert_eq!(app.restore.retry_count(), 1);
+        app.source = Source::Demo;
+        app.begin_tab_restore(Instant::now());
+        assert_eq!(app.tabs.list.len(), 2);
+        assert!(app.tabs.list[1].term.screen.row_text(0).contains("new session"));
     }
 
     #[test]
