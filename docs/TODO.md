@@ -72,12 +72,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   Pinned sessions and ones whose successor never started stay. Measured on the owner's transcripts (2026-12-14,
   88 handovers in four accounts): 40 successors read the old transcript (224 tool calls), all within 219 minutes of
   the handover (median 37), none after a pause of 4 hours or more, so a resumed session looking back did not occur.
-- **Chat may not read the idle prompt when Claude Code is billed through an API key or another provider**
-  (2026-12-14). In the DeepSeek trial run of `cli-compat` (issue #59, run 49182674037) the most common difference
-  was Chat reading the idle prompt as `unknown`; the footer there shows the model and "API Usage Billing" instead
-  of a plan. Confirm first with a real Anthropic API key (no subscription) in a terminal-backed Chat tab, using the
-  recordings in that run's artifact; if it reproduces, teach the prompt reader that footer and add those screens to
-  the recorder's fixtures. Not checked on Bedrock, Vertex or a proxy.
 - **Windows session-naming test can miss its startup file.** The 10 s cancellation fallback can fire before PowerShell writes `started.txt`. Wait for the file instead of reading it once after cancellation (`crates/core/src/naming.rs:428-434`).
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
@@ -223,8 +217,8 @@ Memory, CPU, sessions, first checks:
 - A Claude Code version chip (owner, 2026-12-13: deferred): in the status bar, "Claude Code 2.1.340 ✓" when up to date and checked, "2.1.340 · 2.1.346 waiting ⚠" when a newer version failed the daily check (tooltip names what Chat cannot read and the issue; a click opens it), "2.1.346 (not checked) ⚠" when installed outside Switch; small and grey when all is well.
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
 - Settings as in-window pages, then the toolkit's theme cards: deferred past this release (every page inline first, then `settings::Form::inline` with `show_as_theme_cards`).
-- The `fixed | agent` automatic handover setting: kept until a live run of the agent trigger (then removed after a week of clean logs).
-- Memory idea 3, restart a long-lived idle tab by size: parked for later.
+- The `fixed | agent` automatic handover setting: kept (owner, 2026-12-14), with "Chosen by the agent" as the default.
+- Memory idea 3, restart a long-lived idle tab by size (RAM, not tokens): parked for later (owner, 2026-12-14: still parked).
 - 32. Font choices (interface, conversation, terminal and code fonts with sizes): deferred past this release; needs toolkit work first (rows CS16 and CS17 of markdown-shared-rs's roadmap).
 - 62. Dark outline on dim glyphs in a translucent terminal: stays parked (app side done); needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
 
