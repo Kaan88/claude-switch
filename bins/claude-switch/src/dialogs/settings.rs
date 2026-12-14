@@ -135,6 +135,7 @@ fn sleep_label(minutes: u16) -> String {
     }
 }
 const SET_ROLLOVER_TRIGGER: u32 = 133;
+const SET_CLEANUP_HANDED_OVER: u32 = 134;
 /// Settings › Sessions, Housekeeping: the build folders, and the page itself.
 const SET_BUILD_FOLDERS: u32 = 260;
 const OPEN_HOUSEKEEPING: u32 = 261;
@@ -585,6 +586,12 @@ fn handovers(st: &AppState) -> Vec<Row> {
             st.config.compact.trigger.index(),
         )
         .help("Agent: at 90%; 1M-context models only."),
+        Row::toggle(
+            SET_CLEANUP_HANDED_OVER,
+            "Remove a handed-over session once its successor is done",
+            st.config.compact.cleanup_handed_over,
+        )
+        .help("To Recycle Bin when ended or handed over again. Pinned stay."),
         Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
     ]);
     rows
@@ -706,6 +713,13 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id: SET_ROLLOVER_TRIGGER, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&(mode, _, _)) = claude_switch_core::rollover::Mode::OPTIONS.get(i) {
                 update_handover_prefs(st, |prefs| prefs.trigger = mode);
+            }
+        }
+        Outcome::Changed { id: SET_CLEANUP_HANDED_OVER, value: Value::Bool(on) } if !st.config_damaged => {
+            update_handover_prefs(st, |prefs| prefs.cleanup_handed_over = on);
+            if on {
+                st.handed_over_cleanup.clear_skipped();
+                st.start_handed_over_cleanup();
             }
         }
         Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(i) } if !st.config_damaged => {
@@ -1185,6 +1199,7 @@ mod tests {
                 SET_AUTO_PERCENT,
                 CLAUDE_POINT,
                 SET_ROLLOVER_TRIGGER,
+                SET_CLEANUP_HANDED_OVER,
                 FORGET_HANDOVER_CONSENTS,
             ],
             &[

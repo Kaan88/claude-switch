@@ -39,6 +39,7 @@ mod duplicates;
 mod fieldmouse;
 mod file_cache;
 mod folder_defaults;
+mod handed_over_cleanup;
 mod handover_in_place;
 mod handover_jobs;
 mod handover_pipe;

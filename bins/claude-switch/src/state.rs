@@ -255,6 +255,8 @@ pub struct AppState {
     pub copy_deletes: Vec<crate::delete::AfterCopy>,
     /// Background scan and delete workers for "Clean up duplicates…" (`duplicates`).
     pub duplicates: crate::duplicates::State,
+    /// Periodic background cleanup of handed-over sessions once their successor is done.
+    pub handed_over_cleanup: crate::handed_over_cleanup::State,
     pub naming_job: Option<Job<crate::session_panel::NameResults>>,
     pub meaning: crate::meaning::Meaning,
     pub sections: Sections,
@@ -450,6 +452,7 @@ impl AppState {
             recycle: crate::delete::default_bin(),
             copy_deletes: Vec::new(),
             duplicates: Default::default(),
+            handed_over_cleanup: Default::default(),
             naming_job: None,
             meaning: Default::default(),
             sections: Sections::new(400.0, ROW_H),
@@ -670,6 +673,7 @@ impl AppState {
         changed |= self.take_conversation_search();
         changed |= self.take_related();
         changed |= self.take_folder_check();
+        changed |= self.take_handed_over_cleanup(Instant::now());
         let selected = self.selected_session().map(|s| s.file.clone());
         self.take_naming_job() | self.take_meaning_job() | self.session_size.take(selected.as_deref()) | changed
     }
@@ -721,6 +725,7 @@ impl AppState {
         // A scan that could not read a folder proves no session gone: the offer keeps its rows.
         if !partial {
             self.prune_tab_offer();
+            self.start_handed_over_cleanup();
         }
         self.rebuild_accounts();
         if search_changed {

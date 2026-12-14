@@ -4191,8 +4191,30 @@ message taken and the tab following the new session; there it also refuses unles
 session other than the original. Every case uses the same checks, Recycle Bin path and mark
 cleanup as Delete session…; when a check fails then, the original is kept with a notice naming
 the reason (a handover opened in a new tab from the session's own tab therefore keeps it until that
-tab is closed and it is deleted by hand). `/switch-compact`, `compact --open` and automatic handover
-have no such option.
+tab is closed and it is deleted by hand). Automatic handover keeps the original at handover time so
+the new session can read the old transcript for details.
+
+**Removing a handed-over session once its successor is done.** With **Settings → Handovers → Remove
+a handed-over session once its successor is done** (`compact.cleanupHandedOver`, on by default),
+Switch's periodic scan and running poll run a background cleanup off the window thread
+(`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). For each
+session marked `handedOverTo`, once its successor has a started transcript (no pending launch pin,
+and at least one dated conversation turn) and either:
+
+- the successor is no longer running or open in any tab (including a sleeping tab), or
+- the successor has itself handed over to a started session (allowing older sessions in a handover
+  chain `A → B → C` to go while the newest predecessor stays for the active tip),
+
+the old session is moved to the Recycle Bin (or platform trash on Linux/macOS) through
+`delete::delete_unattended`, with the same checks as Delete session: unchanged original (no
+conversation turn timestamped after the successor's first turn, ignoring bookkeeping records, and
+unchanged under the delete lock), not pinned, not running or open in a tab, not ambiguous across
+accounts, and inside a configured account's `projects/` root. Its marks are cleaned through
+`Marks::forget_recycled` (preserving bare `parentSessionId` links for lineage) and its kept summary
+is removed from `meaning.json`. A failed or permanent check keeps the file, logs the reason, and
+skips that session until its state changes so it never retries in a tight loop. When one or more
+sessions are removed in a pass, Switch shows one short notice (e.g. "Removed 2 handed-over
+sessions; they are in the Recycle Bin").
 
 **A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
 dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other

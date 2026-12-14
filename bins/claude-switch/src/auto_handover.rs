@@ -2996,13 +2996,11 @@ impl AppState {
         let request =
             crate::compact_open::prepare_in_window(self, session, (from.to_owned(), &name), account, text, &saved)?
                 .with_agent(agent.as_deref())?;
-        let id = request.id.clone();
+        let _ = sampled;
         self.open_handover_tab_at(request, percent)?;
-        // As the dialog's default: the original goes to the Recycle Bin once the new session's
-        // transcript is there and linked, if it holds nothing past what the summary covered.
-        if let Some(job) = self.compact.launched.get_mut(&id) {
-            job.delete = Some((from.to_owned(), sampled));
-        }
+        // Automatic handovers keep the original at handover time so the successor can read its
+        // transcript; periodic cleanup recycles it once the successor ends or hands over again
+        // (owner, 2026-12-14).
         Ok(false)
     }
 }

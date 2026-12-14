@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub model: String,
     pub consents: BTreeSet<String>,
@@ -26,8 +26,28 @@ pub struct Preferences {
     /// Where a handover continues: false (the default) is in place, in the tab that runs the
     /// session (`/clear`, then the handover as the first message); true opens a new tab.
     pub new_tab: bool,
+    /// Remove a handed-over session (to the Recycle Bin) once its successor is done (ended or
+    /// itself handed over). On by default (owner, 2026-12-14).
+    pub cleanup_handed_over: bool,
     /// Focus texts replacing the built-in ones, by [`FocusKind::index`]; `None` is built-in.
     pub focus: [Option<String>; 3],
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            consents: BTreeSet::new(),
+            default_agent: None,
+            auto: AutoHandover::default(),
+            auto_point: HardPoint::default(),
+            scale_told: false,
+            trigger: crate::rollover::Mode::default(),
+            new_tab: false,
+            cleanup_handed_over: true,
+            focus: [None, None, None],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +153,7 @@ impl Preferences {
             scale_told: value["auto"]["scaleTold"] == true,
             trigger: value["auto"]["trigger"].as_str().map_or_else(Default::default, crate::rollover::Mode::parse),
             new_tab: value["continueIn"].as_str() == Some("newTab"),
+            cleanup_handed_over: value["cleanupHandedOver"].as_bool().unwrap_or(true),
             focus: FocusKind::ALL.map(|kind| {
                 value["focus"][kind.key()].as_str().and_then(super::clean_focus).filter(|t| t != kind.built_in())
             }),
@@ -148,6 +169,7 @@ impl Preferences {
                 "tokens": match self.auto_point { HardPoint::Tokens(t) => Some(t), _ => None },
                 "trigger": self.trigger.key(), "scaleTold": self.scale_told},
             "continueIn": if self.new_tab { "newTab" } else { "thisTab" },
+            "cleanupHandedOver": self.cleanup_handed_over,
             "focus": FocusKind::ALL
                 .iter()
                 .filter_map(|kind| Some((kind.key().to_owned(), Value::from(self.focus[kind.index()].clone()?))))
