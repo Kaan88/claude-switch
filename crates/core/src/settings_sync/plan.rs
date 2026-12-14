@@ -19,8 +19,9 @@ struct Record {
 
 impl Record {
     fn load(path: &Path) -> Result<Option<Self>, Refusal> {
+        crate::util::check_parent(path, false)?;
         crate::util::regular_target(path)?;
-        let bytes = match std::fs::read(path) {
+        let (bytes, _) = match crate::util::read_regular_bounded(path, SETTINGS_FILE_LIMIT) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io_refusal("read", path, &e)),
@@ -34,13 +35,23 @@ impl Record {
         if record.behind.values().any(|v| !v.is_null() && !v.is_object()) {
             return Err(invalid());
         }
+        if record.settings.as_ref().is_some_and(looks_like_credentials)
+            || record.behind.values().any(looks_like_credentials)
+        {
+            return Err(invalid());
+        }
         Ok(Some(record))
     }
 
     fn save(&self, path: &Path) -> Result<(), Refusal> {
+        if self.settings.as_ref().is_some_and(looks_like_credentials)
+            || self.behind.values().any(looks_like_credentials)
+        {
+            return Err(Refusal::Invalid("Refusing to record credential-shaped settings.".into()));
+        }
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|_| Refusal::Invalid("Could not encode sync record.".into()))?;
-        write_atomic(path, &bytes)?;
+        crate::util::write_private(path, &bytes)?;
         crate::util::settle(path);
         Ok(())
     }
@@ -55,12 +66,35 @@ struct FileCopy<'a> {
 }
 
 impl<'a> FileCopy<'a> {
-    fn read(account: &'a Account, path: PathBuf, prefs: bool) -> Result<Self, ()> {
+    fn read(
+        account: &'a Account,
+        path: PathBuf,
+        prefs: bool,
+        credential_ids: &[crate::util::FileId],
+    ) -> Result<Self, ()> {
+        let limit = if prefs { PREFS_FILE_LIMIT } else { SETTINGS_FILE_LIMIT };
         for attempt in 0..2 {
-            let bytes = match std::fs::read(&path) {
-                Ok(b) => Some(b),
+            if crate::util::check_parent(&path, false).is_err() {
+                return Err(());
+            }
+            let opened = match crate::util::open_regular_file(&path) {
+                Ok(file) => Some(file),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return Err(()),
+            };
+            let (bytes, time) = match opened {
+                Some(file) => {
+                    if let Some(id) = crate::util::file_id(&file)
+                        && (credential_ids.contains(&id)
+                            || path.parent().and_then(|dir| crate::util::path_file_id(&dir.join(".credentials.json")))
+                                == Some(id))
+                    {
+                        return Err(());
+                    }
+                    let (bytes, meta) = crate::util::read_file_bounded(&file, limit).map_err(|_| ())?;
+                    (Some(bytes), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+                }
+                None => (None, SystemTime::UNIX_EPOCH),
             };
             let body = bytes.as_deref().unwrap_or_default();
             let body = body.strip_prefix(BOM).unwrap_or(body);
@@ -68,7 +102,12 @@ impl<'a> FileCopy<'a> {
                 None
             } else {
                 match serde_json::from_slice::<Value>(body) {
-                    Ok(v @ Value::Object(_)) => Some(v),
+                    Ok(v @ Value::Object(_)) => {
+                        if !prefs && looks_like_credentials(&v) {
+                            return Err(());
+                        }
+                        Some(v)
+                    }
                     Err(_) if !prefs && attempt == 0 => {
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         continue;
@@ -76,7 +115,7 @@ impl<'a> FileCopy<'a> {
                     _ => return Err(()),
                 }
             };
-            return Ok(Self { account, time: written(&path), path, bytes, object });
+            return Ok(Self { account, time, path, bytes, object });
         }
         Err(())
     }
@@ -128,7 +167,17 @@ impl PrefFile<'_> {
         if f.bytes.is_none() {
             return crate::share::seed_mcp(&f.path, self.changes.get(MCP).ok_or_else(changed)?);
         }
-        let bytes = std::fs::read(&f.path).map_err(|e| io_refusal("read", &f.path, &e))?;
+        let file = crate::util::open_regular_file(&f.path).map_err(|e| io_refusal("read", &f.path, &e))?;
+        let cred_ids = credential_store_ids(roots, config);
+        if let Some(id) = crate::util::file_id(&file)
+            && (cred_ids.contains(&id)
+                || f.path.parent().and_then(|dir| crate::util::path_file_id(&dir.join(".credentials.json")))
+                    == Some(id))
+        {
+            return Err(Refusal::Invalid("Refusing to read a credential store as preferences.".into()));
+        }
+        let (bytes, _) =
+            crate::util::read_file_bounded(&file, PREFS_FILE_LIMIT).map_err(|e| io_refusal("read", &f.path, &e))?;
         let mut now = parse_object(&bytes).ok_or_else(changed)?;
         for (key, value) in &self.changes {
             if now.get(key) != f.pref(key) {
@@ -210,9 +259,10 @@ pub(super) fn run(
     let mut conflicts = BTreeMap::new();
     let last = old.settings.as_ref();
     let empty = |v: &Value| v.as_object().is_some_and(Map::is_empty);
+    let credential_ids = credential_store_ids(roots, config);
     for a in &members {
         let slug = &a.slug;
-        match FileCopy::read(a, a.cli_dir.join("settings.json"), false) {
+        match FileCopy::read(a, a.cli_dir.join("settings.json"), false, &credential_ids) {
             Ok(mut f) => {
                 // A JSON object cleared by the settings page is an explicit reset. An empty
                 // object found by a later ordinary scan is not a vote to erase other files.
@@ -252,7 +302,7 @@ pub(super) fn run(
                 }
             }
         }
-        let file = FileCopy::read(a, crate::accounts::claude_json(roots, a), true);
+        let file = FileCopy::read(a, crate::accounts::claude_json(roots, a), true, &credential_ids);
         let missing = file.as_ref().is_ok_and(|f| f.object.is_none());
         if file.is_err() {
             report.unreadable_prefs.push(slug.clone());
@@ -370,7 +420,7 @@ pub(super) fn run(
         next.save(&path)?;
     }
     if !started {
-        crate::util::publish_new(&marker, b"Settings sync has a saved record.\n")?;
+        crate::util::publish_new_private(&marker, b"Settings sync has a saved record.\n")?;
         crate::util::settle(&marker);
     }
     apply_settings(roots, jobs, source, &mut next, report);
@@ -383,6 +433,16 @@ pub(super) fn run(
 
 fn apply_settings(roots: &Roots, jobs: Vec<FileCopy<'_>>, source: &str, next: &mut Record, report: &mut Report) {
     if let Some(value) = &next.settings {
+        if looks_like_credentials(value) {
+            for f in jobs {
+                report.failed.push(Failed {
+                    slug: f.account.slug.clone(),
+                    part: Part::Settings,
+                    why: "Refusing to distribute credential-shaped settings.".into(),
+                });
+            }
+            return;
+        }
         let mut to = Vec::new();
         for f in jobs {
             let slug = &f.account.slug;
@@ -450,7 +510,7 @@ mod tests {
         let path = crate::accounts::claude_json(&roots, account);
         put(&path, r#"{"verbose":false,"numStartups":1}"#);
         let planned = PrefFile {
-            file: FileCopy::read(account, path.clone(), true).unwrap(),
+            file: FileCopy::read(account, path.clone(), true, &[]).unwrap(),
             changes: Map::from_iter([("verbose".into(), json!(true))]),
         };
         put(&path, "\u{feff}{\"verbose\":false,\"oauthAccount\":{\"local\":2},\"numStartups\":7}");
@@ -476,5 +536,82 @@ mod tests {
         sync(&roots, &config, &config.settings_share).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(check_master(&roots, &config, None).is_err());
+    }
+
+    #[test]
+    fn credential_shaped_settings_are_not_recorded_backed_up_or_distributed() {
+        let temp = TempDir::new("cred-shape-sync");
+        let roots = temp.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let master_settings = config.accounts[0].cli_dir.join("settings.json");
+        let work_settings = config.accounts[1].cli_dir.join("settings.json");
+        put(&master_settings, r#"{"claudeAiOauth":{"accessToken":"tok-a","refreshToken":"tok-r"}}"#);
+        put(&work_settings, r#"{"theme":"dark"}"#);
+
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert!(report.unreadable.contains(&"main".to_owned()));
+        assert_eq!(read_json(&work_settings), Some(json!({"theme": "dark"})));
+        let record = read_json(&state_file(&roots)).unwrap();
+        assert_eq!(record["settings"], json!({"theme": "dark"}));
+        assert!(!looks_like_credentials(&record));
+    }
+
+    #[test]
+    fn settings_hard_linked_to_credentials_file_is_rejected() {
+        let temp = TempDir::new("cred-hardlink-sync");
+        let roots = temp.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let cred = config.accounts[0].cli_dir.join(".credentials.json");
+        let master_settings = config.accounts[0].cli_dir.join("settings.json");
+        let work_settings = config.accounts[1].cli_dir.join("settings.json");
+        // Even with non-credential JSON keys, matching the identity of .credentials.json must be rejected.
+        put(&cred, r#"{"opaque":"secret"}"#);
+        std::fs::hard_link(&cred, &master_settings).unwrap();
+        put(&work_settings, r#"{"theme":"light"}"#);
+
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert!(report.unreadable.contains(&"main".to_owned()));
+        assert_eq!(read_json(&work_settings), Some(json!({"theme": "light"})));
+    }
+
+    #[test]
+    fn settings_symlink_to_credentials_file_is_rejected() {
+        let temp = TempDir::new("cred-symlink-sync");
+        let roots = temp.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let cred = config.accounts[0].cli_dir.join(".credentials.json");
+        let master_settings = config.accounts[0].cli_dir.join("settings.json");
+        let work_settings = config.accounts[1].cli_dir.join("settings.json");
+        put(&cred, r#"{"opaque":"secret"}"#);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&cred, &master_settings);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&cred, &master_settings);
+        if let Err(e) = made {
+            eprintln!("skipped: no file symlink can be made here ({e})");
+            return;
+        }
+        put(&work_settings, r#"{"theme":"light"}"#);
+
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert!(report.unreadable.contains(&"main".to_owned()));
+        assert_eq!(read_json(&work_settings), Some(json!({"theme": "light"})));
+    }
+
+    #[test]
+    fn oversized_settings_file_is_rejected_as_unreadable() {
+        let temp = TempDir::new("oversized-settings-sync");
+        let roots = temp.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let master_settings = config.accounts[0].cli_dir.join("settings.json");
+        std::fs::create_dir_all(master_settings.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&master_settings).unwrap();
+        std::io::Write::write_all(&mut file, b"{\"a\":\"").unwrap();
+        std::io::copy(&mut std::io::Read::take(std::io::repeat(b'x'), SETTINGS_FILE_LIMIT as u64), &mut file).unwrap();
+        std::io::Write::write_all(&mut file, b"\"}").unwrap();
+        drop(file);
+
+        let report = sync(&roots, &config, &config.settings_share).unwrap();
+        assert!(report.unreadable.contains(&"main".to_owned()));
     }
 }

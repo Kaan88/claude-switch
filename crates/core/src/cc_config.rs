@@ -699,7 +699,7 @@ pub fn scrub_old_backups(roots: &Roots) -> usize {
         if bytes.starts_with(settings_sync::BOM) {
             out.splice(0..0, settings_sync::BOM.iter().copied());
         }
-        if crate::util::write_atomic(&path, &out).is_ok() {
+        if crate::util::write_private(&path, &out).is_ok() {
             done += 1;
         }
     }
@@ -708,21 +708,37 @@ pub fn scrub_old_backups(roots: &Roots) -> usize {
 
 /// Writes `bytes` beside `path`, then replaces `path` only if it still holds `before` (absent for
 /// `None`): the compare is the last thing before the rename. `Err(None)` when it changed.
+/// On Unix, sensitive temp and newly created files are `0600`, preserving any more restrictive
+/// existing mode.
 pub(crate) fn replace_if_same(path: &Path, before: Option<&[u8]>, bytes: &[u8]) -> Result<(), Option<Refusal>> {
     use std::io::Write as _;
     if before.is_none() {
-        return crate::util::publish_new(path, bytes).map_err(Some);
+        return crate::util::publish_new_private(path, bytes).map_err(Some);
     }
     crate::util::ensure_parent(path).map_err(Some)?;
     regular_target(path).map_err(Some)?;
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(path).ok().map_or(0o600, |m| m.permissions().mode() & 0o600)
+    };
     let tmp = temp_beside(path);
-    let mut file = std::fs::File::create_new(&tmp).map_err(|e| Some(io_refusal("create", &tmp, &e)))?;
+    let mut file = crate::util::create_new(&tmp, true).map_err(|e| Some(io_refusal("create", &tmp, &e)))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(target_mode)) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Some(io_refusal("set permissions on", &tmp, &e)));
+        }
+    }
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     let result = match written {
         Err(e) => Err(Some(io_refusal("write", &tmp, &e))),
-        Ok(()) => match std::fs::read(path) {
-            Ok(now) if Some(now.as_slice()) == before => {
+        Ok(()) => match crate::util::read_regular_bounded(path, 4 * crate::util::APP_FILE_LIMIT) {
+            Ok((now, _)) if Some(now.as_slice()) == before => {
                 std::fs::rename(&tmp, path).map_err(|e| Some(io_refusal("replace", path, &e)))
             }
             Ok(_) => Err(None),
@@ -1022,5 +1038,26 @@ mod tests {
         std::fs::create_dir(&lock).unwrap();
         drop(owner);
         assert!(lock.is_dir(), "the other taker's lock stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_if_same_creates_private_files_and_does_not_loosen_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = TempDir::new("ccc-unix-mode");
+        let fresh = t.0.join("fresh.json");
+        replace_if_same(&fresh, None, b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let existing = t.0.join("existing.json");
+        put_file(&existing, "{\"a\":1}");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o600)).unwrap();
+        replace_if_same(&existing, Some(b"{\"a\":1}"), b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Even an existing 0644 file is tightened to 0600 on replacement.
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        replace_if_same(&existing, Some(b"{\"a\":2}"), b"{\"a\":3}").unwrap();
+        assert_eq!(std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
