@@ -25,6 +25,16 @@ pub enum Outcome {
     Pending,
 }
 
+/// What goes with a call: words after its failure, and what to do once it succeeded.
+#[derive(Default)]
+pub struct Opts {
+    /// Said after the shell's own words when the call fails.
+    pub hint: Option<String>,
+    /// Run on the worker thread after the call succeeded (and never after a failure). Its own
+    /// failure is shown under "Opened, but not tidied up".
+    pub on_ok: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+}
+
 /// A shell call that failed, to be shown to the user.
 pub struct Failure {
     pub title: &'static str,
@@ -45,15 +55,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Queue {
     /// Runs `call(verb, target)` on a new thread and returns at once. The same target already
     /// waiting is not started twice ([`Outcome::Pending`]); more than [`MAX_IN_FLIGHT`] waiting is
-    /// refused. A failure of the call is kept under `title` (with `hint` after it) for
-    /// [`Queue::take_failures`]. A call counts as accepted only once its thread has started.
+    /// refused. A failure of the call is kept under `title` (with `opts.hint` after it) for
+    /// [`Queue::take_failures`]; `opts.on_ok` runs on the worker thread only after a success. A
+    /// call counts as accepted only once its thread has started.
     pub fn submit(
         self: &Arc<Self>,
         call: ShellCall,
         title: &'static str,
         verb: &'static str,
         target: OsString,
-        hint: Option<String>,
+        opts: Opts,
     ) -> io::Result<Outcome> {
         // The reservation is held through the spawn and its rollback, so no other submit sees a
         // target that never got a thread. It is let go before any shell call.
@@ -68,17 +79,29 @@ impl Queue {
         }
         busy.push(target.clone());
         let queue = Arc::clone(self);
+        let Opts { hint, on_ok } = opts;
         let spawned = std::thread::Builder::new().name("shell-open".into()).spawn({
             let target = target.clone();
             move || {
                 let result = call(verb, &target);
                 lock(&queue.in_flight).retain(|t| t != &target);
-                if let Err(e) = result {
-                    let detail = match &hint {
-                        Some(h) => format!("{e}. {h}"),
-                        None => e.to_string(),
-                    };
-                    lock(&queue.failed).push(Failure { title, detail });
+                match result {
+                    Ok(()) => {
+                        if let Some(done) = on_ok
+                            && let Err(e) = done()
+                        {
+                            // The call itself worked: the hint for a refusal does not apply.
+                            lock(&queue.failed)
+                                .push(Failure { title: "Opened, but not tidied up", detail: e.to_string() });
+                        }
+                    }
+                    Err(e) => {
+                        let detail = match &hint {
+                            Some(h) => format!("{e}. {h}"),
+                            None => e.to_string(),
+                        };
+                        lock(&queue.failed).push(Failure { title, detail });
+                    }
                 }
                 queue.wake();
             }
@@ -119,8 +142,8 @@ pub fn global() -> &'static Arc<Queue> {
 
 /// Queues the real shell call on the app's queue.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn open(title: &'static str, verb: &'static str, target: OsString, hint: Option<String>) -> io::Result<Outcome> {
-    global().submit(shell_execute, title, verb, target, hint)
+pub fn open(title: &'static str, verb: &'static str, target: OsString, opts: Opts) -> io::Result<Outcome> {
+    global().submit(shell_execute, title, verb, target, opts)
 }
 
 #[cfg(windows)]
@@ -204,18 +227,22 @@ mod tests {
     fn a_blocked_shell_never_blocks_the_caller_and_piles_up_no_more_than_the_cap() {
         let q = Arc::new(Queue::default());
         let start = Instant::now();
-        assert_eq!(q.submit(blocked, "t", "open", "a".into(), None).unwrap(), Outcome::Queued);
-        assert_eq!(q.submit(blocked, "t", "open", "a".into(), None).unwrap(), Outcome::Pending, "not started again");
+        assert_eq!(q.submit(blocked, "t", "open", "a".into(), Opts::default()).unwrap(), Outcome::Queued);
+        assert_eq!(
+            q.submit(blocked, "t", "open", "a".into(), Opts::default()).unwrap(),
+            Outcome::Pending,
+            "not started again"
+        );
         for n in 1..MAX_IN_FLIGHT {
-            q.submit(blocked, "t", "open", format!("b{n}").into(), None).unwrap();
+            q.submit(blocked, "t", "open", format!("b{n}").into(), Opts::default()).unwrap();
         }
-        assert!(q.submit(blocked, "t", "open", "extra".into(), None).is_err(), "over the cap");
+        assert!(q.submit(blocked, "t", "open", "extra".into(), Opts::default()).is_err(), "over the cap");
         assert!(start.elapsed() < Duration::from_secs(2), "returned without waiting for the shell");
         assert!(wait_for(|| CALLS.load(Ordering::SeqCst) == MAX_IN_FLIGHT));
         assert_eq!(CALLS.load(Ordering::SeqCst), MAX_IN_FLIGHT, "the repeated target ran once");
         RELEASE.store(true, Ordering::SeqCst);
         assert!(wait_for(|| lock(&q.in_flight).is_empty()));
-        q.submit(blocked, "t", "open", "extra".into(), None).unwrap();
+        q.submit(blocked, "t", "open", "extra".into(), Opts::default()).unwrap();
     }
 
     #[test]
@@ -224,7 +251,14 @@ mod tests {
         let woke = Arc::new(AtomicBool::new(false));
         let w = woke.clone();
         q.set_wake(move || w.store(true, Ordering::SeqCst));
-        q.submit(refused, "Could not open the folder", "explore", "C:\\x\\".into(), Some("Try again.".into())).unwrap();
+        q.submit(
+            refused,
+            "Could not open the folder",
+            "explore",
+            "C:\\x\\".into(),
+            Opts { hint: Some("Try again.".into()), on_ok: None },
+        )
+        .unwrap();
         assert!(wait_for(|| woke.load(Ordering::SeqCst)));
         let failures = q.take_failures();
         assert_eq!(failures.len(), 1);
@@ -232,5 +266,46 @@ mod tests {
         assert_eq!(failures[0].detail, "the shell refused it (code 2). Try again.");
         assert!(q.take_failures().is_empty());
         assert!(lock(&q.in_flight).is_empty(), "the target is free again");
+    }
+
+    #[test]
+    fn on_ok_runs_only_after_a_success() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let q = Arc::new(Queue::default());
+        let flag = ran.clone();
+        let ok = |_: &'static str, _: &OsString| Ok(());
+        let opts = Opts {
+            hint: None,
+            on_ok: Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
+        q.submit(ok, "t", "open", "ok".into(), opts).unwrap();
+        assert!(wait_for(|| ran.load(Ordering::SeqCst)), "ran after the success");
+        assert!(q.take_failures().is_empty());
+
+        ran.store(false, Ordering::SeqCst);
+        let flag = ran.clone();
+        let opts = Opts {
+            hint: Some("saved".into()),
+            on_ok: Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
+        q.submit(refused, "Could not open", "open", "bad".into(), opts).unwrap();
+        assert!(wait_for(|| lock(&q.in_flight).is_empty()));
+        assert!(!ran.load(Ordering::SeqCst), "never ran after a refusal");
+        assert_eq!(q.take_failures().len(), 1);
+
+        let opts =
+            Opts { hint: Some("unused".into()), on_ok: Some(Box::new(|| Err(io::Error::other("cleanup failed")))) };
+        q.submit(ok, "Could not open", "open", "tidy".into(), opts).unwrap();
+        assert!(wait_for(|| !lock(&q.failed).is_empty()));
+        let failures = q.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].title, "Opened, but not tidied up");
+        assert_eq!(failures[0].detail, "cleanup failed");
     }
 }

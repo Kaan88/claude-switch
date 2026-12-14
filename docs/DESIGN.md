@@ -1617,7 +1617,7 @@ an unreadable screen prevents safe take-back, Switch stops without clearing that
 The transcript check of an automatic summary (`covers`) is not involved
 for a handover saved by the skill: it has no basis to compare.
 
-A mark names the window that wrote it: its text is the name of a lock file in the handover folder
+A mark names the window that wrote it: its first line is the name of a lock file in the handover folder
 (`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose
 window still runs is that window's to offer, in its strip or in the tab that is delivering it, so
 a window that starts meanwhile and becomes the first one does not offer it too
@@ -1625,6 +1625,18 @@ a window that starts meanwhile and becomes the first one does not offer it too
 process ends any other way; the handovers it left are then offered at the next start, and the
 locks of ended windows are removed there. A mark without a name (an older build's) is offered as
 before.
+
+When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread), the exact
+submitted text is saved marked unopened before the shell call is queued (`compact_open::keep_unopened`),
+and only an `on_ok` callback on the shell worker settles the mark (`compact::settle_opened`); a shell
+refusal leaves the newest text offered on the next start. When an edit replaces an earlier revision of
+the same review (`compact::save_unopened_replacing`), the new revision's mark carries the flat list of
+all earlier kept filenames of the same session that this review has replaced (`covers:<filename.md>`
+lines after the owner line), written atomically before the earlier marks are retired under the same
+retention lock. Because the list is flat rather than a chain, retrying an unchanged recovered handover
+(`compact::mark_unopened` preserves `covers:`) or editing again never loses an earlier revision, and
+settling the newest revision retires any leftover marks of that review without touching an unrelated
+older review of the same session or any entry naming another session or an unexpected file.
 
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is
@@ -4376,6 +4388,29 @@ What it lists, in groups:
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
   folder and its contents. One clipboard worker processes copy requests in click order across
   dialog instances and sends each result to the generation that requested it.
+
+Why every group stays list-only (no in-app removal), as shown in the page's hints:
+
+- **Build folders**: a valid `CACHEDIR.TAG` can remain in a repurposed directory or sit beside
+  tracked files with uncommitted edits (which inventory skips checking to avoid writing
+  `sharedindex.*`, fetching partial-clone objects or running LFS filters); a target can hold a
+  symlink or junction; a busy check before traversal leaves time for a tab or build to start;
+  platform Recycle Bin and Trash calls take paths rather than handles (leaving rename and
+  replacement races on Linux, macOS and Windows); and Windows' Recycle Bin helper falls back to
+  permanent deletion past 200 UTF-16 units.
+- **Git worktrees**: uncommitted work and untracked files are intentionally not checked, and
+  pruning a missing worktree's registration mutates `.git/worktrees/` directly rather than moving
+  files to the Recycle Bin.
+- **Folders that once were worktrees**: Git can no longer verify their contents, and even for a
+  folder holding only `.git`, path-based Recycle Bin and Trash calls cannot pin directory identity
+  and prevent concurrent file creation or replacement between verification and removal.
+- **Handover notes**: `compact --open` saves an unmarked note before delivery (so an unmarked note
+  may never have been opened), Import sessions can create notes from copied folders outside all
+  account roots, and path-based Recycle Bin/Trash calls leave a replacement race.
+- **Orphaned session marks**: marks are entries in `marks.json` rather than files for the Recycle
+  Bin; switching import folders forgets earlier import sources; flushing and merging across windows
+  can drop restored marks or stall pins on unreachable import shares; and Switch already prunes
+  orphaned marks after 90 days of observed absence.
 
 ## Clean up duplicates
 

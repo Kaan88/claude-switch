@@ -396,3 +396,21 @@ fn reopening_drops_stale_scan_generation() {
     assert!(!d.looking);
     assert!(!d.lines.is_empty());
 }
+
+#[test]
+fn demo_shows_list_only_reasons_for_every_group() {
+    let mut st = readme_shots::window(true);
+    let mut d = open(&mut st);
+    d.expanded = d.report.as_ref().unwrap().groups.iter().map(|g| g.kind).collect();
+    d.rebuild_lines();
+    let all = texts(&d.lines).join("\n");
+    for reason in [
+        "List-only (Cargo tag cannot prove no user files or links)",
+        "List-only: uncommitted work is not checked",
+        "List-only: Git cannot verify contents",
+        "List-only: delivery and imported sources cannot be proved",
+        "List-only  ·  1 of 1 entries have missing transcripts",
+    ] {
+        assert!(all.contains(reason), "missing {reason:?} in:\n{all}");
+    }
+}

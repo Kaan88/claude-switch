@@ -49,7 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
   `07600189`. The preserved branch has conversation cards, Find, the text viewer, and a
   `sent-pastes.json` range index. Astra’s review and the preceding sent-side reviews:
@@ -69,33 +68,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
     fixes from PR #45 when reopening this work.
 
 - **Remove hidden duplicates for good** (owner, follow-up to PR #46): add an explicit removal step for selected entries from Switch's hidden-duplicate records. Astra's recycling findings: after verification, the Recycle Bin takes a path and can recycle a file whose bytes or identity changed (including the old Linux/macOS path). Suffix-only startup recovery could rename someone else's file and follow a child junction outside the account's projects tree. An offline project drive could be skipped until restart. Stripping the Windows verbatim prefix could conflate a trailing-dot directory with a different project. Preserve record provenance, no-link traversal, retryable offline entries and exact project spelling. Keep files whenever the removal cannot be proved safe.
-
-- **Safe removal in Housekeeping** (Astra reviews of d64b785a, 09a158ba, 9c18882f and 54918eb7): the page
-  is read-only. Build folders are
-  list-only until removal can preserve work in all three cases. A valid Cargo tag can remain in
-  a repurposed directory or sit beside tracked files with uncommitted edits. A target can
-  contain a symlink or junction. On Linux and macOS a target can be renamed during traversal,
-  and an empty replacement can be removed after the final identity check. A busy check before
-  traversal also leaves time for a tab to start working in the project.
-  Handover notes are also list-only. Import sessions can create a handover from a copied Claude
-  folder outside all account roots, so the transcript can still exist when an account scan finds
-  nothing. A replacement can have the original note's size and mtime, or arrive after the last
-  metadata check but before pathname deletion. Finally, `compact --open` saves an unmarked note
-  before attempting delivery, so a failed delivery can leave a never-opened note with no
-  `.unopened` marker. That pre-existing CLI behavior needs separate work.
-  Marks are list-only too. A transcript restored while the temporary marks file is being
-  flushed can lose its mark at rename. Importing from A and then B forgets A as a source, so a
-  transcript moved within A can be missed. A window can replay the deletion from its old merge
-  baseline over a mark restored in another window. Checking all discovery paths on the shared
-  writer lets a stalled import share block a later pin. Switch already prunes orphaned marks
-  after 90 days of observed absence.
-  Inventory now skips all index and worktree comparisons. Both `git ls-files` on a live
-  checkout and a cached diff for a missing checkout can refresh `sharedindex.*`. Git 2.45.0 can
-  fetch objects during rename detection on a staged delete/add pair in a partial clone even
-  with `--no-lazy-fetch`. A branch switch between a config check and `git status` can activate
-  an LFS clean filter through `includeIf.onbranch` and write an object. Any future removal
-  must also respect Cargo's extensionless config precedence when finding configured targets.
-
 
 - **Warn when two accounts are signed in to the same login** (owner, 2026-12-14): Switch's "main" account was signed in as kaankasim88 until 2026-12-13 about 16:23, then as the same login as "idiot"; how it changed is not known (Switch's settings sync does not touch `oauthAccount`). Sessions started as kaankasim88 then opened as "main" and Claude Code said "This session belongs to another account", and #49 cannot help because no account in Switch has that owner any more. Show it in the account list and in Settings › Accounts when two accounts' `.claude.json` `oauthAccount.accountUuid` are equal (name both, say which login), and offer the account's sign-in.
 - **Name the owner when no account in Switch has it** (owner, 2026-12-14): when a session's last `session-owner.accountUuid` matches no current account, Open says which login started it ("Started as kaankasim88@gmail.com, which no account in Switch is signed in to") instead of leaving Claude Code's bare "another account" dialog. The address can come from the account's own `.claude.json` backups (`~/.claude/backups/.claude.json.backup.*`, `<config>/backups/`) or Switch's settings backups; remember uuid to address per account when Switch sees it. Offer: sign this account back in, open as another account (Claude Code then offers its copy), or Open as….
@@ -204,6 +176,17 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Safe removal in Housekeeping** (merged 2026-12-14, PR #69): no kind could be proved safe to remove (build
+  folders, worktrees, former worktrees, handover notes, orphaned marks: path-based Recycle Bin and Trash, no git
+  commands that can write, unmarked pre-delivery notes, forgotten import sources), so nothing is removed; each
+  group's hint now says why it is list-only, and DESIGN.md records the blockers per kind. Checked: `cargo test
+  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Removal needs
+  handle-based recycling first; reopen only with that.
+- **A refused ChatGPT handover is offered again after a restart** (merged 2026-12-14, PR #66): the submitted text is
+  saved unopened before the shell call and settled only when the shell accepts the link; the active mark holds a
+  flat `covers:` list of earlier revisions (only plain kept handovers of the same session). Checked: `cargo test
+  --workspace` (0 failed), CI on Windows and Linux, CodeQL, the handover tests after merging #63. Not checked: a
+  live refusal and accept against the ChatGPT app's `codex://` handler.
 - **Housekeeping groups findings by kind, largest first** (owner, 2026-12-14; merged 2026-12-14, PR #61): a summary
   line with total size and the biggest groups, collapsible groups (small ones start collapsed), items sorted by size,
   a "likely safe" hint only where the scan knows the facts; still list-only. Checked: `cargo test --workspace`
