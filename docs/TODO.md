@@ -154,6 +154,10 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Handover point per tab** (owner, 2026-12-14; merged 2026-12-14, PR #73): Hand over at… in the tab menu, the
+  palette and on the Context chip overrides the setting for that tab (both triggers), shown on the chip, carried to
+  the successor and kept across sleep, wake and restore. Checked: `cargo test --workspace` (0 failed), CI on Windows
+  and Linux, CodeQL. Not checked: the live window and a live handover at an overridden point.
 - **Two accounts on one login, and naming a session's missing owner** (owner, 2026-12-14; merged 2026-12-14, PR #62):
   the account selector and the Accounts dialog name both accounts and offer the right sign-in; Open names the login
   that started a session no account has, with sign back in, open as another account, or Open as…. Reads only the
