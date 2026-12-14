@@ -220,12 +220,8 @@ impl ChatInfo {
                 self.model = Some(model.chars().take(100).collect());
             }
             self.context = context;
-            if let Some(ms) = record["timestamp"].as_str().and_then(clock_ms) {
-                self.usage_ms = Some(ms);
-            }
-            if let Some(ttl) = cache_ttl_of(record, message) {
-                self.cache_ttl = Some(ttl);
-            }
+            self.usage_ms = record["timestamp"].as_str().and_then(clock_ms);
+            self.cache_ttl = cache_ttl_of(record, message);
             self.compacted = self.compacted_at.is_some_and(|c| c > at);
             if !self.compacted {
                 self.compacted_size = None;
@@ -1145,5 +1141,53 @@ mod tests {
         let chat5 = Reader::chat_tail(&path5, 8192).unwrap();
         assert_eq!(chat5.effective_context(), Some(90_050));
         assert_eq!(chat5.cache_ttl, Some(crate::rollover::CACHE_TTL_5M));
+
+        // A newer usage record without timestamp or cache TTL clears both instead of inheriting
+        // the older record's values (so the 1-hour fallback applies and stale timestamps never
+        // trigger a false idle offer).
+        let path_cleared = dir.0.join("chat-cleared.jsonl");
+        let mut file_cleared = std::fs::File::create(&path_cleared).unwrap();
+        writeln!(
+            file_cleared,
+            "{}",
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-12-14T11:00:00.000Z",
+                "promptCacheRequested": "5m",
+                "message": {
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 50,
+                        "cache_creation_input_tokens": 90_000,
+                        "cache_creation": { "ephemeral_5m_input_tokens": 90_000 }
+                    },
+                    "content": [{"type": "text", "text": "Earlier."}]
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            file_cleared,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 80,
+                        "cache_read_input_tokens": 95_000
+                    },
+                    "content": [{"type": "text", "text": "Newer without timestamp or TTL."}]
+                }
+            })
+        )
+        .unwrap();
+        drop(file_cleared);
+        let cleared = Reader::chat_tail(&path_cleared, 8192).unwrap();
+        assert_eq!(cleared.effective_context(), Some(95_080));
+        assert_eq!(cleared.usage_ms, None);
+        assert_eq!(cleared.cache_ttl, None);
     }
 }

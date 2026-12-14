@@ -571,6 +571,7 @@ fn new_tab_request(r: &Real, program_ok: bool) -> crate::compact_open::NewHandov
         name: "Old continued".into(),
         account: r.st.config.current.clone(),
         pin_file: r.root.join("new.jsonl"),
+        saved: None,
         expected_marks: None,
         handover: claude_switch_core::goal::Handover::new("", String::new()),
     }
