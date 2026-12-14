@@ -1617,7 +1617,7 @@ an unreadable screen prevents safe take-back, Switch stops without clearing that
 The transcript check of an automatic summary (`covers`) is not involved
 for a handover saved by the skill: it has no basis to compare.
 
-A mark names the window that wrote it: its text is the name of a lock file in the handover folder
+A mark names the window that wrote it: its first line is the name of a lock file in the handover folder
 (`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose
 window still runs is that window's to offer, in its strip or in the tab that is delivering it, so
 a window that starts meanwhile and becomes the first one does not offer it too
@@ -1625,6 +1625,18 @@ a window that starts meanwhile and becomes the first one does not offer it too
 process ends any other way; the handovers it left are then offered at the next start, and the
 locks of ended windows are removed there. A mark without a name (an older build's) is offered as
 before.
+
+When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread), the exact
+submitted text is saved marked unopened before the shell call is queued (`compact_open::keep_unopened`),
+and only an `on_ok` callback on the shell worker settles the mark (`compact::settle_opened`); a shell
+refusal leaves the newest text offered on the next start. When an edit replaces an earlier revision of
+the same review (`compact::save_unopened_replacing`), the new revision's mark carries the flat list of
+all earlier kept filenames of the same session that this review has replaced (`covers:<filename.md>`
+lines after the owner line), written atomically before the earlier marks are retired under the same
+retention lock. Because the list is flat rather than a chain, retrying an unchanged recovered handover
+(`compact::mark_unopened` preserves `covers:`) or editing again never loses an earlier revision, and
+settling the newest revision retires any leftover marks of that review without touching an unrelated
+older review of the same session or any entry naming another session or an unexpected file.
 
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is

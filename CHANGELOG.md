@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
+- A ChatGPT handover whose link the shell refuses stays offered at the next start (with the exact text submitted), and retrying it clears its earlier revisions' marks without touching unrelated reviews.
 
 ## 0.1.23 (2026-12-14)
 
