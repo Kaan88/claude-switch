@@ -663,6 +663,26 @@ impl AppState {
             self.workers.notice = refused(Refused::NoProcess);
             return;
         };
+        let Some(owner_pid) = job.owner else {
+            self.workers.notice = refused(Refused::NotTheJobs(pid));
+            return;
+        };
+        let worker_started_ms = if self.workers.demo.is_some() {
+            job.started_ms
+        } else {
+            match bridge::process::lookup(pid) {
+                bridge::process::Lookup::Created(ms) => ms,
+                bridge::process::Lookup::Gone => {
+                    self.workers.notice = refused(Refused::Ended(pid));
+                    return;
+                }
+                bridge::process::Lookup::Unknown => {
+                    self.workers.notice = refused(Refused::Unknown(pid));
+                    return;
+                }
+            }
+        };
+        let target = bridge::CancelTarget { id: id.clone(), owner_pid, worker_pid: pid, worker_started_ms };
         let gone = if job.owner_gone {
             " Its server is gone, so its file will still say running."
         } else {
@@ -675,20 +695,21 @@ impl AppState {
                 job.name()
             ),
             ok: "End the job".into(),
-            then: Pending::CancelWorker(id),
+            then: Pending::CancelWorker(target),
         });
     }
 
     /// After the confirm: ends the job's process tree on a worker thread.
-    pub fn cancel_worker(&mut self, id: &str) {
+    pub fn cancel_worker(&mut self, target: bridge::CancelTarget) {
         if self.workers.demo.is_some() {
-            self.workers.notice = Some((id.into(), Severity::Info, "Not cancelled", "The demo ends nothing.".into()));
+            self.workers.notice = Some((target.id, Severity::Info, "Not cancelled", "The demo ends nothing.".into()));
             return;
         }
-        let (dir, job) = (self.workers.dir.clone(), id.to_owned());
+        let id = target.id.clone();
+        let dir = self.workers.dir.clone();
         let wake = self.wake_fn();
-        if let Ok(j) = Job::start(wake, move |_, _| bridge::cancel(&dir, &job, bridge::process::owner_alive)) {
-            self.workers.cancel = Some((id.to_owned(), j));
+        if let Ok(j) = Job::start(wake, move |_, _| bridge::cancel(&dir, &target, bridge::process::owner_alive)) {
+            self.workers.cancel = Some((id, j));
         }
     }
 }

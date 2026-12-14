@@ -144,10 +144,26 @@ fn a_cancel_says_why_it_cannot_end_a_job_that_is_not_running() {
     put(&t.0.join("job_a_2.json"), &state("job_a_2", "queued", json!({})));
     put(&t.0.join("job_a_3.json"), &state("job_a_3", "running", json!({})));
     let alive = |_, _| true;
-    assert_eq!(cancel(&t.0, "job_a_1", alive), Err(Refused::NotRunning("Done".into())));
-    assert_eq!(cancel(&t.0, "job_a_2", alive), Err(Refused::Queued));
-    assert_eq!(cancel(&t.0, "job_a_3", alive), Err(Refused::NoProcess));
-    assert!(matches!(cancel(&t.0, "job_a_9", alive), Err(Refused::Unreadable(_))));
+    let target = |id: &str, owner_pid, worker_pid, worker_started_ms| CancelTarget {
+        id: id.into(),
+        owner_pid,
+        worker_pid,
+        worker_started_ms,
+    };
+    assert_eq!(cancel(&t.0, &target("job_a_1", 4242, 5, 1_000), alive), Err(Refused::NotRunning("Done".into())));
+    assert_eq!(cancel(&t.0, &target("job_a_2", 4242, 5, 1_000), alive), Err(Refused::Queued));
+    assert_eq!(cancel(&t.0, &target("job_a_3", 4242, 5, 1_000), alive), Err(Refused::NoProcess));
+    assert!(matches!(cancel(&t.0, &target("job_a_9", 4242, 5, 1_000), alive), Err(Refused::Unreadable(_))));
+    // State file changed to a different childPid or ownerPid after confirm: refused without touching any process.
+    put(&t.0.join("job_a_4.json"), &state("job_a_4", "running", json!({"owner": 4242, "childPid": 999})));
+    assert_eq!(
+        cancel(&t.0, &target("job_a_4", 4242, 888, 1_000), alive),
+        Err(Refused::Changed { expected_pid: 888, current_pid: Some(999) })
+    );
+    assert_eq!(
+        cancel(&t.0, &target("job_a_4", 1111, 999, 1_000), alive),
+        Err(Refused::Changed { expected_pid: 999, current_pid: Some(999) })
+    );
     for refusal in [
         Refused::Queued,
         Refused::NotTheJobs(9),
@@ -155,6 +171,7 @@ fn a_cancel_says_why_it_cannot_end_a_job_that_is_not_running() {
         Refused::Unknown(9),
         Refused::Protected(9),
         Refused::OwnerGone(9),
+        Refused::Changed { expected_pid: 9, current_pid: Some(10) },
     ] {
         assert!(refusal.to_string().ends_with('.'), "{refusal}");
     }
@@ -184,7 +201,18 @@ fn a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_with_its_chi
         &t.0.join("job_a_1.json"),
         &state("job_a_1", "running", json!({"owner": 1, "childPid": me, "started": now - 1_000})),
     );
-    assert_eq!(cancel(&t.0, "job_a_1", |_, _| true), Err(Refused::NotTheJobs(me)));
+    let me_started = match process::lookup(me) {
+        process::Lookup::Created(ms) => ms,
+        other => panic!("expected own start time, got {other:?}"),
+    };
+    assert_eq!(
+        cancel(
+            &t.0,
+            &CancelTarget { id: "job_a_1".into(), owner_pid: 1, worker_pid: me, worker_started_ms: me_started },
+            |_, _| true
+        ),
+        Err(Refused::NotTheJobs(me))
+    );
     // A worker this test started, with a child of its own (a ping under cmd).
     let mut child = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
@@ -193,10 +221,26 @@ fn a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_with_its_chi
         .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let pid = child.id();
+    let pid_started = match process::lookup(pid) {
+        process::Lookup::Created(ms) => ms,
+        other => panic!("expected child start time, got {other:?}"),
+    };
     put(
         &t.0.join("job_a_2.json"),
         &state("job_a_2", "running", json!({"owner": me, "childPid": pid, "started": now - 1_000})),
     );
+    // Confirmed start time mismatch refuses and ends nothing.
+    let wrong_start = CancelTarget {
+        id: "job_a_2".into(),
+        owner_pid: me,
+        worker_pid: pid,
+        worker_started_ms: pid_started.saturating_sub(1),
+    };
+    assert_eq!(
+        cancel(&t.0, &wrong_start, |_, _| true),
+        Err(Refused::Changed { expected_pid: pid, current_pid: Some(pid) })
+    );
+    assert!(child.try_wait().unwrap().is_none(), "mismatched start time ends nothing");
     // Too old a state to name it: a pid it names must be older than the state's last save.
     let stale = Job::parse(
         "job_a_2",
@@ -205,9 +249,10 @@ fn a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_with_its_chi
         now - 30_000,
     )
     .unwrap();
-    assert_eq!(process::end_job_tree(&stale), Err(Refused::NotTheJobs(pid)));
+    assert_eq!(process::end_job_tree(&stale, pid_started), Err(Refused::NotTheJobs(pid)));
     assert!(child.try_wait().unwrap().is_none(), "a refused cancel ends nothing");
-    let ended = match cancel(&t.0, "job_a_2", |_, _| true) {
+    let target = CancelTarget { id: "job_a_2".into(), owner_pid: me, worker_pid: pid, worker_started_ms: pid_started };
+    let ended = match cancel(&t.0, &target, |_, _| true) {
         // An elevated test run (as on GitHub's runners) starts an elevated worker, which an
         // elevated Switch must not end: refused by design, so nothing more to check here.
         Err(Refused::Protected(p)) if p == pid => {
@@ -223,7 +268,7 @@ fn a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_with_its_chi
         assert!(Instant::now() < deadline, "the worker ended");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(cancel(&t.0, "job_a_2", |_, _| true), Err(Refused::Ended(pid)));
+    assert_eq!(cancel(&t.0, &target, |_, _| true), Err(Refused::Ended(pid)));
     assert_eq!(process::lookup(pid), process::Lookup::Gone);
     assert!(process::owner_alive(me, now));
     assert!(!process::owner_alive(me, 0), "a process newer than the job is not its owner");
@@ -240,7 +285,18 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
         &t.0.join("job_a_1.json"),
         &state("job_a_1", "running", json!({"owner": 1, "childPid": me, "started": now - 1_000})),
     );
-    assert_eq!(cancel(&t.0, "job_a_1", |_, _| true), Err(Refused::NotTheJobs(me)));
+    let me_started = match process::lookup(me) {
+        process::Lookup::Created(ms) => ms,
+        other => panic!("expected own start time, got {other:?}"),
+    };
+    assert_eq!(
+        cancel(
+            &t.0,
+            &CancelTarget { id: "job_a_1".into(), owner_pid: 1, worker_pid: me, worker_started_ms: me_started },
+            |_, _| true
+        ),
+        Err(Refused::NotTheJobs(me))
+    );
     // A worker with a child, and a grandchild that left the group in a session of its own.
     let ready = t.0.join("ready");
     // Perl's setsid: macOS has no setsid command.
@@ -259,9 +315,23 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
         std::thread::sleep(Duration::from_millis(10));
     }
     let children = under();
+    let pid_started = match process::lookup(pid) {
+        process::Lookup::Created(ms) => ms,
+        other => panic!("expected child start time, got {other:?}"),
+    };
     put(
         &t.0.join("job_a_2.json"),
         &state("job_a_2", "running", json!({"owner": me, "childPid": pid, "started": now - 1_000})),
+    );
+    let wrong_start = CancelTarget {
+        id: "job_a_2".into(),
+        owner_pid: me,
+        worker_pid: pid,
+        worker_started_ms: pid_started.saturating_sub(1),
+    };
+    assert_eq!(
+        cancel(&t.0, &wrong_start, |_, _| true),
+        Err(Refused::Changed { expected_pid: pid, current_pid: Some(pid) })
     );
     let stale = Job::parse(
         "job_a_2",
@@ -270,7 +340,7 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
         now - 30_000,
     )
     .unwrap();
-    assert_eq!(process::end_job_tree(&stale), Err(Refused::NotTheJobs(pid)));
+    assert_eq!(process::end_job_tree(&stale, pid_started), Err(Refused::NotTheJobs(pid)));
     let other_owner = Job::parse(
         "job_a_2",
         state(
@@ -283,7 +353,7 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
         now,
     )
     .unwrap();
-    assert_eq!(process::end_job_tree(&other_owner), Err(Refused::NotTheJobs(pid)), "its owner still runs");
+    assert_eq!(process::end_job_tree(&other_owner, pid_started), Err(Refused::NotTheJobs(pid)), "its owner still runs");
     let gone_owner = Job::parse(
         "job_a_2",
         state("job_a_2", "running", json!({"owner": 4_000_000_000u32, "childPid": pid, "started": now - 1_000}))
@@ -292,10 +362,11 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
         now,
     )
     .unwrap();
-    assert_eq!(process::end_job_tree(&gone_owner), Err(Refused::OwnerGone(pid)));
+    assert_eq!(process::end_job_tree(&gone_owner, pid_started), Err(Refused::OwnerGone(pid)));
     assert!(child.try_wait().unwrap().is_none(), "a refused cancel ends nothing");
     assert!(matches!(process::lookup(pid), process::Lookup::Created(_)));
-    let ended = cancel(&t.0, "job_a_2", |_, _| true).unwrap();
+    let target = CancelTarget { id: "job_a_2".into(), owner_pid: me, worker_pid: pid, worker_started_ms: pid_started };
+    let ended = cancel(&t.0, &target, |_, _| true).unwrap();
     assert_eq!((ended.pid, ended.count), (pid, 3), "the worker and both children: {ended:?}");
     let deadline = Instant::now() + Duration::from_secs(5);
     while child.try_wait().unwrap().is_none() {
@@ -309,7 +380,7 @@ fn on_linux_a_cancel_refuses_a_pid_that_is_not_the_jobs_and_ends_one_that_is_wit
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    assert_eq!(cancel(&t.0, "job_a_2", |_, _| true), Err(Refused::Ended(pid)));
+    assert_eq!(cancel(&t.0, &target, |_, _| true), Err(Refused::Ended(pid)));
     assert_eq!(process::lookup(pid), process::Lookup::Gone);
     assert!(process::owner_alive(me, now));
     assert!(!process::owner_alive(me, 0), "a process newer than the job is not its owner");
@@ -1136,4 +1207,44 @@ fn an_opencode_error_with_a_top_level_message_reads_as_opencode() {
     assert_eq!((shown[0].kind, shown[0].text.as_str()), (Kind::Error, "inner"));
     let codex = json!({"type":"error","message":"codex said"}).to_string();
     assert_eq!(parse_line(codex.as_bytes())[0].text, "codex said");
+}
+
+#[test]
+fn scanner_job_read_and_log_tail_enforce_size_cap_and_reject_symlinks() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-bounded-nofollow");
+    // Oversized state file (> MAX_JOB_FILE) is skipped by Scanner and rejected by Job::read.
+    let big = t.0.join("job_a_1.json");
+    let mut f = std::fs::File::create(&big).unwrap();
+    f.write_all(b"{\"id\":\"job_a_1\",\"status\":\"running\",\"pad\":\"").unwrap();
+    std::io::copy(&mut std::io::Read::take(std::io::repeat(b'a'), MAX_JOB_FILE as u64), &mut f).unwrap();
+    f.write_all(b"\"}").unwrap();
+    drop(f);
+    assert!(Job::read(&t.0, "job_a_1").is_err());
+    let mut scanner = Scanner::default();
+    assert!(scanner.scan(&t.0, 10, |_, _| true).unwrap().is_empty());
+
+    // Symlinked state file and log file are rejected.
+    let real_job = t.0.join("real.json");
+    put(&real_job, &state("job_a_2", "running", json!({})));
+    let link_job = t.0.join("job_a_2.json");
+    let real_log = t.0.join("real.jsonl");
+    put(&real_log, &json!({"type":"error","message":"hi"}).to_string());
+    let link_log = t.0.join("job_a_2.jsonl");
+    #[cfg(windows)]
+    let made_job = std::os::windows::fs::symlink_file(&real_job, &link_job);
+    #[cfg(unix)]
+    let made_job = std::os::unix::fs::symlink(&real_job, &link_job);
+    #[cfg(windows)]
+    let made_log = std::os::windows::fs::symlink_file(&real_log, &link_log);
+    #[cfg(unix)]
+    let made_log = std::os::unix::fs::symlink(&real_log, &link_log);
+    if made_job.is_ok() {
+        assert!(Job::read(&t.0, "job_a_2").is_err());
+        assert!(scanner.scan(&t.0, 10, |_, _| true).unwrap().is_empty());
+    }
+    if made_log.is_ok() {
+        let mut tail = Tail::new(&link_log);
+        assert!(tail.read().is_err());
+    }
 }

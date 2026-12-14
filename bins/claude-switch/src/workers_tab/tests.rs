@@ -307,12 +307,14 @@ fn cancel_asks_first_refuses_a_queued_job_plainly_and_the_demo_ends_nothing() {
     assert!(notice.3.contains("still queued"), "{}", notice.3);
     st.workers.select("job_k3x_4-tile-cache");
     st.workers_activate(Target::WorkerCancel);
-    let Some(Dialog::Confirm { then: Pending::CancelWorker(id), text, .. }) = &st.dialog else { panic!("a confirm") };
-    assert_eq!(id, "job_k3x_4-tile-cache");
+    let Some(Dialog::Confirm { then: Pending::CancelWorker(target), text, .. }) = st.dialog.take() else {
+        panic!("a confirm")
+    };
+    assert_eq!(target.id, "job_k3x_4-tile-cache");
+    assert_eq!(target.worker_pid, 40095);
     assert!(text.contains("process 40095"), "{text}");
-    assert!(!Pending::CancelWorker(id.clone()).ok_is_primary(), "Enter takes Cancel, not End");
-    st.dialog = None;
-    st.cancel_worker("job_k3x_4-tile-cache");
+    assert!(!Pending::CancelWorker(target.clone()).ok_is_primary(), "Enter takes Cancel, not End");
+    st.cancel_worker(target);
     assert_eq!(st.workers.notice.as_ref().unwrap().3, "The demo ends nothing.");
 }
 
@@ -356,8 +358,9 @@ fn workers_tab_shots() {
             settle(&mut st.workers);
             if name == "owner-gone" {
                 st.workers_activate(Target::WorkerCancel);
-                st.dialog = None;
-                st.cancel_worker(id);
+                if let Some(Dialog::Confirm { then: Pending::CancelWorker(target), .. }) = st.dialog.take() {
+                    st.cancel_worker(target);
+                }
             }
             for (size, wide) in [
                 (Size { w: 1280.0, h: 860.0, scale: 1.5 }, "wide"),
