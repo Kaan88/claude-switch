@@ -152,6 +152,9 @@ pub enum Target {
     Chat(crate::view::chat::Control),
     RestoreTabs,
     DismissTabs,
+    /// Accept or dismiss the cold-cache handover offer bar shown in an idle tab.
+    IdleHandoverAccept,
+    IdleHandoverDismiss,
     /// The Settings dialog's Peek button, for its tooltip (Settings hits it itself).
     SettingsPeek,
     /// A link in one of the user's own messages in Chat, for its tooltip (the address, hashed):

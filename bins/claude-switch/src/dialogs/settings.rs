@@ -135,6 +135,19 @@ fn sleep_label(minutes: u16) -> String {
     }
 }
 const SET_ROLLOVER_TRIGGER: u32 = 133;
+const SET_IDLE_OFFER: u32 = 134;
+const SET_IDLE_TOKENS: u32 = 135;
+const IDLE_TOKEN_STEPS: [u64; 6] = [50_000, 80_000, 100_000, 150_000, 200_000, 250_000];
+
+fn idle_token_choices(st: &AppState) -> Vec<u64> {
+    let saved = st.config.compact.idle_tokens;
+    let mut choices = IDLE_TOKEN_STEPS.to_vec();
+    if !choices.contains(&saved) {
+        choices.push(saved);
+        choices.sort_unstable();
+    }
+    choices
+}
 /// Settings › Sessions, Housekeeping: the build folders, and the page itself.
 const SET_BUILD_FOLDERS: u32 = 260;
 const OPEN_HOUSEKEEPING: u32 = 261;
@@ -527,6 +540,11 @@ fn handovers(st: &AppState) -> Vec<Row> {
         HardPoint::Claude => "Claude Code's own point.".to_owned(),
     };
     let (claude_point, claude_help) = claude_points(st);
+    let idle_choices = idle_token_choices(st);
+    let idle_labels: Vec<String> =
+        idle_choices.iter().map(|&t| format!("{} tokens", crate::auto_handover::tokens_label(t))).collect();
+    let idle_labels: Vec<&str> = idle_labels.iter().map(String::as_str).collect();
+    let idle_value = idle_choices.iter().position(|&t| t == st.config.compact.idle_tokens).unwrap_or(0);
     let prefs = &st.config.compact;
     let focus_rows = FocusKind::ALL.into_iter().flat_map(|kind| {
         let (text, reset) = focus_ids(kind);
@@ -585,6 +603,10 @@ fn handovers(st: &AppState) -> Vec<Row> {
             st.config.compact.trigger.index(),
         )
         .help("Agent: at 90%; 1M-context models only."),
+        Row::toggle(SET_IDLE_OFFER, "Offer a handover after a long idle", st.config.compact.idle_offer)
+            .help("When the prompt cache has expired and the context is large."),
+        Row::choice(SET_IDLE_TOKENS, "Idle handover from", &idle_labels, idle_value)
+            .help("Minimum context size before offering after an idle period."),
         Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
     ]);
     rows
@@ -706,6 +728,14 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id: SET_ROLLOVER_TRIGGER, value: Value::Choice(i) } if !st.config_damaged => {
             if let Some(&(mode, _, _)) = claude_switch_core::rollover::Mode::OPTIONS.get(i) {
                 update_handover_prefs(st, |prefs| prefs.trigger = mode);
+            }
+        }
+        Outcome::Changed { id: SET_IDLE_OFFER, value: Value::Bool(on) } if !st.config_damaged => {
+            update_handover_prefs(st, |prefs| prefs.idle_offer = on);
+        }
+        Outcome::Changed { id: SET_IDLE_TOKENS, value: Value::Choice(i) } if !st.config_damaged => {
+            if let Some(&tokens) = idle_token_choices(st).get(i) {
+                update_handover_prefs(st, |prefs| prefs.idle_tokens = tokens);
             }
         }
         Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(i) } if !st.config_damaged => {
@@ -1185,6 +1215,8 @@ mod tests {
                 SET_AUTO_PERCENT,
                 CLAUDE_POINT,
                 SET_ROLLOVER_TRIGGER,
+                SET_IDLE_OFFER,
+                SET_IDLE_TOKENS,
                 FORGET_HANDOVER_CONSENTS,
             ],
             &[
