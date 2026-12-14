@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
+use claude_switch_core::delete::Bin;
 use claude_switch_core::duplicates::hidden::{self, Record};
 use claude_switch_core::duplicates::{self, Entry, FileKey, Found, Kind};
 use claude_switch_core::sessions::{folder_key, folder_name};
@@ -14,7 +16,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
 
-use crate::dialogs::{CANCEL, Dialog, Draw, OK};
+use crate::dialogs::{CANCEL, Dialog, Draw, OK, Pending};
 use crate::source::Source;
 use crate::state::{AppState, PollJob, Target, poll_job};
 
@@ -37,13 +39,14 @@ pub struct State {
     /// A hide batch running off the window's thread.
     deleting: Option<Job<HideReport>>,
     editing_hidden: Option<(HiddenAction, HiddenJob)>,
+    removing_hidden: Option<RemoveHiddenJob>,
     hidden: Option<HiddenRows>,
 }
 
 impl State {
     /// True while a hidden duplicate operation is still running.
     pub fn changing(&self) -> bool {
-        self.deleting.is_some() || self.editing_hidden.is_some()
+        self.deleting.is_some() || self.editing_hidden.is_some() || self.removing_hidden.is_some()
     }
 
     /// Cancels any running transcript scan (the dialog closed or a new scan started).
@@ -101,8 +104,19 @@ struct HideReport {
 pub(crate) type HiddenRows = Result<Vec<hidden::Entry>, String>;
 type DuplicateScan = (u64, Job<(Vec<Scanned>, HiddenRows)>);
 type HiddenJob = Job<(Result<(), Refusal>, HiddenRows)>;
+type RemoveHiddenJob = Job<(RemoveHiddenReport, HiddenRows)>;
 const SHOW_HIDDEN: u32 = 3;
 const FORGET: u32 = 4;
+const REMOVE_HIDDEN: u32 = 5;
+
+enum RemoveHiddenOutcome {
+    Removed,
+    Kept { name: String, why: String },
+}
+
+struct RemoveHiddenReport {
+    outcomes: Vec<RemoveHiddenOutcome>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HiddenAction {
@@ -149,6 +163,8 @@ pub struct DuplicatesDialog {
     show_hidden: bool,
     hidden: Option<HiddenRows>,
     selected_hidden: Option<Record>,
+    /// Ticked hidden records for explicit removal to the Recycle Bin. Always empty by default.
+    ticked_hidden: HashSet<Record>,
     hidden_scroll: usize,
     /// Scan generation this dialog is waiting for; stale results with another id are dropped.
     generation: u64,
@@ -318,6 +334,7 @@ impl AppState {
             show_hidden: false,
             hidden: self.duplicates.hidden.clone(),
             selected_hidden: None,
+            ticked_hidden: HashSet::new(),
             hidden_scroll: 0,
             ticked: HashSet::new(),
             highlight: None,
@@ -339,6 +356,7 @@ impl AppState {
         let config = self.config.clone();
         let now = crate::list::now_ms();
         match Job::start(self.wake_fn(), move |cancel, _| {
+            hidden::recover_removing(&roots, &config);
             let hidden = hidden::list(&roots, &config).map_err(|e| e.to_string());
             let (disk_ambiguous, partial) = claude_switch_core::sessions::ambiguous_transcript_ids(&config);
             if partial {
@@ -526,13 +544,89 @@ impl AppState {
             }
             changed = true;
         }
+        if let Some(job) = &self.duplicates.removing_hidden
+            && let outcome = poll_job(job)
+            && !matches!(outcome, PollJob::Pending)
+        {
+            self.duplicates.removing_hidden = None;
+            if let PollJob::Done((report, entries)) = outcome {
+                self.finish_remove_hidden(now, report, entries);
+            } else {
+                self.warn(
+                    "Could not remove hidden duplicates",
+                    "The removal worker stopped. Refresh the hidden duplicates list.".into(),
+                );
+            }
+            changed = true;
+        }
         changed
     }
 
     pub(crate) fn apply_hidden_duplicates(&mut self, entries: HiddenRows) {
         self.duplicates.hidden = Some(entries.clone());
         if let Some(Dialog::Duplicates(dialog)) = &mut self.dialog {
+            if let Ok(rows) = &entries {
+                let removable: HashSet<&Record> = rows
+                    .iter()
+                    .filter(|r| r.blocked.is_none() && r.remove_blocked.is_none())
+                    .map(|r| &r.record)
+                    .collect();
+                dialog.ticked_hidden.retain(|r| removable.contains(r));
+            } else {
+                dialog.ticked_hidden.clear();
+            }
             dialog.hidden = Some(entries);
+        }
+    }
+
+    /// Moves the user-selected hidden duplicate records to the Recycle Bin on a background worker.
+    pub(crate) fn start_remove_hidden(&mut self, now: Instant, records: Vec<Record>) {
+        if records.is_empty() {
+            return;
+        }
+        if self.source.is_demo() {
+            return self.toast(format!("Demo: {} hidden duplicate(s) were not removed", records.len()), now);
+        }
+        if self.duplicates.changing() {
+            return self.toast("Duplicate cleanup is still running.".into(), now);
+        }
+        let Source::Real(roots) = &self.source else { return };
+        let (roots, config, bin) = (roots.clone(), self.config.clone(), Arc::clone(&self.recycle));
+        let count = records.len();
+        match Job::start(self.wake_fn(), move |_, _| {
+            let report = run_remove_hidden_batch(&roots, &config, bin.as_ref(), records);
+            hidden::recover_removing(&roots, &config);
+            let entries = hidden::list(&roots, &config).map_err(|e| e.to_string());
+            (report, entries)
+        }) {
+            Ok(job) => {
+                self.duplicates.removing_hidden = Some(job);
+                self.toast(format!("Moving {count} hidden duplicate(s) to the Recycle Bin\u{2026}"), now);
+            }
+            Err(e) => self.error("Could not remove hidden duplicates", e.to_string()),
+        }
+    }
+
+    fn finish_remove_hidden(&mut self, now: Instant, report: RemoveHiddenReport, entries: HiddenRows) {
+        self.apply_hidden_duplicates(entries);
+        let mut removed = 0usize;
+        let mut problems = Vec::new();
+        for outcome in report.outcomes {
+            match outcome {
+                RemoveHiddenOutcome::Removed => removed += 1,
+                RemoveHiddenOutcome::Kept { name, why } => {
+                    problems.push(format!("\u{201c}{name}\u{201d} was kept: {why}"))
+                }
+            }
+        }
+        if removed > 0 {
+            self.refresh(now);
+        }
+        let lead = format!("Moved {removed} hidden duplicate(s) to the Recycle Bin");
+        if problems.is_empty() {
+            self.toast(lead, now);
+        } else {
+            self.warn("Hidden duplicate removal needs attention", format!("{lead}.\n\n{}", problems.join("\n")));
         }
     }
 
@@ -679,6 +773,18 @@ fn run_hide_batch(roots: Roots, config: Config, items: Vec<HideItem>) -> HideRep
     HideReport { outcomes }
 }
 
+fn run_remove_hidden_batch(roots: &Roots, config: &Config, bin: &dyn Bin, records: Vec<Record>) -> RemoveHiddenReport {
+    let mut outcomes = Vec::with_capacity(records.len());
+    for record in records {
+        let name = record.original.clone();
+        match hidden::remove(roots, config, &record, bin) {
+            Ok(()) => outcomes.push(RemoveHiddenOutcome::Removed),
+            Err(e) => outcomes.push(RemoveHiddenOutcome::Kept { name, why: e.to_string() }),
+        }
+    }
+    RemoveHiddenReport { outcomes }
+}
+
 /// The demo's findings: in each of the first folders with three sessions or more, its oldest
 /// is a copy of its newest, and the one before an original handed over to it.
 fn demo_found(st: &AppState) -> Vec<Found> {
@@ -731,6 +837,32 @@ impl DuplicatesDialog {
         self.hidden_entries().iter().find(|row| row.record == *selected)
     }
 
+    fn can_remove_hidden(row: &hidden::Entry) -> bool {
+        row.blocked.is_none() && row.remove_blocked.is_none()
+    }
+
+    fn ticked_hidden_count(&self) -> usize {
+        self.hidden_entries()
+            .iter()
+            .filter(|r| Self::can_remove_hidden(r) && self.ticked_hidden.contains(&r.record))
+            .count()
+    }
+
+    fn picked_hidden_records(&self) -> Vec<Record> {
+        self.hidden_entries()
+            .iter()
+            .filter(|r| Self::can_remove_hidden(r) && self.ticked_hidden.contains(&r.record))
+            .map(|r| r.record.clone())
+            .collect()
+    }
+
+    fn toggle_hidden(&mut self, record: &Record) {
+        let allowed = self.hidden_entries().iter().any(|r| &r.record == record && Self::can_remove_hidden(r));
+        if allowed && !self.ticked_hidden.remove(record) {
+            self.ticked_hidden.insert(record.clone());
+        }
+    }
+
     fn ticked_count(&self) -> usize {
         self.rows.as_ref().map_or(0, |rows| rows.iter().filter(|r| self.ticked.contains(&r.key)).count())
     }
@@ -766,36 +898,56 @@ impl DuplicatesDialog {
         if self.show_hidden {
             let list = Rect::new(x, card.y + 82.0, width, rows as f32 * ROW_H);
             self.hidden_scroll = self.hidden_scroll.min(self.hidden_entries().len().saturating_sub(rows));
+            let ticked_hidden = self.ticked_hidden_count();
             let heading = match &self.hidden {
-                None => "Checking hidden duplicates…",
-                Some(Err(_)) => "Could not read hidden duplicates",
-                Some(Ok(rows)) if rows.is_empty() => "No hidden duplicates.",
-                Some(Ok(_)) => "Hidden duplicates",
+                None => "Checking hidden duplicates\u{2026}".to_owned(),
+                Some(Err(_)) => "Could not read hidden duplicates".to_owned(),
+                Some(Ok(rows)) if rows.is_empty() => "No hidden duplicates.".to_owned(),
+                Some(Ok(rows)) => format!("{} hidden \u{b7} {ticked_hidden} selected", rows.len()),
             };
-            p.text(Face::Semibold, 13.0, x, card.y + 66.0, heading, pal.text, width);
+            p.text(Face::Semibold, 13.0, x, card.y + 66.0, &heading, pal.text, width);
             p.frame(list, 5.0, pal.field, pal.line);
             let clip = p.clip(list);
             for (slot, row) in self.hidden_entries().iter().skip(self.hidden_scroll).take(rows).enumerate() {
                 let r = Rect::new(x, list.y + slot as f32 * ROW_H, width, ROW_H);
                 let id = ROW + slot as u32;
-                if self.selected_hidden.as_ref() == Some(&row.record) || d.hover == Some(Target::Dialog(id)) {
+                let selected_row = self.selected_hidden.as_ref() == Some(&row.record);
+                let removable = Self::can_remove_hidden(row);
+                let is_ticked = removable && self.ticked_hidden.contains(&row.record);
+                if selected_row || d.hover == Some(Target::Dialog(id)) {
                     p.rbox(r.inset(2.0), 4.0, pal.selection);
                 }
-                p.text(Face::Semibold, 13.0, x + 10.0, r.y + 17.0, &row.record.original, pal.text, width - 20.0);
+                let tick = if removable { Tick::new(is_ticked) } else { Tick::disabled(false) };
+                let tick = if selected_row { tick.with_focus() } else { tick };
+                draw_tick(p, &pal, Rect::new(r.x + 12.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
+                let tx = r.x + 20.0 + TICK;
+                let tw = r.w - TICK - 32.0;
+                p.text(Face::Semibold, 13.0, tx, r.y + 17.0, &row.record.original, pal.text, tw);
                 let path = row.record.project.display().to_string();
-                let detail = row.blocked.as_deref().unwrap_or(&path);
-                p.text(Face::Ui, 12.0, x + 10.0, r.y + 35.0, detail, pal.muted, width - 20.0);
+                let detail = row.blocked.as_deref().or(row.remove_blocked.as_deref()).unwrap_or(&path);
+                p.text(Face::Ui, 12.0, tx, r.y + 35.0, detail, pal.muted, tw);
                 d.hits.push((r, Target::Dialog(id)));
             }
             p.restore(clip);
             let selected = self.selected_hidden();
             let detail = selected
-                .and_then(|r| r.blocked.as_deref())
+                .and_then(|r| r.blocked.as_deref().or(r.remove_blocked.as_deref()))
                 .or_else(|| self.hidden.as_ref().and_then(|rows| rows.as_ref().err()).map(String::as_str));
-            if let Some(detail) = detail {
-                p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, detail, pal.warn);
+            let (note, ink) = match detail {
+                Some(detail) => (detail, pal.warn),
+                None => (
+                    "Tick hidden duplicates to move them to the Recycle Bin, or select a row to restore it. Nothing is deleted permanently.",
+                    pal.muted,
+                ),
+            };
+            p.paragraph(Face::Ui, 12.0, x, list.bottom() + 10.0, width, note, ink);
+            let mut disabled = Vec::new();
+            if ticked_hidden == 0 {
+                disabled.push(REMOVE_HIDDEN);
             }
-            let disabled: &[u32] = if selected.is_some_and(|r| r.blocked.is_none()) { &[] } else { &[OK] };
+            if !selected.is_some_and(|r| r.blocked.is_none()) {
+                disabled.push(OK);
+            }
             let action = if selected.is_some_and(|r| r.can_forget) {
                 ("Forget this record", false, FORGET)
             } else {
@@ -804,8 +956,13 @@ impl DuplicatesDialog {
             d.footer_disabled(
                 p,
                 footer,
-                &[action, ("Found duplicates", false, SHOW_HIDDEN), ("Close", true, CANCEL)],
-                disabled,
+                &[
+                    ("Remove\u{2026}", false, REMOVE_HIDDEN),
+                    action,
+                    ("Found duplicates", false, SHOW_HIDDEN),
+                    ("Close", true, CANCEL),
+                ],
+                &disabled,
             );
             return;
         }
@@ -900,6 +1057,43 @@ impl DuplicatesDialog {
                 }
                 st.dialog = Some(Dialog::Duplicates(self));
             }
+            REMOVE_HIDDEN if self.show_hidden => {
+                let picked = self.picked_hidden_records();
+                if picked.is_empty() {
+                    st.dialog = Some(Dialog::Duplicates(self));
+                } else {
+                    let count = picked.len();
+                    let title = if count == 1 { "Remove hidden duplicate?" } else { "Remove hidden duplicates?" };
+                    let mut text = if count == 1 {
+                        format!(
+                            "Move the hidden duplicate \u{201c}{}\u{201d} to the Recycle Bin?\n\n\
+                             Switch verifies its exact file identity and contents before moving it. \
+                             You can restore it from the Recycle Bin; nothing is deleted permanently.",
+                            picked[0].original
+                        )
+                    } else {
+                        let shown: Vec<&str> = picked.iter().take(5).map(|r| r.original.as_str()).collect();
+                        let more = count.saturating_sub(shown.len());
+                        let list =
+                            if more > 0 { format!("{}, and {more} more", shown.join(", ")) } else { shown.join(", ") };
+                        format!(
+                            "Move {count} selected hidden duplicates ({list}) to the Recycle Bin?\n\n\
+                             Switch verifies each file's exact identity and contents before moving it. \
+                             You can restore them from the Recycle Bin; nothing is deleted permanently."
+                        )
+                    };
+                    if st.source.is_demo() {
+                        text.push_str("\n\nDemo: nothing is removed.");
+                    }
+                    st.confirm_scroll = 0.0;
+                    st.dialog = Some(Dialog::Confirm {
+                        title: title.into(),
+                        text,
+                        ok: "Move to Recycle Bin".into(),
+                        then: Pending::RemoveHidden { records: picked },
+                    });
+                }
+            }
             OK => {
                 if let Some(rows) = &self.rows {
                     let conflicts = conflicting_holder_keys(rows, &self.ticked);
@@ -929,8 +1123,11 @@ impl DuplicatesDialog {
             id if id >= ROW => {
                 let slot = (id - ROW) as usize;
                 if self.show_hidden {
-                    self.selected_hidden =
-                        self.hidden_entries().get(self.hidden_scroll + slot).map(|r| r.record.clone());
+                    if let Some(record) = self.hidden_entries().get(self.hidden_scroll + slot).map(|r| r.record.clone())
+                    {
+                        self.selected_hidden = Some(record.clone());
+                        self.toggle_hidden(&record);
+                    }
                 } else if let Some(key) = self.drawn_keys.get(slot).cloned() {
                     self.toggle_key(&key);
                 }
@@ -943,6 +1140,12 @@ impl DuplicatesDialog {
     /// Up and Down move the highlight, Space ticks it. True when the key was used.
     pub(crate) fn key(&mut self, key: &KeyName) -> bool {
         if self.show_hidden {
+            if matches!(key, KeyName::Space) {
+                if let Some(selected) = self.selected_hidden.clone() {
+                    self.toggle_hidden(&selected);
+                }
+                return true;
+            }
             let rows = self.hidden_entries();
             if rows.is_empty() || !matches!(key, KeyName::Up | KeyName::Down) {
                 return false;

@@ -316,6 +316,16 @@ session records (only files with a `cliSessionId` count); `sessions/` also holds
 files (only numeric `<pid>.json` is read); entrypoints seen are `cli`, `sdk-cli`, `sdk-ts` and
 `claude-desktop`.
 
+**Duplicate CLI logins and remembered login addresses (`accounts/logins.rs`).** When two or more
+accounts have the same live `oauthAccount.accountUuid` (and saved credentials), Switch warns in
+three places without reading `.claude.json` on the window thread: each affected entry in the top
+bar's account list names the other account(s) and the login email, a closable warning bar under
+the title bar names them and offers Sign in and Accounts, and the Accounts dialog shows the warning
+above each affected account's **Sign in to CLI** button (highlighted as primary). Whenever a
+background scan or launch-profile refresh reads a live `oauthAccount`, Switch remembers only its
+non-secret `accountUuid` → `{ email, displayName, account }` mapping in `account-logins.json` inside
+its own data folder (never tokens or credentials).
+
 ## Usage
 
 **Show usage** (Settings → Usage, on by default) controls both the figures and the credential read.
@@ -497,7 +507,10 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   state file is read whole up to 1 MiB and parsed again only when its size or modification time
   changed (`bridge::Scanner`); its fields are listed in the module. The list shows queued and
   running jobs first, then the 150 most recently ended, each newest first: the label (else the id),
-  worker and model, folder, running time and last tool (the call in flight while one runs). A job
+  worker, model and effort (the state file's `effort` when present, else the worker's `effort` in
+  `workers.json`, else the runner's known default such as `high (default)` for Antigravity Neon or
+  `medium (default)` for other Antigravity models, else `default`), folder, running time and last
+  tool (the call in flight while one runs). A job
   whose file says queued or running but whose `owner` pid has exited, or now belongs to a process
   created after the job, is **Owner gone** (the bridge's "lost"); its time stops at its last save.
   The folder and the shown output are read off the window's thread once a second while the tab
@@ -1154,7 +1167,7 @@ synthetic records). Anything else stays hidden rather than shown wrongly:
 | Shown as | Record |
 | --- | --- |
 | Thought | an assistant `thinking` block `{thinking, signature}` with text; about half have none (omitted thinking) and are not shown; thoughts sit inside a tool group without counting as calls. With `"thinkingDisplay":"updates"` on the record, the terminal shows the block's text as an answer line ("· …"), so Chat shows it as answer text |
-| Prompt | Claude Code wraps long pastes in newline-delimited tags with matching IDs (recorded in 2.1.332 and 2.1.346). The transcript reader removes the wrappers and keeps the original prompt text for display, Copy, and search; also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
+| Prompt | Claude Code wraps long pastes in newline-delimited `<pasted_content id="N">` tags with matching IDs (2.1.332 and 2.1.346); the transcript reader removes the wrappers (preserving literal or nested tags and keeping the original prompt text for display, Copy and search) and records each paste's byte range (`pastes`) so Switch can align its own record of sent paste cards with the transcript ("Long pastes as cards"); also an `attachment` `queued_command` with `commandMode: "prompt"` and `origin.kind: "human"`: a message typed while a turn ran, which Claude Code records only there (its `prompt` a string, or text and image blocks). It starts no turn and splits no turn's changed files; Claude Code's rewind list shows it where the transcript has it, so Rewind offers it as any prompt (recorded from 2.1.332 by `recorder compat`, script `queued`) |
 | Message from another session | 2.1.332: a `user` record with `isMeta: true`, `turnOrigin: "peer"` and `origin.kind: "peer"` starts the turn; during a turn the delivery is a `queued_command` attachment with `commandMode: "prompt"` and the same `origin` inside the attachment. Read `origin.name` and `origin.body`, falling back to the `from-name` attribute and text inside `<cross-session-message …>` in `message.content` or `attachment.prompt`. Both body sources drop the trailing advisory starting at the blank line before `<artifact-content-authored-by-others/>` |
 | Message from an agent | 2.1.330: a `user` record with `isMeta: true`, `turnOrigin: "peer"`, `origin.kind: "peer"`, and `origin.senderTaskId`, with an `<agent-message>` envelope in `message.content`. Show the nonempty `origin.body` and use `origin.name` if recorded. Ordinary mid-turn agent messages in attachments stay hidden |
 | Monitor event | 2.1.332: a task notification (next row) with `<summary>Monitor event: "…"</summary>` naming the monitor and an `<event>` holding its text |
@@ -1732,6 +1745,19 @@ from**) is gone, as it started handovers from 200K while subagents still ran. A 
 started for a session and was dropped or stopped is not started or offered again until the
 context has grown (`TabAuto::regrow`), so the same session does not hand over three times in
 eight minutes. The start log names the setting that decided ("set 250K of Opus 5.5's 1M").
+
+**Per-tab handover point** (owner, 2026-12-14). Any Claude tab can override the global **Hand over
+at** point (`TabAuto::point`, `Option<HardPoint>`) from the tab's context menu (**Hand over at…**),
+the command palette (**Hand over at…**), or by right-clicking the Context chip in Chat. The popup
+offers **Use the setting** (clears the override) and the same token, percentage, and Claude Code
+choices as **Settings → Handovers → Hand over at**. When set, the override replaces the global
+setting for that tab in both triggers (the fixed threshold and the agent window around it, including
+goal checks, hooks, notices, and start-log lines), and changing the global setting leaves overridden
+tabs alone. The Chat Context chip shows the override beside the token count (e.g., `120K / 400K`)
+with an accent highlight, and both the Context chip tooltip and the tab tooltip note the override.
+The override follows the tab across its own handover (both in place and into a new successor tab),
+across sleep/wake relaunches, and across saved/restored tabs (`handoverPoint` in
+`terminal-tabs.json`).
 
 **Claude Code would compact** shows, for the current account, where Claude Code's own compaction
 would come for the same two models and what in its settings decides it (its compaction window,
@@ -4124,8 +4150,16 @@ to another account" when it is resumed as another. So the plain Open (double-cli
 details pane's primary button, the palette) and **Open a copy** (`launch::fork`, `--fork-session`)
 take the account named by the transcript's last `session-owner` record when it is one of Switch's
 accounts, matched by each account's `.claude.json` `oauthAccount.accountUuid` (so only an account
-logged in to the CLI matches). The app is still the folder default's. With no owner record, or an
-owner that is none of Switch's, both Open and Open a copy take the folder default. Shift+double-click's
+logged in to the CLI matches). The app is still the folder default's. With no owner record, both
+Open and Open a copy take the folder default. When a session has an owner record that matches no
+current account in Switch, plain Open asks instead of falling straight into Claude Code's bare
+"another account" prompt: it looks up the owner's email from `account-logins.json` (populated on
+background scans from live `oauthAccount` blocks and, when an unknown owner is seen, from each
+account's `<cli_dir>/backups/.claude.json.backup.*` and Switch's `settings-backups/*-claude.json`,
+never on the window thread), says `"Started as <email>, which no account in Switch is signed in to."`,
+and offers signing the remembered (or fallback) account back in, opening as the fallback account
+(so Claude Code offers its copy), or **Open as…**. **Open a copy** still falls back to the folder
+default. Shift+double-click's
 JSON mode, **Open as…**, **Open in CLI** and **Open in Desktop** keep their previous behaviour
 (Claude Code then asks when accounts differ, and `account_copy.rs` adopts the copy). Only an
 automatic switch to the session's owner keeps the folder's default account (storing only the app
@@ -4538,11 +4572,33 @@ absent and a file at the original name stays listed. Switch checks it with a rea
 handle that allows concurrent reads, writes and renames on Windows. A size or
 modification-time change during the read leaves the row unverified. Switch calls it the
 visible transcript only after verifying both identity and digest. Choose **Forget this record** to remove
-that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
-and Forget also share an operation lock, so Forget cannot remove a record while its file
-is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping.
+that entry without touching the file. Index writes use a dedicated lock. Hide, Restore,
+Remove and Forget also share an operation lock, so Forget cannot remove a record while its file
+is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping
+(including a record whose removal was interrupted while staged).
 When the hidden index cannot be read, Switch skips pruning for that scan and Housekeeping
 reports that it could not verify the marks.
+
+**Removing hidden duplicates for good.** In **Hidden duplicates**, no row is ticked by default.
+Tick the entries to remove and choose **Remove…**; a confirmation dialog (with Cancel as the
+default button) names the chosen entries and explains that they are moved to the Recycle Bin,
+never hard-deleted. On Windows, removal runs on a background worker under the operation lock:
+Switch opens the project folder using its exact verbatim spelling without traversing symlinks or
+junctions, verifies the hidden file's saved identity and SHA-256 through an exclusive handle,
+checks that the path can be passed to the shell without stripping a trailing dot, trailing space,
+reserved device name or exceeding the Recycle Bin length limit (never falling back to a permanent
+delete), and checks that the drive's Recycle Bin accepts it. Before moving anything, Switch
+records a unique per-attempt staged filename (`<uuid>.rm-<nonce>`) in
+`hidden-duplicates.json`, renames the verified handle to that staged name, atomically reopens the
+same handle with read access and delete sharing (denying write sharing so bytes cannot change),
+re-checks the staged path right before recycling, moves it to the Recycle Bin, and verifies
+through the still-open guard handle that the exact file left the project directory with unchanged
+identity and digest before clearing the record. Whenever exact identity and content cannot be
+proved — including on Linux and macOS, where POSIX Trash APIs take a path and cannot exclude
+concurrent writers — Switch keeps the file and its record. Interrupted removals are recovered on
+later scans using only the record's saved provenance (never suffix-scanning directories, never
+traversing links or junctions, and verifying identity and digest before renaming back); entries
+on an offline drive stay recorded and retryable on subsequent scans without requiring a restart.
 Ordinary session-list Delete uses its existing implementation.
 
 ## Background notices and notification area
@@ -5642,10 +5698,22 @@ the input shows every segment in order, matching each card's marker separately (
 any point inside `[Pasted text #n +m lines]`, rejecting wrong card counts and never matching short
 typed text to a marker, while also accepting a paste shown verbatim). A JSON tab sends the same
 composed text and names each card's exact text in `inline_pastes`.
-The conversation shows the resulting prompt as ordinary text. Claude Code’s recorded paste wrappers
-are decoded by matching the opening and closing IDs and their line breaks. Literal tags in the
-paste or typed inline stay in the text. The draft-card viewer numbers CR, LF, and CRLF lines, and
-Copy from the draft or its viewer keeps the original line endings.
+When Switch sends a message with paste cards it pairs it with the prompt written to the transcript
+(`crates/core/src/pastes.rs`, `sent-pastes.json` beside `config.json`, storing only session IDs,
+prompt offsets and byte-range pairs). JSON sends pair by UUID, and terminal sends reserve prompt
+offsets in send order (keeping plain sends in the queue so later identical cards cannot steal their
+offset, discarding confirmed cancellations, and advancing past unrelated prompts so missed sends
+retire without blocking later cards). The record holds up to 500 sessions and 200 prompts each,
+within 8 MiB after merging under the file lock. A worker saves snapshots outside the UI lock and
+retries pending writes after contention. Chat, the Session view and the Sessions details reader
+decide sent-message cards strictly from that record, never by guessing from `<pasted_content>` tags:
+a paste-only message shows as a card, the same paste renders identically with or without a caption,
+typed multi-line messages stay plain text, and older messages with no record show as plain text as
+before. Clicking a sent or draft card opens its shared `Arc<str>` in the viewer titled "Pasted text"
+(numbering CR, LF and CRLF lines) with Copy, the bubble's Copy and right-click Copy message give the
+full message (all keeping original line endings on Windows), and Find searches inside cards directly
+without copying them. Up in the box brings a message with cards back as text; the text a rewind puts
+back is Claude Code's own (not seen with cards yet).
 
 **Local data.** File chips use the existing path quoting. Ctrl+V prefers clipboard text and pastes
 the picture when the clipboard holds only a picture. Use **Attach… → Paste picture** (or the new

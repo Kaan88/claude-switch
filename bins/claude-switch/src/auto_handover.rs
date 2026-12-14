@@ -52,6 +52,9 @@ pub const CLAUDE_PERCENT: u8 = 95;
 pub struct TabAuto {
     /// Started with Claude Code's own compaction off; only these tabs are watched.
     pub managed: bool,
+    /// Per-tab handover point override (`None` uses Settings › Handovers › "Hand over at").
+    /// Carried across handovers, sleep/wake relaunches, and saved/restored tabs.
+    pub point: Option<HardPoint>,
     /// Where the turn that gave the kept note started: a user prompt recorded past it drops the
     /// note (hours of the user's own work must not end in a roll on an old note).
     pub(crate) note_turn: Option<u64>,
@@ -901,12 +904,29 @@ impl TabAuto {
     fn has_note(&self, session: &str) -> bool {
         matches!(&self.note, Some(Note::Ready { session: of, note: Some(_), .. }) if of == session)
     }
+    /// This tab's handover point: its own override if set, else the global setting.
+    pub fn effective_point(&self, global: HardPoint) -> HardPoint {
+        self.point.unwrap_or(global)
+    }
+
+    /// Sets or clears (`None` = use the setting) this tab's handover point override.
+    /// Re-arms polling and window hints so the new threshold takes effect immediately.
+    pub fn set_point(&mut self, point: Option<HardPoint>) {
+        if self.point != point {
+            self.point = point;
+            self.stamp = None;
+            self.told = None;
+            self.small_told = false;
+        }
+    }
+
     /// The state for a new Claude Code process in the same tab (a sleeping tab woken): all of
-    /// it fresh, except what is told once per tab, which stays told (verification V1-N5,
-    /// 2026-12-01: the small-window notice came again at every wake).
+    /// it fresh, except what is told once per tab and the per-tab handover point override, which
+    /// stay (verification V1-N5, 2026-12-01: the small-window notice came again at every wake).
     pub(crate) fn relaunched(&self, managed: bool, hooks: bool) -> TabAuto {
         TabAuto {
             managed,
+            point: self.point,
             hooks,
             small_told: self.small_told,
             unwatched_told: self.unwatched_told,
@@ -1158,6 +1178,57 @@ pub fn point(model: Option<&str>, context: u64, limits: &Limits, set: HardPoint)
             let window = window(model, context, limits);
             (window, threshold(window, None, limits.percent))
         }
+    }
+}
+
+/// The token counts offered in Settings › Handovers › "Hand over at" and the per-tab menu.
+pub(crate) const TOKEN_STEPS: [u64; 6] = [150_000, 200_000, 250_000, 300_000, 400_000, 500_000];
+/// The percentages of the model's context offered in Settings › Handovers and the per-tab menu.
+pub(crate) const AUTO_STEPS: [u8; 6] = [25, 30, 40, 50, 60, 70];
+
+/// The handover point choices: token counts, percentages of the model's context, then Claude
+/// Code's own point; any extra saved point not among them is inserted in order.
+pub(crate) fn point_choices(extras: impl IntoIterator<Item = HardPoint>) -> Vec<HardPoint> {
+    let mut steps: Vec<_> = TOKEN_STEPS
+        .map(HardPoint::Tokens)
+        .into_iter()
+        .chain(AUTO_STEPS.map(HardPoint::Percent))
+        .chain([HardPoint::Claude])
+        .collect();
+    for saved in extras {
+        if !steps.contains(&saved) {
+            let at = steps
+                .iter()
+                .position(|step| match (step, saved) {
+                    (HardPoint::Tokens(a), HardPoint::Tokens(b)) => *a > b,
+                    (HardPoint::Percent(a), HardPoint::Percent(b)) => *a > b,
+                    (HardPoint::Percent(_) | HardPoint::Claude, HardPoint::Tokens(_)) => true,
+                    (HardPoint::Claude, HardPoint::Percent(_)) => true,
+                    _ => false,
+                })
+                .unwrap_or(steps.len());
+            steps.insert(at, saved);
+        }
+    }
+    steps
+}
+
+/// Full label for a handover point choice in Settings and the per-tab menu.
+pub(crate) fn point_choice_label(point: HardPoint) -> String {
+    match point {
+        HardPoint::Tokens(t) => format!("{} tokens", tokens_label(t)),
+        HardPoint::Percent(p) => format!("{p}% of the model's context"),
+        HardPoint::Claude => "Where Claude Code would compact".to_owned(),
+    }
+}
+
+/// Short label for a handover point in compact places (chips, hints, tooltips): "400K", "40%",
+/// "Claude".
+pub(crate) fn point_short_label(point: HardPoint) -> String {
+    match point {
+        HardPoint::Tokens(t) => tokens_label(t),
+        HardPoint::Percent(p) => format!("{p}%"),
+        HardPoint::Claude => "Claude".to_owned(),
     }
 }
 
@@ -1433,6 +1504,7 @@ fn handover_line(
 /// Only tabs started with compaction off are sampled, so this holds whatever the setting is now:
 /// such a tab has nothing else to keep its context in bounds (Off then asks, as Ask first).
 /// What is due for this sample (`rollover::decide`); in the fixed mode the threshold alone.
+#[cfg(test)]
 fn decision(
     sample: &Sample,
     prefs: &compact::Preferences,
@@ -1440,10 +1512,21 @@ fn decision(
     chain: &rollover::Chain,
     now: Instant,
 ) -> rollover::Decision {
-    let band = sample_band(sample, prefs, limits);
+    decision_for(sample, prefs.trigger, prefs.auto_point, limits, chain, now)
+}
+
+fn decision_for(
+    sample: &Sample,
+    trigger: rollover::Mode,
+    set: HardPoint,
+    limits: &Limits,
+    chain: &rollover::Chain,
+    now: Instant,
+) -> rollover::Decision {
+    let band = sample_band_for(sample, set, limits);
     let facts = rollover::Facts {
         // A window too small for the band runs the fixed rule (owner, 2026-12-01).
-        mode: rollover::effective(prefs.trigger, &band),
+        mode: rollover::effective(trigger, &band),
         session: &sample.session,
         context: sample.context,
         band,
@@ -1454,8 +1537,13 @@ fn decision(
     rollover::decide(&facts, chain, now)
 }
 
+#[cfg(test)]
 fn sample_band(sample: &Sample, prefs: &compact::Preferences, limits: &Limits) -> rollover::Band {
-    let (window, at) = point(sample.model.as_deref(), sample.context, limits, prefs.auto_point);
+    sample_band_for(sample, prefs.auto_point, limits)
+}
+
+fn sample_band_for(sample: &Sample, set: HardPoint, limits: &Limits) -> rollover::Band {
+    let (window, at) = point(sample.model.as_deref(), sample.context, limits, set);
     rollover::band(window, at)
 }
 
@@ -1897,7 +1985,8 @@ impl AppState {
                         (can_auto && !t.auto.ask).then(|| (t.auto.background_cursor.clone(), t.auto.floor(&session)));
                     let floor = t.auto.floor(&session);
                     let agent = (t.auto.chain.clone(), t.auto.has_note(&session));
-                    Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch, floor, agent))
+                    let set = t.auto.effective_point(prefs.auto_point);
+                    Some((t.id, session, file, old, cli_dir, background, t.auto.attachment_epoch, floor, agent, set))
                 })
                 .collect();
             self.compact.auto.next = Some(now + POLL);
@@ -1911,66 +2000,68 @@ impl AppState {
                 let samples = watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
-                    .filter_map(|(tab, session, file, old, cli_dir, background, attachment_epoch, floor, agent)| {
-                        let (chain, note_received) = agent;
-                        let sampled = stamp(&file)?;
-                        if Some(sampled) == old {
-                            return None;
-                        }
-                        // Here, off the window's thread, so the handover dialog's look at the
-                        // session's agent reads only what was added since (review M4).
-                        let _ = claude_switch_core::sessions::agent_setting(&file);
-                        let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
-                            if prefs.trigger == rollover::Mode::Agent {
-                                read_answer(&file, floor)?
-                            } else {
-                                let (context, model, ended) = read(&file)?;
-                                Answered {
-                                    context,
-                                    model,
-                                    ended,
-                                    answer: None,
-                                    turn: None,
-                                    prompt: None,
-                                    hook_answered: false,
-                                    sent_back: false,
-                                }
+                    .filter_map(
+                        |(tab, session, file, old, cli_dir, background, attachment_epoch, floor, agent, set)| {
+                            let (chain, note_received) = agent;
+                            let sampled = stamp(&file)?;
+                            if Some(sampled) == old {
+                                return None;
+                            }
+                            // Here, off the window's thread, so the handover dialog's look at the
+                            // session's agent reads only what was added since (review M4).
+                            let _ = claude_switch_core::sessions::agent_setting(&file);
+                            let Answered { context, model, ended, answer, turn, prompt, hook_answered, sent_back } =
+                                if prefs.trigger == rollover::Mode::Agent {
+                                    read_answer(&file, floor)?
+                                } else {
+                                    let (context, model, ended) = read(&file)?;
+                                    Answered {
+                                        context,
+                                        model,
+                                        ended,
+                                        answer: None,
+                                        turn: None,
+                                        prompt: None,
+                                        hook_answered: false,
+                                        sent_back: false,
+                                    }
+                                };
+                            let mut sample = Sample {
+                                tab,
+                                session,
+                                stamp: sampled,
+                                context,
+                                model,
+                                ended,
+                                background: Background::Unchecked,
+                                note_received,
+                                attachment_epoch,
+                                answer,
+                                turn,
+                                prompt,
+                                hook_answered,
+                                sent_back,
                             };
-                        let mut sample = Sample {
-                            tab,
-                            session,
-                            stamp: sampled,
-                            context,
-                            model,
-                            ended,
-                            background: Background::Unchecked,
-                            note_received,
-                            attachment_epoch,
-                            answer,
-                            turn,
-                            prompt,
-                            hook_answered,
-                            sent_back,
-                        };
-                        let limits = cli_dir
-                            .as_deref()
-                            .map(|dir| account_limits(dir, sample.model.as_deref()))
-                            .unwrap_or_default();
-                        let now = Instant::now();
-                        let due = !matches!(
-                            decision(&sample, &prefs, &limits, &chain, now),
-                            rollover::Decision::Wait | rollover::Decision::Force { .. }
-                        );
-                        if let Some((cursor, floor)) = background
-                            && due
-                        {
-                            let until = Instant::now() + BACKGROUND_SCAN;
-                            sample.background = scan_background(&cursor, &file, floor, &|| {
-                                cancel.cancelled() || Instant::now() >= until
-                            });
-                        }
-                        (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
-                    })
+                            let limits = cli_dir
+                                .as_deref()
+                                .map(|dir| account_limits(dir, sample.model.as_deref()))
+                                .unwrap_or_default();
+                            let now = Instant::now();
+                            let due = !matches!(
+                                decision_for(&sample, prefs.trigger, set, &limits, &chain, now),
+                                rollover::Decision::Wait | rollover::Decision::Force { .. }
+                            );
+                            if let Some((cursor, floor)) = background
+                                && due
+                            {
+                                let until = Instant::now() + BACKGROUND_SCAN;
+                                sample.background = scan_background(&cursor, &file, floor, &|| {
+                                    cancel.cancelled() || Instant::now() >= until
+                                });
+                            }
+                            (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
+                        },
+                    )
                     .collect();
                 let idle = idle_target.filter(|_| !cancel.cancelled()).and_then(|(tab, session, file, old)| {
                     let sampled = stamp(&file)?;
@@ -2101,7 +2192,8 @@ impl AppState {
             return false;
         }
         let limits = self.cached_limits(tab, model);
-        let points = point(model, context, &limits, self.config.compact.auto_point);
+        let set = tab.auto.effective_point(self.config.compact.auto_point);
+        let points = point(model, context, &limits, set);
         // A cancelled one is not looked at until the context grew: not about to hand over.
         context >= points.1 && !tab.resume_id.as_deref().is_some_and(|s| tab.auto.held_by_regrow(s, context, points))
     }
@@ -2132,7 +2224,8 @@ impl AppState {
             return false;
         }
         let limits = self.cached_limits(tab, model);
-        let (window, at) = point(model, context, &limits, self.config.compact.auto_point);
+        let set = tab.auto.effective_point(self.config.compact.auto_point);
+        let (window, at) = point(model, context, &limits, set);
         if tab.auto.held_by_regrow(session, context, (window, at)) {
             return false; // The watcher skips this sample after a cancel (review of M1).
         }
@@ -2199,14 +2292,15 @@ impl AppState {
             let in_place = rollover_in_place(self.config.compact.new_tab, tab, &sample.session);
             let status = tab.auto.background_status(Some(&sample.session));
             tab.auto.stamp = Some(sample.stamp);
-            let band = sample_band(&sample, &self.config.compact, &limits);
+            let set = tab.auto.effective_point(self.config.compact.auto_point);
+            let band = sample_band_for(&sample, set, &limits);
             // Decided per sample from the same window as the trigger, so a model change counts.
             let agent = rollover::effective(self.config.compact.trigger, &band) == rollover::Mode::Agent;
             toasts.extend(small_window_notice(tab, self.config.compact.trigger, &band));
             if agent {
                 tab.auto.chain.observe(&sample.session, sample.context);
             }
-            let points = point(sample.model.as_deref(), sample.context, &limits, self.config.compact.auto_point);
+            let points = point(sample.model.as_deref(), sample.context, &limits, set);
             if !tab.auto.regrown(&sample.session, sample.context, points) {
                 continue;
             }
@@ -2218,7 +2312,7 @@ impl AppState {
                 changed |= tab.drop_rollover_note(now);
             }
             sample.note_received = automatic && tab.auto.has_note(&sample.session);
-            let decided = decision(&sample, &self.config.compact, &limits, &tab.auto.chain, now);
+            let decided = decision_for(&sample, self.config.compact.trigger, set, &limits, &tab.auto.chain, now);
             changed |= drop_stale_note(tab, &sample, &decided, &band, (automatic, now));
             if let Some(dir) = hint_dir.as_deref().filter(|_| !agent && tab.auto.hooks) {
                 // Launched with the hooks, now on a window too small: they stay silent.
@@ -2422,9 +2516,9 @@ impl AppState {
         } else {
             // Asked about with the dialog: no note is asked for or kept for it (F62).
             t.auto.note = None;
+            let set = t.auto.effective_point(self.config.compact.auto_point);
             let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(session));
             if let Source::Real(roots) = &self.source {
-                let set = self.config.compact.auto_point;
                 const HOW: &str = "automatic, asks first";
                 match &decided {
                     Some(decided) => log_decided(roots, HOW, decided, set),
@@ -2437,7 +2531,7 @@ impl AppState {
             }
             self.ask_tab_compact(tab, Some(&account));
             let why = if wanted { " Approve a summary model once to let it run by itself." } else { "" };
-            let scale = scale_words(self.config.compact.auto_point);
+            let scale = scale_words(set);
             self.compact_notice(format!(
                 "The context is at {percent}% {scale}. Make a handover to continue in a new chat.{why}"
             ));
@@ -2475,7 +2569,7 @@ impl AppState {
             (false, true) => "idle offer, with the agent's handover note",
             (false, false) => "idle offer",
         };
-        let set = self.config.compact.auto_point;
+        let set = t.auto.effective_point(self.config.compact.auto_point);
         match &decided {
             Some(decided) => log_decided(&roots, how, decided, set),
             None => {
@@ -5251,6 +5345,90 @@ ROLLOVER: READY",
         assert_eq!(get(&settings, "claude-sonnet-4-6"), Some(550_000));
         assert_eq!(settings_window(&settings, None, &|_| None), None);
         assert_eq!(tokens("99999"), Some(MIN_COMPACT_WINDOW), "only the environment clamps");
+    }
+
+    #[test]
+    fn per_tab_override_beats_global_setting_for_fixed_and_agent_window() {
+        let mut st = AppState::new(Source::Demo, Some(false), Default::default());
+        st.config.compact.auto_point = HardPoint::Tokens(400_000);
+        st.config.compact.trigger = rollover::Mode::Agent;
+        let open_tab = |st: &mut AppState, session: &str| {
+            let id = st.tabs.open(
+                crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(session.into()), account: None },
+                crate::term::Term::empty((8, 4)),
+            );
+            st.tabs.get_mut(id).unwrap().auto.managed = true;
+            id
+        };
+        let a = open_tab(&mut st, "aaaaaaaa-0000-4000-8000-000000000001");
+        let b = open_tab(&mut st, "bbbbbbbb-0000-4000-8000-000000000002");
+        st.tabs.get_mut(a).unwrap().auto.set_point(Some(HardPoint::Tokens(150_000)));
+
+        let opus = Some("claude-opus-5-5");
+        let limits = Limits::default();
+        let chain = rollover::Chain::default();
+        let now = Instant::now();
+
+        // Fixed mode: at 160K, overridden tab A (150K) rolls over; global tab B (400K) waits.
+        let mut s = sample(160_000, true);
+        s.model = opus.map(str::to_owned);
+        let point_a = st.tabs.get(a).unwrap().auto.effective_point(st.config.compact.auto_point);
+        let point_b = st.tabs.get(b).unwrap().auto.effective_point(st.config.compact.auto_point);
+        assert_eq!(
+            decision_for(&s, rollover::Mode::Fixed, point_a, &limits, &chain, now),
+            rollover::Decision::Roll { percent: 16, note: None }
+        );
+        assert_eq!(decision_for(&s, rollover::Mode::Fixed, point_b, &limits, &chain, now), rollover::Decision::Wait);
+        assert!(st.auto_handover_reached(st.tabs.get(a).unwrap(), 160_000, opus));
+        assert!(!st.auto_handover_reached(st.tabs.get(b).unwrap(), 160_000, opus));
+
+        // Agent mode: tab A's band is open=135K, at=150K, force=165K.
+        // At 140K with a marker, tab A rolls over inside its own agent window; tab B does not.
+        let mut marked = sample(140_000, true);
+        marked.model = opus.map(str::to_owned);
+        marked.answer = Some("Step done.\n\nROLLOVER: READY".into());
+        assert_eq!(
+            decision_for(&marked, rollover::Mode::Agent, point_a, &limits, &chain, now),
+            rollover::Decision::Roll { percent: 14, note: Some("Step done.".into()) }
+        );
+        assert_eq!(
+            decision_for(&marked, rollover::Mode::Agent, point_b, &limits, &chain, now),
+            rollover::Decision::Wait
+        );
+        assert!(st.auto_rollover_marked(
+            st.tabs.get(a).unwrap(),
+            140_000,
+            opus,
+            Some((10, "Step done.\n\nROLLOVER: READY"))
+        ));
+        assert!(!st.auto_rollover_marked(
+            st.tabs.get(b).unwrap(),
+            140_000,
+            opus,
+            Some((10, "Step done.\n\nROLLOVER: READY"))
+        ));
+        // Running turn at 165K forces tab A (110% of 150K) while tab B waits.
+        let mut running = sample(165_000, false);
+        running.model = opus.map(str::to_owned);
+        assert_eq!(
+            decision_for(&running, rollover::Mode::Agent, point_a, &limits, &chain, now),
+            rollover::Decision::Force { percent: 16 }
+        );
+        assert_eq!(
+            decision_for(&running, rollover::Mode::Agent, point_b, &limits, &chain, now),
+            rollover::Decision::Wait
+        );
+
+        // Changing the global setting leaves overridden tab A alone, while tab B follows it.
+        st.tabs.get_mut(a).unwrap().auto.set_point(Some(HardPoint::Tokens(500_000)));
+        st.config.compact.auto_point = HardPoint::Tokens(200_000);
+        assert_eq!(st.tabs.get(a).unwrap().auto.point, Some(HardPoint::Tokens(500_000)));
+        assert!(!st.auto_handover_reached(st.tabs.get(a).unwrap(), 300_000, opus));
+        assert!(st.auto_handover_reached(st.tabs.get(b).unwrap(), 300_000, opus));
+
+        // Sleep/wake relaunch preserves the per-tab override.
+        let woken = st.tabs.get(a).unwrap().auto.relaunched(true, true);
+        assert_eq!(woken.point, Some(HardPoint::Tokens(500_000)));
     }
 }
 

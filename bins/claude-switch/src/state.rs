@@ -2,6 +2,7 @@
 //! scans on worker threads, the filtered and grouped list, the selection and its preview.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,36 @@ use crate::list::model::Filter;
 use crate::source::{Scan, Source};
 use crate::tabs::Tabs;
 use crate::winfile::WindowFile;
+
+/// Coalesces updates and retries starting from a fresh snapshot after contention.
+fn paste_writer(
+    file: PathBuf,
+    records: Arc<Mutex<claude_switch_core::pastes::Records>>,
+) -> std::sync::mpsc::SyncSender<()> {
+    use std::sync::mpsc;
+    let (writer, requests) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while requests.recv().is_ok() {
+            loop {
+                let snapshot = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                if snapshot.save(&file).is_ok() {
+                    break;
+                }
+                // Back off even during a burst of new records. The next snapshot includes them.
+                std::thread::sleep(Duration::from_millis(250));
+                match requests.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let latest = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                        let _ = latest.save(&file);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    writer
+}
 
 /// A worker woke the loop: the jobs are looked at (`Woke`), or a terminal's program wrote or
 /// ended (`Term`).
@@ -128,6 +159,7 @@ pub enum Target {
     InfoClose,
     /// The close of the shell failures' own bar.
     ShellClose,
+    DuplicateLoginClose,
     /// Copy all the shell failures (the bar shows only a few).
     ShellCopy,
     /// A button of a background handover in the Sessions strip or the details pane, by its id.
@@ -169,6 +201,8 @@ pub enum MenuKind {
     OpenAs,
     Row,
     Tab(u64),
+    /// Per-tab automatic handover point override menu (`tabcontrols::tab_handover_point_menu`).
+    TabHandoverPoint(u64),
     Chat(u64, crate::view::chat::MenuMode),
     /// Cut, Copy, Paste, Select all on a text field.
     Field(crate::fieldmouse::FieldId),
@@ -224,6 +258,11 @@ pub struct AppState {
     pub by_id: HashMap<String, usize>,
     pub running: Vec<Running>,
     pub statuses: HashMap<String, AccountStatus>,
+    /// Remembered non-secret `accountUuid` → email/account mapping loaded on background scans.
+    pub known_logins: claude_switch_core::accounts::KnownLogins,
+    /// Signature of the duplicate-login warning bar the user closed, so it stays closed until
+    /// the set of duplicate accounts changes.
+    pub duplicate_login_dismissed: Option<String>,
     /// Verified `.claude.json` stamp per account from the last background scan, so live identity
     /// checks only re-read `.claude.json` when its stamp changed.
     pub(crate) launch_profiles: crate::launch_profiles::Profiles,
@@ -282,6 +321,10 @@ pub struct AppState {
     pub splitter: Splitter,
     /// The selected session's conversation in the details, read-only.
     pub details_reader: Option<crate::view::reader::Reader>,
+    /// Which parts of the messages Switch sent from the message box were long pastes
+    /// (`claude_switch_core::pastes`), shared with every conversation view; `sent-pastes.json`.
+    pub sent_pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
+    sent_pastes_writer: Option<std::sync::mpsc::SyncSender<()>>,
     /// When the shown details conversation and the Workers tab are read again.
     pub feed_poll: Option<Instant>,
     /// The workers bridge's jobs (the Workers tab).
@@ -405,6 +448,17 @@ impl AppState {
         if !win_file.split.is_empty() {
             splitter.apply_setting(&win_file.split);
         }
+        // Which parts of the messages sent from the message box were long pastes
+        // (`claude_switch_core::pastes`): read once at start, kept for the run.
+        let (sent_pastes, sent_pastes_file) = match &source {
+            Source::Real(roots) => {
+                let file = claude_switch_core::pastes::Records::path(roots);
+                (claude_switch_core::pastes::Records::load(&file), Some(file))
+            }
+            Source::Demo => (Default::default(), None),
+        };
+        let sent_pastes = Arc::new(Mutex::new(sent_pastes));
+        let sent_pastes_writer = sent_pastes_file.map(|file| paste_writer(file, Arc::clone(&sent_pastes)));
         let mut s = AppState {
             source,
             config_baseline: config.clone(),
@@ -430,6 +484,8 @@ impl AppState {
             by_id: HashMap::new(),
             running: Vec::new(),
             statuses: HashMap::new(),
+            known_logins: Default::default(),
+            duplicate_login_dismissed: None,
             launch_profiles: Default::default(),
             usage,
             usage_warnings,
@@ -472,6 +528,8 @@ impl AppState {
             accounts_dd: Dropdown::new(Vec::<(String, String)>::new(), 0),
             splitter,
             details_reader: None,
+            sent_pastes,
+            sent_pastes_writer,
             feed_poll: None,
             workers: Default::default(),
             helper_probes: Vec::new(),
@@ -577,18 +635,48 @@ impl AppState {
         claude_switch_core::account(&self.config, slug).map_or(self.pal().muted, |a| a.color)
     }
 
+    /// Groups of two or more accounts currently signed in to the same CLI `accountUuid`.
+    pub fn duplicate_logins(&self) -> Vec<claude_switch_core::accounts::DuplicateLogin> {
+        claude_switch_core::accounts::duplicate_logins_from_statuses(&self.config.accounts, &self.statuses)
+    }
+
+    /// Stable key of the current duplicate-login set, so closing the warning bar hides it
+    /// until the set of affected accounts or login UUIDs changes.
+    pub fn duplicate_login_signature(dups: &[claude_switch_core::accounts::DuplicateLogin]) -> String {
+        dups.iter()
+            .map(|g| {
+                let slugs: Vec<&str> = g.accounts.iter().map(|a| a.slug.as_str()).collect();
+                format!("{}:{}", g.uuid, slugs.join(","))
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// Account slug the main window's duplicate-login bar offers to sign in again: the
+    /// currently selected account if it is in a duplicate group, else the first duplicate.
+    pub fn duplicate_login_sign_in_slug(&self) -> Option<String> {
+        let dups = self.duplicate_logins();
+        if dups.iter().any(|g| g.accounts.iter().any(|a| a.slug == self.config.current)) {
+            return Some(self.config.current.clone());
+        }
+        dups.first().and_then(|g| g.accounts.first()).map(|a| a.slug.clone())
+    }
+
     /// The dropdown's options again, from the accounts and their login states.
     pub fn rebuild_accounts(&mut self) {
+        let duplicates = self.duplicate_logins();
         let options: Vec<(String, String)> = self
             .config
             .accounts
             .iter()
             .map(|a| {
+                let dup = duplicates.iter().find(|g| g.accounts.iter().any(|x| x.slug == a.slug));
                 let signed = self.statuses.get(&a.slug).map(|s| s.cli_logged_in);
-                let label = match signed {
-                    Some(true) => format!("{} \u{2013} signed in", a.name),
-                    Some(false) => format!("{} \u{2013} not signed in", a.name),
-                    None => a.name.clone(),
+                let label = match (dup, signed) {
+                    (Some(g), _) => format!("{} \u{2013} {}", a.name, g.dropdown_note(&a.slug)),
+                    (None, Some(true)) => format!("{} \u{2013} signed in", a.name),
+                    (None, Some(false)) => format!("{} \u{2013} not signed in", a.name),
+                    (None, None) => a.name.clone(),
                 };
                 (a.slug.clone(), label)
             })
@@ -711,6 +799,7 @@ impl AppState {
         self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();
+        self.known_logins = scan.known_logins;
         self.install_launch_profiles(scan.launch_profiles);
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
         self.follow_started_owners();
@@ -826,10 +915,46 @@ impl AppState {
         }
         let wake = self.wake_fn();
         self.details_reader = if self.source.is_demo() {
-            crate::view::reader::Reader::demo(id, &session.file, &session.title, wake).ok()
+            crate::view::reader::Reader::demo(
+                id,
+                &session.file,
+                &session.title,
+                std::sync::Arc::clone(&self.sent_pastes),
+                wake,
+            )
+            .ok()
         } else {
-            Some(crate::view::reader::Reader::new(id, session.file.clone(), session.cwd.clone(), wake))
+            Some(crate::view::reader::Reader::new(
+                id,
+                session.file.clone(),
+                session.cwd.clone(),
+                std::sync::Arc::clone(&self.sent_pastes),
+                wake,
+            ))
         };
+    }
+
+    /// A message sent from the message box with cards has its record in the transcript: the
+    /// ranges of the prompt at `offset` of `session` that were pasted are kept, and the file is
+    /// written off the window's thread.
+    pub(crate) fn record_pastes(
+        &mut self,
+        session: Option<&str>,
+        paired: Vec<(u64, Vec<std::ops::Range<usize>>)>,
+    ) -> bool {
+        let (Some(session), false) = (session, paired.is_empty()) else { return false };
+        {
+            let mut records = self.sent_pastes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = crate::list::now_ms();
+            for (offset, ranges) in paired {
+                records.record(session, offset, &ranges, now);
+            }
+        }
+        if let Some(writer) = &self.sent_pastes_writer {
+            // A full channel already has a save scheduled for the latest records.
+            let _ = writer.try_send(());
+        }
+        true
     }
 
     /// Whether the details panel (with the selected session's counts) is on screen.

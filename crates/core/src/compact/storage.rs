@@ -142,6 +142,29 @@ impl HardPoint {
             Self::Claude => "claude",
         }
     }
+
+    /// Serializes a single point (used for per-tab overrides in saved tabs).
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::Tokens(t) => json!({"by": "tokens", "tokens": t}),
+            Self::Percent(p) => json!({"by": "percent", "percent": p}),
+            Self::Claude => json!({"by": "claude"}),
+        }
+    }
+
+    /// Parses a single point serialized by [`Self::to_json`]; returns `None` if absent or invalid.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        match value["by"].as_str()? {
+            "tokens" => value["tokens"].as_u64().filter(|n| AUTO_TOKENS.contains(n)).map(Self::Tokens),
+            "percent" => value["percent"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| AUTO_PERCENT.contains(n))
+                .map(Self::Percent),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
+    }
 }
 
 impl Preferences {
@@ -784,5 +807,18 @@ mod tests {
         let bad = Preferences::read(&json!({"idleOffer": {"enabled": true, "tokens": 5_000}}));
         assert!(bad.idle_offer);
         assert_eq!(bad.idle_tokens, DEFAULT_IDLE_TOKENS);
+    }
+
+    #[test]
+    fn hard_point_json_round_trips_and_rejects_out_of_range() {
+        for point in [HardPoint::Tokens(150_000), HardPoint::Tokens(400_000), HardPoint::Percent(40), HardPoint::Claude]
+        {
+            assert_eq!(HardPoint::from_json(&point.to_json()), Some(point));
+        }
+        assert_eq!(HardPoint::from_json(&json!({"by": "tokens", "tokens": 10})), None);
+        assert_eq!(HardPoint::from_json(&json!({"by": "percent", "percent": 10})), None);
+        assert_eq!(HardPoint::from_json(&json!({"by": "percent", "percent": 99})), None);
+        assert_eq!(HardPoint::from_json(&json!({"by": "unknown"})), None);
+        assert_eq!(HardPoint::from_json(&json!({})), None);
     }
 }

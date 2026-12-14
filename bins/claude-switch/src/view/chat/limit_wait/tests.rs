@@ -43,7 +43,18 @@ fn record(f: &mut Live, offset: u64, kind: ItemKind) {
 }
 
 fn prompt(f: &mut Live, offset: u64, text: &str) {
-    record(f, offset, ItemKind::Prompt { text: text.into(), pictures: Vec::new(), synthetic: false, queued: false });
+    record(
+        f,
+        offset,
+        ItemKind::Prompt {
+            text: text.into(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        },
+    );
     let info = &mut f.tab().pane.as_mut().unwrap().model.chat;
     info.prompt = Some(offset);
     info.latest = Some((offset + 1, ChatPhase::Active));

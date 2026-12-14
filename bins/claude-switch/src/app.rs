@@ -39,7 +39,7 @@ impl AppState {
             .map(|(_, t)| *t)
     }
 
-    fn rect_of(&self, t: Target) -> Option<Rect> {
+    pub(crate) fn rect_of(&self, t: Target) -> Option<Rect> {
         self.hits.iter().rev().find(|(_, h)| *h == t).map(|(r, _)| *r)
     }
 
@@ -223,6 +223,12 @@ impl AppState {
                 }
             }
             Target::ShellClose => self.shell_notice = Default::default(),
+            Target::DuplicateLoginClose => {
+                let dups = self.duplicate_logins();
+                if !dups.is_empty() {
+                    self.duplicate_login_dismissed = Some(AppState::duplicate_login_signature(&dups));
+                }
+            }
             Target::InfoClose => {
                 self.info = None;
                 self.check_again = None;
@@ -234,6 +240,14 @@ impl AppState {
             Target::Info(crate::cc_update::COPY_INSTALL) => self.cc_copy_install(),
             Target::Info(crate::switch_update::RESTART) => self.switch_update_action(now),
             Target::Info(topbar::RESET_SETTINGS) => self.reset_settings(now),
+            Target::Info(topbar::DUPLICATE_SIGN_IN) => {
+                if let Some(slug) = self.duplicate_login_sign_in_slug() {
+                    dialogs::sign_in(self, now, &slug);
+                }
+            }
+            Target::Info(topbar::DUPLICATE_ACCOUNTS) => {
+                self.dialog = Some(dialogs::accounts(self, now));
+            }
             Target::Info(crate::resume_tabs::TAKE_OVER) => self.autosave_take_over(now),
             Target::Info(crate::resume_tabs::REREAD) => self.autosave_reread(now, true),
             Target::Info(id) if id >= crate::handover_jobs::INFO_RETRY => {
@@ -295,6 +309,7 @@ impl AppState {
                     Some(self.row_anchor.take().unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)))
                 }
                 MenuKind::Tab(tab) => return self.tab_menu_chosen(cx.now(), tab, id),
+                MenuKind::TabHandoverPoint(tab) => return self.tab_handover_point_chosen(cx.now(), tab, id),
                 MenuKind::Chat(tab, mode) => return self.chat_menu_chosen(cx, tab, mode, id),
                 MenuKind::Field(field) => return self.field_menu_chosen(field, id),
                 MenuKind::Conversation(tab) => return self.conversation_menu_chosen(cx, tab, id),

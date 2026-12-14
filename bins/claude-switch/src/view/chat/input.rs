@@ -182,8 +182,14 @@ impl AppState {
 
     /// The tooltip of a control of the shown tab's session view.
     pub(crate) fn session_tip(&self, target: Target) -> Option<String> {
-        let Target::Chat(Control::Detail(hit)) = target else { return None };
         let tab = self.tabs.shown()?;
+        if target == Target::Chat(Control::Context) {
+            let point = tab.auto.effective_point(self.config.compact.auto_point);
+            let label = crate::auto_handover::point_short_label(point);
+            let source = if tab.auto.point.is_some() { "this tab's override" } else { "setting" };
+            return Some(format!("Hand over at {label} ({source}) · Right-click to change"));
+        }
+        let Target::Chat(Control::Detail(hit)) = target else { return None };
         let pane = tab.pane.as_ref()?;
         (hit.tab() == tab.id).then(|| super::side::Details::tip(&pane.model, hit)).flatten()
     }
@@ -576,6 +582,21 @@ impl AppState {
             }
             redraw |= shown
                 && (changed || catalog || suggested || reported || advanced || collected || recalled || queued || room);
+        }
+        let mut paired = Vec::new();
+        for tab in &mut self.tabs.list {
+            let Some(pane) = &mut tab.pane else { continue };
+            let session = pane.pinned_id().map(str::to_owned);
+            pane.chat.pair_pastes(&pane.model, session.as_deref());
+            let found = pane.chat.take_paired_pastes();
+            if !found.is_empty() {
+                paired.push((Some(tab.id) == active, session, found));
+            }
+        }
+        for (shown, session, found) in paired {
+            if self.record_pastes(session.as_deref(), found) && shown {
+                redraw = true;
+            }
         }
         redraw
     }
