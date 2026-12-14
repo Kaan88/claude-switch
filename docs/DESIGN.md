@@ -2041,6 +2041,36 @@ and the hook's ask is kept; an unreadable journal counts as open work. A compose
 for jobs keeps its first time, so its card's clock runs on and the ask's time limit ends it. The
 back-off of rebuilds for job reports starts again once no job is left to report.
 
+### Handover offer after a long idle
+
+When a tab with a large context is used again after its prompt cache's TTL has expired, its first
+request rewrites the whole context to the cache. **Settings → Handovers → Offer a handover after a
+long idle** (`compact.idleOffer.enabled`, on by default) and **Idle handover from**
+(`compact.idleOffer.tokens`, default 80K tokens, 40K–500K) offer a handover at that moment instead.
+
+The decision is a pure function in the core (`rollover::idle_offer`). `ChatInfo` records the newest
+assistant usage record's timestamp (`usage_ms`) and the prompt cache TTL reported by the transcript
+(`promptCacheRequested` `"1h"` / `"5m"`, or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`),
+defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription accounts' main conversations when
+a record reports neither. Post-compaction context (`effective_context`) is used when compacted.
+For terminal tabs whose Session view is hidden (`pane.model.chat` not polled), `auto_handover_tick`
+reads the shown tab's verified transcript tail off the UI thread when its file stamp changes.
+
+When the shown live tab is at rest (ended turn, nothing queued or staged, no handover in flight,
+not held by `rollover::Chain`), its context is at or above the threshold, and the elapsed time
+since `usage_ms` is at least the TTL, Switch shows a non-modal InfoBar at the top of the tab
+(in both Chat and terminal views): e.g. "This tab has been idle for 3 h and holds 240K tokens: the
+next message rewrites all of it to the cache. Hand over to a fresh session instead?" with **Hand
+over** and **Continue here**. In Chat, pressing Send for an ordinary message (not a slash command
+or shell command) while the offer is active holds the draft in the box so the user can choose
+before paying the rewrite.
+
+- **Hand over** starts Switch's existing in-place handover (or a new tab if **Where it continues**
+  is A new tab) with the summary built from the transcript alone (or an already-recorded note).
+  It never asks the cold session for a note: that request would itself pay the full cache rewrite.
+- **Continue here** dismisses the offer for that `(session, usage_ms)` idle period; a newer request
+  that later goes idle past the TTL re-arms it.
+
 ### Continuing in place
 
 A handover continues in the tab and CLI process that run the session, by default: from the
@@ -4191,8 +4221,30 @@ message taken and the tab following the new session; there it also refuses unles
 session other than the original. Every case uses the same checks, Recycle Bin path and mark
 cleanup as Delete session…; when a check fails then, the original is kept with a notice naming
 the reason (a handover opened in a new tab from the session's own tab therefore keeps it until that
-tab is closed and it is deleted by hand). `/switch-compact`, `compact --open` and automatic handover
-have no such option.
+tab is closed and it is deleted by hand). Automatic handover keeps the original at handover time so
+the new session can read the old transcript for details.
+
+**Removing a handed-over session once its successor is done.** With **Settings → Handovers → Remove
+a handed-over session once its successor is done** (`compact.cleanupHandedOver`, on by default),
+Switch's periodic scan and running poll run a background cleanup off the window thread
+(`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). For each
+session marked `handedOverTo`, once its successor has a started transcript (no pending launch pin,
+and at least one dated conversation turn) and either:
+
+- the successor is no longer running or open in any tab (including a sleeping tab), or
+- the successor has itself handed over to a started session (allowing older sessions in a handover
+  chain `A → B → C` to go while the newest predecessor stays for the active tip),
+
+the old session is moved to the Recycle Bin (or platform trash on Linux/macOS) through
+`delete::delete_unattended`, with the same checks as Delete session: unchanged original (no
+conversation turn timestamped after the successor's first turn, ignoring bookkeeping records, and
+unchanged under the delete lock), not pinned, not running or open in a tab, not ambiguous across
+accounts, and inside a configured account's `projects/` root. Its marks are cleaned through
+`Marks::forget_recycled` (preserving bare `parentSessionId` links for lineage) and its kept summary
+is removed from `meaning.json`. A failed or permanent check keeps the file, logs the reason, and
+skips that session until its state changes so it never retries in a tight loop. When one or more
+sessions are removed in a pass, Switch shows one short notice (e.g. "Removed 2 handed-over
+sessions; they are in the Recycle Bin").
 
 **A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
 dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other

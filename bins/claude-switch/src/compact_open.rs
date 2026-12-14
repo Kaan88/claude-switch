@@ -357,7 +357,7 @@ impl AppState {
 /// Operations belonging to this launch, never replayed as a new prompt after a restart.
 pub(crate) struct LaunchFollow {
     pub(crate) tab: u64,
-    parent: String,
+    pub(crate) parent: String,
     file: PathBuf,
     goal: claude_switch_core::goal::Handover,
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
