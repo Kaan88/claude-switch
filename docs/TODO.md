@@ -145,7 +145,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   pinned through spawn using the platform's file or process APIs (`bins/claude-switch/src/cc_update/own.rs`,
   `Probe::run` and `guard_spawn`; `bins/claude-switch/src/cc_update/lookup.rs`, `version_command`;
   `bins/claude-switch/src/term.rs`, `Term::spawn`; `bins/claude-switch/src/stream_tab.rs`, `spawn_stream`).
-- **Self-update on macOS and Linux: built, never tried for real** (owner, 2026-12-09): both are built on the toolkit (`mdshared_app::updater`, `appimage`, `bundle`; `bins/claude-switch/src/switch_update.rs`). Linux replaces the running `$APPIMAGE` with `claude-switch-x86_64.AppImage`; macOS unpacks `claude-switch-macos-<arch>.zip` and swaps the running `Claude Switch.app`, and says why when the bundle runs translocated, from its disk image or from a folder it cannot write to. The release writes all three entries into `claude-switch-update.txt` (`release.yml`, `write-switch-update.ps1`). Not yet done: an update from one real release to the next on a Mac (MACOS-PORT.md "Never run on a Mac") and on CachyOS from the AppImage, including Restart to update and the refusals above.
 - **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner to check: whose notification it was, which account's window was open, and whether the new window is the first account's.
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
@@ -223,12 +222,11 @@ Memory, CPU, sessions, first checks:
 
 - A Claude Code version chip (owner, 2026-12-13: deferred): in the status bar, "Claude Code 2.1.340 ✓" when up to date and checked, "2.1.340 · 2.1.346 waiting ⚠" when a newer version failed the daily check (tooltip names what Chat cannot read and the issue; a click opens it), "2.1.346 (not checked) ⚠" when installed outside Switch; small and grey when all is well.
 - Drop Chat over the terminal: not now; revisit once JSON mode is the default and runs the CLI's MCP tasks as well as the terminal.
-- Carrying one session on between Windows and Linux: not planned (the Linux port shipped in 0.1.20; Import sessions covers moving work).
 - Settings as in-window pages, then the toolkit's theme cards: deferred past this release (every page inline first, then `settings::Form::inline` with `show_as_theme_cards`).
 - The `fixed | agent` automatic handover setting: kept until a live run of the agent trigger (then removed after a week of clean logs).
 - Memory idea 3, restart a long-lived idle tab by size: parked for later.
-- 32. Font choices (interface, conversation, terminal and code fonts with sizes): deferred past this release; needs toolkit work first (see "Belongs elsewhere").
-- 62. Dark outline on dim glyphs in a translucent terminal: stays parked (app side done); needs the toolkit option below.
+- 32. Font choices (interface, conversation, terminal and code fonts with sizes): deferred past this release; needs toolkit work first (rows CS16 and CS17 of markdown-shared-rs's roadmap).
+- 62. Dark outline on dim glyphs in a translucent terminal: stays parked (app side done); needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
 
 ## Belongs elsewhere
 
@@ -239,13 +237,10 @@ The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merg
 - claude-workers: one shared MCP bridge for all tabs over a named pipe (about 325 MB); `BUN_OPTIONS=--smol` A/B on one job.
 - claude-workers: a way to cancel a queued job (only the bridge can).
 - claude-workers: `codexCommand`'s reading of `pwsh -Command 'a' ; 'b'`, doubled `''`, `bash -x script.sh` (Switch's own copy is fixed, 2026-12-07).
-- Toolkit, sent: CS3 (Insert, Shift+Insert, F13 and above) is an existing row; IME composition and AltGr input are CS27 (PR #316).
-- Toolkit: fonts for item 32 are existing rows CS16 (font families with a monospace flag) and CS17 (the interface-font setter).
-- Toolkit, sent: a uniform default background under `BackgroundOpacity`, for item 62, is CS26 (PR #316).
-- Release runbook: already in DESIGN.md ("run Actions › Claude Code withdrawals", around line 3092); nothing to move.
 
 ## Completed follow-ups
 
+- **Self-update on macOS and Linux** (owner, 2026-12-14: they work): checked by the owner on real machines.
 - **Open resumes a session in the folder's account, not the one that owns it** (owner, 2026-12-11;
   done 2026-12-13 on `todo/open-owner-account`): the plain Open (double-click, Enter, the details
   pane's button, the palette) and Open a copy now take the account named by the transcript's last
