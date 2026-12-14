@@ -49,8 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Warn when two accounts are signed in to the same login** (owner, 2026-12-14): Switch's "main" account was signed in as kaankasim88 until 2026-12-13 about 16:23, then as the same login as "idiot"; how it changed is not known (Switch's settings sync does not touch `oauthAccount`). Sessions started as kaankasim88 then opened as "main" and Claude Code said "This session belongs to another account", and #49 cannot help because no account in Switch has that owner any more. Show it in the account list and in Settings › Accounts when two accounts' `.claude.json` `oauthAccount.accountUuid` are equal (name both, say which login), and offer the account's sign-in.
-- **Name the owner when no account in Switch has it** (owner, 2026-12-14): when a session's last `session-owner.accountUuid` matches no current account, Open says which login started it ("Started as kaankasim88@gmail.com, which no account in Switch is signed in to") instead of leaving Claude Code's bare "another account" dialog. The address can come from the account's own `.claude.json` backups (`~/.claude/backups/.claude.json.backup.*`, `<config>/backups/`) or Switch's settings backups; remember uuid to address per account when Switch sees it. Offer: sign this account back in, open as another account (Claude Code then offers its copy), or Open as….
 - **Shell calls on the window thread** (owner, 2026-12-13: next release): the toolkit's `open_file` and `open_url`, the Recycle Bin deletes and the tray icon still call the shell on the window thread and can freeze Switch; move them off it as `shell_open.rs` did for the ChatGPT link.
   - Move launch preparation's settings sync, which parses whole profiles, off the window thread (`launch.rs`, `settings_sync/plan.rs`).
 - **Saved tabs and the checked Claude Code copy** (next release): carry forward #49's launch-time reservation
@@ -156,6 +154,11 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Two accounts on one login, and naming a session's missing owner** (owner, 2026-12-14; merged 2026-12-14, PR #62):
+  the account selector and the Accounts dialog name both accounts and offer the right sign-in; Open names the login
+  that started a session no account has, with sign back in, open as another account, or Open as…. Reads only the
+  login's name, email and id, never tokens. Checked: `cargo test --workspace` (3,234 passed), CI on Windows and Linux,
+  CodeQL (one false positive renamed away). Not checked: the live window.
 - **Remove hidden duplicates for good** (merged 2026-12-14, PR #70): selected hidden duplicates go to the Recycle Bin
   after an explicit confirm (Windows only: identity and SHA-256 checked by handle, staged, the record cleared only
   once that exact file left; Linux and macOS refuse and keep the file); recovery by provenance without link traversal;
