@@ -4243,14 +4243,32 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 
 ## Housekeeping
 
-**Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
-what is left behind, with sizes (`claude_switch_core::housekeeping`,
-`bins/claude-switch/src/housekeeping.rs`). It is a read-only inventory. It never writes, moves or
-deletes files. Scans run off the window thread while the page says "Looking…". Each scan carries a
-generation number so reopening the page drops stale results. **Look again** starts a fresh scan.
-`--demo` lists made-up rows.
+**Housekeeping…** (main menu, command palette, and Settings › Sessions) is a read-only page that
+groups what sessions leave behind, with sizes (`claude_switch_core::housekeeping`,
+`bins/claude-switch/src/housekeeping.rs`). It never writes, moves or deletes files. Scans run off
+the window thread while the page says "Looking…". Each scan carries a generation number so
+reopening the page drops stale results. **Look again** starts a fresh scan. `--demo` lists made-up
+rows.
 
-What it lists, in sections:
+`claude_switch_core::housekeeping::report` turns a scan and orphaned marks into a grouped report:
+
+- **Top summary**: total size across all groups and the two largest non-zero groups with their
+  counts and sizes (for example, `Build folders: 41 GB in 12 folders`).
+- **Collapsible groups ordered by total size, largest first**: Build folders, Git worktrees,
+  Folders that once were worktrees, Handover notes, and Orphaned session marks. Each header shows
+  its disclosure chevron, count, total size, and group-level detail (such as drive free space or
+  marks completeness). Empty groups and small groups (under 10 MB) start collapsed unless every
+  non-empty group is small, in which case the largest non-empty group starts expanded. Clicking a
+  header expands or collapses it, and expanded groups are remembered while the page stays open
+  (including across **Look again**).
+- **Items sorted by size, largest first** (with safer-to-remove items first on size ties). Each
+  row gives one plain line saying what the item is and, only where the scan knows, whether it
+  looks safe to remove by hand (for example, a merged and pushed worktree after checking
+  `git status`, a missing worktree whose registration can be pruned, or an empty former worktree
+  holding only `.git`). Where the scan does not know, it does not guess. Rows keep non-destructive
+  actions: **Open folder** (on Windows, for existing folders) and **Copy command** or **Copy path**.
+
+What it lists, in groups:
 
 - **Git worktrees** of the session folders' repositories (found through `grouping::project`,
   including repositories whose sessions are all in linked worktrees). The page runs `git version`
@@ -4272,7 +4290,7 @@ What it lists, in sections:
   at the session folders (and above them), beside the repository's linked worktrees, and in Claude
   Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
   repository. **Every former worktree is list-only**. Git can no longer verify the work it
-  contains. The row offers a command to open the folder for manual inspection.
+  contains. The row offers **Open folder** (on Windows) and **Copy path** for manual inspection.
 - **Handover notes** are list-only. Each saved note (`handover/<id>-<stamp>.md`) has a size,
   a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
   link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
@@ -4284,7 +4302,7 @@ What it lists, in sections:
   a handover's new session. If an account or saved import source cannot be read, the page
   reports the incomplete scan. Normal session refreshes prune marks after at least 90 days of
   observed absence (see "Recent sessions and local marks").
-- **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
+- **Build folders**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
   folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
   Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
   named folder, each folder directly in it, and each one's `target`. For each session folder,

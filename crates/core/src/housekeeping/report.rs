@@ -1,0 +1,759 @@
+//! Grouping, sorting, safety hints and summary for Housekeeping ([`Found`]).
+//!
+//! Pure functions over a scan result and orphaned marks: no filesystem or Git access.
+
+use std::path::{Path, PathBuf};
+
+use crate::compact::{HandoverMarker, HandoverNote};
+
+use super::{Build, Drive, Found, Loose, Worktree, size_text};
+
+/// Groups below this total size start collapsed by default (unless every non-empty group is small,
+/// in which case the largest non-empty group starts expanded).
+pub const SMALL_GROUP_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The category of a housekeeping group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GroupKind {
+    BuildFolders,
+    Worktrees,
+    FormerWorktrees,
+    HandoverNotes,
+    SessionMarks,
+}
+
+impl GroupKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::BuildFolders => "Build folders",
+            Self::Worktrees => "Git worktrees",
+            Self::FormerWorktrees => "Folders that once were worktrees",
+            Self::HandoverNotes => "Handover notes",
+            Self::SessionMarks => "Orphaned session marks",
+        }
+    }
+
+    pub fn empty_note(self) -> &'static str {
+        match self {
+            Self::BuildFolders => "None found",
+            Self::Worktrees => "None besides the session folders' repositories",
+            Self::FormerWorktrees => "None",
+            Self::HandoverNotes => "No saved notes",
+            Self::SessionMarks => "None",
+        }
+    }
+
+    fn unit(self, count: usize) -> &'static str {
+        match (self, count) {
+            (Self::BuildFolders, 1) => "folder",
+            (Self::BuildFolders, _) => "folders",
+            (Self::Worktrees, 1) => "worktree",
+            (Self::Worktrees, _) => "worktrees",
+            (Self::FormerWorktrees, 1) => "folder",
+            (Self::FormerWorktrees, _) => "folders",
+            (Self::HandoverNotes, 1) => "note",
+            (Self::HandoverNotes, _) => "notes",
+            (Self::SessionMarks, 1) => "mark",
+            (Self::SessionMarks, _) => "marks",
+        }
+    }
+
+    fn tie_order(self) -> u8 {
+        match self {
+            Self::BuildFolders => 0,
+            Self::Worktrees => 1,
+            Self::FormerWorktrees => 2,
+            Self::HandoverNotes => 3,
+            Self::SessionMarks => 4,
+        }
+    }
+}
+
+/// What the scan knows about whether an item looks safe to remove by hand.
+/// Ordered most-likely-safe first so size ties place safer items first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Safety {
+    /// Scan facts point toward safe manual cleanup (for example a merged, pushed worktree after
+    /// checking `git status`, a missing worktree registration, or an empty former worktree).
+    LikelySafe,
+    /// The scan does not know enough to judge safety (or the row is informational).
+    Unknown,
+    /// The scan found a reason to be cautious (in use, unmerged, unpushed, locked, unopened note,
+    /// or unverified files in a former worktree).
+    Keep,
+}
+
+/// Non-destructive action for a listed item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemAction {
+    /// Copy a read-only inspection command (for example `git -C <path> status`).
+    CopyCommand(String),
+    /// Copy the item's path on disk.
+    CopyPath(PathBuf),
+    /// Informational only; no copy action.
+    Info,
+}
+
+/// An orphaned `marks.json` entry supplied by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanMark {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+/// One row inside a [`Group`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportItem {
+    pub title: String,
+    /// One short plain line saying what it is and, when the scan knows, whether it looks safe to
+    /// remove by hand (with the scan's reasons).
+    pub summary: String,
+    /// Optional secondary line (for example the full path when `title` is a short name).
+    pub path_note: Option<String>,
+    pub size: u64,
+    pub safety: Safety,
+    pub action: ItemAction,
+    /// Existing folder on disk that "Open folder" can open, if any.
+    pub open_folder: Option<PathBuf>,
+}
+
+/// One collapsible section of the Housekeeping report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub kind: GroupKind,
+    pub title: &'static str,
+    pub items: Vec<ReportItem>,
+    pub total_size: u64,
+    pub count: usize,
+    /// Extra group-level detail (drive free space, or marks status).
+    pub detail: Option<String>,
+    /// Optional guidance shown when the group is expanded and empty.
+    pub empty_hint: Option<&'static str>,
+    /// Whether this group starts expanded by default.
+    pub default_expanded: bool,
+}
+
+impl Group {
+    /// Text shown beside/below the group title in its collapsible header.
+    pub fn header_detail(&self) -> String {
+        let mut base = if self.count == 0 {
+            self.kind.empty_note().to_owned()
+        } else if self.total_size > 0 {
+            format!("{} {}  ·  {}", self.count, self.kind.unit(self.count), size_text(self.total_size))
+        } else {
+            format!("{} {}", self.count, self.kind.unit(self.count))
+        };
+        if let Some(extra) = self.detail.as_deref().filter(|s| !s.is_empty()) {
+            base.push_str("  ·  ");
+            base.push_str(extra);
+        }
+        base
+    }
+}
+
+/// Grouped, sorted, and summarized view of a Housekeeping scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub total_size: u64,
+    pub summary: String,
+    pub groups: Vec<Group>,
+    pub problems: Vec<String>,
+}
+
+/// Builds a grouped, sorted, and summarized [`Report`] from a [`Found`] scan and orphaned marks.
+pub fn report(found: &Found, marks: &[OrphanMark], marks_total: usize) -> Report {
+    let mut groups = vec![
+        build_group(found),
+        worktree_group(found),
+        former_worktree_group(found),
+        handover_group(found),
+        marks_group(found, marks, marks_total),
+    ];
+
+    for group in &mut groups {
+        group.items.sort_by(|a, b| {
+            b.size.cmp(&a.size).then_with(|| a.safety.cmp(&b.safety)).then_with(|| a.title.cmp(&b.title))
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        b.total_size
+            .cmp(&a.total_size)
+            .then_with(|| (!a.items.is_empty()).cmp(&!b.items.is_empty()).reverse())
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.kind.tie_order().cmp(&b.kind.tie_order()))
+    });
+
+    // Collapse empty and small groups by default. If every non-empty group is small, expand the
+    // largest non-empty group so the page does not open completely folded.
+    let mut any_expanded = false;
+    for group in &mut groups {
+        group.default_expanded = !group.items.is_empty() && group.total_size >= SMALL_GROUP_BYTES;
+        any_expanded |= group.default_expanded;
+    }
+    if !any_expanded && let Some(first_non_empty) = groups.iter_mut().find(|g| !g.items.is_empty()) {
+        first_non_empty.default_expanded = true;
+    }
+
+    let total_size: u64 = groups.iter().map(|g| g.total_size).sum();
+    let summary = format_summary(total_size, &groups);
+
+    Report { total_size, summary, groups, problems: found.problems.clone() }
+}
+
+fn format_summary(total_size: u64, groups: &[Group]) -> String {
+    if total_size > 0 {
+        let mut parts = vec![format!("{} total", size_text(total_size))];
+        for group in groups.iter().filter(|g| g.total_size > 0).take(2) {
+            parts.push(format!(
+                "{}: {} in {} {}",
+                group.title,
+                size_text(group.total_size),
+                group.count,
+                group.kind.unit(group.count),
+            ));
+        }
+        parts.join("  ·  ")
+    } else {
+        let non_empty: Vec<String> = groups
+            .iter()
+            .filter(|g| g.count > 0)
+            .take(2)
+            .map(|g| format!("{} {}", g.count, g.kind.unit(g.count)))
+            .collect();
+        if non_empty.is_empty() {
+            "Nothing left behind".into()
+        } else {
+            format!("0 bytes total  ·  {}", non_empty.join("  ·  "))
+        }
+    }
+}
+
+fn name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn drives_text(drives: &[Drive]) -> Option<String> {
+    if drives.is_empty() {
+        return None;
+    }
+    Some(
+        drives
+            .iter()
+            .map(|d| format!("{} has {} free of {}", d.root.display(), size_text(d.free), size_text(d.total)))
+            .collect::<Vec<_>>()
+            .join("  ·  "),
+    )
+}
+
+fn build_group(found: &Found) -> Group {
+    let unchecked = found
+        .builds_using_includes
+        .iter()
+        .map(|folder| (folder, "Configured build folder not checked (config uses include)".to_owned()))
+        .chain(
+            found
+                .unchecked_default_builds
+                .iter()
+                .map(|(folder, reason)| (folder, format!("Default build folder not checked ({reason})"))),
+        )
+        .map(|(folder, summary)| ReportItem {
+            title: folder.display().to_string(),
+            summary,
+            path_note: None,
+            size: 0,
+            safety: Safety::Unknown,
+            action: ItemAction::Info,
+            open_folder: None,
+        });
+
+    let items: Vec<ReportItem> = found.builds.iter().map(build_item).chain(unchecked).collect();
+    let total_size = items.iter().map(|i| i.size).sum();
+    let count = items.len();
+    let empty_hint = if count == 0 {
+        Some("Name the folders cargo builds into in Settings › Sessions, Build folders.")
+    } else {
+        None
+    };
+    Group {
+        kind: GroupKind::BuildFolders,
+        title: GroupKind::BuildFolders.title(),
+        items,
+        total_size,
+        count,
+        detail: drives_text(&found.drives),
+        empty_hint,
+        default_expanded: false,
+    }
+}
+
+fn build_item(b: &Build) -> ReportItem {
+    ReportItem {
+        title: b.path.display().to_string(),
+        summary: format!("Cargo build output on {} — review before running cargo clean", b.drive.display()),
+        path_note: None,
+        size: b.size,
+        safety: Safety::Unknown,
+        action: ItemAction::CopyPath(b.path.clone()),
+        open_folder: Some(b.path.clone()),
+    }
+}
+
+fn worktree_group(found: &Found) -> Group {
+    let items: Vec<ReportItem> = found.worktrees.iter().map(worktree_item).collect();
+    let total_size = items.iter().map(|i| i.size).sum();
+    let count = items.len();
+    Group {
+        kind: GroupKind::Worktrees,
+        title: GroupKind::Worktrees.title(),
+        items,
+        total_size,
+        count,
+        detail: None,
+        empty_hint: None,
+        default_expanded: false,
+    }
+}
+
+fn worktree_item(w: &Worktree) -> ReportItem {
+    let branch = w.branch.as_deref().map_or_else(|| "detached".to_owned(), |b| format!("branch {b}"));
+    let (safety, summary) = worktree_assessment(w);
+    let command = if w.gone {
+        format!("git -C {} worktree prune --dry-run --verbose --expire now", shell_path(&w.repo))
+    } else {
+        format!("git -C {} status", shell_path(&w.path))
+    };
+    ReportItem {
+        title: format!("{}  ·  {branch}  ·  {}", name(&w.path), name(&w.repo)),
+        summary,
+        path_note: Some(w.path.display().to_string()),
+        size: w.size,
+        safety,
+        action: ItemAction::CopyCommand(command),
+        open_folder: (!w.gone).then(|| w.path.clone()),
+    }
+}
+
+fn worktree_assessment(w: &Worktree) -> (Safety, String) {
+    if w.gone {
+        if w.locked {
+            return (Safety::Keep, "Folder gone · locked in Git".into());
+        }
+        return (Safety::LikelySafe, "Folder gone · stale Git registration can be pruned".into());
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if w.busy {
+        parts.push("In use".into());
+    }
+    if w.locked {
+        parts.push("Locked in Git".into());
+    }
+    if w.prunable {
+        parts.push("Git marks this folder as prunable".into());
+    }
+
+    let safety = if let Some(error) = &w.history_error {
+        parts.push(format!("Commit history unavailable: {error}"));
+        if w.busy || w.locked { Safety::Keep } else { Safety::Unknown }
+    } else {
+        let merged_into = w.base.as_deref().zip(w.merged);
+        let looks_safe = !w.busy && !w.locked && matches!(merged_into, Some((_, true))) && w.unpushed == 0;
+        if looks_safe {
+            let base = w.base.as_deref().unwrap_or("main");
+            parts.push(format!("Merged into {base}, pushed — check git status before removing"));
+            Safety::LikelySafe
+        } else {
+            parts.push(match merged_into {
+                Some((base, true)) => format!("Merged into {base}"),
+                Some((base, false)) => format!("Not merged into {base}"),
+                None => "Merge status unknown".into(),
+            });
+            parts.push(match w.unpushed {
+                0 => "pushed".into(),
+                1 => "1 commit on no remote".into(),
+                n => format!("{n} commits on no remote"),
+            });
+            if w.busy || w.locked || matches!(merged_into, Some((_, false))) || w.unpushed > 0 {
+                Safety::Keep
+            } else {
+                Safety::Unknown
+            }
+        }
+    };
+
+    parts.push("Uncommitted work not checked".into());
+    (safety, parts.join("  ·  "))
+}
+
+fn former_worktree_group(found: &Found) -> Group {
+    let items: Vec<ReportItem> = found.loose.iter().map(loose_item).collect();
+    let total_size = items.iter().map(|i| i.size).sum();
+    let count = items.len();
+    Group {
+        kind: GroupKind::FormerWorktrees,
+        title: GroupKind::FormerWorktrees.title(),
+        items,
+        total_size,
+        count,
+        detail: None,
+        empty_hint: None,
+        default_expanded: false,
+    }
+}
+
+fn loose_item(l: &Loose) -> ReportItem {
+    let of = l
+        .repo
+        .as_deref()
+        .map_or_else(|| "its repository is gone".to_owned(), |r| format!("was a worktree of {}", name(r)));
+    let (safety, summary) = if l.busy {
+        let detail = l.error.as_deref().unwrap_or("only the old Git marker remains");
+        (Safety::Keep, format!("In use  ·  {of}  ·  {detail}"))
+    } else if let Some(error) = &l.error {
+        (Safety::Keep, format!("{of}  ·  {error}"))
+    } else {
+        (Safety::LikelySafe, format!("Looks safe to remove — {of}, only the old Git marker remains"))
+    };
+    ReportItem {
+        title: name(&l.path),
+        summary,
+        path_note: Some(l.path.display().to_string()),
+        size: l.size,
+        safety,
+        action: ItemAction::CopyPath(l.path.clone()),
+        open_folder: Some(l.path.clone()),
+    }
+}
+
+fn handover_group(found: &Found) -> Group {
+    let items: Vec<ReportItem> = found.notes.iter().map(note_item).collect();
+    let total_size = items.iter().map(|i| i.size).sum();
+    let count = items.len();
+    Group {
+        kind: GroupKind::HandoverNotes,
+        title: GroupKind::HandoverNotes.title(),
+        items,
+        total_size,
+        count,
+        detail: None,
+        empty_hint: None,
+        default_expanded: false,
+    }
+}
+
+fn note_item(note: &HandoverNote) -> ReportItem {
+    let (safety, summary) = match note.marker {
+        HandoverMarker::Unopened => (Safety::Keep, "Marked unopened — saved handover note".into()),
+        HandoverMarker::Absent => {
+            (Safety::Unknown, "Saved handover note  ·  no unopened marker (delivery unconfirmed)".into())
+        }
+        HandoverMarker::Unreadable => {
+            (Safety::Unknown, "Saved handover note  ·  unopened marker could not be checked".into())
+        }
+    };
+    ReportItem {
+        title: name(&note.path),
+        summary,
+        path_note: Some(note.path.display().to_string()),
+        size: note.size,
+        safety,
+        action: ItemAction::CopyPath(note.path.clone()),
+        open_folder: note.path.parent().map(Path::to_path_buf),
+    }
+}
+
+fn marks_group(found: &Found, marks: &[OrphanMark], total: usize) -> Group {
+    let detail = if found.transcripts_complete {
+        let uncertain = |id: &str| found.uncertain_transcripts.contains(&id.to_ascii_lowercase());
+        let uncertain_count = marks.iter().filter(|m| uncertain(&m.id)).count();
+        let mut detail = format!(
+            "{} of {total} entries have missing transcripts  ·  Switch prunes them after 90 days of observed absence",
+            marks.len() - uncertain_count
+        );
+        if uncertain_count > 0 {
+            detail.push_str(&format!("  ·  {uncertain_count} uncertain"));
+        }
+        detail
+    } else {
+        "Transcript check incomplete  ·  marks may be uncertain".into()
+    };
+
+    let items: Vec<ReportItem> = marks
+        .iter()
+        .map(|mark| {
+            let is_uncertain = found.uncertain_transcripts.contains(&mark.id.to_ascii_lowercase());
+            let summary = if is_uncertain {
+                format!("{}  ·  Uncertain: could not verify the hidden transcript", mark.id)
+            } else if mark.name.is_some() {
+                format!("{}  ·  Transcript missing", mark.id)
+            } else {
+                "Transcript missing".into()
+            };
+            ReportItem {
+                title: mark.name.as_deref().unwrap_or(&mark.id).to_owned(),
+                summary,
+                path_note: None,
+                size: 0,
+                safety: Safety::Unknown,
+                action: ItemAction::Info,
+                open_folder: None,
+            }
+        })
+        .collect();
+    let count = items.len();
+    Group {
+        kind: GroupKind::SessionMarks,
+        title: GroupKind::SessionMarks.title(),
+        items,
+        total_size: 0,
+        count,
+        detail: Some(detail),
+        empty_hint: None,
+        default_expanded: false,
+    }
+}
+
+/// Quotes `path` for the host shell (PowerShell on Windows, POSIX `sh` elsewhere).
+pub fn shell_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) { powershell_path(&path) } else { format!("'{}'", path.replace('\'', "'\"'\"'")) }
+}
+
+/// Quotes `path` for PowerShell, doubling straight and typographic apostrophes.
+pub fn powershell_path(path: &str) -> String {
+    let mut quoted = String::from("'");
+    for ch in path.chars() {
+        if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn wt(name: &str, size: u64, merged: Option<bool>, unpushed: usize) -> Worktree {
+        Worktree {
+            repo: PathBuf::from("/work/repo"),
+            path: PathBuf::from(format!("/work/{name}")),
+            branch: Some(name.into()),
+            base: merged.map(|_| "main".into()),
+            merged,
+            unpushed,
+            locked: false,
+            prunable: false,
+            gone: false,
+            size,
+            busy: false,
+            history_error: None,
+        }
+    }
+
+    #[test]
+    fn groups_are_ordered_largest_first_and_items_by_size_then_safety() {
+        let mut busy_wt = wt("busy-big", 500_000_000, Some(true), 0);
+        busy_wt.busy = true;
+        let found = Found {
+            worktrees: vec![
+                wt("small-safe", 100_000_000, Some(true), 0),
+                wt("tie-keep", 200_000_000, Some(false), 2),
+                wt("tie-safe", 200_000_000, Some(true), 0),
+                busy_wt,
+            ],
+            builds: vec![
+                Build { path: PathBuf::from("/cargo/a"), size: 1_000_000_000, drive: PathBuf::from("/") },
+                Build { path: PathBuf::from("/cargo/b"), size: 4_000_000_000, drive: PathBuf::from("/") },
+            ],
+            notes: vec![HandoverNote {
+                path: PathBuf::from("/app/handover/1-note.md"),
+                size: 8_000,
+                marker: HandoverMarker::Absent,
+            }],
+            transcripts_complete: true,
+            ..Found::default()
+        };
+        let marks = vec![OrphanMark { id: "s1".into(), name: Some("Old".into()) }];
+
+        let rep = report(&found, &marks, 2);
+
+        // Groups ordered by total_size descending, then non-empty before empty.
+        let kinds: Vec<GroupKind> = rep.groups.iter().map(|g| g.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                GroupKind::BuildFolders,
+                GroupKind::Worktrees,
+                GroupKind::HandoverNotes,
+                GroupKind::SessionMarks,
+                GroupKind::FormerWorktrees,
+            ]
+        );
+
+        // Build folders sorted largest first.
+        let builds = &rep.groups[0];
+        assert_eq!(builds.total_size, 5_000_000_000);
+        assert_eq!(builds.count, 2);
+        assert_eq!(builds.items[0].size, 4_000_000_000);
+        assert_eq!(builds.items[1].size, 1_000_000_000);
+
+        // Worktrees sorted by size desc, then safety (LikelySafe before Keep on ties).
+        let wts = &rep.groups[1];
+        let wt_titles: Vec<&str> = wts.items.iter().map(|i| i.title.as_str()).collect();
+        assert!(wt_titles[0].starts_with("busy-big"), "{wt_titles:?}");
+        assert!(wt_titles[1].starts_with("tie-safe"), "{wt_titles:?}");
+        assert!(wt_titles[2].starts_with("tie-keep"), "{wt_titles:?}");
+        assert!(wt_titles[3].starts_with("small-safe"), "{wt_titles:?}");
+
+        // Large groups expanded; small (<10 MB) and empty groups collapsed.
+        assert!(rep.groups[0].default_expanded); // Build folders: ~4.7 GB
+        assert!(rep.groups[1].default_expanded); // Worktrees: ~954 MB
+        assert!(!rep.groups[2].default_expanded); // Handover notes: 8 KB
+        assert!(!rep.groups[3].default_expanded); // Session marks: 0 bytes
+        assert!(!rep.groups[4].default_expanded); // Former worktrees: empty
+    }
+
+    #[test]
+    fn summary_reports_total_and_top_groups() {
+        let found = Found {
+            builds: vec![
+                Build { path: PathBuf::from("/cargo/a"), size: 20_000_000_000, drive: PathBuf::from("/") },
+                Build { path: PathBuf::from("/cargo/b"), size: 24_000_000_000, drive: PathBuf::from("/") },
+            ],
+            worktrees: vec![wt("done", 2_147_483_648, Some(true), 0)],
+            notes: vec![HandoverNote {
+                path: PathBuf::from("/app/handover/1-note.md"),
+                size: 4_096,
+                marker: HandoverMarker::Absent,
+            }],
+            transcripts_complete: true,
+            ..Found::default()
+        };
+
+        let rep = report(&found, &[], 0);
+        assert_eq!(rep.total_size, 44_000_000_000 + 2_147_483_648 + 4_096);
+        assert!(rep.summary.contains("total"), "{}", rep.summary);
+        assert!(rep.summary.contains("Build folders:"), "{}", rep.summary);
+        assert!(rep.summary.contains("in 2 folders"), "{}", rep.summary);
+        assert!(rep.summary.contains("Git worktrees:"), "{}", rep.summary);
+        assert!(rep.summary.contains("in 1 worktree"), "{}", rep.summary);
+        // Only top 2 groups in the summary line so it stays concise.
+        assert!(!rep.summary.contains("Handover notes:"), "{}", rep.summary);
+    }
+
+    #[test]
+    fn empty_scan_and_all_small_groups_behave_sensibly() {
+        let empty = report(&Found { transcripts_complete: true, ..Found::default() }, &[], 0);
+        assert_eq!(empty.total_size, 0);
+        assert_eq!(empty.summary, "Nothing left behind");
+        assert!(empty.groups.iter().all(|g| !g.default_expanded));
+
+        // Only small items (< SMALL_GROUP_BYTES): largest non-empty group starts expanded.
+        let small = Found {
+            notes: vec![HandoverNote {
+                path: PathBuf::from("/app/handover/n.md"),
+                size: 4_096,
+                marker: HandoverMarker::Absent,
+            }],
+            transcripts_complete: true,
+            ..Found::default()
+        };
+        let marks = vec![OrphanMark { id: "m1".into(), name: None }];
+        let rep = report(&small, &marks, 1);
+        assert_eq!(rep.groups[0].kind, GroupKind::HandoverNotes);
+        assert!(rep.groups[0].default_expanded);
+        assert!(!rep.groups[1].default_expanded);
+
+        // Zero-byte items only (marks): summary mentions them instead of "Nothing left behind".
+        let marks_only = report(&Found { transcripts_complete: true, ..Found::default() }, &marks, 1);
+        assert_eq!(marks_only.summary, "0 bytes total  ·  1 mark");
+        assert!(marks_only.groups[0].default_expanded);
+    }
+
+    #[test]
+    fn safety_hints_reflect_only_what_scan_knows() {
+        let mut gone = wt("missing", 0, Some(false), 1);
+        gone.gone = true;
+
+        let mut locked_gone = wt("missing-locked", 0, Some(true), 0);
+        locked_gone.gone = true;
+        locked_gone.locked = true;
+
+        let unknown_merge = wt("detached-base", 10, None, 0);
+        let merged_clean = wt("merged-ok", 20, Some(true), 0);
+
+        let found = Found {
+            worktrees: vec![gone, locked_gone, unknown_merge, merged_clean],
+            loose: vec![
+                Loose {
+                    path: PathBuf::from("/work/was-empty"),
+                    repo: Some(PathBuf::from("/work/repo")),
+                    size: 100,
+                    busy: false,
+                    error: None,
+                },
+                Loose {
+                    path: PathBuf::from("/work/was-files"),
+                    repo: Some(PathBuf::from("/work/repo")),
+                    size: 200,
+                    busy: false,
+                    error: Some("contains files from the former checkout".into()),
+                },
+            ],
+            notes: vec![
+                HandoverNote { path: PathBuf::from("/h/a.md"), size: 10, marker: HandoverMarker::Unopened },
+                HandoverNote { path: PathBuf::from("/h/b.md"), size: 10, marker: HandoverMarker::Absent },
+            ],
+            uncertain_transcripts: HashSet::from(["uncertain-id".into()]),
+            transcripts_complete: true,
+            problems: vec!["Git inventory not checked".into()],
+            ..Found::default()
+        };
+
+        let rep = report(&found, &[OrphanMark { id: "uncertain-id".into(), name: None }], 1);
+        assert_eq!(rep.problems, vec!["Git inventory not checked"]);
+
+        let wts = rep.groups.iter().find(|g| g.kind == GroupKind::Worktrees).unwrap();
+        let find_wt = |prefix: &str| wts.items.iter().find(|i| i.title.starts_with(prefix)).unwrap();
+
+        let ok = find_wt("merged-ok");
+        assert_eq!(ok.safety, Safety::LikelySafe);
+        assert!(ok.summary.contains("check git status") && ok.summary.contains("Uncommitted work not checked"));
+        assert!(ok.open_folder.is_some());
+
+        let unk = find_wt("detached-base");
+        assert_eq!(unk.safety, Safety::Unknown);
+        assert!(unk.summary.contains("Merge status unknown"));
+        assert!(!unk.summary.to_lowercase().contains("safe"));
+
+        let g = find_wt("missing ");
+        assert_eq!(g.safety, Safety::LikelySafe);
+        assert!(g.summary.contains("pruned"));
+        assert!(g.open_folder.is_none());
+
+        let gl = find_wt("missing-locked");
+        assert_eq!(gl.safety, Safety::Keep);
+
+        let loose = rep.groups.iter().find(|g| g.kind == GroupKind::FormerWorktrees).unwrap();
+        let empty_loose = loose.items.iter().find(|i| i.title == "was-empty").unwrap();
+        assert_eq!(empty_loose.safety, Safety::LikelySafe);
+        assert!(empty_loose.summary.contains("Looks safe to remove"));
+        let files_loose = loose.items.iter().find(|i| i.title == "was-files").unwrap();
+        assert_eq!(files_loose.safety, Safety::Keep);
+        assert!(!files_loose.summary.to_lowercase().contains("safe"));
+
+        let notes = rep.groups.iter().find(|g| g.kind == GroupKind::HandoverNotes).unwrap();
+        let unopened = notes.items.iter().find(|i| i.title == "a.md").unwrap();
+        assert_eq!(unopened.safety, Safety::Keep);
+        assert_eq!(unopened.open_folder, Some(PathBuf::from("/h")));
+        let absent = notes.items.iter().find(|i| i.title == "b.md").unwrap();
+        assert_eq!(absent.safety, Safety::Unknown);
+        assert!(absent.summary.contains("delivery unconfirmed"));
+    }
+}
