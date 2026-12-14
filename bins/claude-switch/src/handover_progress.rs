@@ -148,8 +148,9 @@ impl AppState {
     /// Open handover on a stopped card: its kept Markdown file, in the user's editor.
     pub(crate) fn open_stopped_handover(&mut self, since: Instant) {
         let Some(saved) = self.stopped_card(since).and_then(|(_, c)| c.saved.clone()) else { return };
-        if !mdshared_ui::platform::open_file(&saved, &["md"]) {
-            self.warn("Could not open the handover", format!("It is kept at {}.", saved.display()));
+        let hint = format!("It is kept at {}.", saved.display());
+        if let Err(e) = crate::shell_open::open_file("Could not open the handover", &saved, &["md"], Some(hint)) {
+            self.warn("Could not open the handover", format!("{e} It is kept at {}.", saved.display()));
         }
     }
 

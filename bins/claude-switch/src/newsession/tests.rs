@@ -635,6 +635,7 @@ fn settle_new_session(st: &mut AppState, now: Instant) {
         assert!(Instant::now() < end, "the folder check did not settle");
         std::thread::sleep(Duration::from_millis(5));
     }
+    st.settle_profile_jobs(now);
 }
 
 #[test]

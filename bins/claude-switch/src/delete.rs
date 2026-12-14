@@ -8,12 +8,25 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use claude_switch_core::Session;
-use claude_switch_core::delete::Bin;
+use claude_switch_core::delete::{Bin, Outcome};
+use mdshared_app::job::Job;
 use mdshared_ui::menu::{Item, MarkedItem};
 
 use crate::dialogs::{Dialog, Pending};
 use crate::source::Source;
-use crate::state::AppState;
+use crate::state::{AppState, PollJob, poll_job};
+
+/// How many Recycle Bin deletes may wait at once behind a wedged Explorer.
+const MAX_DELETE_IN_FLIGHT: usize = 4;
+
+/// A session deletion running off the window thread.
+pub struct PendingDelete {
+    pub id: String,
+    title: String,
+    file: PathBuf,
+    after: Option<&'static str>,
+    job: Job<Result<Outcome, String>>,
+}
 
 pub const DELETE_ROW: u32 = 67;
 /// The row menu's "Open a copy, then delete the original…".
@@ -85,7 +98,9 @@ pub fn marked(items: Vec<Item<u32>>) -> Vec<MarkedItem<u32>> {
 impl AppState {
     /// Why session `id` cannot be deleted now, as a short hint; `None` when it can.
     pub fn delete_block(&self, id: &str) -> Option<&'static str> {
-        if self.running_ids.contains(id) {
+        if self.delete_jobs.iter().any(|job| job.id == id) {
+            Some("Deleting")
+        } else if self.running_ids.contains(id) {
             Some("Running")
         } else if self.tab_holds(id) {
             Some("Open in a tab")
@@ -178,11 +193,11 @@ impl AppState {
         text
     }
 
-    /// The list's Delete button: checks again, deletes, says how it went.
+    /// The list's Delete button: checks again, starts the Recycle Bin delete off the window
+    /// thread, and reports the outcome when it finishes.
     pub fn delete_confirmed(&mut self, now: Instant, id: &str) {
         let title = self.by_id.get(id).map(|&i| self.title_of(&self.sessions[i]).to_owned()).unwrap_or_default();
-        let result = self.delete_session_as(id, false);
-        self.report_delete(now, &title, result, None);
+        self.start_delete(now, id, title, false, None);
     }
 
     /// Says how a deletion went. `after` names what came first (the copy, the handover), which
@@ -202,49 +217,89 @@ impl AppState {
         }
     }
 
-    /// Deletes session `id`, checking again first: not running in any account, not open in a
-    /// tab, not pinned (in this window or as saved). Then its own marks and kept summary go.
-    ///
-    /// Started by Switch itself (after a handover, from a timer): what could only be deleted for
-    /// good is kept (`delete_unattended`). The list's Delete uses [`Self::delete_session_as`].
-    pub fn delete_session(&mut self, id: &str) -> Deleted {
-        self.delete_session_as(id, true)
+    /// Starts moving session `id` to the Recycle Bin on a worker thread, after fast checks on the
+    /// window thread. The list and marks update only when the worker reports success
+    /// ([`Self::take_delete_jobs`]); an immediate refusal or `--demo` is reported right away.
+    pub fn start_delete(
+        &mut self,
+        now: Instant,
+        id: &str,
+        title: String,
+        unattended: bool,
+        after: Option<&'static str>,
+    ) {
+        if let Some(immediate) = self.queue_delete(id, title.clone(), unattended, after) {
+            self.report_delete(now, &title, immediate, after);
+        }
     }
 
-    /// As [`Self::delete_session`]; `unattended` false for the user's own Delete, where the shell
-    /// may ask before deleting for good.
-    pub fn delete_session_as(&mut self, id: &str, unattended: bool) -> Deleted {
+    /// Validates and queues a delete worker; returns `Some(result)` if finished immediately
+    /// without spawning (demo or refusal), or `None` once the worker is running.
+    fn queue_delete(
+        &mut self,
+        id: &str,
+        title: String,
+        unattended: bool,
+        after: Option<&'static str>,
+    ) -> Option<Deleted> {
         let Some(s) = self.by_id.get(id).map(|&i| self.sessions[i].clone()) else {
-            return Deleted::Kept("It is no longer in the list. Refresh and try again.".into());
+            return Some(Deleted::Kept("It is no longer in the list. Refresh and try again.".into()));
         };
         if let Some(block) = self.delete_block(id) {
-            return Deleted::Kept(block_text(block));
+            return Some(Deleted::Kept(block_text(block)));
         }
-        let Source::Real(roots) = &self.source else { return Deleted::Demo };
+        let Source::Real(roots) = &self.source else { return Some(Deleted::Demo) };
+        if self.delete_jobs.len() >= MAX_DELETE_IN_FLIGHT {
+            return Some(Deleted::Kept(
+                "All the slots for moving sessions to the Recycle Bin are taken: Explorer is not answering.".into(),
+            ));
+        }
         let roots = roots.clone();
+        let config = self.config.clone();
+        let owned_id = id.to_owned();
+        let file = s.file.clone();
+        let recycle = Arc::clone(&self.recycle);
         // This window moved the pin to the session `id` was handed over to, but that save has not
         // gone through yet: as saved, `id` is still pinned. "Unpin it first" would be wrong
         // here (it shows unpinned), so the notice says what is really waiting (the 0.1.9 review).
         let moved_to = self.marks.handed_over_to(id).filter(|to| self.marks.pinned(to)).map(str::to_owned);
-        let saved_pin = || {
-            let saved = claude_switch_core::marks::Marks::load(&roots).map_err(|e| e.to_string())?;
-            if !saved.pinned(id) {
-                return Ok(());
-            }
-            match moved_to.as_deref() {
-                Some(to) if !saved.pinned(to) => Err(PIN_NOT_SAVED.into()),
-                _ => Err(block_text("Pinned")),
-            }
+        let worker_id = owned_id.clone();
+        let worker_file = file.clone();
+        if self.details_reader.as_ref().is_some_and(|r| r.id == id) {
+            self.details_reader = None;
+        }
+        let job = match Job::start(self.wake_fn(), move |_, _| {
+            let saved_pin = || {
+                let saved = claude_switch_core::marks::Marks::load(&roots).map_err(|e| e.to_string())?;
+                if !saved.pinned(&worker_id) {
+                    return Ok(());
+                }
+                match moved_to.as_deref() {
+                    Some(to) if !saved.pinned(to) => Err(PIN_NOT_SAVED.into()),
+                    _ => Err(block_text("Pinned")),
+                }
+            };
+            let delete = if unattended {
+                claude_switch_core::delete::delete_unattended
+            } else {
+                claude_switch_core::delete::delete
+            };
+            delete(&roots, &config, &worker_id, &worker_file, recycle.as_ref(), saved_pin).map_err(|e| e.to_string())
+        }) {
+            Ok(job) => job,
+            Err(e) => return Some(Deleted::Kept(e.to_string())),
         };
-        let delete =
-            if unattended { claude_switch_core::delete::delete_unattended } else { claude_switch_core::delete::delete };
-        let outcome = match delete(&roots, &self.config, id, &s.file, self.recycle.as_ref(), saved_pin) {
-            Ok(outcome) => outcome,
-            Err(e) => return Deleted::Kept(e.to_string()),
-        };
+        self.delete_jobs.push(PendingDelete { id: owned_id, title, file, after, job });
+        None
+    }
+
+    /// Applies the post-delete cleanup on the window thread once the worker succeeded.
+    fn finish_delete(&mut self, id: &str, file: &std::path::Path, outcome: Outcome) -> Deleted {
+        let Source::Real(roots) = &self.source else { return Deleted::Demo };
+        let roots = roots.clone();
         let mut problems = Vec::new();
         if let Some(e) = &outcome.folder_error {
-            let folder = outcome.plan.folder.as_deref().unwrap_or(&s.file).display();
+            let folder = outcome.plan.folder.as_deref().unwrap_or(file).display();
             problems.push(format!("its folder {folder} was not moved ({e})."));
         }
         if let Some(link) = &outcome.plan.linked_folder {
@@ -267,6 +322,84 @@ impl AppState {
         }
         self.drop_session(id);
         if problems.is_empty() { Deleted::Done } else { Deleted::Partly(problems.join(" ")) }
+    }
+
+    /// Drains finished Recycle Bin delete workers, updating the list only on success.
+    pub fn take_delete_jobs(&mut self, now: Instant) -> bool {
+        if self.delete_jobs.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut still = Vec::new();
+        for pending in std::mem::take(&mut self.delete_jobs) {
+            match poll_job(&pending.job) {
+                PollJob::Pending => still.push(pending),
+                PollJob::Done(Ok(outcome)) => {
+                    let result = self.finish_delete(&pending.id, &pending.file, outcome);
+                    self.report_delete(now, &pending.title, result, pending.after);
+                    changed = true;
+                }
+                PollJob::Done(Err(why)) => {
+                    self.report_delete(now, &pending.title, Deleted::Kept(why), pending.after);
+                    if self.selected.as_deref() == Some(pending.id.as_str()) {
+                        self.load_details(&pending.id, false);
+                    }
+                    changed = true;
+                }
+                PollJob::Panicked => {
+                    let why = "The Recycle Bin worker stopped unexpectedly.".to_owned();
+                    self.report_delete(now, &pending.title, Deleted::Kept(why), pending.after);
+                    if self.selected.as_deref() == Some(pending.id.as_str()) {
+                        self.load_details(&pending.id, false);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        self.delete_jobs = still;
+        changed
+    }
+
+    /// Runs an unattended delete through the worker and waits for it (tests only).
+    #[cfg(test)]
+    pub fn delete_session(&mut self, id: &str) -> Deleted {
+        self.delete_session_as(id, true)
+    }
+
+    /// Runs a delete through the worker and waits for it (tests only).
+    #[cfg(test)]
+    pub fn delete_session_as(&mut self, id: &str, unattended: bool) -> Deleted {
+        let title = self.by_id.get(id).map(|&i| self.title_of(&self.sessions[i]).to_owned()).unwrap_or_default();
+        if let Some(immediate) = self.queue_delete(id, title, unattended, None) {
+            return immediate;
+        }
+        let pending = self.delete_jobs.pop().expect("queued delete job");
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            match poll_job(&pending.job) {
+                PollJob::Pending => {
+                    assert!(Instant::now() < deadline, "the delete worker did not finish");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                PollJob::Done(Ok(outcome)) => return self.finish_delete(&pending.id, &pending.file, outcome),
+                PollJob::Done(Err(why)) => return Deleted::Kept(why),
+                PollJob::Panicked => return Deleted::Kept("The Recycle Bin worker stopped unexpectedly.".into()),
+            }
+        }
+    }
+
+    /// Waits for all in-flight delete workers to finish (tests only).
+    #[cfg(test)]
+    pub fn settle_delete_jobs(&mut self, now: Instant) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            self.take_delete_jobs(now);
+            if self.delete_jobs.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the delete worker did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// Removes a deleted session's kept summary, in memory and in `meaning.json`.
@@ -322,8 +455,7 @@ impl AppState {
             if copy_written(&job.copy_file, &job.copy) {
                 // The copy is the same session under the other account: its name and pin first.
                 self.carry_to_copy(&job.original, &job.title, &job.copy, &job.copy_file);
-                let result = self.delete_session(&job.original);
-                self.report_delete(now, &job.title, result, Some("The copy is open."));
+                self.start_delete(now, &job.original, job.title, true, Some("The copy is open."));
                 shown = true;
             } else if job.tab.is_some_and(|t| self.tabs.get(t).is_none_or(|t| !t.term.running())) {
                 let why = "its copy's tab closed before Claude Code wrote the copy.".to_owned();
@@ -357,6 +489,7 @@ const PIN_NOT_SAVED: &str = "its pin moved to the new session, but marks.json co
 
 fn block_text(block: &str) -> String {
     match block {
+        "Deleting" => "It is already being moved to the Recycle Bin.".into(),
         "Running" => "It is running. Close it first.".into(),
         "Open in a tab" => "It is open in a tab. Close the tab first.".into(),
         "Pinned" => "It is pinned. Unpin it first.".into(),

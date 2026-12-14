@@ -207,6 +207,14 @@ master's `settings.json` is still missing or empty while another account has set
 failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
 change: it is saved, shared where it can be, and the accounts it did not reach are named.
 
+**Pre-launch settings sync runs off the window thread.** Before a GUI launch prepares its command
+(`launch::*_without_sync`), `launch_profiles.rs` compares a cheap metadata stamp of the sharing
+accounts' `settings.json`, `.claude.json` and `settings-sync.json` (`launch::settings_sync_stamp`)
+against the last completed sync. When anything changed, a background worker runs
+`launch::sync_settings_for` and refreshes any changed `LaunchProfile`s in the same job, then
+continues the launch on wake. A second launch for the same session, tab, new-session target or
+sign-in while that worker is running is deduplicated (`LaunchKey`) so it cannot race the first.
+
 **An account a sync could not write is behind, not changed.** Switch records the decision
 *before* copying files. If it cannot read or save that record, it stops. A separate file,
 `settings-sync.started`, remembers that a record existed: losing `settings-sync.json` alone
@@ -439,10 +447,15 @@ External terminals use a new console and pass the directory separately. There is
 or Windows Terminal delegation. Account directory junctions use a Windows filesystem call, not a
 shell. Explorer Reveal uses the same environment scrub as other direct launches. User-requested
 document, image and URL opens use OS associations; Switch does not control their environments.
-Opening a working folder in Explorer and a `codex:` link in the ChatGPT app used to call `ShellExecuteW` on the window thread, which waits on
-Explorer and froze the window once (2026-12-13). Now the call runs on a short-lived thread (`shell_open.rs`,
-COM apartment-threaded, one per target, at most four waiting); the cheap checks and immediate refusals stay on the window
-thread, and a refusal by the shell is shown when it arrives, in its own error bar (three lines, then “and N more”, with Copy for all of them) that never replaces another bar and stays until closed.
+Opening a working folder in Explorer, a `codex:` link in the ChatGPT app, and every user-requested
+document, picture or web link (`open_file`, `open_temp_file`, `open_url`) run on a short-lived
+thread (`shell_open.rs`, COM apartment-threaded on Windows, one per target, at most four waiting)
+rather than calling `ShellExecuteW` on the window thread, which waits on Explorer and froze the
+window once (2026-12-13). The cheap checks (allowed extension, existing file, `http://`/`https://`
+scheme) and immediate refusals stay on the window thread, and a refusal by the shell is shown when
+it arrives, in its own error bar (three lines, then “and N more”, with Copy for all of them) that
+never replaces another bar and stays until closed. Exported temporary pictures are removed if
+queuing or the shell fails.
 The call is `ShellExecuteExW` with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI` (the thread ends right after the call and has no owner window).
 NOASYNC does not cover a `codex:` link: the shell hands it to the app and does not wait, so a success means the shell accepted the link, not that the ChatGPT app opened a chat.
 This was not checked against a cold and a running ChatGPT app. A change in behaviour: before, an immediate shell refusal of the ChatGPT link kept the handover preview open;
@@ -4281,10 +4294,13 @@ It is refused, with the item disabled and the reason as its hint (Running, Open 
 Pinned), while the session runs (a live pid in any account's `sessions/`, including the
 desktop app's), while a tab of this window shows it, or while it is pinned. The confirmation
 names the title, folder and "moved to the Recycle Bin"; **Delete** is not the default button
-(Enter and Escape cancel). Pressing it checks again: the window's own state, the saved pin (another
-window may have pinned it), then, under the launch reservation lock, the running sessions of every
-account and launches reserved a moment ago; an incomplete running check refuses. `--demo` deletes
-nothing and says so. The Delete key still toggles **Session hidden**.
+(Enter and Escape cancel). Pressing it checks the window's own state on the window thread, releases any open details reader
+for that session (so Windows does not hold handles inside its folder), and runs the saved-pin
+check, launch reservation lock, running check and Recycle Bin move on a worker thread (at most four
+in flight; the row is marked Deleting and cannot be deleted twice). The session stays in the list
+until the worker reports success (`take_delete_jobs`), at which point its marks, summary and list
+row are removed; a refusal or shell failure leaves the session in the list and shows the error
+notice. `--demo` deletes nothing and says so. The Delete key still toggles **Session hidden**.
 
 **Delete the original afterwards.** The row menu's **Open a copy, then delete the original…**
 (after Open a copy) opens a copy as the current account after one confirmation (which carries the
@@ -4613,12 +4629,18 @@ without a bell is not detected. A very long turn whose user record has fallen ou
 tail cannot reliably be distinguished from the previous turn.
 
 The unpackaged Windows build uses `Shell_NotifyIcon` balloons rather than registered Windows
-toast activation. There is no installer or Start menu identity requirement. **Toast and mark**
-requests a balloon when the optional tray icon is present and flashes the taskbar once; without
-the icon it only marks and flashes. **Mark only** does not flash or request a balloon. Windows
-can suppress balloons. Clicking one opens its associated tab if still available. Explorer
-restart re-registers the icon. Close to tray hides the window only if the icon successfully
-registered; its Quit command uses the usual running-program confirmation.
+toast activation. There is no installer or Start menu identity requirement. Window subclassing and
+popup menus stay on the owning window thread as Windows requires, while every `Shell_NotifyIconW`
+call (add, version, tooltip modify, balloon, delete, including on `WM_NCDESTROY` and `Drop`) runs
+in FIFO order on a dedicated worker thread (`tray-shell`) so a wedged Explorer cannot freeze the
+window; completions wake the window with `Event::Pending`, stale results from before an Explorer
+restart are ignored by generation, and `Tray::pending()` stays true until the initial registration
+answers. **Toast and mark** requests a balloon when the optional tray icon is present and flashes
+the taskbar once; without the icon it only marks and flashes. **Mark only** does not flash or
+request a balloon. Windows can suppress balloons. Clicking one opens its associated tab if still
+available. Explorer restart re-registers the icon. Close to tray hides the window only if the icon
+successfully registered (and minimizes while registration is still pending); its Quit command uses
+the usual running-program confirmation.
 
 When usage warnings are on, running embedded Claude sessions can request their accounts'
 readings through the existing five-minute automatic throttle and cooldowns, even when hidden.

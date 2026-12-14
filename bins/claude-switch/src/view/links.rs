@@ -6,7 +6,6 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 use claude_switch_core::grouping::open_local_file;
-use mdshared_ui::platform;
 
 mod shell_logs;
 pub(super) use shell_logs::ShellLogs;
@@ -112,7 +111,11 @@ impl NamedFile {
         if reveal || !self.opens_in_its_app() {
             crate::run::reveal(path).is_ok()
         } else {
-            platform::open_file(path, DOCUMENT_TYPES)
+            let opened = crate::shell_open::open_file("Could not open the file", path, DOCUMENT_TYPES, None);
+            if let Err(e) = &opened {
+                crate::shell_open::global().report("Could not open the file", e.to_string());
+            }
+            opened.is_ok()
         }
     }
 

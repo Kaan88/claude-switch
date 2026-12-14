@@ -275,6 +275,42 @@ fn members<'a>(config: &'a Config, share: &Share) -> (&'a str, Vec<&'a Account>)
     )
 }
 
+/// Metadata stamp of the files a launch's settings sync would read, or `None` when no sync is
+/// needed (`members < 2` and no sync record). Cheap (`stat` only, never opens a file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStamp {
+    master: String,
+    files: Vec<(PathBuf, Option<(u64, u128)>)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Some((meta.len(), modified))
+}
+
+pub(crate) fn sync_stamp(roots: &Roots, config: &Config, share: &Share) -> Option<SyncStamp> {
+    let state = state_file(roots);
+    let (master, members) = members(config, share);
+    let state_stamp = file_stamp(&state);
+    if members.len() < 2 && state_stamp.is_none() {
+        return None;
+    }
+    let mut files = Vec::with_capacity(1 + members.len() * 2);
+    files.push((state, state_stamp));
+    for a in members {
+        let settings = a.cli_dir.join("settings.json");
+        files.push((settings.clone(), file_stamp(&settings)));
+        let profile = crate::accounts::claude_json(roots, a);
+        files.push((profile.clone(), file_stamp(&profile)));
+    }
+    if files.iter().all(|(_, stamp)| stamp.is_none()) {
+        return None;
+    }
+    Some(SyncStamp { master: master.to_owned(), files })
+}
+
 /// Brings every sharing account's settings to the same state (module docs). Errors writing one
 /// account do not stop the others; the first is returned after all were tried.
 pub fn sync(roots: &Roots, config: &Config, share: &Share) -> Result<Report, Refusal> {

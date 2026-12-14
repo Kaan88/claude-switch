@@ -519,7 +519,8 @@ impl AppState {
     /// its engine. The checks are "Open in CLI"'s (running, cold cache, the desktop app's record).
     pub fn open_json(&mut self, now: Instant, id: &str, account: String) {
         let (target, slug) = (id.to_owned(), account.clone());
-        if self.defer_for_profiles(Some(&account), move |st, now| st.open_json(now, &target, slug)) {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
+        if self.defer_for_launch(Some(&account), key, move |st, now| st.open_json(now, &target, slug)) {
             return;
         }
         let Some(&i) = self.by_id.get(id) else { return };
@@ -546,7 +547,8 @@ impl AppState {
     /// (`stream_tab::JsonOnce`). Where it cannot be, it opens through the terminal and says why.
     pub fn open_json_now(&mut self, now: Instant, id: &str, account: &str) {
         let (target, slug, folder) = (id.to_owned(), account.to_owned(), self.folder_choice_of(id));
-        if self.defer_for_profiles(Some(account), move |st, now| {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
+        if self.defer_for_launch(Some(account), key, move |st, now| {
             st.with_folder_choice(&target, folder, |st| st.open_json_now(now, &target, &slug));
         }) {
             return;
@@ -670,7 +672,8 @@ impl AppState {
         by_owner: bool,
     ) {
         let (target, slug) = (id.to_owned(), account.clone());
-        if self.defer_for_profiles(Some(&account), move |st, now| {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
+        if self.defer_for_launch(Some(&account), key, move |st, now| {
             st.open_with(now, &target, slug, app, automatic, by_owner)
         }) {
             return;
@@ -931,7 +934,8 @@ impl AppState {
 
     fn open_copy_with(&mut self, now: Instant, id: &str, account: String, automatic: bool, by_owner: bool) {
         let (target, slug) = (id.to_owned(), account.clone());
-        if self.defer_for_profiles(Some(&account), move |st, now| {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
+        if self.defer_for_launch(Some(&account), key, move |st, now| {
             st.open_copy_with(now, &target, slug, automatic, by_owner)
         }) {
             return;
@@ -1114,7 +1118,8 @@ impl AppState {
         };
         let target = id.clone();
         let choice = self.folder_choice_of(&id);
-        if self.defer_for_profiles(Some(&account), move |st, now| {
+        let key = Some(crate::launch_profiles::LaunchKey::Tab(tab));
+        if self.defer_for_launch(Some(&account), key, move |st, now| {
             if st
                 .tabs
                 .get(tab)
@@ -1201,7 +1206,8 @@ impl AppState {
     /// Reads the running sessions again, then resumes and starts.
     pub fn open_now(&mut self, now: Instant, id: &str, account: &str, app: App, automatic: bool, by_owner: bool) {
         let (target, slug, folder) = (id.to_owned(), account.to_owned(), self.folder_choice_of(id));
-        if self.defer_for_profiles(Some(account), move |st, now| {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
+        if self.defer_for_launch(Some(account), key, move |st, now| {
             st.with_folder_choice(&target, folder, |st| st.open_now(now, &target, &slug, app, automatic, by_owner));
         }) {
             return;
@@ -1222,7 +1228,8 @@ impl AppState {
     ) {
         let (target, slug, held_folder, held_fallback) =
             (id.to_owned(), account.to_owned(), folder.clone(), fallback.clone());
-        if self.defer_for_profiles(Some(account), move |st, now| {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(target.clone()));
+        if self.defer_for_launch(Some(account), key, move |st, now| {
             st.open_fallback(now, &target, &slug, app, held_folder, held_fallback)
         }) {
             return;
@@ -1360,7 +1367,8 @@ impl AppState {
     pub(crate) fn reopen(&mut self, now: Instant, intent: OpenIntent, settled: bool) {
         let held = intent.clone();
         let account = (!intent.automatic).then_some(intent.account.as_str());
-        if self.defer_for_profiles(account, move |st, now| st.reopen(now, held, settled)) {
+        let key = Some(crate::launch_profiles::LaunchKey::Session(intent.id.clone()));
+        if self.defer_for_launch(account, key, move |st, now| st.reopen(now, held, settled)) {
             return;
         }
         self.settled_for = settled.then(|| intent.id.clone());
@@ -1493,7 +1501,9 @@ impl AppState {
 
     pub(crate) fn approve_waiting_resume(&mut self, now: Instant, id: u64, approval: ResumeApproval) {
         let held = approval.clone();
-        if self.defer_for_profiles(Some(&approval.account), move |st, now| st.approve_waiting_resume(now, id, held)) {
+        let key = Some(crate::launch_profiles::LaunchKey::Tab(id));
+        if self.defer_for_launch(Some(&approval.account), key, move |st, now| st.approve_waiting_resume(now, id, held))
+        {
             return;
         }
         if let Err(error) = self.check_resume_approval(&approval) {
@@ -1752,8 +1762,9 @@ impl AppState {
     /// Settings › Chat says, and not remembered; the folder default keeps only account and app.
     pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path, json: bool) {
         let (retry_account, retry_folder) = (account.to_owned(), cwd.to_owned());
+        let key = Some(crate::launch_profiles::LaunchKey::NewSession(retry_account.clone(), retry_folder.clone()));
         if app == App::Cli
-            && self.defer_for_profiles(Some(account), move |st, now| {
+            && self.defer_for_launch(Some(account), key, move |st, now| {
                 st.new_session_now(now, app, &retry_account, &retry_folder, json)
             })
         {
@@ -2079,7 +2090,8 @@ impl AppState {
             && let Some(id) = pending_session(&then)
         {
             let (id, choice, held) = (id.to_owned(), self.folder_choice_of(id), then.clone());
-            if self.defer_for_profiles(account, move |st, now| {
+            let key = Some(crate::launch_profiles::LaunchKey::Session(id.clone()));
+            if self.defer_for_launch(account, key, move |st, now| {
                 st.with_folder_choice(&id, choice, |st| st.run_folder_pending(now, held));
             }) {
                 self.gone_folder_choice = None;

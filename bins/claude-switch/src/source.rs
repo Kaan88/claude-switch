@@ -241,7 +241,9 @@ impl Source {
         check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
     ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::resume_checked(roots, c, s, account, app, run, moved, check_login),
+            Source::Real(roots) => {
+                launch::resume_checked_without_sync(roots, c, s, account, app, run, moved, check_login)
+            }
             Source::Demo => demo::resume(s, account, app, run),
         }
     }
@@ -255,7 +257,7 @@ impl Source {
         check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
     ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::fork_checked(roots, c, s, account, new_id, check_login),
+            Source::Real(roots) => launch::fork_checked_without_sync(roots, c, s, account, new_id, check_login),
             Source::Demo => Ok(demo::fork(s, account)),
         }
     }
@@ -271,21 +273,21 @@ impl Source {
         check_login: impl FnOnce(&Account) -> Result<(), Refusal>,
     ) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::branch_checked(roots, c, s, account, new_id, check_login),
+            Source::Real(roots) => launch::branch_checked_without_sync(roots, c, s, account, new_id, check_login),
             Source::Demo => Ok(demo::branch(new_id, account)),
         }
     }
 
     pub fn new_session(&self, c: &Config, account: &str, app: App, cwd: &std::path::Path) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::new_session(roots, c, account, app, cwd),
+            Source::Real(roots) => launch::new_session_without_sync(roots, c, account, app, cwd),
             Source::Demo => Ok(demo::launch(account, "New session")),
         }
     }
 
     pub fn login(&self, c: &Config, account: &str) -> Result<Launch, Refusal> {
         match self {
-            Source::Real(roots) => launch::login(roots, c, account),
+            Source::Real(roots) => launch::login_without_sync(roots, c, account),
             Source::Demo => Ok(demo::launch(account, "Sign in")),
         }
     }

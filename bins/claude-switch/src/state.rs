@@ -295,6 +295,8 @@ pub struct AppState {
     pub recycle: std::sync::Arc<dyn claude_switch_core::delete::Bin>,
     /// Copies whose original is deleted once the copy's transcript is written (`delete`).
     pub copy_deletes: Vec<crate::delete::AfterCopy>,
+    /// Recycle Bin deletes currently running off the window thread (`delete`).
+    pub delete_jobs: Vec<crate::delete::PendingDelete>,
     /// Background scan and delete workers for "Clean up duplicates…" (`duplicates`).
     pub duplicates: crate::duplicates::State,
     /// Periodic background cleanup of handed-over sessions once their successor is done.
@@ -430,7 +432,11 @@ impl AppState {
     pub fn new(source: Source, forced_dark: Option<bool>, win_file: WindowFile) -> AppState {
         let (config, config_damaged) = source.load_config();
         // Changes made in one account since the app last ran (a /model there) reach the others.
-        let _ = source.settings_sync(&config);
+        let synced_stamp = if source.settings_sync(&config).is_ok() {
+            source.roots().and_then(|roots| claude_switch_core::launch::settings_sync_stamp(roots, &config))
+        } else {
+            None
+        };
         if !source.is_demo() {
             // Once per run, off the window's thread: Desktop is greyed out when it is not installed.
             std::thread::spawn(claude_switch_core::launch::detect_desktop);
@@ -486,7 +492,7 @@ impl AppState {
             statuses: HashMap::new(),
             known_logins: Default::default(),
             duplicate_login_dismissed: None,
-            launch_profiles: Default::default(),
+            launch_profiles: crate::launch_profiles::Profiles::with_synced_stamp(synced_stamp),
             usage,
             usage_warnings,
             notifications: Default::default(),
@@ -510,6 +516,7 @@ impl AppState {
             archive_count: 0,
             recycle: crate::delete::default_bin(),
             copy_deletes: Vec::new(),
+            delete_jobs: Vec::new(),
             duplicates: Default::default(),
             handed_over_cleanup: Default::default(),
             naming_job: None,
@@ -894,6 +901,9 @@ impl AppState {
     }
 
     pub(crate) fn load_details(&mut self, id: &str, again: bool) {
+        if self.delete_jobs.iter().any(|job| job.id == id) {
+            return;
+        }
         let Some(&i) = self.by_id.get(id) else { return };
         let session = self.sessions[i].clone();
         self.load_related(i);

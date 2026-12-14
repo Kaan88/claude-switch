@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use claude_switch_core::transcript::{Picture, Reader};
 use mdshared_text::image::{self, Image, Limits};
-use mdshared_ui::{platform, thumbs};
+use mdshared_ui::thumbs;
 
 pub(super) fn decode(bytes: &[u8], side: u32) -> io::Result<Image> {
     let image = image::decode(bytes, Limits::DEFAULT).map_err(io::Error::other)?;
@@ -38,9 +38,9 @@ pub fn preview(reader: &mut Reader, picture: &Picture, large: bool) -> io::Resul
 
 pub fn open(reader: &mut Reader, picture: &Picture) -> io::Result<()> {
     let bytes = reader.load_picture(picture)?;
-    let ext = match image::sniff(&bytes) {
-        image::Format::Png => "png",
-        image::Format::Jpeg => "jpg",
+    let (ext, allowed): (&str, &'static [&'static str]) = match image::sniff(&bytes) {
+        image::Format::Png => ("png", &["png"]),
+        image::Format::Jpeg => ("jpg", &["jpg"]),
         _ => return Err(io::Error::other("Unsupported picture format")),
     };
     let dir = std::env::temp_dir().join("claude-switch").join("pictures");
@@ -56,12 +56,9 @@ pub fn open(reader: &mut Reader, picture: &Picture) -> io::Result<()> {
         let _ = fs::remove_file(&path);
         return Err(error);
     }
-    if platform::open_file(&path, &[ext]) {
-        Ok(())
-    } else {
-        let _ = fs::remove_file(&path);
-        Err(io::Error::other("Could not open the exported picture"))
-    }
+    crate::shell_open::open_temp_file("Could not open the exported picture", path, allowed)
+        .map(|_| ())
+        .map_err(|e| io::Error::other(format!("Could not open the exported picture ({e})")))
 }
 
 #[cfg(test)]

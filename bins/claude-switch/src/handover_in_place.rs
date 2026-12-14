@@ -991,14 +991,19 @@ impl AppState {
 
     fn finish_delete_after(&mut self, request: DeleteAfter, outcome: Result<(), String>) {
         let DeleteAfter { old, title, stamp, .. } = request;
-        let result = match outcome {
+        let now = Instant::now();
+        match outcome {
             Ok(()) if stamp.is_some_and(|stamp| !self.original_unchanged(&old, stamp)) => {
-                crate::delete::Deleted::Kept("the original changed after the handover.".into())
+                self.report_delete(
+                    now,
+                    &title,
+                    crate::delete::Deleted::Kept("the original changed after the handover.".into()),
+                    Some(AFTER),
+                );
             }
-            Ok(()) => self.delete_session(&old),
-            Err(why) => crate::delete::Deleted::Kept(why),
-        };
-        self.report_delete(Instant::now(), &title, result, Some(AFTER));
+            Ok(()) => self.start_delete(now, &old, title, true, Some(AFTER)),
+            Err(why) => self.report_delete(now, &title, crate::delete::Deleted::Kept(why), Some(AFTER)),
+        }
     }
 }
 

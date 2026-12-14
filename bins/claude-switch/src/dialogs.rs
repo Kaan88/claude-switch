@@ -1012,6 +1012,13 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
 
 /// Opens the sign-in of an account's CLI in a terminal; false when it could not be started.
 pub(crate) fn sign_in(st: &mut AppState, now: Instant, slug: &str) -> bool {
+    let owned = slug.to_owned();
+    let key = Some(crate::launch_profiles::LaunchKey::Login(owned.clone()));
+    if st.defer_for_launch(Some(slug), key, move |st, now| {
+        sign_in(st, now, &owned);
+    }) {
+        return true;
+    }
     let name = st.account_name(slug);
     match st.source.login(&st.config, slug) {
         Ok(l) => {

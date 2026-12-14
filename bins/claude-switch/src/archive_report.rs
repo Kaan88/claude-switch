@@ -208,8 +208,13 @@ impl Report {
                 st.toast(format!("Demo: report saved, not opened ({})", path.display()), std::time::Instant::now());
             }
             (Self::Saved(path), OK) => {
-                if !platform::open_file(&path, &["md"]) {
-                    st.warn("Could not open report", path.display().to_string());
+                if let Err(e) = crate::shell_open::open_file(
+                    "Could not open report",
+                    &path,
+                    &["md"],
+                    Some(path.display().to_string()),
+                ) {
+                    st.warn("Could not open report", format!("{e} ({})", path.display()));
                 }
             }
             (report @ Self::Busy, _) => st.dialog = Some(Dialog::ArchiveReport(report)),

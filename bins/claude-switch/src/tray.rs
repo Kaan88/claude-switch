@@ -1,8 +1,15 @@
 //! Native notification-area integration. No installer, shortcut, COM activator or external process.
+//!
+//! `Shell_NotifyIconW` sends a synchronous message to Explorer's taskbar window and can hang when
+//! Explorer is wedged. Window subclassing and popup menus stay on the owning window thread as
+//! Windows requires; every `Shell_NotifyIconW` call runs in FIFO order on a dedicated worker
+//! thread and wakes the window with [`Event::Pending`] when state changes.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -17,9 +24,117 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1; // SDK: NIN_SELECT | NINF_KEY
 
 pub use crate::tray_menu::Event;
 
-type Callback = Box<dyn Fn(Event)>;
+type NotifyFn = fn(u32, &NOTIFYICONDATAW) -> i32;
+type SendEvent = Arc<dyn Fn(Event) + Send + Sync>;
+
+struct SubclassEntry {
+    restart: u32,
+    send: SendEvent,
+    worker: Option<Sender<TrayOp>>,
+}
+
 thread_local! {
-    static CALLBACKS: RefCell<HashMap<usize, (u32, Callback)>> = RefCell::default();
+    static CALLBACKS: RefCell<HashMap<usize, SubclassEntry>> = RefCell::default();
+}
+
+/// Privately owned `HICON` shared with the tray worker so `DestroyIcon` runs only after both the
+/// window and any in-flight `Shell_NotifyIconW` call are done with it.
+struct OwnedIcon(isize);
+
+impl OwnedIcon {
+    fn raw(&self) -> HICON {
+        self.0 as HICON
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: privately owned icon created by CreateIconFromResourceEx; no thread holds a
+            // reference to it anymore.
+            unsafe { DestroyIcon(self.0 as HICON) };
+        }
+    }
+}
+
+enum TrayOp {
+    Sync { generation: u64, hwnd: usize, icon: Arc<OwnedIcon>, tip: String, was_added: bool },
+    Delete { hwnd: usize },
+    Balloon { generation: u64, hwnd: usize, title: String, text: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayResult {
+    Synced { generation: u64, added: bool },
+    BalloonFailed { generation: u64 },
+}
+
+fn real_notify_icon(message: u32, data: &NOTIFYICONDATAW) -> i32 {
+    // SAFETY: callers build a matching cbSize and NUL-terminated fixed buffers in `data`.
+    unsafe { Shell_NotifyIconW(message, data) }
+}
+
+fn data_for(hwnd: usize) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd as HWND, uID: ICON, ..Default::default() }
+}
+
+fn spawn_worker(notify: NotifyFn, wake: Option<SendEvent>) -> Option<(Sender<TrayOp>, Receiver<TrayResult>)> {
+    let (op_tx, op_rx) = mpsc::channel::<TrayOp>();
+    let (res_tx, res_rx) = mpsc::channel::<TrayResult>();
+    std::thread::Builder::new()
+        .name("tray-shell".into())
+        .spawn(move || {
+            let mut added_on_worker = false;
+            while let Ok(op) = op_rx.recv() {
+                match op {
+                    TrayOp::Sync { generation, hwnd, icon, tip, was_added } => {
+                        let mut data = data_for(hwnd);
+                        data.uFlags = NIF_TIP | NIF_SHOWTIP;
+                        fill(&mut data.szTip, &tip);
+                        let mut added = false;
+                        if (was_added || added_on_worker) && notify(NIM_MODIFY, &data) != 0 {
+                            added = true;
+                        } else {
+                            data.uFlags |= NIF_MESSAGE | NIF_ICON;
+                            data.uCallbackMessage = CALLBACK;
+                            data.hIcon = icon.raw();
+                            if notify(NIM_ADD, &data) != 0 {
+                                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                                added = notify(NIM_SETVERSION, &data) != 0;
+                                if !added {
+                                    notify(NIM_DELETE, &data);
+                                }
+                            }
+                        }
+                        added_on_worker = added;
+                        if res_tx.send(TrayResult::Synced { generation, added }).is_ok()
+                            && let Some(wake) = &wake
+                        {
+                            wake(Event::Pending);
+                        }
+                    }
+                    TrayOp::Delete { hwnd } => {
+                        notify(NIM_DELETE, &data_for(hwnd));
+                        added_on_worker = false;
+                    }
+                    TrayOp::Balloon { generation, hwnd, title, text } => {
+                        let mut data = data_for(hwnd);
+                        data.uFlags = NIF_INFO;
+                        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+                        fill(&mut data.szInfoTitle, &title);
+                        fill(&mut data.szInfo, &text);
+                        if notify(NIM_MODIFY, &data) == 0
+                            && res_tx.send(TrayResult::BalloonFailed { generation }).is_ok()
+                            && let Some(wake) = &wake
+                        {
+                            wake(Event::Pending);
+                        }
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some((op_tx, res_rx))
 }
 
 struct Balloon {
@@ -36,42 +151,84 @@ struct Balloon {
 /// such balloon would hold every later notice back for the rest of the run.
 const BALLOON_STUCK: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
 pub struct Tray {
     hwnd: HWND,
-    icon: HICON,
+    icon: Option<Arc<OwnedIcon>>,
     added: bool,
+    sync_in_flight: bool,
+    generation: u64,
     requested_tip: Option<String>,
     queue: VecDeque<Balloon>,
     active: Option<Balloon>,
     shown_at: Option<Instant>,
+    worker: Option<Sender<TrayOp>>,
+    results: Option<Receiver<TrayResult>>,
+    wake: Option<SendEvent>,
+    notify: NotifyFn,
+}
+
+impl Default for Tray {
+    fn default() -> Self {
+        Self {
+            hwnd: std::ptr::null_mut(),
+            icon: None,
+            added: false,
+            sync_in_flight: false,
+            generation: 0,
+            requested_tip: None,
+            queue: VecDeque::new(),
+            active: None,
+            shown_at: None,
+            worker: None,
+            results: None,
+            wake: None,
+            notify: real_notify_icon,
+        }
+    }
 }
 
 impl Tray {
-    pub fn attach(&mut self, window: &Window, send: impl Fn(Event) + 'static) {
+    pub fn attach(&mut self, window: &Window, send: impl Fn(Event) + Send + Sync + 'static) {
         let Some(hwnd) = hwnd(window) else { return };
         if !self.hwnd.is_null() {
             return;
         }
+        let send: SendEvent = Arc::new(send);
+        let worker = self.ensure_worker(Some(Arc::clone(&send)));
         // SAFETY: HWND belongs to this UI thread; the callback and registered name have static lifetime.
         unsafe {
             let restart = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             if restart == 0 || SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) == 0 {
                 return;
             }
-            CALLBACKS.with(|callbacks| callbacks.borrow_mut().insert(hwnd as usize, (restart, Box::new(send))));
+            CALLBACKS.with(|callbacks| {
+                callbacks
+                    .borrow_mut()
+                    .insert(hwnd as usize, SubclassEntry { restart, send: Arc::clone(&send), worker });
+            });
             self.hwnd = hwnd;
-            self.icon = app_icon();
+            self.wake = Some(send);
+            self.icon = Some(Arc::new(OwnedIcon(app_icon() as isize)));
         }
+    }
+
+    fn ensure_worker(&mut self, wake: Option<SendEvent>) -> Option<Sender<TrayOp>> {
+        if let Some(tx) = &self.worker {
+            return Some(tx.clone());
+        }
+        let (tx, rx) = spawn_worker(self.notify, wake)?;
+        self.worker = Some(tx.clone());
+        self.results = Some(rx);
+        Some(tx)
     }
 
     pub fn enabled(&self) -> bool {
         self.added
     }
 
-    /// The icon is put in the tray before this answers: never waiting for it.
+    /// True while the initial registration is waiting for Explorer on the worker thread.
     pub fn pending(&self) -> bool {
-        false
+        self.sync_in_flight && !self.added
     }
 
     fn needs_sync(&self, tip: &str, force: bool) -> bool {
@@ -82,6 +239,7 @@ impl Tray {
         if self.hwnd.is_null() {
             return;
         }
+        self.drain_results();
         self.show_waiting();
         if !enabled {
             self.remove_icon();
@@ -91,54 +249,37 @@ impl Tray {
         if !self.needs_sync(&tip, force) {
             return;
         }
-        let mut data = self.data();
-        data.uFlags = NIF_TIP | NIF_SHOWTIP;
-        fill(&mut data.szTip, &tip);
-        // SAFETY: data has the matching cbSize and backed NUL-terminated fields; the shell copies it.
-        unsafe {
-            if self.added {
-                if Shell_NotifyIconW(NIM_MODIFY, &data) != 0 {
-                    self.requested_tip = Some(tip);
-                    return;
-                }
-                self.explorer_restarted();
-            }
-            data.uFlags |= NIF_MESSAGE | NIF_ICON;
-            data.uCallbackMessage = CALLBACK;
-            data.hIcon = self.icon;
-            if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
-                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                self.added = Shell_NotifyIconW(NIM_SETVERSION, &data) != 0;
-                if !self.added {
-                    Shell_NotifyIconW(NIM_DELETE, &data);
-                }
-            }
+        let Some(icon) = self.icon.clone() else { return };
+        let Some(tx) = self.ensure_worker(self.wake.clone()) else {
+            self.requested_tip = Some(tip);
+            return;
+        };
+        let generation = self.generation;
+        if tx
+            .send(TrayOp::Sync { generation, hwnd: self.hwnd as usize, icon, tip: tip.clone(), was_added: self.added })
+            .is_ok()
+        {
+            self.sync_in_flight = true;
         }
         // Even a failed registration must not retry on every terminal wake.
         self.requested_tip = Some(tip);
     }
 
     pub fn explorer_restarted(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.added = false;
+        self.sync_in_flight = false;
         self.requested_tip = None;
         self.queue.clear();
         self.active = None;
         self.shown_at = None;
     }
 
-    fn data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: ICON,
-            ..Default::default()
-        }
-    }
-
     fn remove_icon(&mut self) {
-        if self.added {
-            // SAFETY: notification data identifies only our window's icon.
-            unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data()) };
+        if self.added || self.sync_in_flight {
+            if let Some(tx) = &self.worker {
+                let _ = tx.send(TrayOp::Delete { hwnd: self.hwnd as usize });
+            }
             self.explorer_restarted();
         }
     }
@@ -198,13 +339,18 @@ impl Tray {
             return;
         }
         while let Some(balloon) = self.queue.pop_front() {
-            let mut data = self.data();
-            data.uFlags = NIF_INFO;
-            data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-            fill(&mut data.szInfoTitle, &balloon.title);
-            fill(&mut data.szInfo, &balloon.text);
-            // SAFETY: data is initialized, identifies our icon, and its string buffers remain live for the call.
-            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            let Some(tx) = &self.worker else {
+                continue;
+            };
+            if tx
+                .send(TrayOp::Balloon {
+                    generation: self.generation,
+                    hwnd: self.hwnd as usize,
+                    title: balloon.title.clone(),
+                    text: balloon.text.clone(),
+                })
+                .is_ok()
+            {
                 self.active = Some(balloon);
                 self.shown_at = Some(Instant::now());
                 break;
@@ -222,9 +368,35 @@ impl Tray {
     /// The menu is built when it is opened ([`Tray::menu`]); nothing is kept.
     pub fn set_menu(&mut self, _entries: Vec<(crate::tray_menu::Choice, String)>) {}
 
-    /// Only the Linux tray has events of its own to take.
+    /// Drains worker completions reported via [`Event::Pending`].
     pub fn events(&mut self) -> Vec<Event> {
+        self.drain_results();
         Vec::new()
+    }
+
+    fn drain_results(&mut self) {
+        let Some(rx) = &self.results else { return };
+        let mut received = Vec::new();
+        while let Ok(res) = rx.try_recv() {
+            received.push(res);
+        }
+        for res in received {
+            match res {
+                TrayResult::Synced { generation, added } if generation == self.generation => {
+                    self.sync_in_flight = false;
+                    self.added = added;
+                    if added {
+                        self.next_balloon();
+                    }
+                }
+                TrayResult::BalloonFailed { generation } if generation == self.generation => {
+                    self.active = None;
+                    self.shown_at = None;
+                    self.next_balloon();
+                }
+                TrayResult::Synced { .. } | TrayResult::BalloonFailed { .. } => {}
+            }
+        }
     }
 
     pub fn menu(&self, at: Option<(i32, i32)>, labels: &[String]) -> Option<usize> {
@@ -271,14 +443,11 @@ impl Drop for Tray {
         if bound {
             self.remove_icon();
         }
-        // SAFETY: the binding was for a still-live window on this thread; the privately owned icon
-        // came from CreateIconFromResourceEx and is no longer in the shell.
+        // SAFETY: the binding was for a still-live window on this thread. `OwnedIcon` drops the
+        // icon once the worker thread has also let go of it.
         unsafe {
             if bound {
                 RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS);
-            }
-            if !self.icon.is_null() {
-                DestroyIcon(self.icon);
             }
         }
     }
@@ -294,23 +463,22 @@ unsafe extern "system" fn subclass(
     _data: usize,
 ) -> LRESULT {
     if message == WM_NCDESTROY {
-        CALLBACKS.with(|callbacks| callbacks.borrow_mut().remove(&(hwnd as usize)));
-        let data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: ICON,
-            ..Default::default()
-        };
+        let removed = CALLBACKS.with(|callbacks| callbacks.borrow_mut().remove(&(hwnd as usize)));
+        if let Some(entry) = removed
+            && let Some(worker) = entry.worker
+        {
+            let _ = worker.send(TrayOp::Delete { hwnd: hwnd as usize });
+        }
         // SAFETY: this callback is on the window thread, during destruction of this very window.
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &data);
             RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS);
         }
     } else {
         CALLBACKS.with(|callbacks| {
             let callbacks = callbacks.borrow();
-            let Some((restart, send)) = callbacks.get(&(hwnd as usize)) else { return };
-            let event = if message == *restart && *restart != 0 {
+            let Some(entry) = callbacks.get(&(hwnd as usize)) else { return };
+            let restart = entry.restart;
+            let event = if message == restart && restart != 0 {
                 Some(Event::ExplorerRestarted)
             } else if message == CALLBACK && (lparam as u32 >> 16) == ICON {
                 match lparam as u32 & 0xffff {
@@ -327,7 +495,7 @@ unsafe extern "system" fn subclass(
                 None
             };
             if let Some(event) = event {
-                send(event);
+                (entry.send)(event);
             }
         });
     }
@@ -476,5 +644,85 @@ mod tests {
         assert!(tray.needs_sync("same", true), "before hiding the window");
         tray.explorer_restarted();
         assert!(tray.needs_sync("same", false));
+    }
+
+    #[test]
+    fn a_blocked_shell_notify_never_blocks_sync_keeps_fifo_order_and_wakes_on_completion() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BLOCK: AtomicBool = AtomicBool::new(true);
+        static OPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+        fn fake_notify(message: u32, _: &NOTIFYICONDATAW) -> i32 {
+            while BLOCK.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            OPS.lock().unwrap().push(message);
+            1
+        }
+
+        OPS.lock().unwrap().clear();
+        BLOCK.store(true, Ordering::SeqCst);
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let w = woke.clone();
+        let mut tray = Tray::default();
+        tray.hwnd = 1usize as HWND;
+        tray.icon = Some(Arc::new(OwnedIcon(0)));
+        tray.notify = fake_notify;
+        tray.wake = Some(Arc::new(move |ev| {
+            if ev == Event::Pending {
+                w.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let start = Instant::now();
+        tray.sync(true, "tip 1".into(), false);
+        assert!(start.elapsed() < Duration::from_secs(2), "sync returns without waiting for Explorer");
+        assert!(tray.pending(), "pending while initial NIM_ADD is in flight");
+        assert!(!tray.enabled());
+
+        BLOCK.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !woke.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "worker woke the window");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tray.events();
+        assert!(tray.enabled());
+        assert!(!tray.pending());
+        assert_eq!(*OPS.lock().unwrap(), vec![NIM_ADD, NIM_SETVERSION]);
+
+        woke.store(false, Ordering::SeqCst);
+        tray.sync(true, "tip 2".into(), false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !woke.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tray.events();
+        assert_eq!(*OPS.lock().unwrap(), vec![NIM_ADD, NIM_SETVERSION, NIM_MODIFY]);
+
+        tray.sync(false, String::new(), false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while OPS.lock().unwrap().len() < 4 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*OPS.lock().unwrap(), vec![NIM_ADD, NIM_SETVERSION, NIM_MODIFY, NIM_DELETE]);
+        assert!(!tray.enabled());
+    }
+
+    #[test]
+    fn stale_worker_results_from_before_explorer_restart_are_ignored() {
+        let mut tray = Tray::default();
+        let (tx, rx) = mpsc::channel();
+        tray.results = Some(rx);
+        tray.sync_in_flight = true;
+        tx.send(TrayResult::Synced { generation: tray.generation, added: true }).unwrap();
+        tray.explorer_restarted();
+        tray.events();
+        assert!(!tray.enabled(), "stale Synced from before restart must not mark tray enabled");
     }
 }
