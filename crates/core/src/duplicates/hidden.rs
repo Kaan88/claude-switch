@@ -430,7 +430,7 @@ fn remove_impl(
     let staged_shell = crate::delete::exact_shell_path(&staged_canonical).map_err(|e| {
         refused(format!("Cannot move the hidden duplicate to the Recycle Bin ({e}). The file was kept."))
     })?;
-    bin.check(&[hidden_shell.as_path()]).map_err(|e| {
+    bin.check_recycle_only(hidden_shell.as_path()).map_err(|e| {
         refused(format!(
             "The hidden duplicate was kept: {e}, so it would be deleted for good instead of moved to the Recycle Bin."
         ))

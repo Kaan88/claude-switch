@@ -26,6 +26,12 @@ pub trait Bin: Send + Sync {
     fn check(&self, _paths: &[&Path]) -> io::Result<()> {
         Ok(())
     }
+
+    /// Checks whether a single file can go to the Recycle Bin without ever falling back to a
+    /// permanent delete.
+    fn check_recycle_only(&self, path: &Path) -> io::Result<()> {
+        self.check(&[path])
+    }
 }
 
 /// The size of a file, or of a folder with everything in it (links not followed).
@@ -62,9 +68,6 @@ impl Bin for RecycleBin {
     #[cfg(windows)]
     fn recycle_only(&self, path: &Path) -> io::Result<()> {
         let plain = exact_shell_path(path)?;
-        if longest_path(path) >= TOO_LONG {
-            return Err(io::Error::other("the path is too long for the Recycle Bin"));
-        }
         recycle_windows_shell(&plain)
     }
 
@@ -109,11 +112,30 @@ impl Bin for RecycleBin {
         let _ = paths;
         Ok(())
     }
+
+    fn check_recycle_only(&self, path: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let plain = exact_shell_path(path)?;
+            if let Some(why) = windows_bin::refuses(&plain, size_of(path)) {
+                return Err(io::Error::other(why));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+        Ok(())
+    }
 }
 
-/// Past this full-path length (UTF-16 units) the Recycle Bin refuses a name: MAX_PATH less room
-/// for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
+/// Past this full-path length (UTF-16 units) the Recycle Bin refuses a folder tree: MAX_PATH less
+/// room for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
 pub const TOO_LONG: usize = 200;
+
+/// Maximum single-file path length (UTF-16 units) accepted by `SHFileOperationW` (`MAX_PATH - 1`).
+/// A single recycled file is stored flat as `$Rxxxxxx.<ext>` inside `$Recycle.Bin`, so only the
+/// input path itself is bounded by `MAX_PATH`.
+#[cfg(windows)]
+pub(crate) const MAX_SHELL_FILE_PATH: usize = 259;
 
 /// The longest full path in `path` and below it (links not followed).
 pub fn longest_path(path: &Path) -> usize {
@@ -275,7 +297,7 @@ fn recycle_windows_shell(plain: &Path) -> io::Result<()> {
 
 /// Strips `\\?\` for the Windows shell only when Win32 path normalization preserves every
 /// component's exact spelling (no trailing dot or space, no reserved device name, no UNC,
-/// and shorter than [`TOO_LONG`]).
+/// and within [`MAX_SHELL_FILE_PATH`]).
 #[cfg(windows)]
 pub(crate) fn exact_shell_path(path: &Path) -> io::Result<PathBuf> {
     use std::ffi::OsString;
@@ -296,9 +318,6 @@ pub(crate) fn exact_shell_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     let stripped_wide = wide.strip_prefix(&VERBATIM).unwrap_or(&wide);
-    if stripped_wide.len() >= TOO_LONG {
-        return Err(io::Error::other("the path is too long for the Recycle Bin"));
-    }
     let stripped = PathBuf::from(OsString::from_wide(stripped_wide));
     if !stripped.is_absolute() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
@@ -336,6 +355,9 @@ pub(crate) fn exact_shell_path(path: &Path) -> io::Result<PathBuf> {
                 }
             }
         }
+    }
+    if stripped_wide.len() > MAX_SHELL_FILE_PATH {
+        return Err(io::Error::other("the path is too long for the Recycle Bin"));
     }
     Ok(stripped)
 }

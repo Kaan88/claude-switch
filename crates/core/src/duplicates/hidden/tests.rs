@@ -498,8 +498,9 @@ fn remove_keeps_file_when_changed_or_bin_refuses_or_path_too_long() {
     assert!(bin.moved().is_empty());
     assert_eq!(fs::read_to_string(record.project.join(&record.hidden)).unwrap(), "modified content");
 
-    // 3. Path >= TOO_LONG -> exact_shell_path refuses instead of hard-deleting.
-    let long_path = PathBuf::from(format!(r"\\?\C:\{}\a.jsonl.switch-duplicate", "x".repeat(crate::delete::TOO_LONG)));
+    // 3. Path > MAX_SHELL_FILE_PATH -> exact_shell_path refuses instead of hard-deleting.
+    let long_path =
+        PathBuf::from(format!(r"\\?\C:\{}\a.jsonl.switch-duplicate", "x".repeat(crate::delete::MAX_SHELL_FILE_PATH)));
     assert!(crate::delete::exact_shell_path(&long_path).is_err());
 }
 

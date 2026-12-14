@@ -742,7 +742,7 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
 #[cfg(windows)]
 #[test]
 fn selected_hidden_duplicates_require_confirmation_and_move_to_recycle_bin() {
-    let mut f = fixture("cs-dup-remove-hidden");
+    let mut f = fixture("d-rm");
     let bin = Arc::new(claude_switch_core::delete::FolderBin::new(f.root.join("bin"), f.root.clone()));
     f.st.recycle = bin.clone();
 
@@ -762,6 +762,8 @@ fn selected_hidden_duplicates_require_confirmation_and_move_to_recycle_bin() {
     dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
     let d = dialog(&mut f.st);
     assert_eq!(d.hidden_entries().len(), 1);
+    assert_eq!(d.hidden_entries()[0].blocked, None);
+    assert_eq!(d.hidden_entries()[0].remove_blocked, None);
     assert_eq!(d.ticked_hidden_count(), 0);
     d.click(&mut f.st, Instant::now(), REMOVE_HIDDEN);
     assert!(matches!(f.st.dialog, Some(Dialog::Duplicates(_))), "nothing selected: Remove stays on dialog");
