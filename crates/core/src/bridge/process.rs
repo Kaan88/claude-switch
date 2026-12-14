@@ -82,7 +82,7 @@ pub fn lookup(_pid: u32) -> Lookup {
 }
 
 #[cfg(not(any(windows, unix)))]
-pub(super) fn end_job_tree(job: &Job) -> Result<usize, Refused> {
+pub(super) fn end_job_tree(job: &Job, _expected_started_ms: u64) -> Result<usize, Refused> {
     Err(Refused::Unknown(job.child_pid.unwrap_or(0)))
 }
 
@@ -213,7 +213,7 @@ mod unix {
     /// held by a pidfd from before its parent is checked, and taken only when it still names a
     /// held (stopped, so living) parent and may be ended (`super::may_end`). Switch itself, and
     /// all under it, is never ended.
-    pub(in crate::bridge) fn end_job_tree(job: &Job) -> Result<usize, Refused> {
+    pub(in crate::bridge) fn end_job_tree(job: &Job, expected_started_ms: u64) -> Result<usize, Refused> {
         let pid = job.child_pid.ok_or(Refused::NoProcess)?;
         let me = std::process::id();
         if pid == me {
@@ -225,6 +225,9 @@ mod unix {
             Err(_) => return Err(Refused::Unknown(pid)),
         };
         let created = procfs::started_ms(&stat).ok_or(Refused::Unknown(pid))?;
+        if created != expected_started_ms {
+            return Err(Refused::Changed { expected_pid: pid, current_pid: Some(pid) });
+        }
         if !is_jobs(job, stat.parent, created) {
             let orphaned =
                 job.owner.is_some_and(|owner| owner != stat.parent && !super::owner_alive(owner, job.started_ms));
@@ -436,7 +439,7 @@ mod win {
     /// snapshot that found it, is no older than its parent, still names that parent in a snapshot
     /// taken after it was opened, and may be ended (`super::may_end`). Switch itself, and all
     /// under it, is never ended.
-    pub(in crate::bridge) fn end_job_tree(job: &Job) -> Result<usize, Refused> {
+    pub(in crate::bridge) fn end_job_tree(job: &Job, expected_started_ms: u64) -> Result<usize, Refused> {
         let pid = job.child_pid.ok_or(Refused::NoProcess)?;
         let me = std::process::id();
         if pid == me {
@@ -461,10 +464,14 @@ mod win {
             Err(true) => return Err(Refused::Ended(pid)),
             Err(false) => return Err(Refused::Unknown(pid)),
         };
+        let root_created_ms = filetime_ms(root_created);
+        if root_created_ms != expected_started_ms {
+            return Err(Refused::Changed { expected_pid: pid, current_pid: Some(pid) });
+        }
         // Taken while the handle is open, so the snapshot's entry for the pid is this process.
         let all = snapshot();
         let Some(&(_, parent)) = all.iter().find(|(p, _)| *p == pid) else { return Err(Refused::NotTheJobs(pid)) };
-        if !is_jobs(job, parent, filetime_ms(root_created)) {
+        if !is_jobs(job, parent, root_created_ms) {
             return Err(Refused::NotTheJobs(pid));
         }
         if !Token::of(root.0).is_some_and(|t| mine.may_end(&t)) {

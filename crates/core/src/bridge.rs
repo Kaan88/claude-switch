@@ -212,11 +212,11 @@ impl Job {
         })
     }
 
-    /// Reads a job's state file now (bounded).
+    /// Reads a job's state file now (bounded, regular non-link file, single handle).
     pub fn read(dir: &Path, id: &str) -> io::Result<Self> {
         let path = dir.join(format!("{id}.json"));
-        let bytes = crate::read_bounded(&path, MAX_JOB_FILE)?;
-        let saved = std::fs::metadata(&path)?.modified().map(unix_ms).unwrap_or(0);
+        let (bytes, meta) = crate::util::read_regular_bounded(&path, MAX_JOB_FILE)?;
+        let saved = meta.modified().map(unix_ms).unwrap_or(0);
         Self::parse(id, &bytes, dir, saved)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a job's state"))
     }
@@ -251,17 +251,17 @@ impl Scanner {
             let Ok(entry) = entry else { continue };
             let name = entry.file_name();
             let Some(id) = name.to_str().and_then(job_id) else { continue };
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
+            let Ok(file) = crate::util::open_regular_file(&entry.path()) else { continue };
+            let Ok(meta) = file.metadata() else { continue };
             let (len, modified) = (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             let job = match self.files.remove(id) {
                 Some((l, m, job)) if l == len && m == modified => job,
-                _ => (len <= MAX_JOB_FILE as u64)
-                    .then(|| std::fs::read(entry.path()).ok())
-                    .flatten()
-                    .and_then(|bytes| Job::parse(id, &bytes, dir, unix_ms(modified))),
+                _ => crate::util::read_file_bounded(&file, MAX_JOB_FILE)
+                    .ok()
+                    .and_then(|(bytes, _)| Job::parse(id, &bytes, dir, unix_ms(modified))),
             };
             seen.insert(id.to_owned(), (len, modified, job));
         }
@@ -304,6 +304,8 @@ pub enum Refused {
     Protected(u32),
     /// It could not be ended (access denied).
     Denied(u32, String),
+    /// The job's owner PID, worker PID, or process start time changed after confirmation.
+    Changed { expected_pid: u32, current_pid: Option<u32> },
     /// The state file could not be read.
     Unreadable(String),
 }
@@ -334,6 +336,14 @@ impl std::fmt::Display for Refused {
                 "Process {pid} runs as another user or elevated, so Switch does not end it. Nothing was ended."
             ),
             Self::Denied(pid, why) => write!(f, "Process {pid} could not be ended: {why}"),
+            Self::Changed { expected_pid, current_pid: Some(now) } if *now != *expected_pid => write!(
+                f,
+                "The job now names process {now} instead of {expected_pid}. Nothing was ended; cancel again to confirm the current process."
+            ),
+            Self::Changed { expected_pid, .. } => write!(
+                f,
+                "Process {expected_pid} changed after you were asked. Nothing was ended; cancel again to confirm the current process."
+            ),
             Self::Unreadable(why) => write!(f, "The job's file could not be read: {why}"),
         }
     }
@@ -349,18 +359,31 @@ pub struct Ended {
     pub owner_there: bool,
 }
 
+/// The exact job and process identity confirmed by the user before cancelling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelTarget {
+    pub id: String,
+    pub owner_pid: u32,
+    pub worker_pid: u32,
+    pub worker_started_ms: u64,
+}
+
 /// Ends the job's worker process tree, after reading its state again: only while the file says
-/// it is running, and only when the pid it names is still the job's (`process::is_jobs`).
-pub fn cancel(dir: &Path, id: &str, alive: impl Fn(u32, u64) -> bool) -> Result<Ended, Refused> {
-    let job = Job::read(dir, id).map_err(|e| Refused::Unreadable(e.to_string()))?;
+/// it is running, still names the confirmed owner PID and worker PID, and the held process still
+/// has the confirmed start time and satisfies `process::is_jobs`.
+pub fn cancel(dir: &Path, target: &CancelTarget, alive: impl Fn(u32, u64) -> bool) -> Result<Ended, Refused> {
+    let job = Job::read(dir, &target.id).map_err(|e| Refused::Unreadable(e.to_string()))?;
     match job.state {
         State::Running => {}
         State::Queued => return Err(Refused::Queued),
         ref other => return Err(Refused::NotRunning(other.word().to_owned())),
     }
     let pid = job.child_pid.ok_or(Refused::NoProcess)?;
+    if pid != target.worker_pid || job.owner != Some(target.owner_pid) {
+        return Err(Refused::Changed { expected_pid: target.worker_pid, current_pid: Some(pid) });
+    }
     let owner_there = job.owner.is_some_and(|owner| alive(owner, job.started_ms));
-    let count = process::end_job_tree(&job)?;
+    let count = process::end_job_tree(&job, target.worker_started_ms)?;
     Ok(Ended { pid, count, owner_there })
 }
 

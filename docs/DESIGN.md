@@ -196,6 +196,14 @@ contain local paths, headers and secrets. Sharing copies them intact to the part
 accounts and into Switch's local sync record; use **Keep own** for separate configurations.
 Reports do not need server names, commands or values.
 
+**Settings sync reads only bounded regular non-link files and rejects credentials.** Source reads
+open regular files without following links or Windows reparse points, read with a byte cap, reject
+any file sharing the identity of a `.credentials.json` store, and reject credential-shaped JSON
+objects (`claudeAiOauth`, `accessToken`, `refreshToken`, `idToken`, `mcpOAuth`, `oauthAccount`,
+`primaryApiKey`, `customApiKeyResponses`) before recording, backing up or distributing `settings.json`.
+On Unix, sensitive temporary, seeded and backup files are created `0600`, preserving any more
+restrictive existing mode during atomic replacement.
+
 **A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
 (`settings_sync::set`) and saving `settings.json` on its Advanced page (`cc_config::save`) sync first, write, then
 sync again while holding the sync turn and the on-disk lock, so another Switch window cannot
@@ -332,7 +340,9 @@ the title bar names them and offers Sign in and Accounts, and the Accounts dialo
 above each affected account's **Sign in to CLI** button (highlighted as primary). Whenever a
 background scan or launch-profile refresh reads a live `oauthAccount`, Switch remembers only its
 non-secret `accountUuid` → `{ email, displayName, account }` mapping in `account-logins.json` inside
-its own data folder (never tokens or credentials).
+its own data folder (never tokens or credentials). Backup discovery parses only a typed
+(`accountUuid`, `emailAddress`, `displayName`) projection from regular non-link backup files,
+imports only requested missing UUIDs, and fills only missing fields so live data always wins.
 
 ## Usage
 
@@ -580,8 +590,11 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   answer appears once when it matches the last streamed message.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
-- **Cancel** (after a confirm whose Enter is Cancel): reads the job's file again, and refuses
-  plainly unless it says running and names a `childPid`. The bridge records no start time for its
+- **Cancel** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
+  `childPid` and worker process start time through the confirmation dialog; reads the job's file
+  again (bounded, single non-link regular-file handle, as for scans and log reads), and refuses
+  plainly unless it says running and still names that same owner, worker pid and start time (asking
+  the user to confirm again if any changed). The bridge records no start time for its
   worker, so the pid is taken for the job's only while Windows knows it as a child of the job's
   `owner` (Windows keeps a process's parent pid after the parent exits) created between the job's
   start and its last save (2 s of slack each way); the snapshot is taken while a handle to it is

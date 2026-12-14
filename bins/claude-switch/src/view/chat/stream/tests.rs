@@ -683,6 +683,7 @@ fn waiting_app(folder: &std::path::Path) -> (AppState, u64, Arc<Fake>) {
 }
 
 fn waiting_app_for(folder: &std::path::Path, session: &str) -> (AppState, u64, Arc<Fake>) {
+    let _ = std::fs::create_dir_all(folder);
     let mut app = super::super::tests::demo();
     let fake = Arc::new(Fake::new());
     app.streams.fake = Some(fake.clone());
@@ -837,6 +838,58 @@ fn a_restored_tab_in_a_trusted_folder_starts_when_shown() {
     assert!(started(&fake));
     drain(&mut app);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.stream_gate, Some((Gate::Check, Some(Reason::Starting))));
+}
+
+#[test]
+fn stream_trust_resolves_traversal_and_launches_in_resolved_destination() {
+    let scratch = crate::testing::Scratch::created("cs-trust-resolve");
+    let trusted = scratch.join("trusted");
+    let outside = scratch.join("outside");
+    std::fs::create_dir_all(&trusted).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let traversal = trusted.join("..").join("outside");
+    let expected_real = claude_switch_core::config::resolve_trust_dir(&outside).unwrap();
+
+    let (mut app, id, fake) = waiting_app(&traversal);
+    assert!(app.config.chat.trust(&trusted));
+    app.drain_stream_tabs(Instant::now());
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::TrustFolder(t), text, .. }) if *t == id && text.contains(&expected_real.display().to_string())),
+        "must ask for the resolved outside directory, not inherit parent trust"
+    );
+    assert!(!started(&fake));
+    app.dialog = None;
+    app.confirm_stream_trust(id, true);
+    assert!(started(&fake));
+    assert_eq!(app.streams.spawned.as_ref().and_then(|s| s.cwd.as_ref()), Some(&expected_real));
+}
+
+#[test]
+fn stream_trust_reasks_when_folder_identity_changes_before_confirm() {
+    let scratch = crate::testing::Scratch::created("cs-trust-id-change");
+    let target = scratch.join("target");
+    let other = scratch.join("other");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    let (mut app, id, fake) = waiting_app(&target);
+    app.drain_stream_tabs(Instant::now());
+    assert!(matches!(
+        &app.dialog,
+        Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::TrustFolder(t), .. }) if *t == id
+    ));
+    app.dialog = None;
+    // Replace target with a different directory (new identity) before confirming.
+    std::fs::remove_dir(&target).unwrap();
+    std::fs::rename(&other, &target).unwrap();
+
+    app.confirm_stream_trust(id, true);
+    assert!(!started(&fake), "must not start when folder identity changed after prompt");
+    assert!(!app.config.chat.trusts(&target), "must not trust the replaced directory");
+    assert!(
+        matches!(&app.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::TrustFolder(t), .. }) if *t == id),
+        "must ask again for the new directory"
+    );
 }
 
 /// A started stream tab at rest, with what sleeping and moving check: its session verified, its

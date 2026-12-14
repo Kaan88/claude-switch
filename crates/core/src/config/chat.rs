@@ -63,19 +63,54 @@ pub struct ChatPrefs {
     pub continue_after_limit: bool,
 }
 
+/// Resolves `folder` to its real, existing directory on disk (following symlinks/junctions and
+/// collapsing `.` / `..`), stripping the Windows verbatim prefix. Returns `None` if `folder`
+/// cannot be resolved or is not a directory.
+pub fn resolve_trust_dir(folder: &std::path::Path) -> Option<std::path::PathBuf> {
+    if folder.as_os_str().is_empty() {
+        return None;
+    }
+    let real = std::fs::canonicalize(folder).ok()?;
+    if !std::fs::metadata(&real).ok()?.is_dir() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let s = real.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return Some(std::path::PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Some(std::path::PathBuf::from(rest));
+        }
+    }
+    Some(real)
+}
+
 /// How a folder is kept in [`ChatPrefs::trusted_folders`]: no trailing `/`; on Windows `/`
-/// separators and lower case, on macOS lower case (paths do not differ by case there, by
-/// default). On Linux as spelled: `/src/Tool` and `/src/tool` are two folders, and trust decides
-/// whether a folder's hooks run.
+/// separators and lower case. On Linux and macOS as spelled: Linux and case-sensitive macOS
+/// volumes distinguish `/src/Tool` from `/src/tool`, and canonicalization normalizes on-disk
+/// casing on case-insensitive macOS volumes.
 pub fn folder_key(folder: &std::path::Path) -> String {
     path_key(&folder.to_string_lossy())
 }
 
 /// [`folder_key`] for a path as text (the keys of Claude Code's `.claude.json`).
 pub fn path_key(path: &str) -> String {
-    let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() };
+    let path = if cfg!(windows) {
+        let p = path.replace('\\', "/");
+        if let Some(rest) = p.strip_prefix("//?/UNC/") {
+            format!("//{rest}")
+        } else if let Some(rest) = p.strip_prefix("//?/") {
+            rest.to_owned()
+        } else {
+            p
+        }
+    } else {
+        path.to_owned()
+    };
     let path = path.trim_end_matches('/');
-    if cfg!(target_os = "linux") { path.to_owned() } else { path.to_lowercase() }
+    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
 }
 
 /// At most this many trusted folders are kept (the oldest go first).
@@ -198,14 +233,23 @@ impl ChatPrefs {
         v
     }
 
-    /// Whether the user let JSON mode start in `folder` or a folder above it.
+    /// Whether the user let JSON mode start in `folder`'s resolved real directory or a resolved
+    /// trusted root above it.
     pub fn trusts(&self, folder: &std::path::Path) -> bool {
-        folder.ancestors().any(|p| self.trusted_folders.contains(&folder_key(p)))
+        let Some(real) = resolve_trust_dir(folder) else { return false };
+        let resolved_roots: Vec<String> = self
+            .trusted_folders
+            .iter()
+            .filter_map(|root| resolve_trust_dir(std::path::Path::new(root)))
+            .map(|p| folder_key(&p))
+            .collect();
+        real.ancestors().any(|p| resolved_roots.contains(&folder_key(p)))
     }
 
-    /// Notes the user's answer for `folder`. Whether it was new.
+    /// Notes the user's answer for `folder`'s resolved real directory. Whether it was new.
     pub fn trust(&mut self, folder: &std::path::Path) -> bool {
-        let key = folder_key(folder);
+        let Some(real) = resolve_trust_dir(folder) else { return false };
+        let key = folder_key(&real);
         if key.is_empty() || self.trusted_folders.contains(&key) {
             return false;
         }
@@ -371,24 +415,54 @@ mod tests {
 
     #[test]
     fn trusted_folders_are_kept_by_key_and_cover_the_folders_below() {
+        let t = crate::util::testing::TempDir::new("trust-keys");
+        let repo = t.0.join("Work").join("Repo");
+        let sub = repo.join("sub");
+        let outside = t.0.join("Work").join("Outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
         let mut p = ChatPrefs::default();
         assert!(p.json().get("trustedFolders").is_none(), "none: not written");
-        let path = |s: &str| std::path::PathBuf::from(crate::util::testing::native(s));
-        assert!(p.trust(&path(r"C:\Work\Repo\")));
-        assert!(!p.trust(&path("C:/Work/Repo")), "the same folder");
-        // Folder names differ in case only where the file system tells them apart: Linux.
-        let linux = cfg!(target_os = "linux");
-        assert_eq!(p.trust(&path("c:/work/repo")), linux, "another case: another folder on Linux only");
-        assert!(p.trusts(&path(r"C:\Work\Repo\sub")));
-        assert_eq!(p.trusts(&path(r"C:\WORK\REPO\sub")), !linux);
-        assert!(!p.trusts(&path(r"C:\work")));
-        let mut kept = vec![crate::util::testing::native(if linux { "C:/Work/Repo" } else { "c:/work/repo" })];
-        if linux {
-            kept.push(crate::util::testing::native("c:/work/repo"));
-        }
-        assert_eq!(p.trusted_folders, kept);
+        assert!(p.trust(&repo));
+        assert!(!p.trust(&repo), "the same folder");
+        assert!(p.trusts(&sub));
+        assert!(!p.trusts(&t.0.join("Work")));
+        // Lexical traversal out of a trusted folder must not inherit trust.
+        assert!(!p.trusts(&repo.join("..").join("Outside")));
+        // Non-existent folders are never trusted.
+        assert!(!p.trusts(&repo.join("does-not-exist")));
         assert_eq!(ChatPrefs::read(&p.json()), p);
         assert!(ChatPrefs::read(&json!({"trustedFolders": [3, ""]})).trusted_folders.is_empty());
+    }
+
+    #[test]
+    fn link_inside_trusted_folder_pointing_outside_does_not_inherit_trust() {
+        let t = crate::util::testing::TempDir::new("trust-link");
+        let trusted = t.0.join("trusted");
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let escape = trusted.join("escape");
+        #[cfg(windows)]
+        crate::share::junction::create(&escape, &outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+
+        let mut p = ChatPrefs::default();
+        assert!(p.trust(&trusted));
+        assert!(p.trusts(&trusted));
+        assert!(!p.trusts(&escape), "link to outside must not inherit parent trust");
+        assert!(!p.trusts(&outside));
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&escape);
+    }
+
+    #[test]
+    fn path_key_preserves_case_on_non_windows_for_case_sensitive_volumes() {
+        if !cfg!(windows) {
+            assert_ne!(path_key("/Volumes/CS/Project"), path_key("/Volumes/CS/project"));
+        }
     }
 
     #[test]

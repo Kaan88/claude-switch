@@ -17,9 +17,9 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
+use crate::util::io_refusal;
 #[cfg(test)]
 use crate::util::read_json;
-use crate::util::{io_refusal, write_atomic};
 mod plan;
 pub mod updater;
 use crate::{Account, Config, Refusal, Roots};
@@ -178,11 +178,48 @@ fn backup_dir(roots: &Roots) -> PathBuf {
     roots.config_file().with_file_name("settings-backups")
 }
 
-fn written(path: &Path) -> SystemTime {
-    std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
+pub(crate) const BOM: &[u8] = b"\xEF\xBB\xBF";
+pub(crate) const SETTINGS_FILE_LIMIT: usize = crate::util::APP_FILE_LIMIT;
+pub(crate) const PREFS_FILE_LIMIT: usize = 4 * crate::util::APP_FILE_LIMIT;
+
+const CREDENTIAL_KEYS: &[&str] = &[
+    "claudeAiOauth",
+    "accessToken",
+    "refreshToken",
+    "idToken",
+    "mcpOAuth",
+    "oauthAccount",
+    "primaryApiKey",
+    "customApiKeyResponses",
+];
+
+/// True when a JSON value contains keys belonging to a credential store or account login record
+/// rather than global Claude Code settings.
+pub(crate) fn looks_like_credentials(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.iter().any(|(k, v)| CREDENTIAL_KEYS.contains(&k.as_str()) || looks_like_credentials(v))
+        }
+        Value::Array(items) => items.iter().any(looks_like_credentials),
+        _ => false,
+    }
 }
 
-pub(crate) const BOM: &[u8] = b"\xEF\xBB\xBF";
+pub(crate) fn credential_store_ids(roots: &Roots, config: &Config) -> Vec<crate::util::FileId> {
+    let mut ids = Vec::new();
+    let mut add = |path: PathBuf| {
+        if let Some(id) = crate::util::path_file_id(&path)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    };
+    add(roots.home.join(".claude").join(".credentials.json"));
+    for account in &config.accounts {
+        add(account.cli_dir.join(".credentials.json"));
+    }
+    ids
+}
 
 fn changed() -> Refusal {
     Refusal::Invalid("The settings file changed while Switch was saving it; try again.".into())
@@ -284,7 +321,10 @@ pub struct SyncStamp {
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || crate::util::reparse(&meta) {
+        return None;
+    }
     let modified =
         meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     Some((meta.len(), modified))
@@ -409,6 +449,9 @@ pub(crate) fn unsafe_to_write(config: &Config, first: &Report, master: &Account,
 /// Keeps `bytes` as a backup named after `name` (`settings.json`, `claude.json`); the newest
 /// [`BACKUPS`] of each name are kept.
 pub(crate) fn backup_bytes(roots: &Roots, account: &Account, name: &str, bytes: &[u8]) -> Result<(), Refusal> {
+    if name == "settings.json" && parse_object(bytes).is_some_and(|v| looks_like_credentials(&v)) {
+        return Err(Refusal::Invalid("Refusing to back up a credential-shaped settings file.".into()));
+    }
     let dir = backup_dir(roots);
     std::fs::create_dir_all(&dir).map_err(|e| io_refusal("create the folder", &dir, &e))?;
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -424,7 +467,7 @@ fn backup_at(dir: &Path, account: &Account, name: &str, bytes: &[u8], stamp: u12
         }
         dest = dir.join(format!("{stamp}-{n}-{}-{name}", account.slug));
     }
-    crate::util::publish_new(&dest, bytes)?;
+    crate::util::publish_new_private(&dest, bytes)?;
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
         .unwrap_or_default();
