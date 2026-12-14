@@ -1223,6 +1223,9 @@ mod tests {
             }
             let (peeking, moving) = last.unwrap();
             assert!(!moving);
+            // The window under it shows the real clock (how long ago a session was active, a
+            // scrollbar's fade): compare with the window drawn at the same moment.
+            let base = base_frame(&mut st, 1.0);
             let changed = differing(&peeking, &base, peek::pill_bounds(pill_at(1.0)), 1.0);
             assert_eq!(changed, 0, "{backdrop}: {:?}", changed_bounds(&peeking, &base));
             let pill = peek::pill_bounds(pill_at(1.0));
