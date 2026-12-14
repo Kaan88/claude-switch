@@ -1900,7 +1900,7 @@ stays.
 User-facing texts call a handover that continues the same work in a fresh session a
 **Automatic handover** (the feature was once called rollover; the UI says "handover"); the code
 keeps its handover names. **Settings → Handovers → Automatic handover moment** is **At the threshold**
-(`compact.auto.trigger: "fixed"`, the default) or **Chosen by the agent** (`"agent"`). The fixed
+(`compact.auto.trigger: "fixed"`) or **Chosen by the agent** (`"agent"`, the default since 2026-12-14; a config without the key, or with an unknown one, gets it). The fixed
 mode is the rule above, unchanged. The decision for each sample is one pure function,
 `rollover::decide` in the core; the fixed mode is its threshold rule and nothing else.
 
@@ -2040,6 +2040,36 @@ does not yet know whether work is open (still scanning), a hook answer without t
 and the hook's ask is kept; an unreadable journal counts as open work. A composer ask waiting
 for jobs keeps its first time, so its card's clock runs on and the ask's time limit ends it. The
 back-off of rebuilds for job reports starts again once no job is left to report.
+
+### Handover offer after a long idle
+
+When a tab with a large context is used again after its prompt cache's TTL has expired, its first
+request rewrites the whole context to the cache. **Settings → Handovers → Offer a handover after a
+long idle** (`compact.idleOffer.enabled`, on by default) and **Idle handover from**
+(`compact.idleOffer.tokens`, default 80K tokens, 40K–500K) offer a handover at that moment instead.
+
+The decision is a pure function in the core (`rollover::idle_offer`). `ChatInfo` records the newest
+assistant usage record's timestamp (`usage_ms`) and the prompt cache TTL reported by the transcript
+(`promptCacheRequested` `"1h"` / `"5m"`, or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`),
+defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription accounts' main conversations when
+a record reports neither. Post-compaction context (`effective_context`) is used when compacted.
+For terminal tabs whose Session view is hidden (`pane.model.chat` not polled), `auto_handover_tick`
+reads the shown tab's verified transcript tail off the UI thread when its file stamp changes.
+
+When the shown live tab is at rest (ended turn, nothing queued or staged, no handover in flight,
+not held by `rollover::Chain`), its context is at or above the threshold, and the elapsed time
+since `usage_ms` is at least the TTL, Switch shows a non-modal InfoBar at the top of the tab
+(in both Chat and terminal views): e.g. "This tab has been idle for 3 h and holds 240K tokens: the
+next message rewrites all of it to the cache. Hand over to a fresh session instead?" with **Hand
+over** and **Continue here**. In Chat, pressing Send for an ordinary message (not a slash command
+or shell command) while the offer is active holds the draft in the box so the user can choose
+before paying the rewrite.
+
+- **Hand over** starts Switch's existing in-place handover (or a new tab if **Where it continues**
+  is A new tab) with the summary built from the transcript alone (or an already-recorded note).
+  It never asks the cold session for a note: that request would itself pay the full cache rewrite.
+- **Continue here** dismisses the offer for that `(session, usage_ms)` idle period; a newer request
+  that later goes idle past the TTL re-arms it.
 
 ### Continuing in place
 

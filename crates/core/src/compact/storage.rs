@@ -23,6 +23,12 @@ pub struct Preferences {
     /// Who chooses the moment of an automatic rollover (`auto.trigger`): the threshold alone
     /// (the default) or the agent, inside the window around it (`rollover`).
     pub trigger: crate::rollover::Mode,
+    /// Offer a handover when a tab with a large context is used again after its prompt cache TTL
+    /// has expired (`idleOffer.enabled`, on by default).
+    pub idle_offer: bool,
+    /// Minimum context tokens before offering a handover after a long idle (`idleOffer.tokens`,
+    /// default [`DEFAULT_IDLE_TOKENS`]).
+    pub idle_tokens: u64,
     /// Where a handover continues: false (the default) is in place, in the tab that runs the
     /// session (`/clear`, then the handover as the first message); true opens a new tab.
     pub new_tab: bool,
@@ -43,9 +49,11 @@ impl Default for Preferences {
             auto_point: HardPoint::default(),
             scale_told: false,
             trigger: crate::rollover::Mode::default(),
+            idle_offer: true,
+            idle_tokens: DEFAULT_IDLE_TOKENS,
             new_tab: false,
             cleanup_handed_over: true,
-            focus: [None, None, None],
+            focus: Default::default(),
         }
     }
 }
@@ -83,6 +91,10 @@ pub const AUTO_PERCENT: std::ops::RangeInclusive<u8> = 25..=95;
 pub const AUTO_TOKENS: std::ops::RangeInclusive<u64> = 50_000..=950_000;
 /// The default point: about 250k tokens (owner, 2026-12-07), whatever the window.
 pub const DEFAULT_TOKENS: u64 = 250_000;
+/// The range the idle-handover offer token threshold may take.
+pub const IDLE_TOKENS: std::ops::RangeInclusive<u64> = 40_000..=500_000;
+/// Default token threshold for offering a handover after a long idle (owner, 2026-12-14).
+pub const DEFAULT_IDLE_TOKENS: u64 = 80_000;
 
 /// Where an automatic handover triggers (the hard point).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +164,11 @@ impl Preferences {
             auto_point: HardPoint::read(&value["auto"]),
             scale_told: value["auto"]["scaleTold"] == true,
             trigger: value["auto"]["trigger"].as_str().map_or_else(Default::default, crate::rollover::Mode::parse),
+            idle_offer: value["idleOffer"]["enabled"].as_bool().unwrap_or(true),
+            idle_tokens: value["idleOffer"]["tokens"]
+                .as_u64()
+                .filter(|n| IDLE_TOKENS.contains(n))
+                .unwrap_or(DEFAULT_IDLE_TOKENS),
             new_tab: value["continueIn"].as_str() == Some("newTab"),
             cleanup_handed_over: value["cleanupHandedOver"].as_bool().unwrap_or(true),
             focus: FocusKind::ALL.map(|kind| {
@@ -168,6 +185,7 @@ impl Preferences {
             "auto": {"mode": self.auto.key(), "by": self.auto_point.key(), "percent": self.auto_point.percent(),
                 "tokens": match self.auto_point { HardPoint::Tokens(t) => Some(t), _ => None },
                 "trigger": self.trigger.key(), "scaleTold": self.scale_told},
+            "idleOffer": {"enabled": self.idle_offer, "tokens": self.idle_tokens},
             "continueIn": if self.new_tab { "newTab" } else { "thisTab" },
             "cleanupHandedOver": self.cleanup_handed_over,
             "focus": FocusKind::ALL
@@ -583,4 +601,25 @@ pub fn stored_notes(roots: &Roots) -> io::Result<Vec<HandoverNote>> {
 /// Publish a new Markdown file atomically; never replace any existing path.
 pub fn export(path: &Path, text: &str) -> io::Result<()> {
     crate::util::write_new_atomic(path, text.as_bytes()).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_offer_defaults_on_at_80k_and_round_trips() {
+        let defaults = Preferences::default();
+        assert!(defaults.idle_offer);
+        assert_eq!(defaults.idle_tokens, DEFAULT_IDLE_TOKENS);
+        assert_eq!(Preferences::read(&json!({})), defaults);
+
+        let custom = Preferences { idle_offer: false, idle_tokens: 150_000, ..Preferences::default() };
+        assert_eq!(Preferences::read(&custom.json()), custom);
+
+        // Out-of-range token threshold falls back to default.
+        let bad = Preferences::read(&json!({"idleOffer": {"enabled": true, "tokens": 5_000}}));
+        assert!(bad.idle_offer);
+        assert_eq!(bad.idle_tokens, DEFAULT_IDLE_TOKENS);
+    }
 }
