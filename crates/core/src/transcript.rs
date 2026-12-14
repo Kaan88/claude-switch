@@ -113,6 +113,11 @@ pub enum NoticeKind {
 pub enum ItemKind {
     Prompt {
         text: String,
+        /// Claude Code writes the stream sender’s UUID on the user record.
+        uuid: Option<String>,
+        /// Where in `text` each long paste stands, in order: Claude Code recorded it inside
+        /// `<pasted_content>` tags, which are taken out. Chat shows each as a card.
+        pastes: Vec<std::ops::Range<usize>>,
         pictures: Vec<Picture>,
         synthetic: bool,
         /// Sent while a turn ran (a `queued_command` record): Claude Code hands it to the running
@@ -1171,13 +1176,12 @@ impl View {
                 let mut texts = Vec::new();
                 let mut pictures = Vec::new();
                 let mut results = Vec::new();
-                if let Some(text) = content.as_str().and_then(|text| prompt_value(text, PasteEnvelope::User)) {
+                if let Some(text) = content.as_str().and_then(prompt_value) {
                     texts.push(text);
                 }
                 for (i, block) in blocks(content).enumerate() {
                     match block["type"].as_str() {
-                        Some("text") => texts
-                            .extend(block["text"].as_str().and_then(|text| prompt_value(text, PasteEnvelope::User))),
+                        Some("text") => texts.extend(block["text"].as_str().and_then(prompt_value)),
                         Some("image") => pictures.extend(picture(i, None, block)),
                         Some("tool_result") => {
                             if let Some(tool) = block["tool_use_id"].as_str() {
@@ -1239,10 +1243,18 @@ impl View {
                         }
                         self.chat.observe(offset, ChatPhase::Active);
                     }
+                    let (text, pastes) = prompt_join(&texts, PasteEnvelope::User);
                     self.add(
                         id(0),
                         timestamp,
-                        ItemKind::Prompt { text: texts.join("\n"), pictures, synthetic, queued: false },
+                        ItemKind::Prompt {
+                            text,
+                            uuid: value["uuid"].as_str().map(str::to_owned),
+                            pastes,
+                            pictures,
+                            synthetic,
+                            queued: false,
+                        },
                         changes,
                     );
                 }
@@ -1366,20 +1378,25 @@ impl View {
                     // hands it to Claude inside the running turn, so it starts no turn of its own.
                     let mut texts = Vec::new();
                     let mut pictures = Vec::new();
-                    texts.extend(prompt.as_str().and_then(|text| prompt_value(text, PasteEnvelope::Queued)));
+                    texts.extend(prompt.as_str().and_then(prompt_value));
                     for (i, block) in blocks(prompt).enumerate() {
                         match block["type"].as_str() {
-                            Some("text") => texts.extend(
-                                block["text"].as_str().and_then(|text| prompt_value(text, PasteEnvelope::Queued)),
-                            ),
+                            Some("text") => texts.extend(block["text"].as_str().and_then(prompt_value)),
                             Some("image") => pictures.extend(picture(i, None, block)),
                             _ => (),
                         }
                     }
                     if !texts.is_empty() || !pictures.is_empty() {
                         self.chat.observe(offset, ChatPhase::Active);
-                        let item =
-                            ItemKind::Prompt { text: texts.join("\n"), pictures, synthetic: false, queued: true };
+                        let (text, pastes) = prompt_join(&texts, PasteEnvelope::Queued);
+                        let item = ItemKind::Prompt {
+                            text,
+                            uuid: value["uuid"].as_str().map(str::to_owned),
+                            pastes,
+                            pictures,
+                            synthetic: false,
+                            queued: true,
+                        };
                         self.add(id(0), timestamp, item, changes);
                     }
                 } else if let Some((kind, text)) = notices::attachment(attachment) {
@@ -1701,16 +1718,13 @@ pub(crate) fn queued_prompt(attachment: &Value, agent: bool) -> Option<&Value> {
 /// A prompt's text as recorded, when it is one (see `prompt_text`). A long paste is recorded wrapped
 /// as `<pasted_content id="N">\n…\n</pasted_content id="N">` (2.1.332, `recorder compat`'s
 /// `queued-text`). A matched wrapper also identifies a prompt surrounded by user-written markup.
-fn prompt_value(text: &str, envelope: PasteEnvelope) -> Option<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
+fn prompt_value(text: &str) -> Option<&str> {
     // What Switch put in front of the message is not the user's text.
     let text = crate::goal::without_over_notice(text);
-    if !crate::prompt_clean::internal_prefix(text.trim_start())
-        && let pasted @ Cow::Owned(_) = unwrap_pastes(text, envelope)
-    {
-        return Some(pasted);
+    if !crate::prompt_clean::internal_prefix(text.trim_start()) && paste_wrappers(text).next().is_some() {
+        return Some(text);
     }
-    prompt_text(text).map(Cow::Borrowed)
+    prompt_text(text)
 }
 
 #[derive(Clone, Copy)]
@@ -1721,30 +1735,30 @@ pub(crate) enum PasteEnvelope {
 
 /// Removes only Claude Code’s newline-delimited paste wrappers, keeping their contents intact.
 pub(crate) fn unwrap_pastes(text: &str, envelope: PasteEnvelope) -> std::borrow::Cow<'_, str> {
-    let mut wrappers = paste_wrappers(text).peekable();
-    if wrappers.peek().is_none() {
+    if paste_wrappers(text).next().is_none() {
         return text.into();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for (wrapper, body) in wrappers {
-        // Ordinary user records enclose each expanded marker in two LF before it and one
-        // after it. Queued records have no added outer newlines.
-        let before = &text[at..wrapper.start];
-        let after = &text[wrapper.end..];
-        if matches!(envelope, PasteEnvelope::User)
-            && let Some(prefix) = before.strip_suffix("\n\n").filter(|_| after.starts_with('\n'))
-        {
-            out.push_str(prefix);
-            at = wrapper.end + 1;
-        } else {
-            out.push_str(before);
-            at = wrapper.end;
+    split_pastes(text, envelope).0.into()
+}
+
+/// A prompt's blocks as one text, a line break between them, with the paste tags taken out; and
+/// where in that text each paste's own text stands (owner, 2026-12-13: a paste shows as a card).
+pub(crate) fn prompt_join<S: AsRef<str>>(
+    blocks: &[S],
+    envelope: PasteEnvelope,
+) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::new();
+    let mut pastes = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            text.push('\n');
         }
-        out.push_str(body);
+        let start = text.len();
+        let (plain, ranges) = split_pastes(block.as_ref(), envelope);
+        text.push_str(&plain);
+        pastes.extend(ranges.into_iter().map(|r| r.start + start..r.end + start));
     }
-    out.push_str(&text[at..]);
-    out.into()
+    (text, pastes)
 }
 
 /// Outermost wrappers with matching IDs. Track repeated IDs as a stack, so an entire nested
@@ -1792,14 +1806,40 @@ fn paste_pairs<'a>(
         }
     }
     let mut end = 0;
-    pairs.into_iter().filter_map(move |(start, body, closing)| {
-        let (close, after) = closing?;
-        if start < end {
+    pairs.into_iter().filter_map(move |(open_at, body_start, closed)| {
+        let (body_end, close_end) = closed?;
+        if open_at < end {
             return None;
         }
-        end = after;
-        Some((start..after, &text[body..close]))
+        end = close_end;
+        Some((open_at..close_end, &text[body_start..body_end]))
     })
+}
+
+/// Removes matched wrappers and records the byte range of each paste in the result.
+pub(crate) fn split_pastes(text: &str, envelope: PasteEnvelope) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut out = String::with_capacity(text.len());
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for (wrapper, body) in paste_wrappers(text) {
+        // Ordinary user records enclose each expanded marker in two LF before it and one
+        // after it. Queued records have no added outer newlines.
+        let before = &text[at..wrapper.start];
+        let after = &text[wrapper.end..];
+        if matches!(envelope, PasteEnvelope::User)
+            && let Some(prefix) = before.strip_suffix("\n\n").filter(|_| after.starts_with('\n'))
+        {
+            out.push_str(prefix);
+            at = wrapper.end + 1;
+        } else {
+            out.push_str(before);
+            at = wrapper.end;
+        }
+        ranges.push(out.len()..out.len() + body.len());
+        out.push_str(body);
+    }
+    out.push_str(&text[at..]);
+    (out, ranges)
 }
 
 /// Claude Code's record of an Esc: `[Request interrupted by user]`, `… for tool use]`.

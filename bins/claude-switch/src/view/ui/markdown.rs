@@ -14,7 +14,7 @@ pub(super) struct Markdown {
     /// The file's full path, or where the text came from.
     subtitle: String,
     source: Option<io::Result<Document>>,
-    /// A paste from the composer: the header has Copy.
+    /// Text the user sent (a paste): the header has Copy.
     copy: bool,
     text_lines: (usize, Vec<CodeLine>),
     line_count: usize,
@@ -39,7 +39,7 @@ impl Markdown {
         Self::with(None, title, subtitle, Some(Ok(Document::Markdown(markdown))))
     }
 
-    /// A paste from the composer, as plain text, with Copy in the header.
+    /// A paste from the composer or a sent message, as plain text, with Copy in the header.
     pub fn pasted(title: String, subtitle: String, text: std::sync::Arc<str>) -> Self {
         let line_count = super::super::chat::line_breaks(&text) + 1;
         Self { copy: true, line_count, ..Self::with(None, title, subtitle, Some(Ok(Document::Text(text)))) }
@@ -274,7 +274,7 @@ impl Ui {
 
     pub(super) fn draw_markdown(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &mut Model) {
         let Some(mut pane) = self.markdown.take() else { return };
-        // A file read for an earlier pane never replaces a draft paste.
+        // A file read for an earlier pane never replaces text the transcript holds.
         if let Some(result) = m.take_markdown().filter(|_| pane.file.is_some()) {
             pane.text_lines = (0, Vec::new());
             pane.highlight = None;
@@ -755,17 +755,19 @@ mod tests {
             bmp.write_png(std::path::Path::new(&path)).unwrap();
         }
     }
-}
 
-#[cfg(test)]
-#[test]
-fn draft_paste_viewer_numbers_cr_lf_and_crlf_without_changing_the_copy_source() {
-    for text in ["  one\rtwo\rthree\rfour", "  one\r\ntwo\nthree\rfour"] {
-        let pane = Markdown::pasted("Pasted text".into(), String::new(), text.into());
-        assert_eq!(pane.line_count, 4);
-        assert!(matches!(pane.source, Some(Ok(Document::Text(copy))) if copy.as_ref() == text));
-        let rows = text_lines(text, 80);
-        assert_eq!(rows.iter().map(|r| r.number.unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
-        assert_eq!(rows.iter().map(|r| &text[r.range.clone()]).collect::<Vec<_>>(), ["  one", "two", "three", "four"]);
+    #[test]
+    fn paste_viewer_numbers_cr_lf_and_crlf_without_changing_the_copy_source() {
+        for text in ["  one\rtwo\rthree\rfour", "  one\r\ntwo\nthree\rfour"] {
+            let pane = Markdown::pasted("Pasted text".into(), "Message you sent".into(), text.into());
+            assert_eq!(pane.line_count, 4);
+            assert!(matches!(pane.source, Some(Ok(Document::Text(copy))) if copy.as_ref() == text));
+            let rows = text_lines(text, 80);
+            assert_eq!(rows.iter().map(|r| r.number.unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+            assert_eq!(
+                rows.iter().map(|r| &text[r.range.clone()]).collect::<Vec<_>>(),
+                ["  one", "two", "three", "four"]
+            );
+        }
     }
 }

@@ -1823,6 +1823,9 @@ fn take_back(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
         };
         let box_free = !chat.has_draft() && chat.queue.is_none();
         let chat = &mut tab.pane.as_mut().unwrap().chat;
+        if let Some(id) = chat.staging.sent[index].paste_id {
+            chat.cancel_terminal_paste(id);
+        }
         if box_free {
             let epoch = chat.output_epoch.wrapping_sub(1);
             chat.staging.takeback = Some(Takeback { epoch, presses: 0, due: now + TAKEBACK_STEP, clean: None, index });
@@ -2733,8 +2736,26 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
     match input.completion {
         Completion::Message(_) => {
             chat.first_sent |= chat.awaiting_transcript;
+            // With its long pastes where their marks stood, as the transcript will have the
+            // message; where each was pasted is kept for the transcript's record of it.
             let expected = input.expected;
-            let text = chat.draft_text();
+            let (sent, pastes) = super::pasted::sent(&expected)
+                .unwrap_or_else(|| (goal::without_over_notice(&expected).to_owned(), Vec::new()));
+            // Use the transmitted text (including file paths) for transcript matching,
+            // and the original draft for restoring a plain message to the composer.
+            let text = if pastes.is_empty() { chat.draft_text() } else { sent.clone() };
+            let paste_id = if chat.shell_mode {
+                None
+            } else {
+                chat.note_pastes(
+                    sent,
+                    pastes,
+                    session.as_deref(),
+                    generation,
+                    floor,
+                    super::pasted::PasteSource::Terminal,
+                )
+            };
             if input.into_turn {
                 // Into a running turn Claude Code queues it: Chat shows it waiting until the
                 // transcript has it.
@@ -2744,7 +2765,14 @@ fn submit_enter_kind(tab: &mut Tab, input: EnterOnly, rename: bool, now: Instant
             if !input.into_turn {
                 chat.staging.sent.clear();
             }
-            chat.staging.sent.push(Sent { expected, text, images: input.images, goal: false, paste_marker: None });
+            chat.staging.sent.push(Sent {
+                expected,
+                text,
+                images: input.images,
+                goal: false,
+                paste_marker: None,
+                paste_id,
+            });
             chat.staging.stopped = false;
             chat.submitted();
         }

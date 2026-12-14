@@ -1829,7 +1829,14 @@ impl Fixture {
         let mut ids = Vec::new();
         for (i, text) in texts.iter().enumerate() {
             let id = ItemId { offset: 10 * (i as u64 + 1), block: 0 };
-            let kind = ItemKind::Prompt { text: (*text).into(), pictures: vec![], synthetic: false, queued: false };
+            let kind = ItemKind::Prompt {
+                text: (*text).into(),
+                uuid: None,
+                pastes: Vec::new(),
+                pictures: vec![],
+                synthetic: false,
+                queued: false,
+            };
             pane.model.items.insert(id, Item { kind, timestamp: None });
             ids.push(id);
         }
@@ -1985,7 +1992,14 @@ fn a_message_sent_while_a_turn_ran_is_in_the_rewind_list_as_any_prompt() {
     let ids = f.prompts(&[ALPHA, BRAVO, CHARLIE]);
     // Charlie went in while bravo's turn ran: Claude Code's rewind list shows it all the same
     // (recorded from 2.1.332, `recorder compat`'s `queued` script).
-    let kind = ItemKind::Prompt { text: CHARLIE.into(), pictures: vec![], synthetic: false, queued: true };
+    let kind = ItemKind::Prompt {
+        text: CHARLIE.into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: vec![],
+        synthetic: false,
+        queued: true,
+    };
     f.tab().pane.as_mut().unwrap().model.items.insert(ids[2], Item { kind, timestamp: None });
     f.show(REWIND_IDLE, now);
     let now = now + QUIET;

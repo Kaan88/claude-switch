@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Long pastes sent from Chat stay as cards in the conversation.** Each sent paste card opens in the viewer with Copy, Find searches inside it, the bubble's Copy still gives the full message (keeping original line endings on Windows), and `sent-pastes.json` remembers the ranges without storing message text.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 
 ## 0.1.23 (2026-12-14)
