@@ -1,5 +1,7 @@
 # Magic Context and Switch compact: research and suggestions
 
+> Where this ended and what is left to do: [`../README.md`](../README.md) (2026-12-14).
+
 Recorded 2026-12-14. Three independent studies of whether Switch can use [Magic Context](https://github.com/cortexkit/magic-context) (CortexKit's context manager for OpenCode and pi) for its Claude Code sessions, and which of its ideas could improve Switch's own compact (handover and rollover):
 
 | File | By | Read at |

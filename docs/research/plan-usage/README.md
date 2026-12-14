@@ -1,5 +1,7 @@
 # Plan usage research (2026-12-14)
 
+> Where this ended and what is left to do: [`../README.md`](../README.md) (2026-12-14).
+
 How plan usage is counted and which Switch features would get the most work out of a Claude plan. The goal is fewer plan tokens per unit of useful work, not the best possible context.
 
 - [`study-2026-12-14.md`](study-2026-12-14.md): the main study. It holds measurements on the owner's own transcripts, merged with the second study, the owner's decisions and one ranked list of features with an implementation plan. The scripts it used are in [`scripts/`](scripts/): `usage_scan.py` scans transcripts, then `weights.py` and `handover2.py` analyse the results. They read local transcripts only and need pandas.

@@ -57,11 +57,14 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   transcripts: 567 such resumes were 3.5–4.2% of all usage, and about 70% of that is saveable (2–3% of total).
   Claude Code's SessionStart hook on `resume` carries `prompt_cache_likely_expired` and `context_tokens`; the
   watcher can also tell from the transcript's last timestamp.
-- **Rollover point: 250K against 400K** (owner, 2026-12-14: measure before deciding; study §3.1, feature #5): whether
-  an earlier rollover saves depends on whether cache reads count against the plan, which nothing published says.
-  Run a trial on the owner's accounts, 250K against the current 400K, and compare the plan percentage used per
-  comparable piece of work from the usage readings Switch already saves (no new reads of the private endpoint).
-  Change the setting only if 250K clearly uses less.
+- **Rollover point: settle the cache-read weight first** (owner, 2026-12-14: measure before deciding; study §3.1,
+  feature #5). Rolling over at 250K instead of 400K saves about 3–7% of total usage if cache reads count against
+  the plan at 0.025–0.05 of input, and costs about 3% if they are free; nothing published says which. A two-week
+  250K/400K trial cannot see that (weeks differ, the bars are whole percent), and `usage.json` keeps only the latest
+  reading. Instead, one controlled test (about half an hour, a few percent of one window): on an account with a
+  quiet five-hour window, about 20 tiny prompts in a warm ~300K session against the same in a tiny session,
+  reading the five-hour bar before and after each (`/usage` or the status line). The difference is the read
+  weight. Then change the setting only if it says 250K is cheaper.
 - **Housekeeping is one long list** (owner, 2026-12-14): the page is "pretty useless as it's just a gigantic
   list". Rework it so it helps decide what to clean up (grouped, sorted by size, what is safe to remove first),
   not one list of everything found.
