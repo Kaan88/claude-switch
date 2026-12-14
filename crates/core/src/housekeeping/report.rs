@@ -43,6 +43,17 @@ impl GroupKind {
         }
     }
 
+    /// Why this group stays list-only instead of offering in-app removal.
+    pub fn list_only_reason(self) -> &'static str {
+        match self {
+            Self::BuildFolders => "List-only: Cargo tag cannot prove no user files or links",
+            Self::Worktrees => "List-only: uncommitted work is not checked",
+            Self::FormerWorktrees => "List-only: Git cannot verify contents; remove by hand",
+            Self::HandoverNotes => "List-only: delivery and imported sources cannot be proved",
+            Self::SessionMarks => "List-only: Switch prunes them after 90 days of observed absence",
+        }
+    }
+
     fn unit(self, count: usize) -> &'static str {
         match (self, count) {
             (Self::BuildFolders, 1) => "folder",
@@ -275,13 +286,15 @@ fn build_group(found: &Found) -> Group {
     } else {
         None
     };
+    let detail = drives_text(&found.drives)
+        .or_else(|| (count > 0).then(|| GroupKind::BuildFolders.list_only_reason().to_owned()));
     Group {
         kind: GroupKind::BuildFolders,
         title: GroupKind::BuildFolders.title(),
         items,
         total_size,
         count,
-        detail: drives_text(&found.drives),
+        detail,
         empty_hint,
         default_expanded: false,
     }
@@ -290,7 +303,10 @@ fn build_group(found: &Found) -> Group {
 fn build_item(b: &Build) -> ReportItem {
     ReportItem {
         title: b.path.display().to_string(),
-        summary: format!("Cargo build output on {} — review before running cargo clean", b.drive.display()),
+        summary: format!(
+            "List-only (Cargo tag cannot prove no user files or links)  ·  on {} — review before cargo clean",
+            b.drive.display()
+        ),
         path_note: None,
         size: b.size,
         safety: Safety::Unknown,
@@ -309,7 +325,7 @@ fn worktree_group(found: &Found) -> Group {
         items,
         total_size,
         count,
-        detail: None,
+        detail: (count > 0).then(|| GroupKind::Worktrees.list_only_reason().to_owned()),
         empty_hint: None,
         default_expanded: false,
     }
@@ -396,7 +412,7 @@ fn former_worktree_group(found: &Found) -> Group {
         items,
         total_size,
         count,
-        detail: None,
+        detail: (count > 0).then(|| GroupKind::FormerWorktrees.list_only_reason().to_owned()),
         empty_hint: None,
         default_expanded: false,
     }
@@ -436,7 +452,7 @@ fn handover_group(found: &Found) -> Group {
         items,
         total_size,
         count,
-        detail: None,
+        detail: (count > 0).then(|| GroupKind::HandoverNotes.list_only_reason().to_owned()),
         empty_hint: None,
         default_expanded: false,
     }
@@ -468,7 +484,7 @@ fn marks_group(found: &Found, marks: &[OrphanMark], total: usize) -> Group {
         let uncertain = |id: &str| found.uncertain_transcripts.contains(&id.to_ascii_lowercase());
         let uncertain_count = marks.iter().filter(|m| uncertain(&m.id)).count();
         let mut detail = format!(
-            "{} of {total} entries have missing transcripts  ·  Switch prunes them after 90 days of observed absence",
+            "List-only  ·  {} of {total} entries have missing transcripts  ·  Switch prunes them after 90 days of observed absence",
             marks.len() - uncertain_count
         );
         if uncertain_count > 0 {
@@ -755,5 +771,71 @@ mod tests {
         let absent = notes.items.iter().find(|i| i.title == "b.md").unwrap();
         assert_eq!(absent.safety, Safety::Unknown);
         assert!(absent.summary.contains("delivery unconfirmed"));
+    }
+
+    #[test]
+    fn every_non_empty_group_explains_why_it_stays_list_only_and_offers_no_destructive_action() {
+        let found = Found {
+            builds: vec![Build { path: PathBuf::from("/cargo/app"), size: 1_000, drive: PathBuf::from("/") }],
+            drives: vec![Drive { root: PathBuf::from("/"), free: 10_000, total: 20_000 }],
+            worktrees: vec![wt("done", 2_000, Some(true), 0)],
+            loose: vec![Loose {
+                path: PathBuf::from("/work/old"),
+                repo: Some(PathBuf::from("/work/repo")),
+                size: 100,
+                busy: false,
+                error: None,
+            }],
+            notes: vec![
+                HandoverNote { path: PathBuf::from("/h/unopened.md"), size: 10, marker: HandoverMarker::Unopened },
+                HandoverNote { path: PathBuf::from("/h/unmarked.md"), size: 10, marker: HandoverMarker::Absent },
+                HandoverNote { path: PathBuf::from("/h/unreadable.md"), size: 10, marker: HandoverMarker::Unreadable },
+            ],
+            transcripts_complete: true,
+            ..Found::default()
+        };
+        let marks = vec![OrphanMark { id: "m1".into(), name: Some("Old".into()) }];
+
+        let rep = report(&found, &marks, 1);
+        for group in &rep.groups {
+            let header = group.header_detail();
+            match group.kind {
+                GroupKind::BuildFolders => {
+                    assert!(header.contains("free of"), "{header}");
+                    assert_eq!(group.items[0].safety, Safety::Unknown);
+                    assert!(group.items[0].summary.contains("List-only"), "{}", group.items[0].summary);
+                    assert!(
+                        group.items[0].summary.contains("Cargo tag cannot prove no user files or links"),
+                        "{}",
+                        group.items[0].summary
+                    );
+                }
+                GroupKind::Worktrees => {
+                    assert!(header.contains("List-only: uncommitted work is not checked"), "{header}");
+                }
+                GroupKind::FormerWorktrees => {
+                    assert!(header.contains("List-only: Git cannot verify contents"), "{header}");
+                }
+                GroupKind::HandoverNotes => {
+                    assert!(header.contains("List-only: delivery and imported sources cannot be proved"), "{header}");
+                    assert!(group.items.iter().all(|item| item.safety != Safety::LikelySafe));
+                }
+                GroupKind::SessionMarks => {
+                    assert!(header.contains("List-only") && header.contains("90 days"), "{header}");
+                }
+            }
+            for item in &group.items {
+                assert!(
+                    matches!(item.action, ItemAction::CopyCommand(_) | ItemAction::CopyPath(_) | ItemAction::Info),
+                    "{:?}",
+                    item.action
+                );
+            }
+        }
+
+        // Without drive space reported, BuildFolders falls back to its list-only reason in the header.
+        let no_drives = report(&Found { drives: Vec::new(), ..found }, &marks, 1);
+        let builds = no_drives.groups.iter().find(|g| g.kind == GroupKind::BuildFolders).unwrap();
+        assert!(builds.header_detail().contains(GroupKind::BuildFolders.list_only_reason()));
     }
 }

@@ -4389,6 +4389,29 @@ What it lists, in groups:
   folder and its contents. One clipboard worker processes copy requests in click order across
   dialog instances and sends each result to the generation that requested it.
 
+Why every group stays list-only (no in-app removal), as shown in the page's hints:
+
+- **Build folders**: a valid `CACHEDIR.TAG` can remain in a repurposed directory or sit beside
+  tracked files with uncommitted edits (which inventory skips checking to avoid writing
+  `sharedindex.*`, fetching partial-clone objects or running LFS filters); a target can hold a
+  symlink or junction; a busy check before traversal leaves time for a tab or build to start;
+  platform Recycle Bin and Trash calls take paths rather than handles (leaving rename and
+  replacement races on Linux, macOS and Windows); and Windows' Recycle Bin helper falls back to
+  permanent deletion past 200 UTF-16 units.
+- **Git worktrees**: uncommitted work and untracked files are intentionally not checked, and
+  pruning a missing worktree's registration mutates `.git/worktrees/` directly rather than moving
+  files to the Recycle Bin.
+- **Folders that once were worktrees**: Git can no longer verify their contents, and even for a
+  folder holding only `.git`, path-based Recycle Bin and Trash calls cannot pin directory identity
+  and prevent concurrent file creation or replacement between verification and removal.
+- **Handover notes**: `compact --open` saves an unmarked note before delivery (so an unmarked note
+  may never have been opened), Import sessions can create notes from copied folders outside all
+  account roots, and path-based Recycle Bin/Trash calls leave a replacement race.
+- **Orphaned session marks**: marks are entries in `marks.json` rather than files for the Recycle
+  Bin; switching import folders forgets earlier import sources; flushing and merging across windows
+  can drop restored marks or stall pins on unreachable import shares; and Switch already prunes
+  orphaned marks after 90 days of observed absence.
+
 ## Clean up duplicates
 
 Copies of a session still collect: Open a copy, forks and `--fork-session`, and account copies
