@@ -373,6 +373,19 @@ impl AppState {
         };
         self.cc_update.checked_base = base;
         self.cc_update.remembered_path = path;
+        self.cc_sync_own_checked();
+    }
+
+    pub(crate) fn cc_own_checked(&self) -> own::CheckedContext {
+        own::CheckedContext {
+            base: self.cc_update.checked_base.clone(),
+            remembered: self.cc_update.remembered_path.clone(),
+            withdrawn: self.cc_update.checked.withdrawn.clone(),
+        }
+    }
+
+    fn cc_sync_own_checked(&self) {
+        own::set_checked(self.cc_own_checked());
     }
 
     /// Starts the lookup, at the window's start. Not in the demo or a second window. With the
@@ -390,17 +403,14 @@ impl AppState {
             self.cc_clean_releases();
             return;
         }
-        let private = seams.own.as_ref().map(|own| own.target.snapshot().map_err(|e| e.to_string()));
-        let selected = private.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.current.as_ref());
-        let private_program =
-            seams.own.as_ref().zip(selected).and_then(|(own, release)| own.target.checked_path(release).ok());
         let install = self.config.updates.claude_code;
         let cancel = Arc::new(AtomicBool::new(false));
         let ask = lookup::Ask {
             base: self.config.updates.base.clone(),
             remembered: seams.remembered.clone(),
-            program: if seams.own.is_some() { private_program } else { seams.program.clone() },
-            own_version: selected.map(|release| release.version.clone()),
+            program: if seams.own.is_some() { None } else { seams.program.clone() },
+            own: seams.own.as_ref().map(|own| own.target.clone()),
+            own_version: None,
             native: seams.native.clone(),
             versions: seams.versions.clone(),
             fetch: seams.fetch.clone(),
@@ -411,10 +421,14 @@ impl AppState {
             cancel: cancel.clone(),
             install,
         };
-        let guard = lookup_guard(seams.version_limit, ask.own_version.is_some() && ask.program.is_some());
+        let guard = lookup_guard(seams.version_limit, seams.own.is_some());
         let wake = self.wake_fn();
-        self.cc_update.attempt =
-            Some(Attempt { prefs: self.config.updates.clone(), seams, private, permit: Arc::new(Mutex::new(true)) });
+        self.cc_update.attempt = Some(Attempt {
+            prefs: self.config.updates.clone(),
+            seams,
+            private: None,
+            permit: Arc::new(Mutex::new(true)),
+        });
         let job = Job::start(wake, move |_, progress| lookup::run(&ask, || progress.report(1, 1)));
         if !install {
             self.cc_clean_releases();
@@ -602,6 +616,10 @@ impl AppState {
         if self.config.updates.base == answer.base {
             self.cc_update.checked = answer.known.clone();
             self.cc_update.checked_base = answer.base.clone();
+            self.cc_sync_own_checked();
+        }
+        if let Some(attempt) = &mut self.cc_update.attempt {
+            attempt.private = answer.private.clone();
         }
         self.cc_update.checked_ms = answer.checked_ms;
         self.cc_update.looked_up = answer.looked_up;
@@ -734,6 +752,7 @@ impl AppState {
         if self.config.updates.base == answer.base {
             self.cc_update.checked = answer.known.clone();
             self.cc_update.checked_base = answer.base.clone();
+            self.cc_sync_own_checked();
         }
         self.cc_update.checked_ms = answer.checked_ms;
         self.cc_update.looked_up = answer.looked_up;

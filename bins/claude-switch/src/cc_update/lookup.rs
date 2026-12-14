@@ -39,6 +39,9 @@ pub struct Ask {
     pub remembered: Option<PathBuf>,
     /// The `claude.exe` first on the PATH (`None`: none is).
     pub program: Option<PathBuf>,
+    /// Switch's private release store: snapshot and path checks run on this worker, never the
+    /// window thread.
+    pub own: Option<super::own::Own>,
     /// A private release must still report the version recorded at publication.
     pub own_version: Option<Version>,
     /// The native install's program (`~/.local/bin/claude.exe`) and the versions its installer
@@ -108,6 +111,8 @@ pub struct Answer {
     pub busy: Vec<String>,
     /// The window gave up before the lookup ended: this answer is not acted on.
     pub cancelled: bool,
+    /// Snapshot of Switch's private release store read on the lookup worker (`None` for system mode).
+    pub private: Option<Result<super::own::Snapshot, String>>,
 }
 
 /// Runs the lookup; `listed` is called as soon as the passed versions are known (read from the
@@ -115,20 +120,28 @@ pub struct Answer {
 pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
     let cancelled = || ask.cancel.load(Ordering::Relaxed);
     let remembered = ask.remembered.as_deref().and_then(Remembered::read).unwrap_or_default();
+    let private = ask.own.as_ref().map(|own| own.snapshot().map_err(|e| e.to_string()));
+    let selected = private.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.current.as_ref());
+    let own_version = ask.own_version.clone().or_else(|| selected.map(|release| release.version.clone()));
+    let private_program = ask.own.as_ref().zip(selected).and_then(|(own, release)| own.checked_path(release).ok());
     let native_there = ask.native.as_deref().is_some_and(Path::is_file);
     // The program whose version counts: the one first on the PATH, or, when `~/.local/bin` is
     // not on the PATH, the native one read directly.
-    let program = ask.program.clone().or_else(|| ask.native.clone().filter(|_| native_there));
+    let program = if ask.own.is_some() {
+        private_program
+    } else {
+        ask.program.clone().or_else(|| ask.native.clone().filter(|_| native_there))
+    };
     let not_native = match (&ask.program, &ask.native) {
         (Some(p), Some(native)) if !super::install::same_file(p, native) => Some(p.clone()),
         _ => None,
     };
     let stamp = program.as_deref().and_then(Stamp::of);
     let known_version =
-        stamp.as_ref().filter(|_| ask.own_version.is_none()).and_then(|s| remembered.installed_for(s)).cloned();
+        stamp.as_ref().filter(|_| own_version.is_none()).and_then(|s| remembered.installed_for(s)).cloned();
     std::thread::scope(|scope| {
         let reading = match (&known_version, program.clone()) {
-            (None, Some(program)) => Some(scope.spawn(move || match &ask.own_version {
+            (None, Some(program)) => Some(scope.spawn(move || match &own_version {
                 Some(expected) => super::own::verify_version(&program, expected, ask.version_limit),
                 None => read_version(&program, ask.version_limit).map_err(Into::into),
             })),
@@ -252,6 +265,7 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
             unreadable,
             busy,
             cancelled,
+            private,
         }
     })
 }
@@ -341,9 +355,13 @@ pub fn read_version(program: &Path, limit: Duration) -> Result<Version, String> 
     version_command(&mut command, limit)
 }
 
-pub fn read_own_version(program: &Path, limit: Duration) -> Result<Version, String> {
+pub fn read_own_version(program: &Path, exec_path: Option<&Path>, limit: Duration) -> Result<Version, String> {
     let dir = program.parent().ok_or("Switch's Claude Code has no release folder")?;
-    let mut command = Command::new(program);
+    let mut command = Command::new(exec_path.unwrap_or(program));
+    #[cfg(unix)]
+    if exec_path.is_some() {
+        std::os::unix::process::CommandExt::arg0(&mut command, program);
+    }
     command.env_clear().current_dir(dir);
     if cfg!(windows) {
         for key in ["SystemRoot", "WINDIR"] {

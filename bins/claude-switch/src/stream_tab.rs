@@ -774,6 +774,7 @@ impl AppState {
         pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&stream, &self.source.home()));
         let spawn = Spawn {
             program: stream.program.clone(),
+            exec_program: None,
             args: stream.args.clone(),
             cwd: stream.cwd.clone(),
             env: stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -1126,15 +1127,19 @@ impl AppState {
         resolve_spawn(spawn, self.stream_wake())
     }
 
-    fn spawn_stream(&mut self, spawn: Spawn) -> io::Result<Arc<dyn Link + Sync>> {
+    fn spawn_stream(&mut self, mut spawn: Spawn) -> io::Result<Arc<dyn Link + Sync>> {
         #[cfg(test)]
         if let Some(fake) = &self.streams.fake {
             let fake = fake.clone();
             self.streams.spawned = Some(spawn);
             return Ok(fake);
         }
-        crate::cc_update::own::guard_spawn(&spawn.program)?;
+        let guard = crate::cc_update::own::guard_spawn(&spawn.program)?;
+        if let Some(exec) = guard.as_ref().and_then(|g| g.exec_path()) {
+            spawn.exec_program = Some(exec.to_owned());
+        }
         let child = Child::spawn(&spawn, Arc::new(self.stream_wake()))?;
+        drop(guard);
         Ok(Arc::new(child))
     }
 
@@ -1316,6 +1321,7 @@ impl AppState {
         let program = std::env::current_exe()?.with_file_name("fake-claude.exe");
         let spawn = Spawn {
             program,
+            exec_program: None,
             args: args.split_whitespace().map(str::to_owned).collect(),
             cwd: Some(std::env::temp_dir()),
             env: Vec::new(),

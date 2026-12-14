@@ -689,15 +689,12 @@ impl AppState {
                     }
                 }
                 verify()?;
-                let program = crate::run::native_program(std::path::Path::new("claude")).map_err(|e| e.to_string())?;
-                let mut suggestions = naming::suggest(
-                    crate::cc_update::own::headless(&program)?,
-                    &account,
-                    &excerpts,
-                    topics.as_deref(),
-                    || cancel.cancelled(),
-                )
-                .map_err(|e| e.to_string())?;
+                let program =
+                    crate::run::native_program_worker(std::path::Path::new("claude")).map_err(|e| e.to_string())?;
+                let headless = crate::cc_update::own::headless(&program)?;
+                let mut suggestions =
+                    naming::suggest(headless.program(), &account, &excerpts, topics.as_deref(), || cancel.cancelled())
+                        .map_err(|e| e.to_string())?;
                 for (i, (id, original, old_topic)) in named.into_iter().enumerate() {
                     if let Some(item) = suggestions.remove(&i) {
                         let topic = topics.as_ref().map(|_| item.topic.unwrap_or(old_topic));

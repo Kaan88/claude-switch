@@ -67,6 +67,9 @@ pub trait Link: Send {
 #[derive(Debug, Clone, Default)]
 pub struct Spawn {
     pub program: PathBuf,
+    /// Optional platform-pinned executable path (e.g. `/proc/self/fd/<n>` on Linux) to exec
+    /// while preserving `program` as `argv[0]`.
+    pub exec_program: Option<PathBuf>,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
@@ -99,7 +102,11 @@ pub struct Child {
 impl Child {
     /// Starts the process with `CREATE_NO_WINDOW`, inside a job object without kill-on-close.
     pub fn spawn(spawn: &Spawn, wake: Wake) -> std::io::Result<Child> {
-        let mut command = Command::new(&spawn.program);
+        let mut command = Command::new(spawn.exec_program.as_deref().unwrap_or(&spawn.program));
+        #[cfg(unix)]
+        if spawn.exec_program.is_some() {
+            std::os::unix::process::CommandExt::arg0(&mut command, &spawn.program);
+        }
         command.args(&spawn.args);
         if let Some(cwd) = &spawn.cwd {
             command.current_dir(cwd);

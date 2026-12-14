@@ -1555,7 +1555,9 @@ impl AppState {
         }
         if let Some(RestorePause::Version(entry, probe)) = self.restore.pause.take() {
             if let Some(why) = probe.timeout() {
-                self.restore.timed_out_programs.insert(probe.program().to_owned());
+                if let Some(program) = probe.program() {
+                    self.restore.timed_out_programs.insert(program.to_owned());
+                }
                 self.restore_failed(&entry, why);
             } else {
                 self.restore.pending.push_front(*entry);
