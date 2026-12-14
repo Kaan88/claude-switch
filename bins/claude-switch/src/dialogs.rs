@@ -121,9 +121,11 @@ pub enum Pending {
         folder: Option<Option<std::path::PathBuf>>,
         approval: Option<crate::resume_tabs::ResumeApproval>,
     },
-    /// Delete a session (to the Recycle Bin).
+    /// Delete a session (to the Recycle Bin, or permanently when `permanent` is true after
+    /// explicit confirmation). Carries the confirmed canonical path and file identity.
     Delete {
-        id: String,
+        target: crate::delete::ConfirmedDelete,
+        permanent: bool,
     },
     Remove {
         slug: String,
@@ -888,7 +890,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::ApproveWaitingResume { tab, approval }) => st.approve_waiting_resume(now, tab, approval),
             (OK, then @ Pending::OpenJson { .. }) => st.run_folder_pending(now, then),
             (OK, then @ Pending::Copy { .. }) => st.run_folder_pending(now, then),
-            (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
+            (OK, Pending::Delete { target, permanent }) => st.delete_confirmed(now, target, permanent),
             (OK, Pending::RemoveHidden { records }) => st.start_remove_hidden(now, records),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),

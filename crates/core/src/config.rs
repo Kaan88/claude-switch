@@ -315,7 +315,10 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
     });
     let window_theme =
         str_field(&file, "windowTheme").filter(|s| matches!(*s, "light" | "dark")).unwrap_or("system").to_string();
-    let compact = crate::compact::Preferences::read(&file["compact"]);
+    let mut compact = crate::compact::Preferences::read(&file["compact"]);
+    if damaged {
+        compact.cleanup_handed_over = false;
+    }
     let meaning = crate::meaning::Prefs::read(&file["meaning"]);
     let helpers = crate::helpers::Helpers::read(&file, &compact, &meaning);
     Config {

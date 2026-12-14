@@ -347,6 +347,8 @@ pub struct AppState {
     /// history file's stamp and the accounts known when it was read (`list::row_account`).
     pub last_accounts: crate::list::LastAccounts,
     pub scanned: bool,
+    /// True only when the most recent full scan completed without unreadable folders.
+    pub scan_complete: bool,
     pub last_scan: Option<Instant>,
     pub next_poll: Option<Instant>,
     /// When the goals are looked at next (`view::chat::goal`): once a second, not on every tick.
@@ -549,6 +551,7 @@ impl AppState {
             ambiguous_ids: HashSet::new(),
             last_accounts: Default::default(),
             scanned: false,
+            scan_complete: false,
             last_scan: None,
             next_poll: None,
             goal_next: None,
@@ -821,6 +824,7 @@ impl AppState {
         self.finish_launched_handovers();
         self.rebuild_threads();
         self.scanned = true;
+        self.scan_complete = !partial;
         // A scan that could not read a folder proves no session gone: the offer keeps its rows.
         if !partial {
             self.prune_tab_offer();

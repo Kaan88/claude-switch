@@ -3145,8 +3145,9 @@ impl AppState {
         let request =
             crate::compact_open::prepare_in_window(self, session, (from.to_owned(), &name), account, text, &saved)?
                 .with_agent(agent.as_deref())?;
+        let coverage = claude_switch_core::handed_over::Coverage::capture(&session.file, basis, &request.id, false);
         let _ = sampled;
-        self.open_handover_tab_at(request, percent)?;
+        self.open_handover_tab_at(request.with_coverage(coverage), percent)?;
         // Automatic handovers keep the original at handover time so the successor can read its
         // transcript; periodic cleanup recycles it once the successor ends or hands over again
         // (owner, 2026-12-14).

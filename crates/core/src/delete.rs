@@ -1,7 +1,10 @@
 //! Deleting a session: its transcript, and the folder beside it that belongs only to it
-//! (`<session id>/`: subagents, tool results), go to the Windows Recycle Bin, never further.
-//! The desktop app's own records are not touched. Marks and kept summaries are the window's to
-//! remove (`Marks::forget`, `meaning::Cache`). See DESIGN.md, "Deleting a session".
+//! (`<session id>/`: subagents, tool results), go to the Recycle Bin. Unattended deletions
+//! (handed-over cleanup, copy/handover after-deletes) only recycle and refuse before anything
+//! moves if the Recycle Bin cannot take an item. A manual Delete asks the user explicitly before
+//! removing anything permanently. The desktop app's own records are not touched. Marks and kept
+//! summaries are the window's to remove (`Marks::forget`, `meaning::Cache`). See DESIGN.md,
+//! "Deleting a session".
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,6 +35,12 @@ pub trait Bin: Send + Sync {
     fn check_recycle_only(&self, path: &Path) -> io::Result<()> {
         self.check(&[path])
     }
+
+    /// Removes one file or folder permanently (only after the user explicitly confirmed permanent
+    /// deletion). Never called by unattended deletions.
+    fn remove_permanently(&self, path: &Path) -> io::Result<()> {
+        remove_for_good(path)
+    }
 }
 
 /// The size of a file, or of a folder with everything in it (links not followed).
@@ -56,11 +65,13 @@ impl Bin for RecycleBin {
         if !plain.is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a full path"));
         }
-        // The Recycle Bin takes no name near MAX_PATH: the shell asks to delete the item for good
-        // and then leaves the long names behind. Such an item is removed here instead, whole and
-        // without a question (owner, 2026-12-07).
+        // The Recycle Bin takes no name near MAX_PATH; never fall back to permanent deletion here
+        // (owner, 2026-12-15). Unattended deletions keep the item; manual Delete asks first.
         if longest_path(path) >= TOO_LONG {
-            return remove_for_good(path);
+            return Err(io::Error::other("its path is too long for the Recycle Bin"));
+        }
+        if let Some(why) = windows_bin::refuses(&plain, size_of(path)) {
+            return Err(io::Error::other(why));
         }
         recycle_windows_shell(&plain)
     }
@@ -102,7 +113,7 @@ impl Bin for RecycleBin {
         #[cfg(windows)]
         for path in paths {
             if longest_path(path) >= TOO_LONG {
-                continue; // removed without a question (`recycle`)
+                return Err(io::Error::other("its path is too long for the Recycle Bin"));
             }
             if let Some(why) = windows_bin::refuses(&shell_path(path), size_of(path)) {
                 return Err(io::Error::other(why));
@@ -161,13 +172,10 @@ pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
 }
 
 /// Removes a file, or a folder with everything in it, without the Recycle Bin.
+/// Only called after explicit user confirmation for a manual delete (owner, 2026-12-15).
 pub fn remove_for_good(path: &Path) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
+    if meta.is_dir() && !is_link(&meta) { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
 }
 
 /// What the shell would do with a file on its drive instead of moving it to the Recycle Bin:
@@ -423,7 +431,7 @@ pub fn plan(file: &Path, id: &str) -> Result<Plan, Refusal> {
     }
     let gone = |e: io::Error| Refusal::Io(format!("Could not read {}: {e}. Nothing was deleted.", file.display()));
     let meta = std::fs::symlink_metadata(file).map_err(gone)?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || is_link(&meta) {
         return Err(Refusal::Invalid(format!(
             "{} is not a plain file (a link or a folder). Nothing was deleted.",
             file.display()
@@ -440,25 +448,69 @@ pub fn plan(file: &Path, id: &str) -> Result<Plan, Refusal> {
     };
     let own = parent.join(transcript.file_stem().unwrap_or_default());
     let (folder, linked_folder) = match std::fs::symlink_metadata(&own) {
-        Ok(m) if m.file_type().is_symlink() => (None, Some(own)),
+        Ok(m) if is_link(&m) => (None, Some(own)),
         Ok(m) if m.is_dir() => (Some(own), None),
         _ => (None, None),
     };
     Ok(Plan { transcript, folder, linked_folder })
 }
 
-/// What a deletion did: the transcript is in the Recycle Bin; the folder may not be.
+/// Canonical `projects/` roots for every configured account.
+pub fn account_projects_roots(config: &Config) -> Vec<PathBuf> {
+    config.accounts.iter().filter_map(|a| std::fs::canonicalize(a.cli_dir.join("projects")).ok()).collect()
+}
+
+/// True when `canonical_transcript` lives directly inside `<account>/projects/<project>/`.
+pub fn in_account_projects(canonical_transcript: &Path, projects_roots: &[PathBuf]) -> bool {
+    let Some(projects_dir) = canonical_transcript.parent().and_then(Path::parent) else {
+        return false;
+    };
+    projects_dir.file_name().is_some_and(|n| n == "projects")
+        && projects_roots.iter().any(|root| projects_dir == root.as_path())
+}
+
+/// What a deletion did: the transcript is in the Recycle Bin (or deleted permanently when
+/// `permanent` is true); the folder may not be.
 #[derive(Debug)]
 pub struct Outcome {
     pub plan: Plan,
     /// Why the session's own folder was not moved, when it was not.
     pub folder_error: Option<String>,
+    /// True when the item was deleted permanently after explicit user confirmation.
+    pub permanent: bool,
+}
+
+/// Why a manual recycle could not proceed without asking about permanent deletion.
+#[derive(Debug)]
+pub enum ManualError {
+    /// An item in the plan cannot go to the Recycle Bin; nothing was moved.
+    NeedsPermanent { why: String, plan: Plan },
+    /// Refused for another reason; nothing was moved.
+    Refused(Refusal),
+}
+
+impl From<Refusal> for ManualError {
+    fn from(r: Refusal) -> Self {
+        Self::Refused(r)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Manual Delete: check Recycle Bin first; if it refuses, return `NeedsPermanent` so the UI
+    /// asks the user before removing anything for good.
+    ManualRecycle,
+    /// Manual Delete after the user explicitly confirmed permanent deletion.
+    ManualPermanent,
+    /// Unattended delete (handed-over cleanup, copy/handover after-delete): Recycle Bin only,
+    /// refused before anything moves if the Recycle Bin cannot take it.
+    Unattended,
 }
 
 /// Deletes session `id` (transcript at `file`) into `bin`. Under the launch lock, the running
 /// check of every account is made again, then `also` (the window's own checks: pins, tabs);
-/// any of them refuses and nothing is moved. The transcript goes first: if it does not move,
-/// nothing else does. A folder that then does not move is reported in [`Outcome::folder_error`].
+/// any of them refuses and nothing is moved. Refuses items outside configured account roots,
+/// ambiguous session ids, and items the Recycle Bin cannot take.
 pub fn delete(
     roots: &Roots,
     config: &Config,
@@ -467,12 +519,48 @@ pub fn delete(
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
 ) -> Result<Outcome, Refusal> {
-    delete_as(roots, config, id, file, bin, also, false)
+    match delete_as(roots, config, id, file, bin, also, Mode::Unattended) {
+        Ok(outcome) => Ok(outcome),
+        Err(ManualError::Refused(r)) => Err(r),
+        Err(ManualError::NeedsPermanent { why, .. }) => {
+            Err(Refusal::Io(format!("It was kept: {why}, so it cannot go to the Recycle Bin. Nothing was deleted.")))
+        }
+    }
+}
+
+/// Manual Delete from the list: checks the Recycle Bin before moving anything, and returns
+/// [`ManualError::NeedsPermanent`] instead of deleting permanently if the Recycle Bin refuses.
+pub fn delete_manual(
+    roots: &Roots,
+    config: &Config,
+    id: &str,
+    file: &Path,
+    bin: &dyn Bin,
+    also: impl FnOnce() -> Result<(), String>,
+) -> Result<Outcome, ManualError> {
+    delete_as(roots, config, id, file, bin, also, Mode::ManualRecycle)
+}
+
+/// Manual Delete after the user explicitly confirmed permanent deletion: re-runs every safety
+/// check under the delete lock, then removes the transcript and its folder permanently.
+pub fn delete_permanently(
+    roots: &Roots,
+    config: &Config,
+    id: &str,
+    file: &Path,
+    bin: &dyn Bin,
+    also: impl FnOnce() -> Result<(), String>,
+) -> Result<Outcome, Refusal> {
+    match delete_as(roots, config, id, file, bin, also, Mode::ManualPermanent) {
+        Ok(outcome) => Ok(outcome),
+        Err(ManualError::Refused(r)) => Err(r),
+        Err(ManualError::NeedsPermanent { why, .. }) => Err(Refusal::Io(why)),
+    }
 }
 
 /// As [`delete`], started by Switch itself (after a handover, from a timer) rather than by the
 /// user's Delete: what the shell could not put in the Recycle Bin ([`Bin::check`]) is kept, with
-/// the reason, before anything moves, so no question about deleting for good can come up.
+/// the reason, before anything moves, and never reaches permanent deletion.
 pub fn delete_unattended(
     roots: &Roots,
     config: &Config,
@@ -481,7 +569,13 @@ pub fn delete_unattended(
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
 ) -> Result<Outcome, Refusal> {
-    delete_as(roots, config, id, file, bin, also, true)
+    match delete_as(roots, config, id, file, bin, also, Mode::Unattended) {
+        Ok(outcome) => Ok(outcome),
+        Err(ManualError::Refused(r)) => Err(r),
+        Err(ManualError::NeedsPermanent { why, .. }) => Err(Refusal::Io(format!(
+            "It was kept: {why}, so it cannot go to the Recycle Bin. Delete it from the list to be asked about deleting it permanently. Nothing was deleted."
+        ))),
+    }
 }
 
 fn delete_as(
@@ -491,30 +585,81 @@ fn delete_as(
     file: &Path,
     bin: &dyn Bin,
     also: impl FnOnce() -> Result<(), String>,
-    unattended: bool,
-) -> Result<Outcome, Refusal> {
-    crate::launch::with_delete_check(roots, config, id, || {
+    mode: Mode,
+) -> Result<Outcome, ManualError> {
+    let inner = crate::launch::with_delete_check(roots, config, id, || {
         also().map_err(Refusal::Invalid)?;
         let plan = plan(file, id)?;
-        if unattended {
-            let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
-            bin.check(&items).map_err(|e| {
-                Refusal::Io(format!(
-                    "It was kept: {e}, so it would be deleted for good. Delete it from the list to be asked. Nothing was deleted."
-                ))
-            })?;
+        let projects_roots = account_projects_roots(config);
+        if !in_account_projects(&plan.transcript, &projects_roots) {
+            return Err(Refusal::Invalid(format!(
+                "{} is outside configured account folders. Nothing was deleted.",
+                plan.transcript.display()
+            )));
         }
-        recycle(bin, &plan.transcript).map_err(|e| {
-            Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
-        })?;
-        let folder_error = plan.folder.as_ref().and_then(|f| recycle(bin, f).err()).map(|e| e.to_string());
-        Ok(Outcome { plan, folder_error })
-    })
+        let (ambiguous, partial) = crate::sessions::ambiguous_transcript_ids(config);
+        if partial {
+            return Err(Refusal::Invalid(
+                "Could not check all account folders for duplicate session ids. Nothing was deleted.".into(),
+            ));
+        }
+        if ambiguous.contains(&id.to_ascii_lowercase()) {
+            return Err(Refusal::Invalid(
+                "Another account holds a transcript with the same session id. Nothing was deleted.".into(),
+            ));
+        }
+        let items: Vec<&Path> = std::iter::once(plan.transcript.as_path()).chain(plan.folder.as_deref()).collect();
+        match mode {
+            Mode::ManualRecycle => {
+                if let Err(e) = bin.check(&items) {
+                    return Ok(Err(ManualError::NeedsPermanent { why: e.to_string(), plan }));
+                }
+                recycle(bin, &plan.transcript).map_err(|e| {
+                    Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
+                })?;
+                let folder_error = plan.folder.as_ref().and_then(|f| recycle(bin, f).err()).map(|e| e.to_string());
+                Ok(Ok(Outcome { plan, folder_error, permanent: false }))
+            }
+            Mode::Unattended => {
+                bin.check(&items).map_err(|e| {
+                    Refusal::Io(format!(
+                        "It was kept: {e}, so it cannot go to the Recycle Bin. Delete it from the list to be asked about deleting it permanently. Nothing was deleted."
+                    ))
+                })?;
+                recycle(bin, &plan.transcript).map_err(|e| {
+                    Refusal::Io(format!("The transcript was not moved to the Recycle Bin ({e}). Nothing was deleted."))
+                })?;
+                let folder_error = plan.folder.as_ref().and_then(|f| recycle(bin, f).err()).map(|e| e.to_string());
+                Ok(Ok(Outcome { plan, folder_error, permanent: false }))
+            }
+            Mode::ManualPermanent => {
+                remove_permanently(bin, &plan.transcript).map_err(|e| {
+                    Refusal::Io(format!("The transcript was not deleted permanently ({e}). Nothing was deleted."))
+                })?;
+                let folder_error =
+                    plan.folder.as_ref().and_then(|f| remove_permanently(bin, f).err()).map(|e| e.to_string());
+                Ok(Ok(Outcome { plan, folder_error, permanent: true }))
+            }
+        }
+    });
+    match inner {
+        Ok(result) => result,
+        Err(refusal) => Err(ManualError::Refused(refusal)),
+    }
 }
 
 /// Moves `path` and checks it is gone.
 fn recycle(bin: &dyn Bin, path: &Path) -> io::Result<()> {
     bin.recycle(path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(io::Error::other("it is still there")),
+    }
+}
+
+/// Removes `path` permanently and checks it is gone.
+fn remove_permanently(bin: &dyn Bin, path: &Path) -> io::Result<()> {
+    bin.remove_permanently(path)?;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => Err(io::Error::other("it is still there")),
@@ -528,17 +673,22 @@ pub struct FolderBin {
     pub dir: PathBuf,
     pub allowed: PathBuf,
     pub moved: std::sync::Mutex<Vec<PathBuf>>,
+    pub removed_permanently: std::sync::Mutex<Vec<PathBuf>>,
     /// Refuse paths whose name is this (a failure to report).
     pub refuse: Option<String>,
 }
 
 impl FolderBin {
     pub fn new(dir: PathBuf, allowed: PathBuf) -> Self {
-        Self { dir, allowed, moved: Default::default(), refuse: None }
+        Self { dir, allowed, moved: Default::default(), removed_permanently: Default::default(), refuse: None }
     }
 
     pub fn moved(&self) -> Vec<PathBuf> {
         self.moved.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn removed_permanently(&self) -> Vec<PathBuf> {
+        self.removed_permanently.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -556,6 +706,19 @@ impl Bin for FolderBin {
         let to = self.dir.join(format!("{}-{}", moved.len(), path.file_name().unwrap_or_default().to_string_lossy()));
         std::fs::rename(path, &to)?;
         moved.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn remove_permanently(&self, path: &Path) -> io::Result<()> {
+        let allowed = std::fs::canonicalize(&self.allowed)?;
+        if !std::fs::canonicalize(path)?.starts_with(&allowed) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "outside the test folder"));
+        }
+        if self.refuse.as_deref().is_some_and(|name| path.file_name().is_some_and(|n| n == name)) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused by the test"));
+        }
+        remove_for_good(path)?;
+        self.removed_permanently.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf());
         Ok(())
     }
 }

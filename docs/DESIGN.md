@@ -4283,20 +4283,37 @@ replacing an existing destination, and offers to open it explicitly. No AI or ne
 ## Deleting a session
 
 **Delete session…** in a session row's menu (right after Archive session…) moves the session to
-the Windows Recycle Bin; nothing is deleted permanently by Switch. It moves the one real
+the Recycle Bin (or platform Trash on Linux and macOS). It moves the one real
 transcript `<config dir>/projects/<encoded folder>/<session id>.jsonl` and, when present, the
 `<session id>/` folder beside it (subagents, tool results), which belong only to that session.
 The path is followed to the real file first, so a transcript reached from several accounts
 through the shared `projects` junction is moved once. The transcript must be a plain file named
-after the session inside a `projects/<folder>/` folder; a session folder that is itself a link is
-left in place (and said so), never followed. The transcript goes first: if it does not move,
-nothing does. A folder that then does not move is reported as a partial deletion with its path
-and reason, never silently. The desktop app's records (`claude-code-sessions/…/local_*.json`)
-are not touched; when the session has one, the confirmation says the desktop app may still list
-it. The move uses the shell (`SHFileOperationW`, `FOF_ALLOWUNDO`, no confirmation and no error
-UI, with `FOF_WANTNUKEWARNING`: where the drive has no Recycle Bin or the file is too large for
-it, the shell asks before deleting permanently, and declining keeps it). Switch checks that each
-path is gone afterwards.
+after the session whose canonical path lies directly inside a configured account's `projects/`
+root; a session folder that is itself a link (or Windows junction) is left in place (and said so),
+never followed. Ambiguous session IDs (present at more than one physical path across accounts)
+are refused both at confirmation time and again under the delete lock. Manual Delete carries the
+confirmed canonical path and file handle stamp into the worker and rechecks them under the delete
+lock; if the transcript changed in between, nothing is moved and Switch asks again. Before moving
+anything, Switch checks whether the Recycle Bin can accept every item (including Windows' 200
+UTF-16 unit path limit, drives with no Recycle Bin, and Recycle Bin capacity limits):
+
+- **Unattended deletions** (automatic handed-over cleanup, copy-then-delete, and handover
+  after-deletes) only recycle. If any item cannot go to the Recycle Bin, the whole deletion plan
+  is refused before anything moves, the item stays, and Switch shows a notice saying why. They
+  never delete permanently.
+- **Manual Delete** asks explicitly before deleting anything permanently: if the Recycle Bin
+  cannot accept an item, Switch keeps everything in place and opens a second confirmation
+  (**Delete permanently?**, Cancel default) naming the session and stating that it will not go to
+  the Recycle Bin and cannot be undone. Only after that yes does Switch remove the transcript and
+  its folder permanently.
+- Every completion notice states what actually happened (moved to the Recycle Bin, deleted
+  permanently, or kept with the reason).
+
+The transcript goes first: if it does not move, nothing does. A folder that then does not move is
+reported as a partial deletion with its path and reason, never silently. The desktop app's records
+(`claude-code-sessions/…/local_*.json`) are not touched; when the session has one, the
+confirmation says the desktop app may still list it. Switch checks that each path is gone
+afterwards.
 
 Afterwards the session's own entry in `marks.json` (name, topic, pin, hide, archive, seen time,
 handover links) is removed under the marks lock through the marks' merge, so another window's
@@ -4322,42 +4339,53 @@ notice. `--demo` deletes nothing and says so. The Delete key still toggles **Ses
 
 **Delete the original afterwards.** The row menu's **Open a copy, then delete the original…**
 (after Open a copy) opens a copy as the current account after one confirmation (which carries the
-cold-cache warning when it applies) and deletes the original once Claude Code has written the
-copy's transcript (a record of the copy's session id at its head; Claude Code writes it with the
-copy's first message). Until then the original is kept; if the copy's tab ends first, it is kept
-and a notice says why (a copy in an external terminal is waited for while the window runs). The check runs with the running poll. Plain **Open a copy** is unchanged and
-deletes nothing. The handover dialog's review step has a checkbox **Delete the original session
-afterwards** (Alt+D), off each time the dialog opens. It acts only after the handover fully
-succeeded: the expected Claude transcript appears in the session list (or the OpenCode tab
-started), or, continuing in place, the first
-message taken and the tab following the new session; there it also refuses unless the tab follows a
-session other than the original. Every case uses the same checks, Recycle Bin path and mark
-cleanup as Delete session…; when a check fails then, the original is kept with a notice naming
-the reason (a handover opened in a new tab from the session's own tab therefore keeps it until that
-tab is closed and it is deleted by hand). Automatic handover keeps the original at handover time so
-the new session can read the old transcript for details.
+cold-cache warning when it applies), capturing the original's canonical path, handle stamp, and
+last conversation message UUID before copying. It deletes the original only while the copy's tab
+is still alive and once the copy's transcript contains both the copy's session ID and the
+original's last conversation message UUID. Under the delete lock, Switch rechecks the original's
+identity, account-root containment, ambiguity, and Recycle Bin acceptance before moving marks/pins
+or recycling. Until then the original is kept; if the copy's tab ends first, it is kept and a
+notice says why (a copy in an external terminal is waited for while the window runs). The check
+runs with the running poll. Plain **Open a copy** is unchanged and deletes nothing. The handover
+dialog's review step has a checkbox **Delete the original session afterwards** (Alt+D), off each
+time the dialog opens. It acts only after the handover fully succeeded: the expected Claude
+transcript appears in the session list (or the OpenCode tab started), or, continuing in place, the
+first message taken and the tab following the new session; there it also refuses unless the tab
+follows a session other than the original. Every queued handover/copy delete carries its approved
+canonical path and coverage stamp into the worker and rechecks coverage under the delete lock
+right before recycling. When a check fails then, the original is kept with a notice naming the
+reason (a handover opened in a new tab from the session's own tab therefore keeps it until that
+tab is closed and it is deleted by hand). Automatic handover keeps the original at handover time
+so the new session can read the old transcript for details.
 
 **Removing a handed-over session once its successor is done.** With **Settings → Handovers → Remove
 a handed-over session once its successor is done** (`compact.cleanupHandedOver`, on by default),
 Switch's periodic scan and running poll run a background cleanup off the window thread
-(`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). For each
-session marked `handedOverTo`, once its successor has a started transcript (no pending launch pin,
-and at least one dated conversation turn) and either:
+(`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). Cleanup does
+not run while `config.json` is damaged (and rechecks the saved setting under the delete lock),
+while saved tabs are unread, or before a complete scan has finished (persisted across activity
+polls). It protects running tabs, sleeping tabs, deferred JSON/stream tabs (`waiting_to_resume`
+and their resume IDs), and pending restore requests. For each session marked `handedOverTo`, once
+its successor has a started transcript (no pending launch pin, and at least one dated conversation
+turn) and either:
 
-- the successor is no longer running or open in any tab (including a sleeping tab), or
+- the successor is no longer running or open in any tab (including sleeping/deferred tabs and
+  pending restores), or
 - the successor has itself handed over to a started session (allowing older sessions in a handover
   chain `A → B → C` to go while the newest predecessor stays for the active tip),
 
-the old session is moved to the Recycle Bin (or platform trash on Linux/macOS) through
-`delete::delete_unattended`, with the same checks as Delete session: unchanged original (no
-conversation turn timestamped after the successor's first turn, ignoring bookkeeping records, and
-unchanged under the delete lock), not pinned, not running or open in a tab, not ambiguous across
-accounts, and inside a configured account's `projects/` root. Its marks are cleaned through
-`Marks::forget_recycled` (preserving bare `parentSessionId` links for lineage) and its kept summary
-is removed from `meaning.json`. A failed or permanent check keeps the file, logs the reason, and
-skips that session until its state changes so it never retries in a tight loop. When one or more
-sessions are removed in a pass, Switch shows one short notice (e.g. "Removed 2 handed-over
-sessions; they are in the Recycle Bin").
+Switch verifies the persisted handover coverage boundary (`handedOverCoverage`: canonical source
+path, covered byte length, and SHA-256 digest of the covered prefix, plus only bookkeeping or an
+allowed skill tail past it; originals whose coverage cannot be shown are kept). Eligible sessions
+are moved to the Recycle Bin (or platform trash on Linux/macOS) through `delete::delete_unattended`,
+rechecking saved config, marks, coverage, file stamp, ambiguity across accounts, and canonical
+containment in a configured account's `projects/` root under the delete lock. Its marks are
+cleaned through `Marks::forget_recycled` (preserving bare `parentSessionId` links for lineage) and
+its kept summary is removed from `meaning.json`. A failed or permanent check keeps the file, logs
+the reason, shows a notice when an item could not be recycled, and skips that session until its
+state changes so it never retries in a tight loop. When one or more sessions are removed in a
+pass, Switch shows one short notice (e.g. "Removed 2 handed-over sessions; they are in the Recycle
+Bin").
 
 **A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
 dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other
@@ -4497,8 +4525,8 @@ Why every group stays list-only (no in-app removal), as shown in the page's hint
   `sharedindex.*`, fetching partial-clone objects or running LFS filters); a target can hold a
   symlink or junction; a busy check before traversal leaves time for a tab or build to start;
   platform Recycle Bin and Trash calls take paths rather than handles (leaving rename and
-  replacement races on Linux, macOS and Windows); and Windows' Recycle Bin helper falls back to
-  permanent deletion past 200 UTF-16 units.
+  replacement races on Linux, macOS and Windows); and Windows' Recycle Bin cannot accept paths
+  past 200 UTF-16 units.
 - **Git worktrees**: uncommitted work and untracked files are intentionally not checked, and
   pruning a missing worktree's registration mutates `.git/worktrees/` directly rather than moving
   files to the Recycle Bin.

@@ -203,8 +203,9 @@ fn a_linked_session_folder_is_left_in_place_and_not_followed() {
     s.untouched();
 }
 
-/// Release review of 0.1.17, 4: what could not go to the Recycle Bin (none on the drive, too
-/// large) is kept with the reason, before anything moves, and no question is asked.
+/// Owner decision (2026-12-15): unattended deletions only recycle and refuse before moving
+/// anything when the Recycle Bin cannot take an item; manual Delete returns `NeedsPermanent` so
+/// the UI asks before removing anything permanently.
 #[test]
 fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     struct NoBin(FolderBin);
@@ -215,20 +216,73 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
         fn check(&self, _paths: &[&Path]) -> io::Result<()> {
             Err(io::Error::other("the drive X: has no Recycle Bin"))
         }
+        fn remove_permanently(&self, path: &Path) -> io::Result<()> {
+            self.0.remove_permanently(path)
+        }
     }
     let s = setup("delete-no-bin");
     let bin = NoBin(s.bin());
-    // The user's own Delete is not checked this way (the shell asks then); Switch's is.
     let Err(Refusal::Io(why)) = delete_unattended(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())) else {
         panic!("refused")
     };
     assert!(why.contains("no Recycle Bin") && why.contains("Nothing was deleted"), "{why}");
-    assert!(bin.0.moved().is_empty() && s.transcript.is_file() && s.folder.is_dir());
+    assert!(bin.0.moved().is_empty() && bin.0.removed_permanently().is_empty());
+    assert!(s.transcript.is_file() && s.folder.is_dir());
     // The size counts the folder with everything in it.
     assert_eq!(size_of(&s.folder), 3 + "result".len() as u64);
-    // The user's own Delete is not held by it, whatever the size (the shell asks then).
-    delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
-    assert!(!s.transcript.exists());
+    // Manual Delete does not silently delete permanently; it asks via NeedsPermanent.
+    let Err(ManualError::NeedsPermanent { why, .. }) =
+        delete_manual(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()))
+    else {
+        panic!("expected NeedsPermanent")
+    };
+    assert!(why.contains("no Recycle Bin"), "{why}");
+    assert!(s.transcript.is_file() && s.folder.is_dir());
+    // Only explicit delete_permanently removes it for good, reporting permanent = true.
+    let out = delete_permanently(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
+    assert!(out.permanent);
+    assert!(!s.transcript.exists() && !s.folder.exists());
+    assert_eq!(bin.0.removed_permanently().len(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn recycle_bin_refuses_paths_past_too_long_instead_of_removing_for_good() {
+    let root = std::env::temp_dir().join(format!("cs-long-refuse-{}", std::process::id()));
+    let deep = root.join("a".repeat(120)).join("b".repeat(120));
+    std::fs::create_dir_all(&deep).unwrap();
+    let file = deep.join("tool-result.txt");
+    std::fs::write(&file, "keep").unwrap();
+    assert!(super::longest_path(&root) >= super::TOO_LONG);
+    let bin = RecycleBin;
+    assert!(bin.check(&[root.as_path()]).is_err(), "check must refuse paths >= TOO_LONG");
+    assert!(bin.recycle(&root).is_err(), "recycle must never silently remove_for_good");
+    assert!(file.is_file(), "nothing was removed");
+    super::remove_for_good(&root).unwrap();
+    assert!(!root.exists());
+}
+
+#[test]
+fn delete_refuses_transcript_outside_configured_account_projects_root() {
+    let s = setup("delete-outside-root");
+    let stray = s.t.0.join("elsewhere").join("projects").join("C--work").join(format!("{ID}.jsonl"));
+    put(&stray, "{\"type\":\"user\"}\n");
+    let bin = FolderBin::new(s.t.0.join("bin"), s.t.0.clone());
+    let err = delete(&s.roots, &s.config, ID, &stray, &bin, || Ok(())).unwrap_err();
+    assert!(err.to_string().contains("outside configured account folders"), "{err}");
+    assert!(stray.is_file() && bin.moved().is_empty());
+}
+
+#[test]
+fn delete_refuses_ambiguous_session_id_across_accounts() {
+    let s = setup("delete-ambiguous");
+    let config = config_with(&s.roots, &[("work", "Work")]);
+    let other_copy = config.accounts[1].cli_dir.join("projects").join("C--work").join(format!("{ID}.jsonl"));
+    put(&other_copy, "{\"type\":\"user\"}\n");
+    let bin = FolderBin::new(s.t.0.join("bin"), s.t.0.clone());
+    let err = delete(&s.roots, &config, ID, &s.transcript, &bin, || Ok(())).unwrap_err();
+    assert!(err.to_string().contains("same session id"), "{err}");
+    assert!(s.transcript.is_file() && other_copy.is_file() && bin.moved().is_empty());
 }
 
 #[test]

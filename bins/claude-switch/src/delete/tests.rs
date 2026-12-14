@@ -286,6 +286,12 @@ fn a_folder_that_does_not_move_is_reported_not_silent() {
 #[test]
 fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     let mut r = real("after-copy");
+    put(
+        &r.transcript,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    );
     let original = r.st.sessions[0].clone();
     r.st.delete_after_copy(&original, NEW, "main", None);
     let copy = r.st.copy_deletes[0].copy_file.clone();
@@ -293,8 +299,17 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     assert!(!r.st.check_copy_deletes(Instant::now()), "nothing yet");
     put(&copy, "");
     assert!(!r.st.check_copy_deletes(Instant::now()), "an empty file is not a written copy");
+    // A partial copy with only the new sessionId and without the original's last turn is NOT accepted (Finding 9).
+    put(&copy, &format!("{{\"type\":\"progress\",\"sessionId\":\"{NEW}\"}}\n"));
+    assert!(!r.st.check_copy_deletes(Instant::now()), "partial copy missing source history must wait");
     r.kept();
-    put(&copy, &format!("{{\"type\":\"user\",\"sessionId\":\"{NEW}\"}}\n"));
+    // Once the copy holds both the new sessionId and the original's last turn uuid, it proceeds.
+    put(
+        &copy,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    );
     let title = r.st.title_of(&original).to_owned();
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.deleted();
@@ -343,7 +358,21 @@ fn an_in_place_original_with_only_bookkeeping_appended_at_clear_is_deleted() {
 #[test]
 fn a_copy_whose_tab_closed_before_it_was_written_keeps_the_original_and_says_why() {
     let mut r = real("copy-closed");
+    put(
+        &r.transcript,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    );
     let original = r.st.sessions[0].clone();
+    // Even if a copy file already has the new id and turn, a dead tab keeps the original (Finding 9).
+    let copy = r.transcript.with_file_name(format!("{NEW}.jsonl"));
+    put(
+        &copy,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    );
     r.st.delete_after_copy(&original, NEW, "main", Some(9_999));
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.kept();
@@ -352,13 +381,123 @@ fn a_copy_whose_tab_closed_before_it_was_written_keeps_the_original_and_says_why
     assert!(text.contains("tab closed"), "{text}");
     assert!(r.st.copy_deletes.is_empty());
 
-    // Written, but the original is open in a tab by then: kept, with the reason.
+    // Written, but the original is running by then: kept, with the reason.
     r.st.delete_after_copy(&original, NEW, "main", None);
-    put(&r.transcript.with_file_name(format!("{NEW}.jsonl")), &format!("{{\"sessionId\":\"{NEW}\"}}\n"));
     r.st.running_ids.insert(ID.into());
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.kept();
     assert!(r.info().1.contains("The copy is open.") && r.info().1.contains("running"), "{:?}", r.info());
+}
+
+#[test]
+fn copy_delete_keeps_marks_and_original_when_original_changed_before_lock() {
+    let mut r = real("copy-changed");
+    put(
+        &r.transcript,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    );
+    let original = r.st.sessions[0].clone();
+    r.st.delete_after_copy(&original, NEW, "main", None);
+    let copy = r.st.copy_deletes[0].copy_file.clone();
+    put(
+        &copy,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    );
+    // Original changes after copying started: under the lock, marks must not move and original stays.
+    put(
+        &r.transcript,
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
+             {{\"type\":\"user\",\"uuid\":\"turn-new\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"more\"}}}}\n"
+        ),
+    );
+    assert!(r.st.check_copy_deletes(Instant::now()));
+    r.st.settle_delete_jobs(Instant::now());
+    r.kept();
+    let disk = Marks::load(&r.roots).unwrap();
+    assert!(disk.parent(NEW).is_none(), "marks must not move when source identity check fails");
+    assert!(disk.handed_over_to(ID).is_none());
+}
+
+#[test]
+fn manual_delete_asks_before_permanent_delete_and_reports_what_happened() {
+    struct NeedsPermanentBin(FolderBin);
+    impl Bin for NeedsPermanentBin {
+        fn recycle(&self, path: &Path) -> std::io::Result<()> {
+            self.0.recycle(path)
+        }
+        fn check(&self, _: &[&Path]) -> std::io::Result<()> {
+            Err(std::io::Error::other("its path is too long for the Recycle Bin"))
+        }
+        fn remove_permanently(&self, path: &Path) -> std::io::Result<()> {
+            self.0.remove_permanently(path)
+        }
+    }
+
+    let mut r = real("manual-perm");
+    let bin = Arc::new(NeedsPermanentBin(FolderBin::new(r.root.join("bin"), r.root.clone())));
+    r.st.recycle = bin.clone();
+    let now = Instant::now();
+    let target = r.st.capture_confirmed_delete(&r.st.sessions[r.st.by_id[ID]]).unwrap();
+    r.st.delete_confirmed(now, target, false);
+    r.st.settle_delete_jobs(now);
+    // Nothing was deleted yet; Switch asks for permanent-delete confirmation with Cancel default.
+    assert!(r.transcript.is_file() && r.folder.is_dir());
+    let Some(Dialog::Confirm { title, text, ok, then }) = r.st.dialog.take() else {
+        panic!("expected permanent-delete confirmation dialog");
+    };
+    assert_eq!(title, "Delete permanently?");
+    assert_eq!(ok, "Delete permanently");
+    assert!(text.contains("will NOT go to the Recycle Bin") && text.contains("too long"), "{text}");
+    assert!(!then.ok_is_primary(), "Cancel must be the default");
+    let Pending::Delete { target, permanent } = then else { panic!("expected Pending::Delete") };
+    assert!(permanent);
+
+    // Confirming permanent delete removes it and reports permanent deletion.
+    r.st.delete_confirmed(now, target, true);
+    r.st.settle_delete_jobs(now);
+    assert!(!r.transcript.exists() && !r.folder.exists());
+    assert_eq!(bin.0.removed_permanently().len(), 2);
+    assert!(r.st.toasts.find(|t| t.contains("permanently")).is_some());
+}
+
+#[test]
+fn manual_delete_asks_again_when_transcript_changes_before_worker_runs() {
+    let mut r = real("manual-changed");
+    let now = Instant::now();
+    let target = r.st.capture_confirmed_delete(&r.st.sessions[r.st.by_id[ID]]).unwrap();
+    // Transcript changes between confirmation and worker execution.
+    put(&r.transcript, "{\"type\":\"user\",\"uuid\":\"u2\"}\n");
+    r.st.delete_confirmed(now, target, false);
+    r.st.settle_delete_jobs(now);
+    assert!(r.transcript.is_file(), "changed transcript must not be deleted without re-confirming");
+    let Some(Dialog::Confirm { title, text, then: Pending::Delete { permanent, .. }, .. }) = &r.st.dialog else {
+        panic!("expected re-confirmation dialog");
+    };
+    assert_eq!(title, "Delete session?");
+    assert!(!permanent);
+    assert!(text.contains("changed since you were last asked"), "{text}");
+}
+
+#[test]
+fn queued_handover_delete_rechecks_coverage_under_lock() {
+    let mut r = real("queued-cov-recheck");
+    let now = Instant::now();
+    let stamp = crate::auto_handover::stamp(&r.transcript).unwrap();
+    let canonical = std::fs::canonicalize(&r.transcript).unwrap();
+    // Append a new user turn BEFORE the worker runs (simulating race after UI check).
+    let mut text = std::fs::read_to_string(&r.transcript).unwrap();
+    text.push_str("{\"type\":\"user\",\"uuid\":\"u-late\",\"message\":{\"role\":\"user\",\"content\":\"late\"}}\n");
+    put(&r.transcript, &text);
+    let guard = DeleteGuard { canonical: Some(canonical), stamp: None, coverage: Some(stamp), carry_copy: None };
+    r.st.start_delete_guarded(now, ID, "Old".into(), true, Some("The handover session started."), guard);
+    r.st.settle_delete_jobs(now);
+    assert!(r.transcript.is_file(), "late turn must be caught under the delete lock");
+    assert!(r.info().1.contains("does not cover"), "{:?}", r.info());
 }
 
 #[test]
@@ -573,6 +712,7 @@ fn new_tab_request(r: &Real, program_ok: bool) -> crate::compact_open::NewHandov
         pin_file: r.root.join("new.jsonl"),
         expected_marks: None,
         handover: claude_switch_core::goal::Handover::new("", String::new()),
+        coverage: None,
     }
 }
 
@@ -713,7 +853,7 @@ fn an_undo_that_cannot_be_saved_keeps_the_pin_on_the_original_and_is_saved_later
     assert!(Marks::load(&r.roots).unwrap().pinned(ID));
     let writing = another_window_writing(&r);
     let request = new_tab_request(&r, true);
-    r.st.undo_handover_tab(&request, &before, None);
+    r.st.undo_handover_tab(&request, &before, None, None);
     assert!(r.st.marks.pinned(ID) && !r.st.marks.pinned(NEW), "back in this window");
     assert!(r.st.marks_flush_at.is_some(), "the save is tried again, and the exit saves it");
     drop(writing);
@@ -972,8 +1112,9 @@ fn a_slow_recycle_bin_does_not_block_updates_the_list_only_on_success_and_blocks
     });
 
     let now = Instant::now();
+    let target = r.st.capture_confirmed_delete(&r.st.sessions[r.st.by_id[ID]]).unwrap();
     let start = Instant::now();
-    r.st.delete_confirmed(now, ID);
+    r.st.delete_confirmed(now, target, false);
     assert!(start.elapsed() < Duration::from_secs(2), "delete_confirmed returns without waiting for the shell");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !entered.load(Ordering::SeqCst) {
@@ -1004,7 +1145,8 @@ fn a_failing_recycle_bin_keeps_the_session_in_the_list_and_delivers_the_error() 
     let mut r = real("async-fail");
     r.st.recycle = Arc::new(FailingBin);
     let now = Instant::now();
-    r.st.delete_confirmed(now, ID);
+    let target = r.st.capture_confirmed_delete(&r.st.sessions[r.st.by_id[ID]]).unwrap();
+    r.st.delete_confirmed(now, target, false);
     r.st.settle_delete_jobs(now);
     assert!(r.st.by_id.contains_key(ID), "failed delete keeps the session in the list");
     assert!(r.transcript.is_file() && r.folder.is_dir());

@@ -166,12 +166,15 @@ impl AppState {
         let title = self.title_of(original).to_owned();
         self.carry_to_copy(&original.id, &title, &copy.id, &copy.file);
         if self.original_unchanged(&original.id, stamp) {
-            self.start_delete(
+            let canonical = std::fs::canonicalize(&original.file).ok();
+            let guard = crate::delete::DeleteGuard { canonical, stamp: None, coverage: Some(stamp), carry_copy: None };
+            self.start_delete_guarded(
                 std::time::Instant::now(),
                 &original.id,
                 title,
                 true,
                 Some("It continues under the new account."),
+                guard,
             );
         } else {
             self.report_delete(

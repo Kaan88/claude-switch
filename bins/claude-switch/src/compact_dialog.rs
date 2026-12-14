@@ -900,6 +900,9 @@ impl Compact {
         .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         self.saved = Some(saved);
         let id = request.id.clone();
+        let coverage =
+            basis.and_then(|b| claude_switch_core::handed_over::Coverage::capture(&self.session.file, b, &id, false));
+        let request = request.with_coverage(coverage);
         // What the summary covered, not the transcript at this click: turns added while it was
         // written in the background must keep the original.
         let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);

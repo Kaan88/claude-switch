@@ -279,6 +279,13 @@ pub struct StreamTab {
     pub once: bool,
 }
 
+impl StreamTab {
+    /// Session id this deferred stream tab will resume when activated, if any.
+    pub(crate) fn waiting_resume_id(&self) -> Option<&str> {
+        self.waiting.as_ref().and_then(|w| w.resume.as_deref())
+    }
+}
+
 /// The link of a tab whose process has not started: nothing runs, nothing arrives.
 struct NotStarted;
 
