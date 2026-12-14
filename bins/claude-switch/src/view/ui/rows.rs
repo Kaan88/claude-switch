@@ -314,7 +314,8 @@ pub(super) struct Actions {
     pub branch: bool,
 }
 
-/// Which messages carry buttons in Chat, worked out once per layout.
+/// Which messages carry buttons in Chat, and which show a long paste as a card, worked out once
+/// per layout.
 #[derive(Default)]
 pub(super) struct MessageActions {
     /// Off in the Session view and in a subagent's transcript (its items are not the session's).
@@ -323,6 +324,9 @@ pub(super) struct MessageActions {
     pub newest: Option<ItemId>,
     /// The messages a branch can be made at.
     pub branch: BTreeSet<ItemId>,
+    /// The record of which parts of sent messages were pasted (`claude_switch_core::pastes`),
+    /// and the session whose items are shown.
+    pastes: Option<(String, std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>)>,
 }
 
 impl MessageActions {
@@ -332,7 +336,28 @@ impl MessageActions {
         }
         let (_, newest) = answer_actions(&m.items);
         let branch = super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect();
-        Self { on: true, newest, branch }
+        Self { on: true, newest, branch, pastes: None }
+    }
+
+    /// The same, with the record of pastes for the session `session` whose items are shown.
+    pub fn with_pastes(
+        mut self,
+        records: Option<&std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>>,
+        session: Option<&str>,
+    ) -> Self {
+        self.pastes =
+            records.zip(session).map(|(records, session)| (session.to_owned(), std::sync::Arc::clone(records)));
+        self
+    }
+
+    /// The parts of the message `id` (its text `text`) that Switch recorded as long pastes, in
+    /// the order of the text; none when it recorded none.
+    fn recorded(&self, id: &ItemId, text: &str) -> Vec<std::ops::Range<usize>> {
+        let Some((session, records)) = &self.pastes else { return Vec::new() };
+        let records = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        records
+            .ranges(session, id.offset)
+            .map_or_else(Vec::new, |ranges| claude_switch_core::pastes::valid(text, ranges))
     }
 }
 
@@ -419,6 +444,65 @@ fn thumbs(id: ItemId, count: usize, caption: impl Fn(usize) -> String) -> impl I
     (0..count).map(move |index| Thumb { id, index, caption: caption(index) })
 }
 
+/// A long paste in a message the user sent, shown as a card (owner, 2026-12-13): its first line,
+/// "Pasted text · 40 lines", and its text for the viewer. The first line and the count of lines
+/// are made once, when the row is: a big paste is not counted again on each redraw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PasteCard {
+    pub first: String,
+    pub lines: usize,
+    detail: String,
+    /// Shared with the viewer, which Copy gives.
+    pub text: std::sync::Arc<str>,
+}
+
+impl PasteCard {
+    pub fn new(text: &str) -> Self {
+        let (first, lines) = crate::view::chat::paste_summary(text);
+        let detail = if lines > 1 { format!("Pasted text · {lines} lines") } else { "Pasted text".to_owned() };
+        PasteCard { first: one_line(first, 200), lines, detail, text: std::sync::Arc::from(text) }
+    }
+
+    /// "Pasted text · 40 lines" under the first line.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+/// A paste card's size in a message's bubble, and the room under each.
+pub(super) const PASTE_W: f32 = 280.0;
+pub(super) const PASTE_H: f32 = 44.0;
+pub(super) const PASTE_GAP: f32 = 6.0;
+
+/// The height the cards of a message take above its text (with the gap under the last when there
+/// is text under them).
+pub(super) fn pastes_height(count: usize, text: bool) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    count as f32 * (PASTE_H + PASTE_GAP) - if text { 0.0 } else { PASTE_GAP }
+}
+
+/// What the user typed around the pastes of a message: `text` without the `pastes` ranges and
+/// the line breaks Claude Code puts between typed text and a paste, a paragraph between two
+/// typed parts.
+pub(super) fn typed_text(text: &str, pastes: &[std::ops::Range<usize>]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut at = 0;
+    for range in pastes {
+        let Some(before) = text.get(at..range.start).filter(|_| range.start <= range.end && range.end <= text.len())
+        else {
+            break;
+        };
+        parts.push(before.trim_end_matches('\n'));
+        at = range.end;
+    }
+    let rest = text.get(at..).unwrap_or("");
+    parts.push(rest.trim_start_matches('\n'));
+    let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+    parts.join("\n\n")
+}
+
 pub(super) struct Row {
     pub id: Id,
     pub style: Style,
@@ -428,6 +512,10 @@ pub(super) struct Row {
     pub title: String,
     pub stamp: String,
     pub body: Option<Body>,
+    /// A sent message's long pastes, as cards above its text.
+    pub pastes: Vec<PasteCard>,
+    /// What Copy gives for a message whose text is not all shown (its pastes are cards).
+    pub source: Option<String>,
     pub pictures: Vec<Thumb>,
     pub files: Vec<NamedFile>,
     pub outputs: Vec<Output>,
@@ -461,6 +549,33 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// What Copy gives for the row's message: all of it, its pastes too.
+    pub fn copy_source(&self) -> Option<&str> {
+        self.source.as_deref().or_else(|| self.body.as_ref().map(Body::raw))
+    }
+
+    /// The text Find searches in a message whose long pastes are cards: what it shows, then each
+    /// paste's text with a line break before it, as each character's place in that text. Read in
+    /// place: a big paste is not copied to be searched.
+    pub(super) fn find_chars(&self) -> impl Iterator<Item = (usize, char)> + '_ {
+        let shown = self.body.as_ref().map_or(0, |b| b.text().len());
+        let cards = self.pastes.iter().scan(shown, |at, card| {
+            let start = *at + 1;
+            *at = start + card.text.len();
+            Some((start, card))
+        });
+        let cards = cards.flat_map(|(start, card)| {
+            std::iter::once((start - 1, '\n')).chain(card.text.char_indices().map(move |(at, c)| (start + at, c)))
+        });
+        self.body.iter().flat_map(|b| b.text().char_indices()).chain(cards)
+    }
+
+    /// The length in bytes of the text Find searches in the row ([`Row::find_chars`]).
+    pub(super) fn find_len(&self) -> usize {
+        self.body.as_ref().map_or(0, |b| b.text().len())
+            + self.pastes.iter().map(|card| 1 + card.text.len()).sum::<usize>()
+    }
+
     pub fn footer_step(&self) -> f32 {
         // Prompt and answer frames both end at the right edge of the reading column.
         if self.actions.is_some() && self.message_time.is_some() && self.geo.x + self.geo.w < 220.0 {
@@ -736,6 +851,8 @@ impl Rows<'_> {
             title: String::new(),
             stamp: String::new(),
             body: None,
+            pastes: Vec::new(),
+            source: None,
             pictures: Vec::new(),
             files: Vec::new(),
             outputs: Vec::new(),
@@ -772,8 +889,11 @@ impl Rows<'_> {
         let pictures = row.pictures.len();
         if row.style == Style::Prompt {
             let room = Geometry::prompt_max(self.width) - 2.0 * BUBBLE_PAD;
-            let used = row.body.as_ref().map_or(0.0, Body::used_width).max(thumbs_width(room, pictures));
+            let cards = if row.pastes.is_empty() { 0.0 } else { PASTE_W.min(room) };
+            let used = row.body.as_ref().map_or(0.0, Body::used_width).max(thumbs_width(room, pictures)).max(cards);
             row.geo = Geometry::new(row.style, self.width, (used + 2.0 * BUBBLE_PAD + 1.0).max(40.0));
+            // The text starts under the cards: selection, find and painting all go from `ty`.
+            row.geo.ty += pastes_height(row.pastes.len(), row.body.is_some() || pictures > 0);
         }
         let content = row.body.as_ref().map_or(0.0, Body::height) + thumbs_height(row.geo.tw, pictures);
         let (h, gap) = match row.style {
@@ -971,7 +1091,17 @@ impl Rows<'_> {
                 let rewind = crate::view::chat::question::rewind::listed(text);
                 let branch = self.actions.branch.contains(&id);
                 row.actions = (self.actions.on && !synthetic).then_some(Actions { rewind, newest: false, branch });
-                row.body = (!text.is_empty()).then(|| self.shape(&row.id, text, row.geo.tw, BodyKind::Prompt, files));
+                // Each long paste Switch recorded is a card above what was typed (owner,
+                // 2026-12-13), wherever it stands; a message with no record shows as text.
+                let pastes = self.actions.recorded(&id, text);
+                let cards = !pastes.is_empty();
+                let typed = if cards { typed_text(text, &pastes) } else { text.clone() };
+                if cards {
+                    row.pastes = pastes.iter().filter_map(|r| text.get(r.clone())).map(PasteCard::new).collect();
+                    row.source = Some(text.clone());
+                }
+                row.body =
+                    (!typed.is_empty()).then(|| self.shape(&row.id, &typed, row.geo.tw, BodyKind::Prompt, files));
                 let count = pictures.len();
                 row.pictures.extend(thumbs(id, count, move |i| {
                     if count > 1 { format!("Pasted picture {}", i + 1) } else { "Pasted picture".into() }

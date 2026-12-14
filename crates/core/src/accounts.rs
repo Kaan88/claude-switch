@@ -1,5 +1,11 @@
 //! The accounts: what the files say about each login, and adding, renaming and removing one.
 
+pub mod logins;
+pub use logins::{
+    DuplicateAccount, DuplicateLogin, KnownLogin, KnownLogins, OwnerMissing, duplicate_logins,
+    duplicate_logins_from_statuses, known_logins_path, owner_missing_message,
+};
+
 use crate::util::{io_refusal, str_field};
 use crate::{Account, AccountStatus, Config, Refusal, Roots, WorkersUse};
 use std::collections::HashSet;

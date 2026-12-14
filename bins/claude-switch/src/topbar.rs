@@ -37,6 +37,10 @@ const LEAD: f32 = if chrome::NATIVE_FRAME { chrome::TABS_LEFT - 10.0 } else { 0.
 /// The app's own caption buttons at the right; none on macOS, whose buttons are the system's.
 const CAPTIONS_W: f32 = if chrome::NATIVE_FRAME { 0.0 } else { 3.0 * WIN_BTN_W };
 pub const RESET_SETTINGS: u32 = 90;
+/// [`Target::Info`] id of the duplicate-login warning bar's "Sign in" button.
+pub const DUPLICATE_SIGN_IN: u32 = 91;
+/// [`Target::Info`] id of the duplicate-login warning bar's "Accounts" button.
+pub const DUPLICATE_ACCOUNTS: u32 = 92;
 const LOGO: &[u8] = include_bytes!("../../../assets/logo-256.png");
 
 impl Bar {
@@ -108,7 +112,14 @@ pub fn draw(
         draw_ring(p, &pal, r, 6.0);
     }
     let fill = if hot { mix(pal.field, pal.text, 0.05) } else { pal.field };
-    let edge = if hot { mix(pal.line, pal.text, 0.18) } else { pal.line };
+    let current_duplicate = st.duplicate_logins().iter().any(|g| g.accounts.iter().any(|a| a.slug == current.slug));
+    let edge = if current_duplicate {
+        pal.warn
+    } else if hot {
+        mix(pal.line, pal.text, 0.18)
+    } else {
+        pal.line
+    };
     p.frame(r, 6.0, fill, edge);
     let reading = if st.config.show_usage { st.usage.reading(&current.slug) } else { None };
     let limits = usage_ui::hairlines(reading);
@@ -249,8 +260,30 @@ pub fn draw_below_title_with(
         .closable(false)
     });
     let shell = st.shell_notice.bar();
+    let duplicates = st.duplicate_logins();
+    let dup_bar = if duplicates.is_empty() {
+        None
+    } else {
+        let sig = AppState::duplicate_login_signature(&duplicates);
+        (st.duplicate_login_dismissed.as_deref() != Some(sig.as_str())).then(|| {
+            let title = if duplicates.iter().any(|g| g.accounts.len() > 2) {
+                "Same login on several accounts"
+            } else {
+                "Same login on two accounts"
+            };
+            let body: String = duplicates.iter().map(|g| g.summary()).collect::<Vec<_>>().join(" ");
+            let mut bar = mdshared_ui::infobar::InfoBar::new(mdshared_ui::infobar::Severity::Warning, title, body);
+            if let Some(slug) = st.duplicate_login_sign_in_slug() {
+                let name = st.account_name(&slug);
+                let label = if name.chars().count() <= 16 { format!("Sign {name} in") } else { "Sign in".to_string() };
+                bar = bar.action(DUPLICATE_SIGN_IN, label);
+            }
+            bar.action(DUPLICATE_ACCOUNTS, "Accounts")
+        })
+    };
     let bars = [
         (recovery.as_ref(), Target::InfoClose),
+        (dup_bar.as_ref(), Target::DuplicateLoginClose),
         (pending.as_ref().or(st.info.as_ref()), Target::InfoClose),
         (shell.as_ref(), Target::ShellClose),
     ];

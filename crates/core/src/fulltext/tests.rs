@@ -402,6 +402,21 @@ fn search_does_not_pair_paste_tags_across_text_blocks() {
 }
 
 #[test]
+fn pasted_xml_appears_in_transcript_and_is_found_in_search() {
+    use serde_json::json;
+    let xml = "<?xml version=\"1.0\"?>\n<root><item>xml-needle</item></root>";
+    let wrapped = format!("<pasted_content id=\"7\">\n{xml}\n</pasted_content id=\"7\">");
+    let body = format!("{}\n", json!({"type":"user","message":{"content":wrapped}}));
+    let mut hits = Hits::default();
+    Query::new("xml-needle").unwrap().scan(body.as_bytes(), || false, |h| hits = h.clone()).unwrap();
+    assert_eq!(
+        hits.shown.iter().map(|h| h.line.as_str()).collect::<Vec<_>>(),
+        ["<root><item>xml-needle</item></root>"]
+    );
+    assert_eq!(hits.more, 0);
+}
+
+#[test]
 fn search_strips_nested_reminders_through_the_outer_closer() {
     use serde_json::json;
     for blocks in [

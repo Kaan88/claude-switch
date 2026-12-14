@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use super::is_reparse;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(super) enum FileIdentity {
     Windows { volume: u64, id: [u8; 16] },
     Unix { device: u64, inode: u64 },
@@ -195,6 +195,52 @@ pub(super) fn identity(file: &File) -> io::Result<FileIdentity> {
         return Err(io::Error::other("No reliable 128-bit file ID was returned"));
     }
     Ok(FileIdentity::Windows { volume: info.VolumeSerialNumber, id: info.FileId.Identifier })
+}
+
+#[cfg(windows)]
+pub(super) fn reopen_for_recycle(file: &File) -> io::Result<File> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, ReOpenFile,
+    };
+    // SAFETY: `file` is a live handle; ReOpenFile opens a new owned handle to the exact same
+    // file object while denying write sharing so its bytes cannot change during recycling.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` returned a valid owned handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `file` is live and `buf` has capacity `buf.len()`.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED)
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(len + 1, 0);
+    }
 }
 
 #[cfg(unix)]

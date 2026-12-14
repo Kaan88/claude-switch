@@ -12,7 +12,6 @@ use std::ops::Range;
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::Cx;
 use mdshared_ui::menu::{Item, Menu};
-use mdshared_ui::platform;
 
 use super::rows::{Id, Row};
 use super::{Page, Ui};
@@ -209,7 +208,7 @@ impl Ui {
 
     /// The source used by both the message action and the conversation menu.
     pub(super) fn message_source(&self, id: &Id) -> Option<&str> {
-        self.rows.iter().find(|r| r.id == *id)?.body.as_ref().map(super::rows::Body::raw)
+        self.rows.iter().find(|r| r.id == *id)?.copy_source()
     }
 
     /// The text an item of the menu copies, or `None` for Select all.
@@ -265,8 +264,10 @@ impl AppState {
             self.rewind_from_menu(tab, item, cx.now());
             return self.arm_chat_tick(cx);
         }
-        if let Some(text) = pane.ui.menu_text(id) {
-            platform::set_clipboard_text(&text);
+        if let Some(text) = pane.ui.menu_text(id)
+            && let Err(error) = super::super::chat::copy_text(&text)
+        {
+            self.toast(error.into(), cx.now());
         }
     }
 }

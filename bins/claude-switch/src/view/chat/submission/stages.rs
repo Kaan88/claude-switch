@@ -224,6 +224,7 @@ pub(super) struct Sent {
     /// A goal reminder is never returned to the user as a draft.
     pub goal: bool,
     pub paste_marker: Option<String>,
+    pub paste_id: Option<u64>,
 }
 
 /// The CLI's input being emptied of a message it put back: one Ctrl+U at a time, each after
