@@ -18,7 +18,14 @@ fn prompt(model: &mut Model, offset: u64, text: &str, synthetic: bool) {
         ItemId { offset, block: 0 },
         Item {
             timestamp: None,
-            kind: ItemKind::Prompt { text: text.into(), pictures: Vec::new(), synthetic, queued: false },
+            kind: ItemKind::Prompt {
+                text: text.into(),
+                uuid: None,
+                pastes: Vec::new(),
+                pictures: Vec::new(),
+                synthetic,
+                queued: false,
+            },
         },
     );
 }

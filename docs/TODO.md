@@ -49,24 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
-  `07600189`. The preserved branch has conversation cards, Find, the text viewer, and a
-  `sent-pastes.json` range index. Astra’s review and the preceding sent-side reviews:
-  - Pair JSON sends by UUID. Reserve terminal offsets in send order for plain and card sends,
-    discard confirmed cancellations, and retire missed sends without blocking later cards.
-    Reproduce two identical sends, a cancelled send followed by the same text, a plain send then
-    an identical card plus seven more sends before the transcript catches up, and two pending
-    sends that see an unrelated prompt across separate polls.
-  - Align indented paste-only prompts from byte zero. Consume picture markers only for confirmed
-    pictures. Preserve markup around a paste and its literal closing tags, including a nested
-    wrapper with the same ID. Require Claude Code’s delimiter newlines so a typed inline tag
-    example stays verbatim. Verify pasted XML appears and can be found in search.
-  - Apply retention after merging under the file lock (including the 201st prompt and the 8 MiB
-    limit). Save snapshots outside the renderer mutex and retry pending writes after contention.
-  - On Windows keep LF when copying a sent card or the full sent message. Number CR-only text
-    correctly in the viewer. Carry over the corresponding draft viewer, clipboard, and transcript
-    fixes from PR #45 when reopening this work.
-
 - **Remove hidden duplicates for good** (owner, follow-up to PR #46): add an explicit removal step for selected entries from Switch's hidden-duplicate records. Astra's recycling findings: after verification, the Recycle Bin takes a path and can recycle a file whose bytes or identity changed (including the old Linux/macOS path). Suffix-only startup recovery could rename someone else's file and follow a child junction outside the account's projects tree. An offline project drive could be skipped until restart. Stripping the Windows verbatim prefix could conflate a trailing-dot directory with a different project. Preserve record provenance, no-link traversal, retryable offline entries and exact project spelling. Keep files whenever the removal cannot be proved safe.
 
 - **Warn when two accounts are signed in to the same login** (owner, 2026-12-14): Switch's "main" account was signed in as kaankasim88 until 2026-12-13 about 16:23, then as the same login as "idiot"; how it changed is not known (Switch's settings sync does not touch `oauthAccount`). Sessions started as kaankasim88 then opened as "main" and Claude Code said "This session belongs to another account", and #49 cannot help because no account in Switch has that owner any more. Show it in the account list and in Settings › Accounts when two accounts' `.claude.json` `oauthAccount.accountUuid` are equal (name both, say which login), and offer the account's sign-in.
@@ -87,7 +69,7 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   pinned through spawn using the platform's file or process APIs (`bins/claude-switch/src/cc_update/own.rs`,
   `Probe::run` and `guard_spawn`; `bins/claude-switch/src/cc_update/lookup.rs`, `version_command`;
   `bins/claude-switch/src/term.rs`, `Term::spawn`; `bins/claude-switch/src/stream_tab.rs`, `spawn_stream`).
-- **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner to check: whose notification it was, which account's window was open, and whether the new window is the first account's.
+- **A notification opens a second Claude Desktop** (owner, 2026-12-07): in desktop mode, clicking a notification starts another Claude Desktop instance instead of bringing forward the one Switch launched. Looked into 2026-12-09, not changed: Switch's own notices only show Switch's window and tab (`notice_clicked` in `bins/claude-switch/src/attention.rs`) and never start Claude Desktop, so the notification is likely Claude Desktop's own toast. A further account's app runs as `Claude.exe --user-data-dir=<desktop_dir>` (`desktop_launch`, `crates/core/src/launch.rs`); Windows starts the package's entry point (`Claude_pzs8sxrjxfjjc!Claude`) with no `--user-data-dir` when its toast is clicked, which is the default profile, the first account's: a second app when the first account's is not open. Switch is not on that path. Owner (2026-12-14): a session started in the desktop app from Switch; clicking a notification from that running session opens another desktop instance of the same session.
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
@@ -176,6 +158,10 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Cards for pastes in sent messages** (merged 2026-12-14, PR #67): restored on top of #45's fixes, with the sent-side
+  review findings fixed (pairing by UUID and send order, retention after merge under the lock, the background writer,
+  CR-only numbering, LF-keeping Copy). Checked: `cargo test --workspace` (0 failed), CI on Windows and Linux, CodeQL.
+  Not checked: the live window against real Claude Code.
 - **Safe removal in Housekeeping** (merged 2026-12-14, PR #69): no kind could be proved safe to remove (build
   folders, worktrees, former worktrees, handover notes, orphaned marks: path-based Recycle Bin and Trash, no git
   commands that can write, unmarked pre-delivery notes, forgotten import sources), so nothing is removed; each

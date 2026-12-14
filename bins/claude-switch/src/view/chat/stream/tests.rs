@@ -300,7 +300,14 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
     let pane = tab(&mut app).pane.as_mut().unwrap();
     let generation = pane.model.chat.generation;
     for offset in [at + 200, at + 400] {
-        let kind = ItemKind::Prompt { text: "continue".into(), pictures: Vec::new(), synthetic: false, queued: false };
+        let kind = ItemKind::Prompt {
+            text: "continue".into(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        };
         pane.model.items.insert(ItemId { offset, block: 0 }, Item { timestamp: None, kind });
     }
     let session = pane.pinned_id().map(str::to_owned);
@@ -311,7 +318,14 @@ fn a_message_sent_into_a_running_turn_is_remembered_with_where_it_was_entered() 
     // A message Stop gave back is never recorded: it pairs with nothing.
     pane.chat.note_entered("again", session, generation, at + 500);
     pane.chat.drop_entered_texts(&["again".to_owned()]);
-    let kind = ItemKind::Prompt { text: "again".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "again".into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     pane.model.items.insert(ItemId { offset: at + 600, block: 0 }, Item { timestamp: None, kind });
     pane.chat.pair_entered(&pane.model, session);
     assert_eq!(pane.chat.entered_at(session, generation, at + 600), None);
@@ -365,6 +379,8 @@ fn a_goal_set_while_a_turn_runs_says_its_first_message_once_at_the_turns_end_des
     let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
     let prompt = ItemKind::Prompt {
         text: "Run the benchmarks in the background".into(),
+        uuid: None,
+        pastes: Vec::new(),
         pictures: Vec::new(),
         synthetic: false,
         queued: false,
@@ -1620,6 +1636,18 @@ fn messages_sent_into_a_turn_show_as_bubbles_until_their_turn_takes_them() {
 fn cancel_on_one_bubble_takes_back_only_that_message_and_its_text_comes_back() {
     let (mut app, fake, uuids) = queued_app(&["second", "third"], "[]");
     shown(&mut app);
+    let pane = tab(&mut app).pane.as_mut().unwrap();
+    let generation = pane.model.chat.generation;
+    for uuid in &uuids {
+        pane.chat.note_pastes(
+            "second".into(),
+            std::iter::once(0..6).collect(),
+            Some(SID),
+            generation,
+            0,
+            super::super::pasted::PasteSource::Json(uuid.clone()),
+        );
+    }
     tab(&mut app).pane.as_mut().unwrap().chat.editor.insert("draft");
     super::queued_action(tab(&mut app), Instant::now(), 0, false);
     let (id, uuid) = fake
@@ -1639,11 +1667,18 @@ fn cancel_on_one_bubble_takes_back_only_that_message_and_its_text_comes_back() {
     fake.push(&format!(
         r#"{{"type":"command_lifecycle","command_uuid":"{uuid}","state":"cancelled","uuid":"x","session_id":"{SID}"}}"#
     ));
+    drain(&mut app);
+    assert_eq!(
+        tab(&mut app).pane.as_ref().unwrap().chat.pastes_pending.len(),
+        1,
+        "lifecycle cancellation drops the paste before the reply"
+    );
     fake.push(&format!(
         r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{{"cancelled":true,"message_uuid":"{uuid}"}}}}}}"#
     ));
     drain(&mut app);
     assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.editor.text, "second\n\ndraft");
+    assert_eq!(tab(&mut app).pane.as_ref().unwrap().chat.pastes_pending.len(), 1);
     let s = shown(&mut app);
     assert_eq!(s.messages.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["third"]);
 }
@@ -3011,7 +3046,14 @@ fn a_json_tab_stopped_on_the_usage_limit_continues_once_after_the_events_reset()
     // Its message is recorded: the stop is over, and nothing more goes, also past the time a
     // continue that started no turn may go again.
     let model = &mut tab(&mut app).pane.as_mut().unwrap().model;
-    let prompt = ItemKind::Prompt { text: limit::TEXT.into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let prompt = ItemKind::Prompt {
+        text: limit::TEXT.into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 200, block: 0 }, Item { timestamp: None, kind: prompt });
     model.chat.prompt = Some(200);
     for _ in 0..(limit::RETRY / 20 + 2) {

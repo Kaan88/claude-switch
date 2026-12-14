@@ -386,7 +386,7 @@ fn transcript_fact(path: &Path, key: &str) -> String {
             items
                 .iter()
                 .filter_map(|(_, item)| match &item.kind {
-                    ItemKind::Prompt { text, pictures, synthetic: false, queued } => {
+                    ItemKind::Prompt { text, pictures, synthetic: false, queued, .. } => {
                         let mut line = text.replace('\n', " ");
                         if *queued {
                             line.push_str(" (during a turn)");
