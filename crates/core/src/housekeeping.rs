@@ -14,7 +14,12 @@ use crate::delete::{is_link, size_of};
 use crate::{Config, Roots};
 
 mod disk;
+mod report;
 pub use disk::{Drive, drive_of, space};
+pub use report::{
+    Group, GroupKind, ItemAction, OrphanMark, Report, ReportItem, SMALL_GROUP_BYTES, Safety, powershell_path, report,
+    shell_path,
+};
 
 /// Where to look.
 #[derive(Clone, Debug, Default)]
