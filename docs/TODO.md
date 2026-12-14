@@ -49,20 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Saved tabs and the checked Claude Code copy** (next release): carry forward #49's launch-time reservation
-  for deferred JSON tabs. To see the race on 0.1.23, restore a background JSON tab, wait for its initial
-  reservation to expire, open the session in another window, then show the restored tab
-  (`bins/claude-switch/src/resume_tabs.rs`, `start_launch`, and `bins/claude-switch/src/stream_tab.rs`, `start_stream_tab`).
-  Offer a verified, non-withdrawn previous private release when the active copy is broken and reinstalling is
-  unavailable offline. With a previous copy present, remove the active binary and start offline to see the current
-  refusal (`bins/claude-switch/src/cc_update/own.rs`, `launch_program`). Move private-copy selection and file metadata
-  reads off the window thread too. An unresponsive redirected settings folder can stall those reads on startup or
-  when opening a tab (`bins/claude-switch/src/cc_update/own.rs`, `launch_program`, and
-  `bins/claude-switch/src/state/recovery.rs`, `cc_follow_own`). Bind verification to process creation:
-  replacing the executable after the final file check can change what runs. Keep the verified file
-  pinned through spawn using the platform's file or process APIs (`bins/claude-switch/src/cc_update/own.rs`,
-  `Probe::run` and `guard_spawn`; `bins/claude-switch/src/cc_update/lookup.rs`, `version_command`;
-  `bins/claude-switch/src/term.rs`, `Term::spawn`; `bins/claude-switch/src/stream_tab.rs`, `spawn_stream`).
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
 Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
@@ -150,6 +136,12 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Saved tabs and the checked Claude Code copy** (merged 2026-12-15, PR #74): #49's reservation holds for deferred
+  JSON tabs (regression test for the expired-reservation race); a broken active copy falls back offline to a verified,
+  non-withdrawn previous release; copy selection and metadata reads run on a worker; `SpawnGuard` pins the checked
+  executable through spawn (Windows: file and release folders locked; Linux: ELF via `/proc/self/fd`; macOS: held
+  descriptor). Checked: `cargo test --workspace` (3,309 passed), CI on Windows and Linux, CodeQL. Not checked: Linux
+  and macOS pinning live, a hung redirected folder, a real offline start.
 - **Shell calls off the window thread** (owner, 2026-12-13; merged 2026-12-14, PR #68): file and link opens, Recycle
   Bin deletes (at most 4 at once, the session kept listed until success), every `Shell_NotifyIconW` call (one ordered
   worker) and pre-launch settings sync (only when a stamp changed, launches deduplicated) run off the window thread.
