@@ -1658,11 +1658,15 @@ still has its mark is deleted.
 A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
 to take `/clear`, follow Claude Code to the new session and get the text as its first message. Its
 kept file therefore stays marked (or is marked, for an automatic handover) until that first message
-is taken, or until the handover stops with its notice, which names the file. A crash in between
-leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
-among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`). A handover that ends
-with its tab (closing the tab while the window goes on) is settled the same way: the file is kept
-and no longer marked. The limit of 20 revisions never removes a marked file; it can be pruned
+is taken, or until the handover stops with its notice, which names the file. A handover opened in a
+new tab (manual, automatic, or CLI — including a JSON tab deferred behind folder approval or a failed
+start) follows the same lifecycle: `LaunchFollow` keeps the saved note path, the exact saved revision
+stays marked unopened until the new session's transcript is confirmed (`finish_launched_handovers`),
+and a failed or abandoned launch restores the mark alongside rolling back session provenance. A crash
+in between leaves the mark, so the next start offers that handover again instead of leaving it
+unmentioned among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`). A handover
+that ends with its tab (closing the tab while the window goes on) is settled the same way: the file
+is kept and no longer marked. The limit of 20 revisions never removes a marked file; it can be pruned
 on a later save once the mark is gone.
 
 Switch checks that a manually kept file can be marked before starting `/clear`. Closing a tab or
@@ -1700,9 +1704,11 @@ process ends any other way; the handovers it left are then offered at the next s
 locks of ended windows are removed there. A mark without a name (an older build's) is offered as
 before.
 
-When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread), the exact
-submitted text is saved marked unopened before the shell call is queued (`compact_open::keep_unopened`),
-and only an `on_ok` callback on the shell worker settles the mark (`compact::settle_opened`); a shell
+When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread) or Codex CLI, the exact
+submitted text is saved marked unopened before the launch is queued (`compact_open::keep_unopened`),
+replacing from the current unopened revision (`self.arrived`, falling back to `self.saved`) so a failed
+alternate opening such as OpenCode cannot orphan the original unopened mark. Only an `on_ok` callback
+on the shell worker settles the ChatGPT mark (`compact::settle_opened`); a shell
 refusal leaves the newest text offered on the next start. When an edit replaces an earlier revision of
 the same review (`compact::save_unopened_replacing`), the new revision's mark carries the flat list of
 all earlier kept filenames of the same session that this review has replaced (`covers:<filename.md>`
@@ -2065,7 +2071,9 @@ watcher every five, so otherwise the goal's reminder would go first.
 Loop guard: after an automatic handover the new session's marker counts only once its context has grown by
 20K since it was first seen (a large handover may start inside the window); after two automatic handovers
 in a tab within 30 minutes, that tab asks first (the dialog) from then on. An automatic handover whose
-summary was dropped and made again counts once.
+summary was dropped and made again counts once. A new-tab successor carries the source tab's
+`rollover::Chain` (or starts with rollover provenance when no source tab is open) and baselines from its
+first verified sample; both the rollover trigger and the idle handover offer respect that growth guard.
 
 **Hooks and the rule (agent mode only).** A model cannot see its token count, so Switch tells it.
 A Claude tab started with compaction off while the agent mode is chosen gets, for its own process
@@ -2150,8 +2158,10 @@ long idle** (`compact.idleOffer.enabled`, on by default) and **Idle handover fro
 The decision is a pure function in the core (`rollover::idle_offer`). `ChatInfo` records the newest
 assistant usage record's timestamp (`usage_ms`) and the prompt cache TTL reported by the transcript
 (`promptCacheRequested` `"1h"` / `"5m"`, or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`),
-defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription accounts' main conversations when
-a record reports neither. Post-compaction context (`effective_context`) is used when compacted.
+replacing both on each newest accepted usage record (clearing absent fields instead of inheriting stale
+values from an earlier record) and defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription
+accounts' main conversations when a record reports neither. Post-compaction context (`effective_context`)
+is used when compacted.
 For terminal tabs whose Session view is hidden (`pane.model.chat` not polled), `auto_handover_tick`
 reads the shown tab's verified transcript tail off the UI thread when its file stamp changes.
 
