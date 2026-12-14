@@ -30,12 +30,13 @@ impl AppState {
     /// Whether `claude` is Switch's own checked copy follows the setting at once (a tab started
     /// from now on requires it). It is installed at a start.
     pub(crate) fn cc_follow_own(&self) {
-        crate::cc_update::own::follow(
+        crate::cc_update::own::follow_with_checked(
             self.source.roots().map(crate::cc_update::own::Own::at),
             self.config.updates.own_copy,
+            self.cc_own_checked(),
         );
         if self.config.updates.own_copy && !cfg!(test) {
-            let _ = crate::cc_update::own::program_for(std::path::Path::new("claude"));
+            crate::cc_update::own::warm_selection(Some(Box::new(self.wake_fn())));
         }
     }
 

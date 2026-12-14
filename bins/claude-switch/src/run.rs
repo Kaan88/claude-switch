@@ -51,11 +51,15 @@ pub fn run_checked(
     };
     #[cfg(not(windows))]
     let program = resolve_native(&launch.program)?;
-    let mut cmd = command_for(launch, &program);
+    let own_guard = crate::cc_update::own::guard_spawn(&program)?;
+    let mut cmd = if let Some(exec) = own_guard.as_ref().and_then(|g| g.exec_path()) {
+        command_for_exec(launch, exec, &program)
+    } else {
+        command_for(launch, &program)
+    };
     if launch.place == Place::Detached {
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     }
-    crate::cc_update::own::guard_spawn(&program)?;
     before_spawn()?;
     cmd.spawn().map(drop)
 }
@@ -83,7 +87,7 @@ pub fn run_unseen(
     let mut launch = launch.clone();
     launch.program = resolve_native(&launch.program)?;
     let command = crate::term::command(&launch);
-    crate::cc_update::own::guard_spawn(&launch.program)?;
+    let _own_guard = crate::cc_update::own::guard_spawn(&launch.program)?;
     before_spawn()?;
     let mut pty = mdshared_pty::Pty::spawn(&command, 200, 30, || {})?;
     let start = Instant::now();
@@ -185,6 +189,14 @@ fn command(launch: &Launch, path: &OsString, pathext: &OsString) -> io::Result<C
 /// when that is selected (`cc_update::own`); anything else is looked up on the PATH.
 pub fn native_program(program: &Path) -> io::Result<PathBuf> {
     if let Some(own) = crate::cc_update::own::program_for(program) {
+        return own;
+    }
+    native_on_path(program, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// Blocking variant of [`native_program`] for background worker threads.
+pub fn native_program_worker(program: &Path) -> io::Result<PathBuf> {
+    if let Some(own) = crate::cc_update::own::program_for_worker(program) {
         return own;
     }
     native_on_path(program, &std::env::var_os("PATH").unwrap_or_default())
@@ -325,7 +337,15 @@ mod not_native_tests {
 
 /// Configure a command whose executable has already been resolved by the caller.
 pub fn command_for(launch: &Launch, program: &Path) -> Command {
-    let mut cmd = Command::new(program);
+    command_for_exec(launch, program, program)
+}
+
+fn command_for_exec(launch: &Launch, exec: &Path, program: &Path) -> Command {
+    let mut cmd = Command::new(exec);
+    #[cfg(unix)]
+    if exec != program {
+        std::os::unix::process::CommandExt::arg0(&mut cmd, program);
+    }
     cmd.args(&launch.args);
     if let Some(dir) = &launch.cwd {
         cmd.current_dir(dir);

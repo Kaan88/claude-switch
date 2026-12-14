@@ -170,6 +170,7 @@ fn ask(dir: &Path, base: String, program: Option<PathBuf>, fetch: lookup::Fetch,
         base,
         remembered: Some(dir.join("claude-code-ok.json")),
         program,
+        own: None,
         own_version: None,
         native: None,
         versions: None,
@@ -1649,11 +1650,22 @@ fn a_missing_or_broken_own_copy_refuses_launches_with_a_reinstall_hint() {
     assert!(!target.home.exists());
 
     own::follow(Some(target.clone()), true);
-    let launch = || crate::run::native_program(Path::new("claude"));
+    let launch = || {
+        wait(|| match crate::run::native_program(Path::new("claude")) {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+            other => Some(other),
+        })
+    };
     let error = launch().unwrap_err().to_string();
     assert!(error.contains("missing") && error.contains(own::REINSTALL), "{error}");
     let preselected = dir.join("system").join(install::PROGRAM);
-    assert!(crate::run::native_program(&preselected).unwrap_err().to_string().contains(own::REINSTALL));
+    let pre_err = wait(|| match crate::run::native_program(&preselected) {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+        other => Some(other),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(pre_err.contains(own::REINSTALL), "{pre_err}");
 
     let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
     until_released(&mut app);
@@ -1662,25 +1674,120 @@ fn a_missing_or_broken_own_copy_refuses_launches_with_a_reinstall_hint() {
     assert_eq!(launch().unwrap(), program);
     let delayed = claude_switch_stream::child::Spawn {
         program: preselected,
+        exec_program: None,
         args: Vec::new(),
         cwd: None,
         env: vec![("DISABLE_AUTOUPDATER".into(), "0".into())],
         env_remove: Vec::new(),
     };
-    let resolved = crate::stream_tab::resolve_spawn(delayed, || {}).unwrap();
+    let resolved = wait(|| match crate::stream_tab::resolve_spawn(delayed.clone(), || {}) {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+        other => Some(other),
+    })
+    .unwrap();
     assert_eq!(resolved.program, program);
     assert_eq!(resolved.env, [("DISABLE_AUTOUPDATER".into(), "1".into())]);
     assert!(own::is_own(&program));
     assert!(own::program_for(Path::new("node")).is_none());
     saying(&program, "2.1.334 (Claude Code)");
-    let error = wait(|| {
-        let err = launch().unwrap_err();
-        (err.kind() != std::io::ErrorKind::WouldBlock).then(|| err.to_string())
-    });
+    let error = launch().unwrap_err().to_string();
     assert!(error.contains("SHA-256") && error.contains(own::REINSTALL), "{error}");
     own::follow(Some(target), false);
     assert!(own::is_own(&program), "an already selected private path still disables self-updates");
     assert!(own::program_for(Path::new("claude")).is_none());
+    own::follow(None, false);
+}
+
+#[test]
+fn an_offline_broken_active_copy_falls_back_to_a_verified_non_withdrawn_previous_release() {
+    let dir = Scratch::created("cs-cc-own-previous-fallback");
+    let target = own::Own { home: dir.join("own") };
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    let previous = current(&target);
+
+    let mut app = own_window(&dir, "2.1.336", Arc::new(fake_release));
+    until_released(&mut app);
+    let active = current(&target);
+    assert_ne!(active, previous);
+
+    // Remove the active binary and start offline so reinstalling is unavailable.
+    std::fs::remove_file(&active).unwrap();
+    let mut offline = window(own_seams(&dir, Arc::new(|_, _, _| panic!("offline"))));
+    offline.config.updates.base = "https://offline.invalid/releases".into();
+    offline.cc_update.seams.as_mut().unwrap().fetch = Arc::new(|_, _| Err("offline".into()));
+    offline.start_cc_update(Instant::now());
+    until_released(&mut offline);
+
+    own::follow(Some(target.clone()), true);
+    let chosen = own::program_for_worker(Path::new("claude")).unwrap().unwrap();
+    assert_eq!(chosen, previous, "verified non-withdrawn previous release should be offered offline");
+    let guard = own::guard_spawn(&chosen).unwrap();
+    assert!(guard.is_some());
+    drop(guard);
+
+    // The window-thread async path resolves the same verified previous release off-thread.
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake_flag = woken.clone();
+    let first = own::program_for_with_wake(
+        Path::new("claude"),
+        Some(Box::new(move || wake_flag.store(true, std::sync::atomic::Ordering::SeqCst))),
+        None,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(first.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(own::verification_pending(&first).is_some());
+    let async_chosen = wait(|| match own::program_for(Path::new("claude")).unwrap() {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+        other => Some(other),
+    })
+    .unwrap();
+    assert_eq!(async_chosen, previous);
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+
+    // A tampered previous release must never be accepted.
+    saying(&previous, "2.1.335 (Claude Code) tampered");
+    let err = own::program_for_worker(Path::new("claude")).unwrap().unwrap_err().to_string();
+    assert!(err.contains(own::REINSTALL), "{err}");
+    own::follow(None, false);
+}
+
+#[test]
+fn a_withdrawn_previous_release_is_never_used_as_an_offline_fallback() {
+    let dir = Scratch::created("cs-cc-own-previous-withdrawn");
+    let target = own::Own { home: dir.join("own") };
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    let previous = current(&target);
+
+    let mut app = own_window(&dir, "2.1.336", Arc::new(fake_release));
+    until_released(&mut app);
+    let active = current(&target);
+    assert_ne!(active, previous);
+
+    // Record 2.1.335 as withdrawn in the remembered list and remove the active binary.
+    let remembered_path = dir.join("claude-code-ok.json");
+    let mut remembered = list::Remembered::default();
+    remembered.took(
+        "https://example.invalid/releases",
+        1_000,
+        &list::List { passed: vec![v("2.1.336")], withdrawn: vec![v("2.1.335")] },
+    );
+    remembered.write(&remembered_path).unwrap();
+    std::fs::remove_file(&active).unwrap();
+
+    own::follow_with_checked(
+        Some(target),
+        true,
+        own::CheckedContext {
+            base: "https://example.invalid/releases".into(),
+            remembered: Some(remembered_path),
+            withdrawn: vec![v("2.1.335")],
+        },
+    );
+    let err = own::program_for_worker(Path::new("claude")).unwrap().unwrap_err().to_string();
+    assert!(err.contains("withdrawn") && err.contains(own::REINSTALL), "{err}");
     own::follow(None, false);
 }
 

@@ -32,7 +32,8 @@ fn one_message_through_the_real_claude_code() {
     let id = "4f7d2a10-5b3c-4e8d-9a61-0c2b7e5d1f39";
     let mut args: Vec<String> = flags_for(None).into_iter().map(str::to_owned).collect();
     args.extend(["--model".into(), "haiku".into(), "--session-id".into(), id.into()]);
-    let spawn = Spawn { program, args, cwd: Some(work.clone()), env: Vec::new(), env_remove: removed };
+    let spawn =
+        Spawn { program, exec_program: None, args, cwd: Some(work.clone()), env: Vec::new(), env_remove: removed };
     let child = Child::spawn(&spawn, Arc::new(|| {})).expect("starts");
     let mut session = Session::new(Some(id.into()));
     session
