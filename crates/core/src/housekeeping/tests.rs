@@ -722,3 +722,92 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
     assert!(out.status.success());
     assert!(global_trace.is_file());
 }
+
+#[test]
+fn cargo_tagged_target_with_user_file_and_inner_link_is_listed_read_only_without_following_link() {
+    let t = TempDir::new("hk-target-refusal");
+    let base = canonical(&t.0).unwrap();
+    let project = base.join("project");
+    let target = project.join("target");
+    let outside = base.join("outside-data");
+    cargo_output(&target);
+    put(&target.join("tracked-edit.txt"), "uncommitted user work beside CACHEDIR.TAG");
+    put(&outside.join("important.bin"), &"z".repeat(100_000));
+    make_dir_link(&target.join("linked-dir"), &outside);
+
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let found = scan(&places(&base, &[&project]), &roots, &config, &HashSet::new());
+    let build = found.builds.iter().find(|b| key(&b.path) == key(&target)).expect("tagged target listed");
+    // size_of must not follow the link into `outside-data` (100 KB).
+    assert!(build.size < 50_000, "link inside target should not be traversed: {}", build.size);
+    // Nothing inside the target or through the link was modified or removed.
+    assert_eq!(
+        std::fs::read_to_string(target.join("tracked-edit.txt")).unwrap(),
+        "uncommitted user work beside CACHEDIR.TAG"
+    );
+    assert!(outside.join("important.bin").is_file());
+}
+
+#[test]
+fn unmarked_handover_note_and_external_import_source_are_preserved_read_only() {
+    use crate::compact::HandoverMarker;
+    let t = TempDir::new("hk-handover-refusal");
+    let roots = t.roots();
+    let mut config = config_with(&roots, &[]);
+    let id_a = "aaaaaaaa-0000-4000-8000-000000000001";
+    let id_b = "bbbbbbbb-0000-4000-8000-000000000002";
+
+    // Session A's transcript lives in an earlier import folder A, then the user switched
+    // `config.import_folder` to import folder B (forgetting A as the saved import source).
+    let import_a = t.0.join("import-a");
+    let import_b = t.0.join("import-b");
+    put(&import_a.join("projects/-repo").join(format!("{id_a}.jsonl")), "{}\n");
+    std::fs::create_dir_all(import_b.join("projects")).unwrap();
+    config.import_folder = import_b.to_string_lossy().into_owned();
+
+    // `compact::save` writes an unmarked note (as `compact --open` does before delivery).
+    let note_a = crate::compact::save(&roots, id_a, "handover from import A").unwrap();
+    let note_b = crate::compact::save(&roots, id_b, "unmarked pre-delivery note").unwrap();
+    let mut marks = crate::marks::Marks::default();
+    marks.rename(id_a, &import_a.join("projects/-repo").join(format!("{id_a}.jsonl")), "From import A");
+    marks.save(&roots).unwrap();
+    let marks_path = roots.config_file().with_file_name("marks.json");
+    let marks_before = std::fs::read(&marks_path).unwrap();
+
+    let found = scan(&Places::default(), &roots, &config, &HashSet::new());
+    // Account + current import B scan does not see id_a, yet Housekeeping never deletes the note or mark.
+    assert!(!found.present.contains(id_a));
+    assert!(found.notes.iter().any(|n| n.path == note_a && n.marker == HandoverMarker::Absent));
+    assert!(found.notes.iter().any(|n| n.path == note_b && n.marker == HandoverMarker::Absent));
+    assert_eq!(std::fs::read_to_string(&note_a).unwrap(), "handover from import A");
+    assert_eq!(std::fs::read_to_string(&note_b).unwrap(), "unmarked pre-delivery note");
+    assert_eq!(std::fs::read(&marks_path).unwrap(), marks_before);
+}
+
+#[test]
+fn empty_and_non_empty_former_worktrees_are_preserved_read_only() {
+    let t = TempDir::new("hk-former-refusal");
+    let roots = t.roots();
+    let config = config_with(&roots, &[]);
+    let Some(main) = repo(&t.0) else { return };
+    let empty_former = main.join(".claude").join("worktrees").join("empty-former");
+    let dirty_former = main.join(".claude").join("worktrees").join("dirty-former");
+    run(&main, &["worktree", "add", "-q", empty_former.to_str().unwrap(), "-b", "empty-former"]);
+    run(&main, &["worktree", "add", "-q", dirty_former.to_str().unwrap(), "-b", "dirty-former"]);
+    std::fs::remove_dir_all(main.join(".git/worktrees/empty-former")).unwrap();
+    std::fs::remove_dir_all(main.join(".git/worktrees/dirty-former")).unwrap();
+    // Leave only `.git` in `empty-former`; keep `.gitignore` and an extra file in `dirty-former`.
+    std::fs::remove_file(empty_former.join(".gitignore")).unwrap();
+    put(&dirty_former.join("notes.txt"), "keep me");
+
+    let before = snapshot_files(&t.0);
+    let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
+    assert_eq!(snapshot_files(&t.0), before);
+    let empty = found.loose.iter().find(|l| key(&l.path) == key(&empty_former)).expect("empty former listed");
+    assert!(empty.error.is_none());
+    let dirty = found.loose.iter().find(|l| key(&l.path) == key(&dirty_former)).expect("dirty former listed");
+    assert!(dirty.error.is_some());
+    assert!(empty_former.join(".git").is_file());
+    assert_eq!(std::fs::read_to_string(dirty_former.join("notes.txt")).unwrap(), "keep me");
+}
