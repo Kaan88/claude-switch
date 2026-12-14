@@ -265,8 +265,8 @@ fn duplicate_logins_appear_in_the_account_dropdown_and_accounts_dialog() {
     let mut scroll = 0.0;
     let mut draw = Draw { hits: &mut hits, hover: None, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
     draw_accounts((&st.config, &st.statuses, &[]), &mut draw, &mut painter, w, h, &mut scroll, &[]);
-    for account in 0..2u32 {
-        let id = ACCOUNT + account * 10 + ACT_LOGIN;
-        assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(id)), "Sign in button for account {account}");
+    for row in 0..2u32 {
+        let id = ACCOUNT + row * 10 + ACT_LOGIN;
+        assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(id)), "Sign in button in row {row}");
     }
 }
