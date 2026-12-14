@@ -989,9 +989,21 @@ fn removed_of(names: impl Iterator<Item = String>) -> Vec<String> {
 
 /// The shortest run of a secret's characters that is taken for the secret (see [`scrub`]).
 pub const SECRET_RUN: usize = 12;
+pub const AUTH_VAR: &str = "ANTHROPIC_AUTH_TOKEN";
+pub const SIGN_IN_VARS: [&str; 3] = [crate::compat::KEY_VAR, AUTH_VAR, crate::compat::TOKEN_VAR];
+
+pub fn is_secret_var(name: &str) -> bool {
+    SIGN_IN_VARS.iter().any(|var| name.eq_ignore_ascii_case(var))
+}
+
+/// `REC_ENV`'s `NAME=value` pairs, separated by `;`.
+pub fn rec_env() -> Vec<(String, String)> {
+    let all = std::env::var("REC_ENV").unwrap_or_default();
+    all.split(';').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+}
 
 /// The variables that may carry a sign-in secret in the recorder's own environment: Claude
-/// Code's two and `REC_ENV`, and the names given with `--api-key-env` and `--oauth-token-env`
+/// Code's sign-in variables and `REC_ENV`, and the names given with `--api-key-env` and `--oauth-token-env`
 /// ([`forbid_vars`]).
 static FORBIDDEN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
@@ -1002,8 +1014,9 @@ pub fn forbid_vars(names: Vec<String>) {
 
 /// The variables [`without_secrets`] takes away.
 pub fn secret_var_names() -> Vec<String> {
-    let mut names: Vec<String> = [crate::compat::KEY_VAR, crate::compat::TOKEN_VAR, "REC_ENV"]
+    let mut names: Vec<String> = SIGN_IN_VARS
         .into_iter()
+        .chain(["REC_ENV"])
         .map(str::to_owned)
         .chain(FORBIDDEN.get().into_iter().flatten().cloned())
         .collect();
@@ -1147,7 +1160,7 @@ pub fn scrub(dir: &Path, secrets: &[&str]) -> Scrubbed {
 }
 
 /// `recorder scrub <dir>...`: [`scrub`] with the secrets of the recorder's own environment
-/// (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and those `REC_ENV` carries), for the workflow's
+/// (Claude Code's sign-in variables and those `REC_ENV` carries), for the workflow's
 /// last step before the upload, however the recording ended. Prints how many files changed and
 /// each thing it could not scrub; exits 1 when there is any (the upload then does not go), 2 when
 /// a folder given is none.
@@ -1156,10 +1169,7 @@ pub fn scrub_main(args: &[String]) -> i32 {
         eprintln!("recorder scrub <dir>...");
         return 2;
     }
-    let mut secrets: Vec<String> =
-        [crate::compat::KEY_VAR, crate::compat::TOKEN_VAR].iter().filter_map(|name| std::env::var(name).ok()).collect();
-    let rec = std::env::var("REC_ENV").unwrap_or_default();
-    secrets.extend(rec.split(';').filter_map(|pair| pair.split_once('=')).map(|(_, value)| value.to_owned()));
+    let secrets = sign_in_values(|name| std::env::var(name).ok(), rec_env());
     let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let (mut changed, mut failed) = (0, Vec::new());
     for dir in args {
@@ -1177,6 +1187,16 @@ pub fn scrub_main(args: &[String]) -> i32 {
         eprintln!("not scrubbed: {why}");
     }
     if failed.is_empty() { 0 } else { 1 }
+}
+
+fn sign_in_values(var: impl Fn(&str) -> Option<String>, rec: Vec<(String, String)>) -> Vec<String> {
+    // DeepSeek's REC_ENV includes model and endpoint settings that belong in the recordings.
+    let has_auth_token = rec.iter().any(|(name, _)| name.eq_ignore_ascii_case(AUTH_VAR));
+    SIGN_IN_VARS
+        .into_iter()
+        .filter_map(var)
+        .chain(rec.into_iter().filter(|(name, _)| !has_auth_token || is_secret_var(name)).map(|(_, value)| value))
+        .collect()
 }
 
 /// Windows PowerShell (it has the clipboard's picture calls) with a script, in a single-threaded
@@ -1572,6 +1592,25 @@ mod tests {
         // A folder that is not there cannot be listed.
         assert_eq!(scrub(&dir.join("missing"), &[token]).failed.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_deepseek_key_is_scrubbed_from_terminal_and_json_recordings() {
+        let key = "sk-0123456789abcdefghijklmnopqrstuv";
+        let from_env = sign_in_values(|name| (name == AUTH_VAR).then(|| key.to_owned()), Vec::new());
+        let model = ("ANTHROPIC_MODEL".to_owned(), "deepseek-flash[1m]".to_owned());
+        let from_rec = sign_in_values(|_| None, vec![(AUTH_VAR.to_owned(), key.to_owned()), model]);
+        assert_eq!(from_rec, [key]);
+        for secrets in [from_env, from_rec] {
+            let secrets: Vec<_> = secrets.iter().map(String::as_str).collect();
+            let json = format!(r#"{{"error":"key {key}"}}"#);
+            let (head, tail) = key.split_at(17);
+            for (recording, expected) in
+                [(json, r#"{"error":"key [secret]"}"#), (format!("{head}\n{tail}"), "[secret]\n[secret]")]
+            {
+                assert_eq!(scrub_bytes(recording.as_bytes(), &secrets).as_deref(), Some(expected.as_bytes()));
+            }
+        }
     }
 
     #[test]

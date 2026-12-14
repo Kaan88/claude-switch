@@ -362,14 +362,20 @@ an error, a version already checked (not recorded again) and a partial run (`onl
 nothing. The step's script is run in the recorder's tests with a stand-in `gh`
 (`publishing_adds_the_passed_version_to_the_newest_releases_list`).
 
-It needs the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (a token made with `claude setup-token`)
-or, as the fallback, `ANTHROPIC_API_KEY`: on GitHub, Settings > Secrets and variables > Actions >
-New repository secret. The token is used whenever it is set. It is tied to the owner's Claude
+In `auto`, the workflow looks for `CLAUDE_CODE_OAUTH_TOKEN` (made with `claude setup-token`),
+then `ANTHROPIC_API_KEY`, then `DEEPSEEK_API_KEY`. Set these in GitHub under Settings > Secrets
+and variables > Actions. `backend: claude` uses the first two credentials only. The OAuth token
+is tied to the owner's Claude
 subscription, and the runs count against that plan's usage; Anthropic's docs allow it for running
 the unmodified Claude Code in CI, which is what the workflow does. The API key's account has only
 promotional credit, which Claude Code cannot spend, so the key is kept only for when there is no
-token. Until one of them is there every run ends green with the notice "Neither the secret
-CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set".
+token. A run with no credential for its selected backend ends with a notice.
+
+Dispatch with `backend: deepseek` when the subscription has reached its usage limit. This calls
+`recorder compat --ci --deepseek` and supplies the endpoint, key and model settings through
+`REC_ENV` for both recording modes. DeepSeek uses its own key as `ANTHROPIC_AUTH_TOKEN` and
+authenticates in a scratch config. Its diagnostics have their own issue title and never publish
+or save a version marker.
 
 `--oauth-token-env NAME` takes the token from that variable; when the variable is empty or unset
 the run falls back to `--api-key-env`'s key (without `--api-key-env` it stops: "NAME is not set").
@@ -382,7 +388,8 @@ with `claude auth status` on 2.1.333: `oauth_token` with the token alone, `api_k
 The workflow gives its steps the key only when there is no token. A snapshot never holds a key:
 what the CLI shows of one is starred out. Only the two recording steps, and the scrub before the
 upload (below), have a secret in their environment: the check is built in a step before them, and
-the recorder removes both (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `REC_ENV` and the names
+the recorder removes the credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+`CLAUDE_CODE_OAUTH_TOKEN`, `REC_ENV` and the names
 given) from what cargo and the
 check's test program see, so no build script or proc macro can read them. For JSON mode the
 secret reaches `recorder stream` through `REC_ENV`, which `claude` itself never gets. Nothing
@@ -396,7 +403,7 @@ over two rows, or a raw log cut with an escape sequence, is caught in each piece
 characters, so at most 11 of its characters stay on either side of a cut (and the public prefix
 `sk-ant-oat01-` is replaced wherever it stands). A recording step ended by its time limit, a
 cancel or a crash never gets that far, so the workflow's step "Take the secrets out of the
-recordings" runs `recorder scrub <out>` (the same replacement, with both secrets in that step's
+recordings" runs `recorder scrub <out>` (the same replacement, with the secrets in that step's
 environment only) however the run ended, over the terminal and the JSON recordings, and the upload
 and the issue (whose body is the report) go only when it worked. It fails (exit 1) on anything it
 could not scrub: a folder it could not list, a file it could not read or write (one held open

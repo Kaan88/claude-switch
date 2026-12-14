@@ -20,6 +20,7 @@ recorder compat [options]     (see README.md)
                           variable and a scratch config folder; when it is empty or unset, the
                           API key of --api-key-env is used instead
   --api-key-env NAME      record with the API key in this variable and a scratch config folder
+  --deepseek              record with the DeepSeek endpoint, auth token and models in REC_ENV
   --model NAME            default haiku
   --only a,b              only these scripts
   --out DIR               where recordings and the report go
@@ -37,6 +38,7 @@ const PRICES: [(&str, f64, f64); 5] =
 pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// The variable Claude Code reads an API key from.
 pub const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+const DEEPSEEK_URL: &str = "https://api.deepseek.com/anthropic";
 
 /// How many run folders are kept under the default place.
 const KEPT_RUNS: usize = 5;
@@ -46,6 +48,7 @@ pub struct Options {
     pub config_dir: Option<PathBuf>,
     pub api_key_env: Option<String>,
     pub oauth_token_env: Option<String>,
+    pub deepseek: bool,
     pub model: String,
     pub only: Vec<String>,
     pub out: Option<PathBuf>,
@@ -60,6 +63,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         config_dir: None,
         api_key_env: None,
         oauth_token_env: None,
+        deepseek: false,
         model: "haiku".to_owned(),
         only: Vec::new(),
         out: None,
@@ -74,6 +78,7 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--config-dir" => o.config_dir = Some(value()?.into()),
             "--api-key-env" => o.api_key_env = Some(value()?),
             "--oauth-token-env" => o.oauth_token_env = Some(value()?),
+            "--deepseek" => o.deepseek = true,
             "--model" => o.model = value()?,
             "--only" => o.only = value()?.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
             "--out" => o.out = Some(value()?.into()),
@@ -83,6 +88,9 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--plain" | "--ci" => o.plain = true,
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if o.deepseek && (o.oauth_token_env.is_some() || o.api_key_env.is_some() || o.config_dir.is_some()) {
+        return Err("--deepseek uses a scratch config and its own credentials in REC_ENV".to_owned());
     }
     Ok(o)
 }
@@ -224,6 +232,7 @@ pub struct Shared {
     pub version: String,
     pub last_tested: Option<String>,
     pub account: String,
+    pub deepseek: bool,
     pub model: String,
     pub started: Instant,
     /// How long the run took once every script was done.
@@ -466,14 +475,36 @@ fn account_name(dir: &Path) -> String {
     }
 }
 
-fn setup(options: Options) -> Result<(Setup, String), String> {
+fn setup(mut options: Options) -> Result<(Setup, String), String> {
     let scratch = std::env::temp_dir().join("cs-compat");
     let work = scratch.join("work");
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     // Claude Code runs in, and names its project folder after, the long path.
     let work = long_path(&work);
-    let (config, account, mut env) = if let Some((var, secret, account)) = credential(&options)? {
+    let (config, account, mut env) = if options.deepseek {
+        let mut env = crate::record::rec_env();
+        env.retain(|(name, _)| ![KEY_VAR, TOKEN_VAR].iter().any(|var| name.eq_ignore_ascii_case(var)));
+        let value = |var: &str| {
+            env.iter().rev().find(|(name, _)| name.eq_ignore_ascii_case(var)).map(|(_, value)| value.as_str())
+        };
+        if value("ANTHROPIC_BASE_URL") != Some(DEEPSEEK_URL)
+            || value(crate::record::AUTH_VAR).is_none_or(|token| token.trim().is_empty())
+        {
+            return Err(
+                "--deepseek needs the DeepSeek ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN in REC_ENV".to_owned()
+            );
+        }
+        options.model = value("ANTHROPIC_MODEL")
+            .filter(|model| !model.is_empty())
+            .ok_or("--deepseek needs ANTHROPIC_MODEL in REC_ENV")?
+            .to_owned();
+        let config = scratch.join("config");
+        std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
+        std::fs::write(config.join(".claude.json"), scratch_config(crate::record::AUTH_VAR, "").to_string())
+            .map_err(|e| e.to_string())?;
+        (config, "DeepSeek".to_owned(), env)
+    } else if let Some((var, secret, account)) = credential(&options)? {
         // A config folder of its own that says: the first-run screens are done, and (for an API
         // key) this key may be used, Claude Code keeping its last 20 characters. Without it the
         // CLI asks. A subscription token needs no approval: the variable alone signs in, and
@@ -545,11 +576,10 @@ fn scratch_config(var: &str, secret: &str) -> serde_json::Value {
     }
 }
 
-/// The variables that may hold a secret: Claude Code's own two, `REC_ENV` and the names given.
 fn secret_vars(options: &Options) -> Vec<String> {
     let given = options.api_key_env.iter().chain(&options.oauth_token_env).cloned();
-    let mut all: Vec<String> =
-        [KEY_VAR.to_owned(), TOKEN_VAR.to_owned(), "REC_ENV".to_owned()].into_iter().chain(given).collect();
+    let mut all: Vec<_> =
+        crate::record::SIGN_IN_VARS.into_iter().chain(["REC_ENV"]).map(str::to_owned).chain(given).collect();
     all.sort();
     all.dedup();
     all
@@ -734,7 +764,7 @@ fn say(run: &Run, line: String) {
 
 /// The secret values the run signs in with (none with an account's folder).
 fn secrets(setup: &Setup) -> Vec<&str> {
-    setup.env.iter().filter(|(name, _)| name == KEY_VAR || name == TOKEN_VAR).map(|(_, value)| value.as_str()).collect()
+    setup.env.iter().filter(|(name, _)| crate::record::is_secret_var(name)).map(|(_, value)| value.as_str()).collect()
 }
 
 /// Takes any copy of the run's secret out of what is under `dir` (`record::scrub`), saying so.
@@ -773,7 +803,7 @@ fn record_and_check(setup: &Setup, run: &Run, i: usize) {
         row.note.clear();
         let script = row.script.clone();
         // Its place among the scripts this run records.
-        let wanted = |r: &Row| !matches!(&r.status, Status::Skipped(why) if why == "not selected");
+        let wanted = |r: &Row| r.attempt > 0 || r.status == Status::Queued;
         let n = shared.rows[..=i].iter().filter(|r| wanted(r)).count();
         (script, shared.out.clone(), n, shared.rows.iter().filter(|r| wanted(r)).count())
     };
@@ -976,13 +1006,16 @@ fn report(shared: &Shared) -> String {
         plain(shared.last_tested.as_deref().unwrap_or("never"))
     );
     let _ = writeln!(s, "- Account: {} · model: {}", plain(&shared.account), plain(&shared.model));
+    if shared.deepseek {
+        s.push_str("- DeepSeek diagnostic run. It cannot certify Anthropic compatibility.\n");
+    }
     let took = shared.took.unwrap_or_else(|| shared.started.elapsed());
     let _ = writeln!(
         s,
-        "- Time: {} · model requests in the transcripts: {} · estimated cost: ${:.3}",
+        "- Time: {} · model requests in the transcripts: {}{}",
         mmss(took),
         shared.cost.requests,
-        shared.cost.dollars
+        cost_label(shared)
     );
     let _ = writeln!(s, "- Scripts: {pass} passed, {fail} failed, {skipped} skipped");
     let _ = writeln!(s, "- Recordings: {}", code(&shared.out.display().to_string()));
@@ -1054,9 +1087,13 @@ fn summary(shared: &Shared) -> serde_json::Value {
         "scripts": { "passed": pass, "failed": fail, "skipped": skipped },
         "fatal": shared.fatal,
         "requests": shared.cost.requests,
-        "estimated_cost_usd": shared.cost.dollars,
+        "estimated_cost_usd": (!shared.deepseek).then_some(shared.cost.dollars),
         "states": states,
     })
+}
+
+fn cost_label(shared: &Shared) -> String {
+    if shared.deepseek { String::new() } else { format!(" · estimated cost: ${:.3}", shared.cost.dollars) }
 }
 
 /// Everything queued is done: the report, the summary, and the version as checked when the whole
@@ -1080,7 +1117,7 @@ fn wrap_up(setup: &Setup, run: &Run) {
         shared.lines.push(format!("not scrubbed: {why}"));
     }
     let (_, fail, skipped) = shared.counts();
-    if shared.fatal.is_none() && skipped == 0 && !run.stop.load(Ordering::Relaxed) {
+    if !setup.options.deepseek && shared.fatal.is_none() && skipped == 0 && !run.stop.load(Ordering::Relaxed) {
         let _ = std::fs::create_dir_all(&setup.base);
         let line = format!("{}\n{} failed, checked {} UTC\n", shared.version, fail, stamp());
         let _ = std::fs::write(setup.base.join("last-checked.txt"), line);
@@ -1175,7 +1212,7 @@ pub fn main(args: &[String]) -> i32 {
     let last_tested = std::fs::read_to_string(local_data().join("last-checked.txt"))
         .ok()
         .and_then(|text| text.lines().next().map(str::to_owned));
-    if options.only_if_new && last_tested.as_deref() == Some(version.as_str()) {
+    if options.only_if_new && !options.deepseek && last_tested.as_deref() == Some(version.as_str()) {
         println!("Claude Code {version} was already checked: nothing to do.");
         return 0;
     }
@@ -1193,12 +1230,13 @@ pub fn main(args: &[String]) -> i32 {
             return fail(format!("{}: {why}", script.name));
         }
     }
-    let (plain, model, only) = (options.plain, options.model.clone(), options.only.clone());
+    let (plain, deepseek, only) = (options.plain, options.deepseek, options.only.clone());
     let out = options.out.clone();
     let (setup, account) = match setup(options) {
         Ok(found) => found,
         Err(why) => return fail(why),
     };
+    let model = setup.options.model.clone();
     let out = out.unwrap_or_else(|| {
         // Under the default place only the newest runs are kept.
         let runs = setup.base.join("runs");
@@ -1217,7 +1255,13 @@ pub fn main(args: &[String]) -> i32 {
         .into_iter()
         .map(|script| {
             let wanted = only.is_empty() || only.contains(&script.name);
-            let status = if wanted { Status::Queued } else { Status::Skipped("not selected".to_owned()) };
+            let status = if !wanted {
+                Status::Skipped("not selected".to_owned())
+            } else if deepseek && let Some(reason) = deepseek_skip(&script.name) {
+                Status::Skipped(reason.to_owned())
+            } else {
+                Status::Queued
+            };
             Row { script, status, attempt: 0, started: None, took: None, states: Vec::new(), note: String::new() }
         })
         .collect();
@@ -1234,6 +1278,7 @@ pub fn main(args: &[String]) -> i32 {
             version,
             last_tested,
             account,
+            deepseek,
             model,
             started: Instant::now(),
             took: None,
@@ -1252,14 +1297,19 @@ pub fn main(args: &[String]) -> i32 {
     let worked = std::thread::scope(|scope| {
         let work = scope.spawn(|| worker(&setup, &run));
         if plain {
+            let secrets = secrets(&setup);
+            let print = |line: &String| match crate::record::scrub_bytes(line.as_bytes(), &secrets) {
+                Some(clean) => println!("{}", String::from_utf8_lossy(&clean)),
+                None => println!("{line}"),
+            };
             let mut printed = 0;
             while !work.is_finished() {
                 let lines: Vec<String> = lock(&run.shared).lines[printed..].to_vec();
                 printed += lines.len();
-                lines.iter().for_each(|line| println!("{line}"));
+                lines.iter().for_each(print);
                 std::thread::sleep(Duration::from_millis(100));
             }
-            lock(&run.shared).lines[printed..].iter().for_each(|line| println!("{line}"));
+            lock(&run.shared).lines[printed..].iter().for_each(print);
         } else if let Err(e) = crate::tui::run(&run, || work.is_finished()) {
             eprintln!("the screen failed: {e}");
             run.stop.store(true, Ordering::Relaxed);
@@ -1283,9 +1333,9 @@ pub fn main(args: &[String]) -> i32 {
     }
     println!("{}", verdict(&shared));
     println!(
-        "{pass} passed, {fail} failed, {skipped} skipped · {} · about ${:.3}",
+        "{pass} passed, {fail} failed, {skipped} skipped · {}{}",
         mmss(shared.took.unwrap_or_default()),
-        shared.cost.dollars
+        cost_label(&shared)
     );
     if let Some(path) = &shared.report {
         println!("Report: {}", path.display());
@@ -1294,6 +1344,14 @@ pub fn main(args: &[String]) -> i32 {
         (Some(_), _) => 2,
         (None, 0) => 0,
         _ => 1,
+    }
+}
+
+fn deepseek_skip(script: &str) -> Option<&'static str> {
+    match script {
+        "blocked" => Some("requires Claude Code's Anthropic auto-mode classifier"),
+        "effort-ultracode" => Some("requires Anthropic's Ultracode feature"),
+        _ => None,
     }
 }
 
@@ -1478,7 +1536,14 @@ mod tests {
             let envs = command.get_envs().filter(|(_, value)| value.is_none());
             envs.map(|(key, _)| key.to_string_lossy().to_ascii_uppercase()).collect()
         };
-        let wanted = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "KEY_NAME", "REC_ENV", "TOKEN_NAME"];
+        let wanted = [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "KEY_NAME",
+            "REC_ENV",
+            "TOKEN_NAME",
+        ];
         assert_eq!(secret_vars(&setup.options), wanted);
         let build = removed(&build_command(&setup));
         let mut check = Command::new("check");
@@ -1505,8 +1570,8 @@ mod tests {
         }
         let mut check = Command::new("check");
         without_key(&mut check, &setup);
-        // The given name, Claude Code's two and REC_ENV.
-        assert_eq!(removed(&check).len(), 4);
+        // The given name, Claude Code's sign-in variables and REC_ENV.
+        assert_eq!(removed(&check).len(), 5);
     }
 
     fn workflow() -> String {
@@ -1517,17 +1582,17 @@ mod tests {
     #[test]
     fn in_the_workflow_only_the_recording_steps_have_a_secret_and_the_check_is_built_before_them() {
         let text = workflow();
-        let token = "CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}";
-        // The API key only when there is no token: `claude` never gets both.
-        let key = "ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}";
+        let token = "CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.version.outputs.backend == 'oauth' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}";
+        let key =
+            "ANTHROPIC_API_KEY: ${{ needs.version.outputs.backend == 'api-key' && secrets.ANTHROPIC_API_KEY || '' }}";
         let with: Vec<&str> =
-            steps(&text).into_iter().filter(|s| s.contains("${{ secrets.") && s.contains("run: |")).collect();
+            steps(&text).into_iter().filter(|s| s.contains("secrets.") && s.contains("run: |")).collect();
         // The screens' recording, and JSON mode's (whose secret goes to `claude` alone, by REC_ENV);
         // the first job only asks whether either secret is set, and the scrub before the upload
         // gets both to take them out of the recordings.
         let scrub = with.iter().find(|s| s.contains("id: scrub")).expect("the scrub step");
         let secret_steps: Vec<&&str> =
-            with.iter().filter(|s| !s.contains("HAS_KEY") && !s.contains("id: scrub")).collect();
+            with.iter().filter(|s| !s.contains("HAS_OAUTH") && !s.contains("id: scrub")).collect();
         assert_eq!(secret_steps.len(), 2, "two recording steps have a secret");
         for step in &secret_steps {
             assert!(step.contains(token) && step.contains(key), "{step}");
@@ -1535,13 +1600,14 @@ mod tests {
         }
         let built = text.find("cargo test --locked -p claude-switch --no-run").expect("a step that builds the check");
         assert!(built < text.find(token).unwrap(), "the check is built before a secret is there");
+        let terminal = secret_steps[0];
         assert!(
-            secret_steps[0].contains(
-                "recorder.exe compat --ci --oauth-token-env CLAUDE_CODE_OAUTH_TOKEN --api-key-env ANTHROPIC_API_KEY"
-            ),
-            "the screens' recording takes the token, else the key"
+            terminal.contains("'--oauth-token-env', 'CLAUDE_CODE_OAUTH_TOKEN', '--api-key-env', 'ANTHROPIC_API_KEY'")
         );
+        assert!(terminal.contains("@('--deepseek')") && terminal.contains("recorder.exe compat --ci @auth"));
+        assert!(terminal.contains("REC_ENV: &deepseek_env") && terminal.contains("ANTHROPIC_AUTH_TOKEN={0}"));
         let json = secret_steps[1];
+        assert!(json.contains("REC_ENV: *deepseek_env"));
         assert!(json.contains("& $rec stream "));
         assert!(json.contains("Remove-Item Env:CLAUDE_CODE_OAUTH_TOKEN, Env:ANTHROPIC_API_KEY"));
         assert!(json.contains("$env:REC_ENV = \"CLAUDE_CODE_OAUTH_TOKEN=$token\""));
@@ -1559,6 +1625,9 @@ mod tests {
         // The scrub runs however the run ended, over everything uploaded, and only a scrub that
         // worked lets the upload go.
         assert!(scrub.contains("if: always() && steps.run.outputs.out != ''"));
+        assert!(scrub.contains(
+            "ANTHROPIC_AUTH_TOKEN: ${{ needs.version.outputs.backend == 'deepseek' && secrets.DEEPSEEK_API_KEY || '' }}"
+        ));
         assert!(scrub.contains("recorder.exe scrub $env:OUT") && scrub.contains("throw"));
         let steps = steps(&text);
         let upload = steps.iter().find(|s| s.contains("name: Upload the recordings")).expect("the upload");
@@ -1570,8 +1639,10 @@ mod tests {
         assert!(text.find("id: scrub").unwrap() < text.find("name: Open or update the issue").unwrap());
         assert!(text.find("id: scrub").unwrap() < text.find("name: Upload the recordings").unwrap());
         assert!(text.find("id: json").unwrap() < text.find("id: scrub").unwrap(), "after the JSON recordings too");
-        let decide = with.iter().find(|s| s.contains("HAS_KEY")).expect("the first job's decision");
-        assert!(decide.contains("secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != ''"));
+        let decide = with.iter().find(|s| s.contains("HAS_OAUTH")).expect("the first job's decision");
+        for secret in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"] {
+            assert!(decide.contains(&format!("secrets.{secret} != ''")));
+        }
     }
 
     #[test]
@@ -1848,6 +1919,7 @@ mod tests {
             version: "2.1.400".into(),
             last_tested: None,
             account: "@team".into(),
+            deepseek: false,
             model: "haiku".into(),
             started: Instant::now(),
             took: Some(Duration::from_secs(61)),

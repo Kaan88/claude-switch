@@ -5370,6 +5370,18 @@ branches cut at a turn's end resumed under their new ids in print mode and in th
 reading its file without a prompt and a command left typed on the input taken off with Ctrl+U
 (script `handover`), and a handover-sized paste shown on the input in time (script `long-paste`).
 
+The workflow's `auto` backend first looks for `CLAUDE_CODE_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`,
+then `DEEPSEEK_API_KEY`. Start it with `backend: deepseek` to keep recording when the subscription
+has reached its usage limit, or `backend: claude` to use Anthropic credentials only. DeepSeek uses
+its Anthropic-compatible API with `deepseek-flash`. The recorder sends the endpoint, key and
+model settings to Claude Code through `REC_ENV` and scrubs the key from the recordings. DeepSeek
+runs use the workflow's commit unless `ref` is given, so they can use a recorder that supports the
+backend before the next release. Model names, the model picker, limit messages and first-party
+features can differ. The terminal scripts `blocked` and `effort-ultracode` are skipped because
+they exercise Anthropic features. DeepSeek runs identify the backend in their summary and issues.
+They cannot establish compatibility for Anthropic accounts, so they never publish to
+`claude-code-ok.txt` or mark a Claude Code version as checked.
+
 **What still needs the terminal.** Each for a reason a key could not be justified: text the user
 typed on the CLI's input (Chat will not delete it; the composer says so); a permission prompt Chat
 cannot show whole (its top is above the terminal's screen, or a row does not fit the card), and a

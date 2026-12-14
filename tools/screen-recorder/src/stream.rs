@@ -16,6 +16,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::record::{is_secret_var, rec_env};
+
 /// The flags every stream recording starts with, before the script's and the command line's.
 /// `--permission-prompt-tool stdio` follows unless `REC_NO_PROMPT_TOOL=1`.
 const STREAM_FLAGS: [&str; 6] = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
@@ -69,27 +71,15 @@ pub fn main(args: &[String]) -> i32 {
     };
     run.finish();
     // What the recording wrote holds no secret given through REC_ENV, even if something printed it.
-    let secrets: Vec<String> = rec_env().into_iter().filter(|(k, _)| secret_var(k)).map(|(_, v)| v).collect();
+    let secrets: Vec<String> = rec_env().into_iter().filter(|(k, _)| is_secret_var(k)).map(|(_, v)| v).collect();
     let done = crate::record::scrub(&out, &secrets.iter().map(String::as_str).collect::<Vec<_>>());
     if done.changed > 0 {
         eprintln!("the sign-in secret was found in {} file(s) and replaced with [secret]", done.changed);
     }
-    for why in done.failed {
+    for why in &done.failed {
         eprintln!("not scrubbed: {why}");
     }
-    code
-}
-
-/// `REC_ENV`'s `NAME=value` pairs, separated by `;`.
-fn rec_env() -> Vec<(String, String)> {
-    let all = std::env::var("REC_ENV").unwrap_or_default();
-    all.split(';').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
-}
-
-/// A variable that holds a sign-in secret: an API key or a subscription token.
-fn secret_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper == crate::compat::KEY_VAR || upper == crate::compat::TOKEN_VAR
+    if done.failed.is_empty() { code } else { 1 }
 }
 
 /// `#: args ...` lines: more arguments for `claude`; `{scripts}` is the script's folder, `{work}`
@@ -359,9 +349,18 @@ impl Run {
 
     fn note(&mut self, text: &str) {
         let line = format!("{:>7} note {text}\n", self.elapsed());
-        eprint!("{line}");
+        self.print_log(&line);
         self.log.push_str(&line);
         let _ = writeln!(self.exchange_file, "{}", json!({"t": self.elapsed(), "note": text}));
+    }
+
+    fn print_log(&self, line: &str) {
+        let secrets: Vec<_> =
+            self.env.iter().filter(|(name, _)| is_secret_var(name)).map(|(_, value)| value.as_str()).collect();
+        match crate::record::scrub_bytes(line.as_bytes(), &secrets) {
+            Some(clean) => eprint!("{}", String::from_utf8_lossy(&clean)),
+            None => eprint!("{line}"),
+        }
     }
 
     /// Takes every line that has arrived, logging each.
@@ -392,7 +391,7 @@ impl Run {
         let summary = value.as_ref().map(summary_of).unwrap_or_default();
         let entry = format!("{:>7} <    {kind} {}B{summary}\n", at.as_millis(), line.text.len());
         if !kind.starts_with("system/thinking") && kind != "rate_limit_event" {
-            eprint!("{entry}");
+            self.print_log(&entry);
         }
         self.log.push_str(&entry);
         let raw: Box<serde_json::value::RawValue> = serde_json::value::RawValue::from_string(line.text.clone())

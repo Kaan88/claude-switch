@@ -5,9 +5,10 @@ name: Claude Code compatibility
 # and runs Chat's readers over them (tools/screen-recorder, "After a Claude Code update"). Screens
 # that no longer read as expected go into one issue per Claude Code version.
 #
-# Signs in with the repository secret CLAUDE_CODE_OAUTH_TOKEN when it is set, else with the
-# secret ANTHROPIC_API_KEY (a run is a few cents of Haiku). Without either every run ends green
-# with a notice.
+# `backend: auto` uses CLAUDE_CODE_OAUTH_TOKEN, then ANTHROPIC_API_KEY, then DEEPSEEK_API_KEY
+# if only that is set. Dispatch with `backend: deepseek` when the Claude subscription is at its
+# usage limit. `backend: claude` uses only the Anthropic credentials. A missing credential ends
+# the run with a notice.
 #
 # CLAUDE_CODE_OAUTH_TOKEN is a token made with `claude setup-token` and is tied to the owner's
 # Claude subscription: the runs count against that subscription's usage. Anthropic's docs allow
@@ -17,9 +18,12 @@ name: Claude Code compatibility
 # that works. The token reaches `claude` alone (as CLAUDE_CODE_OAUTH_TOKEN in a scratch config
 # folder, with no ANTHROPIC_API_KEY beside it), never cargo or the check, and the recorder
 # replaces any copy of it in what it writes before the upload (`record::scrub`).
+# DeepSeek uses its Anthropic-compatible endpoint and its own key and model. Its model names,
+# picker, limit messages and first-party features can differ from Anthropic's. These diagnostic
+# runs use the workflow revision by default and never publish a pass or mark a version as checked.
 #
 # A pass is published for released copies of Switch (job `publish`), so the run that may publish
-# checks what they run: a run on main (the daily one, or one started by hand from main) checks out
+# checks what they run: an Anthropic run on main (daily or started by hand) checks out
 # the newest release's tag, and its steps run that tag's tools. A run started with `ref`, or from
 # another branch, checks that code instead and publishes nothing and marks nothing: that is how a
 # fix on main is tried before it is released. After releasing a fix, start the workflow by hand
@@ -30,6 +34,11 @@ name: Claude Code compatibility
     - cron: '23 5 * * *'
   workflow_dispatch:
     inputs:
+      backend:
+        description: 'Backend for Claude Code. Auto prefers Anthropic credentials, then DeepSeek.'
+        type: choice
+        options: [auto, claude, deepseek]
+        default: auto
       only:
         description: 'Record only these scripts (comma-separated, e.g. working,permission). A partial run opens no issue and marks nothing as checked.'
         required: false
@@ -54,6 +63,7 @@ jobs:
     outputs:
       version: ${{ steps.find.outputs.version }}
       run: ${{ steps.decide.outputs.run }}
+      backend: ${{ steps.decide.outputs.backend }}
       # The code the check checks out, and whether its pass may be published (the newest
       # release's tag, from main only), with that tag.
       ref: ${{ steps.target.outputs.ref }}
@@ -88,24 +98,41 @@ jobs:
         id: decide
         env:
           VERSION: ${{ steps.find.outputs.version }}
-          HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+          REQUESTED: ${{ inputs.backend || 'auto' }}
+          HAS_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          HAS_API_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAS_DEEPSEEK: ${{ secrets.DEEPSEEK_API_KEY != '' }}
           SEEN: ${{ steps.seen.outputs.cache-hit }}
         run: |
           run=true
-          if [ "$HAS_KEY" != "true" ]; then
-            echo "::notice::Neither the secret CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set: Claude Code $VERSION was not checked. Add one under Settings > Secrets and variables > Actions."
+          backend=''
+          if [ "$REQUESTED" != deepseek ] && [ "$HAS_OAUTH" = true ]; then
+            backend=oauth
+          elif [ "$REQUESTED" != deepseek ] && [ "$HAS_API_KEY" = true ]; then
+            backend=api-key
+          elif [ "$REQUESTED" != claude ] && [ "$HAS_DEEPSEEK" = true ]; then
+            backend=deepseek
+          fi
+          if [ -z "$backend" ]; then
+            echo "::notice::No credential is set for backend '$REQUESTED'. Claude Code $VERSION was not checked. Set CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY or DEEPSEEK_API_KEY under Settings > Secrets and variables > Actions."
             run=false
+          elif [ "$backend" = deepseek ]; then
+            notice='Backend: DeepSeek (Anthropic-compatible API). This diagnostic run cannot publish a pass or mark the version as checked.'
+            echo "::notice::$notice"
+            echo "$notice" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ] && [ "$SEEN" = "true" ]; then
             echo "::notice::Claude Code $VERSION was already checked."
             run=false
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
       - name: Which Switch to check
         id: target
         if: steps.decide.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref }}
+          BACKEND: ${{ steps.decide.outputs.backend }}
         run: |
           if [ -n "$REF" ]; then
             # The whole value (a line-wise match would let a second line through).
@@ -115,6 +142,9 @@ jobs:
             fi
             echo "::notice::Checking $REF as asked: a pass is not published and the version is not marked as checked."
             { echo "ref=$REF"; echo "publish=false"; echo "tag="; } >> "$GITHUB_OUTPUT"
+          elif [ "$BACKEND" = deepseek ]; then
+            echo "::notice::DeepSeek diagnostics use the workflow's commit so the recorder supports this backend."
+            { echo "ref=$GITHUB_SHA"; echo "publish=false"; echo "tag="; } >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
             echo "::notice::Started from $GITHUB_REF, not main: this code is checked, a pass is not published and the version is not marked as checked."
             { echo "ref=$GITHUB_SHA"; echo "publish=false"; echo "tag="; } >> "$GITHUB_OUTPUT"
@@ -139,6 +169,7 @@ jobs:
       issues: write
     env:
       CARGO_BUILD_JOBS: '2'
+      BACKEND: ${{ needs.version.outputs.backend }}
     outputs:
       # The screens' result alone, and every check's together (what the marker records).
       result: ${{ steps.run.outputs.result }}
@@ -194,7 +225,7 @@ jobs:
           SEEN: ${{ steps.seen.outputs.cache-hit }}
         run: |
           $record = 'true'
-          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -and $env:SEEN -eq 'true') {
+          if ($env:BACKEND -ne 'deepseek' -and $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -and $env:SEEN -eq 'true') {
             "::notice::Claude Code $env:VERSION, the version the installer installs, was already checked."
             $record = 'false'
           }
@@ -223,15 +254,20 @@ jobs:
           rustup default stable
       - name: Build the recorder
         if: steps.decide.outputs.record == 'true'
-        run: cargo build --locked --manifest-path tools/screen-recorder/Cargo.toml
+        run: |
+          cargo build --locked --manifest-path tools/screen-recorder/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:BACKEND -eq 'deepseek' -and !(tools\screen-recorder\target\debug\recorder.exe compat --help | Select-String -SimpleMatch '--deepseek')) {
+            throw 'The selected ref needs a recorder with DeepSeek support.'
+          }
       # Built here, before the token or the API key is in any step's environment: the recorder's
       # own build of the check then finds it done, and runs no build script or proc macro (it
       # also removes both from cargo's and the check's environment).
       - name: Build the check
         if: steps.decide.outputs.record == 'true'
         run: cargo test --locked -p claude-switch --no-run
-      # One of the two steps with the token (or, without one, the API key: the expression gives
-      # the key only when there is no token, so `claude` never has both).
+      # The selected credential is scoped to the recording and scrub steps. Only Claude Code
+      # gets the DeepSeek environment unpacked from REC_ENV.
       # Its own limit, below the job's, and `out` written first: a run that hangs still uploads
       # what it recorded (on 2026-12-02 every script that needs a model answer timed out, the job
       # hit its limit and nothing was uploaded).
@@ -240,19 +276,27 @@ jobs:
         if: steps.decide.outputs.record == 'true'
         timeout-minutes: 60
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.version.outputs.backend == 'oauth' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ needs.version.outputs.backend == 'api-key' && secrets.ANTHROPIC_API_KEY || '' }}
+          REC_ENV: &deepseek_env >-
+            ${{ needs.version.outputs.backend == 'deepseek' && format('ANTHROPIC_AUTH_TOKEN={0};ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic;ANTHROPIC_MODEL=deepseek-flash[1m];ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-flash[1m];ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-flash[1m];ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-flash;ANTHROPIC_SMALL_FAST_MODEL=deepseek-flash;CLAUDE_CODE_SUBAGENT_MODEL=deepseek-flash', secrets.DEEPSEEK_API_KEY) || '' }}
           ONLY: ${{ inputs.only }}
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'cli-compat'
           "out=$out" >> $env:GITHUB_OUTPUT
           $only = @()
           if ($env:ONLY) { $only = @('--only', $env:ONLY) }
-          & tools\screen-recorder\target\debug\recorder.exe compat --ci --oauth-token-env CLAUDE_CODE_OAUTH_TOKEN --api-key-env ANTHROPIC_API_KEY --out $out @only
+          $auth = @('--oauth-token-env', 'CLAUDE_CODE_OAUTH_TOKEN', '--api-key-env', 'ANTHROPIC_API_KEY')
+          if ($env:BACKEND -eq 'deepseek') { $auth = @('--deepseek') }
+          & tools\screen-recorder\target\debug\recorder.exe compat --ci @auth --out $out @only
           $code = $LASTEXITCODE
           $result = switch ($code) { 0 { 'ok' } 1 { 'mismatch' } default { 'error' } }
           "result=$result" >> $env:GITHUB_OUTPUT
           $report = Join-Path $out 'report.md'
+          if ($env:BACKEND -eq 'deepseek' -and (Test-Path -LiteralPath $report)) {
+            & tools\screen-recorder\target\debug\recorder.exe scrub $out
+            if ($LASTEXITCODE -ne 0) { throw 'The DeepSeek terminal recordings could not be scrubbed.' }
+          }
           if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report >> $env:GITHUB_STEP_SUMMARY }
           exit 0
       # JSON mode (docs/JSON-MODE.md, section 1). First the names Chat depends on
@@ -305,8 +349,9 @@ jobs:
         if: steps.decide.outputs.record == 'true' && steps.run.outputs.out != '' && inputs.only == ''
         timeout-minutes: 20
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.version.outputs.backend == 'oauth' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ needs.version.outputs.backend == 'api-key' && secrets.ANTHROPIC_API_KEY || '' }}
+          REC_ENV: *deepseek_env
           OUT: ${{ steps.run.outputs.out }}
         run: |
           $out = Join-Path $env:OUT 'stream'
@@ -319,7 +364,10 @@ jobs:
           # As `recorder compat --ci`: a config folder of its own with the first-run screens done;
           # with the token nothing else (the variable signs in), with the API key that key
           # (Claude Code keeps its last 20 characters) approved.
-          if ($token) {
+          if ($env:BACKEND -eq 'deepseek') {
+            $settings = @{ hasCompletedOnboarding = $true }
+            '### JSON mode on DeepSeek' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($token) {
             $settings = @{ hasCompletedOnboarding = $true }
             $env:REC_ENV = "CLAUDE_CODE_OAUTH_TOKEN=$token"
           } else {
@@ -345,6 +393,11 @@ jobs:
               "::warning::The JSON-mode script $script did not finish; its recording is checked as it is."
               $unfinished += $script
             }
+          }
+          # Scrub before stream-check prints its report, including any partially written files.
+          if ($env:BACKEND -eq 'deepseek') {
+            & $rec scrub $out
+            if ($LASTEXITCODE -ne 0) { throw 'The DeepSeek JSON recordings could not be scrubbed.' }
           }
           Remove-Item Env:REC_ENV
           Remove-Item -LiteralPath $running -ErrorAction Ignore
@@ -373,6 +426,7 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_AUTH_TOKEN: ${{ needs.version.outputs.backend == 'deepseek' && secrets.DEEPSEEK_API_KEY || '' }}
           OUT: ${{ steps.run.outputs.out }}
         run: |
           & tools\screen-recorder\target\debug\recorder.exe scrub $env:OUT
@@ -449,9 +503,15 @@ jobs:
           HANG: ${{ steps.overall.outputs.hang }}
         run: |
           $title = "Chat: screens changed in Claude Code $env:VERSION"
+          $provider = 'Backend: Anthropic.'
+          if ($env:BACKEND -eq 'deepseek') {
+            $title += ' (DeepSeek)'
+            $provider = 'Backend: DeepSeek (Anthropic-compatible API). This diagnostic run cannot certify Anthropic compatibility.'
+          }
           $body = Join-Path $env:RUNNER_TEMP 'cli-compat-issue.md'
           @(
-            "The daily check recorded Claude Code $env:VERSION and Chat no longer reads some screens, or some of JSON mode's names and recordings, as expected (or a JSON-mode check could not run whole)."
+            $provider
+            "The check recorded Claude Code $env:VERSION and Chat did not read some screens, or some of JSON mode's names and recordings, as expected (or a JSON-mode check could not run whole)."
             "Recordings: artifact ``cli-compat-$env:VERSION`` of $env:RUN_URL"
             'What to do: `tools/screen-recorder/README.md`, "After a Claude Code update".'
             ''
@@ -505,7 +565,7 @@ jobs:
     name: Remember the checked version
     needs: [version, check, publish]
     if: >-
-      !cancelled() && needs.version.outputs.publish == 'true' &&
+      !cancelled() && needs.version.outputs.publish == 'true' && needs.version.outputs.backend != 'deepseek' &&
       needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && inputs.only == '' &&
       ((needs.check.outputs.overall == 'ok' && needs.publish.result == 'success') ||
        (needs.check.outputs.overall == 'mismatch' && needs.publish.result == 'skipped'))
@@ -566,7 +626,7 @@ jobs:
   publish:
     name: Publish the passed version
     needs: [version, check]
-    if: needs.version.outputs.publish == 'true' && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.overall == 'ok' && inputs.only == ''
+    if: needs.version.outputs.publish == 'true' && needs.version.outputs.backend != 'deepseek' && needs.check.result == 'success' && needs.check.outputs.recorded == 'true' && needs.check.outputs.overall == 'ok' && inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
