@@ -243,7 +243,8 @@ pub fn lineage(session: Option<&str>, marks: &Marks) -> Vec<String> {
 pub fn from_job_file(dir: &Path, job: &str) -> Option<WorkerCall> {
     let job = super::Job::read(dir, job).ok()?;
     let directory = job.directory.to_str().filter(|d| !d.is_empty()).map(str::to_owned);
-    let call = WorkerCall { label: job.label, worker: job.worker, effort: job.effort, directory };
+    let effort = job.effort.map(|e| if job.effort_default { format!("{e} (default)") } else { e });
+    let call = WorkerCall { label: job.label, worker: job.worker, effort, directory };
     (call != WorkerCall::default()).then_some(call)
 }
 
@@ -496,6 +497,16 @@ mod tests {
         );
         let with_effort = from_job_file(&t.0, "job_k3x_3").unwrap();
         assert_eq!(with_effort.effort.as_deref(), Some("xhigh"));
+        put(
+            &t.0.join("job_k3x_4.json"),
+            r#"{"id":"job_k3x_4","status":"running","worker":"agy-neon-edit","effort":"high","effortDefault":true}"#,
+        );
+        assert_eq!(from_job_file(&t.0, "job_k3x_4").unwrap().effort.as_deref(), Some("high (default)"));
+        put(
+            &t.0.join("job_k3x_5.json"),
+            r#"{"id":"job_k3x_5","status":"running","worker":"agy-neon-edit","effort":"high","effortDefault":false}"#,
+        );
+        assert_eq!(from_job_file(&t.0, "job_k3x_5").unwrap().effort.as_deref(), Some("high"));
         assert_eq!(from_job_file(&t.0, "job_k3x_9"), None);
     }
 }

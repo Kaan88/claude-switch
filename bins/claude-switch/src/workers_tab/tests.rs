@@ -533,7 +533,7 @@ fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
         defaults: Defaults::default(),
     });
 
-    let parse = |worker: Option<&str>, model: Option<&str>, effort: Option<&str>| {
+    let parse = |worker: Option<&str>, model: Option<&str>, effort: Option<&str>, effort_default: Option<bool>| {
         let mut v = json!({
             "id": "job_e_1", "status": "running", "started": 1_000,
             "directory": "C:\\work\\app"
@@ -547,36 +547,47 @@ fn rows_and_details_show_job_effort_or_runner_default_and_never_unknown() {
         if let Some(e) = effort {
             v["effort"] = json!(e);
         }
+        if let Some(d) = effort_default {
+            v["effortDefault"] = json!(d);
+        }
         BridgeJob::parse("job_e_1", v.to_string().as_bytes(), &scratch, 1_000).unwrap()
     };
     let detail_effort =
         |job: &BridgeJob| detail_facts(job, 2_000).into_iter().find(|(k, _)| *k == "Effort").map(|(_, v)| v).unwrap();
 
     let cases = [
-        // Explicit effort in state file wins.
-        (Some("agy-neon-edit"), Some("gemini-4-neon"), Some("xhigh"), "xhigh"),
-        (Some("codex-def"), Some("gpt-6"), Some("medium"), "medium"),
+        // Explicit effort in state file without effortDefault -> shown as-is.
+        (Some("agy-neon-edit"), Some("gemini-4-neon"), Some("xhigh"), None, "xhigh"),
+        (Some("codex-def"), Some("gpt-6"), Some("medium"), None, "medium"),
+        // Effort in state file with effortDefault: false -> shown as-is.
+        (Some("agy-neon-edit"), Some("gemini-4-neon-high"), Some("high"), Some(false), "high"),
+        // Effort in state file with effortDefault: true (bridge 0.6.0 runner default) -> "<effort> (default)".
+        (Some("agy-neon-edit"), Some("gemini-4-neon"), Some("high"), Some(true), "high (default)"),
+        (Some("codex-def"), Some("gpt-6"), Some("medium"), Some(true), "medium (default)"),
         // Missing effort: Antigravity Neon -> high (default), other Antigravity -> medium (default).
-        (Some("agy-neon-edit"), Some("gemini-4-neon"), None, "high (default)"),
-        (Some("agy-flash"), Some("gemini-4-flash"), None, "medium (default)"),
-        (Some("agy-neon-unlisted"), Some("antigravity/neon"), None, "high (default)"),
-        (Some("agy-other-unlisted"), Some("antigravity/flash"), None, "medium (default)"),
+        (Some("agy-neon-edit"), Some("gemini-4-neon"), None, None, "high (default)"),
+        (Some("agy-flash"), Some("gemini-4-flash"), None, None, "medium (default)"),
+        (Some("agy-neon-unlisted"), Some("antigravity/neon"), None, None, "high (default)"),
+        (Some("agy-other-unlisted"), Some("antigravity/flash"), None, None, "medium (default)"),
         // Missing effort: Codex, Claude Code, OpenCode -> workers.json effort if set, else "default".
-        (Some("codex-hi"), Some("gpt-6"), None, "high"),
-        (Some("codex-def"), Some("gpt-6"), None, "default"),
-        (Some("cc-max"), Some("claude-code/opus"), None, "max"),
-        (Some("cc-def"), Some("claude-code/sonnet"), None, "default"),
-        (Some("oc-low"), Some("deepseek/flash"), None, "low"),
-        (Some("oc-def"), Some("deepseek/flash"), None, "default"),
+        (Some("codex-hi"), Some("gpt-6"), None, None, "high"),
+        (Some("codex-def"), Some("gpt-6"), None, None, "default"),
+        (Some("cc-max"), Some("claude-code/opus"), None, None, "max"),
+        (Some("cc-def"), Some("claude-code/sonnet"), None, None, "default"),
+        (Some("oc-low"), Some("deepseek/flash"), None, None, "low"),
+        (Some("oc-def"), Some("deepseek/flash"), None, None, "default"),
         // Unlisted worker / missing fields -> "default", never "unknown".
-        (Some("removed-worker"), Some("other/model"), None, "default"),
-        (None, None, None, "default"),
+        (Some("removed-worker"), Some("other/model"), None, None, "default"),
+        (None, None, None, None, "default"),
     ];
-    for (worker, model, effort, expected) in cases {
-        let job = parse(worker, model, effort);
+    for (worker, model, effort, effort_default, expected) in cases {
+        let job = parse(worker, model, effort, effort_default);
         let who = row_who(&job);
         let fact = detail_effort(&job);
-        assert_eq!(fact, expected, "worker={worker:?} model={model:?} effort={effort:?}");
+        assert_eq!(
+            fact, expected,
+            "worker={worker:?} model={model:?} effort={effort:?} effort_default={effort_default:?}"
+        );
         assert!(who.ends_with(expected), "row_who={who:?} expected suffix {expected:?}");
         assert!(!fact.contains("unknown"), "effort must never be unknown: {fact:?}");
         assert!(!who.contains("unknown"), "row must never show unknown effort: {who:?}");

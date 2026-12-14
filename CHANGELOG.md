@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Workers tab marks runner-default efforts reported by bridge 0.6.0.** When a job's state JSON sets both `effort` and `effortDefault: true`, it shows `<effort> (default)` instead of looking like an explicit effort; jobs without `effortDefault` or without `effort` keep their existing behaviour.
 - **Saved JSON tabs and Switch's checked Claude Code copy:** deferred background JSON tabs take their launch-time resume reservation when shown rather than racing another window after an earlier reservation expired; when the active private Claude Code copy is broken offline, Switch falls back to a verified, non-withdrawn previous private release; private-copy selection and metadata checks now run off the window thread; and Switch pins the verified private executable from the final check through process creation (denying writes, deletes and directory renames on Windows; executing verified ELF binaries via `/proc/self/fd` on Linux).
 - Opening documents, pictures and links, moving sessions to the Recycle Bin, updating the Windows tray icon, and syncing shared settings before a launch no longer run shell calls or parse whole profiles on the window thread.
 - **Worker jobs show their effort or runner default instead of "unknown".** The Workers tab and Agents panel show the job's `effort` when set, else the worker's `effort` from `workers.json`, else the runner's known default (`high (default)` for Antigravity Neon, `medium (default)` for other Antigravity models), else `default`.

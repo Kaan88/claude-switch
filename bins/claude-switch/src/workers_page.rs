@@ -91,14 +91,21 @@ pub(crate) fn job_effort(call: Option<&str>, worker: Option<&str>) -> Option<Str
     })
 }
 
-/// The effort a Workers tab job ran at: the state file's own `effort`, else the worker's `effort`
+/// The effort a Workers tab job ran at: the state file's own `effort` (formatted as
+/// `"<effort> (default)"` when `effort_default` is true), else the worker's `effort`
 /// from `workers.json`, else the runner's known default (e.g. `"high (default)"` for Antigravity
 /// Neon), else `"default"`. Never `"unknown"`.
 pub(crate) fn bridge_job_effort(job: &claude_switch_core::bridge::Job) -> String {
     KNOWN.with(|k| {
         let k = k.borrow();
         let workers = k.as_ref().map(|k| k.workers.as_slice()).unwrap_or(&[]);
-        workers::bridge_job_effort(job.effort.as_deref(), job.worker.as_deref(), job.model.as_deref(), workers)
+        workers::bridge_job_effort(
+            job.effort.as_deref(),
+            job.effort_default,
+            job.worker.as_deref(),
+            job.model.as_deref(),
+            workers,
+        )
     })
 }
 

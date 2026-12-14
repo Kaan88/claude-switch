@@ -204,19 +204,22 @@ pub fn job_effort(call: Option<&str>, worker: Option<&Worker>, d: &Defaults) -> 
 }
 
 /// The effort shown for a job in the Workers tab:
-/// 1. The state file's own `effort` field when present.
+/// 1. The state file's own `effort` field when present: `"<effort> (default)"` when
+///    `effort_default` is true (the bridge resolved it from the runner's default), else
+///    `"<effort>"` as is.
 /// 2. The worker's `effort` from `workers.json` when set.
 /// 3. The runner's known CLI default where known (marked as a default, e.g. `"high (default)"` for
 ///    Antigravity Neon, `"medium (default)"` for other Antigravity models).
 /// 4. `"default"` otherwise. Never `"unknown"`.
 pub fn bridge_job_effort(
     effort: Option<&str>,
+    effort_default: bool,
     worker_name: Option<&str>,
     model: Option<&str>,
     workers: &[Worker],
 ) -> String {
     if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) {
-        return e.to_owned();
+        return if effort_default { format!("{e} (default)") } else { e.to_owned() };
     }
     let worker = worker_name.and_then(|name| workers.iter().find(|w| w.name == name));
     if let Some(e) = worker.and_then(|w| w.effort.as_deref()).filter(|e| !e.is_empty()) {
@@ -337,27 +340,39 @@ mod tests {
             "oc-max": {"runs": "opencode", "agent": "deepseek-pro", "effort": "max"}
         }});
         let w = list(&file);
-        // 1. State file has an explicit effort -> shown as-is.
-        assert_eq!(bridge_job_effort(Some("xhigh"), Some("agy-neon-edit"), Some("gemini-4-neon"), &w), "xhigh");
-        assert_eq!(bridge_job_effort(Some("low"), Some("cc-reviewer"), None, &w), "low");
+        // 1. State file has an effort: marked "(default)" when effortDefault is true, as-is otherwise.
+        assert_eq!(bridge_job_effort(Some("xhigh"), false, Some("agy-neon-edit"), Some("gemini-4-neon"), &w), "xhigh");
+        assert_eq!(bridge_job_effort(Some("low"), false, Some("cc-reviewer"), None, &w), "low");
+        assert_eq!(
+            bridge_job_effort(Some("high"), true, Some("agy-neon-edit"), Some("gemini-4-neon"), &w),
+            "high (default)"
+        );
+        assert_eq!(
+            bridge_job_effort(Some("medium"), true, Some("gpt-astra"), Some("gpt-6.2-astra"), &w),
+            "medium (default)"
+        );
         // 2. Missing state effort: Antigravity Neon -> "high (default)", other Antigravity -> "medium (default)".
-        assert_eq!(bridge_job_effort(None, Some("agy-neon-edit"), Some("gemini-4-neon"), &w), "high (default)");
-        assert_eq!(bridge_job_effort(None, Some("agy-neon-edit"), None, &w), "high (default)");
-        assert_eq!(bridge_job_effort(None, Some("agy-flash"), Some("gemini-4-flash"), &w), "medium (default)");
-        assert_eq!(bridge_job_effort(None, Some("agy-low"), Some("gemini-4-neon"), &w), "low");
+        assert_eq!(bridge_job_effort(None, false, Some("agy-neon-edit"), Some("gemini-4-neon"), &w), "high (default)");
+        assert_eq!(bridge_job_effort(None, false, Some("agy-neon-edit"), None, &w), "high (default)");
+        assert_eq!(bridge_job_effort(None, false, Some("agy-flash"), Some("gemini-4-flash"), &w), "medium (default)");
+        assert_eq!(bridge_job_effort(None, false, Some("agy-low"), Some("gemini-4-neon"), &w), "low");
         // Antigravity job whose worker is not in workers.json (older/renamed worker).
-        assert_eq!(bridge_job_effort(None, Some("agy-neon-old"), Some("antigravity/neon"), &w), "high (default)");
-        assert_eq!(bridge_job_effort(None, Some("agy-neon-old"), None, &w), "high (default)");
-        assert_eq!(bridge_job_effort(None, Some("agy-other"), Some("gemini-4-flash"), &w), "medium (default)");
+        assert_eq!(
+            bridge_job_effort(None, false, Some("agy-neon-old"), Some("antigravity/neon"), &w),
+            "high (default)"
+        );
+        assert_eq!(bridge_job_effort(None, false, Some("agy-neon-old"), None, &w), "high (default)");
+        assert_eq!(bridge_job_effort(None, false, Some("agy-other"), Some("gemini-4-flash"), &w), "medium (default)");
         // 3. Codex, Claude Code, OpenCode: use worker's effort from workers.json if set, else "default".
-        assert_eq!(bridge_job_effort(None, Some("cc-reviewer"), Some("claude-code/opus"), &w), "high");
-        assert_eq!(bridge_job_effort(None, Some("cc-fable"), Some("claude-code/fable"), &w), "default");
-        assert_eq!(bridge_job_effort(None, Some("gpt-quiet"), Some("gpt-6"), &w), "low");
-        assert_eq!(bridge_job_effort(None, Some("gpt-astra"), Some("gpt-6.2-astra"), &w), "default");
-        assert_eq!(bridge_job_effort(None, Some("oc-max"), Some("deepseek/pro"), &w), "max");
-        assert_eq!(bridge_job_effort(None, Some("oc-flash"), Some("deepseek/flash"), &w), "default");
+        assert_eq!(bridge_job_effort(None, false, Some("cc-reviewer"), Some("claude-code/opus"), &w), "high");
+        assert_eq!(bridge_job_effort(None, false, Some("cc-fable"), Some("claude-code/fable"), &w), "default");
+        assert_eq!(bridge_job_effort(None, false, Some("gpt-quiet"), Some("gpt-6"), &w), "low");
+        assert_eq!(bridge_job_effort(None, false, Some("gpt-astra"), Some("gpt-6.2-astra"), &w), "default");
+        assert_eq!(bridge_job_effort(None, false, Some("oc-max"), Some("deepseek/pro"), &w), "max");
+        assert_eq!(bridge_job_effort(None, false, Some("oc-flash"), Some("deepseek/flash"), &w), "default");
         // 4. Unknown worker or empty fields -> "default", never "unknown".
-        assert_eq!(bridge_job_effort(None, Some("gone"), Some("other/model"), &w), "default");
-        assert_eq!(bridge_job_effort(Some(""), None, None, &w), "default");
+        assert_eq!(bridge_job_effort(None, false, Some("gone"), Some("other/model"), &w), "default");
+        assert_eq!(bridge_job_effort(Some(""), false, None, None, &w), "default");
+        assert_eq!(bridge_job_effort(None, true, Some("cc-fable"), Some("claude-code/fable"), &w), "default");
     }
 }
