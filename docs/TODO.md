@@ -54,8 +54,11 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 - **Clean up duplicates misses real duplicates** (owner, 2026-12-14): the dupe finder "does not find actual
   dupes". The owner's example: two sessions both titled "barbican", folder `barbican`, one active today ("yeah but
   future maybe, not next release…"), one yesterday that starts with a previous session's handover note ("## The
-  previous session's own handover note (unverified)…"). Find out what the owner counts as a duplicate (a rollover
-  pair, the same conversation copied, the same title and folder) and why the scan's rule does not match it.
+  previous session's own handover note (unverified)…"). That is a handover pair, and the owner counts it as a
+  duplicate (2026-12-14: "why leave rollover copies?"). Automatic handover keeps the old session on purpose (the
+  new session's note points to its transcript, and nothing is deleted unattended), but nothing clears it later.
+  Proposed: Clean up duplicates also lists sessions handed over more than 7 days ago, each with its successor and
+  size, and recycles them with Delete session's checks; pinned ones and ones whose successor never started stay.
 - **Chat may not read the idle prompt when Claude Code is billed through an API key or another provider**
   (2026-12-14). In the DeepSeek trial run of `cli-compat` (issue #59, run 49182674037) the most common difference
   was Chat reading the idle prompt as `unknown`; the footer there shows the model and "API Usage Billing" instead
