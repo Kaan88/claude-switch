@@ -853,6 +853,35 @@ pub(crate) mod testing {
             std::fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
+
+        /// A short-path temporary folder for tests that stage paths under the 200 UTF-16 unit
+        /// Recycle Bin limit even when `TEMP` is deeply nested (e.g. `test-release-workspace.ps1`).
+        pub(crate) fn short(tag: &str) -> TempDir {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            const MAX_ROOT_UTF16: usize = 80;
+            let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+            let utf16_len = |p: &Path| {
+                let text = p.as_os_str().to_string_lossy();
+                text.strip_prefix(r"\\?\").unwrap_or(&text).encode_utf16().count()
+            };
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos() & 0xffff);
+            let name = format!("{tag}{:x}-{n}-{nanos:x}", std::process::id());
+            for ancestor in base.ancestors() {
+                if ancestor.parent().is_none() {
+                    break;
+                }
+                let candidate = ancestor.join(&name);
+                if utf16_len(&candidate) <= MAX_ROOT_UTF16 && std::fs::create_dir(&candidate).is_ok() {
+                    return TempDir(candidate);
+                }
+            }
+            let dir = std::env::temp_dir().join(&name);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
         pub(crate) fn roots(&self) -> Roots {
             Roots { home: self.0.join("home"), appdata: self.0.join("appdata") }
         }

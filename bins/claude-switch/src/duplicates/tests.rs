@@ -211,23 +211,47 @@ fn make_session(st: &AppState, id: &str, file: &Path) -> Session {
 }
 
 fn fixture(tag: &str) -> Fixture {
-    fixture_with_root(crate::testing::unique(tag), "home", "appdata", "C--work-dup")
+    fixture_with_root(crate::testing::unique(tag), Some("home"), "appdata", "C--work-dup")
 }
 
 #[cfg(windows)]
 fn short_fixture(tag: &str) -> Fixture {
-    // Keep the temp path well under the 200 UTF-16 unit Recycle Bin limit even on long CI temp dirs.
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let root = std::env::temp_dir().join(format!("{tag}-{}-{nanos:x}", std::process::id()));
-    fixture_with_root(root, "h", "a", "w")
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Keep the fixture root short even when TEMP is deeply nested (e.g. test-release-workspace.ps1)
+    // so the staged Recycle Bin path stays well under the 200 UTF-16 unit limit.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const MAX_ROOT_UTF16: usize = 80;
+    let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+    let utf16_len = |p: &Path| {
+        let text = p.as_os_str().to_string_lossy();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).encode_utf16().count()
+    };
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() & 0xffff);
+    let name = format!("{tag}{:x}-{n}-{nanos:x}", std::process::id());
+    let mut root = None;
+    for ancestor in base.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let candidate = ancestor.join(&name);
+        if utf16_len(&candidate) <= MAX_ROOT_UTF16 && std::fs::create_dir(&candidate).is_ok() {
+            root = Some(candidate);
+            break;
+        }
+    }
+    let root = root.unwrap_or_else(|| std::env::temp_dir().join(&name));
+    fixture_with_root(root, None, "a", "w")
 }
 
-fn fixture_with_root(root: PathBuf, home: &str, appdata: &str, project_name: &str) -> Fixture {
+fn fixture_with_root(root: PathBuf, home: Option<&str>, appdata: &str, project_name: &str) -> Fixture {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     #[cfg(unix)]
     let root = root.canonicalize().unwrap();
-    let roots = Roots { home: root.join(home), appdata: root.join(appdata) };
+    let home_dir = home.map_or_else(|| root.clone(), |sub| root.join(sub));
+    let roots = Roots { home: home_dir, appdata: root.join(appdata) };
     let project = roots.primary_cli_dir().join("projects").join(project_name);
     let long = project.join(format!("{LONG}.jsonl"));
     let copy = project.join(format!("{COPY}.jsonl"));

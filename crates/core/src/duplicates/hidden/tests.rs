@@ -16,9 +16,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = TempDir::new("hd");
+        let temp = TempDir::short("h");
         let root = temp.0.canonicalize().unwrap();
-        let roots = Roots { home: root.join("h"), appdata: root.join("a") };
+        let roots = Roots { home: root.clone(), appdata: root.join("a") };
         let config = config_with(&roots, &[]);
         let project = config.accounts[0].cli_dir.join("projects/w");
         let copy = project.join(format!("{COPY}.jsonl"));
@@ -695,9 +695,9 @@ fn offline_project_drive_stays_retryable_across_scans_without_restart() {
 #[cfg(windows)]
 #[test]
 fn trailing_dot_project_keeps_exact_spelling_and_refuses_shell_conflation() {
-    let temp = TempDir::new("hd-dot");
+    let temp = TempDir::short("d");
     let root = temp.0.canonicalize().unwrap();
-    let roots = Roots { home: root.join("h"), appdata: root.join("a") };
+    let roots = Roots { home: root.clone(), appdata: root.join("a") };
     let config = config_with(&roots, &[]);
     let projects = config.accounts[0].cli_dir.join("projects");
     fs::create_dir_all(&projects).unwrap();
