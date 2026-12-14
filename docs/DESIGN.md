@@ -1900,7 +1900,7 @@ stays.
 User-facing texts call a handover that continues the same work in a fresh session a
 **Automatic handover** (the feature was once called rollover; the UI says "handover"); the code
 keeps its handover names. **Settings → Handovers → Automatic handover moment** is **At the threshold**
-(`compact.auto.trigger: "fixed"`, the default) or **Chosen by the agent** (`"agent"`). The fixed
+(`compact.auto.trigger: "fixed"`) or **Chosen by the agent** (`"agent"`, the default since 2026-12-14; a config without the key, or with an unknown one, gets it). The fixed
 mode is the rule above, unchanged. The decision for each sample is one pure function,
 `rollover::decide` in the core; the fixed mode is its threshold rule and nothing else.
 
