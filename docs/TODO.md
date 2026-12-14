@@ -49,8 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Remove hidden duplicates for good** (owner, follow-up to PR #46): add an explicit removal step for selected entries from Switch's hidden-duplicate records. Astra's recycling findings: after verification, the Recycle Bin takes a path and can recycle a file whose bytes or identity changed (including the old Linux/macOS path). Suffix-only startup recovery could rename someone else's file and follow a child junction outside the account's projects tree. An offline project drive could be skipped until restart. Stripping the Windows verbatim prefix could conflate a trailing-dot directory with a different project. Preserve record provenance, no-link traversal, retryable offline entries and exact project spelling. Keep files whenever the removal cannot be proved safe.
-
 - **Warn when two accounts are signed in to the same login** (owner, 2026-12-14): Switch's "main" account was signed in as kaankasim88 until 2026-12-13 about 16:23, then as the same login as "idiot"; how it changed is not known (Switch's settings sync does not touch `oauthAccount`). Sessions started as kaankasim88 then opened as "main" and Claude Code said "This session belongs to another account", and #49 cannot help because no account in Switch has that owner any more. Show it in the account list and in Settings › Accounts when two accounts' `.claude.json` `oauthAccount.accountUuid` are equal (name both, say which login), and offer the account's sign-in.
 - **Name the owner when no account in Switch has it** (owner, 2026-12-14): when a session's last `session-owner.accountUuid` matches no current account, Open says which login started it ("Started as kaankasim88@gmail.com, which no account in Switch is signed in to") instead of leaving Claude Code's bare "another account" dialog. The address can come from the account's own `.claude.json` backups (`~/.claude/backups/.claude.json.backup.*`, `<config>/backups/`) or Switch's settings backups; remember uuid to address per account when Switch sees it. Offer: sign this account back in, open as another account (Claude Code then offers its copy), or Open as….
 - **Shell calls on the window thread** (owner, 2026-12-13: next release): the toolkit's `open_file` and `open_url`, the Recycle Bin deletes and the tray icon still call the shell on the window thread and can freeze Switch; move them off it as `shell_open.rs` did for the ChatGPT link.
@@ -158,6 +156,12 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Remove hidden duplicates for good** (merged 2026-12-14, PR #70): selected hidden duplicates go to the Recycle Bin
+  after an explicit confirm (Windows only: identity and SHA-256 checked by handle, staged, the record cleared only
+  once that exact file left; Linux and macOS refuse and keep the file); recovery by provenance without link traversal;
+  offline entries retried; exact Windows spelling. A single file may now be recycled up to 259 characters (was 200):
+  the review checks that. Checked: `cargo test --workspace` (0 failed), CI on Windows and Linux, CodeQL. Not checked:
+  a real Recycle Bin call.
 - **Cards for pastes in sent messages** (merged 2026-12-14, PR #67): restored on top of #45's fixes, with the sent-side
   review findings fixed (pairing by UUID and send order, retention after merge under the lock, the background writer,
   CR-only numbering, LF-keeping Copy). Checked: `cargo test --workspace` (0 failed), CI on Windows and Linux, CodeQL.
