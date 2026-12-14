@@ -1,0 +1,379 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use super::*;
+use crate::delete::FolderBin;
+use crate::util::testing::{TempDir, put};
+
+const A: &str = "11111111-1111-4111-8111-111111111111";
+const B: &str = "22222222-2222-4222-8222-222222222222";
+const C: &str = "33333333-3333-4333-8333-333333333333";
+const D: &str = "44444444-4444-4444-8444-444444444444";
+
+fn turn(kind: &str, uuid: &str, ts: &str) -> String {
+    json!({
+        "type": kind,
+        "uuid": uuid,
+        "timestamp": ts,
+        "message": { "role": kind, "content": "hello" }
+    })
+    .to_string()
+}
+
+fn bookkeeping(kind: &str, ts: &str) -> String {
+    json!({
+        "type": kind,
+        "timestamp": ts,
+        "costUSD": 0.01
+    })
+    .to_string()
+}
+
+struct Fixture {
+    t: TempDir,
+    roots: Roots,
+    config: Config,
+    proj: PathBuf,
+    bin: FolderBin,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let t = TempDir::new(name);
+        let roots = t.roots();
+        let config = crate::config::load(&roots);
+        let proj = config.accounts[0].cli_dir.join("projects").join("C--work");
+        std::fs::create_dir_all(&proj).unwrap();
+        let bin_dir = t.0.join("bin");
+        let bin = FolderBin::new(bin_dir, t.0.clone());
+        Self { t, roots, config, proj, bin }
+    }
+
+    fn write_session(&self, id: &str, lines: &[String]) -> Entry {
+        let file = self.proj.join(format!("{id}.jsonl"));
+        let mut body = lines.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        put(&file, &body);
+        Entry { id: id.to_owned(), file }
+    }
+
+    fn save_marks(&self, marks: &mut Marks) {
+        marks.save(&self.roots).unwrap();
+    }
+}
+
+fn set(ids: &[&str]) -> HashSet<String> {
+    ids.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn successor_ended_recycles_original_and_cleans_marks_and_meaning() {
+    let f = Fixture::new("ho-ended");
+    let orig = f.write_session(
+        A,
+        &[turn("user", "u1", "2026-12-14T10:00:00Z"), turn("assistant", "a1", "2026-12-14T10:01:00Z")],
+    );
+    let succ = f.write_session(
+        B,
+        &[turn("user", "u2", "2026-12-14T10:02:00Z"), turn("assistant", "a2", "2026-12-14T10:03:00Z")],
+    );
+    // Sibling folder beside original goes to the Recycle Bin too.
+    let sibling = f.proj.join(A);
+    put(&sibling.join("tool.txt"), "data");
+
+    let mut marks = Marks::default();
+    marks.rename(A, &orig.file, "Work");
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let meaning_path = crate::meaning::Cache::path(&f.roots);
+    let mut cache = crate::meaning::Cache::default();
+    cache.digests.insert(
+        A.to_owned(),
+        crate::meaning::Digest {
+            basis: 1,
+            active_ms: 1,
+            engine: "m".into(),
+            summary: "old summary".into(),
+            keywords: Vec::new(),
+            subject: None,
+        },
+    );
+    cache.save(&meaning_path).unwrap();
+
+    let report =
+        cleanup(&f.roots, &f.config, &[orig.clone(), succ.clone()], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert_eq!(report.removed.len(), 1);
+    assert_eq!(report.removed[0].id, A);
+    assert!(report.failed.is_empty());
+    assert!(!orig.file.exists(), "original transcript moved to bin");
+    assert!(!sibling.exists(), "original sibling folder moved to bin");
+    assert!(succ.file.exists(), "successor stays");
+    assert_eq!(f.bin.moved().len(), 2);
+
+    let disk_marks = Marks::load(&f.roots).unwrap();
+    assert!(disk_marks.name(A).is_none());
+    assert!(disk_marks.handed_over_to(A).is_none());
+    assert_eq!(disk_marks.parent(B), Some(A));
+
+    let disk_meaning = crate::meaning::Cache::load(&meaning_path);
+    assert!(!disk_meaning.digests.contains_key(A));
+}
+
+#[test]
+fn successor_active_keeps_original() {
+    let f = Fixture::new("ho-active");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    // Successor running
+    let p1 = plan(&f.config, &[orig.clone(), succ.clone()], &marks, &set(&[B]), &set(&[]), &set(&[]));
+    assert!(p1.ready.is_empty());
+    assert_eq!(p1.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorActive }]);
+
+    // Successor open in a tab (even if not in running_ids, e.g. sleeping tab)
+    let p2 = plan(&f.config, &[orig.clone(), succ.clone()], &marks, &set(&[]), &set(&[B]), &set(&[]));
+    assert!(p2.ready.is_empty());
+    assert_eq!(p2.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorActive }]);
+}
+
+#[test]
+fn successor_handed_over_recycles_chain_behind_active_tip() {
+    let f = Fixture::new("ho-chain");
+    let a = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let b = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:10:00Z")]);
+    let c = f.write_session(C, &[turn("user", "u3", "2026-12-14T10:20:00Z")]);
+    let d = f.write_session(D, &[turn("user", "u4", "2026-12-14T10:30:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    marks.set_handed_over_to(B, C);
+    marks.set_parent(C, B);
+    marks.set_handed_over_to(C, D);
+    marks.set_parent(D, C);
+    f.save_marks(&mut marks);
+
+    // D is still open in a tab: A and B can go (their successors handed over to started sessions),
+    // while C stays because D is active and has not handed over.
+    let entries = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+    let report = cleanup(&f.roots, &f.config, &entries, &set(&[D]), &set(&[D]), &set(&[]), &f.bin, false);
+    let removed_ids: Vec<&str> = report.removed.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(removed_ids, vec![A, B]);
+    assert!(!a.file.exists());
+    assert!(!b.file.exists());
+    assert!(c.file.exists());
+    assert!(d.file.exists());
+
+    // Multi-hop lineage survives recycling B: B keeps its bare parentSessionId link because C names B as parent.
+    let disk_marks = Marks::load(&f.roots).unwrap();
+    assert_eq!(disk_marks.parent(B), Some(A));
+    assert_eq!(disk_marks.parent(C), Some(B));
+    assert!(disk_marks.handed_over_to(B).is_none());
+
+    // Once D ends, C goes too.
+    let report2 = cleanup(&f.roots, &f.config, &[c.clone(), d.clone()], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert_eq!(report2.removed.len(), 1);
+    assert_eq!(report2.removed[0].id, C);
+    assert!(!c.file.exists());
+    assert!(d.file.exists());
+}
+
+#[test]
+fn pinned_original_stays() {
+    let f = Fixture::new("ho-pinned");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.pin(A, &orig.file, true);
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let report =
+        cleanup(&f.roots, &f.config, &[orig.clone(), succ.clone()], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(report.removed.is_empty());
+    assert_eq!(report.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::Pinned }]);
+    assert!(orig.file.exists());
+}
+
+#[test]
+fn successor_never_started_stays() {
+    let f = Fixture::new("ho-never-started");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    // 1. No transcript for B at all.
+    let p1 = plan(&f.config, std::slice::from_ref(&orig), &marks, &set(&[]), &set(&[]), &set(&[]));
+    assert!(p1.ready.is_empty());
+    assert_eq!(p1.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorNeverStarted }]);
+
+    // 2. Empty transcript for B (no turns written).
+    let empty_b = f.write_session(B, &[]);
+    let p2 = plan(&f.config, &[orig.clone(), empty_b], &marks, &set(&[]), &set(&[]), &set(&[]));
+    assert!(p2.ready.is_empty());
+    assert_eq!(p2.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorNeverStarted }]);
+
+    // 3. Transcript for B has a turn, but pendingPinFile is still set (launch not yet completed).
+    let started_b = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    marks.await_handover_pin(B, &started_b.file);
+    let p3 = plan(&f.config, &[orig.clone(), started_b], &marks, &set(&[]), &set(&[]), &set(&[]));
+    assert!(p3.ready.is_empty());
+    assert_eq!(p3.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::SuccessorNeverStarted }]);
+}
+
+#[test]
+fn changed_original_stays_while_bookkeeping_tail_still_recycles() {
+    let f = Fixture::new("ho-changed");
+    let orig = f.write_session(
+        A,
+        &[
+            turn("user", "u1", "2026-12-14T10:00:00Z"),
+            turn("assistant", "a1", "2026-12-14T10:01:00Z"),
+            // User resumed A after handover to B and sent another message:
+            turn("user", "u3", "2026-12-14T10:05:00Z"),
+        ],
+    );
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let report =
+        cleanup(&f.roots, &f.config, &[orig.clone(), succ.clone()], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(report.removed.is_empty());
+    assert_eq!(report.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OriginalChanged }]);
+    assert!(orig.file.exists());
+
+    // Now replace A with only a bookkeeping record after B started: still unchanged and recycles.
+    let orig_bookkeeping = f.write_session(
+        A,
+        &[
+            turn("user", "u1", "2026-12-14T10:00:00Z"),
+            turn("assistant", "a1", "2026-12-14T10:01:00Z"),
+            bookkeeping("cost-state", "2026-12-14T10:05:00Z"),
+        ],
+    );
+    let report2 =
+        cleanup(&f.roots, &f.config, &[orig_bookkeeping.clone(), succ], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert_eq!(report2.removed.len(), 1);
+    assert_eq!(report2.removed[0].id, A);
+    assert!(!orig_bookkeeping.file.exists());
+}
+
+#[test]
+fn outside_account_root_and_ambiguous_originals_stay() {
+    let f = Fixture::new("ho-roots");
+    let outside_dir = f.t.0.join("other").join("projects").join("C--work");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join(format!("{A}.jsonl"));
+    put(&outside_file, &format!("{}\n", turn("user", "u1", "2026-12-14T10:00:00Z")));
+    let orig_outside = Entry { id: A.into(), file: outside_file.clone() };
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let p = plan(&f.config, &[orig_outside, succ.clone()], &marks, &set(&[]), &set(&[]), &set(&[]));
+    assert!(p.ready.is_empty());
+    assert_eq!(p.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OutsideAccountRoot }]);
+    assert!(outside_file.exists());
+
+    // Ambiguous id stays even when inside account root.
+    let orig_inside = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let p_amb = plan(&f.config, &[orig_inside, succ], &marks, &set(&[]), &set(&[]), &set(&[A]));
+    assert!(p_amb.ready.is_empty());
+    assert_eq!(p_amb.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::Ambiguous }]);
+}
+
+#[test]
+fn bin_refusal_keeps_file_and_reports_failure() {
+    let mut f = Fixture::new("ho-refuse");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    f.bin.refuse = Some(format!("{A}.jsonl"));
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let report = cleanup(&f.roots, &f.config, &[orig.clone(), succ], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(report.removed.is_empty());
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].id, A);
+    assert!(orig.file.exists());
+}
+
+#[test]
+fn cleanup_setting_defaults_on_and_round_trips() {
+    let prefs = crate::compact::Preferences::default();
+    assert!(prefs.cleanup_handed_over);
+    let read_empty = crate::compact::Preferences::read(&json!({}));
+    assert!(read_empty.cleanup_handed_over);
+
+    let t = TempDir::new("ho-pref");
+    let roots = t.roots();
+    let updated = crate::config::update_compact(&roots, |p| {
+        p.cleanup_handed_over = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!updated.cleanup_handed_over);
+    assert!(!crate::config::load(&roots).compact.cleanup_handed_over);
+}
+
+#[test]
+fn original_open_in_tab_or_running_stays() {
+    let f = Fixture::new("ho-orig-busy");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let p_run = plan(&f.config, &[orig.clone(), succ.clone()], &marks, &set(&[A]), &set(&[]), &set(&[]));
+    assert!(p_run.ready.is_empty());
+    assert_eq!(p_run.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OriginalRunning }]);
+
+    let p_tab = plan(&f.config, &[orig, succ], &marks, &set(&[]), &set(&[A]), &set(&[]));
+    assert!(p_tab.ready.is_empty());
+    assert_eq!(p_tab.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OriginalOpenInTab }]);
+}
+
+#[test]
+fn cycle_in_marks_does_not_loop_or_recycle_without_ended_successor() {
+    let f = Fixture::new("ho-cycle");
+    let a = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let b = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_handed_over_to(B, A);
+    f.save_marks(&mut marks);
+
+    let p = plan(&f.config, &[a, b], &marks, &set(&[B]), &set(&[]), &set(&[]));
+    assert!(p.ready.is_empty());
+    let _ = Path::new("");
+}

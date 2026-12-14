@@ -151,6 +151,7 @@ impl AppState {
         if changed || date_changed {
             self.rebuild_view_at(now, offset);
         }
+        self.start_handed_over_cleanup();
         changed || date_changed
     }
 

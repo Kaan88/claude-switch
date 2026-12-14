@@ -558,9 +558,10 @@ impl AppState {
             reused: false,
             stage: Stage::Clear,
             since: Instant::now(),
-            // The original goes to the Recycle Bin once the tab follows the new session (owner,
-            // 2026-12-07: a handover must not leave a duplicate); the dialog's box can keep it.
-            delete_original: true,
+            // Automatic handovers keep the original at handover time so the new session can read
+            // its transcript; periodic cleanup recycles it once the successor ends or hands over
+            // again (owner, 2026-12-14). Manual handovers follow the dialog's box (default on).
+            delete_original: !automatic,
             goal: claude_switch_core::goal::handover_goal(text),
             token: token(),
             seen: Seen { progress: Some(card), ..Seen::default() },
@@ -1384,7 +1385,10 @@ Keep going.",
         assert_eq!(moved.percent, Some(71));
         assert!(moved.done.iter().any(|(p, _)| *p == Phase::Background), "the earlier checks stay");
         assert_eq!(moved.current, Phase::Save);
-        assert!(job.delete_original && job.stage == Stage::Clear, "nothing deleted before the tab follows");
+        assert!(
+            !job.delete_original && job.stage == Stage::Clear,
+            "automatic handover keeps the original until successor is done"
+        );
         assert!(st.sessions.iter().any(|s| s.id == session.id));
         // Only one handover of the session: the source tab cannot start a second one.
         st.tabs.get_mut(source).unwrap().handover_card = Some(card(Phase::Save));

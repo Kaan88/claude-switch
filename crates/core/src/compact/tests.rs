@@ -26,9 +26,10 @@ fn auto_handover_preferences_round_trip_and_reject_out_of_range_values() {
     assert_eq!(Preferences::read(&serde_json::json!({})).auto, AutoHandover::Off, "off unless chosen");
     assert!(!Preferences::read(&serde_json::json!({})).new_tab, "in place unless chosen");
     use crate::rollover::Mode;
-    assert_eq!(Preferences::read(&serde_json::json!({})).trigger, Mode::Fixed, "the threshold unless chosen");
+    assert_eq!(Preferences::read(&serde_json::json!({})).trigger, Mode::Agent, "the agent unless chosen");
     assert_eq!(read(serde_json::json!({"mode": "automatic", "trigger": "agent"})).trigger, Mode::Agent);
-    assert_eq!(read(serde_json::json!({"trigger": "whenever"})).trigger, Mode::Fixed);
+    assert_eq!(read(serde_json::json!({"trigger": "whenever"})).trigger, Mode::Agent);
+    assert_eq!(read(serde_json::json!({"trigger": "fixed"})).trigger, Mode::Fixed);
     let agent = Preferences { trigger: Mode::Agent, ..Default::default() };
     assert_eq!(Preferences::read(&agent.json()), agent);
     let new_tab = Preferences { new_tab: true, ..Default::default() };
@@ -865,4 +866,133 @@ fn a_handover_whose_window_still_runs_is_not_one_another_window_offers() {
     for file in [mine, in_place, old, ended, gone, other, odd] {
         assert!(file.is_file());
     }
+}
+
+#[test]
+fn refused_handover_retry_across_restarts_settles_only_its_own_review() {
+    let t = TempDir::new("compact-handover-retry");
+    let roots: Roots = t.roots();
+
+    // An unrelated older review of the same session: must keep its mark throughout.
+    let unrelated = save_unopened(&roots, "session-a", "unrelated older review").unwrap();
+
+    // New review arrives, is edited twice, and the shell refuses.
+    let arrival = save_unopened(&roots, "session-a", "arrival text").unwrap();
+    let edit1 = save_unopened_replacing(&roots, "session-a", "first edit", &arrival).unwrap();
+    // Simulate a crash that left `arrival.unopened` behind before the second edit.
+    fs::write(arrival.with_extension("unopened"), "").unwrap();
+    let edit2 = save_unopened_replacing(&roots, "session-a", "second edit", &edit1).unwrap();
+    // Under normal operation `edit1.unopened` and `arrival.unopened` were retired when `edit2` was
+    // saved, while the files themselves remain on disk.
+    assert!(arrival.is_file() && edit1.is_file() && edit2.is_file());
+    assert!(!arrival.with_extension("unopened").exists());
+    assert!(!edit1.with_extension("unopened").exists());
+    assert!(edit2.with_extension("unopened").is_file());
+
+    // Even if a crash left an earlier revision's mark behind, `edit2`'s flat `covers:` list still
+    // holds both `arrival` and `edit1` (no chain to break when `edit1.unopened` is gone).
+    fs::write(arrival.with_extension("unopened"), "").unwrap();
+
+    // Shell refused -> nothing settled. First restart: `edit2` (and `unrelated`) are offered.
+    release_owner(&roots);
+    let left = unopened_left(&roots).unwrap();
+    assert!(left.contains(&("session-a".into(), edit2.clone())), "{left:?}");
+    assert!(left.contains(&("session-a".into(), unrelated.clone())), "{left:?}");
+    // Startup picks the newest per session -> `edit2` with the newest text.
+    assert_eq!(left.last().unwrap().1, edit2);
+    assert_eq!(fs::read_to_string(&edit2).unwrap(), "second edit");
+
+    // Retry the recovered handover unchanged: `mark_unopened` re-claims it for the new window and
+    // preserves its flat `covers:` list.
+    mark_unopened(&roots, &edit2).unwrap();
+    // Shell accepts: `settle_opened` clears `edit2` and every revision it covered (`arrival` too),
+    // leaving the unrelated older review untouched.
+    settle_opened(&roots, &edit2).unwrap();
+
+    // Second restart: this review offers nothing; only the unrelated older review keeps its mark.
+    release_owner(&roots);
+    let after = unopened_left(&roots).unwrap();
+    assert_eq!(after, [("session-a".into(), unrelated.clone())]);
+    assert!(!arrival.with_extension("unopened").exists());
+    assert!(!edit1.with_extension("unopened").exists());
+    assert!(!edit2.with_extension("unopened").exists());
+    assert!(unrelated.with_extension("unopened").is_file());
+
+    // Settling the unrelated review leaves nothing offered after another restart.
+    settle_opened(&roots, &unrelated).unwrap();
+    release_owner(&roots);
+    assert!(unopened_left(&roots).unwrap().is_empty());
+}
+
+#[test]
+fn edit_then_refusal_offers_only_the_newest_text_and_accept_marks_opened() {
+    let t = TempDir::new("compact-edit-refusal");
+    let roots: Roots = t.roots();
+
+    let arrival = save_unopened(&roots, "session-x", "initial").unwrap();
+    let edited = save_unopened_replacing(&roots, "session-x", "edited text", &arrival).unwrap();
+    // Refusal -> restart: only the newest revision is marked and offered.
+    release_owner(&roots);
+    let offered = unopened_left(&roots).unwrap();
+    assert_eq!(offered, [("session-x".into(), edited.clone())]);
+    assert_eq!(fs::read_to_string(&offered[0].1).unwrap(), "edited text");
+    assert!(arrival.is_file(), "earlier revision stays on disk as a kept file");
+
+    // Accept marks it opened; a restart afterwards offers nothing.
+    settle_opened(&roots, &edited).unwrap();
+    release_owner(&roots);
+    assert!(unopened_left(&roots).unwrap().is_empty());
+    assert!(edited.is_file());
+}
+
+#[test]
+fn marker_naming_another_session_or_unexpected_file_is_ignored_and_rejected() {
+    let t = TempDir::new("compact-covers-validate");
+    let roots: Roots = t.roots();
+
+    let mine = save_unopened(&roots, "session-a", "mine").unwrap();
+    let other = save_unopened(&roots, "session-b", "other").unwrap();
+    let dir = mine.parent().unwrap().to_path_buf();
+
+    // Unexpected files beside and outside the handover folder.
+    let unexpected = dir.join("not-a-handover.unopened");
+    fs::write(&unexpected, "keep").unwrap();
+    let outside = dir.parent().unwrap().join("outside.unopened");
+    fs::write(&outside, "keep").unwrap();
+
+    // Writer rejects a predecessor belonging to another session or not a kept handover.
+    assert_eq!(
+        save_unopened_replacing(&roots, "session-a", "edit", &other).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        save_unopened_replacing(&roots, "session-a", "edit", &dir.join("not-a-handover.md")).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        save_unopened_replacing(&roots, "session-a", "edit", &outside.with_extension("md")).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(other.with_extension("unopened").is_file());
+
+    // Tamper `mine.unopened` so it tries to cover another session and unexpected paths.
+    let other_name = other.file_name().unwrap().to_str().unwrap();
+    let owner_line = fs::read_to_string(mine.with_extension("unopened")).unwrap();
+    let tampered =
+        format!("{owner_line}\ncovers:{other_name}\ncovers:not-a-handover.md\ncovers:../outside.md\ncovers:sub/a.md\n");
+    fs::write(mine.with_extension("unopened"), tampered).unwrap();
+
+    // Settling `mine` removes only `mine.unopened` and ignores every invalid `covers:` entry.
+    settle_opened(&roots, &mine).unwrap();
+    assert!(!mine.with_extension("unopened").exists());
+    assert!(other.with_extension("unopened").is_file(), "other session's mark stays");
+    assert!(unexpected.is_file(), "unexpected file in handover folder stays");
+    assert!(outside.is_file(), "file outside handover folder stays");
+
+    // Unreadable (non-UTF-8) mark stops `settle_opened` with an error and keeps the mark.
+    let broken = save_unopened(&roots, "session-a", "broken").unwrap();
+    fs::write(broken.with_extension("unopened"), [0xff, 0xfe]).unwrap();
+    assert!(settle_opened(&roots, &broken).is_err());
+    assert!(broken.with_extension("unopened").is_file());
+    release_owner(&roots);
 }
