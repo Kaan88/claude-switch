@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Offer a handover after a long idle.** When a tab holding at least 80K tokens (configurable in Settings › Handovers) is used again after its prompt cache has expired (1 hour on subscription plans; 5 minutes when the transcript reports 5m caching), Switch shows a non-modal bar offering to hand over in place from the transcript alone instead of rewriting the whole context to the cache.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 
 ## 0.1.23 (2026-12-14)

@@ -33,6 +33,11 @@ pub const REGROW: u64 = 20_000;
 /// Loop guard: this many rollovers in one tab within [`CHAIN_SPAN`] and the next one asks first.
 pub const CHAIN_MAX: usize = 2;
 pub const CHAIN_SPAN: Duration = Duration::from_secs(30 * 60);
+/// Default prompt cache TTL for subscription accounts' main conversations (1 hour; non-subscription
+/// or 5m-cached sessions report `5m` or `ephemeral_5m_input_tokens` in the transcript).
+pub const CACHE_TTL_1H: Duration = Duration::from_secs(60 * 60);
+/// Short prompt cache TTL (5 minutes), used when the transcript reports 5m caching.
+pub const CACHE_TTL_5M: Duration = Duration::from_secs(5 * 60);
 
 /// Who chooses the moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -413,6 +418,100 @@ pub fn hook_reply(
     }
 }
 
+/// An offer to hand over a tab whose prompt cache has expired while its context is large.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleOffer {
+    pub session: String,
+    /// Epoch milliseconds of the last API request this offer belongs to: dismissing ("Continue
+    /// here") remembers this timestamp so the offer stays quiet for the same idle period and
+    /// re-arms only after a newer request goes idle again.
+    pub usage_ms: i64,
+    pub context: u64,
+    pub idle: Duration,
+}
+
+/// What the app knows about a tab when deciding whether to offer a handover after a long idle.
+#[derive(Clone, Copy, Debug)]
+pub struct IdleFacts<'a> {
+    /// "Offer a handover after a long idle" is on.
+    pub enabled: bool,
+    /// Minimum context tokens before offering (default 80K).
+    pub threshold: u64,
+    pub session: &'a str,
+    pub context: u64,
+    /// Epoch milliseconds of the last API request in the transcript.
+    pub usage_ms: i64,
+    /// Current wall-clock time in epoch milliseconds.
+    pub now_ms: i64,
+    /// Prompt cache TTL for this session (default [`CACHE_TTL_1H`]).
+    pub ttl: Duration,
+    /// The latest turn has ended with no tool pending (not currently working).
+    pub ended: bool,
+    /// The tab has queued or staged messages, a handover in flight, or a rollover note being asked.
+    pub busy: bool,
+    /// `(session, usage_ms)` dismissed by "Continue here" in this tab.
+    pub dismissed: Option<(&'a str, i64)>,
+}
+
+/// Whether a tab should offer a handover before the next message rewrites a cold, large context.
+/// Never offers while disabled, working, busy, below threshold, within the cache TTL, dismissed for
+/// this idle period, or held by the loop guard (`Chain`).
+pub fn idle_offer(f: &IdleFacts<'_>, chain: &Chain, now: Instant) -> Option<IdleOffer> {
+    if !f.enabled || !f.ended || f.busy || f.context < f.threshold {
+        return None;
+    }
+    if chain.recent(now) >= CHAIN_MAX || !chain.grown(f.session, f.context) {
+        return None;
+    }
+    if f.dismissed.is_some_and(|(s, ms)| s.eq_ignore_ascii_case(f.session) && ms == f.usage_ms) {
+        return None;
+    }
+    let elapsed_ms = f.now_ms.checked_sub(f.usage_ms)?;
+    if elapsed_ms < 0 {
+        return None;
+    }
+    let idle = Duration::from_millis(elapsed_ms as u64);
+    if idle < f.ttl {
+        return None;
+    }
+    Some(IdleOffer { session: f.session.to_owned(), usage_ms: f.usage_ms, context: f.context, idle })
+}
+
+/// Human-readable idle duration for the cold-cache handover offer ("12 min", "3 h", "2 d").
+pub fn idle_duration_label(idle: Duration) -> String {
+    let mins = idle.as_secs() / 60;
+    if mins < 60 {
+        format!("{} min", mins.max(1))
+    } else if mins < 48 * 60 {
+        format!("{} h", mins / 60)
+    } else {
+        format!("{} d", mins / (24 * 60))
+    }
+}
+
+/// Human-readable context size for the cold-cache handover offer ("240K", "1M", "1.2M").
+pub fn idle_tokens_label(tokens: u64) -> String {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(100_000) {
+        let tenths = tokens / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    } else {
+        format!("{}K", (tokens + 500) / 1000)
+    }
+}
+
+/// Non-modal notice text for [`IdleOffer`].
+pub fn idle_offer_text(offer: &IdleOffer) -> String {
+    format!(
+        "This tab has been idle for {} and holds {} tokens: the next message rewrites all of it to the cache. Hand over to a fresh session instead?",
+        idle_duration_label(offer.idle),
+        idle_tokens_label(offer.context),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,5 +764,79 @@ mod tests {
         assert!(text.trim_end().ends_with(CLOSING));
         assert!(is_ask(&ask(97, false)));
         assert!(!is_ask("Continue toward the goal: x"));
+    }
+
+    fn idle_facts<'a>(context: u64, idle_secs: i64, ttl: Duration) -> IdleFacts<'a> {
+        let now_ms = 1_800_000_000_000i64;
+        IdleFacts {
+            enabled: true,
+            threshold: 80_000,
+            session: S,
+            context,
+            usage_ms: now_ms - idle_secs * 1000,
+            now_ms,
+            ttl,
+            ended: true,
+            busy: false,
+            dismissed: None,
+        }
+    }
+
+    #[test]
+    fn idle_offer_respects_threshold_and_ttl() {
+        let chain = Chain::default();
+        let now = Instant::now();
+        // Below threshold: no offer even when idle for 3 hours.
+        assert_eq!(idle_offer(&idle_facts(79_999, 3 * 3600, CACHE_TTL_1H), &chain, now), None);
+        // At threshold, still inside 1h TTL: no offer.
+        assert_eq!(idle_offer(&idle_facts(80_000, 3599, CACHE_TTL_1H), &chain, now), None);
+        // At threshold and at/past 1h TTL: offers.
+        let offer = idle_offer(&idle_facts(240_000, 3 * 3600, CACHE_TTL_1H), &chain, now).unwrap();
+        assert_eq!(offer.session, S);
+        assert_eq!(offer.context, 240_000);
+        assert_eq!(offer.idle, Duration::from_secs(3 * 3600));
+        assert_eq!(
+            idle_offer_text(&offer),
+            "This tab has been idle for 3 h and holds 240K tokens: the next message rewrites all of it to the cache. Hand over to a fresh session instead?"
+        );
+        // 5-minute TTL: 4 min is warm, 6 min is cold.
+        assert_eq!(idle_offer(&idle_facts(100_000, 4 * 60, CACHE_TTL_5M), &chain, now), None);
+        let short = idle_offer(&idle_facts(100_000, 6 * 60, CACHE_TTL_5M), &chain, now).unwrap();
+        assert!(idle_offer_text(&short).contains("idle for 6 min"));
+        // Disabled setting: no offer.
+        let off = IdleFacts { enabled: false, ..idle_facts(240_000, 3 * 3600, CACHE_TTL_1H) };
+        assert_eq!(idle_offer(&off, &chain, now), None);
+    }
+
+    #[test]
+    fn idle_offer_suppresses_dismissed_working_busy_and_loop_guard() {
+        let now = Instant::now();
+        let base = idle_facts(150_000, 2 * 3600, CACHE_TTL_1H);
+        let empty = Chain::default();
+        // Working (turn not ended) or busy (queued/handover in progress): no offer.
+        assert_eq!(idle_offer(&IdleFacts { ended: false, ..base }, &empty, now), None);
+        assert_eq!(idle_offer(&IdleFacts { busy: true, ..base }, &empty, now), None);
+        // Dismissed for the same (session, usage_ms): quiet for this idle period.
+        let dismissed = IdleFacts { dismissed: Some((S, base.usage_ms)), ..base };
+        assert_eq!(idle_offer(&dismissed, &empty, now), None);
+        // A newer request that later goes idle again re-arms the offer.
+        let newer = IdleFacts { dismissed: Some((S, base.usage_ms - 60_000)), ..base };
+        assert!(idle_offer(&newer, &empty, now).is_some());
+        // Different session: not dismissed.
+        let other = IdleFacts { dismissed: Some((T, base.usage_ms)), ..base };
+        assert!(idle_offer(&other, &empty, now).is_some());
+        // Loop guard: two recent rollovers suppress the offer until CHAIN_SPAN passes.
+        let mut chain = Chain::default();
+        chain.rolled(S, now);
+        chain.rolled(T, now + Duration::from_secs(60));
+        assert_eq!(idle_offer(&base, &chain, now + Duration::from_secs(120)), None);
+        assert!(idle_offer(&base, &chain, now + CHAIN_SPAN + Duration::from_secs(120)).is_some());
+        // Loop guard: a newly rolled-over session that has not grown by REGROW is suppressed.
+        let mut fresh = Chain::default();
+        fresh.rolled(T, now);
+        fresh.observe(S, 140_000);
+        assert_eq!(idle_offer(&base, &fresh, now + Duration::from_secs(10)), None);
+        let grown = IdleFacts { context: 160_000, ..base };
+        assert!(idle_offer(&grown, &fresh, now + Duration::from_secs(10)).is_some());
     }
 }

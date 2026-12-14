@@ -47,6 +47,10 @@ pub struct ChatInfo {
     pub pending: Option<u64>,
     pub model: Option<String>,
     pub context: Option<u64>,
+    /// Epoch milliseconds of the newest assistant record that carried usage or model.
+    pub usage_ms: Option<i64>,
+    /// Prompt cache TTL observed in the transcript (`1h` or `5m`), when a record reported one.
+    pub cache_ttl: Option<std::time::Duration>,
     /// The conversation was compacted after the last usage: `context` is the size from before,
     /// and the real size comes with the next answer.
     pub compacted: bool,
@@ -154,6 +158,12 @@ impl ChatInfo {
         self.usage_at
     }
 
+    /// Current context size in tokens: post-compaction size if compacted since the last usage,
+    /// otherwise the last usage's context.
+    pub fn effective_context(&self) -> Option<u64> {
+        if self.compacted { self.compacted_size } else { self.context }
+    }
+
     /// The newest record ends a turn: `end_turn`, or an interrupt or API error notice that
     /// nothing came after. Compaction and an answer block without a stop reason do not.
     pub fn turn_closed(&self) -> bool {
@@ -194,10 +204,11 @@ impl ChatInfo {
         }
     }
 
-    pub(super) fn usage(&mut self, at: u64, message: &Value) {
+    pub(super) fn usage(&mut self, at: u64, record: &Value) {
         if self.usage_at.is_some_and(|old| old >= at) {
             return;
         }
+        let message = &record["message"];
         let values = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
             .into_iter()
             .filter_map(|key| message["usage"][key].as_u64());
@@ -209,6 +220,12 @@ impl ChatInfo {
                 self.model = Some(model.chars().take(100).collect());
             }
             self.context = context;
+            if let Some(ms) = record["timestamp"].as_str().and_then(clock_ms) {
+                self.usage_ms = Some(ms);
+            }
+            if let Some(ttl) = cache_ttl_of(record, message) {
+                self.cache_ttl = Some(ttl);
+            }
             self.compacted = self.compacted_at.is_some_and(|c| c > at);
             if !self.compacted {
                 self.compacted_size = None;
@@ -249,6 +266,24 @@ impl ChatInfo {
                 }
             }
         }
+    }
+}
+
+/// Prompt cache TTL reported by an assistant transcript record, if any: `promptCacheRequested`
+/// (`"1h"` or `"5m"`) or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`.
+fn cache_ttl_of(record: &Value, message: &Value) -> Option<std::time::Duration> {
+    match record["promptCacheRequested"].as_str() {
+        Some("1h") => return Some(crate::rollover::CACHE_TTL_1H),
+        Some("5m") => return Some(crate::rollover::CACHE_TTL_5M),
+        _ => {}
+    }
+    let creation = &message["usage"]["cache_creation"];
+    if creation["ephemeral_1h_input_tokens"].as_u64().is_some_and(|n| n > 0) {
+        Some(crate::rollover::CACHE_TTL_1H)
+    } else if creation["ephemeral_5m_input_tokens"].as_u64().is_some_and(|n| n > 0) {
+        Some(crate::rollover::CACHE_TTL_5M)
+    } else {
+        None
     }
 }
 
@@ -1049,5 +1084,66 @@ mod tests {
         let chat = Reader::open(&path, 8192).unwrap().chat();
         assert_eq!(chat.message_prompt, Some(0));
         assert_eq!(chat.prompt, Some(typed), "the command is still the latest prompt");
+    }
+
+    #[test]
+    fn usage_records_timestamp_cache_ttl_and_effective_context() {
+        use super::super::Reader;
+        let dir = crate::util::testing::TempDir::new("chat-usage-ttl");
+        let path = dir.0.join("chat.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-12-14T10:00:00.000Z",
+                "promptCacheRequested": "1h",
+                "message": {
+                    "model": "claude-opus-5-5",
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 100,
+                        "cache_read_input_tokens": 120_000,
+                        "cache_creation_input_tokens": 5_000,
+                        "cache_creation": { "ephemeral_1h_input_tokens": 5_000, "ephemeral_5m_input_tokens": 0 }
+                    },
+                    "content": [{"type": "text", "text": "Done."}]
+                }
+            })
+        )
+        .unwrap();
+        drop(file);
+        let chat = Reader::chat_tail(&path, 8192).unwrap();
+        assert_eq!(chat.effective_context(), Some(125_100));
+        assert_eq!(chat.usage_ms, super::clock_ms("2026-12-14T10:00:00.000Z"));
+        assert_eq!(chat.cache_ttl, Some(crate::rollover::CACHE_TTL_1H));
+
+        // 5m cache creation without promptCacheRequested is detected too.
+        let path5 = dir.0.join("chat5.jsonl");
+        let mut file5 = std::fs::File::create(&path5).unwrap();
+        writeln!(
+            file5,
+            "{}",
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-12-14T11:00:00.000Z",
+                "message": {
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 50,
+                        "cache_creation_input_tokens": 90_000,
+                        "cache_creation": { "ephemeral_5m_input_tokens": 90_000 }
+                    },
+                    "content": [{"type": "text", "text": "Ready."}]
+                }
+            })
+        )
+        .unwrap();
+        drop(file5);
+        let chat5 = Reader::chat_tail(&path5, 8192).unwrap();
+        assert_eq!(chat5.effective_context(), Some(90_050));
+        assert_eq!(chat5.cache_ttl, Some(crate::rollover::CACHE_TTL_5M));
     }
 }
