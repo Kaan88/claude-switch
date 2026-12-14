@@ -952,7 +952,9 @@ impl Compact {
     }
 
     /// The handover's file, kept as for "In OpenCode", before it goes to Codex or ChatGPT.
-    fn keep_for_elsewhere(&mut self, st: &mut AppState) -> Result<PathBuf, String> {
+    /// For ChatGPT (`unopened`), the exact submitted text is saved marked unopened so a shell
+    /// refusal leaves it offered at the next start.
+    fn keep_for_elsewhere(&mut self, st: &mut AppState, unopened: bool) -> Result<PathBuf, String> {
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
@@ -960,8 +962,15 @@ impl Compact {
         compact_open::validate_prompt(&self.preview.text)?;
         Ok(match &st.source {
             Source::Real(roots) => {
-                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
+                let saved = if unopened {
+                    compact_open::keep_unopened(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?
+                } else {
+                    compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?
+                };
                 self.saved = Some(saved.clone());
+                if unopened {
+                    self.arrived = Some(saved.clone());
+                }
                 saved
             }
             Source::Demo => PathBuf::from("demo-handover.md"),
@@ -969,18 +978,38 @@ impl Compact {
     }
 
     /// "In Codex CLI" / "In ChatGPT app": like In OpenCode, the original is never deleted here.
-    /// Returns `true` when already opened synchronously (ChatGPT or demo Codex); `false` when a
-    /// real Codex opening was queued off the window thread (the review stays unmarked until the
-    /// tab attaches and returns with the error on failure).
+    /// Returns `true` when already opened synchronously (demo ChatGPT or demo Codex); `false`
+    /// when a real opening was queued off the window thread (the review stays marked unopened
+    /// until the shell accepts the ChatGPT link or the Codex tab attaches).
     fn open_elsewhere(&mut self, st: &mut AppState, now: Instant, chatgpt: bool) -> Result<bool, String> {
-        let saved = self.keep_for_elsewhere(st)?;
+        let saved = self.keep_for_elsewhere(st, chatgpt)?;
         if chatgpt {
-            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved)?;
+            let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
+                Source::Real(roots) => {
+                    let (roots, kept) = (roots.clone(), saved.clone());
+                    Some(Box::new(move || {
+                        compact::settle_opened(&roots, &kept).map_err(|e| {
+                            std::io::Error::other(format!(
+                                "ChatGPT was opened, but the handover could not be tidied up ({e}). Do not open it again; the saved handover is {}",
+                                kept.display()
+                            ))
+                        })
+                    }))
+                }
+                Source::Demo => None,
+            };
+            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved, on_ok)?;
+            let deferred = !st.source.is_demo();
+            if deferred {
+                // The worker's `on_ok` owns settling `saved` on acceptance; refusal leaves it
+                // marked unopened on disk, so `compact_closed` must not discard it.
+                self.arrived = None;
+            }
             st.toast(crate::codex_open::chatgpt_toast(whole).into(), now);
             if self.delete_original {
                 st.toast(ELSEWHERE_KEEPS.into(), now);
             }
-            return Ok(true);
+            return Ok(!deferred);
         }
         if let Source::Real(roots) = &st.source {
             // Keep this copy marked unopened until Codex actually starts and attaches; a crash or

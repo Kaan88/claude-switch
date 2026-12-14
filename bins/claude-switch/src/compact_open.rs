@@ -69,17 +69,41 @@ pub fn uses_file(text: &str) -> bool {
     text.encode_utf16().count() > 15_000
 }
 
+/// Whether `path` is one of the session's kept handovers and holds exactly `text` (reads at most
+/// one byte more than `text`).
+fn holds(roots: &Roots, id: &str, path: &Path, text: &str) -> bool {
+    if !compact::list(roots, id).is_ok_and(|files| files.iter().any(|f| f == path)) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut bytes = Vec::new();
+    file.take(text.len() as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes == text.as_bytes()
+}
+
 pub fn keep(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = previous
-        && compact::list(roots, id).is_ok_and(|files| files.iter().any(|f| f == path))
-        && let Ok(file) = std::fs::File::open(path)
-    {
-        let mut bytes = Vec::new();
-        if file.take(text.len() as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes == text.as_bytes() {
-            return Ok(path.to_owned());
-        }
+    if let Some(path) = previous.filter(|path| holds(roots, id, path, text)) {
+        return Ok(path.to_owned());
     }
     compact::save(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))
+}
+
+/// [`keep`] for a handover about to be opened by a call that can fail later (the shell's): the
+/// exact text is saved marked as not yet opened, so a failure leaves it offered at the next
+/// start. When replacing an earlier revision of the same review, the new mark covers every
+/// earlier revision of that review and retires their marks under one lock. The caller settles it
+/// on success.
+pub fn keep_unopened(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Result<PathBuf, String> {
+    match previous.filter(|path| holds(roots, id, path, text)) {
+        Some(path) => {
+            compact::mark_unopened(roots, path).map_err(|e| format!("Could not keep the handover: {e}"))?;
+            Ok(path.to_owned())
+        }
+        None => match previous {
+            Some(older) => compact::save_unopened_replacing(roots, id, text, older),
+            None => compact::save_unopened(roots, id, text),
+        }
+        .map_err(|e| format!("Could not keep the handover: {e}")),
+    }
 }
 
 /// A new handover process's own arguments: its session ID and its first message; when that
@@ -357,7 +381,7 @@ impl AppState {
 /// Operations belonging to this launch, never replayed as a new prompt after a restart.
 pub(crate) struct LaunchFollow {
     pub(crate) tab: u64,
-    parent: String,
+    pub(crate) parent: String,
     file: PathBuf,
     goal: claude_switch_core::goal::Handover,
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
@@ -661,6 +685,28 @@ mod tests {
 
     mod fixture {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/opencode/tests/support/mod.rs"));
+    }
+
+    #[test]
+    fn an_edited_handover_is_saved_unopened_and_a_refused_open_leaves_it_offered() {
+        let scratch = crate::testing::Scratch::new("cs-handover-edited-refused");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let arrival = compact::save_unopened(&roots, "session", "arrived").unwrap();
+        // Same text keeps the arrival copy; an edit is saved as its own unopened revision.
+        assert_eq!(keep_unopened(&roots, "session", "arrived", Some(&arrival)).unwrap(), arrival);
+        let edited = keep_unopened(&roots, "session", "edited", Some(&arrival)).unwrap();
+        assert_ne!(edited, arrival);
+        // Shell refused: after a restart only the edited copy is offered; arrival stays on disk.
+        compact::release_owner(&roots);
+        let offered: Vec<_> = compact::unopened_left(&roots).unwrap().into_iter().map(|(_, f)| f).collect();
+        assert_eq!(offered, std::slice::from_ref(&edited), "only the newest revision is recovered");
+        assert!(arrival.is_file());
+        // Simulate a crash leaving `arrival.unopened` behind, then an unchanged retry and accept.
+        std::fs::write(arrival.with_extension("unopened"), "").unwrap();
+        assert_eq!(keep_unopened(&roots, "session", "edited", Some(&edited)).unwrap(), edited);
+        compact::settle_opened(&roots, &edited).unwrap();
+        compact::release_owner(&roots);
+        assert!(compact::unopened_left(&roots).unwrap().is_empty());
     }
 
     #[test]

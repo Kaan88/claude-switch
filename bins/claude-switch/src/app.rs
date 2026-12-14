@@ -130,6 +130,8 @@ impl AppState {
             Target::Worker(_) | Target::WorkerCancel | Target::WorkerCopy => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
             Target::DismissTabs => self.dismiss_tab_restore(),
+            Target::IdleHandoverAccept => self.accept_idle_offer(now),
+            Target::IdleHandoverDismiss => self.dismiss_idle_offer(now),
             Target::SessionToggle => self.toggle_session_view(),
             Target::ChatMode(enabled) => self.set_chat_layout(enabled),
             Target::Chat(control) => self.chat_control(cx, control),

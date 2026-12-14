@@ -106,6 +106,23 @@ pub struct TabAuto {
     /// its tab behind showed, saved: the next try continues with it while the session's transcript
     /// is still as it saw it, instead of paying for another.
     pub(crate) kept: Option<Kept>,
+    /// `(session, usage_ms)` dismissed by "Continue here" (or accepted by "Hand over") for the
+    /// cold-cache idle handover offer in this tab.
+    pub(crate) idle_dismissed: Option<(String, i64)>,
+    /// Last tail sample read off the UI thread for the idle handover offer (used when the tab is
+    /// in terminal mode with its Session view hidden so `pane.model.chat` is not polled).
+    pub(crate) idle_sample: Option<IdleSample>,
+}
+
+/// Tail metadata read off the UI thread for the cold-cache idle handover offer.
+#[derive(Clone, Debug)]
+pub(crate) struct IdleSample {
+    pub session: String,
+    pub stamp: Stamp,
+    pub context: u64,
+    pub usage_ms: i64,
+    pub cache_ttl: Option<Duration>,
+    pub ended: bool,
 }
 
 /// A saved automatic summary kept for the next try in its tab (`TabAuto::kept`).
@@ -177,9 +194,11 @@ const NOTE_WAIT: Duration = Duration::from_secs(10 * 60);
 /// would wait for that too), before the rollover goes on without a note.
 pub(crate) const ASK_WAIT: Duration = Duration::from_secs(2 * 60);
 
+type PollOutput = (Vec<(PathBuf, Sample, Limits)>, Option<(u64, IdleSample)>);
+
 #[derive(Default)]
 pub struct Watcher {
-    job: Option<Job<Vec<(PathBuf, Sample, Limits)>>>,
+    job: Option<Job<PollOutput>>,
     next: Option<Instant>,
     making: Option<Making>,
     /// Each account's `settings.json` as `auto_handover_reached` last read it (the UI thread asks
@@ -1847,7 +1866,9 @@ impl AppState {
         let watched = self.tabs.list.iter().any(watching);
         let settling: Vec<_> =
             self.tabs.list.iter().filter(|t| t.auto.settling()).map(|t| t.auto.background_cursor.clone()).collect();
-        if !watched && settling.is_empty() || self.source.is_demo() {
+        let has_settling = !settling.is_empty();
+        let idle_target = self.idle_sample_target();
+        if !watched && !has_settling && idle_target.is_none() || self.source.is_demo() {
             return;
         }
         if self.compact.auto.job.is_none() && self.compact.auto.next.is_none_or(|at| at <= now) {
@@ -1887,7 +1908,7 @@ impl AppState {
                     let until = Instant::now() + BACKGROUND_SCAN;
                     settle_background(cursor, &|| cancel.cancelled() || Instant::now() >= until);
                 }
-                watch
+                let samples = watch
                     .into_iter()
                     .take_while(|_| !cancel.cancelled())
                     .filter_map(|(tab, session, file, old, cli_dir, background, attachment_epoch, floor, agent)| {
@@ -1950,11 +1971,28 @@ impl AppState {
                         }
                         (stamp(&file) == Some(sampled)).then_some((file, sample, limits))
                     })
-                    .collect()
+                    .collect();
+                let idle = idle_target.filter(|_| !cancel.cancelled()).and_then(|(tab, session, file, old)| {
+                    let sampled = stamp(&file)?;
+                    if Some(sampled) == old {
+                        return None;
+                    }
+                    let chat = Reader::chat_tail(&file, TAIL).ok()?;
+                    let context = chat.effective_context()?;
+                    let usage_ms = chat.usage_ms?;
+                    let ended = chat.pending.is_none() && chat.turn_closed();
+                    (stamp(&file) == Some(sampled)).then_some((
+                        tab,
+                        IdleSample { session, stamp: sampled, context, usage_ms, cache_ttl: chat.cache_ttl, ended },
+                    ))
+                });
+                (samples, idle)
             })
             .ok();
         }
-        if let Some(at) = self.compact.auto.next {
+        if (watched || has_settling)
+            && let Some(at) = self.compact.auto.next
+        {
             cx.wake_at(at.max(now + Duration::from_millis(50)));
         }
     }
@@ -2123,8 +2161,16 @@ impl AppState {
         if !self.compact.auto.job.as_ref().is_some_and(|job| !job.running()) {
             return false;
         }
-        let samples = self.compact.auto.job.take().and_then(|job| job.take()).unwrap_or_default();
-        self.apply_auto_samples(now, samples)
+        let (samples, idle) = self.compact.auto.job.take().and_then(|job| job.take()).unwrap_or_default();
+        let mut changed = self.apply_auto_samples(now, samples);
+        if let Some((tab_id, sample)) = idle
+            && let Some(tab) = self.tabs.get_mut(tab_id)
+            && tab.resume_id.as_deref() == Some(sample.session.as_str())
+        {
+            tab.auto.idle_sample = Some(sample);
+            changed = true;
+        }
+        changed
     }
 
     fn apply_auto_samples(&mut self, now: Instant, samples: Vec<(PathBuf, Sample, Limits)>) -> bool {
@@ -2372,7 +2418,7 @@ impl AppState {
         if automatic {
             t.auto.chain.rolled(session, Instant::now());
             let Some(sampled) = t.auto.stamp else { return self.auto_retry(tab, session) };
-            self.start_auto_handover(tab, source, account, percent, sampled, in_place);
+            self.start_auto_handover(tab, source, account, Some(percent), sampled, in_place);
         } else {
             // Asked about with the dialog: no note is asked for or kept for it (F62).
             t.auto.note = None;
@@ -2403,7 +2449,7 @@ impl AppState {
         tab: u64,
         session: Session,
         account: String,
-        percent: u8,
+        percent: Option<u8>,
         sampled: Stamp,
         in_place: bool,
     ) {
@@ -2411,6 +2457,8 @@ impl AppState {
         let roots: Roots = roots.clone();
         let Some(t) = self.tabs.get_mut(tab) else { return };
         // A late report can invalidate this summary. A retry still has the note that triggered it.
+        // For an idle offer (`percent.is_none()`), we never ask the cold session for a note: only a
+        // note that already exists is used; otherwise the handover is built from the transcript alone.
         let (note, elapsed) = match &t.auto.note {
             Some(Note::Ready { session: of, note, elapsed }) if of.eq_ignore_ascii_case(&session.id) => {
                 (note.clone(), *elapsed)
@@ -2421,7 +2469,12 @@ impl AppState {
             t.auto.note = None;
         }
         let decided = t.auto.decided.take().filter(|d| d.session.eq_ignore_ascii_case(&session.id));
-        let how = if note.is_some() { "automatic, with the agent's handover note" } else { "automatic" };
+        let how = match (percent.is_some(), note.is_some()) {
+            (true, true) => "automatic, with the agent's handover note",
+            (true, false) => "automatic",
+            (false, true) => "idle offer, with the agent's handover note",
+            (false, false) => "idle offer",
+        };
         let set = self.config.compact.auto_point;
         match &decided {
             Some(decided) => log_decided(&roots, how, decided, set),
@@ -2431,7 +2484,7 @@ impl AppState {
             }
         }
         let mut card = Card::new(&session.id, HandoverPhase::Summary, Instant::now());
-        card.percent = Some(percent);
+        card.percent = percent;
         if note.is_some() {
             card.done.push((HandoverPhase::Note, elapsed));
         }
@@ -2496,10 +2549,12 @@ impl AppState {
         });
         match job {
             Ok(job) => {
-                let toast = if note.is_some() {
-                    format!("Context at {percent}%: automatic handover with the agent's note, making it…")
-                } else {
-                    format!("Context at {percent}%: making a handover for a new chat…")
+                let toast = match (percent, note.is_some()) {
+                    (Some(percent), true) => {
+                        format!("Context at {percent}%: automatic handover with the agent's note, making it…")
+                    }
+                    (Some(percent), false) => format!("Context at {percent}%: making a handover for a new chat…"),
+                    (None, _) => "Making a handover from the transcript for a fresh session…".into(),
                 };
                 self.compact.auto.making = Some(Making {
                     card,
@@ -2996,14 +3051,198 @@ impl AppState {
         let request =
             crate::compact_open::prepare_in_window(self, session, (from.to_owned(), &name), account, text, &saved)?
                 .with_agent(agent.as_deref())?;
-        let id = request.id.clone();
+        let _ = sampled;
         self.open_handover_tab_at(request, percent)?;
-        // As the dialog's default: the original goes to the Recycle Bin once the new session's
-        // transcript is there and linked, if it holds nothing past what the summary covered.
-        if let Some(job) = self.compact.launched.get_mut(&id) {
-            job.delete = Some((from.to_owned(), sampled));
-        }
+        // Automatic handovers keep the original at handover time so the successor can read its
+        // transcript; periodic cleanup recycles it once the successor ends or hands over again
+        // (owner, 2026-12-14).
         Ok(false)
+    }
+
+    /// Shown live tab whose transcript should be sampled off the UI thread for the idle handover
+    /// offer (e.g. a terminal tab whose Session view is hidden so `pane.model.chat` is not polled).
+    fn idle_sample_target(&self) -> Option<(u64, String, PathBuf, Option<Stamp>)> {
+        if !self.config.compact.idle_offer || !self.terminal_shown() {
+            return None;
+        }
+        let tab = self.tabs.shown()?;
+        if !runs(tab) || tab.signing_in || tab.in_place.is_some() {
+            return None;
+        }
+        let session = tab.resume_id.clone()?;
+        let pane = tab.pane.as_ref()?;
+        let file = pane.verified_transcript()?.to_owned();
+        // When Chat or Session view is actively polling, `pane.chat_info()` already stays current.
+        if pane.chat.enabled && pane.chat_info().usage_ms.is_some() {
+            return None;
+        }
+        let old = tab.auto.idle_sample.as_ref().filter(|s| s.session == session).map(|s| s.stamp);
+        Some((tab.id, session, file, old))
+    }
+
+    /// Whether `tab` should offer a handover after a long idle at `(now, now_ms)`.
+    pub(crate) fn tab_idle_offer(
+        &self,
+        tab: &crate::tabs::Tab,
+        now: Instant,
+        now_ms: i64,
+    ) -> Option<rollover::IdleOffer> {
+        if !self.config.compact.idle_offer || self.source.is_demo() {
+            return None;
+        }
+        if !runs(tab) || tab.signing_in {
+            return None;
+        }
+        let session = tab.resume_id.as_deref()?;
+        let pane = tab.pane.as_ref()?;
+        let chat_info = pane.chat_info();
+        let from_chat = chat_info.effective_context().zip(chat_info.usage_ms).map(|(context, usage_ms)| {
+            (context, usage_ms, chat_info.cache_ttl, chat_info.pending.is_none() && chat_info.turn_closed())
+        });
+        let from_sample = tab
+            .auto
+            .idle_sample
+            .as_ref()
+            .filter(|s| s.session.eq_ignore_ascii_case(session))
+            .map(|s| (s.context, s.usage_ms, s.cache_ttl, s.ended));
+        let (context, usage_ms, cache_ttl, ended) = match (from_chat, from_sample) {
+            (Some(a), Some(b)) => {
+                if a.1 >= b.1 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let busy = tab.in_place.is_some()
+            || self.auto_handover_making(tab.id)
+            || self.handover_continuing(session).is_some()
+            || self.compact.jobs.of(session).is_some()
+            || tab.auto.note.as_ref().is_some_and(|n| !matches!(n, Note::Ready { .. }))
+            || pane.chat.idle_busy()
+            || tab.stream.as_ref().is_some_and(|st| !st.session.at_rest() || st.session.hold().is_some());
+        let dismissed = tab.auto.idle_dismissed.as_ref().map(|(s, ms)| (s.as_str(), *ms));
+        let facts = rollover::IdleFacts {
+            enabled: self.config.compact.idle_offer,
+            threshold: self.config.compact.idle_tokens,
+            session,
+            context,
+            usage_ms,
+            now_ms,
+            ttl: cache_ttl.unwrap_or(rollover::CACHE_TTL_1H),
+            ended,
+            busy,
+            dismissed,
+        };
+        rollover::idle_offer(&facts, &tab.auto.chain, now)
+    }
+
+    /// The idle handover offer for the currently shown tab, if any.
+    pub(crate) fn shown_idle_offer(&self, now: Instant) -> Option<(u64, rollover::IdleOffer)> {
+        if !self.terminal_shown() {
+            return None;
+        }
+        let tab = self.tabs.shown()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())?;
+        self.tab_idle_offer(tab, now, now_ms).map(|offer| (tab.id, offer))
+    }
+
+    /// "Continue here" on the idle handover offer: dismiss it for this idle period.
+    pub(crate) fn dismiss_idle_offer(&mut self, now: Instant) {
+        let Some((tab_id, offer)) = self.shown_idle_offer(now) else { return };
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.auto.idle_dismissed = Some((offer.session, offer.usage_ms));
+        }
+    }
+
+    /// "Hand over" on the idle handover offer: starts Switch's in-place handover using the
+    /// transcript alone (or an already-recorded note), never sending a request to the cold session.
+    pub(crate) fn accept_idle_offer(&mut self, now: Instant) {
+        let Some((tab_id, offer)) = self.shown_idle_offer(now) else { return };
+        if self.compact.auto.making.is_some()
+            || self.handover_continuing(&offer.session).is_some()
+            || self.compact.jobs.of(&offer.session).is_some()
+        {
+            self.toast("A handover is already in progress.".into(), now);
+            return;
+        }
+        let Some(tab) = self.tabs.get(tab_id) else { return };
+        let in_place = rollover_in_place(self.config.compact.new_tab, tab, &offer.session);
+        if in_place && let Some(why) = self.in_place_blocker(tab_id, &offer.session) {
+            self.toast(format!("Cannot start handover yet: {why}."), now);
+            return;
+        }
+        let Some(account) = tab.account.clone() else { return };
+        let Some(source) = self.by_id.get(&offer.session).and_then(|&i| self.sessions.get(i)).cloned() else {
+            self.toast("Could not find this session's transcript for handover.".into(), now);
+            return;
+        };
+        let Some(sampled) = stamp(&source.file) else {
+            self.toast("Could not read this session's transcript for handover.".into(), now);
+            return;
+        };
+        if let Some(t) = self.tabs.get_mut(tab_id) {
+            t.auto.idle_dismissed = Some((offer.session.clone(), offer.usage_ms));
+            t.auto.done = Some(offer.session.clone());
+            t.auto.background = None;
+            t.auto.blocked = None;
+            t.auto.chain.rolled(&offer.session, now);
+        }
+        if let Source::Real(roots) = &self.source
+            && let Some(dir) = crate::rollover_hook::state_dir(roots)
+        {
+            crate::rollover_hook::forget(&dir, &offer.session);
+        }
+        self.start_auto_handover(tab_id, source, account, None, sampled, in_place);
+    }
+
+    /// Draws the non-modal cold-cache handover offer bar at the top of the shown tab, if due.
+    pub(crate) fn draw_idle_handover_bar(
+        &mut self,
+        p: &mut mdshared_ui::gfx::Painter,
+        top: f32,
+        w: f32,
+        now: Instant,
+    ) -> f32 {
+        use mdshared_ui::gfx::Rect;
+        use mdshared_ui::infobar::{ActionKind, Hit, InfoBar, Look, Severity, draw_infobar_with};
+        const IDLE_ACCEPT: u32 = 1;
+        const IDLE_DISMISS: u32 = 2;
+        let Some((_, offer)) = self.shown_idle_offer(now) else { return top };
+        let bar = InfoBar::new(Severity::Info, "", rollover::idle_offer_text(&offer))
+            .closable(false)
+            .inline_actions(true)
+            .action_with(IDLE_ACCEPT, "Hand over", ActionKind::Accent)
+            .action_with(IDLE_DISMISS, "Continue here", ActionKind::Subtle);
+        let bw = (w - 16.0).max(0.0);
+        let r = Rect::new(8.0, top + 8.0, bw, bar.height(p, bw));
+        let pal = *self.pal();
+        if !self.chat_active() {
+            let s = self.terminal_scheme();
+            p.fill(Rect::new(0.0, top, w, r.bottom() + 8.0 - top), s.background);
+        }
+        let hover = match self.hover {
+            Some(crate::state::Target::IdleHandoverAccept) => Some(Hit::Action(IDLE_ACCEPT)),
+            Some(crate::state::Target::IdleHandoverDismiss) => Some(Hit::Action(IDLE_DISMISS)),
+            _ => None,
+        };
+        draw_infobar_with(p, &pal, r, &bar, Look { hover, ..Look::default() });
+        let parts = bar.parts(p, r);
+        for (id, rr) in parts.actions {
+            let target = if id == IDLE_ACCEPT {
+                crate::state::Target::IdleHandoverAccept
+            } else {
+                crate::state::Target::IdleHandoverDismiss
+            };
+            self.hits.push((rr, target));
+        }
+        r.bottom() + 8.0
     }
 }
 
@@ -3958,6 +4197,7 @@ ROLLOVER: READY",
         let prefs = compact::Preferences {
             auto: AutoHandover::Automatic,
             auto_point: HardPoint::Percent(40),
+            trigger: rollover::Mode::Fixed,
             ..Default::default()
         };
         let opus_sample = |context| Sample { model: Some("claude-opus-5-5".into()), ..sample(context, true) };
@@ -4116,8 +4356,12 @@ ROLLOVER: READY",
     #[test]
     fn due_only_after_the_turn_ended_past_the_threshold_and_while_on() {
         let none = Limits::default();
-        let mut prefs =
-            compact::Preferences { auto: AutoHandover::Ask, auto_point: HardPoint::Percent(50), ..Default::default() };
+        let mut prefs = compact::Preferences {
+            auto: AutoHandover::Ask,
+            auto_point: HardPoint::Percent(50),
+            trigger: rollover::Mode::Fixed,
+            ..Default::default()
+        };
         assert_eq!(due(&sample(99_999, true), &prefs, &none), None);
         assert_eq!(due(&sample(100_000, false), &prefs, &none), None, "never during a turn");
         assert_eq!(due(&sample(100_000, true), &prefs, &none), Some(50));

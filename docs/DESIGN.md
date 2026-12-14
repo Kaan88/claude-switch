@@ -1627,7 +1627,7 @@ an unreadable screen prevents safe take-back, Switch stops without clearing that
 The transcript check of an automatic summary (`covers`) is not involved
 for a handover saved by the skill: it has no basis to compare.
 
-A mark names the window that wrote it: its text is the name of a lock file in the handover folder
+A mark names the window that wrote it: its first line is the name of a lock file in the handover folder
 (`window-<process id>-<time>.lock`) that the window holds for as long as it runs. A handover whose
 window still runs is that window's to offer, in its strip or in the tab that is delivering it, so
 a window that starts meanwhile and becomes the first one does not offer it too
@@ -1635,6 +1635,18 @@ a window that starts meanwhile and becomes the first one does not offer it too
 process ends any other way; the handovers it left are then offered at the next start, and the
 locks of ended windows are removed there. A mark without a name (an older build's) is offered as
 before.
+
+When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread), the exact
+submitted text is saved marked unopened before the shell call is queued (`compact_open::keep_unopened`),
+and only an `on_ok` callback on the shell worker settles the mark (`compact::settle_opened`); a shell
+refusal leaves the newest text offered on the next start. When an edit replaces an earlier revision of
+the same review (`compact::save_unopened_replacing`), the new revision's mark carries the flat list of
+all earlier kept filenames of the same session that this review has replaced (`covers:<filename.md>`
+lines after the owner line), written atomically before the earlier marks are retired under the same
+retention lock. Because the list is flat rather than a chain, retrying an unchanged recovered handover
+(`compact::mark_unopened` preserves `covers:`) or editing again never loses an earlier revision, and
+settling the newest revision retires any leftover marks of that review without touching an unrelated
+older review of the same session or any entry naming another session or an unexpected file.
 
 Closing the window while a handover is being written or a written one has not been opened asks
 first (with the terminal tabs' line when tabs run) and says what happens: one being written is
@@ -1910,7 +1922,7 @@ stays.
 User-facing texts call a handover that continues the same work in a fresh session a
 **Automatic handover** (the feature was once called rollover; the UI says "handover"); the code
 keeps its handover names. **Settings → Handovers → Automatic handover moment** is **At the threshold**
-(`compact.auto.trigger: "fixed"`, the default) or **Chosen by the agent** (`"agent"`). The fixed
+(`compact.auto.trigger: "fixed"`) or **Chosen by the agent** (`"agent"`, the default since 2026-12-14; a config without the key, or with an unknown one, gets it). The fixed
 mode is the rule above, unchanged. The decision for each sample is one pure function,
 `rollover::decide` in the core; the fixed mode is its threshold rule and nothing else.
 
@@ -2050,6 +2062,36 @@ does not yet know whether work is open (still scanning), a hook answer without t
 and the hook's ask is kept; an unreadable journal counts as open work. A composer ask waiting
 for jobs keeps its first time, so its card's clock runs on and the ask's time limit ends it. The
 back-off of rebuilds for job reports starts again once no job is left to report.
+
+### Handover offer after a long idle
+
+When a tab with a large context is used again after its prompt cache's TTL has expired, its first
+request rewrites the whole context to the cache. **Settings → Handovers → Offer a handover after a
+long idle** (`compact.idleOffer.enabled`, on by default) and **Idle handover from**
+(`compact.idleOffer.tokens`, default 80K tokens, 40K–500K) offer a handover at that moment instead.
+
+The decision is a pure function in the core (`rollover::idle_offer`). `ChatInfo` records the newest
+assistant usage record's timestamp (`usage_ms`) and the prompt cache TTL reported by the transcript
+(`promptCacheRequested` `"1h"` / `"5m"`, or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`),
+defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription accounts' main conversations when
+a record reports neither. Post-compaction context (`effective_context`) is used when compacted.
+For terminal tabs whose Session view is hidden (`pane.model.chat` not polled), `auto_handover_tick`
+reads the shown tab's verified transcript tail off the UI thread when its file stamp changes.
+
+When the shown live tab is at rest (ended turn, nothing queued or staged, no handover in flight,
+not held by `rollover::Chain`), its context is at or above the threshold, and the elapsed time
+since `usage_ms` is at least the TTL, Switch shows a non-modal InfoBar at the top of the tab
+(in both Chat and terminal views): e.g. "This tab has been idle for 3 h and holds 240K tokens: the
+next message rewrites all of it to the cache. Hand over to a fresh session instead?" with **Hand
+over** and **Continue here**. In Chat, pressing Send for an ordinary message (not a slash command
+or shell command) while the offer is active holds the draft in the box so the user can choose
+before paying the rewrite.
+
+- **Hand over** starts Switch's existing in-place handover (or a new tab if **Where it continues**
+  is A new tab) with the summary built from the transcript alone (or an already-recorded note).
+  It never asks the cold session for a note: that request would itself pay the full cache rewrite.
+- **Continue here** dismisses the offer for that `(session, usage_ms)` idle period; a newer request
+  that later goes idle past the TTL re-arms it.
 
 ### Continuing in place
 
@@ -4209,8 +4251,30 @@ message taken and the tab following the new session; there it also refuses unles
 session other than the original. Every case uses the same checks, Recycle Bin path and mark
 cleanup as Delete session…; when a check fails then, the original is kept with a notice naming
 the reason (a handover opened in a new tab from the session's own tab therefore keeps it until that
-tab is closed and it is deleted by hand). `/switch-compact`, `compact --open` and automatic handover
-have no such option.
+tab is closed and it is deleted by hand). Automatic handover keeps the original at handover time so
+the new session can read the old transcript for details.
+
+**Removing a handed-over session once its successor is done.** With **Settings → Handovers → Remove
+a handed-over session once its successor is done** (`compact.cleanupHandedOver`, on by default),
+Switch's periodic scan and running poll run a background cleanup off the window thread
+(`claude_switch_core::handed_over`, `bins/claude-switch/src/handed_over_cleanup.rs`). For each
+session marked `handedOverTo`, once its successor has a started transcript (no pending launch pin,
+and at least one dated conversation turn) and either:
+
+- the successor is no longer running or open in any tab (including a sleeping tab), or
+- the successor has itself handed over to a started session (allowing older sessions in a handover
+  chain `A → B → C` to go while the newest predecessor stays for the active tip),
+
+the old session is moved to the Recycle Bin (or platform trash on Linux/macOS) through
+`delete::delete_unattended`, with the same checks as Delete session: unchanged original (no
+conversation turn timestamped after the successor's first turn, ignoring bookkeeping records, and
+unchanged under the delete lock), not pinned, not running or open in a tab, not ambiguous across
+accounts, and inside a configured account's `projects/` root. Its marks are cleaned through
+`Marks::forget_recycled` (preserving bare `parentSessionId` links for lineage) and its kept summary
+is removed from `meaning.json`. A failed or permanent check keeps the file, logs the reason, and
+skips that session until its state changes so it never retries in a tight loop. When one or more
+sessions are removed in a pass, Switch shows one short notice (e.g. "Removed 2 handed-over
+sessions; they are in the Recycle Bin").
 
 **A pinned original.** A pinned session can be handed over and, with the box ticked, deleted: the
 dialog's box is the choice, and the delete keeps the same checks and confirmation path as any other
@@ -4261,14 +4325,32 @@ move is not saved yet and to delete the original by hand afterwards, not "Unpin 
 
 ## Housekeeping
 
-**Housekeeping…** (main menu, command palette, and Settings › Sessions) is one page that lists
-what is left behind, with sizes (`claude_switch_core::housekeeping`,
-`bins/claude-switch/src/housekeeping.rs`). It is a read-only inventory. It never writes, moves or
-deletes files. Scans run off the window thread while the page says "Looking…". Each scan carries a
-generation number so reopening the page drops stale results. **Look again** starts a fresh scan.
-`--demo` lists made-up rows.
+**Housekeeping…** (main menu, command palette, and Settings › Sessions) is a read-only page that
+groups what sessions leave behind, with sizes (`claude_switch_core::housekeeping`,
+`bins/claude-switch/src/housekeeping.rs`). It never writes, moves or deletes files. Scans run off
+the window thread while the page says "Looking…". Each scan carries a generation number so
+reopening the page drops stale results. **Look again** starts a fresh scan. `--demo` lists made-up
+rows.
 
-What it lists, in sections:
+`claude_switch_core::housekeeping::report` turns a scan and orphaned marks into a grouped report:
+
+- **Top summary**: total size across all groups and the two largest non-zero groups with their
+  counts and sizes (for example, `Build folders: 41 GB in 12 folders`).
+- **Collapsible groups ordered by total size, largest first**: Build folders, Git worktrees,
+  Folders that once were worktrees, Handover notes, and Orphaned session marks. Each header shows
+  its disclosure chevron, count, total size, and group-level detail (such as drive free space or
+  marks completeness). Empty groups and small groups (under 10 MB) start collapsed unless every
+  non-empty group is small, in which case the largest non-empty group starts expanded. Clicking a
+  header expands or collapses it, and expanded groups are remembered while the page stays open
+  (including across **Look again**).
+- **Items sorted by size, largest first** (with safer-to-remove items first on size ties). Each
+  row gives one plain line saying what the item is and, only where the scan knows, whether it
+  looks safe to remove by hand (for example, a merged and pushed worktree after checking
+  `git status`, a missing worktree whose registration can be pruned, or an empty former worktree
+  holding only `.git`). Where the scan does not know, it does not guess. Rows keep non-destructive
+  actions: **Open folder** (on Windows, for existing folders) and **Copy command** or **Copy path**.
+
+What it lists, in groups:
 
 - **Git worktrees** of the session folders' repositories (found through `grouping::project`,
   including repositories whose sessions are all in linked worktrees). The page runs `git version`
@@ -4290,7 +4372,7 @@ What it lists, in sections:
   at the session folders (and above them), beside the repository's linked worktrees, and in Claude
   Code's own `<repo>/.claude/worktrees`; beside the worktrees only those that belonged to that
   repository. **Every former worktree is list-only**. Git can no longer verify the work it
-  contains. The row offers a command to open the folder for manual inspection.
+  contains. The row offers **Open folder** (on Windows) and **Copy path** for manual inspection.
 - **Handover notes** are list-only. Each saved note (`handover/<id>-<stamp>.md`) has a size,
   a copyable path and an unopened-marker status. A marker is shown even when it is a dangling
   link. An absent marker leaves delivery unconfirmed, since some save paths store a note before
@@ -4302,7 +4384,7 @@ What it lists, in sections:
   a handover's new session. If an account or saved import source cannot be read, the page
   reports the incomplete scan. Normal session refreshes prune marks after at least 90 days of
   observed absence (see "Recent sessions and local marks").
-- **Build output**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
+- **Build folders**: cargo's output folders, known by the `CACHEDIR.TAG` cargo writes into a target
   folder (never following symlinks or junctions). Found in the **Build folders** named in Settings ›
   Sessions (`buildFolders` in `config.json`; for example `D:\cargo-build; E:\cargo-target`): each
   named folder, each folder directly in it, and each one's `target`. For each session folder,
@@ -4324,6 +4406,29 @@ What it lists, in sections:
   to copy. To clean manually, run `cargo clean` from the relevant workspace after reviewing the
   folder and its contents. One clipboard worker processes copy requests in click order across
   dialog instances and sends each result to the generation that requested it.
+
+Why every group stays list-only (no in-app removal), as shown in the page's hints:
+
+- **Build folders**: a valid `CACHEDIR.TAG` can remain in a repurposed directory or sit beside
+  tracked files with uncommitted edits (which inventory skips checking to avoid writing
+  `sharedindex.*`, fetching partial-clone objects or running LFS filters); a target can hold a
+  symlink or junction; a busy check before traversal leaves time for a tab or build to start;
+  platform Recycle Bin and Trash calls take paths rather than handles (leaving rename and
+  replacement races on Linux, macOS and Windows); and Windows' Recycle Bin helper falls back to
+  permanent deletion past 200 UTF-16 units.
+- **Git worktrees**: uncommitted work and untracked files are intentionally not checked, and
+  pruning a missing worktree's registration mutates `.git/worktrees/` directly rather than moving
+  files to the Recycle Bin.
+- **Folders that once were worktrees**: Git can no longer verify their contents, and even for a
+  folder holding only `.git`, path-based Recycle Bin and Trash calls cannot pin directory identity
+  and prevent concurrent file creation or replacement between verification and removal.
+- **Handover notes**: `compact --open` saves an unmarked note before delivery (so an unmarked note
+  may never have been opened), Import sessions can create notes from copied folders outside all
+  account roots, and path-based Recycle Bin/Trash calls leave a replacement race.
+- **Orphaned session marks**: marks are entries in `marks.json` rather than files for the Recycle
+  Bin; switching import folders forgets earlier import sources; flushing and merging across windows
+  can drop restored marks or stall pins on unreachable import shares; and Switch already prunes
+  orphaned marks after 90 days of observed absence.
 
 ## Clean up duplicates
 

@@ -1,4 +1,23 @@
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+use claude_switch_core::Roots;
+use claude_switch_core::housekeeping::{powershell_path, shell_path};
+
 use super::*;
+use crate::testing::Scratch;
+use crate::view::chat::readme_shots::{self, Size};
+
+fn all_lines(found: &Found, marks: &[OrphanMark], total: usize) -> Vec<Line> {
+    let mut d = Housekeeping::new();
+    d.generation = 1;
+    d.apply(Update { generation: 1, found: found.clone(), marks: marks.to_vec(), marks_total: total });
+    // Expand every group when inspecting all items in a report.
+    d.expanded = d.report.as_ref().unwrap().groups.iter().map(|g| g.kind).collect();
+    d.rebuild_lines();
+    d.lines
+}
 
 #[test]
 fn marks_with_an_unreadable_hidden_transcript_are_reported_as_uncertain() {
@@ -7,17 +26,18 @@ fn marks_with_an_unreadable_hidden_transcript_are_reported_as_uncertain() {
         uncertain_transcripts: HashSet::from(["hidden".into()]),
         ..Found::default()
     };
-    let lines = list_lines(&found, &[("hidden".into(), Some("Hidden session".into())), ("gone".into(), None)], 2);
+    let lines = all_lines(
+        &found,
+        &[
+            OrphanMark { id: "hidden".into(), name: Some("Hidden session".into()) },
+            OrphanMark { id: "gone".into(), name: None },
+        ],
+        2,
+    );
     let text = texts(&lines).join("\n");
     assert!(text.contains("1 of 2 entries have missing transcripts") && text.contains("1 uncertain"), "{text}");
-    assert!(text.contains("hidden · Uncertain: could not verify the hidden transcript"));
+    assert!(text.contains("hidden  ·  Uncertain: could not verify the hidden transcript"), "{text}");
 }
-use crate::testing::Scratch;
-use crate::view::chat::readme_shots::{self, Size};
-use claude_switch_core::Roots;
-use std::path::Path;
-use std::process::Command;
-use std::time::Instant;
 
 #[test]
 fn powershell_paths_escape_straight_and_typographic_apostrophes() {
@@ -32,7 +52,7 @@ fn inventory_shows_unknown_merge_status_and_unchecked_build_folders() {
     found.worktrees[0].merged = None;
     found.builds_using_includes.insert(PathBuf::from("workspace-with-include"));
     found.unchecked_default_builds.insert(PathBuf::from("linked-source"), "path goes through a link".into());
-    let all = texts(&list_lines(&found, &[], 0)).join("\n");
+    let all = texts(&all_lines(&found, &[], 0)).join("\n");
     assert!(all.contains("Merge status unknown"), "{all}");
     assert!(
         all.contains("workspace-with-include | Configured build folder not checked (config uses include)"),
@@ -45,12 +65,12 @@ fn inventory_shows_unknown_merge_status_and_unchecked_build_folders() {
 fn a_missing_folder_is_shown_as_unchecked_when_no_builds_were_found() {
     let mut found = Found::default();
     found.unchecked_default_builds.insert(PathBuf::from("removed-src"), "folder no longer exists".into());
-    let lines = list_lines(&found, &[], 0);
+    let lines = all_lines(&found, &[], 0);
     assert!(
         texts(&lines).join("\n").contains("removed-src | Default build folder not checked (folder no longer exists)")
     );
     assert!(!lines.iter().any(|line| {
-        matches!(line, Line::Head { title, detail } if title == "Build output" && detail.contains("None found"))
+        matches!(line, Line::Head { title, detail, .. } if *title == "Build folders" && detail.contains("None found"))
     }));
 }
 
@@ -119,30 +139,83 @@ fn line_of(d: &Housekeeping, text: &str) -> usize {
         .unwrap_or_else(|| panic!("no item {text}"))
 }
 
+fn head_of(d: &Housekeeping, kind: GroupKind) -> usize {
+    d.lines
+        .iter()
+        .position(|l| matches!(l, Line::Head { kind: k, .. } if *k == kind))
+        .unwrap_or_else(|| panic!("no head {kind:?}"))
+}
+
 fn texts(lines: &[Line]) -> Vec<String> {
     lines
         .iter()
         .map(|l| match l {
-            Line::Head { title, detail } => format!("{title} | {detail}"),
-            Line::Item(i) => format!("{} | {} | {:?}", i.title, i.detail, i.kept),
+            Line::Head { title, detail, .. } => format!("{title} | {detail}"),
+            Line::Item(i) => format!("{} | {} | {:?}", i.title, i.summary, i.action),
             Line::Note { text, .. } => text.clone(),
         })
         .collect()
 }
 
 #[test]
-fn demo_lists_the_inventory_and_identifies_orphaned_marks() {
+fn demo_groups_largest_first_collapses_small_groups_and_remembers_toggles() {
     let mut st = readme_shots::window(true);
     let mut d = open(&mut st);
     assert!(!d.looking);
+
+    // Groups are ordered by total size descending.
+    let head_kinds: Vec<GroupKind> = d
+        .lines
+        .iter()
+        .filter_map(|l| match l {
+            Line::Head { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        head_kinds,
+        vec![
+            GroupKind::BuildFolders,
+            GroupKind::Worktrees,
+            GroupKind::FormerWorktrees,
+            GroupKind::HandoverNotes,
+            GroupKind::SessionMarks,
+        ]
+    );
+
+    // Large groups expanded, small/zero-byte groups collapsed by default.
+    assert!(d.expanded.contains(&GroupKind::BuildFolders));
+    assert!(d.expanded.contains(&GroupKind::Worktrees));
+    assert!(d.expanded.contains(&GroupKind::FormerWorktrees));
+    assert!(!d.expanded.contains(&GroupKind::HandoverNotes));
+    assert!(!d.expanded.contains(&GroupKind::SessionMarks));
+
+    // Top summary shows total and biggest groups.
+    let summary = &d.report.as_ref().unwrap().summary;
+    assert!(
+        summary.contains("total") && summary.contains("Build folders:") && summary.contains("Git worktrees:"),
+        "{summary}"
+    );
+
+    // Expand Handover notes and Session marks by clicking their headers; collapse Build folders.
+    let notes_head = head_of(&d, GroupKind::HandoverNotes);
+    assert!(d.click(&mut st, TOGGLE_GROUP + notes_head as u32));
+    let marks_head = head_of(&d, GroupKind::SessionMarks);
+    assert!(d.click(&mut st, TOGGLE_GROUP + marks_head as u32));
+    let builds_head = head_of(&d, GroupKind::BuildFolders);
+    assert!(d.click(&mut st, TOGGLE_GROUP + builds_head as u32));
+    assert!(!d.expanded.contains(&GroupKind::BuildFolders));
+    assert!(d.expanded.contains(&GroupKind::HandoverNotes));
+    assert!(d.expanded.contains(&GroupKind::SessionMarks));
+
     let all = texts(&d.lines).join("\n");
     for want in [
+        "Build folders",
         "Git worktrees",
         "Uncommitted work not checked",
         "Folders that once were worktrees",
         "Handover notes",
         "Orphaned session marks",
-        "Build output",
         "1 of 1",
         "90 days",
         "Tile cache review",
@@ -151,24 +224,37 @@ fn demo_lists_the_inventory_and_identifies_orphaned_marks() {
     ] {
         assert!(all.contains(want), "{want} in\n{all}");
     }
+
     let worktree = d.item(line_of(&d, "branch cache")).unwrap();
     assert_eq!(
-        worktree.kept.as_deref(),
-        Some(format!("git -C {} status", shell_path(&demo().worktrees[0].path)).as_str())
+        worktree.action,
+        ItemAction::CopyCommand(format!("git -C {} status", shell_path(&demo().worktrees[0].path)))
     );
-    assert_eq!(d.item(line_of(&d, "Tile cache review")).unwrap().what, What::Info);
+    assert_eq!(d.item(line_of(&d, "Tile cache review")).unwrap().action, ItemAction::Info);
+
+    // "Open folder" in demo mode reports a demo notice without starting Explorer.
+    let wt_row = line_of(&d, "branch cache");
+    assert!(d.click(&mut st, OPEN_ROW + wt_row as u32));
+    assert_eq!(d.open_notice, Some(Ok("Demo: Explorer was not started")));
+
+    // "Look again" remembers expanded groups while the page is open.
     let generation = d.generation;
     assert!(d.click(&mut st, AGAIN));
     assert_ne!(generation, d.generation);
+    assert!(!d.expanded.contains(&GroupKind::BuildFolders));
+    assert!(d.expanded.contains(&GroupKind::HandoverNotes));
+    assert!(d.expanded.contains(&GroupKind::SessionMarks));
     assert!(!d.key(&mut st, &KeyName::Enter), "Enter closes the inventory");
 }
 
 /// Draws the read-only inventory offscreen.
 #[test]
-fn the_page_offers_copy_but_no_action_on_orphaned_marks() {
+fn the_page_offers_copy_and_open_folder_but_no_action_on_orphaned_marks() {
     for dark in [true, false] {
         let mut st = readme_shots::window(dark);
         let mut d = open(&mut st);
+        d.toggle_group(GroupKind::HandoverNotes);
+        d.toggle_group(GroupKind::SessionMarks);
         let note = line_of(&d, "20000000-note.md");
         let mark = line_of(&d, "Tile cache review");
         d.scroll = note.saturating_sub(1);
@@ -176,7 +262,11 @@ fn the_page_offers_copy_but_no_action_on_orphaned_marks() {
         let size = Size { w: 1100.0, h: 760.0, scale: 1.5 };
         readme_shots::settled_at(&mut st, Instant::now(), size);
         assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(COPY_ROW + note as u32)));
+        if cfg!(windows) {
+            assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(OPEN_ROW + note as u32)));
+        }
         assert!(!st.hits.iter().any(|(_, t)| *t == Target::Dialog(COPY_ROW + mark as u32)));
+        assert!(!st.hits.iter().any(|(_, t)| *t == Target::Dialog(OPEN_ROW + mark as u32)));
         assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(AGAIN)));
         assert!(st.hits.iter().any(|(_, t)| *t == Target::Dialog(CANCEL)));
     }
@@ -261,6 +351,7 @@ fn scanning_lists_saved_marks_without_writing_or_adopting_pending_edits() {
     let saved = std::fs::read(&marks_file).unwrap();
     let modified = std::fs::metadata(&marks_file).unwrap().modified().unwrap();
     let mut d = open(&mut st);
+    d.toggle_group(GroupKind::SessionMarks);
     let all = texts(&d.lines).join("\n");
     assert!(all.contains("1 of 2 entries"), "{all}");
     assert!(all.contains("Deleted long ago") && all.contains(gone), "{all}");
@@ -304,4 +395,22 @@ fn reopening_drops_stale_scan_generation() {
     d.apply(fresh);
     assert!(!d.looking);
     assert!(!d.lines.is_empty());
+}
+
+#[test]
+fn demo_shows_list_only_reasons_for_every_group() {
+    let mut st = readme_shots::window(true);
+    let mut d = open(&mut st);
+    d.expanded = d.report.as_ref().unwrap().groups.iter().map(|g| g.kind).collect();
+    d.rebuild_lines();
+    let all = texts(&d.lines).join("\n");
+    for reason in [
+        "List-only (Cargo tag cannot prove no user files or links)",
+        "List-only: uncommitted work is not checked",
+        "List-only: Git cannot verify contents",
+        "List-only: delivery and imported sources cannot be proved",
+        "List-only  ·  1 of 1 entries have missing transcripts",
+    ] {
+        assert!(all.contains(reason), "missing {reason:?} in:\n{all}");
+    }
 }

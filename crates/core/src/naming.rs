@@ -446,20 +446,41 @@ if (!$request.Contains('synthetic request') -or !$request.Contains('Existing top
             &script,
             r#"
 [void][Console]::In.ReadToEnd()
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'started.txt'), (Get-Location).Path)
+$tmp = Join-Path $PSScriptRoot 'started.tmp'
+[IO.File]::WriteAllText($tmp, (Get-Location).Path)
+[IO.File]::Move($tmp, (Join-Path $PSScriptRoot 'started.txt'))
 Start-Sleep -Seconds 30
 "#,
         );
-        let started = Instant::now();
-        let error = run(
-            &config.accounts[0],
-            &sample,
-            None,
-            || signal.is_file() || started.elapsed() >= Duration::from_secs(10),
-            Program { path: &powershell, env: &[] },
-            &args,
-        )
-        .unwrap_err();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run(
+                    &config.accounts[0],
+                    &sample,
+                    None,
+                    || cancel.load(Ordering::Acquire),
+                    Program { path: &powershell, env: &[] },
+                    &args,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !signal.is_file() {
+                if handle.is_finished() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    cancel.store(true, Ordering::Release);
+                    let _ = handle.join();
+                    panic!("timed out waiting 30s for PowerShell startup file {}", signal.display());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            cancel.store(true, Ordering::Release);
+            handle.join().unwrap()
+        });
+        assert!(signal.is_file(), "PowerShell exited before writing startup file {}: {result:?}", signal.display());
+        let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         let work = PathBuf::from(std::fs::read_to_string(&signal).unwrap());
         assert!(is_private_folder(&work));
