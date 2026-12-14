@@ -179,6 +179,10 @@ pub enum Pending {
         tab: u64,
         item: claude_switch_core::transcript::ItemId,
     },
+    /// Move selected hidden duplicate transcripts to the Recycle Bin.
+    RemoveHidden {
+        records: Vec<claude_switch_core::duplicates::hidden::Record>,
+    },
 }
 
 impl Pending {
@@ -830,6 +834,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, then @ Pending::OpenJson { .. }) => st.run_folder_pending(now, then),
             (OK, then @ Pending::Copy { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::Delete { id }) => st.delete_confirmed(now, &id),
+            (OK, Pending::RemoveHidden { records }) => st.start_remove_hidden(now, records),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),
             (OK, Pending::CancelWorker(id)) => st.cancel_worker(&id),
