@@ -9,7 +9,7 @@ $paths = @{
     TEMP = 'temp'; TMP = 'temp'; CLAUDE_CONFIG_DIR = 'claude-config'
 }
 $saved = @{}
-$fixed = @{ CARGO_BUILD_JOBS = '2' }
+$fixed = @{}
 if (-not $env:CARGO_HOME) { $fixed.CARGO_HOME = Join-Path $env:USERPROFILE '.cargo' }
 if (-not $env:RUSTUP_HOME) { $fixed.RUSTUP_HOME = Join-Path $env:USERPROFILE '.rustup' }
 foreach ($key in $paths.Keys) {
