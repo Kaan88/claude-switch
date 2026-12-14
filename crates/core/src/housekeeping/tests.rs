@@ -279,6 +279,10 @@ fn saved_handover_notes_are_listed_with_their_marker_status() {
 #[test]
 fn hidden_duplicate_records_distinguish_present_unreadable_and_untracked_transcripts() {
     let t = TempDir::new("hk-hidden");
+    // macOS keeps temporary folders behind the `/var` link, and the hidden records are only read
+    // through a route without links, so the fixture lives at the real path there.
+    #[cfg(target_os = "macos")]
+    let t = TempDir(std::fs::canonicalize(&t.0).unwrap());
     let roots = t.roots();
     let config = config_with(&roots, &[]);
     let project = config.accounts[0].cli_dir.join("projects/-repo");
