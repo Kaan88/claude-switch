@@ -283,6 +283,16 @@ session records (only files with a `cliSessionId` count); `sessions/` also holds
 files (only numeric `<pid>.json` is read); entrypoints seen are `cli`, `sdk-cli`, `sdk-ts` and
 `claude-desktop`.
 
+**Duplicate CLI logins and remembered login addresses (`accounts/logins.rs`).** When two or more
+accounts have the same live `oauthAccount.accountUuid` (and saved credentials), Switch warns in
+three places without reading `.claude.json` on the window thread: each affected entry in the top
+bar's account list names the other account(s) and the login email, a closable warning bar under
+the title bar names them and offers Sign in and Accounts, and the Accounts dialog shows the warning
+above each affected account's **Sign in to CLI** button (highlighted as primary). Whenever a
+background scan or launch-profile refresh reads a live `oauthAccount`, Switch remembers only its
+non-secret `accountUuid` → `{ email, displayName, account }` mapping in `account-logins.json` inside
+its own data folder (never tokens or credentials).
+
 ## Usage
 
 **Show usage** (Settings → Usage, on by default) controls both the figures and the credential read.
@@ -4091,8 +4101,16 @@ to another account" when it is resumed as another. So the plain Open (double-cli
 details pane's primary button, the palette) and **Open a copy** (`launch::fork`, `--fork-session`)
 take the account named by the transcript's last `session-owner` record when it is one of Switch's
 accounts, matched by each account's `.claude.json` `oauthAccount.accountUuid` (so only an account
-logged in to the CLI matches). The app is still the folder default's. With no owner record, or an
-owner that is none of Switch's, both Open and Open a copy take the folder default. Shift+double-click's
+logged in to the CLI matches). The app is still the folder default's. With no owner record, both
+Open and Open a copy take the folder default. When a session has an owner record that matches no
+current account in Switch, plain Open asks instead of falling straight into Claude Code's bare
+"another account" prompt: it looks up the owner's email from `account-logins.json` (populated on
+background scans from live `oauthAccount` blocks and, when an unknown owner is seen, from each
+account's `<cli_dir>/backups/.claude.json.backup.*` and Switch's `settings-backups/*-claude.json`,
+never on the window thread), says `"Started as <email>, which no account in Switch is signed in to."`,
+and offers signing the remembered (or fallback) account back in, opening as the fallback account
+(so Claude Code offers its copy), or **Open as…**. **Open a copy** still falls back to the folder
+default. Shift+double-click's
 JSON mode, **Open as…**, **Open in CLI** and **Open in Desktop** keep their previous behaviour
 (Claude Code then asks when accounts differ, and `account_copy.rs` adopts the copy). Only an
 automatic switch to the session's owner keeps the folder's default account (storing only the app

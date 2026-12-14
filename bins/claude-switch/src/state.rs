@@ -159,6 +159,7 @@ pub enum Target {
     InfoClose,
     /// The close of the shell failures' own bar.
     ShellClose,
+    DuplicateLoginClose,
     /// Copy all the shell failures (the bar shows only a few).
     ShellCopy,
     /// A button of a background handover in the Sessions strip or the details pane, by its id.
@@ -255,6 +256,11 @@ pub struct AppState {
     pub by_id: HashMap<String, usize>,
     pub running: Vec<Running>,
     pub statuses: HashMap<String, AccountStatus>,
+    /// Remembered non-secret `accountUuid` → email/account mapping loaded on background scans.
+    pub known_logins: claude_switch_core::accounts::KnownLogins,
+    /// Signature of the duplicate-login warning bar the user closed, so it stays closed until
+    /// the set of duplicate accounts changes.
+    pub duplicate_login_dismissed: Option<String>,
     /// Verified `.claude.json` stamp per account from the last background scan, so live identity
     /// checks only re-read `.claude.json` when its stamp changed.
     pub(crate) launch_profiles: crate::launch_profiles::Profiles,
@@ -476,6 +482,8 @@ impl AppState {
             by_id: HashMap::new(),
             running: Vec::new(),
             statuses: HashMap::new(),
+            known_logins: Default::default(),
+            duplicate_login_dismissed: None,
             launch_profiles: Default::default(),
             usage,
             usage_warnings,
@@ -625,18 +633,48 @@ impl AppState {
         claude_switch_core::account(&self.config, slug).map_or(self.pal().muted, |a| a.color)
     }
 
+    /// Groups of two or more accounts currently signed in to the same CLI `accountUuid`.
+    pub fn duplicate_logins(&self) -> Vec<claude_switch_core::accounts::DuplicateLogin> {
+        claude_switch_core::accounts::duplicate_logins_from_statuses(&self.config.accounts, &self.statuses)
+    }
+
+    /// Stable key of the current duplicate-login set, so closing the warning bar hides it
+    /// until the set of affected accounts or login UUIDs changes.
+    pub fn duplicate_login_signature(dups: &[claude_switch_core::accounts::DuplicateLogin]) -> String {
+        dups.iter()
+            .map(|g| {
+                let slugs: Vec<&str> = g.accounts.iter().map(|a| a.slug.as_str()).collect();
+                format!("{}:{}", g.uuid, slugs.join(","))
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// Account slug the main window's duplicate-login bar offers to sign in again: the
+    /// currently selected account if it is in a duplicate group, else the first duplicate.
+    pub fn duplicate_login_sign_in_slug(&self) -> Option<String> {
+        let dups = self.duplicate_logins();
+        if dups.iter().any(|g| g.accounts.iter().any(|a| a.slug == self.config.current)) {
+            return Some(self.config.current.clone());
+        }
+        dups.first().and_then(|g| g.accounts.first()).map(|a| a.slug.clone())
+    }
+
     /// The dropdown's options again, from the accounts and their login states.
     pub fn rebuild_accounts(&mut self) {
+        let duplicates = self.duplicate_logins();
         let options: Vec<(String, String)> = self
             .config
             .accounts
             .iter()
             .map(|a| {
+                let dup = duplicates.iter().find(|g| g.accounts.iter().any(|x| x.slug == a.slug));
                 let signed = self.statuses.get(&a.slug).map(|s| s.cli_logged_in);
-                let label = match signed {
-                    Some(true) => format!("{} \u{2013} signed in", a.name),
-                    Some(false) => format!("{} \u{2013} not signed in", a.name),
-                    None => a.name.clone(),
+                let label = match (dup, signed) {
+                    (Some(g), _) => format!("{} \u{2013} {}", a.name, g.dropdown_note(&a.slug)),
+                    (None, Some(true)) => format!("{} \u{2013} signed in", a.name),
+                    (None, Some(false)) => format!("{} \u{2013} not signed in", a.name),
+                    (None, None) => a.name.clone(),
                 };
                 (a.slug.clone(), label)
             })
@@ -759,6 +797,7 @@ impl AppState {
         self.ambiguous_ids = scan.ambiguous_ids;
         self.index_running();
         self.statuses = scan.statuses.into_iter().collect();
+        self.known_logins = scan.known_logins;
         self.install_launch_profiles(scan.launch_profiles);
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
         self.follow_started_owners();

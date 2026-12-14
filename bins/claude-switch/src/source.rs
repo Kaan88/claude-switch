@@ -31,6 +31,7 @@ pub struct Scan {
     pub running: Vec<Running>,
     pub statuses: Vec<(String, AccountStatus)>,
     pub launch_profiles: Vec<(PathBuf, accounts::LaunchProfile)>,
+    pub known_logins: accounts::KnownLogins,
     pub projects: HashMap<String, Project>,
     pub transcript_stamps: HashMap<String, Stamp>,
     pub transcript_tails: HashMap<String, TailCheck>,
@@ -123,11 +124,28 @@ impl Source {
                     .collect();
                 let mut statuses = Vec::with_capacity(c.accounts.len());
                 let mut launch_profiles = Vec::new();
+                let mut known_logins = accounts::KnownLogins::load(roots);
+                let mut logins_changed = false;
                 for a in &c.accounts {
                     if let Some(profile) = accounts::read_launch_profile(roots, a) {
+                        logins_changed |= known_logins.remember_status(&a.slug, &profile.status);
                         statuses.push((a.slug.clone(), profile.status.clone()));
                         launch_profiles.push((accounts::claude_json(roots, a), profile));
                     }
+                }
+                let live_uuids: HashSet<&str> = statuses
+                    .iter()
+                    .filter(|(_, s)| s.cli_logged_in)
+                    .filter_map(|(_, s)| s.account_uuid.as_deref())
+                    .collect();
+                let wanted_uuids: HashSet<&str> = sessions
+                    .iter()
+                    .filter_map(|s| s.owner_uuid.as_deref())
+                    .filter(|u| !live_uuids.contains(u))
+                    .collect();
+                logins_changed |= known_logins.learn_from_backups(roots, &c.accounts, &wanted_uuids);
+                if logins_changed {
+                    let _ = known_logins.save(roots);
                 }
                 Scan {
                     partial: cache.partial(),
@@ -139,6 +157,7 @@ impl Source {
                     running: running::scan(roots, c),
                     statuses,
                     launch_profiles,
+                    known_logins,
                     hidden_duplicates,
                     ..Scan::default()
                 }

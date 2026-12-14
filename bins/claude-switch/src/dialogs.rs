@@ -40,6 +40,10 @@ pub(crate) const STOP_AND_SWITCH: u32 = 3;
 pub(crate) const HOME_FOLDER: u32 = 7;
 /// "Keep separate" when an account is added ([`Pending::AddAccount`]).
 pub(crate) const KEEP_SEPARATE: u32 = 8;
+/// "Open as <account>" when a session's owner matches no current account ([`Pending::UnknownOwner`]).
+pub(crate) const OPEN_AS_FALLBACK: u32 = 10;
+/// "Open as…" when a session's owner matches no current account ([`Pending::UnknownOwner`]).
+pub(crate) const OPEN_AS_OTHER: u32 = 11;
 pub const FIELD: u32 = 4;
 pub const ADD: u32 = 5;
 /// An account's buttons: `ACCOUNT + index * 10 + one of the `ACT_` numbers.
@@ -78,6 +82,19 @@ pub enum Pending {
     OpenFallback {
         id: String,
         account: String,
+        app: App,
+        folder: Option<Option<std::path::PathBuf>>,
+        owner: String,
+        login: claude_switch_core::accounts::LiveUuid,
+    },
+    /// A session's `session-owner.accountUuid` matches no current account in Switch:
+    /// offer signing the remembered/fallback account in (`OK`), opening as `fallback`
+    /// (`OPEN_AS_FALLBACK`), or choosing another account (`OPEN_AS_OTHER`).
+    UnknownOwner {
+        id: String,
+        fallback: String,
+        fallback_label: String,
+        sign_in_slug: String,
         app: App,
         folder: Option<Option<std::path::PathBuf>>,
         owner: String,
@@ -198,6 +215,7 @@ impl Pending {
                 | Pending::Copy { delete: false, .. }
                 | Pending::RestoreTab
                 | Pending::SignIn { .. }
+                | Pending::UnknownOwner { .. }
                 | Pending::SwitchTerminal { .. }
                 | Pending::FolderGone(_)
         )
@@ -508,7 +526,13 @@ pub fn draw_with(
     match &mut dialog {
         Dialog::Confirm { title, text, ok, then } => {
             let stop = matches!(then, Pending::SwitchTerminal { turn: Some(_), .. });
-            let width: f32 = if stop { 520.0 } else { 460.0 };
+            let width: f32 = if matches!(then, Pending::UnknownOwner { .. }) {
+                580.0
+            } else if stop {
+                520.0
+            } else {
+                460.0
+            };
             let tw = width.min(w) - 2.0 * DIALOG_PAD;
             let th = p.paragraph_height_wrapped(Face::Ui, 13.0, tw, text, Wrap::Words);
             let body = th.min((h - 110.0 - DIALOG_FOOTER).max(32.0));
@@ -606,7 +630,7 @@ pub fn draw_with(
 
 /// The footer of a confirmation, the first button rightmost. The share questions have no
 /// default: none of their buttons is primary.
-pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &Pending) -> Vec<(&'a str, bool, u32)> {
+pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &'a Pending) -> Vec<(&'a str, bool, u32)> {
     let primary = then.ok_is_primary();
     let mut buttons = vec![(ok, primary, OK)];
     if matches!(then, Pending::SwitchTerminal { turn: Some(_), .. }) {
@@ -617,6 +641,10 @@ pub(crate) fn confirm_buttons<'a>(ok: &'a str, then: &Pending) -> Vec<(&'a str, 
     }
     if matches!(then, Pending::AddAccount { .. }) {
         buttons.push(("Keep separate", false, KEEP_SEPARATE));
+    }
+    if let Pending::UnknownOwner { fallback_label, .. } = then {
+        buttons.push((fallback_label.as_str(), false, OPEN_AS_FALLBACK));
+        buttons.push(("Open as\u{2026}", false, OPEN_AS_OTHER));
     }
     let asks = matches!(then, Pending::AddAccount { .. } | Pending::ShareAgain { .. });
     buttons.push(("Cancel", !primary && !asks, CANCEL));
@@ -630,6 +658,7 @@ type StView<'a> = (
 );
 
 const BLOCK: f32 = 96.0;
+const DUPLICATE_BLOCK: f32 = 24.0;
 const SHARE_BLOCK: f32 = 58.0;
 /// The row about Claude Code's settings, under each account when there are several.
 const SETTINGS_BLOCK: f32 = 40.0;
@@ -653,11 +682,19 @@ fn draw_accounts(
     shares: &[(String, Vec<ShareState>)],
 ) {
     let pal = d.pal;
+    let duplicates = claude_switch_core::accounts::duplicate_logins_from_statuses(&config.accounts, statuses);
+    let dup_of = |slug: &str| duplicates.iter().find(|g| g.accounts.iter().any(|x| x.slug == slug));
     let settings_row = if config.accounts.len() > 1 { SETTINGS_BLOCK } else { 0.0 };
-    let content: f32 =
-        config.accounts.iter().map(|a| if a.primary { BLOCK } else { BLOCK + SHARE_BLOCK } + settings_row).sum::<f32>()
-            + usage.iter().map(AccountUsage::height).sum::<f32>()
-            + 8.0;
+    let content: f32 = config
+        .accounts
+        .iter()
+        .map(|a| {
+            let dup = if dup_of(&a.slug).is_some() { DUPLICATE_BLOCK } else { 0.0 };
+            (if a.primary { BLOCK } else { BLOCK + SHARE_BLOCK }) + dup + settings_row
+        })
+        .sum::<f32>()
+        + usage.iter().map(AccountUsage::height).sum::<f32>()
+        + 8.0;
     let now = claude_switch_core::usage::now_ms();
     let card = dialog_card(640.0, 60.0 + content + DIALOG_FOOTER, w, h);
     let footer = d.card(p, card);
@@ -697,24 +734,32 @@ fn draw_accounts(
             None => "",
         };
         p.text(Face::Ui, 12.0, x + 18.0, y + 33.0, &format!("{line}    {desk}"), pal.muted, tw - 18.0);
+        let dup = dup_of(&a.slug);
+        let dup_h = if let Some(group) = dup {
+            p.text(Face::Ui, 12.0, x + 18.0, y + 52.0, &group.summary(), pal.warn, tw - 18.0);
+            DUPLICATE_BLOCK
+        } else {
+            0.0
+        };
         let mut bx = x + 18.0;
-        let by = y + 50.0;
+        let by = y + 50.0 + dup_h;
         let mut buttons =
             vec![("Sign in to CLI", ACT_LOGIN), ("Open Desktop as this account", ACT_DESKTOP), ("Rename", ACT_RENAME)];
         if !a.primary {
             buttons.push(("Remove", ACT_REMOVE));
         }
         for (label, act) in buttons {
+            let primary = act == ACT_LOGIN && dup.is_some();
             let bw = (p.measure(Face::Ui, 13.0, label) + 24.0).round();
             let r = Rect::new(bx, by, bw, 28.0);
             if r.y >= body.y && r.bottom() <= body.bottom() {
-                d.button(p, r, label, false, base + act);
+                d.button(p, r, label, primary, base + act);
             } else {
-                draw_dialog_button(p, &pal, r, label, false, false, false);
+                draw_dialog_button(p, &pal, r, label, primary, false, false);
             }
             bx += bw + 8.0;
         }
-        y += BLOCK;
+        y += BLOCK + dup_h;
         if let Some(u) = usage.get(k) {
             let (area, button) = account_usage_layout(body, y - 6.0, u.height());
             u.draw(p, &pal, area, button, now);
@@ -829,6 +874,16 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, then @ Pending::Open { .. }) => st.run_folder_pending(now, then),
             (OK, Pending::OpenFallback { id, account, app, folder, owner, login }) => {
                 st.open_fallback(now, &id, &account, app, folder, (owner, login))
+            }
+            (OK, Pending::UnknownOwner { sign_in_slug, .. }) => {
+                sign_in(st, now, &sign_in_slug);
+            }
+            (OPEN_AS_FALLBACK, Pending::UnknownOwner { id, fallback, app, folder, owner, login, .. }) => {
+                st.open_fallback(now, &id, &fallback, app, folder, (owner, login))
+            }
+            (OPEN_AS_OTHER, Pending::UnknownOwner { id, .. }) => {
+                st.select(&id);
+                st.command(now, crate::actions::OPEN_AS, None);
             }
             (OK, Pending::ApproveWaitingResume { tab, approval }) => st.approve_waiting_resume(now, tab, approval),
             (OK, then @ Pending::OpenJson { .. }) => st.run_folder_pending(now, then),
@@ -956,7 +1011,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
 }
 
 /// Opens the sign-in of an account's CLI in a terminal; false when it could not be started.
-fn sign_in(st: &mut AppState, now: Instant, slug: &str) -> bool {
+pub(crate) fn sign_in(st: &mut AppState, now: Instant, slug: &str) -> bool {
     let name = st.account_name(slug);
     match st.source.login(&st.config, slug) {
         Ok(l) => {
