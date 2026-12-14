@@ -863,8 +863,14 @@ fn undo_and_redo_walk_every_kind_of_draft_edit_with_its_caret_and_selection() {
     // A recalled prompt is a step too, and so is leaving it.
     let mut model =
         crate::view::model::Model::new(crate::view::model::Source::File(Default::default()), Default::default(), || {});
-    let kind =
-        ItemKind::Prompt { text: "an earlier prompt".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "an earlier prompt".into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 1, block: 0 }, Item { timestamp: None, kind });
     assert!(chat.recall_key(&model, &KeyName::Up));
     assert_eq!(chat.editor.text, "an earlier prompt");
@@ -938,8 +944,14 @@ fn caret_keys_move_and_select_by_character_word_line_and_draft_like_a_windows_te
     let ctrl = Mods { ctrl: true, ..plain };
     let both = Mods { ctrl: true, shift: true, ..plain };
     let mut model = model::Model::new(model::Source::File(Default::default()), Default::default(), || {});
-    let kind =
-        ItemKind::Prompt { text: "an earlier prompt".into(), pictures: Vec::new(), synthetic: false, queued: false };
+    let kind = ItemKind::Prompt {
+        text: "an earlier prompt".into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: Vec::new(),
+        synthetic: false,
+        queued: false,
+    };
     model.items.insert(ItemId { offset: 1, block: 0 }, Item { timestamp: None, kind });
     let mut chat = Chat::default();
     chat.editor.history.clock = Some(Instant::now());
@@ -1154,8 +1166,14 @@ fn a_branch_is_cut_only_where_a_turn_ended_and_never_in_a_subagents_transcript()
     let mut app = demo();
     let pane = app.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
     let at = |offset| ItemId { offset, block: 0 };
-    let prompt =
-        |text: &str, queued| ItemKind::Prompt { text: text.into(), pictures: vec![], synthetic: false, queued };
+    let prompt = |text: &str, queued| ItemKind::Prompt {
+        text: text.into(),
+        uuid: None,
+        pastes: Vec::new(),
+        pictures: vec![],
+        synthetic: false,
+        queued,
+    };
     let answer = |text: &str| ItemKind::Assistant { thought: false, markdown: text.into() };
     pane.model.items = [
         (at(10), prompt("first", false)),
@@ -1553,6 +1571,7 @@ fn the_palette_offers_set_goal_in_chat_and_edit_goal_once_one_is_set() {
 
 #[test]
 fn a_long_paste_is_a_card_where_it_was_pasted_and_goes_exactly_as_it_was_pasted() {
+    use super::pasted::sent;
     let mut chat = Chat::default();
     chat.editor.set("Look at this:".into());
     let end = chat.editor.text.len();
@@ -1576,8 +1595,14 @@ fn a_long_paste_is_a_card_where_it_was_pasted_and_goes_exactly_as_it_was_pasted(
     assert_eq!(card.detail(), "Pasted text · 5 lines");
     // Sent: what was typed, then the paste as a bracketed paste of its own, in one write: the
     // paste exactly as it was pasted, including CRLF.
-    let (bytes, _) = chat.send_draft().unwrap();
+    let (bytes, expected) = chat.send_draft().unwrap();
     assert_eq!(bytes, b"\x1b[200~Look at this:\x1b[201~\x1b[200~\r\nl1\r\nl2\r\nl3\r\nl4\r\n\x1b[201~".to_vec());
+    let paste = log;
+    let typed = "Look at this:".len();
+    assert_eq!(
+        sent(&expected),
+        Some((format!("Look at this:{paste}"), std::iter::once(typed..typed + paste.len()).collect()))
+    );
     // Tabs in typing and in a card both reach the terminal verbatim.
     chat.editor.set("x\ty".into());
     chat.editor.move_to(3, false);
@@ -1634,7 +1659,7 @@ fn a_long_paste_goes_in_at_the_caret_in_place_of_the_selection_like_any_text() {
     assert_eq!(chat.editor.text, "before \u{fffc}\u{fffc} after");
     assert_eq!(chat.draft_text(), "before p1\np2\np3\np4q1\nq2\nq3\nq4 after");
     // Sent in that order, each paste where it stood and as it was pasted.
-    let (bytes, _) = chat.send_draft().unwrap();
+    let (bytes, expected) = chat.send_draft().unwrap();
     assert_eq!(
         bytes,
         [
@@ -1645,6 +1670,7 @@ fn a_long_paste_goes_in_at_the_caret_in_place_of_the_selection_like_any_text() {
         ]
         .concat()
     );
+    assert_eq!(super::pasted::sent(&expected).unwrap().1, [7..18, 18..29], "where each paste stands");
     // Copy gives the pastes in place of their marks; Cut takes everything, cards too.
     chat.editor.select_all();
     chat.editor_copy_to(false, |copied| {
@@ -1719,6 +1745,68 @@ fn showing_a_card_in_the_text_field_is_one_undo_step_that_brings_the_card_back_e
 }
 
 #[test]
+fn a_sent_message_with_cards_is_paired_with_its_record_in_the_transcript() {
+    use crate::view::model;
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+    let mut chat = Chat::default();
+    chat.editor.set("Look at this:".into());
+    chat.editor.move_to(chat.editor.text.len(), false);
+    chat.paste_from(false, || Ok(Some("\nl1\nl2\nl3\nl4\n".into())), |_| Ok(None));
+    let (_, expected) = chat.send_draft().unwrap();
+    let (text, ranges) = super::pasted::sent(&expected).unwrap();
+    let mut model = model::Model::new(model::Source::File(Default::default()), Default::default(), || {});
+    chat.note_pastes(
+        text.clone(),
+        ranges.clone(),
+        Some("session-a"),
+        model.chat.generation,
+        900,
+        super::pasted::PasteSource::Terminal,
+    );
+    // Not with another session, and not until the transcript holds the message.
+    chat.pair_pastes(&model, Some("session-b"));
+    assert!(chat.take_paired_pastes().is_empty());
+    chat.pair_pastes(&model, Some("session-a"));
+    assert!(chat.take_paired_pastes().is_empty());
+    // As 2.1.346 records it: the paste in tags of its own, after the typed line.
+    let paste = "\nl1\nl2\nl3\nl4\n";
+    let prompt = format!("Look at this:\n\n\n{paste}\n\n");
+    let at = prompt.find(paste).unwrap();
+    let record = at..at + paste.len();
+    model.items.insert(
+        ItemId { offset: 950, block: 0 },
+        Item {
+            timestamp: None,
+            kind: ItemKind::Prompt {
+                text: prompt,
+                uuid: None,
+                pastes: vec![record.clone()],
+                pictures: Vec::new(),
+                synthetic: false,
+                queued: false,
+            },
+        },
+    );
+    chat.pair_pastes(&model, Some("session-a"));
+    assert_eq!(chat.take_paired_pastes(), [(950, vec![record])]);
+    // Paired once.
+    chat.pair_pastes(&model, Some("session-a"));
+    assert!(chat.take_paired_pastes().is_empty());
+    // A message the transcript held before the Enter is not its record.
+    let mut chat = Chat::default();
+    chat.note_pastes(
+        text,
+        ranges,
+        Some("session-a"),
+        model.chat.generation,
+        1000,
+        super::pasted::PasteSource::Terminal,
+    );
+    chat.pair_pastes(&model, Some("session-a"));
+    assert!(chat.take_paired_pastes().is_empty());
+}
+
+#[test]
 fn literal_private_use_and_object_replacement_text_round_trip_between_start_and_end_cards() {
     let mut chat = Chat::default();
     let first = "  \u{e000}\r\n1\r\n2\r\n3\t";
@@ -1730,7 +1818,9 @@ fn literal_private_use_and_object_replacement_text_round_trip_between_start_and_
     let whole = format!("{first}\u{e000}\t\u{fffc}{last}");
     assert_eq!(chat.draft_text(), whole);
     assert_eq!(chat.card_count(), 2);
-    let (bytes, _) = chat.send_draft().unwrap();
+    let (bytes, expected) = chat.send_draft().unwrap();
+    let ranges = [0..first.len(), whole.len() - last.len()..whole.len()];
+    assert_eq!(super::pasted::sent(&expected), Some((whole.clone(), ranges.to_vec())));
     assert_eq!(
         bytes,
         format!("\x1b[200~{first}\x1b[201~\x1b[200~\u{e000}\t\u{fffc}\x1b[201~\x1b[200~{last}\x1b[201~").as_bytes()
@@ -1749,14 +1839,64 @@ fn literal_private_use_and_object_replacement_text_round_trip_between_start_and_
 }
 
 #[test]
+fn identical_terminal_sends_reserve_distinct_offsets_and_cancelled_sends_claim_none() {
+    use super::pasted::PasteSource;
+    use crate::view::model::{Model, Source};
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+    let mut chat = Chat::default();
+    let mut model = Model::new(Source::File(Default::default()), Default::default(), || {});
+    let text = "one identical draft";
+    let first = || std::iter::once(0..3).collect::<Vec<_>>();
+    let second = || std::iter::once(4..13).collect::<Vec<_>>();
+    let terminal = PasteSource::Terminal;
+    let note = |chat: &mut Chat, ranges, source| {
+        chat.note_pastes(text.into(), ranges, Some("session"), 0, 50, source).unwrap()
+    };
+    let item = |uuid: Option<&str>| Item {
+        timestamp: None,
+        kind: ItemKind::Prompt {
+            text: text.into(),
+            uuid: uuid.map(str::to_owned),
+            pastes: vec![],
+            pictures: vec![],
+            synthetic: false,
+            queued: false,
+        },
+    };
+    let offset = |offset| ItemId { offset, block: 0 };
+    let cancelled = note(&mut chat, second(), terminal.clone());
+    chat.cancel_terminal_paste(cancelled);
+    note(&mut chat, first(), terminal.clone());
+    note(&mut chat, second(), terminal);
+    model.items.insert(offset(100), item(None));
+    chat.pair_pastes(&model, Some("session"));
+    assert_eq!(chat.take_paired_pastes(), [(100, first())]);
+    model.items.insert(offset(120), item(None));
+    chat.pair_pastes(&model, Some("session"));
+    assert_eq!(chat.take_paired_pastes(), [(120, second())]);
+
+    // Stream messages may start in a different order and must never fall back to text.
+    note(&mut chat, first(), PasteSource::Json("cancelled".into()));
+    note(&mut chat, first(), PasteSource::Json("first".into()));
+    note(&mut chat, second(), PasteSource::Json("second".into()));
+    chat.cancel_json_pastes(&["cancelled".into()]);
+    model.items.insert(offset(140), item(Some("second")));
+    model.items.insert(offset(160), item(Some("first")));
+    model.items.insert(offset(180), item(Some("cancelled")));
+    chat.pair_pastes(&model, Some("session"));
+    assert_eq!(chat.take_paired_pastes(), [(160, first()), (140, second())]);
+    assert!(chat.pastes_pending.is_empty());
+}
+
+#[test]
 fn appending_a_recovered_draft_preserves_the_live_card_and_its_bytes() {
     let mut chat = Chat::default();
     let paste = "  one\r\ntwo\r\nthree\r\nfour\t";
     chat.paste_card(paste.into());
     let recovered = "\u{fffc} recovered\r\n";
     assert!(chat.append_draft(super::Draft { text: recovered.into(), files: vec![], shell: false, unsent: vec![] }));
-    let (bytes, _) = chat.send_draft().unwrap();
-    assert_eq!(bytes, format!("\x1b[200~{paste}\x1b[201~\x1b[200~\n\n{recovered}\x1b[201~").as_bytes());
+    let (_, expected) = chat.send_draft().unwrap();
+    assert_eq!(super::pasted::sent(&expected).unwrap().0, format!("{paste}\n\n{recovered}"));
     assert_eq!(chat.card_count(), 1);
     assert!(chat.undo_or_redo(false));
     assert_eq!(chat.draft_text(), paste);
@@ -1789,4 +1929,142 @@ fn a_lone_cr_or_mixed_breaks_make_a_card_without_rewriting_the_bytes() {
         assert_eq!(chat.send_draft().unwrap().0, format!("\x1b[200~{paste}\x1b[201~").as_bytes());
     }
     assert!(!super::pasted::long("one\r\ntwo\r\nthree"));
+}
+
+#[test]
+fn an_unmatched_terminal_card_expires_and_later_cards_still_pair() {
+    use super::pasted::PasteSource;
+    use crate::view::model::{Model, Source};
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+    for (queued, intervening_prompt) in [(false, false), (true, false), (false, true)] {
+        let mut chat = Chat::default();
+        let mut model = Model::new(Source::File(Default::default()), Default::default(), || {});
+        let note = |chat: &mut Chat, text: &str| {
+            let ranges = std::iter::once(0..text.len()).collect();
+            chat.note_pastes(text.into(), ranges, Some("session"), 0, 50, PasteSource::Terminal);
+        };
+        let put = |model: &mut Model, offset, text: &str, queued| {
+            model.items.insert(
+                ItemId { offset, block: 0 },
+                Item {
+                    timestamp: None,
+                    kind: ItemKind::Prompt {
+                        text: text.into(),
+                        uuid: None,
+                        pastes: vec![],
+                        pictures: vec![],
+                        synthetic: false,
+                        queued,
+                    },
+                },
+            );
+        };
+        note(&mut chat, "missing");
+        chat.pair_pastes(&model, Some("session"));
+        assert_eq!(chat.pastes_pending.len(), 1);
+        note(&mut chat, "present");
+        if intervening_prompt {
+            put(&mut model, 90, "other", false);
+        }
+        put(&mut model, 100, "present", queued);
+        chat.pair_pastes(&model, Some("session"));
+        assert_eq!(chat.take_paired_pastes(), [(100, std::iter::once(0..7).collect())]);
+        assert!(chat.pastes_pending.is_empty());
+        put(&mut model, 120, "missing", false);
+        chat.pair_pastes(&model, Some("session"));
+        assert!(chat.take_paired_pastes().is_empty());
+    }
+}
+
+#[test]
+fn a_plain_send_before_an_identical_card_and_seven_more_sends_never_steals_its_card() {
+    use super::pasted::PasteSource;
+    use crate::view::model::{Model, Source};
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+    let mut chat = Chat::default();
+    let mut model = Model::new(Source::File(Default::default()), Default::default(), || {});
+    let repeated = "same text in plain and card";
+    let card_range: Vec<_> = std::iter::once(0..repeated.len()).collect();
+    // 1 plain send, 1 identical card send, plus 7 more sends before the transcript catches up.
+    chat.note_pastes(repeated.into(), vec![], Some("session"), 0, 50, PasteSource::Terminal);
+    chat.note_pastes(repeated.into(), card_range.clone(), Some("session"), 0, 50, PasteSource::Terminal);
+    for i in 0..7 {
+        let extra = format!("follow-up {i}");
+        chat.note_pastes(extra, vec![], Some("session"), 0, 50, PasteSource::Terminal);
+    }
+    let put = |model: &mut Model, offset, text: &str| {
+        model.items.insert(
+            ItemId { offset, block: 0 },
+            Item {
+                timestamp: None,
+                kind: ItemKind::Prompt {
+                    text: text.into(),
+                    uuid: None,
+                    pastes: vec![],
+                    pictures: vec![],
+                    synthetic: false,
+                    queued: false,
+                },
+            },
+        );
+    };
+    put(&mut model, 100, repeated);
+    put(&mut model, 120, repeated);
+    for i in 0..7 {
+        put(&mut model, 140 + i * 20, &format!("follow-up {i}"));
+    }
+    chat.pair_pastes(&model, Some("session"));
+    assert_eq!(chat.take_paired_pastes(), [(120, card_range)]);
+    assert!(chat.pastes_pending.is_empty());
+}
+
+#[test]
+fn two_pending_sends_seeing_an_unrelated_prompt_across_separate_polls_keep_the_second() {
+    use super::pasted::PasteSource;
+    use crate::view::model::{Model, Source};
+    use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+    let mut chat = Chat::default();
+    let mut model = Model::new(Source::File(Default::default()), Default::default(), || {});
+    let first = "first pending";
+    let second = "second pending";
+    let second_range: Vec<_> = std::iter::once(0..second.len()).collect();
+    chat.note_pastes(
+        first.into(),
+        std::iter::once(0..first.len()).collect(),
+        Some("session"),
+        0,
+        50,
+        PasteSource::Terminal,
+    );
+    chat.note_pastes(second.into(), second_range.clone(), Some("session"), 0, 50, PasteSource::Terminal);
+    let put = |model: &mut Model, offset, text: &str| {
+        model.items.insert(
+            ItemId { offset, block: 0 },
+            Item {
+                timestamp: None,
+                kind: ItemKind::Prompt {
+                    text: text.into(),
+                    uuid: None,
+                    pastes: vec![],
+                    pictures: vec![],
+                    synthetic: false,
+                    queued: false,
+                },
+            },
+        );
+    };
+    // Poll 1: an unrelated prompt retires only the first pending send.
+    put(&mut model, 100, "unrelated prompt");
+    chat.pair_pastes(&model, Some("session"));
+    assert!(chat.take_paired_pastes().is_empty());
+    assert_eq!(chat.pastes_pending.len(), 1);
+    // Poll 2: seeing the same unrelated prompt again must not retire the second pending send.
+    chat.pair_pastes(&model, Some("session"));
+    assert!(chat.take_paired_pastes().is_empty());
+    assert_eq!(chat.pastes_pending.len(), 1);
+    // Poll 3: the second pending send arrives and pairs.
+    put(&mut model, 120, second);
+    chat.pair_pastes(&model, Some("session"));
+    assert_eq!(chat.take_paired_pastes(), [(120, second_range)]);
+    assert!(chat.pastes_pending.is_empty());
 }

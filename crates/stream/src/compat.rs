@@ -460,7 +460,7 @@ pub fn check(script: &str, r: &Replay) -> Vec<String> {
                     .events
                     .iter()
                     .filter_map(|e| match e {
-                        Event::PutBack { texts } => Some(texts),
+                        Event::PutBack { texts, .. } => Some(texts),
                         _ => None,
                     })
                     .flatten()
@@ -666,7 +666,11 @@ mod tests {
         let (out, stdin) = fixture("stop");
         let r = replay(&out, &stdin, None);
         assert_eq!(r.cancelled, ["Reply with exactly the word five."]);
-        assert!(r.events.contains(&Event::PutBack { texts: r.cancelled.clone() }), "{:?}", r.events);
+        assert!(
+            r.events.iter().any(|e| matches!(e, Event::PutBack { texts, .. } if texts == &r.cancelled)),
+            "{:?}",
+            r.events
+        );
         // A reply that lists nothing as cancelled fails the expectation.
         let lost = out.replace(r#""cancelled":["fe60fcd5-b20a-426d-97ce-0b3e56005541"]"#, r#""cancelled":[]"#);
         let wrong = check("stop", &replay(&lost, &stdin, None));

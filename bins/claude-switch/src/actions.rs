@@ -645,6 +645,9 @@ impl AppState {
             Some(crate::folder_defaults::LiveOpen::Unverified { fallback, app, accounts }) => {
                 self.ask_unverified_owner_open(now, id, fallback, app, &accounts, None)
             }
+            Some(crate::folder_defaults::LiveOpen::UnknownOwner { fallback, app, owner_uuid }) => {
+                self.ask_unknown_owner_open(now, id, fallback, app, owner_uuid, None)
+            }
             None => {}
         }
     }
@@ -738,6 +741,55 @@ impl AppState {
         let Ok(login) = self.resume_login_uuid(&fallback) else { return };
         let then = Pending::OpenFallback { id: id.to_string(), account: fallback, app, folder, owner, login };
         self.dialog = Some(Dialog::Confirm { title, text, ok: "Continue".into(), then });
+    }
+
+    fn ask_unknown_owner_open(
+        &mut self,
+        now: Instant,
+        id: &str,
+        fallback: String,
+        app: App,
+        owner_uuid: String,
+        folder: Option<Option<PathBuf>>,
+    ) {
+        let Some(&i) = self.by_id.get(id) else { return };
+        let session = self.sessions[i].clone();
+        if let Some(tab) = self.tab_of_session(id).and_then(|tab| self.tabs.get_mut(tab)) {
+            if !tab.waiting_to_resume() {
+                self.focus_tab_of(now, id, &fallback);
+                return;
+            }
+            tab.resume_approval = None;
+            tab.resume_withdrawn = true;
+            self.autosave_soon(now);
+        }
+        if let Some(r) = self.running_of(id) {
+            let text = self.already_open_text(r);
+            self.warn("Already open", text);
+            return;
+        }
+        let msg = claude_switch_core::accounts::owner_missing_message(
+            &owner_uuid,
+            &self.known_logins,
+            &self.config.accounts,
+            &fallback,
+        );
+        let text = match self.resume_warning(&session, &fallback, app) {
+            Some((_, warning)) => format!("{}\n\n{warning}", msg.text),
+            None => msg.text,
+        };
+        let Ok(login) = self.resume_login_uuid(&fallback) else { return };
+        let then = Pending::UnknownOwner {
+            id: id.to_string(),
+            fallback,
+            fallback_label: msg.fallback_label,
+            sign_in_slug: msg.sign_in_slug,
+            app,
+            folder,
+            owner: owner_uuid,
+            login,
+        };
+        self.dialog = Some(Dialog::Confirm { title: msg.title, text, ok: msg.sign_in_label, then });
     }
 
     fn ask_unverified_owner_copy(
@@ -837,6 +889,9 @@ impl AppState {
             Some(crate::folder_defaults::LiveOpen::Unverified { fallback, accounts, .. }) => {
                 self.ask_unverified_owner_open(now, id, fallback, app, &accounts, folder);
             }
+            Some(crate::folder_defaults::LiveOpen::UnknownOwner { fallback, owner_uuid, .. }) => {
+                self.ask_unknown_owner_open(now, id, fallback, app, owner_uuid, folder);
+            }
             None => {}
         }
     }
@@ -852,6 +907,9 @@ impl AppState {
         match self.session_open_live(id) {
             Some(crate::folder_defaults::LiveOpen::Ready(account, _, by_owner)) => {
                 self.open_copy_with(now, id, account, true, by_owner);
+            }
+            Some(crate::folder_defaults::LiveOpen::UnknownOwner { fallback, .. }) => {
+                self.open_copy_with(now, id, fallback, true, false);
             }
             Some(crate::folder_defaults::LiveOpen::Unverified { fallback, accounts, .. }) => {
                 self.ask_unverified_owner_copy(id, fallback, false, &accounts, None);
@@ -905,8 +963,18 @@ impl AppState {
             let approved = approval.unwrap_or_else(|| self.resume_approval(id, account, None));
             return self.with_folder_choice(id, folder, |st| st.copy_approved(now, approved, delete, false, false));
         }
-        match self.session_open_live(id) {
+        let live = match self.session_open_live(id) {
             Some(crate::folder_defaults::LiveOpen::Ready(live_account, _, by_owner)) => {
+                Some(Ok((live_account, by_owner)))
+            }
+            Some(crate::folder_defaults::LiveOpen::UnknownOwner { fallback, .. }) => Some(Ok((fallback, false))),
+            Some(crate::folder_defaults::LiveOpen::Unverified { fallback, accounts, .. }) => {
+                Some(Err((fallback, accounts)))
+            }
+            None => None,
+        };
+        match live {
+            Some(Ok((live_account, by_owner))) => {
                 let session = &self.sessions[i];
                 let owner = by_owner.then_some(()).and(session.owner_uuid.as_deref());
                 let current = self.resume_approval(id, &live_account, owner);
@@ -938,7 +1006,7 @@ impl AppState {
                 }
                 self.with_folder_choice(id, folder, |st| st.copy_approved(now, current, delete, true, by_owner));
             }
-            Some(crate::folder_defaults::LiveOpen::Unverified { fallback, accounts, .. }) => {
+            Some(Err((fallback, accounts))) => {
                 self.ask_unverified_owner_copy(id, fallback, delete, &accounts, folder);
             }
             None => {}

@@ -193,13 +193,21 @@ impl Profiles {
 impl AppState {
     pub(crate) fn install_launch_profiles(&mut self, profiles: ReadProfiles) {
         let Some(roots) = self.source.roots() else { return };
+        let mut status_changed = false;
         for (path, profile) in profiles {
             if let Some(account) = self.config.accounts.iter().find(|a| accounts::claude_json(roots, a) == path)
                 && accounts::profile_stamp(roots, account) == profile.stamp
             {
+                self.known_logins.remember_status(&account.slug, &profile.status);
+                if self.statuses.get(&account.slug) != Some(&profile.status) {
+                    status_changed = true;
+                }
                 self.statuses.insert(account.slug.clone(), profile.status.clone());
                 self.launch_profiles.cached.insert(path, profile);
             }
+        }
+        if status_changed {
+            self.rebuild_accounts();
         }
     }
 
@@ -328,10 +336,19 @@ impl AppState {
                 } else {
                     stale.iter().collect()
                 };
-                let profiles = to_read
+                let mut known = accounts::KnownLogins::load(&roots);
+                let mut logins_changed = false;
+                let profiles: ReadProfiles = to_read
                     .into_iter()
-                    .filter_map(|a| Some((accounts::claude_json(&roots, a), accounts::read_launch_profile(&roots, a)?)))
+                    .filter_map(|a| {
+                        let profile = accounts::read_launch_profile(&roots, a)?;
+                        logins_changed |= known.remember_status(&a.slug, &profile.status);
+                        Some((accounts::claude_json(&roots, a), profile))
+                    })
                     .collect();
+                if logins_changed {
+                    let _ = known.save(&roots);
+                }
                 ProfileWork { did_sync: need_sync, sync_account, synced_stamp, profiles }
             }) {
                 Ok(job) => self.launch_profiles.job = Some(job),

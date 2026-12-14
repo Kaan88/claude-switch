@@ -116,6 +116,7 @@ fn a_result_from_a_closed_or_older_generation_scan_is_dropped() {
         show_hidden: false,
         hidden: None,
         selected_hidden: None,
+        ticked_hidden: HashSet::new(),
         hidden_scroll: 0,
         generation: gen2,
         rows: None,
@@ -604,6 +605,7 @@ fn a_holder_ticked_alongside_its_copy_cannot_be_recycled_in_the_same_batch() {
         show_hidden: false,
         hidden: None,
         selected_hidden: None,
+        ticked_hidden: HashSet::new(),
         hidden_scroll: 0,
         generation,
         rows: None,
@@ -735,4 +737,71 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
         let info = f.st.info.as_ref().expect("warning notice");
         assert!(info.message().contains("running tab"), "{}", info.message());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn selected_hidden_duplicates_require_confirmation_and_move_to_recycle_bin() {
+    let mut f = fixture("d-rm");
+    let bin = Arc::new(claude_switch_core::delete::FolderBin::new(f.root.join("bin"), f.root.clone()));
+    f.st.recycle = bin.clone();
+
+    // Hide COPY first.
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    let mut d = dialog(&mut f.st);
+    let copy_key = d.rows.as_ref().unwrap()[0].key.clone();
+    d.toggle_key(&copy_key);
+    d.click(&mut f.st, Instant::now(), OK);
+    finish_jobs(&mut f.st);
+    assert!(!f.copy.exists());
+
+    // Open Hidden duplicates: nothing is ticked by default, and Remove does nothing until ticked.
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
+    let d = dialog(&mut f.st);
+    assert_eq!(d.hidden_entries().len(), 1);
+    assert_eq!(d.hidden_entries()[0].blocked, None);
+    assert_eq!(d.hidden_entries()[0].remove_blocked, None);
+    assert_eq!(d.ticked_hidden_count(), 0);
+    d.click(&mut f.st, Instant::now(), REMOVE_HIDDEN);
+    assert!(matches!(f.st.dialog, Some(Dialog::Duplicates(_))), "nothing selected: Remove stays on dialog");
+
+    // Click row to select and tick it, then press Remove… -> opens confirmation with Cancel default.
+    let d = dialog(&mut f.st);
+    d.click(&mut f.st, Instant::now(), ROW);
+    let d = dialog(&mut f.st);
+    assert_eq!(d.ticked_hidden_count(), 1);
+    d.click(&mut f.st, Instant::now(), REMOVE_HIDDEN);
+    match &f.st.dialog {
+        Some(Dialog::Confirm { ok, then: Pending::RemoveHidden { records }, .. }) => {
+            assert_eq!(ok, "Move to Recycle Bin");
+            assert_eq!(records.len(), 1);
+        }
+        _ => panic!("expected RemoveHidden confirmation dialog"),
+    }
+
+    // Pressing Enter cancels the destructive confirmation without touching the file.
+    crate::dialogs::key(&mut f.st, Instant::now(), &KeyName::Enter, Default::default(), None);
+    assert!(f.st.dialog.is_none());
+    assert!(bin.moved().is_empty());
+    assert_eq!(hidden::list(&f.roots, &f.st.config).unwrap().len(), 1);
+
+    // Reopen, tick via keyboard (Down + Space), press Remove…, and explicitly confirm OK.
+    f.st.ask_duplicates();
+    finish_jobs(&mut f.st);
+    dialog(&mut f.st).click(&mut f.st, Instant::now(), SHOW_HIDDEN);
+    let mut d = dialog(&mut f.st);
+    assert!(d.key(&KeyName::Down));
+    assert!(d.key(&KeyName::Space));
+    assert_eq!(d.ticked_hidden_count(), 1);
+    d.click(&mut f.st, Instant::now(), REMOVE_HIDDEN);
+    crate::dialogs::click(&mut f.st, Instant::now(), OK, 0.0);
+    assert!(f.st.duplicates.changing(), "removal runs on a background worker");
+    finish_jobs(&mut f.st);
+    assert!(!f.st.duplicates.changing());
+    assert_eq!(bin.moved().len(), 1);
+    assert!(hidden::list(&f.roots, &f.st.config).unwrap().is_empty());
+    assert!(f.st.toasts.find(|t| t == "Moved 1 hidden duplicate(s) to the Recycle Bin").is_some());
 }

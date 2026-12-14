@@ -34,26 +34,46 @@ pub struct Reader {
 
 impl Reader {
     /// Reads `file`, the session `id`'s transcript, in `cwd`.
-    pub fn new(id: &str, file: PathBuf, cwd: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        let mut reader = Self::with(id, Source::File(file.clone()), cwd, None, wake);
+    pub fn new(
+        id: &str,
+        file: PathBuf,
+        cwd: PathBuf,
+        pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        let mut reader = Self::with(id, Source::File(file.clone()), cwd, None, pastes, wake);
         reader.file = file;
         reader
     }
 
     /// A made-up conversation for the demo, written to a temporary file that goes with it.
-    pub fn demo(id: &str, file: &Path, title: &str, wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+    pub fn demo(
+        id: &str,
+        file: &Path,
+        title: &str,
+        pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
         let demo = DemoFile::write(title)?;
         let (path, cwd) = (demo.path.clone(), demo.dir.clone());
-        let mut reader = Self::with(id, Source::Demo(path), cwd, Some(demo), wake);
+        let mut reader = Self::with(id, Source::Demo(path), cwd, Some(demo), pastes, wake);
         reader.file = file.to_owned();
         Ok(reader)
     }
 
-    fn with(id: &str, source: Source, cwd: PathBuf, demo: Option<DemoFile>, wake: impl Fn() + Send + 'static) -> Self {
+    fn with(
+        id: &str,
+        source: Source,
+        cwd: PathBuf,
+        demo: Option<DemoFile>,
+        pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let model = Model::new(source, cwd, wake);
         model.poll();
         let mut ui = Ui::default();
         ui.set_embedded();
+        ui.set_pastes(pastes);
         Self {
             id: id.to_owned(),
             file: PathBuf::new(),
@@ -277,7 +297,13 @@ mod tests {
         let scratch = crate::testing::Scratch::created("cs-details-reader");
         let file = scratch.join("s.jsonl");
         std::fs::write(&file, demo_transcript("Fix the scan", &scratch)).unwrap();
-        let mut reader = Reader::new("s", file.clone(), scratch.to_path_buf(), || {});
+        let mut reader = Reader::new(
+            "s",
+            file.clone(),
+            scratch.to_path_buf(),
+            std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            || {},
+        );
         read(&mut reader);
         let pal = mdshared_ui::tokens::Tokens::new(false).palette;
         let mut gfx = Gfx::new();
@@ -328,7 +354,8 @@ mod tests {
 
     #[test]
     fn the_demo_conversation_lives_in_a_temporary_folder_of_its_own() {
-        let reader = Reader::demo("x", Path::new("x.jsonl"), "Fix the scan", || {}).unwrap();
+        let pastes = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        let reader = Reader::demo("x", Path::new("x.jsonl"), "Fix the scan", pastes, || {}).unwrap();
         let dir = reader._demo.as_ref().unwrap().dir.clone();
         assert!(dir.starts_with(std::env::temp_dir()) && dir.join("details.jsonl").is_file());
         drop(reader);

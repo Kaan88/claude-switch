@@ -24,6 +24,8 @@ pub enum LiveOpen {
     /// No account matched the session's owner and at least one account had a changed
     /// `.claude.json` larger than the window thread's read cap: ask before falling back.
     Unverified { fallback: String, app: App, accounts: Vec<String> },
+    /// Every account was verified, and none is signed in to the session's `owner_uuid`.
+    UnknownOwner { fallback: String, app: App, owner_uuid: String },
 }
 
 pub struct Editor {
@@ -74,7 +76,7 @@ impl AppState {
         if !unverified.is_empty() {
             return Some(LiveOpen::Unverified { fallback: default_account.to_owned(), app, accounts: unverified });
         }
-        Some(LiveOpen::Ready(default_account.to_owned(), app, false))
+        Some(LiveOpen::UnknownOwner { fallback: default_account.to_owned(), app, owner_uuid: owner.to_owned() })
     }
 
     /// The Switch account that owns session `id`, matched from the scan's cached `owner_uuid` and
@@ -363,8 +365,10 @@ mod tests {
         st.settle_profile_jobs(now);
         assert!(matches!(
             st.dialog.take(),
-            Some(Dialog::Confirm { then: Pending::Open { id: target, account, app: App::Cli, automatic: true, .. }, .. })
-                if target == id && account == "main"
+            Some(Dialog::Confirm {
+                then: Pending::UnknownOwner { id: target, fallback, sign_in_slug, app: App::Cli, owner, .. },
+                ..
+            }) if target == id && fallback == "main" && sign_in_slug == "work" && owner == "u-work"
         ));
 
         // If `main` now signed in as `u-work` (different length so stamp changes even within one tick),
@@ -377,7 +381,10 @@ mod tests {
         // Signing out (credentials removed) stops matching even if `.claude.json` still names `u-work`.
         std::fs::remove_file(st.config.accounts[0].cli_dir.join(".credentials.json")).unwrap();
         st.refresh_launch_profiles_for_test();
-        assert_eq!(st.session_open_live(&id), Some(LiveOpen::Ready("main".into(), App::Cli, false)));
+        assert_eq!(
+            st.session_open_live(&id),
+            Some(LiveOpen::UnknownOwner { fallback: "main".into(), app: App::Cli, owner_uuid: "u-work".into() })
+        );
     }
 
     /// Finding 3: Open a copy uses the same account choice as plain Open, falling back to the
@@ -531,23 +538,21 @@ mod tests {
         let work_json = claude_switch_core::accounts::claude_json(&roots, &st.config.accounts[1]);
         std::fs::write(&work_json, r#"{"oauthAccount":{"accountUuid":"u-other"}}"#).unwrap();
 
-        // 1) Confirm dialog OK re-resolves to `main` and asks for confirmation again, ALWAYS naming
-        // both the new and old accounts plus the Desktop warning (never just "Open in the CLI?").
+        // 1) Confirm dialog OK re-resolves: no account holds `u-work` now, so Open asks with the
+        // UnknownOwner dialog naming the fallback and Work plus the Desktop warning.
         crate::dialogs::click(&mut st, now, crate::dialogs::OK, 0.0);
         st.settle_profile_jobs(now);
         match st.dialog.take() {
             Some(Dialog::Confirm {
-                title,
                 text,
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None, .. },
+                then: Pending::UnknownOwner { id: target, fallback, sign_in_slug, app: App::Cli, folder: None, .. },
                 ..
             }) => {
-                assert_eq!((target, account.as_str()), (id.clone(), "main"));
-                assert!(title.contains("Main"), "title must name the new account, got: {title}");
+                assert_eq!((target, fallback.as_str(), sign_in_slug.as_str()), (id.clone(), "main", "work"));
                 assert!(text.contains("Main") && text.contains("Work"), "text must name both accounts: {text}");
                 assert!(text.contains(crate::actions::DESKTOP_WARNING), "desktop warning still included: {text}");
             }
-            _ => panic!("expected account-change confirmation with desktop warning"),
+            _ => panic!("expected unknown-owner confirmation with desktop warning"),
         }
 
         // 2) Confirm dialog OK for automatic Open a copy also re-resolves and names both accounts.
@@ -600,9 +605,9 @@ mod tests {
         assert!(matches!(
             &st.dialog,
             Some(Dialog::Confirm {
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: Some(Some(f)), .. },
+                then: Pending::UnknownOwner { id: target, fallback, app: App::Cli, folder: Some(Some(f)), .. },
                 ..
-            }) if target == &id && account == "main" && f == &picked
+            }) if target == &id && fallback == "main" && f == &picked
         ));
         crate::dialogs::click(&mut st, now, crate::dialogs::CANCEL, 0.0);
         assert!(st.dialog.is_none() && st.gone_folder_choice.is_none());
@@ -634,10 +639,47 @@ mod tests {
         assert!(matches!(
             st.dialog.take(),
             Some(Dialog::Confirm {
-                then: Pending::Open { id: target, account, app: App::Cli, automatic: true, folder: None, .. },
+                then: Pending::UnknownOwner { id: target, fallback, app: App::Cli, folder: None, .. },
                 ..
-            }) if target == id && account == "main"
+            }) if target == id && fallback == "main"
         ));
+    }
+
+    #[test]
+    fn unknown_owner_dialog_names_email_and_offers_sign_in_fallback_and_open_as() {
+        let (mut st, _scratch, id) = real_owner_app("open-unknown-owner", Some("u-gone"));
+        let roots = st.source.roots().unwrap().clone();
+        // Put the missing owner's email in Main's Claude Code backup folder and rescan.
+        let backup = st.config.accounts[0].cli_dir.join("backups").join(".claude.json.backup.1700000000000");
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(&backup, r#"{"oauthAccount":{"accountUuid":"u-gone","emailAddress":"owner@example.com"}}"#)
+            .unwrap();
+        let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+        st.apply_scan(scan);
+        assert_eq!(st.known_logins.get("u-gone").and_then(|e| e.email.as_deref()), Some("owner@example.com"));
+
+        let now = Instant::now();
+        st.command(now, crate::actions::OPEN_LAST, None);
+        match &st.dialog {
+            Some(Dialog::Confirm {
+                title,
+                text,
+                ok,
+                then: Pending::UnknownOwner { id: target, fallback, sign_in_slug, .. },
+            }) => {
+                assert_eq!(title, "Session belongs to another login");
+                assert_eq!((target.as_str(), fallback.as_str(), sign_in_slug.as_str()), (id.as_str(), "main", "main"));
+                assert_eq!(ok, "Sign Main in");
+                assert!(text.contains("Started as owner@example.com, which no account in Switch is signed in to."));
+            }
+            _ => panic!("expected UnknownOwner dialog"),
+        }
+
+        // Clicking "Open as…" closes the dialog and opens the Open as menu.
+        crate::dialogs::click(&mut st, now, crate::dialogs::OPEN_AS_OTHER, 0.0);
+        assert!(st.dialog.is_none());
+        assert!(matches!(st.menu, Some((crate::state::MenuKind::OpenAs, _))));
+        let _ = roots;
     }
 
     /// Review finding 5: when the activity poll advances a session's transcript stamp, an appended
