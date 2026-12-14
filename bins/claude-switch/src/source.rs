@@ -111,6 +111,7 @@ impl Source {
                 // anyway, and would otherwise collect.
                 running::remove_ended(roots, c);
                 let sessions = cache.scan(roots, c);
+                claude_switch_core::duplicates::hidden::recover_removing(roots, c);
                 let hidden_duplicates =
                     Some(claude_switch_core::duplicates::hidden::list(roots, c).map_err(|e| e.to_string()));
                 let projects = projects_for_scan(sessions.iter().map(|s| s.cwd.as_path()));

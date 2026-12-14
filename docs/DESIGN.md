@@ -4470,11 +4470,33 @@ absent and a file at the original name stays listed. Switch checks it with a rea
 handle that allows concurrent reads, writes and renames on Windows. A size or
 modification-time change during the read leaves the row unverified. Switch calls it the
 visible transcript only after verifying both identity and digest. Choose **Forget this record** to remove
-that entry without touching the file. Index writes use a dedicated lock. Hide, Restore
-and Forget also share an operation lock, so Forget cannot remove a record while its file
-is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping.
+that entry without touching the file. Index writes use a dedicated lock. Hide, Restore,
+Remove and Forget also share an operation lock, so Forget cannot remove a record while its file
+is being moved. Recorded hidden sessions count as present for mark pruning and Housekeeping
+(including a record whose removal was interrupted while staged).
 When the hidden index cannot be read, Switch skips pruning for that scan and Housekeeping
 reports that it could not verify the marks.
+
+**Removing hidden duplicates for good.** In **Hidden duplicates**, no row is ticked by default.
+Tick the entries to remove and choose **Remove…**; a confirmation dialog (with Cancel as the
+default button) names the chosen entries and explains that they are moved to the Recycle Bin,
+never hard-deleted. On Windows, removal runs on a background worker under the operation lock:
+Switch opens the project folder using its exact verbatim spelling without traversing symlinks or
+junctions, verifies the hidden file's saved identity and SHA-256 through an exclusive handle,
+checks that the path can be passed to the shell without stripping a trailing dot, trailing space,
+reserved device name or exceeding the Recycle Bin length limit (never falling back to a permanent
+delete), and checks that the drive's Recycle Bin accepts it. Before moving anything, Switch
+records a unique per-attempt staged filename (`<uuid>.rm-<nonce>`) in
+`hidden-duplicates.json`, renames the verified handle to that staged name, atomically reopens the
+same handle with read access and delete sharing (denying write sharing so bytes cannot change),
+re-checks the staged path right before recycling, moves it to the Recycle Bin, and verifies
+through the still-open guard handle that the exact file left the project directory with unchanged
+identity and digest before clearing the record. Whenever exact identity and content cannot be
+proved — including on Linux and macOS, where POSIX Trash APIs take a path and cannot exclude
+concurrent writers — Switch keeps the file and its record. Interrupted removals are recovered on
+later scans using only the record's saved provenance (never suffix-scanning directories, never
+traversing links or junctions, and verifying identity and digest before renaming back); entries
+on an offline drive stay recorded and retryable on subsequent scans without requiring a restart.
 Ordinary session-list Delete uses its existing implementation.
 
 ## Background notices and notification area
