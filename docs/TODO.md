@@ -144,6 +144,9 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
 app against a real Claude Code. One line each: what to look at. `recorder compat` marks a recording.
 
+- **Antigravity job output on the Workers tab** (#57, merged after 0.1.23, so not in it; owner, 2026-12-14: 0.1.23
+  still shows "No readable output." for a running `agy-carbon-edit` job): in the next release, open a running and a
+  finished Antigravity job and look for messages, tool calls, command output and the final answer.
 New since 0.1.16 (today's builders and the old "Owed before the next release"):
 - Jump lines: tooltip with the first line, hover, click scrolls, the dotted top mark loading earlier pages until a message shows.
 - Model chip right after `/clear` in a terminal tab shows the model again (banner re-read).
