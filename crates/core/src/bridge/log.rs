@@ -300,7 +300,7 @@ impl Tail {
     }
 
     fn read_log(&mut self, finished: bool) -> io::Result<bool> {
-        let file = File::open(&self.path)?;
+        let file = crate::util::open_regular_file(&self.path)?;
         let meta = file.metadata()?;
         let created = meta.created().ok();
         let len = meta.len();

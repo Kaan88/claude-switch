@@ -3,7 +3,7 @@
 //! A program can break a hard link by saving a new file under the old name. Existing copies
 //! and directories are never replaced, even when they appear identical.
 
-use crate::util::{io_refusal, publish_new};
+use crate::util::{io_refusal, publish_new_private};
 use crate::{Account, Refusal, Roots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -283,7 +283,7 @@ fn transcript_reachable(projects: &Path, file: &Path, id: &str) -> bool {
 
 /// Publish only the elected user-scope servers. A racing Claude-created file wins.
 pub(crate) fn seed_mcp(path: &Path, servers: &Value) -> Result<(), Refusal> {
-    publish_new(path, &crate::util::json_bytes(path, &serde_json::json!({"mcpServers": servers}))?)
+    publish_new_private(path, &crate::util::json_bytes(path, &serde_json::json!({"mcpServers": servers}))?)
 }
 
 #[cfg(test)]
@@ -388,7 +388,7 @@ mod tests {
         let t = TempDir::new("sh-putback");
         let target = t.0.join("settings.json");
         put(&target, "mine");
-        let refused = publish_new(&target, b"new");
+        let refused = publish_new_private(&target, b"new");
         assert!(matches!(refused, Err(Refusal::Io(_))));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
     }

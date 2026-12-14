@@ -138,10 +138,15 @@ pub fn remove_free_lock(path: &Path) -> bool {
 }
 
 pub fn read_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
     let file = std::fs::File::open(path)?;
+    read_file_bounded_raw(&file, max).map(|(bytes, _)| bytes)
+}
+
+fn read_file_bounded_raw(file: &std::fs::File, max: usize) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    use std::io::Read as _;
+    let meta = file.metadata()?;
     let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds its size limit");
-    if file.metadata()?.len() > max as u64 {
+    if meta.len() > max as u64 {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
@@ -149,7 +154,154 @@ pub fn read_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     if bytes.len() > max {
         return Err(too_large());
     }
-    Ok(bytes)
+    Ok((bytes, meta))
+}
+
+/// Opens a regular file for reading without following symlinks or Windows reparse points.
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || reparse(&meta) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Reads an already-opened regular file up to `max` bytes, verifying the handle's metadata.
+pub(crate) fn read_file_bounded(file: &std::fs::File, max: usize) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || reparse(&meta) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds its size limit");
+    if meta.len() > max as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, max as u64 + 1), &mut bytes)?;
+    if bytes.len() > max {
+        return Err(too_large());
+    }
+    Ok((bytes, meta))
+}
+
+/// Opens a regular non-link file once and reads up to `max` bytes from that handle.
+pub(crate) fn read_regular_bounded(path: &Path, max: usize) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let file = open_regular_file(path)?;
+    read_file_bounded(&file, max)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    index_high: u32,
+    #[cfg(windows)]
+    index_low: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// File identity of an already-opened handle.
+pub(crate) fn file_id(file: &std::fs::File) -> Option<FileId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: file handle is valid and info is a valid out-pointer for BY_HANDLE_FILE_INFORMATION.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return None;
+        }
+        // SAFETY: GetFileInformationByHandle succeeded and initialized info.
+        let info = unsafe { info.assume_init() };
+        Some(FileId {
+            volume: info.dwVolumeSerialNumber,
+            index_high: info.nFileIndexHigh,
+            index_low: info.nFileIndexLow,
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata().ok()?;
+        Some(FileId { dev: meta.dev(), ino: meta.ino() })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// File identity of `path` without reading its contents.
+pub(crate) fn path_file_id(path: &Path) -> Option<FileId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+        file_id(&file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileId { dev: meta.dev(), ino: meta.ino() })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Directory identity of `path` (follows links to the resolved destination directory).
+pub fn dir_id(path: &Path) -> Option<FileId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_dir() {
+            return None;
+        }
+        file_id(&file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        Some(FileId { dev: meta.dev(), ino: meta.ino() })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Resolve only the trusted profile directory, leaving every app-owned component for the
@@ -234,9 +386,11 @@ pub fn sweep_app_temp(roots: &crate::Roots, age: std::time::Duration) -> usize {
     removed
 }
 
-pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+/// Atomically publishes a new sensitive file (settings, `.claude.json`, backups): on Unix readable
+/// by the owner alone (`0600`).
+pub(crate) fn publish_new_private(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     ensure_parent(path)?;
-    write_new_atomic(path, bytes)
+    write_new_private(path, bytes)
 }
 
 /// Inspect a regular file without following links, including dangling links.
@@ -309,7 +463,7 @@ pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Makes a new file at `path` for writing; with `private`, on Unix readable by its owner alone.
-fn create_new(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_new(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -850,6 +1004,35 @@ pub(crate) mod testing {
             let nanos =
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
             let dir = std::env::temp_dir().join(format!("cs-core-{tag}-{}-{n}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        /// A short-path temporary folder for tests that stage paths under the 200 UTF-16 unit
+        /// Recycle Bin limit even when `TEMP` is deeply nested (e.g. `test-release-workspace.ps1`).
+        pub(crate) fn short(tag: &str) -> TempDir {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            const MAX_ROOT_UTF16: usize = 80;
+            let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+            let utf16_len = |p: &Path| {
+                let text = p.as_os_str().to_string_lossy();
+                text.strip_prefix(r"\\?\").unwrap_or(&text).encode_utf16().count()
+            };
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos() & 0xffff);
+            let name = format!("{tag}{:x}-{n}-{nanos:x}", std::process::id());
+            for ancestor in base.ancestors() {
+                if ancestor.parent().is_none() {
+                    break;
+                }
+                let candidate = ancestor.join(&name);
+                if utf16_len(&candidate) <= MAX_ROOT_UTF16 && std::fs::create_dir(&candidate).is_ok() {
+                    return TempDir(candidate);
+                }
+            }
+            let dir = std::env::temp_dir().join(&name);
             std::fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
