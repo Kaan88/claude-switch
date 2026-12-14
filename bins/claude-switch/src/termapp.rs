@@ -204,7 +204,7 @@ impl AppState {
         pane.launched_at(session, offset);
         let Some(tab) = self.tabs.get(id) else { return Ok(()) };
         let reservation = self.reserve_tab_resume(tab, session, Some(account), !fresh)?;
-        let term = Term::spawn(&term::command(&l), self.grid, self.term_wake());
+        let term = Term::spawn_launch(&l, self.grid, self.term_wake());
         if let Some(reservation) = reservation
             && let Err(error) = reservation.finish(term.is_ok())
         {
@@ -268,7 +268,7 @@ impl AppState {
         if let Some(approval) = &approval {
             self.check_resume_approval(approval).map_err(io::Error::other)?;
         }
-        let id = self.open_command(&term::command(&l), l.label.clone(), session, account)?;
+        let id = self.open_launch(&l, l.label.clone(), session, account)?;
         if let Some(approval) = &mut approval {
             approval.copy_started();
         }
@@ -293,15 +293,15 @@ impl AppState {
         Ok(id)
     }
 
-    /// Opens a tab that runs `command` and shows it.
-    pub fn open_command(
+    /// Opens a tab that runs `launch` (executing any pinned private binary) and shows it.
+    fn open_launch(
         &mut self,
-        command: &mdshared_pty::Command,
+        launch: &Launch,
         label: String,
         session: Option<&str>,
         account: Option<&str>,
     ) -> io::Result<u64> {
-        let t = Term::spawn(command, self.grid, self.term_wake())?;
+        let t = Term::spawn_launch(launch, self.grid, self.term_wake())?;
         let color = account.map_or(self.pal().muted, |a| self.account_color(a));
         let new = NewTab { label, color, session: session.map(str::to_string), account: account.map(str::to_string) };
         let before = self.tabs.active;

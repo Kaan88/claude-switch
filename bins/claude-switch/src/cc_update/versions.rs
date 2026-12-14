@@ -78,12 +78,18 @@ impl AppState {
         }
         self.cc_update.seen.warned.push(version.clone());
         if let Some(path) = self.cc_update.remembered_path.clone() {
-            let mut remembered = super::list::Remembered::read(&path).unwrap_or_default();
-            if remembered.unchecked_said.contains(version) {
+            let mut already_said = false;
+            let _ = super::list::Remembered::update_locked(&path, |remembered| {
+                if remembered.unchecked_said.contains(version) {
+                    already_said = true;
+                    return false;
+                }
+                remembered.unchecked_said.push(version.clone());
+                true
+            });
+            if already_said {
                 return false;
             }
-            remembered.unchecked_said.push(version.clone());
-            let _ = remembered.write(&path);
         }
         let why = if self.cc_update.checked.withdrawn.contains(version) {
             "was withdrawn from the versions the compatibility check passed"

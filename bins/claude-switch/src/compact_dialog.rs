@@ -774,10 +774,6 @@ impl Compact {
         }
         let Some(data) = self.data.clone() else { return };
         let Source::Real(roots) = &st.source else { return };
-        let program = match runner::claude() {
-            Ok(program) => program,
-            Err(e) => return self.error(e),
-        };
         // The account the session's tab runs as, then the one it opens as ("Hand over to X":
         // the account at its limit may not answer).
         let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
@@ -799,6 +795,7 @@ impl Compact {
         crate::auto_handover::log_handover(roots, "dialog, Claude", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            let program = runner::claude()?;
             runner::make_with_claude(&program, &accounts, &data, &focus, || cancel.cancelled()).map(Update::Preview)
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
@@ -888,47 +885,27 @@ impl Compact {
             }
             return Ok(());
         }
-        let request = compact_open::prepare_in_window(
-            st,
-            &self.session,
-            (self.name.clone(), &name),
-            account,
-            &self.preview.text,
-            &saved,
-        )
-        .and_then(|request| request.with_agent(self.agent_name()))
-        .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
-        self.saved = Some(saved);
-        let id = request.id.clone();
+        self.saved = Some(saved.clone());
         // What the summary covered, not the transcript at this click: turns added while it was
         // written in the background must keep the original.
         let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
-        let opened = if self.json_wanted() {
-            // As New session's box: a one-off JSON tab, not remembered, and the terminal with
-            // its reason when it cannot be one.
-            let refused = st.json_once_refused();
-            let mut result = Ok(());
-            st.start_json_once(now, refused, |st| {
-                result = st.open_handover_tab(request);
-                result.is_ok()
-            });
-            if let (Ok(()), Some(why)) = (&result, refused) {
-                st.toast(format!("Not in JSON mode: {why}. The handover runs through the terminal."), now);
-            }
-            result
-        } else {
-            st.open_handover_tab(request)
-        };
-        opened.inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
-        if self.delete_original {
-            if let Some(stamp) = original
-                && let Some(job) = st.compact.launched.get_mut(&id)
-            {
-                job.delete = Some((self.name.clone(), stamp));
-            } else {
-                st.warn("The original session was kept", "Its transcript could not be checked.".into());
-            }
-        }
+        let delete_original = self.delete_original.then(|| (self.name.clone(), original));
+        st.open_handover_when_ready(
+            now,
+            compact_open::HandoverOpen {
+                session: self.session.clone(),
+                names: (self.name.clone(), name),
+                account: account.clone(),
+                text: self.preview.text.clone(),
+                saved,
+                agent: self.agent_name().map(str::to_owned),
+                percent: None,
+                json_once: self.json_wanted(),
+                delete_original,
+                expected_marks: None,
+            },
+        )
+        .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         Ok(())
     }
 

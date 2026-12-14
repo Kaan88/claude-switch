@@ -86,8 +86,8 @@ pub fn run_unseen(
 ) -> io::Result<()> {
     let mut launch = launch.clone();
     launch.program = resolve_native(&launch.program)?;
-    let command = crate::term::command(&launch);
     let _own_guard = crate::cc_update::own::guard_spawn(&launch.program)?;
+    let command = crate::term::command_with_exec(&launch, _own_guard.as_ref().and_then(|g| g.exec_path()));
     before_spawn()?;
     let mut pty = mdshared_pty::Pty::spawn(&command, 200, 30, || {})?;
     let start = Instant::now();

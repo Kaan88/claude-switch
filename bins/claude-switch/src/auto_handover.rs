@@ -2587,20 +2587,10 @@ impl AppState {
         }
         // The chosen writer first, then Claude (`helpers::handover_order`); both failing stops as before.
         let order = self.config.helpers.handover_order(&self.config.compact);
-        let opencode = order.iter().find_map(|w| match w {
+        let opencode_model = order.iter().find_map(|w| match w {
             claude_switch_core::helpers::Writer::OpenCode(model) => Some(model.clone()),
             claude_switch_core::helpers::Writer::Claude => None,
         });
-        let opencode = opencode.and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
-        let claude = crate::compact_runner::claude();
-        let claude = match (claude, &opencode) {
-            (Ok(program), _) => Some(program),
-            (Err(_), Some(_)) => None,
-            (Err(e), None) => {
-                t.handover_card = Some(card);
-                return self.auto_failed(tab, &session.id, &e);
-            }
-        };
         // The account the tab runs as writes (a transcript's folder cannot say: linked `projects`).
         let owners: Vec<_> = claude_switch_core::helpers::writer_accounts(&self.config, Some(&account), &account)
             .into_iter()
@@ -2627,18 +2617,19 @@ impl AppState {
             // Read here, off the window's thread: the new tab's agent is then known (review M4).
             let _ = claude_switch_core::sessions::agent_setting(&file);
             let focus = data.chosen_focus(&prefs).1;
+            let opencode =
+                opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
             let first = opencode.as_ref().map(|(program, model)| {
                 crate::compact_runner::make(&roots, program, model, &data, &focus, || cancel.cancelled())
             });
-            let model = opencode.as_ref().map(|(_, model)| model.clone()).unwrap_or_default();
-            write_in_order(
-                first,
-                claude.as_ref().map(|program| {
-                    || crate::compact_runner::make_with_claude(program, &owners, &data, &focus, || cancel.cancelled())
-                }),
-                cancel.cancelled(),
-                |why| *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why)),
-            )
+            let model = opencode.as_ref().map(|(_, model)| (*model).to_owned()).unwrap_or_default();
+            let claude_fallback = || {
+                let program = crate::compact_runner::claude()?;
+                crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, || cancel.cancelled())
+            };
+            write_in_order(first, Some(claude_fallback), cancel.cancelled(), |why| {
+                *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
+            })
             .map(|text| Some((text, data.basis())))
         });
         match job {
@@ -3142,11 +3133,22 @@ impl AppState {
             found,
             account,
         );
-        let request =
-            crate::compact_open::prepare_in_window(self, session, (from.to_owned(), &name), account, text, &saved)?
-                .with_agent(agent.as_deref())?;
         let _ = sampled;
-        self.open_handover_tab_at(request, percent)?;
+        self.open_handover_when_ready(
+            Instant::now(),
+            crate::compact_open::HandoverOpen {
+                session: session.clone(),
+                names: (from.to_owned(), name),
+                account: account.to_owned(),
+                text: text.to_owned(),
+                saved,
+                agent,
+                percent,
+                json_once: false,
+                delete_original: None,
+                expected_marks: None,
+            },
+        )?;
         // Automatic handovers keep the original at handover time so the successor can read its
         // transcript; periodic cleanup recycles it once the successor ends or hands over again
         // (owner, 2026-12-14).
