@@ -211,13 +211,24 @@ fn make_session(st: &AppState, id: &str, file: &Path) -> Session {
 }
 
 fn fixture(tag: &str) -> Fixture {
-    let root = crate::testing::unique(tag);
+    fixture_with_root(crate::testing::unique(tag), "home", "appdata", "C--work-dup")
+}
+
+#[cfg(windows)]
+fn short_fixture(tag: &str) -> Fixture {
+    // Keep the temp path well under the 200 UTF-16 unit Recycle Bin limit even on long CI temp dirs.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let root = std::env::temp_dir().join(format!("{tag}-{}-{nanos:x}", std::process::id()));
+    fixture_with_root(root, "h", "a", "w")
+}
+
+fn fixture_with_root(root: PathBuf, home: &str, appdata: &str, project_name: &str) -> Fixture {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     #[cfg(unix)]
     let root = root.canonicalize().unwrap();
-    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
-    let project = roots.primary_cli_dir().join("projects").join("C--work-dup");
+    let roots = Roots { home: root.join(home), appdata: root.join(appdata) };
+    let project = roots.primary_cli_dir().join("projects").join(project_name);
     let long = project.join(format!("{LONG}.jsonl"));
     let copy = project.join(format!("{COPY}.jsonl"));
     put_old(&long, &[turn("user", "fix it", "1"), turn("assistant", "done", "2"), turn("user", "more", "3")]);
@@ -742,7 +753,7 @@ fn a_live_tab_is_dropped_while_a_sleeping_tab_stays_listed_and_disabled() {
 #[cfg(windows)]
 #[test]
 fn selected_hidden_duplicates_require_confirmation_and_move_to_recycle_bin() {
-    let mut f = fixture("d-rm");
+    let mut f = short_fixture("rm");
     let bin = Arc::new(claude_switch_core::delete::FolderBin::new(f.root.join("bin"), f.root.clone()));
     f.st.recycle = bin.clone();
 
