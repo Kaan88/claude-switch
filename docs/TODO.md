@@ -49,9 +49,6 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
-- **Housekeeping is one long list** (owner, 2026-12-14): the page is "pretty useless as it's just a gigantic
-  list". Rework it so it helps decide what to clean up (grouped, sorted by size, what is safe to remove first),
-  not one list of everything found.
 - **A refused ChatGPT handover is offered again after a restart** (2026-12-13): the ChatGPT link opens off the window thread (`shell_open.rs`), and the handover is marked opened as soon as the call is queued, as it was before, so when the shell refuses the link, a restart does not offer the saved handover again; the error names the saved file instead. Make it offerable: save the exact submitted text as an unopened handover before queueing, mark it opened only when the shell accepted the link (a callback on the worker), and keep a refusal from leaving older revisions' marks behind (`.unopened` markers of the arrival copy and of earlier edits; startup offers only the newest per session). Start from branch `fix/handover-retry` (head 7faffe34: `keep_unopened`, `save_unopened_replacing`, `settle_opened`, `retire_unopened`, `supersedes:` line in the marker, `on_ok` on the shell queue), which was reviewed seven times and is not finished. Open findings of the seventh review: (1) a normal retry of an unchanged recovered handover rewrites its marker without `supersedes`, so its chain is lost; (2) a second edit can delete an intermediate marker that holds the only link of the chain; (3) the writer accepts any predecessor file name and any session, where it should accept only a kept handover of the same session. Consider a simpler design before finishing that one (for example one marker per review holding the list of files it covers). Test: refusal, restart, retry, second restart offers nothing; an unrelated older review of the same session keeps its mark.
 - **Cards for pastes in sent messages** (split from PR #45): continue on `feat/sent-paste-cards` at
   `07600189`. The preserved branch has conversation cards, Find, the text viewer, and a
@@ -207,6 +204,10 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Housekeeping groups findings by kind, largest first** (owner, 2026-12-14; merged 2026-12-14, PR #61): a summary
+  line with total size and the biggest groups, collapsible groups (small ones start collapsed), items sorted by size,
+  a "likely safe" hint only where the scan knows the facts; still list-only. Checked: `cargo test --workspace`
+  (3,232 passed), CI on Windows and Linux, CodeQL. Not checked: the page on the owner's real data.
 - **A handed-over session is removed once its successor is done** (owner, 2026-12-14; merged 2026-12-14, PR #64):
   once the successor's tab has ended or it has handed over again, the old session goes to the Recycle Bin with Delete
   session's checks; pinned or changed sessions and ones whose successor never started stay; one notice for the
