@@ -187,13 +187,9 @@ pub fn make_with_claude(
     with_each_account(accounts, &cancelled, |account| {
         data.make(focus, compact::PART_CHARS, |request| {
             let prompt = format!("{}{request}", claude_switch_core::helpers::CLAUDE_SUMMARIZER);
-            claude_switch_core::naming::ask_claude(
-                crate::cc_update::own::headless(program)?,
-                account,
-                &prompt,
-                &cancelled,
-            )
-            .map_err(|e| format!("Claude did not write the summary on {}: {e}", account.name))
+            let headless = crate::cc_update::own::headless(program)?;
+            claude_switch_core::naming::ask_claude(headless.program(), account, &prompt, &cancelled)
+                .map_err(|e| format!("Claude did not write the summary on {}: {e}", account.name))
         })
     })
 }
@@ -217,10 +213,10 @@ pub(crate) fn with_each_account<A>(
 
 /// Claude Code's program, for the Claude writer.
 pub fn claude() -> Result<PathBuf, String> {
-    if let Some(result) = crate::cc_update::own::program_for(Path::new("claude")) {
+    if let Some(result) = crate::cc_update::own::program_for_worker(Path::new("claude")) {
         return result.map_err(|e| e.to_string());
     }
-    crate::run::native_program(Path::new("claude"))
+    crate::run::native_program_worker(Path::new("claude"))
         .map_err(|_| "Claude Code's CLI was not found, so Claude cannot write the handover.".to_owned())
 }
 

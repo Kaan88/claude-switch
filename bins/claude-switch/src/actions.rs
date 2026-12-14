@@ -1586,7 +1586,7 @@ impl AppState {
                 approval.map(DesktopApproval::new),
                 done,
                 stamp,
-                crate::run::native_program,
+                crate::run::native_program_worker,
             );
             self.desktop_folder_open = self
                 .desktop_job

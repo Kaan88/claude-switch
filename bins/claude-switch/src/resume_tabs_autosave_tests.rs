@@ -888,6 +888,43 @@ fn a_hidden_json_restore_reserves_at_spawn_and_refuses_a_session_opened_elsewher
 }
 
 #[test]
+fn a_deferred_json_tab_whose_initial_reservation_expired_refuses_another_windows_reservation() {
+    let scratch = crate::testing::Scratch::created("cs-json-restore-expired-race");
+    let (mut app, _) = crate::testing::owner_session(&scratch, A);
+    app.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+    let roots = app.source.roots().unwrap().clone();
+    let history = claude_switch_core::launch::history_file(&roots);
+    // An old expired reservation from an earlier run is already in history.json.
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(&history, serde_json::json!({ A: { "account": "work", "at": 1u64 } }).to_string()).unwrap();
+
+    let tab = restore_waiting_json_tab(&mut app, None);
+    app.show_tab(crate::tabs::SESSIONS);
+
+    // Another window opens the session while the restored JSON tab stays hidden, taking a fresh
+    // launch reservation before Claude Code has even written its running-session record.
+    let other_window = claude_switch_core::launch::reserve(&roots, &app.config, A, "work").unwrap();
+    other_window.finish(true).unwrap();
+
+    app.show_tab(tab);
+    assert!(app.drain_stream_tabs(Instant::now()));
+    assert!(app.streams.spawned.is_none(), "must not race the other window's launch reservation");
+    let message = app.info.as_ref().unwrap().message();
+    assert!(
+        message.contains("already") || message.contains("opened a moment ago") || message.contains("started"),
+        "unexpected refusal: {message}"
+    );
+
+    // Once the other window's reservation has expired (and no running record exists), starting
+    // the tab succeeds and records its own reservation.
+    std::fs::write(&history, serde_json::json!({ A: { "account": "work", "at": 1u64 } }).to_string()).unwrap();
+    assert!(app.start_stream_tab(tab, Instant::now()));
+    assert!(app.streams.spawned.is_some());
+    let records: serde_json::Value = serde_json::from_slice(&std::fs::read(history).unwrap()).unwrap();
+    assert!(records[A]["at"].as_u64().unwrap() > 1, "spawn must write a fresh reservation");
+}
+
+#[test]
 fn a_json_open_waiting_for_trust_reserves_only_at_spawn() {
     use crate::dialogs::{self, Dialog, Pending};
 

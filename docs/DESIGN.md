@@ -3652,16 +3652,32 @@ The startup update can create this copy even when Claude Code is absent from the
   previous release and releases in use. Cleanup runs outside the compatibility lookup's
   deadline. The installer holds the lock from staging through publication.
 - **Launching.** Terminal and JSON tabs, reopened tabs, handovers and other Claude Code calls
-  resolve the same private release. A missing or broken copy or an unsupported platform stops
-  the launch with a reason. A missing or broken copy also gets reinstall instructions. Only a
+  resolve the same private release. Private-copy selection, `active.json` and file metadata reads
+  run on a background worker rather than the window thread (`cc_update/own.rs`, `cc_follow_own`,
+  and the startup lookup worker), so an unresponsive redirected settings folder cannot stall
+  startup or opening a tab. When the active copy is missing or broken and reinstalling is
+  unavailable (for example offline or with startup updates off), Switch offers the previous
+  private release recorded in `active.json` only if it is not withdrawn and passes the same
+  signed-manifest, SHA-256 and `--version` verification; otherwise the launch stops with a reason
+  and reinstall instructions. An unsupported platform also stops the launch with a reason. Only a
   release selected by `active.json` counts, so the old private installer layout requires a fresh
   startup install. With startup updates off, the existing checked copy remains selected. Switch
-  resolves the binary and its environment when a deferred JSON tab starts. Workers authenticate
+  resolves the binary and its environment—and acquires the launch-time resume reservation—when a
+  deferred JSON tab starts rather than while it waits hidden. Workers authenticate
   the stored manifest and hash the installed executable before the version probe. Switch reuses the
   result while the executable and proof files match their verified identities, sizes and timestamps,
-  including filesystem change time. It checks the file stamps again at launch. Existing copies
-  without the signed files need reinstalling. Terminal restore keeps its pending row until the probe
-  finishes, and a failed reopen leaves the saved tab available for retry.
+  including filesystem change time. Verification is bound to process creation (`SpawnGuard`): on
+  Windows, Switch keeps the verified executable open with `FILE_SHARE_READ` (denying writes,
+  deletes and renames) and locks its three release directories without `FILE_SHARE_DELETE` from
+  the final check through `CreateProcessW` (in `Probe::run`, `Term::spawn`, `spawn_stream`,
+  `run_checked`, `run_unseen` and headless calls); on Linux, Switch holds an
+  `O_NOFOLLOW | O_CLOEXEC` file descriptor and executes ELF binaries through `/proc/self/fd/<fd>`
+  (preserving `argv[0]`) for `Command`-based spawns (`read_own_version`, `Child::spawn`,
+  `run_checked`) while keeping the open-handle check for PTY spawns and scripts; on macOS, Switch
+  holds an `O_NOFOLLOW | O_CLOEXEC` file descriptor through spawn alongside the final stamp check.
+  Existing copies without the signed files need reinstalling. Terminal restore keeps its pending
+  row until the selection and probe worker finishes, and a failed reopen leaves the saved tab
+  available for retry.
   Switch starts this copy with `DISABLE_AUTOUPDATER=1`, including headless requests, and leaves the system installation, shell profiles
   and persistent PATH alone.
 

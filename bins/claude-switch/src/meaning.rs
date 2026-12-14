@@ -107,8 +107,8 @@ impl Route {
         match self {
             Self::Demo => Ok(demo_answer(request)),
             Self::Claude { program, account } => {
-                naming::ask_claude(crate::cc_update::own::headless(program)?, account, request, cancelled)
-                    .map_err(|e| e.to_string())
+                let headless = crate::cc_update::own::headless(program)?;
+                naming::ask_claude(headless.program(), account, request, cancelled).map_err(|e| e.to_string())
             }
             Self::OpenCode { program, model } => {
                 crate::compact_runner::search_request(program, model, request, cancelled)

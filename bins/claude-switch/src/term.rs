@@ -136,7 +136,7 @@ impl Term {
     /// on output and at the end.
     pub fn spawn(command: &Command, size: (u16, u16), wake: impl Fn() + Send + Sync + 'static) -> io::Result<Term> {
         let started_ms = claude_switch_core::usage::now_ms() as i64;
-        crate::cc_update::own::guard_spawn(Path::new(command.program()))?;
+        let _own_guard = crate::cc_update::own::guard_spawn(Path::new(command.program()))?;
         let pty = Pty::spawn(command, size.0, size.1, wake)?;
         let mut t = Term::for_command(command, size);
         t.pty = Some(pty);
