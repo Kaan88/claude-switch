@@ -9,9 +9,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.
 - **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
   top down. Items under "Owner's live checks", "Parked by the owner" and "Belongs elsewhere" are not work to start.
-- **Compatibility issues #40 and #42:** Claude Code 2.1.341 and 2.1.346 failed the daily check against 0.1.22;
-  the readers are fixed in 0.1.23. The scheduled run skips versions it has checked, so once 0.1.23 is published,
-  start `cli-compat` by hand from `main` to check and publish 2.1.346 again, then close both issues.
+- **Compatibility check (2026-12-14):** 2.1.346 passed whole in a local run (`tools/cli-compat.ps1`, PowerShell 7,
+  account idiot) and was published on v0.1.23 by hand (`tools/publish-claude-code-ok.ps1`); #40 and #42 are closed.
+  **The CI token `CLAUDE_CODE_OAUTH_TOKEN` has expired** (owner), so the daily `cli-compat` run cannot check new
+  versions until the owner makes a new one with `claude setup-token`; until then, check locally and publish by hand.
 - **DeepSeek for the check was tried and dropped (2026-12-14, PR #58 closed, issue #59):** Claude Code runs on
   DeepSeek's Anthropic-compatible API and all nine JSON-mode scenarios passed, but 34 of 37 terminal scripts differ
   (model and billing footer, picker, first-party settings), so it cannot stand in for the real screens. The secret
