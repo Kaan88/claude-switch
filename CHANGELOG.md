@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Custom handover context size per tab.** Each Claude tab can override Settings › Handovers › "Hand over at" from the tab context menu, command palette, or right-clicking Chat's Context chip (same choices plus "Use the setting"); the override applies to both fixed and agent triggers, shows on the Context chip and tooltips, follows the tab across handovers, survives tab save/restore, and stays unaffected by changes to the global setting.
+
 - **Housekeeping… explains why every group stays list-only.** No group's removal can be proved to preserve work through path-based Recycle Bin/Trash calls without writing Git commands or risking unmarked handover notes, repurposed build folders or forgotten import sources, so Housekeeping keeps all five kinds read-only and states the reason in each group's hint.
 - **Housekeeping… groups findings by kind, largest first.** A summary line at the top shows total size and the biggest groups; each group is a collapsible section (small and empty groups start collapsed, and toggles stay remembered while the page is open) with items sorted by size, a plain safety hint from what the scan knows, and non-destructive Open folder and Copy actions.
 - **Handed-over sessions are removed once their successor is done.** Automatic handovers keep the old session while the new one works (so it can read the old transcript), and Switch moves the old session to the Recycle Bin (or Trash on Linux and macOS) once its successor ends or hands over again, including older sessions in a handover chain. Pinned sessions, originals that gained new turns, and sessions whose successor never started stay. Controlled by Settings › Handovers › "Remove a handed-over session once its successor is done" (on by default).

@@ -133,6 +133,7 @@ pub const OPEN_JSON_CLI: u32 = 36;
 const CHAT_LAYOUT: u32 = 30;
 const SET_TOPIC: u32 = 31;
 const SET_GOAL: u32 = 249;
+const TAB_HANDOVER_POINT: u32 = 254;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
@@ -329,6 +330,15 @@ impl AppState {
             SET_GOAL => {
                 if let Some(id) = self.tabs.shown().map(|t| t.id) {
                     self.goal_dialog(id);
+                }
+            }
+            TAB_HANDOVER_POINT => {
+                if let Some(id) = self.tabs.shown().filter(|t| t.pane.is_some()).map(|t| t.id) {
+                    let anchor = self
+                        .rect_of(crate::state::Target::Chat(crate::view::chat::Control::Context))
+                        .or_else(|| self.rect_of(crate::state::Target::Tab(id)))
+                        .unwrap_or(Rect::new(200.0, 80.0, 0.0, 0.0));
+                    self.tab_handover_point_menu(id, anchor);
                 }
             }
             PASTE => self.paste(),
@@ -1778,11 +1788,15 @@ impl AppState {
                 entries.push(Entry::new(NEXT_PANE, "Next pane").group(0));
             }
         }
-        if self.tabs.shown().is_some_and(|tab| tab.pane.is_some()) {
+        if let Some(tab) = self.tabs.shown().filter(|tab| tab.pane.is_some()) {
             entries.push(Entry::new(CHAT_LAYOUT, "Switch Chat / Terminal (F6 works while this list is open)").group(0));
+            let point_hint = match tab.auto.point {
+                Some(p) => format!("tab: {}", crate::auto_handover::point_short_label(p)),
+                None => format!("setting: {}", crate::auto_handover::point_short_label(self.config.compact.auto_point)),
+            };
+            entries.push(Entry::new(TAB_HANDOVER_POINT, "Hand over at…").hint(point_hint).group(0));
             if self.chat_active() {
-                let label =
-                    if self.tabs.shown().is_some_and(|t| t.goal.is_some()) { "Edit goal…" } else { "Set goal…" };
+                let label = if tab.goal.is_some() { "Edit goal…" } else { "Set goal…" };
                 entries.push(Entry::new(SET_GOAL, label).group(0));
             }
             if !self.chat_active() {

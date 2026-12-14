@@ -169,6 +169,8 @@ pub enum MenuKind {
     OpenAs,
     Row,
     Tab(u64),
+    /// Per-tab automatic handover point override menu (`tabcontrols::tab_handover_point_menu`).
+    TabHandoverPoint(u64),
     Chat(u64, crate::view::chat::MenuMode),
     /// Cut, Copy, Paste, Select all on a text field.
     Field(crate::fieldmouse::FieldId),

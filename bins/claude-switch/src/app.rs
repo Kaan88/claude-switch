@@ -39,7 +39,7 @@ impl AppState {
             .map(|(_, t)| *t)
     }
 
-    fn rect_of(&self, t: Target) -> Option<Rect> {
+    pub(crate) fn rect_of(&self, t: Target) -> Option<Rect> {
         self.hits.iter().rev().find(|(_, h)| *h == t).map(|(r, _)| *r)
     }
 
@@ -295,6 +295,7 @@ impl AppState {
                     Some(self.row_anchor.take().unwrap_or(Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0)))
                 }
                 MenuKind::Tab(tab) => return self.tab_menu_chosen(cx.now(), tab, id),
+                MenuKind::TabHandoverPoint(tab) => return self.tab_handover_point_chosen(cx.now(), tab, id),
                 MenuKind::Chat(tab, mode) => return self.chat_menu_chosen(cx, tab, mode, id),
                 MenuKind::Field(field) => return self.field_menu_chosen(field, id),
                 MenuKind::Conversation(tab) => return self.conversation_menu_chosen(cx, tab, id),
