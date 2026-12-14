@@ -76,12 +76,17 @@ fn a_state_file_reads_into_a_job_and_its_log_is_the_file_beside_it() {
     let text = state(
         "job_a_1-fix",
         "running",
-        json!({"label": "fix the scan", "running": 1_000_500, "childPid": 77, "lastEvent": 1_060_000,
+        json!({"label": "fix the scan", "effort": "high", "running": 1_000_500, "childPid": 77, "lastEvent": 1_060_000,
                "inFlight": {"label": "bash cargo test", "since": 1}}),
     );
     let job = Job::parse("job_a_1-fix", text.as_bytes(), &t.0, 1_070_000).unwrap();
     assert_eq!(job.name(), "fix the scan");
-    assert_eq!((job.worker.as_deref(), job.model.as_deref()), (Some("flash"), Some("provider/model-a")));
+    assert_eq!(
+        (job.worker.as_deref(), job.model.as_deref(), job.effort.as_deref()),
+        (Some("flash"), Some("provider/model-a"), Some("high"))
+    );
+    let no_effort = state("job_a_1-fix", "running", json!({}));
+    assert_eq!(Job::parse("job_a_1-fix", no_effort.as_bytes(), &t.0, 1).unwrap().effort, None);
     assert_eq!(job.state, State::Running);
     assert_eq!((job.owner, job.child_pid), (Some(4242), Some(77)));
     assert_eq!(job.in_flight.as_deref(), Some("bash cargo test"));

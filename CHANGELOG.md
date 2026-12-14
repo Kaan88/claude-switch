@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Worker jobs show their effort or runner default instead of "unknown".** The Workers tab and Agents panel show the job's `effort` when set, else the worker's `effort` from `workers.json`, else the runner's known default (`high (default)` for Antigravity Neon, `medium (default)` for other Antigravity models), else `default`.
 - **Custom handover context size per tab.** Each Claude tab can override Settings › Handovers › "Hand over at" from the tab context menu, command palette, or right-clicking Chat's Context chip (same choices plus "Use the setting"); the override applies to both fixed and agent triggers, shows on the Context chip and tooltips, follows the tab across handovers, survives tab save/restore, and stays unaffected by changes to the global setting.
 
 - **Warnings when two accounts share a login, and named owners when no account has a session's login.** When two accounts are signed in to the same Claude Code login, Switch warns in the account list, the main window bar and Accounts, naming both accounts and the email with Sign in right beside it. When plain Open is asked to resume a session whose recorded owner matches no current account, Switch names the login's email (from its remembered logins or `.claude.json` backups) and offers to sign that account back in, open as another account, or choose with Open as….

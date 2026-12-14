@@ -91,6 +91,17 @@ pub(crate) fn job_effort(call: Option<&str>, worker: Option<&str>) -> Option<Str
     })
 }
 
+/// The effort a Workers tab job ran at: the state file's own `effort`, else the worker's `effort`
+/// from `workers.json`, else the runner's known default (e.g. `"high (default)"` for Antigravity
+/// Neon), else `"default"`. Never `"unknown"`.
+pub(crate) fn bridge_job_effort(job: &claude_switch_core::bridge::Job) -> String {
+    KNOWN.with(|k| {
+        let k = k.borrow();
+        let workers = k.as_ref().map(|k| k.workers.as_slice()).unwrap_or(&[]);
+        workers::bridge_job_effort(job.effort.as_deref(), job.worker.as_deref(), job.model.as_deref(), workers)
+    })
+}
+
 fn known() -> Known {
     KNOWN.with(|k| k.borrow().clone()).unwrap_or_default()
 }
@@ -432,6 +443,16 @@ mod tests {
         assert_eq!(job_effort(None, None).as_deref(), Some("high (Claude Code's setting)"), "the default worker");
         assert_eq!(job_effort(None, Some("unknown")), None);
         assert_eq!(job_effort(Some("max"), Some("unknown")).as_deref(), Some("max"));
+        let agy_file = serde_json::json!({"workers": {
+            "agy-neon-edit": {"runs": "antigravity", "model": "gemini-4-neon"},
+            "agy-flash": {"runs": "agy", "model": "gemini-4-flash"},
+            "custom": {"runs": "custom-cli"}
+        }});
+        remember(Known { installed: true, workers: workers::list(&agy_file), defaults: Defaults::default() });
+        assert_eq!(job_effort(None, Some("agy-neon-edit")).as_deref(), Some("high (default)"));
+        assert_eq!(job_effort(None, Some("agy-flash")).as_deref(), Some("medium (default)"));
+        assert_eq!(job_effort(None, Some("custom")).as_deref(), Some("default"));
+        assert_eq!(job_effort(Some("low"), Some("agy-neon-edit")).as_deref(), Some("low"));
         KNOWN.with(|k| *k.borrow_mut() = None);
     }
 
