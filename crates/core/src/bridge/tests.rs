@@ -82,11 +82,18 @@ fn a_state_file_reads_into_a_job_and_its_log_is_the_file_beside_it() {
     let job = Job::parse("job_a_1-fix", text.as_bytes(), &t.0, 1_070_000).unwrap();
     assert_eq!(job.name(), "fix the scan");
     assert_eq!(
-        (job.worker.as_deref(), job.model.as_deref(), job.effort.as_deref()),
-        (Some("flash"), Some("provider/model-a"), Some("high"))
+        (job.worker.as_deref(), job.model.as_deref(), job.effort.as_deref(), job.effort_default),
+        (Some("flash"), Some("provider/model-a"), Some("high"), false)
     );
+    let default_effort = state("job_a_1-fix", "running", json!({"effort": "high", "effortDefault": true}));
+    let parsed_default = Job::parse("job_a_1-fix", default_effort.as_bytes(), &t.0, 1).unwrap();
+    assert_eq!((parsed_default.effort.as_deref(), parsed_default.effort_default), (Some("high"), true));
+    let false_default = state("job_a_1-fix", "running", json!({"effort": "high", "effortDefault": false}));
+    let parsed_false = Job::parse("job_a_1-fix", false_default.as_bytes(), &t.0, 1).unwrap();
+    assert_eq!((parsed_false.effort.as_deref(), parsed_false.effort_default), (Some("high"), false));
     let no_effort = state("job_a_1-fix", "running", json!({}));
-    assert_eq!(Job::parse("job_a_1-fix", no_effort.as_bytes(), &t.0, 1).unwrap().effort, None);
+    let parsed_none = Job::parse("job_a_1-fix", no_effort.as_bytes(), &t.0, 1).unwrap();
+    assert_eq!((parsed_none.effort, parsed_none.effort_default), (None, false));
     assert_eq!(job.state, State::Running);
     assert_eq!((job.owner, job.child_pid), (Some(4242), Some(77)));
     assert_eq!(job.in_flight.as_deref(), Some("bash cargo test"));

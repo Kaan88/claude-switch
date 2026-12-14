@@ -7,7 +7,8 @@
 //! The state's fields, as the bridge writes them: `id`, `owner` (the pid of the server instance
 //! that runs it), `status` (`queued`, `running`, `done`, `failed`, `cancelled`, `timeout`),
 //! `started`, `running` and `finished` (ms since 1970), `directory`, `label`, `worker`, `model`,
-//! `effort` (optional, from bridge 4.5.1 when the run passed one or the worker defines one),
+//! `effort` (optional, from bridge 4.5.1 when the run passed one or the worker defines one;
+//! bridge 0.6.0 also writes it for a runner default alongside `effortDefault: true`),
 //! `lastTool`, `inFlight` (`{label, since}` or null), `waiting` (why it is queued), `childPid` (the
 //! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
 //! `queued` in its file; the bridge then calls it lost, and so does Switch ("owner gone").
@@ -120,6 +121,9 @@ pub struct Job {
     pub worker: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// True when `effort` was resolved from the runner's default (`effortDefault: true`) rather
+    /// than set on the call or worker.
+    pub effort_default: bool,
     pub directory: PathBuf,
     pub state: State,
     /// Its server instance has exited while the file still says queued or running: the job can
@@ -190,6 +194,7 @@ impl Job {
             worker: text("worker"),
             model: text("model"),
             effort: text("effort"),
+            effort_default: v.get("effortDefault").and_then(Value::as_bool).unwrap_or(false),
             directory: str_field(&v, "directory").map(|s| PathBuf::from(plain(s, MAX_PATH))).unwrap_or_default(),
             state: State::parse(str_field(&v, "status").unwrap_or("")),
             owner_gone: false,

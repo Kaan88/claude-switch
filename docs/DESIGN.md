@@ -520,9 +520,11 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   state file is read whole up to 1 MiB and parsed again only when its size or modification time
   changed (`bridge::Scanner`); its fields are listed in the module. The list shows queued and
   running jobs first, then the 150 most recently ended, each newest first: the label (else the id),
-  worker, model and effort (the state file's `effort` when present, else the worker's `effort` in
-  `workers.json`, else the runner's known default such as `high (default)` for Antigravity Neon or
-  `medium (default)` for other Antigravity models, else `default`), folder, running time and last
+  worker, model and effort (the state file's `effort` when present — shown as `<effort> (default)`
+  when the bridge also writes `effortDefault: true` for a runner default, otherwise as is — else
+  the worker's `effort` in `workers.json`, else the runner's known default such as `high (default)`
+  for Antigravity Neon or `medium (default)` for other Antigravity models, else `default`), folder,
+  running time and last
   tool (the call in flight while one runs). A job
   whose file says queued or running but whose `owner` pid has exited, or now belongs to a process
   created after the job, is **Owner gone** (the bridge's "lost"); its time stops at its last save.
