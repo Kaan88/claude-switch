@@ -57,8 +57,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   previous session's own handover note (unverified)…"). That is a handover pair, and the owner counts it as a
   duplicate (2026-12-14: "why leave rollover copies?"). Automatic handover keeps the old session on purpose (the
   new session's note points to its transcript, and nothing is deleted unattended), but nothing clears it later.
-  Proposed: Clean up duplicates also lists sessions handed over more than 7 days ago, each with its successor and
-  size, and recycles them with Delete session's checks; pinned ones and ones whose successor never started stay.
+  Decided (owner, 2026-12-14): the old session is deleted by itself, to the Recycle Bin with Delete session's
+  checks, once its successor no longer needs it: the successor's tab has ended, or the successor has itself
+  handed over. Not at the handover itself, as the new session's note sends it to the old transcript for details.
+  Pinned sessions and ones whose successor never started stay.
 - **Chat may not read the idle prompt when Claude Code is billed through an API key or another provider**
   (2026-12-14). In the DeepSeek trial run of `cli-compat` (issue #59, run 49182674037) the most common difference
   was Chat reading the idle prompt as `unknown`; the footer there shows the model and "API Usage Billing" instead
