@@ -237,12 +237,13 @@ pub fn lineage(session: Option<&str>, marks: &Marks) -> Vec<String> {
     lineage_from(&first_lower, &acyclic_parents(marks))
 }
 
-/// What the bridge's own state file says of a job (the same as its `list`): its label, worker and
-/// folder. The file names no effort. `None` when the file is gone or says nothing of these.
+/// What the bridge's own state file says of a job (the same as its `list`): its label, worker,
+/// effort (when written by bridge 4.5.1+) and folder. `None` when the file is gone or says nothing
+/// of these.
 pub fn from_job_file(dir: &Path, job: &str) -> Option<WorkerCall> {
     let job = super::Job::read(dir, job).ok()?;
     let directory = job.directory.to_str().filter(|d| !d.is_empty()).map(str::to_owned);
-    let call = WorkerCall { label: job.label, worker: job.worker, effort: None, directory };
+    let call = WorkerCall { label: job.label, worker: job.worker, effort: job.effort, directory };
     (call != WorkerCall::default()).then_some(call)
 }
 
@@ -489,6 +490,12 @@ mod tests {
         assert_eq!(got.worker.as_deref(), Some("flash"));
         assert_eq!(got.effort, None);
         assert_eq!(got.directory.as_deref(), Some("C:\\work"));
+        put(
+            &t.0.join("job_k3x_3.json"),
+            r#"{"id":"job_k3x_3","status":"running","label":"effort test","worker":"agy-neon-edit","effort":"xhigh"}"#,
+        );
+        let with_effort = from_job_file(&t.0, "job_k3x_3").unwrap();
+        assert_eq!(with_effort.effort.as_deref(), Some("xhigh"));
         assert_eq!(from_job_file(&t.0, "job_k3x_9"), None);
     }
 }

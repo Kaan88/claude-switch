@@ -719,6 +719,37 @@ fn folder_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+fn row_who(job: &BridgeJob) -> String {
+    let effort = crate::workers_page::bridge_job_effort(job);
+    [job.worker.as_deref(), job.model.as_deref(), Some(effort.as_str())]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn detail_facts(job: &BridgeJob, now: u64) -> [(&'static str, String); 8] {
+    let mut state = job.state_word().to_owned();
+    if let Some(waiting) = job.waiting.as_deref().filter(|_| job.state == bridge::State::Queued) {
+        state = format!("{state} ({waiting})");
+    }
+    let tool = match (&job.in_flight, &job.last_tool) {
+        (Some(now), _) if job.live() => format!("{now} (running)"),
+        (_, Some(last)) => last.clone(),
+        _ => "none".into(),
+    };
+    [
+        ("Worker", job.worker.clone().unwrap_or_else(|| "unknown".into())),
+        ("Model", job.model.clone().unwrap_or_else(|| "unknown".into())),
+        ("Effort", crate::workers_page::bridge_job_effort(job)),
+        ("Folder", job.directory.display().to_string()),
+        ("State", state),
+        (if job.live() { "Running for" } else { "Ran for" }, log::duration(job.elapsed_ms(now) / 1000)),
+        ("Last tool", tool),
+        ("Process", job.child_pid.map_or_else(|| "none yet".into(), |p| p.to_string())),
+    ]
+}
+
 fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     p.fill(area, pal.pane);
     st.workers.list_area = area;
@@ -784,7 +815,7 @@ fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         let state = job.state_word();
         let sw = p.text_right(Face::Semibold, 11.5, right, r.y + 13.0, state, state_color(pal, job));
         p.text(Face::Semibold, 13.5, x, r.y + 13.0, job.name(), pal.text, (right - x - sw - 12.0).max(0.0));
-        let who = [job.worker.as_deref(), job.model.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let who = row_who(job);
         p.text(Face::Ui, 12.0, x, r.y + 31.0, &who, pal.muted, right - x);
         let time = log::duration(job.elapsed_ms(now) / 1000);
         let tool = job.in_flight.as_deref().or(job.last_tool.as_deref()).unwrap_or("");
@@ -834,24 +865,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     p.text(Face::Mono, 11.5, x, y + 8.0, &job.id, pal.faint, w);
     y += 30.0;
     let now = now_ms();
-    let mut state = job.state_word().to_owned();
-    if let Some(waiting) = job.waiting.as_deref().filter(|_| job.state == bridge::State::Queued) {
-        state = format!("{state} ({waiting})");
-    }
-    let tool = match (&job.in_flight, &job.last_tool) {
-        (Some(now), _) if job.live() => format!("{now} (running)"),
-        (_, Some(last)) => last.clone(),
-        _ => "none".into(),
-    };
-    let facts = [
-        ("Worker", job.worker.clone().unwrap_or_else(|| "unknown".into())),
-        ("Model", job.model.clone().unwrap_or_else(|| "unknown".into())),
-        ("Folder", job.directory.display().to_string()),
-        ("State", state),
-        (if job.live() { "Running for" } else { "Ran for" }, log::duration(job.elapsed_ms(now) / 1000)),
-        ("Last tool", tool),
-        ("Process", job.child_pid.map_or_else(|| "none yet".into(), |p| p.to_string())),
-    ];
+    let facts = detail_facts(&job, now);
     for (label, value) in facts {
         p.text(Face::Ui, 12.0, x, y + 9.0, label, pal.muted, LABEL_W - 8.0);
         let color = if label == "State" { state_color(pal, &job) } else { pal.text };
