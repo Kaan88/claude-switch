@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Automatic handover is chosen by the agent unless you say otherwise.** Settings › Handovers › Automatic handover moment now defaults to "Chosen by the agent" (a config without the choice gets it); "At the threshold" stays one click away and a saved choice is kept. It only matters where automatic handover is on.
 - **The Workers tab shows Antigravity jobs.** It reads streamed messages, tool calls, command output previews, errors and the answer to each turn.
 
 ## 0.1.23 (2026-12-14)

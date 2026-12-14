@@ -3958,6 +3958,7 @@ ROLLOVER: READY",
         let prefs = compact::Preferences {
             auto: AutoHandover::Automatic,
             auto_point: HardPoint::Percent(40),
+            trigger: rollover::Mode::Fixed,
             ..Default::default()
         };
         let opus_sample = |context| Sample { model: Some("claude-opus-5-5".into()), ..sample(context, true) };
@@ -4116,8 +4117,12 @@ ROLLOVER: READY",
     #[test]
     fn due_only_after_the_turn_ended_past_the_threshold_and_while_on() {
         let none = Limits::default();
-        let mut prefs =
-            compact::Preferences { auto: AutoHandover::Ask, auto_point: HardPoint::Percent(50), ..Default::default() };
+        let mut prefs = compact::Preferences {
+            auto: AutoHandover::Ask,
+            auto_point: HardPoint::Percent(50),
+            trigger: rollover::Mode::Fixed,
+            ..Default::default()
+        };
         assert_eq!(due(&sample(99_999, true), &prefs, &none), None);
         assert_eq!(due(&sample(100_000, false), &prefs, &none), None, "never during a turn");
         assert_eq!(due(&sample(100_000, true), &prefs, &none), Some(50));
