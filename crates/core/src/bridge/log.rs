@@ -1,7 +1,8 @@
 //! A job's output: its `<id>.jsonl` event stream read from the tail, then incrementally as it
 //! grows, as the transcript reader does. The initial window covers the last [`START`] bytes
 //! and backs up to whole records. Each read decodes at most [`STEP`] bytes, a line longer than
-//! [`MAX_LINE`] is skipped, and at most [`KEEP`] entries are kept.
+//! [`MAX_LINE`] is skipped (Antigravity can recover a tool completion from its header), and
+//! at most [`KEEP`] entries are kept.
 //!
 //! A worker run by OpenCode writes `opencode run --format json` events:
 //! `{type: "text"|"reasoning"|"tool_use"|"step_start"|"step_finish"|"error", part: {...}}`, a tool
@@ -9,9 +10,12 @@
 //! `claude -p --output-format stream-json` messages: `system` (`init`, `api_retry`), `assistant`
 //! and `user` with `message.content` blocks, and the closing `result`. Codex writes app-server
 //! JSON-RPC frames or `codex exec --json` events. Both count as the same worker format.
+//! Antigravity writes `agy --output-format stream-json` events with `init`, `step_update` and
+//! `result` payloads.
 
+mod agy;
 mod codex;
-pub use codex::Pending;
+mod display;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -116,11 +120,26 @@ enum Format {
     OpenCode,
     ClaudeCode,
     Codex,
+    Antigravity,
     Mixed,
 }
 
 impl Format {
     fn event(v: &Value) -> Self {
+        match str_field(v, "event") {
+            Some("init") if v["conversation_id"].is_string() && v["init"]["tools"].is_array() => {
+                return Self::Antigravity;
+            }
+            Some("step_update")
+                if v["step_update"]["step_index"].is_u64() && v["step_update"]["step_type"].is_string() =>
+            {
+                return Self::Antigravity;
+            }
+            Some("result") if v["result"]["conversation_id"].is_string() && v["result"]["status"].is_string() => {
+                return Self::Antigravity;
+            }
+            _ => {}
+        }
         if v.get("method").is_some() {
             return Self::Codex;
         }
@@ -181,13 +200,28 @@ impl Entry {
     }
 }
 
+/// In-progress rows displayed below the job's history.
+#[derive(Clone, Default)]
+pub struct Pending {
+    codex: codex::Pending,
+    agy: agy::Pending,
+}
+
+impl Pending {
+    pub fn rows(&self, live: bool) -> Vec<Entry> {
+        let mut rows = self.codex.rows(live);
+        rows.extend(self.agy.rows(live));
+        rows
+    }
+}
+
 /// The tail of one job's event stream.
 pub struct Tail {
     path: PathBuf,
     format: Format,
     /// Where the next read starts.
     offset: u64,
-    /// The start of a line not yet ended.
+    /// The start of a line not yet ended, or just its header when skipping an oversized line.
     carry: Vec<u8>,
     /// Inside a line too long to keep: skip to its end.
     skipping: bool,
@@ -257,6 +291,15 @@ impl Tail {
     /// Reads what was appended since the last read (at most [`STEP`] bytes). True when entries
     /// changed. A file that shrank or was replaced is read again from its tail.
     pub fn read(&mut self) -> io::Result<bool> {
+        self.read_log(false)
+    }
+
+    /// Reads an ended job, where a complete record at EOF can lack its final newline.
+    pub fn read_finished(&mut self) -> io::Result<bool> {
+        self.read_log(true)
+    }
+
+    fn read_log(&mut self, finished: bool) -> io::Result<bool> {
         let file = File::open(&self.path)?;
         let meta = file.metadata()?;
         let created = meta.created().ok();
@@ -267,10 +310,10 @@ impl Tail {
             changed = true;
         }
         self.created = created;
-        Ok(self.read_available(file, len)? || changed)
+        Ok(self.read_available(file, len, finished)? || changed)
     }
 
-    fn read_available(&mut self, mut file: File, len: u64) -> io::Result<bool> {
+    fn read_available(&mut self, mut file: File, len: u64, finished: bool) -> io::Result<bool> {
         if self.offset == 0 && len > START {
             let (offset, skipping) = match initial_offset(&mut file, len) {
                 Ok(start) => start,
@@ -292,22 +335,32 @@ impl Tail {
             self.skipping = skipping;
             self.cut = self.offset > 0;
         }
-        if len == self.offset {
-            return Ok(false);
+        let before = self.revision;
+        if len != self.offset {
+            file.seek(SeekFrom::Start(self.offset))?;
+            let want = (len - self.offset).min(STEP as u64);
+            let mut bytes = Vec::with_capacity(want as usize);
+            file.take(want).read_to_end(&mut bytes)?;
+            self.offset += bytes.len() as u64;
+            self.feed(&bytes);
         }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let want = (len - self.offset).min(STEP as u64);
-        let mut bytes = Vec::with_capacity(want as usize);
-        file.take(want).read_to_end(&mut bytes)?;
-        self.offset += bytes.len() as u64;
-        let changed = self.feed(&bytes);
+        if finished
+            && self.offset == len
+            && !self.skipping
+            && self.switch.is_none()
+            && self.format != Format::Mixed
+            && let Ok(event) = serde_json::from_slice(&self.carry)
+        {
+            self.carry.clear();
+            self.record(Some(event), true);
+        }
         if let Some(format) = self.switch.take() {
             // Read again from the start (the next read), now in the format it turned out to be.
             self.reset();
             (self.format, self.chosen) = (format, true);
             return Ok(true);
         }
-        Ok(changed)
+        Ok(self.revision != before)
     }
 
     /// More than [`STEP`] bytes are waiting: read again soon.
@@ -330,42 +383,40 @@ impl Tail {
         self.interleaved = false;
     }
 
-    fn feed(&mut self, mut bytes: &[u8]) -> bool {
-        let before = self.revision;
-        while !bytes.is_empty() {
-            let Some(end) = bytes.iter().position(|&b| b == b'\n') else {
-                if !self.skipping {
-                    self.carry.extend_from_slice(bytes);
-                    if self.carry.len() > MAX_LINE {
-                        self.carry.clear();
-                        self.skipping = true;
-                    }
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && self.switch.is_none() {
+            let newline = bytes.iter().position(|&b| b == b'\n');
+            if !self.skipping {
+                self.carry.extend_from_slice(&bytes[..newline.unwrap_or(bytes.len())]);
+                if self.carry.len() > MAX_LINE {
+                    self.carry.truncate(8192);
+                    self.skipping = true;
                 }
-                break;
-            };
-            if self.switch.is_some() {
-                break;
             }
+            let Some(end) = newline else { break };
+            let line = std::mem::take(&mut self.carry);
             if self.skipping {
                 self.skipping = false;
-            } else {
-                self.carry.extend_from_slice(&bytes[..end]);
-                if self.carry.len() <= MAX_LINE {
-                    let line = std::mem::take(&mut self.carry);
-                    self.line(&line, true);
+                if self.format == Format::Antigravity
+                    && let Some(entry) = self.pending.agy.finish_oversized(&line)
+                {
+                    self.push(entry);
                 }
-                self.carry.clear();
+            } else {
+                self.line(&line, true);
             }
             bytes = &bytes[end + 1..];
         }
-        self.revision != before
     }
 
     fn line(&mut self, line: &[u8], show: bool) {
         if self.format == Format::Mixed || line.iter().all(u8::is_ascii_whitespace) {
             return;
         }
-        let event = serde_json::from_slice::<Value>(line).ok();
+        self.record(serde_json::from_slice(line).ok(), show);
+    }
+
+    fn record(&mut self, event: Option<Value>, show: bool) {
         let format = event.as_ref().map_or(Format::Unknown, Format::event);
         match (self.format, format) {
             (Format::Empty | Format::Unknown, _) => {
@@ -418,8 +469,19 @@ impl Tail {
             }
         }
         if show && let Some(v) = event {
-            let mut rows = entries(&v, format);
-            if format == Format::Codex && self.pending.observe(&v, &mut rows) {
+            let mut rows = Vec::new();
+            let pending_changed = match format {
+                Format::Antigravity => self.pending.agy.observe(&v, &mut rows),
+                Format::Codex => {
+                    rows = codex::entries(&v);
+                    self.pending.codex.observe(&v, &mut rows)
+                }
+                _ => {
+                    rows = entries(&v, format);
+                    false
+                }
+            };
+            if pending_changed {
                 self.revision += 1;
             }
             for entry in rows {
@@ -448,6 +510,11 @@ pub fn parse_line(line: &[u8]) -> Vec<Entry> {
 fn entries(v: &Value, format: Format) -> Vec<Entry> {
     match format {
         Format::Codex => return codex::entries(v),
+        Format::Antigravity => {
+            let mut rows = Vec::new();
+            agy::Pending::default().observe(v, &mut rows);
+            return rows;
+        }
         Format::ClaudeCode | Format::OpenCode => {}
         _ => return Vec::new(),
     }
@@ -596,7 +663,7 @@ mod tests {
         let path = dir.0.join("job_a_1.jsonl");
         put(&path, "{\"type\":\"text\",\"part\":{\"text\":\"replacement\"}}\n");
         let mut tail = Tail::new(&path);
-        assert!(!tail.read_available(File::open(&path).unwrap(), START * 2).unwrap());
+        assert!(!tail.read_available(File::open(&path).unwrap(), START * 2, false).unwrap());
         assert!(tail.entries.is_empty() && tail.behind());
         assert!(tail.read().unwrap());
         assert_eq!(tail.entries[0].text, "replacement");

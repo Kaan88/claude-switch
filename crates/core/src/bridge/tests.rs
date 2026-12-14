@@ -376,6 +376,221 @@ fn expected_entry(kind: Kind, title: &str, text: &str) -> Entry {
 }
 
 #[test]
+fn agy_tools_appear_while_running_and_in_history_after_completion() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-agy-tools");
+    let path = t.0.join("job_a_1.jsonl");
+    let fixture = include_str!("fixtures/agy-tools.jsonl");
+    let (start, rest) = fixture.split_at(fixture.split_inclusive('\n').take(7).map(str::len).sum());
+    put(&path, start);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(
+        tail.pending.rows(true),
+        [expected_entry(Kind::Tool, "Running run_command", "Write-Output 'sample  output'")]
+    );
+    assert_eq!(
+        tail.pending.rows(false),
+        [expected_entry(Kind::Error, "Did not finish run_command", "Write-Output 'sample  output'")]
+    );
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(rest.as_bytes()).unwrap();
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty());
+    let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Tool, "read_file", r"C:\example\project\sample file.txt"),
+            (Kind::Tool, "run_command", "Write-Output 'sample  output'"),
+            (Kind::Note, "Output", "sample output"),
+            (Kind::Tool, "write_file", "target.txt"),
+            (Kind::Tool, "write_file", "file.txt"),
+            (Kind::Tool, "write_file", "path.txt"),
+            (Kind::Error, "write_file", r"C:\example\locked.txt — Example file is locked."),
+        ]
+    );
+}
+
+#[test]
+fn agy_joins_deltas_and_keeps_a_matching_final_answer_once() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-agy-turns");
+    let path = t.0.join("job_a_1.jsonl");
+    let fixture = include_str!("fixtures/agy-turns.jsonl");
+    let (_, records) = fixture.split_once('\n').unwrap(); // A tail can begin after init.
+    let mut lines = records.split_inclusive('\n');
+    let active: String = lines.by_ref().take(2).collect();
+    let (partial, rest) = lines.next().unwrap().split_at(40);
+    put(&path, &format!("{active}{partial}"));
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.pending.rows(true), [expected_entry(Kind::Text, "", "First example")]);
+    assert!(!tail.read().unwrap());
+
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(rest.as_bytes()).unwrap();
+    for line in lines {
+        file.write_all(line.as_bytes()).unwrap();
+    }
+    assert!(tail.read().unwrap());
+    assert!(tail.pending.rows(true).is_empty());
+    let shown: Vec<_> = tail.entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect();
+    assert_eq!(
+        shown,
+        [
+            (Kind::Text, "", "First example."),
+            (Kind::Text, "", "Follow-up example."),
+            (Kind::Result, "Answer", "Follow-up final answer."),
+            (Kind::Error, "Error", "Example response interrupted."),
+            (Kind::Error, "Turn failed", "Example turn interrupted."),
+        ]
+    );
+}
+
+#[test]
+fn agy_init_is_a_known_stream_before_any_visible_steps() {
+    let t = TempDir::new("bridge-agy-init");
+    let path = t.0.join("job_a_1.jsonl");
+    let opening: String = include_str!("fixtures/agy-tools.jsonl").split_inclusive('\n').take(2).collect();
+    put(&path, &opening);
+    let mut tail = Tail::new(&path);
+    assert!(!tail.read().unwrap());
+    assert_eq!(tail.empty_message(), "No output yet.");
+}
+
+#[test]
+fn agy_done_command_can_report_a_failed_exit() {
+    let line = r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"Test-Example"},"output":"Command exited with code 1.\r\n\r\nCommand output:\r\nExample unavailable.\r\n"}}}"#;
+    assert_eq!(
+        parse_line(line.as_bytes()),
+        [
+            expected_entry(Kind::Error, "run_command (exit 1)", "Test-Example"),
+            expected_entry(Kind::Note, "Output", "Example unavailable."),
+        ]
+    );
+}
+
+#[test]
+fn agy_nonterminal_results_leave_active_tools_running() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-agy-waiting");
+    let path = t.0.join("job_a_1.jsonl");
+    let mut lines = include_str!("fixtures/agy-tools.jsonl").split_inclusive('\n');
+    let active = lines.nth(4).unwrap();
+    let done = lines.next().unwrap();
+    put(&path, active);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    let pending = tail.pending.rows(true);
+    assert_eq!(pending.len(), 1);
+    let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for (status, denied) in [("WAITING", None), ("RUNNING", Some(json!([])))] {
+        writeln!(
+            log,
+            "{}",
+            json!({"event":"result","result":{"conversation_id":"example","status":status,"denied_actions":denied}})
+        )
+        .unwrap();
+        assert!(!tail.read().unwrap());
+        assert!(tail.entries.is_empty());
+        assert_eq!(tail.pending.rows(true), pending);
+    }
+    log.write_all(done.as_bytes()).unwrap();
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.entries[0].kind, Kind::Tool);
+    assert!(tail.pending.rows(true).is_empty());
+}
+
+#[test]
+fn generic_init_and_result_do_not_hide_a_short_codex_log() {
+    let t = TempDir::new("bridge-generic-events");
+    let path = t.0.join("job_a_1.jsonl");
+    put(
+        &path,
+        concat!(
+            r#"{"event":"init","init":{}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Codex answer."}}"#,
+            "\n",
+        ),
+    );
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.entries, [expected_entry(Kind::Text, "", "Codex answer.")]);
+}
+
+#[test]
+fn an_ended_job_reads_a_complete_final_record_without_a_newline_once() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-final-record");
+    let path = t.0.join("job_a_1.jsonl");
+    let record = text_line("Last line");
+    let (partial, rest) = record.trim_end().split_at(35);
+    put(&path, partial);
+    let mut tail = Tail::new(&path);
+    assert!(!tail.read_finished().unwrap());
+    let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    log.write_all(rest.as_bytes()).unwrap();
+    assert!(!tail.read().unwrap());
+    assert!(tail.read_finished().unwrap());
+    assert!(!tail.read_finished().unwrap());
+    log.write_all(b"\n").unwrap();
+    assert!(!tail.read_finished().unwrap());
+    assert_eq!(tail.entries, [expected_entry(Kind::Text, "", "Last line")]);
+}
+
+#[test]
+fn agy_oversized_tool_completion_clears_the_active_tool() {
+    use std::io::Write as _;
+    let t = TempDir::new("bridge-agy-oversized");
+    let path = t.0.join("job_a_1.jsonl");
+    let mut lines = include_str!("fixtures/agy-tools.jsonl").split_inclusive('\n');
+    let active = lines.nth(4).unwrap();
+    let done = lines.next().unwrap().replace("Sample file contents.", &"x".repeat(log::MAX_LINE + 10));
+    let result = include_str!("fixtures/agy-turns.jsonl").split_inclusive('\n').nth(4).unwrap();
+    put(&path, active);
+    let mut tail = Tail::new(&path);
+    assert!(tail.read().unwrap());
+    assert_eq!(tail.pending.rows(true).len(), 1);
+    let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    log.write_all(done.as_bytes()).unwrap();
+    log.write_all(result.as_bytes()).unwrap();
+    while tail.behind() {
+        tail.read().unwrap();
+    }
+    assert!(tail.pending.rows(true).is_empty());
+    assert_eq!(
+        tail.entries,
+        [
+            expected_entry(Kind::Tool, "read_file", r"C:\example\project\sample file.txt — output omitted"),
+            expected_entry(Kind::Result, "Answer", "First example."),
+        ]
+    );
+}
+
+#[test]
+fn agy_read_file_shows_line_ranges() {
+    for (bounds, expected) in [
+        (json!({"StartLine":7,"EndLine":12}), "sample.txt (lines 7–12)"),
+        (json!({"StartLine":7}), "sample.txt (from line 7)"),
+        (json!({"EndLine":12}), "sample.txt (through line 12)"),
+    ] {
+        let mut parameters = bounds.as_object().unwrap().clone();
+        parameters.insert("Path".into(), json!("sample.txt"));
+        let line = json!({"event":"step_update","step_update":{
+            "step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file",
+            "tool_info":{"name":"read_file","parameters":parameters}
+        }});
+        assert_eq!(parse_line(line.to_string().as_bytes()), [expected_entry(Kind::Tool, "read_file", expected)]);
+    }
+}
+
+#[test]
 fn codex_app_server_items_render_in_order_and_clear_running_commands() {
     use std::io::Write as _;
     let t = TempDir::new("bridge-codex-app-server");
