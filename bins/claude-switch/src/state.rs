@@ -2,6 +2,7 @@
 //! scans on worker threads, the filtered and grouped list, the selection and its preview.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,36 @@ use crate::list::model::Filter;
 use crate::source::{Scan, Source};
 use crate::tabs::Tabs;
 use crate::winfile::WindowFile;
+
+/// Coalesces updates and retries starting from a fresh snapshot after contention.
+fn paste_writer(
+    file: PathBuf,
+    records: Arc<Mutex<claude_switch_core::pastes::Records>>,
+) -> std::sync::mpsc::SyncSender<()> {
+    use std::sync::mpsc;
+    let (writer, requests) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while requests.recv().is_ok() {
+            loop {
+                let snapshot = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                if snapshot.save(&file).is_ok() {
+                    break;
+                }
+                // Back off even during a burst of new records. The next snapshot includes them.
+                std::thread::sleep(Duration::from_millis(250));
+                match requests.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let latest = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                        let _ = latest.save(&file);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    writer
+}
 
 /// A worker woke the loop: the jobs are looked at (`Woke`), or a terminal's program wrote or
 /// ended (`Term`).
@@ -282,6 +313,10 @@ pub struct AppState {
     pub splitter: Splitter,
     /// The selected session's conversation in the details, read-only.
     pub details_reader: Option<crate::view::reader::Reader>,
+    /// Which parts of the messages Switch sent from the message box were long pastes
+    /// (`claude_switch_core::pastes`), shared with every conversation view; `sent-pastes.json`.
+    pub sent_pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
+    sent_pastes_writer: Option<std::sync::mpsc::SyncSender<()>>,
     /// When the shown details conversation and the Workers tab are read again.
     pub feed_poll: Option<Instant>,
     /// The workers bridge's jobs (the Workers tab).
@@ -405,6 +440,17 @@ impl AppState {
         if !win_file.split.is_empty() {
             splitter.apply_setting(&win_file.split);
         }
+        // Which parts of the messages sent from the message box were long pastes
+        // (`claude_switch_core::pastes`): read once at start, kept for the run.
+        let (sent_pastes, sent_pastes_file) = match &source {
+            Source::Real(roots) => {
+                let file = claude_switch_core::pastes::Records::path(roots);
+                (claude_switch_core::pastes::Records::load(&file), Some(file))
+            }
+            Source::Demo => (Default::default(), None),
+        };
+        let sent_pastes = Arc::new(Mutex::new(sent_pastes));
+        let sent_pastes_writer = sent_pastes_file.map(|file| paste_writer(file, Arc::clone(&sent_pastes)));
         let mut s = AppState {
             source,
             config_baseline: config.clone(),
@@ -472,6 +518,8 @@ impl AppState {
             accounts_dd: Dropdown::new(Vec::<(String, String)>::new(), 0),
             splitter,
             details_reader: None,
+            sent_pastes,
+            sent_pastes_writer,
             feed_poll: None,
             workers: Default::default(),
             helper_probes: Vec::new(),
@@ -826,10 +874,46 @@ impl AppState {
         }
         let wake = self.wake_fn();
         self.details_reader = if self.source.is_demo() {
-            crate::view::reader::Reader::demo(id, &session.file, &session.title, wake).ok()
+            crate::view::reader::Reader::demo(
+                id,
+                &session.file,
+                &session.title,
+                std::sync::Arc::clone(&self.sent_pastes),
+                wake,
+            )
+            .ok()
         } else {
-            Some(crate::view::reader::Reader::new(id, session.file.clone(), session.cwd.clone(), wake))
+            Some(crate::view::reader::Reader::new(
+                id,
+                session.file.clone(),
+                session.cwd.clone(),
+                std::sync::Arc::clone(&self.sent_pastes),
+                wake,
+            ))
         };
+    }
+
+    /// A message sent from the message box with cards has its record in the transcript: the
+    /// ranges of the prompt at `offset` of `session` that were pasted are kept, and the file is
+    /// written off the window's thread.
+    pub(crate) fn record_pastes(
+        &mut self,
+        session: Option<&str>,
+        paired: Vec<(u64, Vec<std::ops::Range<usize>>)>,
+    ) -> bool {
+        let (Some(session), false) = (session, paired.is_empty()) else { return false };
+        {
+            let mut records = self.sent_pastes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = crate::list::now_ms();
+            for (offset, ranges) in paired {
+                records.record(session, offset, &ranges, now);
+            }
+        }
+        if let Some(writer) = &self.sent_pastes_writer {
+            // A full channel already has a save scheduled for the latest records.
+            let _ = writer.try_send(());
+        }
+        true
     }
 
     /// Whether the details panel (with the selected session's counts) is on screen.

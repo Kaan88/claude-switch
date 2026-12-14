@@ -366,6 +366,12 @@ impl Ui {
                 self.show(page);
             }
             Action::Picture(id, index) => self.overlay = Some(Overlay::open(m, id, index)),
+            Action::Pasted(id, index) => {
+                let card = self.rows.iter().find(|r| r.id == Id::Message(id)).and_then(|r| r.pastes.get(index));
+                if let Some(card) = card {
+                    self.open_pasted(card.detail().to_owned(), std::sync::Arc::clone(&card.text));
+                }
+            }
             Action::File(file) => self.open_markdown(file, m),
             Action::Editor => {
                 if let Some(pane) = &mut self.markdown {
@@ -395,10 +401,12 @@ impl Ui {
                 Err(error) => return Release::ClipboardError(error),
             },
             Action::CopyMessage(id) => {
-                if let Some(source) = self.message_source(&Id::Message(id))
-                    && platform::set_clipboard_text(source)
-                {
-                    self.copied = Some(Arc::from(source));
+                if let Some(source) = self.message_source(&Id::Message(id)) {
+                    let source: Arc<str> = Arc::from(source);
+                    match super::super::chat::copy_text(&source) {
+                        Ok(()) => self.copied = Some(source),
+                        Err(error) => return Release::ClipboardError(error),
+                    }
                 }
             }
             Action::Rewind(id) => return Release::Rewind(id),
@@ -431,7 +439,7 @@ impl Ui {
         self.markdown = Some(markdown::Markdown::text(title, subtitle, markdown));
     }
 
-    /// A long paste from the composer, as plain text in the viewer with Copy.
+    /// A long paste of a sent message, as plain text in the viewer with Copy.
     pub(in crate::view) fn open_pasted(&mut self, subtitle: String, text: std::sync::Arc<str>) {
         if self.detail_side().is_some() {
             self.show(Page::Conversation);
