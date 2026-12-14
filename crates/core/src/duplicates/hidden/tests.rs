@@ -57,6 +57,7 @@ impl Fixture {
                 holder: HOLDER.into(),
                 hidden_at_ms: self.now,
                 identity: Some(rename::identity(&fs::File::open(path).unwrap()).unwrap()),
+                removing: None,
             };
             update_records(&self.roots, |records| {
                 records.push(record.clone());
@@ -381,4 +382,321 @@ fn open_project_prevents_renaming_an_ancestor() {
     assert!(fs::rename(projects, &renamed).is_err());
     drop(dir);
     fs::rename(projects, renamed).unwrap();
+}
+
+#[cfg(windows)]
+struct RefusingBin {
+    why: &'static str,
+    recycled: std::sync::Mutex<usize>,
+}
+
+#[cfg(windows)]
+impl crate::delete::Bin for RefusingBin {
+    fn recycle(&self, _path: &Path) -> io::Result<()> {
+        *self.recycled.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn check(&self, _paths: &[&Path]) -> io::Result<()> {
+        Err(io::Error::other(self.why))
+    }
+}
+
+#[cfg(windows)]
+struct NoOpBin;
+
+#[cfg(windows)]
+impl crate::delete::Bin for NoOpBin {
+    fn recycle(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_moves_verified_hidden_duplicate_to_recycle_bin_and_clears_record() {
+    let f = Fixture::new();
+    let sibling = f.found.key.file.with_extension("").join("output");
+    put(&sibling, "keep");
+    put(&f.found.holder_key.file.with_extension("").join("output"), "keep");
+    let record = f.hide();
+    let bin = crate::delete::FolderBin::new(f._temp.0.join("bin"), f._temp.0.clone());
+
+    let entries = list(&f.roots, &f.config).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].blocked.is_none());
+    assert!(entries[0].remove_blocked.is_none());
+
+    remove(&f.roots, &f.config, &record, &bin).unwrap();
+    assert!(!record.project.join(&record.hidden).exists());
+    assert_eq!(bin.moved().len(), 1);
+    assert!(list(&f.roots, &f.config).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_freezes_bytes_and_refuses_swapped_or_unmoved_staged_file() {
+    // 1. While staged for Recycle Bin, concurrent writes are denied by the guard handle.
+    let f = Fixture::new();
+    let record = f.hide();
+    let bin = crate::delete::FolderBin::new(f._temp.0.join("bin"), f._temp.0.clone());
+    let mut write_denied = false;
+    remove_impl(&f.roots, &f.config, &record, &bin, |staged| {
+        write_denied = fs::OpenOptions::new().write(true).open(staged).is_err();
+    })
+    .unwrap();
+    assert!(write_denied, "guard handle must deny FILE_SHARE_WRITE during recycling");
+    assert_eq!(bin.moved().len(), 1);
+
+    // 2. If another process swaps the staged path with a different file (even same bytes) before
+    //    recycling, Remove refuses and never hands the foreign file to the Recycle Bin.
+    let f = Fixture::new();
+    let record = f.hide();
+    let bin = crate::delete::FolderBin::new(f._temp.0.join("bin"), f._temp.0.clone());
+    let moved_aside = record.project.join("moved-aside.tmp");
+    let err = remove_impl(&f.roots, &f.config, &record, &bin, |staged| {
+        fs::rename(staged, &moved_aside).unwrap();
+        put(staged, BODY);
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("changed before moving"), "{err}");
+    assert!(bin.moved().is_empty(), "swapped foreign file must never be recycled");
+    assert_eq!(fs::read_to_string(&moved_aside).unwrap(), BODY);
+    assert_eq!(read_records(&f.roots).unwrap().len(), 1);
+
+    // 3. If the bin returns Ok without actually moving the verified file out of the project dir,
+    //    Remove detects it through the guard handle and keeps the record.
+    let f = Fixture::new();
+    let record = f.hide();
+    let err = remove(&f.roots, &f.config, &record, &NoOpBin).unwrap_err().to_string();
+    assert!(err.contains("Could not verify"), "{err}");
+    assert_eq!(read_records(&f.roots).unwrap().len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_keeps_file_when_changed_or_bin_refuses_or_path_too_long() {
+    // 1. Bin::check refuses (e.g. drive has no Recycle Bin) -> never stages or hard-deletes.
+    let f = Fixture::new();
+    let record = f.hide();
+    let bin = RefusingBin { why: "the drive has no Recycle Bin", recycled: Default::default() };
+    let err = remove(&f.roots, &f.config, &record, &bin).unwrap_err().to_string();
+    assert!(err.contains("no Recycle Bin"), "{err}");
+    assert_eq!(*bin.recycled.lock().unwrap(), 0);
+    assert!(record.project.join(&record.hidden).is_file());
+    assert!(read_records(&f.roots).unwrap()[0].removing.is_none());
+
+    // 2. Modified hidden file -> refused and kept.
+    let f = Fixture::new();
+    let record = f.hide();
+    put(&record.project.join(&record.hidden), "modified content");
+    let bin = crate::delete::FolderBin::new(f._temp.0.join("bin"), f._temp.0.clone());
+    let err = remove(&f.roots, &f.config, &record, &bin).unwrap_err().to_string();
+    assert!(err.contains("changed"), "{err}");
+    assert!(bin.moved().is_empty());
+    assert_eq!(fs::read_to_string(record.project.join(&record.hidden)).unwrap(), "modified content");
+
+    // 3. Path > MAX_SHELL_FILE_PATH -> exact_shell_path refuses instead of hard-deleting.
+    let long_path =
+        PathBuf::from(format!(r"\\?\C:\{}\a.jsonl.switch-duplicate", "x".repeat(crate::delete::MAX_SHELL_FILE_PATH)));
+    assert!(crate::delete::exact_shell_path(&long_path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_is_unavailable_on_unix_and_keeps_file_and_record() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let bin = crate::delete::FolderBin::new(f._temp.0.join("bin"), f._temp.0.clone());
+    let entries = list(&f.roots, &f.config).unwrap();
+    assert!(entries[0].blocked.is_none());
+    assert!(entries[0].remove_blocked.is_some());
+    let err = remove(&f.roots, &f.config, &record, &bin).unwrap_err().to_string();
+    assert!(err.contains("cannot prove"), "{err}");
+    assert!(bin.moved().is_empty());
+    assert!(record.project.join(&record.hidden).is_file());
+    assert_eq!(read_records(&f.roots).unwrap(), vec![record]);
+}
+
+#[test]
+fn recover_removing_uses_record_provenance_and_ignores_unrelated_suffix_files() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let project = &record.project;
+
+    // 1. An unrelated file matching the staging pattern must never be renamed or touched.
+    let unrelated = project.join(format!("{HOLDER}{REMOVING_TAG}0123456789abcdef"));
+    put(&unrelated, "someone else's file");
+    recover_removing(&f.roots, &f.config);
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "someone else's file");
+    assert!(!project.join(format!("{HOLDER}.jsonl{SUFFIX}")).exists());
+
+    // 2. A staged file recorded in `hidden-duplicates.json` with matching provenance IS recovered.
+    let staged_name = format!("{COPY}{REMOVING_TAG}0123456789abcdef");
+    let mut staged_record = record.clone();
+    staged_record.removing = Some(staged_name.clone());
+    update_records(&f.roots, |records| {
+        records[0] = staged_record.clone();
+        Ok(())
+    })
+    .unwrap();
+    fs::rename(project.join(&record.hidden), project.join(&staged_name)).unwrap();
+    recover_removing(&f.roots, &f.config);
+    assert!(!project.join(&staged_name).exists());
+    assert_eq!(fs::read_to_string(project.join(&record.hidden)).unwrap(), BODY);
+    assert!(read_records(&f.roots).unwrap()[0].removing.is_none());
+
+    // 3. A staged file whose identity/bytes do not match the record must NOT be renamed.
+    update_records(&f.roots, |records| {
+        records[0] = staged_record.clone();
+        Ok(())
+    })
+    .unwrap();
+    fs::rename(project.join(&record.hidden), project.join("kept-real.tmp")).unwrap();
+    put(&project.join(&staged_name), "impostor bytes");
+    recover_removing(&f.roots, &f.config);
+    assert_eq!(fs::read_to_string(project.join(&staged_name)).unwrap(), "impostor bytes");
+    assert!(!project.join(&record.hidden).exists());
+    assert_eq!(read_records(&f.roots).unwrap()[0].removing.as_deref(), Some(staged_name.as_str()));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn recover_removing_never_traverses_a_junction_or_symlink() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let project = f.found.key.file.parent().unwrap();
+    let staged_name = format!("{COPY}{REMOVING_TAG}fedcba9876543210");
+    let mut staged_record = record.clone();
+    staged_record.removing = Some(staged_name.clone());
+    update_records(&f.roots, |records| {
+        records[0] = staged_record.clone();
+        Ok(())
+    })
+    .unwrap();
+    fs::rename(project.join(&record.hidden), project.join(&staged_name)).unwrap();
+
+    // Move the project outside the account's projects tree and replace it with a junction/symlink.
+    let outside = f.roots.home.join("unrelated/projects/work");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::rename(project, &outside).unwrap();
+    #[cfg(windows)]
+    crate::share::junction::create(project, &outside).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, project).unwrap();
+
+    recover_removing(&f.roots, &f.config);
+    assert!(outside.join(&staged_name).is_file(), "recovery must never traverse a junction/symlink");
+    assert!(!outside.join(&record.hidden).exists());
+    assert_eq!(read_records(&f.roots).unwrap()[0].removing.as_deref(), Some(staged_name.as_str()));
+}
+
+#[test]
+fn offline_project_drive_stays_retryable_across_scans_without_restart() {
+    let f = Fixture::new();
+    let record = f.hide();
+    let project = f.found.key.file.parent().unwrap();
+    let staged_name = format!("{COPY}{REMOVING_TAG}1122334455667788");
+    let mut staged_record = record.clone();
+    staged_record.removing = Some(staged_name.clone());
+    update_records(&f.roots, |records| {
+        records[0] = staged_record.clone();
+        Ok(())
+    })
+    .unwrap();
+    fs::rename(project.join(&record.hidden), project.join(&staged_name)).unwrap();
+
+    // Simulate the project drive going offline.
+    let offline = project.with_file_name("offline-drive");
+    fs::rename(project, &offline).unwrap();
+    recover_removing(&f.roots, &f.config);
+    let rows = list(&f.roots, &f.config).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].blocked.as_deref().unwrap().contains("Can't reach"));
+    assert_eq!(read_records(&f.roots).unwrap()[0].removing.as_deref(), Some(staged_name.as_str()));
+
+    // Bring the drive back online: the next recovery pass succeeds without a restart.
+    fs::rename(&offline, project).unwrap();
+    recover_removing(&f.roots, &f.config);
+    assert!(!project.join(&staged_name).exists());
+    assert_eq!(fs::read_to_string(project.join(&record.hidden)).unwrap(), BODY);
+    let rows = list(&f.roots, &f.config).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].blocked.is_none());
+    assert!(rows[0].record.removing.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn trailing_dot_project_keeps_exact_spelling_and_refuses_shell_conflation() {
+    let temp = TempDir::new("hidden-trailing-dot");
+    let root = temp.0.canonicalize().unwrap();
+    let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+    let config = config_with(&roots, &[]);
+    let projects = config.accounts[0].cli_dir.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let projects_verbatim = projects.canonicalize().unwrap();
+
+    // Create two distinct directories: `proj` and `proj.` (trailing dot, verbatim path required).
+    let plain_proj = projects_verbatim.join("proj");
+    let dot_proj = projects_verbatim.join("proj.");
+    fs::create_dir(&plain_proj).unwrap();
+    fs::create_dir(&dot_proj).unwrap();
+
+    let decoy = plain_proj.join(format!("{COPY}.jsonl{SUFFIX}"));
+    put(&decoy, "decoy in plain proj");
+
+    let copy = dot_proj.join(format!("{COPY}.jsonl"));
+    let holder = dot_proj.join(format!("{HOLDER}.jsonl"));
+    put(&copy, BODY);
+    put(&holder, &BODY.repeat(2));
+    let (digest, modified) = super::super::file_digest(&copy, 1000).unwrap();
+    let (holder_digest, _) = super::super::file_digest(&holder, 1000).unwrap();
+    let found = Found {
+        id: COPY.into(),
+        key: FileKey { account: "main".into(), file: copy.clone() },
+        holder: HOLDER.into(),
+        holder_key: FileKey { account: "main".into(), file: holder },
+        kind: Kind::Copy,
+        digest,
+        holder_digest,
+    };
+    let now = modified + super::super::QUIET_MS + 1000;
+    let record = hide(&roots, &config, &found, now, || Ok(())).unwrap();
+    assert_eq!(record.project, dot_proj);
+
+    // List reports Restore available, but Remove blocked due to verbatim Windows spelling.
+    let entries = list(&roots, &config).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].blocked.is_none());
+    assert!(
+        entries[0].remove_blocked.as_deref().is_some_and(|s| s.contains("verbatim")),
+        "{:?}",
+        entries[0].remove_blocked
+    );
+
+    // Remove must refuse and leave BOTH `proj.` and `proj` completely untouched.
+    let bin = crate::delete::FolderBin::new(temp.0.join("bin"), temp.0.clone());
+    let err = remove(&roots, &config, &record, &bin).unwrap_err().to_string();
+    assert!(err.contains("verbatim"), "{err}");
+    assert!(bin.moved().is_empty());
+    assert_eq!(fs::read_to_string(dot_proj.join(&record.hidden)).unwrap(), BODY);
+    assert_eq!(fs::read_to_string(&decoy).unwrap(), "decoy in plain proj");
+
+    // Restore still works on `proj.` without touching `proj`.
+    restore(&roots, &config, &record).unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), BODY);
+    assert_eq!(fs::read_to_string(&decoy).unwrap(), "decoy in plain proj");
+
+    // Direct exact_shell_path checks for trailing dot, trailing space, reserved device, UNC, and plain.
+    assert!(crate::delete::exact_shell_path(Path::new(r"\\?\C:\work\proj.\a.jsonl")).is_err());
+    assert!(crate::delete::exact_shell_path(Path::new(r"\\?\C:\work\proj \a.jsonl")).is_err());
+    assert!(crate::delete::exact_shell_path(Path::new(r"\\?\C:\work\CON\a.jsonl")).is_err());
+    assert!(crate::delete::exact_shell_path(Path::new(r"\\?\UNC\server\share\a.jsonl")).is_err());
+    assert_eq!(
+        crate::delete::exact_shell_path(Path::new(r"\\?\C:\work\proj\a.jsonl")).unwrap(),
+        PathBuf::from(r"C:\work\proj\a.jsonl")
+    );
 }

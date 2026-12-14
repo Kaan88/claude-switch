@@ -34,6 +34,7 @@ fn hidden_sessions_and_unreadable_hidden_indexes_preserve_marks() {
         record,
         blocked: Some("Can't reach the project folder".into()),
         can_forget: false,
+        remove_blocked: None,
     }]));
     assert_eq!(st.marks.name(A), Some("Named duplicate"));
     assert!(st.marks.pinned(A));

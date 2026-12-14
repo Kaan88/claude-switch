@@ -237,3 +237,36 @@ fn the_share_question_answers_s_and_k_from_the_keyboard() {
         assert_eq!(st.config.settings_share.is_separate(&slug), separate, "{c}");
     }
 }
+
+#[test]
+fn duplicate_logins_appear_in_the_account_dropdown_and_accounts_dialog() {
+    let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    let shared = claude_switch_core::AccountStatus {
+        cli_logged_in: true,
+        account_uuid: Some("u-dup".into()),
+        email: Some("shared@example.com".into()),
+        ..Default::default()
+    };
+    st.statuses.insert("main".into(), shared.clone());
+    st.statuses.insert("work".into(), shared);
+    st.rebuild_accounts();
+
+    let dups = st.duplicate_logins();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].summary(), "Main and Work are signed in to the same login (shared@example.com).");
+    assert_eq!(st.duplicate_login_sign_in_slug().as_deref(), Some("main"));
+
+    // Both accounts' Sign in to CLI buttons still fit inside the Accounts dialog with the warning line.
+    let (w, h) = (760.0, 520.0);
+    let mut gfx = Gfx::new();
+    let mut bitmap = Bitmap::new(w as u32, h as u32);
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let mut hits = Vec::new();
+    let mut scroll = 0.0;
+    let mut draw = Draw { hits: &mut hits, hover: None, pressed: None, pal: theme::DARK, radius: 9.0, shadow: 0.0 };
+    draw_accounts((&st.config, &st.statuses, &[]), &mut draw, &mut painter, w, h, &mut scroll, &[]);
+    for row in 0..2u32 {
+        let id = ACCOUNT + row * 10 + ACT_LOGIN;
+        assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(id)), "Sign in button in row {row}");
+    }
+}

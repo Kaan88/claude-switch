@@ -145,7 +145,11 @@ impl Ui {
             .filter(|row| row.style == Style::Prompt)
             .filter_map(|row| match row.id {
                 Id::Message(id) if sent(m, &id) => {
-                    Some((id, row.top, first_line(row.body.as_ref().map_or("", |b| b.raw()))))
+                    let text = row
+                        .body
+                        .as_ref()
+                        .map_or_else(|| row.pastes.first().map_or("", |c| c.first.as_str()), |b| b.raw());
+                    Some((id, row.top, first_line(text)))
                 }
                 _ => None,
             })

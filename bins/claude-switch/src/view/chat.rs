@@ -49,7 +49,7 @@ pub use input::layout_shortcut;
 pub use layout::Layout;
 pub use paint::STRIP_RESERVE;
 pub use paint::strip_button;
-pub(in crate::view) use pasted::line_breaks;
+pub(in crate::view) use pasted::{line_breaks, paste_summary};
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
 pub use shortcuts::MenuMode;
@@ -404,6 +404,13 @@ pub struct Chat {
     /// The box is over a subagent's conversation, and sends to that agent: a long paste stays
     /// text there (no cards; `question::agent_send`).
     pub(super) agent_box: bool,
+    /// Messages sent with cards whose transcript record is not read yet (`pasted.rs`).
+    pastes_pending: Vec<pasted::SentPastes>,
+    paste_send_id: u64,
+    paste_terminal_offset: Option<(u64, u64)>,
+    /// Their records, paired with the transcript's prompts: the offset and the pasted ranges,
+    /// for the caller to keep (`claude_switch_core::pastes::Records`).
+    pastes_paired: Vec<(u64, Vec<std::ops::Range<usize>>)>,
     /// The draft is a command for Claude Code's shell mode (`!`, `shell.rs`).
     shell_mode: bool,
     recall: recall::Recall,
@@ -1063,6 +1070,8 @@ impl Chat {
         self.forget_queued();
         // Messages entered into the old session's turns: their offsets are another file's.
         self.forget_entered();
+        self.pastes_pending.clear();
+        self.paste_terminal_offset = None;
         self.screen_context = screen_context::Context::default();
         self.first_sent = false;
         self.stopped = None;
