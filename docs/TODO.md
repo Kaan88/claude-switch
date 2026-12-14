@@ -30,8 +30,8 @@ Updated 2026-12-14. Read `DESIGN.md` first.
   asking. Commit messages short and plain: a one-line summary and a paragraph on why. A release only after the owner
   says yes, and before it the Fable review and the open-PR check of the standing rule below. A bug found on the way
   that is not the item at hand goes into the TODO, not into the branch.
-- **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (open, the owner's to
-  merge); the app-pin table PR #314 is merged.
+- **Toolkit:** gaps found here are rows CS21-CS25 in markdown-shared-rs PR #316 (merged
+  2026-12-08); the app-pin table PR #314 is merged.
 - **Standing rule (owner, 2026-12-06):** before every release tag, a Fable review of everything since the
   previous tag. The owner calls it a must. Also before every release tag: deal with every open pull
   request (merge, fix or close with a reason; owner, 2026-12-06).
@@ -230,13 +230,7 @@ Memory, CPU, sessions, first checks:
 
 ## Belongs elsewhere
 
-The toolkit rows are sent (markdown-shared-rs PR #316, open, the owner's to merge). The claude-workers lines wait for the owner: an issue on that repo could not be filed from here, and no claude-workers session was running to take them.
-- claude-workers: close jobs whose owner session is GONE (nine stuck "running" on 2026-11-29).
-- claude-workers: lower `OPENCODE_MAX_CONCURRENT` (10, `server.mjs:194`) to 4 or 5, or admit by free memory.
-- claude-workers: same-account jobs as in-session subagents instead of worker processes (about 0.5 GB per job).
-- claude-workers: one shared MCP bridge for all tabs over a named pipe (about 325 MB); `BUN_OPTIONS=--smol` A/B on one job.
-- claude-workers: a way to cancel a queued job (only the bridge can).
-- claude-workers: `codexCommand`'s reading of `pwsh -Command 'a' ; 'b'`, doubled `''`, `bash -x script.sh` (Switch's own copy is fixed, 2026-12-07).
+- claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
 
