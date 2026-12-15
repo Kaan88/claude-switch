@@ -1,0 +1,754 @@
+use std::time::{Duration, Instant};
+
+use mdshared_text::Bitmap;
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::host::{Button, KeyPress};
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::textfield::Preedit;
+use mdshared_ui::theme::{DARK, LIGHT};
+use serde_json::json;
+
+use super::*;
+use crate::opencode_chat::types::{Ask, Choice, Command, Decision, Field, FieldKind, FormAsk, PermissionAsk};
+
+fn paint_asks(asks: &mut Asks, area: Rect, now: Instant) -> Bitmap {
+    asks.test_clock = Some(now);
+    let w = (area.right() + 40.0).ceil().max(400.0) as u32;
+    let h = (area.bottom() + 40.0).ceil().max(300.0) as u32;
+    let mut bmp = Bitmap::new(w, h);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    asks.draw(&mut p, area, &DARK);
+    bmp
+}
+
+fn measure_height(asks: &Asks, width: f32) -> f32 {
+    let mut bmp = Bitmap::new(width.ceil().max(100.0) as u32, 100);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    asks.height(width, &mut p)
+}
+
+fn hit_rect(asks: &Asks, hit: Hit) -> Rect {
+    asks.painted
+        .hits
+        .iter()
+        .rev()
+        .find(|(_, h)| *h == hit)
+        .unwrap_or_else(|| panic!("missing hit {hit:?} in {:?}", asks.painted.hits))
+        .0
+}
+
+fn key(name: KeyName) -> KeyPress {
+    KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false }
+}
+
+fn key_mods(name: KeyName, mods: Mods) -> KeyPress {
+    KeyPress { name: Some(name), mods, text: None, repeat: false }
+}
+
+fn key_char(c: char) -> KeyPress {
+    KeyPress {
+        name: Some(KeyName::Char(c.to_ascii_lowercase())),
+        mods: Mods::default(),
+        text: Some(c.to_string()),
+        repeat: false,
+    }
+}
+
+fn type_str(asks: &mut Asks, s: &str, now: Instant) {
+    for c in s.chars() {
+        let kp = if c == ' ' {
+            KeyPress { name: Some(KeyName::Space), mods: Mods::default(), text: Some(" ".into()), repeat: false }
+        } else {
+            key_char(c)
+        };
+        assert_eq!(asks.key(&kp, now), Some(AskEvent::Redraw));
+    }
+}
+
+fn click(asks: &mut Asks, r: Rect, now: Instant) -> Option<AskEvent> {
+    asks.pointer_press(r.cx(), r.cy(), Button::Left, Mods::default(), now);
+    asks.pointer_release(r.cx(), r.cy(), Button::Left, now)
+}
+
+fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
+    Ask::Permission(PermissionAsk {
+        id: id.into(),
+        session: "ses_1".into(),
+        subagent: None,
+        action: "shell".into(),
+        resources: vec!["cargo test -p claude-switch".into()],
+        save: save.into_iter().map(Into::into).collect(),
+        message: Some("Run the crate test suite.".into()),
+    })
+}
+
+fn sample_form(id: &str) -> Ask {
+    Ask::Form(FormAsk {
+        id: id.into(),
+        session: "ses_1".into(),
+        subagent: None,
+        title: "Configure build".into(),
+        fields: Some(vec![
+            Field {
+                key: "target".into(),
+                title: "Build target".into(),
+                description: "Choose one output profile.".into(),
+                required: true,
+                kind: FieldKind::One {
+                    options: vec![
+                        Choice { value: "dbg".into(), label: "Debug".into(), description: "Fast compile".into() },
+                        Choice { value: "rel".into(), label: "Release".into(), description: "Optimised".into() },
+                    ],
+                    custom: true,
+                },
+            },
+            Field {
+                key: "features".into(),
+                title: "Extra features".into(),
+                description: String::new(),
+                required: false,
+                kind: FieldKind::Many {
+                    options: vec![
+                        Choice { value: "feat_a".into(), label: "Telemetry".into(), description: String::new() },
+                        Choice { value: "feat_b".into(), label: "Tracing".into(), description: String::new() },
+                    ],
+                    custom: true,
+                },
+            },
+            Field {
+                key: "note".into(),
+                title: "Release note".into(),
+                description: String::new(),
+                required: true,
+                kind: FieldKind::Text,
+            },
+            Field {
+                key: "publish".into(),
+                title: "Publish artefact?".into(),
+                description: String::new(),
+                required: true,
+                kind: FieldKind::YesNo,
+            },
+        ]),
+    })
+}
+
+#[test]
+fn empty_asks_has_zero_height_and_ignores_input() {
+    let mut asks = Asks::default();
+    let now = Instant::now();
+    assert!(asks.is_empty());
+    assert_eq!(measure_height(&asks, 640.0), 0.0);
+    assert_eq!(asks.key(&key(KeyName::Enter), now), None);
+    assert_eq!(asks.text("hi", now), None);
+    assert_eq!(asks.pointer_press(10.0, 10.0, Button::Left, Mods::default(), now), None);
+    assert_eq!(asks.pointer_release(10.0, 10.0, Button::Left, now), None);
+    assert_eq!(asks.pointer_move(10.0, 10.0, now), None);
+    assert_eq!(asks.wheel(10.0, 10.0, -48.0), None);
+    assert_eq!(asks.lost(), None);
+    assert_eq!(asks.deadline(), None);
+}
+
+#[test]
+fn permission_shows_always_allow_only_when_save_is_non_empty_and_displays_project_scope() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(20);
+
+    let mut asks = Asks::default();
+    asks.set(&[sample_permission("p1", vec![])]);
+    let h = measure_height(&asks, 640.0);
+    assert!(h > 100.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 640.0, h), t0);
+    assert!(asks.painted.hits.iter().any(|(_, h)| *h == Hit::AllowOnce));
+    assert!(!asks.painted.hits.iter().any(|(_, h)| *h == Hit::AlwaysAllow), "no Always allow when save is empty");
+    assert!(asks.painted.hits.iter().any(|(_, h)| *h == Hit::Reject));
+
+    // With save patterns: Always allow appears and shows exact patterns for this project.
+    let perm_with_save = sample_permission("p2", vec!["cargo test *", "git status"]);
+    let scope = layout::save_scope_text(&["cargo test *".into(), "git status".into()]);
+    assert!(scope.contains("cargo test *"));
+    assert!(scope.contains("git status"));
+    assert!(scope.to_ascii_lowercase().contains("this project"));
+
+    asks.set(&[perm_with_save]);
+    let h2 = measure_height(&asks, 640.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 640.0, h2), t0);
+    let always = hit_rect(&asks, Hit::AlwaysAllow);
+    assert_eq!(
+        click(&mut asks, always, t1),
+        Some(AskEvent::Command(Command::Permission { id: "p2".into(), decision: Decision::Always }))
+    );
+}
+
+#[test]
+fn cooldown_blocks_clicks_and_keys_on_new_and_moved_cards() {
+    let t0 = Instant::now();
+    let mut asks = Asks::default();
+    asks.set(&[sample_permission("p1", vec!["cargo *"])]);
+
+    // Before first draw, nothing acts.
+    assert_eq!(asks.key(&key(KeyName::Escape), t0 + Duration::from_secs(5)), Some(AskEvent::Redraw));
+    assert!(asks.pending.is_none());
+
+    let h = measure_height(&asks, 640.0);
+    let area = Rect::new(20.0, 40.0, 640.0, h);
+    paint_asks(&mut asks, area, t0);
+    assert!(asks.deadline().is_some(), "armed_at deadline is reported");
+
+    let once = hit_rect(&asks, Hit::AllowOnce);
+    // Immediately after draw: blocked by cooldown.
+    let res = click(&mut asks, once, t0 + Duration::from_millis(100));
+    assert!(!matches!(res, Some(AskEvent::Command(_))));
+    assert!(asks.pending.is_none());
+
+    // Escape immediately after draw: also blocked by cooldown.
+    let esc = asks.key(&key(KeyName::Escape), t0 + Duration::from_millis(150));
+    assert!(!matches!(esc, Some(AskEvent::Command(_))));
+
+    // Moving the card re-arms the cooldown!
+    let t_moved = t0 + ARM_DELAY + Duration::from_millis(50);
+    paint_asks(&mut asks, Rect::new(20.0, 90.0, 640.0, h), t_moved);
+    let moved_once = hit_rect(&asks, Hit::AllowOnce);
+    let blocked_after_move = click(&mut asks, moved_once, t_moved + Duration::from_millis(100));
+    assert!(!matches!(blocked_after_move, Some(AskEvent::Command(_))));
+
+    // After cooldown expires: click succeeds.
+    let t_ready = t_moved + ARM_DELAY + Duration::from_millis(50);
+    assert_eq!(
+        click(&mut asks, moved_once, t_ready),
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+    );
+}
+
+#[test]
+fn press_started_on_older_card_does_nothing_when_released_on_next_card() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let mut asks = Asks::default();
+    let p1 = sample_permission("p1", vec![]);
+    let p2 = sample_permission("p2", vec![]);
+    asks.set(&[p1, p2.clone()]);
+    let h = measure_height(&asks, 640.0);
+    let area = Rect::new(20.0, 20.0, 640.0, h);
+    paint_asks(&mut asks, area, t0);
+
+    let once = hit_rect(&asks, Hit::AllowOnce);
+    // Press down on p1.
+    asks.pointer_press(once.cx(), once.cy(), Button::Left, Mods::default(), t1);
+    // Before release, p1 disappears and p2 takes its place.
+    asks.set(&[p2]);
+    paint_asks(&mut asks, area, t1);
+    let t2 = t1 + ARM_DELAY + Duration::from_millis(50);
+    // Releasing the mouse over p2's Allow once button must do NOTHING!
+    let ev = asks.pointer_release(once.cx(), once.cy(), Button::Left, t2);
+    assert!(!matches!(ev, Some(AskEvent::Command(_))));
+    assert!(asks.pending.is_none());
+}
+
+#[test]
+fn buttons_disable_after_answer_and_recover_after_timeout_or_when_ask_leaves() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let mut asks = Asks::default();
+    let p1 = sample_permission("p1", vec!["echo *"]);
+    asks.set(std::slice::from_ref(&p1));
+    let h = measure_height(&asks, 640.0);
+    let area = Rect::new(20.0, 20.0, 640.0, h);
+    paint_asks(&mut asks, area, t0);
+
+    let once = hit_rect(&asks, Hit::AllowOnce);
+    assert_eq!(
+        click(&mut asks, once, t1),
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+    );
+    assert!(asks.deadline().is_some(), "pending timeout deadline is reported");
+
+    // Second click while pending does nothing.
+    let second = click(&mut asks, once, t1 + Duration::from_secs(2));
+    assert!(!matches!(second, Some(AskEvent::Command(_))));
+    assert!(!matches!(asks.key(&key(KeyName::Escape), t1 + Duration::from_secs(2)), Some(AskEvent::Command(_))));
+
+    // After PENDING_TIMEOUT with ask still present, buttons come back!
+    let t_recover = t1 + PENDING_TIMEOUT + Duration::from_millis(50);
+    assert_eq!(asks.tick(t_recover), Some(AskEvent::Redraw));
+    paint_asks(&mut asks, area, t_recover);
+    let once_again = hit_rect(&asks, Hit::AllowOnce);
+    assert_eq!(
+        click(&mut asks, once_again, t_recover),
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+    );
+
+    // When the ask leaves the list, pending clears immediately.
+    asks.set(&[]);
+    assert!(asks.pending.is_none());
+}
+
+#[test]
+fn enter_never_approves_permission_without_explicit_user_focus() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let mut asks = Asks::default();
+    asks.set(&[sample_permission("p1", vec!["cargo *"])]);
+    let h = measure_height(&asks, 640.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 640.0, h), t0);
+
+    // Fresh card has no focus -> Enter MUST NOT approve.
+    let ev = asks.key(&key(KeyName::Enter), t1);
+    assert!(!matches!(ev, Some(AskEvent::Command(_))), "Enter without focus must never approve");
+    assert!(asks.pending.is_none());
+
+    // User presses Tab -> focuses Allow once -> now Enter approves once!
+    assert_eq!(asks.key(&key(KeyName::Tab), t1), Some(AskEvent::Redraw));
+    assert_eq!(asks.focus, Some(FocusTarget::AllowOnce));
+    // Repeated Enter key still ignored.
+    let rep = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: true };
+    assert_eq!(asks.key(&rep, t1), Some(AskEvent::Redraw));
+    assert!(asks.pending.is_none());
+
+    assert_eq!(
+        asks.key(&key(KeyName::Enter), t1),
+        Some(AskEvent::Command(Command::Permission { id: "p1".into(), decision: Decision::Once }))
+    );
+}
+
+#[test]
+fn form_validates_required_fields_and_emits_typed_answers() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let mut asks = Asks::default();
+    asks.set(&[sample_form("f1")]);
+    let area = Rect::new(20.0, 20.0, 640.0, 480.0);
+    paint_asks(&mut asks, area, t0);
+
+    // Clicking Send answer before filling required fields refuses and marks missing.
+    let send = hit_rect(&asks, Hit::SendAnswer);
+    assert_eq!(click(&mut asks, send, t1), Some(AskEvent::Redraw));
+    assert!(asks.pending.is_none());
+    let draft = asks.drafts.get("f1").unwrap();
+    assert_eq!(draft.missing, vec![true, false, true, true]);
+
+    // Pick option 1 ("Release" -> value "rel") for field 0.
+    let rel_opt = hit_rect(&asks, Hit::FieldOption(0, 1));
+    click(&mut asks, rel_opt, t1);
+
+    // Tick both checkboxes + type custom text in field 1 (Many).
+    paint_asks(&mut asks, area, t1);
+    let f1_opt0 = hit_rect(&asks, Hit::FieldOption(1, 0));
+    let f1_opt1 = hit_rect(&asks, Hit::FieldOption(1, 1));
+    click(&mut asks, f1_opt0, t1);
+    click(&mut asks, f1_opt1, t1);
+    let f1_custom = hit_rect(&asks, Hit::FieldText(1));
+    asks.pointer_press(f1_custom.cx(), f1_custom.cy(), Button::Left, Mods::default(), t1);
+    asks.pointer_release(f1_custom.cx(), f1_custom.cy(), Button::Left, t1);
+    type_str(&mut asks, "custom-flag", t1);
+
+    // Scroll down to reach field 2 (Text) and field 3 (YesNo).
+    asks.wheel(area.cx(), area.cy(), -300.0);
+    paint_asks(&mut asks, area, t1);
+    let f2_text = hit_rect(&asks, Hit::FieldText(2));
+    asks.pointer_press(f2_text.cx(), f2_text.cy(), Button::Left, Mods::default(), t1);
+    asks.pointer_release(f2_text.cx(), f2_text.cy(), Button::Left, t1);
+    type_str(&mut asks, "Ship it", t1);
+
+    let f3_yes = hit_rect(&asks, Hit::FieldYesNo(3, true));
+    click(&mut asks, f3_yes, t1);
+
+    // Now Send answer succeeds with typed JSON!
+    let send = hit_rect(&asks, Hit::SendAnswer);
+    let event = click(&mut asks, send, t1);
+    let expected = json!({
+        "target": "rel",
+        "features": ["feat_a", "feat_b", "custom-flag"],
+        "note": "Ship it",
+        "publish": true,
+    });
+    assert_eq!(
+        event,
+        Some(AskEvent::Command(Command::FormReply { id: "f1".into(), answer: expected.as_object().unwrap().clone() }))
+    );
+}
+
+#[test]
+fn single_choice_custom_text_overrides_option_selection() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let form = Ask::Form(FormAsk {
+        id: "f_one".into(),
+        session: "ses_1".into(),
+        subagent: None,
+        title: "Pick a colour".into(),
+        fields: Some(vec![Field {
+            key: "color".into(),
+            title: "Colour".into(),
+            description: String::new(),
+            required: true,
+            kind: FieldKind::One {
+                options: vec![Choice { value: "r".into(), label: "Red".into(), description: String::new() }],
+                custom: true,
+            },
+        }]),
+    });
+    let mut asks = Asks::default();
+    asks.set(&[form]);
+    let h = measure_height(&asks, 600.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 600.0, h), t0);
+
+    // Pick option first, then type custom text -> custom text wins!
+    let opt = hit_rect(&asks, Hit::FieldOption(0, 0));
+    click(&mut asks, opt, t1);
+    let field = hit_rect(&asks, Hit::FieldText(0));
+    asks.pointer_press(field.cx(), field.cy(), Button::Left, Mods::default(), t1);
+    asks.pointer_release(field.cx(), field.cy(), Button::Left, t1);
+    type_str(&mut asks, "Ultraviolet", t1);
+
+    // Enter on single-field form submits!
+    let ev = asks.key(&key(KeyName::Enter), t1);
+    let expected = json!({ "color": "Ultraviolet" });
+    assert_eq!(
+        ev,
+        Some(AskEvent::Command(Command::FormReply {
+            id: "f_one".into(),
+            answer: expected.as_object().unwrap().clone(),
+        }))
+    );
+}
+
+#[test]
+fn terminal_only_form_offers_open_in_terminal_and_dismiss() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let form = Ask::Form(FormAsk {
+        id: "f_term".into(),
+        session: "ses_1".into(),
+        subagent: Some("explore".into()),
+        title: "Sign in to provider".into(),
+        fields: None,
+    });
+    let mut asks = Asks::default();
+    asks.set(&[form]);
+    let h = measure_height(&asks, 600.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 600.0, h), t0);
+
+    let open = hit_rect(&asks, Hit::OpenTerminal);
+    assert_eq!(click(&mut asks, open, t1), Some(AskEvent::Terminal));
+    assert!(asks.pending.is_none(), "opening terminal does not lock Dismiss");
+
+    let dismiss = hit_rect(&asks, Hit::Dismiss);
+    assert_eq!(click(&mut asks, dismiss, t1), Some(AskEvent::Command(Command::FormCancel { id: "f_term".into() })));
+}
+
+#[test]
+fn draft_text_and_ticks_stay_when_queue_changes_behind_front_ask() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let mut asks = Asks::default();
+    let f1 = sample_form("f1");
+    let p2 = sample_permission("p2", vec![]);
+    let p3 = sample_permission("p3", vec![]);
+
+    asks.set(std::slice::from_ref(&f1));
+    let area = Rect::new(20.0, 20.0, 640.0, 480.0);
+    paint_asks(&mut asks, area, t0);
+
+    let opt0 = hit_rect(&asks, Hit::FieldOption(0, 0));
+    click(&mut asks, opt0, t1);
+    let f1_custom = hit_rect(&asks, Hit::FieldText(1));
+    asks.pointer_press(f1_custom.cx(), f1_custom.cy(), Button::Left, Mods::default(), t1);
+    asks.pointer_release(f1_custom.cx(), f1_custom.cy(), Button::Left, t1);
+    type_str(&mut asks, "keep-me", t1);
+
+    // Two new asks arrive behind f1 ("1 of 3"), then one leaves ("1 of 2").
+    asks.set(&[f1.clone(), p2.clone(), p3]);
+    asks.set(&[f1, p2]);
+
+    let draft = asks.drafts.get("f1").expect("draft preserved");
+    assert!(matches!(draft.fields[0], FieldDraft::One { selected: Some(0), .. }));
+    assert_eq!(draft.fields[1].text_entry().unwrap().field.text(), "keep-me");
+}
+
+#[test]
+fn full_keyboard_navigation_works_for_form_and_permission() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+
+    // Form with YesNo only: Tab -> Yes, Space -> selects Yes, Tab -> No, Tab -> Dismiss, Tab -> Send answer, Enter -> sends true.
+    let form = Ask::Form(FormAsk {
+        id: "f_kb".into(),
+        session: "ses_1".into(),
+        subagent: None,
+        title: "Continue?".into(),
+        fields: Some(vec![Field {
+            key: "ok".into(),
+            title: "Proceed".into(),
+            description: String::new(),
+            required: true,
+            kind: FieldKind::YesNo,
+        }]),
+    });
+    let mut asks = Asks::default();
+    asks.set(&[form]);
+    let h = measure_height(&asks, 540.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 540.0, h), t0);
+
+    assert_eq!(asks.key(&key(KeyName::Tab), t1), Some(AskEvent::Redraw));
+    assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(0, true)));
+    assert_eq!(asks.key(&key(KeyName::Space), t1), Some(AskEvent::Redraw));
+    // Right arrow -> No, Tab -> Dismiss, Tab -> SendAnswer
+    assert_eq!(asks.key(&key(KeyName::Right), t1), Some(AskEvent::Redraw));
+    assert_eq!(asks.focus, Some(FocusTarget::FieldYesNo(0, false)));
+    assert_eq!(asks.key(&key(KeyName::Tab), t1), Some(AskEvent::Redraw));
+    assert_eq!(asks.focus, Some(FocusTarget::Dismiss));
+    assert_eq!(asks.key(&key(KeyName::Tab), t1), Some(AskEvent::Redraw));
+    assert_eq!(asks.focus, Some(FocusTarget::SendAnswer));
+
+    let expected = json!({ "ok": true });
+    assert_eq!(
+        asks.key(&key(KeyName::Enter), t1),
+        Some(AskEvent::Command(Command::FormReply {
+            id: "f_kb".into(),
+            answer: expected.as_object().unwrap().clone(),
+        }))
+    );
+
+    // Permission: Esc rejects cleanly.
+    asks.set(&[sample_permission("p_esc", vec![])]);
+    let hp = measure_height(&asks, 540.0);
+    paint_asks(&mut asks, Rect::new(20.0, 20.0, 540.0, hp), t1);
+    let t2 = t1 + ARM_DELAY + Duration::from_millis(50);
+    assert_eq!(
+        asks.key(&key(KeyName::Escape), t2),
+        Some(AskEvent::Command(Command::Permission { id: "p_esc".into(), decision: Decision::Reject }))
+    );
+}
+
+#[test]
+fn text_field_supports_drag_double_click_triple_click_menu_undo_ime_and_lost_press() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+    let form = Ask::Form(FormAsk {
+        id: "f_txt".into(),
+        session: "ses_1".into(),
+        subagent: None,
+        title: "Text field test".into(),
+        fields: Some(vec![Field {
+            key: "msg".into(),
+            title: "Message".into(),
+            description: String::new(),
+            required: true,
+            kind: FieldKind::Text,
+        }]),
+    });
+    let mut asks = Asks::default();
+    asks.set(&[form]);
+    let h = measure_height(&asks, 600.0);
+    let area = Rect::new(20.0, 20.0, 600.0, h);
+    paint_asks(&mut asks, area, t0);
+
+    let field_rect = hit_rect(&asks, Hit::FieldText(0));
+    assert_eq!(asks.cursor_at(field_rect.cx(), field_rect.cy()), Some(Cursor::Text));
+
+    // Focus and type.
+    asks.pointer_press(field_rect.x + 12.0, field_rect.cy(), Button::Left, Mods::default(), t1);
+    asks.pointer_release(field_rect.x + 12.0, field_rect.cy(), Button::Left, t1);
+    type_str(&mut asks, "alpha beta gamma", t1);
+    paint_asks(&mut asks, area, t1);
+    assert!(asks.ime_rect().is_some(), "focused text field reports IME caret rect");
+
+    // Undo (Ctrl+Z) undoes the last word step and Redo (Ctrl+Y) restores it.
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    asks.key(&key_mods(KeyName::Char('z'), ctrl), t1);
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta ");
+    asks.key(&key_mods(KeyName::Char('y'), ctrl), t1);
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta gamma");
+
+    // Drag selection from left padding to right end.
+    let t_drag = t1 + Duration::from_secs(2);
+    asks.pointer_press(field_rect.x + 4.0, field_rect.cy(), Button::Left, Mods::default(), t_drag);
+    asks.pointer_move(field_rect.right() - 4.0, field_rect.cy(), t_drag);
+    asks.pointer_release(field_rect.right() - 4.0, field_rect.cy(), Button::Left, t_drag);
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "alpha beta gamma");
+
+    // Double click selects a word; triple click selects all.
+    let x = field_rect.x + 16.0;
+    let y = field_rect.cy();
+    let t_dbl = t_drag + Duration::from_secs(2);
+    asks.pointer_press(x, y, Button::Left, Mods::default(), t_dbl);
+    asks.pointer_release(x, y, Button::Left, t_dbl);
+    asks.pointer_press(x, y, Button::Left, Mods::default(), t_dbl + Duration::from_millis(60));
+    asks.pointer_release(x, y, Button::Left, t_dbl + Duration::from_millis(60));
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "alpha");
+    asks.pointer_press(x, y, Button::Left, Mods::default(), t_dbl + Duration::from_millis(120));
+    asks.pointer_release(x, y, Button::Left, t_dbl + Duration::from_millis(120));
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "alpha beta gamma");
+
+    // Right-click opens edit menu with Undo/Redo rows; Escape closes menu without dismissing card.
+    asks.pointer_press(x, y, Button::Right, Mods::default(), t_dbl + Duration::from_millis(300));
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.edit_menu().is_some());
+    assert_eq!(asks.cursor_at(x, y), Some(Cursor::Default));
+    let esc = asks.key(&key(KeyName::Escape), t_dbl + Duration::from_millis(320));
+    assert_eq!(esc, Some(AskEvent::Redraw));
+    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert!(asks.pending.is_none(), "Escape closed edit menu, did NOT dismiss the card");
+
+    // Shift+F10 opens edit menu from keyboard; Undo via menu edits text and closes menu.
+    let shift = Mods { shift: true, ..Mods::default() };
+    asks.key(&key_mods(KeyName::F(10), shift), t_dbl + Duration::from_millis(350));
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    // Draw once with menu open so menu placement runs, then choose Undo (first enabled item: Down + Enter).
+    paint_asks(&mut asks, area, t_dbl + Duration::from_millis(350));
+    asks.key(&key(KeyName::Down), t_dbl + Duration::from_millis(360));
+    asks.key(&key(KeyName::Enter), t_dbl + Duration::from_millis(370));
+    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta ");
+    // Re-open menu via Shift+F10; lost() closes it.
+    asks.key(&key_mods(KeyName::F(10), shift), t_dbl + Duration::from_millis(380));
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    assert_eq!(asks.lost(), Some(AskEvent::Redraw));
+    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.menu_open());
+    // Redo back to full text before lost-drag check.
+    asks.key(&key_mods(KeyName::Char('y'), ctrl), t_dbl + Duration::from_millis(390));
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text(), "alpha beta gamma");
+
+    // Lost press in the middle of a drag ends the drag so subsequent moves do not select.
+    let t_lost = t_dbl + Duration::from_secs(2);
+    asks.pointer_press(field_rect.x + 12.0, y, Button::Left, Mods::default(), t_lost);
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.is_dragging());
+    asks.lost();
+    assert!(!asks.drafts["f_txt"].fields[0].text_entry().unwrap().input.is_dragging());
+    asks.pointer_move(field_rect.right() - 4.0, y, t_lost);
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.selected_text(), "");
+
+    // IME preedit and commit.
+    let pre = Preedit::new("nihon".into(), Some((0, 5)));
+    assert_eq!(asks.preedit(pre), Some(AskEvent::Redraw));
+    assert_eq!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.preedit().unwrap().text, "nihon");
+    assert_eq!(asks.text("日本", t_lost), Some(AskEvent::Redraw));
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.preedit().is_none());
+    assert!(asks.drafts["f_txt"].fields[0].text_entry().unwrap().field.text().contains("日本"));
+}
+
+#[test]
+fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything() {
+    let t0 = Instant::now();
+    let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
+
+    // 200 resources
+    let resources: Vec<String> =
+        (1..=200).map(|i| format!("crates/module_{i:03}/src/very_long_file_name_{i:03}.rs")).collect();
+    let ask_200 = Ask::Permission(PermissionAsk {
+        id: "p200".into(),
+        session: "ses_1".into(),
+        subagent: None,
+        action: "edit".into(),
+        resources: resources.clone(),
+        save: vec!["crates/**/*.rs".into()],
+        message: None,
+    });
+    let mut asks = Asks::default();
+    asks.set(&[ask_200]);
+
+    // Verify all 200 resources appear verbatim in wrapped lines (nothing silently omitted).
+    let mut bmp = Bitmap::new(640, 600);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let Ask::Permission(perm) = &asks.asks[0] else { unreachable!() };
+    let well = layout::measure_well(perm, 600.0, false, &mut p);
+    assert!(well.overflow);
+    assert_eq!(well.resource_count, 200);
+    let joined: String = well.lines.iter().map(|l| l.text.as_str()).collect();
+    assert!(joined.contains("very_long_file_name_001.rs"));
+    assert!(joined.contains("very_long_file_name_200.rs"));
+
+    let h_collapsed = asks.height(640.0, &mut p);
+    assert!(h_collapsed <= layout::MAX_CARD_H);
+    let area = Rect::new(20.0, 20.0, 640.0, h_collapsed);
+    paint_asks(&mut asks, area, t0);
+
+    // Wheel over well scrolls through the 200 resources.
+    let wr = asks.painted.well_rect.unwrap();
+    assert!(asks.painted.well_over > 500.0);
+    assert_eq!(asks.wheel(wr.cx(), wr.cy(), -120.0), Some(AskEvent::Redraw));
+    assert!(asks.well_scroll > 0.0);
+
+    // Toggle Show all expands the well height.
+    let toggle = hit_rect(&asks, Hit::ToggleExpand);
+    assert_eq!(click(&mut asks, toggle, t1), Some(AskEvent::Redraw));
+    assert!(asks.well_expanded);
+    let h_expanded = measure_height(&asks, 640.0);
+    assert!(h_expanded >= h_collapsed);
+
+    // Very long unbroken command at narrow width wraps every character without truncation.
+    let long_cmd = format!("curl -sSL https://example.com/{} --output result.json", "segment/".repeat(45));
+    let ask_cmd = Ask::Permission(PermissionAsk {
+        id: "pcmd".into(),
+        session: "ses_1".into(),
+        subagent: None,
+        action: "shell".into(),
+        resources: vec![long_cmd.clone()],
+        save: vec![],
+        message: None,
+    });
+    asks.set(&[ask_cmd]);
+    let hn = measure_height(&asks, 300.0);
+    assert!(hn > 120.0 && hn <= layout::MAX_CARD_H);
+    paint_asks(&mut asks, Rect::new(10.0, 10.0, 300.0, hn), t1);
+    let Ask::Permission(perm2) = &asks.asks[0] else { unreachable!() };
+    let mut bmp2 = Bitmap::new(320, 400);
+    let mut gfx2 = Gfx::new();
+    let mut p2 = Painter::new(&mut bmp2, &mut gfx2, 1.0);
+    let w2 = layout::measure_well(perm2, 268.0, false, &mut p2);
+    let rebuilt: String = w2.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(rebuilt, long_cmd, "every character of the long command is preserved");
+}
+
+#[test]
+fn narrow_width_with_long_options_renders_cleanly_in_light_and_dark() {
+    let form = Ask::Form(FormAsk {
+        id: "f_narrow".into(),
+        session: "ses_1".into(),
+        subagent: Some("code-reviewer-subagent".into()),
+        title: "Choose how the migration should handle existing configuration files in nested workspaces".into(),
+        fields: Some(vec![Field {
+            key: "mode".into(),
+            title: "Migration strategy".into(),
+            description: "Applies to every workspace member found under the repository root.".into(),
+            required: true,
+            kind: FieldKind::One {
+                options: vec![
+                    Choice {
+                        value: "keep".into(),
+                        label: "Preserve existing settings and append only missing keys without reformatting".into(),
+                        description: "Safest when custom comments or hand-edited sections exist in the file.".into(),
+                    },
+                    Choice {
+                        value: "rewrite".into(),
+                        label: "Rewrite into canonical format".into(),
+                        description: "Normalises indentation and sorts keys alphabetically.".into(),
+                    },
+                ],
+                custom: true,
+            },
+        }]),
+    });
+    let mut asks = Asks::default();
+    asks.set(&[form]);
+    let w = 280.0;
+    let h = measure_height(&asks, w);
+    assert!(h > 150.0 && h <= layout::MAX_CARD_H);
+    let area = Rect::new(8.0, 8.0, w, h);
+    for pal in [&DARK, &LIGHT] {
+        let mut bmp = Bitmap::new(320, (h + 24.0) as u32);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        asks.draw(&mut p, area, pal);
+        // Every painted hit rectangle stays inside the card bounds.
+        for (r, _) in &asks.painted.hits {
+            assert!(r.x >= area.x - 0.5 && r.right() <= area.right() + 0.5, "hit {r:?} outside {area:?}");
+            assert!(r.y >= area.y - 0.5 && r.bottom() <= area.bottom() + 0.5, "hit {r:?} outside {area:?}");
+        }
+    }
+}

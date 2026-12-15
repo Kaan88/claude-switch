@@ -164,7 +164,7 @@ pub(super) fn claude_tab(st: &mut AppState, beside: &str) -> u64 {
 }
 
 /// A Claude tab in Chat on the showcase conversation, shown.
-pub(super) fn chat_window(dark: bool, demo: &crate::demo::Transcript) -> (AppState, u64) {
+pub(crate) fn chat_window(dark: bool, demo: &crate::demo::Transcript) -> (AppState, u64) {
     let mut st = window(dark);
     let id = claude_tab(&mut st, "Move the map tiles to a worker thread");
     let mut pane = st.new_session_pane(model::Source::File(demo.path().into()), demo.cwd().into());
@@ -183,12 +183,18 @@ pub(super) fn chat_window(dark: bool, demo: &crate::demo::Transcript) -> (AppSta
     (st, id)
 }
 
-pub(super) fn tab(st: &mut AppState, id: u64) -> &mut crate::tabs::Tab {
+pub(crate) fn tab(st: &mut AppState, id: u64) -> &mut crate::tabs::Tab {
     st.tabs.get_mut(id).unwrap()
 }
 
+/// The painted card's rectangle in `tab`, for offscreen comparison sheets.
+pub(crate) fn question_card_rect(st: &mut AppState, id: u64) -> Rect {
+    let chat = &tab(st, id).pane.as_ref().unwrap().chat;
+    if chat.question.rect.h > 10.0 { chat.question.rect } else { chat.layout.box_frame }
+}
+
 /// The CLI shows `screen` and is then quiet: Chat reads it as a ready prompt or a card.
-pub(super) fn show(st: &mut AppState, id: u64, screen: &str, now: Instant) -> Instant {
+pub(crate) fn show(st: &mut AppState, id: u64, screen: &str, now: Instant) -> Instant {
     tab(st, id).term.screen = recorded(screen);
     tab(st, id).pane.as_mut().unwrap().chat.output(now, true, false);
     let later = now + QUIET + Duration::from_millis(100);
@@ -198,7 +204,7 @@ pub(super) fn show(st: &mut AppState, id: u64, screen: &str, now: Instant) -> In
 
 /// A turn the transcript shows running: a newer prompt and an unfinished answer, and the line
 /// under the conversation that says what it waits for.
-pub(super) fn running(st: &mut AppState, id: u64, waiting: &str) {
+pub(crate) fn running(st: &mut AppState, id: u64, waiting: &str) {
     let pane = tab(st, id).pane.as_mut().unwrap();
     pane.ui.set_working(Some(crate::view::working::Footer { label: waiting.into(), stop: None }));
     let at = pane.model.chat.prompt.unwrap_or(0) + 100;
@@ -224,7 +230,7 @@ pub(super) const IDLE: &str = "cursor 33 2
   ? for shortcuts
 ";
 
-pub(super) const QUESTION: &str = "cursor 30 49
+pub(crate) const QUESTION: &str = "cursor 30 49
 @size 100 40
 
 
@@ -248,7 +254,7 @@ Where should the elevation tiles be cached?
 Enter to select · ↑/↓ to navigate · Esc to cancel
 ";
 
-pub(super) const PERMISSION: &str = "cursor 31 29
+pub(crate) const PERMISSION: &str = "cursor 31 29
 @size 100 40
 
 

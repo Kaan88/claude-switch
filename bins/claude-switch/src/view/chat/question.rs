@@ -560,7 +560,7 @@ pub(super) struct Card {
     error: Option<&'static str>,
     item: Option<ItemId>,
     failed: bool,
-    rect: Rect,
+    pub(in crate::view::chat) rect: Rect,
     shown: Option<Shown>,
     /// A permission prompt the pending call's card does not cover, read from the screen alone.
     prompt: Option<prompt::Prompt>,
