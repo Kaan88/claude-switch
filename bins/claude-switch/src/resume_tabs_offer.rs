@@ -57,7 +57,16 @@ impl Restore {
 
 /// What makes two rows the same tab.
 pub(super) fn key(row: &Entry) -> String {
-    if row.opencode {
+    if let Some(oc) = &row.opencode_chat {
+        match &oc.session {
+            Some(sid) => format!("opencode-chat\nsession\n{sid}"),
+            None => {
+                let draft = oc.draft.as_deref().unwrap_or("");
+                let unsent: Vec<(&str, &str)> = oc.unsent.iter().map(|u| (u.id.as_str(), u.text.as_str())).collect();
+                format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))
+            }
+        }
+    } else if row.opencode {
         format!("opencode\n{}", folder_key(&row.cwd))
     } else if row.id.is_empty() {
         let draft = row.draft.as_ref();
@@ -81,7 +90,7 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
                 room -= 1;
                 Some(row)
             } else {
-                if row.draft.is_some() || matches!(row.offered, MANUAL | UPDATE_RETRY) {
+                if row.has_saved_draft() || matches!(row.offered, MANUAL | UPDATE_RETRY) {
                     if row.offered != UPDATE_RETRY {
                         row.offered = MANUAL;
                     }

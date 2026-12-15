@@ -352,6 +352,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         compact,
         meaning,
         helpers,
+        opencode_chat: flag("openCodeChat", false),
         updates: UpdatePrefs::read(&file["updates"]),
         welcome_seen: flag("welcomeSeen", damaged || !file.is_null() || app_files_exist(roots)),
         import_folder: str_field(&file, "importFolder").unwrap_or_default().to_owned(),
@@ -566,6 +567,7 @@ fn config_value(config: &Config) -> Value {
         "compact": config.compact.json(),
         "meaning": config.meaning.json(),
         "helpers": config.helpers.json(),
+        "openCodeChat": config.opencode_chat,
         "updates": config.updates.json(),
         "welcomeSeen": config.welcome_seen,
         "importFolder": config.import_folder,
@@ -993,5 +995,26 @@ mod tests {
         put(&roots.workers_file(), "[1,2]");
         assert!(matches!(write_workers(&roots, &c), Err(Refusal::Io(_))));
         assert_eq!(std::fs::read_to_string(roots.workers_file()).unwrap(), "[1,2]");
+    }
+
+    #[test]
+    fn opencode_chat_setting_defaults_off_round_trips_and_ignores_invalid_values() {
+        let t = TempDir::new("cfg-oc-chat");
+        let roots = t.roots();
+        let file = roots.config_file();
+        let mut c = load(&roots);
+        assert!(!c.opencode_chat, "off by default");
+        c.opencode_chat = true;
+        save(&roots, &c).unwrap();
+        assert!(load(&roots).opencode_chat);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"openCodeChat\""), "{text}");
+        let mut edited = load(&roots);
+        edited.opencode_chat = false;
+        let saved = save_changes(&roots, &c, &edited).unwrap();
+        assert!(!saved.opencode_chat && !load(&roots).opencode_chat);
+        put(&file, r#"{"openCodeChat":"yes"}"#);
+        let (fallback, damaged) = load_checked(&roots);
+        assert!(!damaged && !fallback.opencode_chat);
     }
 }

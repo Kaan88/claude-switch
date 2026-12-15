@@ -402,6 +402,8 @@ pub struct Config {
     pub meaning: meaning::Prefs,
     /// OpenCode and claude-workers, opt-in (`helpers`); Claude Code alone by default.
     pub helpers: helpers::Helpers,
+    /// Open new OpenCode tabs in Switch's own chat instead of a terminal (`openCodeChat`).
+    pub opencode_chat: bool,
     /// Claude Code updates at the start, and where they are looked up (`config::UpdatePrefs`).
     pub updates: config::UpdatePrefs,
     /// The welcome screen was shown (or skipped). A config written before it existed counts as

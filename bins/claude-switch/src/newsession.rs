@@ -52,8 +52,9 @@ impl FolderOnly {
         }
     }
 
-    fn note(self) -> &'static str {
+    fn note(self, opencode_chat: bool) -> &'static str {
         match self {
+            Self::OpenCode if opencode_chat => "Switch's own chat for OpenCode. Not a Claude session.",
             Self::OpenCode => "Your own OpenCode setup, in a terminal tab. Not a Claude session.",
             Self::Codex => "Your own Codex CLI setup, in a terminal tab. Not a Claude session.",
         }
@@ -89,6 +90,8 @@ pub struct NewSession {
     base: Option<PathBuf>,
     /// "New OpenCode tab" or "New Codex tab": the folder only; neither has a Claude account or app.
     folder_only: Option<FolderOnly>,
+    /// Whether Settings › OpenCode opens new OpenCode tabs in Switch's own chat.
+    opencode_chat: bool,
     /// Start found this folder missing and offered to create it: Start again with the same path
     /// creates it. Any edit of the field withdraws the offer.
     create: Option<PathBuf>,
@@ -385,6 +388,7 @@ impl NewSession {
             error: None,
             base,
             folder_only: None,
+            opencode_chat: st.config.opencode_chat,
             create: None,
             checking: None,
             browsing: None,
@@ -475,7 +479,7 @@ impl NewSession {
         }
         y += list_height + 10.0;
         if let Some(kind) = self.folder_only {
-            p.text(Face::Ui, 12.0, x, y + 8.0, kind.note(), pal.muted, width);
+            p.text(Face::Ui, 12.0, x, y + 8.0, kind.note(self.opencode_chat), pal.muted, width);
             d.footer(p, footer, &[("Start", true, OK), ("Cancel", false, CANCEL)]);
             return;
         }
@@ -604,7 +608,15 @@ impl NewSession {
 
     fn launch(&self, st: &mut AppState, now: Instant, cwd: &Path) {
         if self.folder_only == Some(FolderOnly::OpenCode) {
-            if let Err(e) = st.open_opencode_tab(cwd, crate::opencode_tab::Start::Fresh) {
+            let res = if st.config.opencode_chat {
+                st.open_opencode_chat_tab(
+                    crate::opencode_chat::types::Attach { folder: cwd.to_owned(), ..Default::default() },
+                    None,
+                )
+            } else {
+                st.open_opencode_tab(cwd, crate::opencode_tab::Start::Fresh)
+            };
+            if let Err(e) = res {
                 st.error("Could not open OpenCode", e);
             }
         } else if self.folder_only == Some(FolderOnly::Codex) {

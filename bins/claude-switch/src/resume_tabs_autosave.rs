@@ -537,9 +537,14 @@ impl AppState {
         if !self.autosave.carried.is_empty() {
             let open: std::collections::HashSet<String> =
                 self.tabs.list.iter().filter_map(|t| saved_id(t, true)).map(|id| id.to_ascii_lowercase()).collect();
-            self.autosave
-                .carried
-                .retain(|row| row.draft.is_some() || row.id.is_empty() || !open.contains(&row.id.to_ascii_lowercase()));
+            let open_oc: std::collections::HashSet<String> =
+                self.tabs.list.iter().filter_map(crate::tabs::Tab::opencode_chat_session).collect();
+            self.autosave.carried.retain(|row| {
+                if let Some(oc) = &row.opencode_chat {
+                    return row.has_saved_draft() || oc.session.as_deref().is_none_or(|sid| !open_oc.contains(sid));
+                }
+                row.draft.is_some() || row.id.is_empty() || !open.contains(&row.id.to_ascii_lowercase())
+            });
         }
         if self.autosave.tabs_retry.waiting(now) {
             return None;
@@ -613,7 +618,7 @@ impl AppState {
         self.autosave_drain();
         let Some(file) = path(&self.source) else { return Ok(()) };
         let text = if self.restore.second_window {
-            encode(rows(&self.tabs, true).into_iter().filter(|r| r.draft.is_some()))
+            encode(rows(&self.tabs, true).into_iter().filter(Entry::has_saved_draft))
         } else {
             self.side_text(&file)
         };
@@ -696,19 +701,32 @@ fn outcome(done: &Outcome) -> Result<bool, Refusal> {
 /// the same draft in the same folder). Open tabs are never left out, also not two alike. At most
 /// one row stays active: an open tab's, when one is.
 pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     // Match occurrences across sources, not within a source. Two actual OpenCode
     // tabs in the same folder in one snapshot must survive the next save.
     let mut copies = HashMap::<String, usize>::new();
     let mut sessions = HashMap::new();
+    let mut oc_sessions = HashSet::new();
     for row in &rows {
         *copies.entry(super::offer::key(row)).or_default() += 1;
         if !row.id.is_empty() {
             sessions.insert(row.id.to_ascii_lowercase(), row.draft.clone());
         }
+        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()) {
+            oc_sessions.insert(sid.to_owned());
+        }
     }
     let mut active = rows.iter().any(|r| r.active);
     for mut row in extra {
+        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()) {
+            if !oc_sessions.insert(sid.to_owned()) {
+                continue;
+            }
+            row.active &= !active;
+            active |= row.active;
+            rows.push(row);
+            continue;
+        }
         if !row.id.is_empty() {
             match sessions.entry(row.id.to_ascii_lowercase()) {
                 std::collections::hash_map::Entry::Occupied(seen) => {
