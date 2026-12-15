@@ -1,0 +1,702 @@
+use std::ffi::OsStr;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+
+use super::http::{HttpMethod, encode_request};
+use super::service::{
+    BaseUrl, Compatibility, MAX_REGISTRATION_BYTES, RegistrationError, Secret, check_compatibility,
+    parse_registration_bytes, read_registration_with, registration_path_from,
+};
+use super::sse::{ParsedFrame, SseParser};
+use super::{CancelHandle, LinkConfig, ProbeOutcome, SseError, SseStream, probe_server};
+use crate::opencode_chat::fake_server::{FakeServer, Fixture, ResponseAction, SseScript};
+use crate::opencode_chat::types::{Decision, ModelRef, Request, RequestError};
+use crate::testing::Scratch;
+
+fn fast_config(reg_path: PathBuf) -> LinkConfig {
+    LinkConfig {
+        registration_path: Some(reg_path),
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(2),
+        sse_connect_timeout: Duration::from_secs(2),
+        sse_silence_timeout: Duration::from_millis(250),
+        max_registration_bytes: MAX_REGISTRATION_BYTES,
+        max_response_bytes: 16 * 1024 * 1024,
+        max_sse_frame_bytes: 2 * 1024 * 1024,
+        registration_retry_attempts: 4,
+        registration_retry_delay: Duration::from_millis(15),
+        start_server: Arc::new(|| Err("disabled in test".into())),
+    }
+}
+
+#[test]
+fn registration_path_uses_xdg_state_home_or_home_fallback() {
+    let from_xdg = registration_path_from(Some(OsStr::new("/xdg/state")), Some(OsStr::new("/home/u"))).unwrap();
+    assert_eq!(from_xdg, PathBuf::from("/xdg/state").join("opencode").join("service.json"));
+
+    let empty_xdg = registration_path_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))).unwrap();
+    assert_eq!(empty_xdg, PathBuf::from("/home/u").join(".local").join("state").join("opencode").join("service.json"));
+
+    let no_xdg = registration_path_from(None, Some(OsStr::new("/home/u"))).unwrap();
+    assert_eq!(no_xdg, PathBuf::from("/home/u").join(".local").join("state").join("opencode").join("service.json"));
+
+    assert_eq!(registration_path_from(None, None), None);
+    assert_eq!(registration_path_from(Some(OsStr::new("")), Some(OsStr::new(""))), None);
+}
+
+#[test]
+fn base_url_accepts_only_http_loopback_with_explicit_port() {
+    assert!(BaseUrl::parse("http://127.0.0.1:4096").is_ok());
+    assert!(BaseUrl::parse("http://127.0.0.2:4096").is_ok());
+    assert!(BaseUrl::parse("http://[::1]:4096").is_ok());
+    assert!(BaseUrl::parse("http://localhost:4096").is_ok());
+    assert!(BaseUrl::parse("http://LOCALHOST:4096").is_ok());
+
+    let refused = [
+        "https://127.0.0.1:4096",
+        "ws://127.0.0.1:4096",
+        "http://user:pass@127.0.0.1:4096",
+        "http://opencode@127.0.0.1:4096",
+        "http://example.com:4096",
+        "http://192.168.1.10:4096",
+        "http://0.0.0.0:4096",
+        "http://[::]:4096",
+        "http://[2001:db8::1]:4096",
+        "http://127.0.0.1",
+        "http://[::1]",
+        "http://localhost",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:080",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:4096/",
+        "http://127.0.0.1:4096/api",
+        "http://127.0.0.1:4096?x=1",
+        "http://127.0.0.1:4096#frag",
+        "http://127.0.0.1:4096\\path",
+        "http://127.0.0.1:4096\n",
+        "http://localhost.evil.com:4096",
+    ];
+    for url in refused {
+        assert!(BaseUrl::parse(url).is_err(), "expected URL to be refused: {url}");
+    }
+}
+
+#[test]
+fn registration_cases_missing_oversized_invalid_and_half_written_retry() {
+    let dir = Scratch::created("oc-reg-cases");
+    let path = dir.join("service.json");
+
+    // Missing file.
+    assert_eq!(
+        read_registration_with(&path, MAX_REGISTRATION_BYTES, 2, Duration::from_millis(5)),
+        Err(RegistrationError::NotFound)
+    );
+
+    // Oversized (> 64 KiB).
+    std::fs::write(&path, vec![b'a'; MAX_REGISTRATION_BYTES + 1]).unwrap();
+    assert_eq!(
+        read_registration_with(&path, MAX_REGISTRATION_BYTES, 2, Duration::from_millis(5)),
+        Err(RegistrationError::TooLarge)
+    );
+
+    // Invalid fields (missing password, refused URL).
+    assert!(matches!(
+        parse_registration_bytes(br#"{"url":"http://127.0.0.1:4096","password":""}"#),
+        Err(RegistrationError::InvalidField(_))
+    ));
+    assert!(matches!(
+        parse_registration_bytes(br#"{"url":"http://example.com:4096","password":"secret"}"#),
+        Err(RegistrationError::InvalidField(_))
+    ));
+
+    // Optional fields parsed when present and omitted cleanly when absent.
+    let minimal = parse_registration_bytes(br#"{"url":"http://127.0.0.1:4096","password":"pw"}"#).unwrap();
+    assert_eq!(minimal.pid, None);
+    assert_eq!(minimal.version, None);
+
+    let full = parse_registration_bytes(
+        br#"{"url":"http://127.0.0.1:4096","password":"pw","pid":4242,"version":"2.5.1","id":"srv_1"}"#,
+    )
+    .unwrap();
+    assert_eq!(full.pid, Some(4242));
+    assert_eq!(full.version.as_deref(), Some("2.5.1"));
+    assert_eq!(full.id.as_deref(), Some("srv_1"));
+
+    // Half-written file completed shortly after: retry succeeds even under CPU load.
+    std::fs::write(&path, r#"{"url":"http://127.0.0.1:4096","pass"#).unwrap();
+    let writer_path = path.clone();
+    let ready = Arc::new(std::sync::Barrier::new(2));
+    let writer_ready = Arc::clone(&ready);
+    let writer = std::thread::spawn(move || {
+        writer_ready.wait();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&writer_path, r#"{"url":"http://127.0.0.1:4096","password":"pw-ok","pid":7}"#).unwrap();
+    });
+    ready.wait();
+    let reg = read_registration_with(&path, MAX_REGISTRATION_BYTES, 40, Duration::from_millis(15)).unwrap();
+    writer.join().unwrap();
+    assert_eq!(reg.url.port(), 4096);
+    assert_eq!(reg.pid, Some(7));
+}
+
+#[test]
+fn all_request_encodings_match_recorded_contract_including_windows_paths() {
+    let win_dir = PathBuf::from(r"C:\work\my repo & tests");
+    let expected_dir_q = "location%5Bdirectory%5D=C%3A%5Cwork%5Cmy%20repo%20%26%20tests";
+
+    let agents = encode_request(&Request::Agents { folder: win_dir.clone() }).unwrap();
+    assert_eq!(agents.method, HttpMethod::Get);
+    assert_eq!(agents.path_and_query, format!("/api/agent?{expected_dir_q}"));
+
+    let models = encode_request(&Request::Models { folder: win_dir.clone() }).unwrap();
+    assert_eq!(models.method, HttpMethod::Get);
+    assert_eq!(models.path_and_query, format!("/api/model?{expected_dir_q}"));
+
+    let create = encode_request(&Request::CreateSession {
+        id: "ses_001".into(),
+        folder: win_dir,
+        agent: Some("plan".into()),
+        model: Some(ModelRef { provider: "stub".into(), id: "stub-beta".into(), variant: Some("high".into()) }),
+    })
+    .unwrap();
+    assert_eq!(create.method, HttpMethod::Post);
+    assert_eq!(create.path_and_query, "/api/session");
+    assert_eq!(
+        create.body.unwrap(),
+        json!({
+            "id": "ses_001",
+            "location": { "directory": r"C:\work\my repo & tests" },
+            "agent": "plan",
+            "model": { "providerID": "stub", "id": "stub-beta", "variant": "high" }
+        })
+    );
+
+    let msgs_first = encode_request(&Request::Messages { session: "ses_001".into(), cursor: None }).unwrap();
+    assert_eq!(msgs_first.path_and_query, "/api/session/ses_001/message?order=desc&limit=100");
+
+    let msgs_next =
+        encode_request(&Request::Messages { session: "ses_001".into(), cursor: Some("cur+1/2=".into()) }).unwrap();
+    assert_eq!(msgs_next.path_and_query, "/api/session/ses_001/message?cursor=cur%2B1%2F2%3D&limit=100");
+
+    let prompt =
+        encode_request(&Request::Prompt { session: "ses_001".into(), id: "msg_001".into(), text: "hello".into() })
+            .unwrap();
+    assert_eq!(prompt.method, HttpMethod::Post);
+    assert_eq!(prompt.path_and_query, "/api/session/ses_001/prompt");
+    assert_eq!(prompt.body.unwrap(), json!({ "id": "msg_001", "text": "hello" }));
+
+    let interrupt = encode_request(&Request::Interrupt { session: "ses_001".into() }).unwrap();
+    assert_eq!(interrupt.method, HttpMethod::Post);
+    assert_eq!(interrupt.path_and_query, "/api/session/ses_001/interrupt?resume=false");
+    assert!(interrupt.body.is_none());
+
+    let cancel_inbox =
+        encode_request(&Request::CancelInbox { session: "ses_001".into(), id: "msg_003".into() }).unwrap();
+    assert_eq!(cancel_inbox.method, HttpMethod::Delete);
+    assert_eq!(cancel_inbox.path_and_query, "/api/session/ses_001/inbox/msg_003");
+
+    let set_model = encode_request(&Request::SetModel {
+        session: "ses_001".into(),
+        model: ModelRef { provider: "stub".into(), id: "stub-beta".into(), variant: None },
+    })
+    .unwrap();
+    assert_eq!(set_model.body.unwrap(), json!({ "model": { "providerID": "stub", "id": "stub-beta" } }));
+
+    let perm = encode_request(&Request::PermissionReply {
+        session: "ses_002".into(),
+        id: "per_001".into(),
+        decision: Decision::Always,
+    })
+    .unwrap();
+    assert_eq!(perm.path_and_query, "/api/session/ses_002/permission/per_001/reply");
+    assert_eq!(perm.body.unwrap(), json!({ "decision": "always" }));
+
+    let mut answer = Map::new();
+    answer.insert("q0".into(), json!("Blue"));
+    answer.insert("ok".into(), json!(true));
+    let form = encode_request(&Request::FormReply { session: "ses_001".into(), id: "frm_001".into(), answer }).unwrap();
+    assert_eq!(form.path_and_query, "/api/session/ses_001/form/frm_001/reply");
+    assert_eq!(form.body.unwrap(), json!({ "answer": { "q0": "Blue", "ok": true } }));
+
+    let form_cancel = encode_request(&Request::FormCancel { session: "ses_001".into(), id: "frm_003".into() }).unwrap();
+    assert_eq!(form_cancel.method, HttpMethod::Delete);
+    assert_eq!(form_cancel.path_and_query, "/api/session/ses_001/form/frm_003");
+
+    let children = encode_request(&Request::Children { parent: "ses_001".into() }).unwrap();
+    assert_eq!(children.path_and_query, "/api/session?parentID=ses_001");
+
+    // Path traversal / empty ids are refused before sending.
+    assert!(matches!(encode_request(&Request::Session { session: "..".into() }), Err(RequestError::Unreadable(_))));
+}
+
+#[test]
+fn version_compatibility_rules_live_in_one_place() {
+    let valid_active = json!({ "data": {} });
+    let bad_active = json!({ "sessions": [] });
+    let info = |ver: &str| {
+        json!({
+            "version": ver,
+            "pid": 10001,
+            "urls": ["http://127.0.0.1:4096"],
+            "paths": { "tmp": "/tmp" }
+        })
+    };
+
+    // Known 2.5.x
+    assert!(
+        matches!(check_compatibility(&info("2.5.1"), None), Compatibility::Supported { version, .. } if version == "2.5.1")
+    );
+    assert!(
+        matches!(check_compatibility(&info("2.5.12"), None), Compatibility::Supported { version, .. } if version == "2.5.12")
+    );
+
+    // Known 0.0.0-dev-<n> needs valid shape
+    assert!(matches!(
+        check_compatibility(&info("0.0.0-dev-1441"), Some(&valid_active)),
+        Compatibility::Supported { version, .. } if version == "0.0.0-dev-1441"
+    ));
+    assert!(matches!(
+        check_compatibility(&info("0.0.0-dev-1441"), Some(&bad_active)),
+        Compatibility::Unsupported { .. }
+    ));
+
+    // Other major version 2: allowed only with expected shapes
+    assert!(matches!(
+        check_compatibility(&info("2.6.0"), Some(&valid_active)),
+        Compatibility::Supported { version, .. } if version == "2.6.0"
+    ));
+    assert!(matches!(check_compatibility(&info("2.6.0"), Some(&bad_active)), Compatibility::Unsupported { .. }));
+    assert!(matches!(
+        check_compatibility(&json!({ "version": "2.6.0" }), Some(&valid_active)),
+        Compatibility::Unsupported { .. }
+    ));
+
+    // Non-2 major or bare dev -> Unsupported
+    for bad in ["1.9.0", "3.0.0", "0.0.0-dev", "0.1.0", "unknown"] {
+        assert!(
+            matches!(check_compatibility(&info(bad), Some(&valid_active)), Compatibility::Unsupported { .. }),
+            "expected Unsupported for {bad}"
+        );
+    }
+}
+
+#[test]
+fn http_401_redirect_oversized_empty_204_and_cut_bodies() {
+    let dir = Scratch::created("oc-http-errors");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("correct-secret-42", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let mut cfg = fast_config(reg_path.clone());
+    cfg.max_response_bytes = 1024;
+    let reg = cfg.read_registration().unwrap();
+    let client = cfg.client(reg.clone());
+    let cancel = CancelHandle::new();
+
+    // 204 No Content -> Value::Null
+    server.on_next("POST", "/api/session/ses_1/agent", ResponseAction::Empty { status: 204 });
+    let res = client.call(&Request::SetAgent { session: "ses_1".into(), agent: "plan".into() }, &cancel).unwrap();
+    assert_eq!(res, Value::Null);
+
+    // 302 redirect is refused, never followed.
+    server.on_next(
+        "GET",
+        "/api/session/ses_1",
+        ResponseAction::Redirect { status: 302, location: "http://127.0.0.1:1/evil".into() },
+    );
+    let err = client.call(&Request::Session { session: "ses_1".into() }, &cancel).unwrap_err();
+    assert!(matches!(err, RequestError::Unreadable(ref s) if s.contains("302")));
+
+    // Oversized response -> Unreadable.
+    server.on_next("GET", "/api/session/ses_1", ResponseAction::Oversized { status: 200, size: 4096 });
+    let err = client.call(&Request::Session { session: "ses_1".into() }, &cancel).unwrap_err();
+    assert!(matches!(err, RequestError::Unreadable(_)));
+
+    // Cut mid-body -> Lost.
+    server.on_next(
+        "GET",
+        "/api/session/ses_1",
+        ResponseAction::CutMidBody { status: 200, declared_len: 500, partial: b"{\"data\":".to_vec() },
+    );
+    let err = client.call(&Request::Session { session: "ses_1".into() }, &cancel).unwrap_err();
+    assert_eq!(err, RequestError::Lost);
+
+    // Wrong password -> 401 Refused with OpenCode's _tag and message.
+    server.set_password("rotated-password");
+    let err = client.call(&Request::Active, &cancel).unwrap_err();
+    assert_eq!(
+        err,
+        RequestError::Refused {
+            status: 401,
+            tag: "UnauthorizedError".into(),
+            message: "Authentication required".into(),
+        }
+    );
+}
+
+#[test]
+fn not_sent_vs_lost_is_strict_and_effectful_requests_are_never_retried() {
+    // 1. Closed loopback port (guaranteed connection refused) -> NotSent.
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dir = Scratch::created("oc-notsent-lost");
+    let reg_path = dir.join("service.json");
+    std::fs::write(
+        &reg_path,
+        json!({ "url": format!("http://127.0.0.1:{closed_port}"), "password": "pw" }).to_string(),
+    )
+    .unwrap();
+    let cfg = fast_config(reg_path.clone());
+    let dead_client = cfg.client(cfg.read_registration().unwrap());
+    let cancel = CancelHandle::new();
+    let err = dead_client
+        .call(&Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "hi".into() }, &cancel)
+        .unwrap_err();
+    assert_eq!(err, RequestError::NotSent);
+
+    // 2. Server accepts TCP and drops BEFORE reading the request:
+    // Client has already handed bytes to the kernel socket, so it cannot be certain -> Lost!
+    let server = FakeServer::start("pw", "2.5.1");
+    server.write_registration(&reg_path);
+    let client = cfg.client(cfg.read_registration().unwrap());
+
+    server.cut_next_connections_before_read(1);
+    let err = client
+        .call(&Request::Prompt { session: "ses_1".into(), id: "msg_2".into(), text: "hi".into() }, &cancel)
+        .unwrap_err();
+    assert_eq!(err, RequestError::Lost);
+
+    // 3. Server reads the request and cuts BEFORE responding -> Lost, and NEVER retried!
+    server.on_next("POST", "/api/session/ses_1/prompt", ResponseAction::CutAfterRead);
+    let err = client
+        .call(&Request::Prompt { session: "ses_1".into(), id: "msg_3".into(), text: "once".into() }, &cancel)
+        .unwrap_err();
+    assert_eq!(err, RequestError::Lost);
+    let prompt_hits =
+        server.requests().into_iter().filter(|r| r.method == "POST" && r.path == "/api/session/ses_1/prompt").count();
+    assert_eq!(prompt_hits, 1, "effectful prompt must never be retried automatically");
+}
+
+#[test]
+fn password_never_appears_in_debug_or_error_text() {
+    let secret_str = "super-secret-opencode-pw-987654";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{secret_str}"));
+
+    let secret = Secret::new(secret_str.into());
+    let debug_secret = format!("{secret:?}");
+    assert!(!debug_secret.contains(secret_str));
+    assert!(!debug_secret.contains(&b64));
+
+    let dir = Scratch::created("oc-redact");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start(secret_str, "2.5.1");
+    server.write_registration(&reg_path);
+
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+    let client = cfg.client(reg.clone());
+
+    let reg_dbg = format!("{reg:?}");
+    let client_dbg = format!("{client:?}");
+    assert!(!reg_dbg.contains(secret_str));
+    assert!(!reg_dbg.contains(&b64));
+    assert!(!client_dbg.contains(secret_str));
+    assert!(!client_dbg.contains(&b64));
+
+    // Check errors from 401, redirect, cut, and closed port.
+    let cancel = CancelHandle::new();
+    server.set_password("other-pw");
+    let e401 = format!("{:?}", client.call(&Request::Active, &cancel).unwrap_err());
+    server.set_password(secret_str);
+    server.on_next(
+        "GET",
+        "/api/session/active",
+        ResponseAction::Redirect { status: 302, location: "/elsewhere".into() },
+    );
+    let e302 = format!("{:?}", client.call(&Request::Active, &cancel).unwrap_err());
+    server.on_next("GET", "/api/session/active", ResponseAction::CutAfterRead);
+    let ecut = format!("{:?}", client.call(&Request::Active, &cancel).unwrap_err());
+
+    for text in [e401, e302, ecut] {
+        assert!(!text.contains(secret_str), "password leaked into error: {text}");
+        assert!(!text.contains(&b64), "base64 credential leaked into error: {text}");
+    }
+}
+
+#[test]
+fn sse_parser_handles_split_reads_multiline_data_heartbeats_and_size_limit() {
+    let mut parser = SseParser::new(128);
+    let stream = b"\xEF\xBB\xBF: heartbeat\r\n\r\ndata: {\"a\":\r\ndata: 1}\n\n";
+    // Feed 1 byte at a time to exercise every split boundary including CRLF splits.
+    for byte in stream {
+        parser.push(std::slice::from_ref(byte)).unwrap();
+    }
+    assert_eq!(parser.next_frame(), Some(ParsedFrame::Comment));
+    assert_eq!(parser.next_frame(), Some(ParsedFrame::Data(b"{\"a\":\n1}".to_vec())));
+    assert_eq!(parser.next_frame(), None);
+
+    // Oversized frame rejected immediately.
+    let mut small = SseParser::new(16);
+    assert_eq!(small.push(b"data: 0123456789abcdef0123456789\n\n"), Err(SseError::FrameTooLarge));
+}
+
+#[test]
+fn sse_stream_split_frames_heartbeats_silence_and_redirect() {
+    let dir = Scratch::created("oc-sse-live");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-sse", "2.5.1");
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+
+    // 1. Redirect refused.
+    server.script_sse(SseScript::Redirect(302, "http://127.0.0.1:1/other".into()));
+    let err = SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_millis(200), 1024, CancelHandle::new())
+        .err()
+        .expect("redirect must fail");
+    assert_eq!(err, SseError::Redirect(302));
+
+    // 2. Split chunks + multiline data + comment heartbeats keep stream alive past silence timeout.
+    server.script_sse(SseScript::RawChunks(vec![
+        (Duration::ZERO, b"data: {\"type\":\"server.con".to_vec()),
+        (Duration::from_millis(20), b"nected\",\"data\":{\"stream\":\"s1\"}}\r\n\r\n".to_vec()),
+        (Duration::from_millis(140), b": heartbeat\n\n".to_vec()),
+        (Duration::from_millis(140), b": heartbeat\n\n".to_vec()),
+        (Duration::from_millis(140), b": heartbeat\n\n".to_vec()),
+        (Duration::from_millis(40), b"data: {\"type\":\"demo\",\ndata: \"val\":42}\n\n".to_vec()),
+    ]));
+    let cancel = CancelHandle::new();
+    let mut stream =
+        SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_millis(350), 1024, cancel.clone()).unwrap();
+    let conn = stream.wait_connected().unwrap();
+    assert_eq!(conn["type"], "server.connected");
+    let ev = stream.next_event().unwrap();
+    assert_eq!(ev["type"], "demo");
+    assert_eq!(ev["val"], 42);
+
+    // 3. Silence beyond timeout counts as lost (`SseError::Silence`).
+    let err = stream.next_event().unwrap_err();
+    assert_eq!(err, SseError::Silence);
+}
+
+#[test]
+fn fixture_playback_works_against_link_client() {
+    let dir = Scratch::created("oc-fixture");
+    let reg_path = dir.join("service.json");
+    // Match the normalized pid (10001) recorded in `01-info-and-auth.jsonl`.
+    let server = FakeServer::with_pid("pw-fix", "2.5.1", 10001);
+    server.write_registration(&reg_path);
+
+    let fixture = Fixture::load("2.5.1", "01-info-and-auth.jsonl");
+    let ws = Path::new(r"C:\work\proj");
+    let encoded_ws = super::http::percent_encode(ws.to_str().unwrap());
+    fixture.install_http(&server, Some(&encoded_ws));
+
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+    let cancel = CancelHandle::new();
+
+    let ProbeOutcome::Ready { client, version } = probe_server(&cfg, reg, &cancel) else {
+        panic!("expected Ready from 2.5.1 fixture");
+    };
+    assert_eq!(version, "2.5.1");
+
+    let agents = client.call(&Request::Agents { folder: ws.to_path_buf() }, &cancel).unwrap();
+    assert!(agents["data"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == "build")));
+
+    let models = client.call(&Request::Models { folder: ws.to_path_buf() }, &cancel).unwrap();
+    assert!(models["data"].as_array().is_some_and(|m| m.iter().any(|x| x["id"] == "stub-alpha")));
+}
+
+#[test]
+fn probe_detects_pid_mismatch_and_checks_shape_for_dev_and_2x() {
+    let dir = Scratch::created("oc-probe-shape");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::with_pid("pw-dev", "0.0.0-dev-1441", 5001);
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path.clone());
+    let cancel = CancelHandle::new();
+
+    // Valid dev server with expected /api/session/active shape -> Ready.
+    let reg = cfg.read_registration().unwrap();
+    assert!(
+        matches!(probe_server(&cfg, reg.clone(), &cancel), ProbeOutcome::Ready { version, .. } if version == "0.0.0-dev-1441")
+    );
+
+    // Unexpected /api/session/active shape on dev build -> Unsupported.
+    server.set_active_body(Some(json!({ "unexpected": true })));
+    assert!(matches!(probe_server(&cfg, reg.clone(), &cancel), ProbeOutcome::Unsupported { .. }));
+    server.set_active_body(None);
+
+    // PID mismatch between service.json and /api/info -> StaleRegistration.
+    let mut stale = reg;
+    stale.pid = Some(9999);
+    assert!(matches!(probe_server(&cfg, stale, &cancel), ProbeOutcome::StaleRegistration));
+}
+
+#[test]
+fn start_service_command_uses_sanitized_env_without_pwd() {
+    let cmd = super::service::start_service_command(Path::new("fake-opencode"));
+    let envs: Vec<(String, Option<String>)> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    assert!(envs.contains(&("PWD".into(), None)), "PWD must be removed as in opencode_tab::launch");
+    assert!(envs.contains(&("ANTHROPIC_API_KEY".into(), None)), "Claude env vars must be removed");
+}
+
+#[test]
+fn cancel_handle_releases_sockets_after_requests_and_peer_sees_close() {
+    use std::sync::{Mutex, mpsc};
+
+    let dir = Scratch::created("oc-cancel-release");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-rel", "2.5.1");
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+    let client = cfg.client(reg);
+    let cancel = CancelHandle::new();
+
+    // Run many mixed requests (success, 204, refused 404/401, cut-after-read, cut-mid-body) on one CancelHandle.
+    for i in 0..20 {
+        match i % 5 {
+            0 => {
+                assert!(client.call(&Request::Active, &cancel).is_ok());
+            }
+            1 => {
+                server.on_next("POST", "/api/session/ses_1/agent", ResponseAction::Empty { status: 204 });
+                assert_eq!(
+                    client.call(&Request::SetAgent { session: "ses_1".into(), agent: "plan".into() }, &cancel).unwrap(),
+                    Value::Null
+                );
+            }
+            2 => {
+                let err = client.call(&Request::Session { session: "missing".into() }, &cancel).unwrap_err();
+                assert!(matches!(err, RequestError::Refused { status: 404, .. }));
+            }
+            3 => {
+                server.on_next("GET", "/api/session/ses_1", ResponseAction::CutAfterRead);
+                assert_eq!(
+                    client.call(&Request::Session { session: "ses_1".into() }, &cancel),
+                    Err(RequestError::Lost)
+                );
+            }
+            _ => {
+                server.on_next(
+                    "GET",
+                    "/api/session/ses_1",
+                    ResponseAction::CutMidBody { status: 200, declared_len: 200, partial: b"{\"a\":".to_vec() },
+                );
+                assert_eq!(
+                    client.call(&Request::Session { session: "ses_1".into() }, &cancel),
+                    Err(RequestError::Lost)
+                );
+            }
+        }
+        assert_eq!(cancel.active_streams(), 0, "socket entry leaked after request {i}");
+    }
+
+    // While CancelHandle is STILL alive, the fake server must see the peer close right after a request ends.
+    let (closed_tx, closed_rx) = mpsc::channel();
+    server.on_next(
+        "GET",
+        "/api/session/active",
+        ResponseAction::WaitForPeerClose {
+            timeout: Duration::from_secs(2),
+            closed: closed_tx,
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": {} }) }),
+        },
+    );
+    assert!(client.call(&Request::Active, &cancel).is_ok());
+    assert_eq!(cancel.active_streams(), 0);
+    assert!(
+        closed_rx.recv_timeout(Duration::from_secs(3)).expect("server reported close status"),
+        "server did not observe peer close while CancelHandle stayed alive"
+    );
+
+    // A failed `try_clone` must refuse registration (leaving 0 entries and closing the stream).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let err = cancel.register_with(&stream, |_| Err(std::io::Error::other("simulated clone failure"))).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert_eq!(cancel.active_streams(), 0);
+
+    // Cancel still unblocks a blocked HTTP request immediately.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    server.on_next(
+        "GET",
+        "/api/session/ses_block",
+        ResponseAction::Gate {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": {} }) }),
+        },
+    );
+    let req_cancel = CancelHandle::new();
+    let req_cancel_worker = req_cancel.clone();
+    let client_worker = client.clone();
+    let handle = std::thread::spawn(move || {
+        client_worker.call(&Request::Session { session: "ses_block".into() }, &req_cancel_worker)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("blocked request reached gate");
+    assert_eq!(req_cancel.active_streams(), 1);
+    let start = std::time::Instant::now();
+    req_cancel.cancel();
+    let result = handle.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1), "cancel must unblock blocked request promptly");
+    assert_eq!(result, Err(RequestError::Lost));
+    assert_eq!(req_cancel.active_streams(), 0);
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn cancel_handle_unblocks_blocked_sse_stream_and_releases_on_drop() {
+    let dir = Scratch::created("oc-cancel-sse");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-sse-cancel", "2.5.1");
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+
+    // 1. Dropping an SSE stream normally removes its entry even while CancelHandle stays alive.
+    let reusable = CancelHandle::new();
+    {
+        let mut stream =
+            SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_secs(5), 1024, reusable.clone()).unwrap();
+        let _ = stream.wait_connected().unwrap();
+        assert_eq!(reusable.active_streams(), 1);
+    }
+    assert_eq!(reusable.active_streams(), 0);
+    assert!(server.wait_for_active_sse(0, Duration::from_secs(2)));
+
+    // 2. Cancelling unblocks a blocked SSE `next_event()` promptly.
+    server.script_sse(SseScript::SilentAfterConnected);
+    let sse_cancel = CancelHandle::new();
+    let mut stream =
+        SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_secs(30), 1024, sse_cancel.clone()).unwrap();
+    let _ = stream.wait_connected().unwrap();
+    assert_eq!(sse_cancel.active_streams(), 1);
+
+    let trigger = sse_cancel.clone();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        trigger.cancel();
+    });
+    let start = std::time::Instant::now();
+    let err = stream.next_event().unwrap_err();
+    killer.join().unwrap();
+    assert_eq!(err, SseError::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(1), "cancel must unblock SSE stream promptly");
+    drop(stream);
+    assert_eq!(sse_cancel.active_streams(), 0);
+}

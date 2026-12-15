@@ -10,6 +10,8 @@
 // Built in parts; taken out when the tab uses it.
 #![allow(dead_code)]
 
+#[cfg(test)]
+pub mod fake_server;
 pub mod hub;
 pub mod link;
 pub mod session;
