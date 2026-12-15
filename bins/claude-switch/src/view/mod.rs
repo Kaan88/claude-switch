@@ -9,6 +9,7 @@ mod documents;
 mod links;
 pub(crate) mod look;
 pub(crate) mod model;
+pub mod opencode;
 mod outputs;
 mod pictures;
 mod preview;
