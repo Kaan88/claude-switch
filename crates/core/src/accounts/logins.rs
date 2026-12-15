@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
-use crate::util::str_field;
 use crate::{Account, AccountStatus, Refusal, Roots};
 
 /// Name of Switch's own non-secret login memory file inside its data folder.
@@ -179,7 +178,8 @@ impl KnownLogins {
             "version": 1,
             "logins": self.logins,
         });
-        crate::util::write_json(&path, &value)
+        let bytes = crate::util::json_bytes(&path, &value)?;
+        crate::util::write_private(&path, &bytes)
     }
 
     pub fn get(&self, uuid: &str) -> Option<&KnownLogin> {
@@ -204,7 +204,7 @@ impl KnownLogins {
         email: Option<&str>,
         display_name: Option<&str>,
         account_slug: Option<&str>,
-        overwrite_account: bool,
+        overwrite_existing: bool,
     ) -> bool {
         let uuid = uuid.trim();
         if uuid.is_empty() {
@@ -221,15 +221,18 @@ impl KnownLogins {
             changed = true;
             KnownLogin::default()
         });
-        if email.is_some() && entry.email != email {
+        if email.is_some() && (overwrite_existing || entry.email.is_none()) && entry.email != email {
             entry.email = email;
             changed = true;
         }
-        if display_name.is_some() && entry.display_name != display_name {
+        if display_name.is_some()
+            && (overwrite_existing || entry.display_name.is_none())
+            && entry.display_name != display_name
+        {
             entry.display_name = display_name;
             changed = true;
         }
-        if account.is_some() && (overwrite_account || entry.account.is_none()) && entry.account != account {
+        if account.is_some() && (overwrite_existing || entry.account.is_none()) && entry.account != account {
             entry.account = account;
             changed = true;
         }
@@ -257,6 +260,7 @@ impl KnownLogins {
             let dir = account.cli_dir.join("backups");
             for path in backup_files(&dir, |name| name.starts_with(".claude.json.backup.")) {
                 if let Some((uuid, email, display_name)) = read_oauth_identity(&path)
+                    && wanted_uuids.contains(uuid.as_str())
                     && self.remember_inner(&uuid, email.as_deref(), display_name.as_deref(), Some(&account.slug), false)
                 {
                     changed = true;
@@ -272,6 +276,7 @@ impl KnownLogins {
         for path in backup_files(&settings_dir, |name| name.ends_with("-claude.json")) {
             let slug = path.file_name().and_then(|n| n.to_str()).and_then(|n| settings_backup_slug(n, &slugs));
             if let Some((uuid, email, display_name)) = read_oauth_identity(&path)
+                && wanted_uuids.contains(uuid.as_str())
                 && self.remember_inner(&uuid, email.as_deref(), display_name.as_deref(), slug, false)
             {
                 changed = true;
@@ -310,21 +315,30 @@ fn backup_files(dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 /// from a `.claude.json` backup file, bounded by [`super::CLAUDE_JSON_LIMIT`].
 fn read_oauth_identity(path: &Path) -> Option<(String, Option<String>, Option<String>)> {
     #[derive(serde::Deserialize)]
+    struct OauthProjection {
+        #[serde(rename = "accountUuid", default)]
+        account_uuid: Option<String>,
+        #[serde(rename = "emailAddress", default)]
+        email_address: Option<String>,
+        #[serde(rename = "displayName", default)]
+        display_name: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
     struct Fields {
         #[serde(rename = "oauthAccount", default)]
-        oauth: Option<serde_json::Value>,
+        oauth: Option<OauthProjection>,
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = crate::util::open_regular_file(path).ok()?;
     let limited = file.take(super::CLAUDE_JSON_LIMIT as u64);
     let mut reader = BufReader::new(limited);
     if reader.fill_buf().ok()?.starts_with(&[0xEF, 0xBB, 0xBF]) {
         reader.consume(3);
     }
     let fields: Fields = serde_json::from_reader(reader).ok()?;
-    let oauth = fields.oauth.filter(serde_json::Value::is_object)?;
-    let uuid = clean_opt(str_field(&oauth, "accountUuid"))?;
-    let email = clean_opt(str_field(&oauth, "emailAddress"));
-    let display_name = clean_opt(str_field(&oauth, "displayName"));
+    let oauth = fields.oauth?;
+    let uuid = clean_opt(oauth.account_uuid.as_deref())?;
+    let email = clean_opt(oauth.email_address.as_deref());
+    let display_name = clean_opt(oauth.display_name.as_deref());
     Some((uuid, email, display_name))
 }
 
@@ -530,5 +544,49 @@ mod tests {
         assert!(msg.text.contains("Sign Main in"));
         assert_eq!(msg.sign_in_slug, "main");
         assert_eq!(msg.fallback_label, "Open as Main");
+    }
+
+    #[test]
+    fn backup_discovery_imports_only_wanted_uuids_and_never_overwrites_live_fields() {
+        let t = TempDir::new("acc-backup-no-overwrite");
+        let roots = t.roots();
+        let config = config_with(&roots, &[("work", "Work")]);
+        let main = &config.accounts[0];
+
+        let mut known = KnownLogins::default();
+        // Live identity for u-live (newer email & display name).
+        known.remember("u-live", Some("new@example.com"), Some("New Name"), Some("main"));
+        // Partial identity for u-partial (display name already known, email missing).
+        known.remember("u-partial", None, Some("Live Partial Name"), Some("main"));
+
+        // Backup containing an older email/displayName for u-live, an unrelated u-unwanted, and u-partial.
+        put(
+            &main.cli_dir.join("backups").join(".claude.json.backup.1700000000001"),
+            r#"{"oauthAccount":{"accountUuid":"u-live","emailAddress":"old@example.com","displayName":"Old Name","extraSecret":"ignored"}}"#,
+        );
+        put(
+            &main.cli_dir.join("backups").join(".claude.json.backup.1700000000002"),
+            r#"{"oauthAccount":{"accountUuid":"u-unwanted","emailAddress":"stray@example.com","displayName":"Stray"}}"#,
+        );
+        put(
+            &main.cli_dir.join("backups").join(".claude.json.backup.1700000000003"),
+            r#"{"oauthAccount":{"accountUuid":"u-partial","emailAddress":"filled@example.com","displayName":"Old Partial Name"}}"#,
+        );
+
+        let wanted: HashSet<&str> = ["u-partial", "u-missing"].into_iter().collect();
+        assert!(known.learn_from_backups(&roots, &config.accounts, &wanted));
+
+        // Live account is untouched.
+        let live = known.get("u-live").unwrap();
+        assert_eq!(live.email.as_deref(), Some("new@example.com"));
+        assert_eq!(live.display_name.as_deref(), Some("New Name"));
+
+        // Unrequested UUID in backup was not imported.
+        assert_eq!(known.get("u-unwanted"), None);
+
+        // Wanted partial UUID had only its missing email filled; live display name won.
+        let partial = known.get("u-partial").unwrap();
+        assert_eq!(partial.email.as_deref(), Some("filled@example.com"));
+        assert_eq!(partial.display_name.as_deref(), Some("Live Partial Name"));
     }
 }

@@ -20,6 +20,8 @@ pub struct NewHandover {
     pub(crate) name: String,
     /// Where the new session's transcript will be: the pin moved to it names this file.
     pub(crate) pin_file: PathBuf,
+    /// The kept handover note: stays marked unopened until the new transcript is confirmed.
+    pub(crate) saved: Option<PathBuf>,
     pub(crate) expected_marks: Option<Marks>,
     /// The goal its document names and its first message (`goal::Handover`).
     pub handover: claude_switch_core::goal::Handover,
@@ -205,7 +207,8 @@ fn selected_dir(config: &Config, account: &str) -> Result<PathBuf, String> {
     Ok(claude_switch_core::account(config, account).map_err(|e| e.to_string())?.cli_dir.clone())
 }
 
-pub fn prepare(
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_program(
     roots: &Roots,
     config: &Config,
     session: &Session,
@@ -213,8 +216,8 @@ pub fn prepare(
     account: &str,
     text: &str,
     saved: &Path,
+    program: PathBuf,
 ) -> Result<NewHandover, String> {
-    let program = crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?;
     prepare_with(roots, config, session, (from, name), account, (text, saved), Ok(program))
 }
 
@@ -228,7 +231,7 @@ fn prepare_with(
     (text, saved): (&str, &Path),
     program: Result<PathBuf, &str>,
 ) -> Result<NewHandover, String> {
-    prepare_checked(roots, config, session, (from, name), account, (text, saved), program, |selected| {
+    prepare_checked(roots, config, session, (from, name), account, (text, saved), program, true, |selected| {
         if accounts::status(roots, selected).cli_logged_in {
             Ok(())
         } else {
@@ -237,22 +240,17 @@ fn prepare_with(
     })
 }
 
-pub(crate) fn prepare_in_window(
-    st: &mut AppState,
+fn prepare_in_window_ready(
+    st: &AppState,
     session: &Session,
     names: (String, &str),
     account: &str,
     text: &str,
     saved: &Path,
+    program: PathBuf,
 ) -> Result<NewHandover, String> {
-    if !st.profiles_ready(Some(account)) {
-        return Err(
-            "The Claude Code profile is being refreshed. Try opening the handover again once it is ready.".into()
-        );
-    }
     let roots = st.source.roots().ok_or("There is no Claude Code profile in the demo.")?;
-    let program = crate::run::native_program(Path::new("claude")).map_err(|e| e.to_string())?;
-    prepare_checked(roots, &st.config, session, names, account, (text, saved), Ok(program), |selected| {
+    prepare_checked(roots, &st.config, session, names, account, (text, saved), Ok(program), false, |selected| {
         st.check_launch_login(selected, None).map_err(|e| e.to_string())
     })
 }
@@ -266,6 +264,7 @@ fn prepare_checked(
     account: &str,
     (text, saved): (&str, &Path),
     program: Result<PathBuf, &str>,
+    run_sync: bool,
     check_login: impl FnOnce(&claude_switch_core::Account) -> Result<(), String>,
 ) -> Result<NewHandover, String> {
     let id = session_id()?;
@@ -280,7 +279,12 @@ fn prepare_checked(
     check_login(selected)?;
     // The account's new session, with the handover's program and arguments. Its environment stays
     // as the core made it: the account's folder and, for a linked account, where its memory is.
-    let mut launch = launch::new_session(roots, config, account, App::Cli, &session.cwd).map_err(|e| e.to_string())?;
+    let mut launch = if run_sync {
+        launch::new_session(roots, config, account, App::Cli, &session.cwd)
+    } else {
+        launch::new_session_without_sync(roots, config, account, App::Cli, &session.cwd)
+    }
+    .map_err(|e| e.to_string())?;
     launch.program = program;
     launch.args = args;
     launch.label = name.clone();
@@ -292,18 +296,152 @@ fn prepare_checked(
         parent: session.id.clone(),
         name,
         pin_file,
+        saved: Some(saved.to_path_buf()),
         expected_marks: None,
         handover: claude_switch_core::goal::Handover::new(text, first_prompt(text, saved)?),
         coverage: None,
     })
 }
 
+pub(crate) struct HandoverOpen {
+    pub session: Session,
+    pub names: (String, String),
+    pub account: String,
+    pub text: String,
+    pub saved: PathBuf,
+    pub agent: Option<String>,
+    pub percent: Option<u8>,
+    pub json_once: bool,
+    pub delete_original: Option<(String, Option<crate::auto_handover::Stamp>)>,
+    pub expected_marks: Option<Marks>,
+    /// Covered byte length and `skill_tail` flag of the source transcript, captured into
+    /// `handedOverCoverage` when the handover opens (including when deferred behind verification).
+    pub coverage_basis: Option<(u64, bool)>,
+}
+
 impl AppState {
+    fn snapshot_handover_chain(&self, parent: &str) -> claude_switch_core::rollover::Chain {
+        self.tabs
+            .by_session(parent, |_| true)
+            .map(|t| t.auto.chain.carry(parent))
+            .unwrap_or_else(|| claude_switch_core::rollover::Chain::following(parent))
+    }
+
+    pub(crate) fn open_handover_when_ready(
+        &mut self,
+        now: std::time::Instant,
+        open: HandoverOpen,
+    ) -> Result<(), String> {
+        self.open_handover_when_ready_with_chain(now, open, None)
+    }
+
+    fn open_handover_when_ready_with_chain(
+        &mut self,
+        now: std::time::Instant,
+        open: HandoverOpen,
+        carried_chain: Option<claude_switch_core::rollover::Chain>,
+    ) -> Result<(), String> {
+        if let Source::Real(roots) = &self.source {
+            compact::mark_unopened(roots, &open.saved)
+                .map_err(|e| format!("Could not keep {} for recovery: {e}", open.saved.display()))?;
+        }
+        let carried_chain = carried_chain.or_else(|| Some(self.snapshot_handover_chain(&open.session.id)));
+        let account = open.account.clone();
+        if !self.launch_ready(Some(&account)) {
+            let parent = open.session.id.clone();
+            self.defer_for_launch(Some(&account), None, move |st, now| {
+                if let Err(why) = st.open_handover_when_ready_with_chain(now, open, carried_chain) {
+                    st.stopped_attempt(&parent, crate::handover_progress::Phase::Fresh, now, &why);
+                    st.error("Could not open handover", why);
+                }
+            });
+            return Ok(());
+        }
+        let program = match crate::cc_update::own::program_for_with_wake(
+            Path::new("claude"),
+            Some(Box::new(self.stream_wake())),
+            None,
+        ) {
+            Some(Ok(program)) => program,
+            Some(Err(e)) => {
+                if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                    let parent = open.session.id.clone();
+                    self.defer_for_verification(probe, move |st, now| {
+                        if let Err(why) = st.open_handover_when_ready_with_chain(now, open, carried_chain) {
+                            st.stopped_attempt(&parent, crate::handover_progress::Phase::Fresh, now, &why);
+                            st.error("Could not open handover", why);
+                        }
+                    });
+                    return Ok(());
+                }
+                return Err(format!("Could not start Claude Code in a terminal tab ({e})."));
+            }
+            None => PathBuf::from("claude"),
+        };
+        let mut request = prepare_in_window_ready(
+            self,
+            &open.session,
+            (open.names.0.clone(), &open.names.1),
+            &open.account,
+            &open.text,
+            &open.saved,
+            program,
+        )?
+        .with_agent(open.agent.as_deref())?;
+        if let Some(marks) = open.expected_marks {
+            request = request.expecting_marks(marks);
+        }
+        if let Some((covered_bytes, skill_tail)) = open.coverage_basis {
+            let coverage = claude_switch_core::handed_over::Coverage::capture(
+                &open.session.file,
+                covered_bytes,
+                &request.id,
+                skill_tail,
+            );
+            request = request.with_coverage(coverage);
+        }
+        let id = request.id.clone();
+        let opened = if open.json_once {
+            let refused = self.json_once_refused();
+            let mut result = Ok(());
+            self.start_json_once(now, refused, |st| {
+                result = st.open_handover_tab_inner(request, open.percent, carried_chain.clone());
+                result.is_ok()
+            });
+            if let (Ok(()), Some(why)) = (&result, refused) {
+                self.toast(format!("Not in JSON mode: {why}. The handover runs through the terminal."), now);
+            }
+            result
+        } else {
+            self.open_handover_tab_inner(request, open.percent, carried_chain)
+        };
+        opened?;
+        if let Some((from_name, stamp)) = open.delete_original {
+            if let Some(stamp) = stamp
+                && let Some(job) = self.compact.launched.get_mut(&id)
+            {
+                job.delete = Some((from_name, stamp));
+            } else {
+                self.warn("The original session was kept", "Its transcript could not be checked.".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn open_handover_tab(&mut self, request: NewHandover) -> Result<(), String> {
         self.open_handover_tab_at(request, None)
     }
 
     pub(crate) fn open_handover_tab_at(&mut self, request: NewHandover, percent: Option<u8>) -> Result<(), String> {
+        self.open_handover_tab_inner(request, percent, None)
+    }
+
+    fn open_handover_tab_inner(
+        &mut self,
+        mut request: NewHandover,
+        percent: Option<u8>,
+        carried_chain: Option<claude_switch_core::rollover::Chain>,
+    ) -> Result<(), String> {
         if !self.profiles_ready(Some(&request.account)) {
             return Err(
                 "The Claude Code profile is being refreshed. Try opening the handover again once it is ready.".into()
@@ -318,6 +456,33 @@ impl AppState {
         }
         if request.expected_marks.as_ref().is_some_and(|marks| !marks.unchanged(roots)) {
             return Err("Session names changed while opening the handover. Refresh and try again.".into());
+        }
+        // Keep the exact saved note marked unopened until the new session's transcript is confirmed.
+        if let Some(saved) = request.saved.as_deref() {
+            compact::mark_unopened(roots, saved)
+                .map_err(|e| format!("Could not keep {} for recovery: {e}", saved.display()))?;
+        }
+        if let Some(selected) = crate::cc_update::own::program_for_with_wake(
+            &request.launch.program,
+            Some(Box::new(self.stream_wake())),
+            None,
+        ) {
+            match selected {
+                Ok(program) => request.launch.program = program,
+                Err(e) => {
+                    if let Some(probe) = crate::cc_update::own::verification_pending(&e) {
+                        let carried_chain =
+                            carried_chain.or_else(|| Some(self.snapshot_handover_chain(&request.parent)));
+                        self.defer_for_verification(probe, move |st, _now| {
+                            if let Err(why) = st.open_handover_tab_inner(request, percent, carried_chain) {
+                                st.error("Could not open handover", why);
+                            }
+                        });
+                        return Ok(());
+                    }
+                    return Err(format!("Could not start Claude Code in a terminal tab ({e})."));
+                }
+            }
         }
         // The pin is judged as saved, not as this window last saw it: another window may have
         // pinned or unpinned the session since.
@@ -350,16 +515,23 @@ impl AppState {
             return Err(e.to_string());
         }
         let result = self.open_tab(&request.launch, Some(&request.id), Some(&request.account));
-        if let Ok(tab) = result
-            && let Some(source) = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id)
-        {
-            self.tabs.place_after(tab, source);
-            let carried_point = self.tabs.get(source).and_then(|t| t.auto.point);
-            if let Some(t) = self.tabs.get_mut(tab) {
-                t.auto.point = carried_point;
+        if let Ok(tab) = result {
+            let source = self.tabs.by_session(&request.parent, |t| t.id != tab).map(|t| t.id);
+            let carried_point = source.and_then(|s| self.tabs.get(s)).and_then(|t| t.auto.point);
+            let carried_chain = carried_chain
+                .or_else(|| source.and_then(|s| self.tabs.get(s)).map(|t| t.auto.chain.carry(&request.parent)))
+                .unwrap_or_else(|| claude_switch_core::rollover::Chain::following(&request.parent));
+            if let Some(source) = source {
+                self.tabs.place_after(tab, source);
+                if let Some(t) = self.tabs.get_mut(source) {
+                    t.handover_card.take_if(|c| c.source == request.parent && c.failure.is_some());
+                }
             }
-            if let Some(t) = self.tabs.get_mut(source) {
-                t.handover_card.take_if(|c| c.source == request.parent && c.failure.is_some());
+            if let Some(t) = self.tabs.get_mut(tab) {
+                if carried_point.is_some() {
+                    t.auto.point = carried_point;
+                }
+                t.auto.chain = carried_chain;
             }
         }
         if let Ok(tab) = result {
@@ -369,6 +541,7 @@ impl AppState {
                     tab,
                     parent: request.parent,
                     file: request.pin_file,
+                    saved: request.saved,
                     goal: request.handover,
                     delete: None,
                     earlier,
@@ -410,6 +583,9 @@ impl AppState {
         // A failed save of the rollback is tried again, including at exit.
         self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
         self.save_marks();
+        if let (Source::Real(roots), Some(saved)) = (&self.source, request.saved.as_deref()) {
+            let _ = compact::mark_unopened(roots, saved);
+        }
     }
 }
 
@@ -418,6 +594,8 @@ pub(crate) struct LaunchFollow {
     pub(crate) tab: u64,
     pub(crate) parent: String,
     file: PathBuf,
+    /// The kept handover note, settled once the new transcript appears or re-marked on failure.
+    pub(crate) saved: Option<PathBuf>,
     goal: claude_switch_core::goal::Handover,
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
     /// The session `parent` was handed over to before this launch, put back if it never starts.
@@ -428,12 +606,13 @@ pub(crate) struct LaunchFollow {
 impl AppState {
     pub(crate) fn finish_launched_handovers(&mut self) {
         let Source::Real(roots) = &self.source else { return };
+        let roots = roots.clone();
         if self.marks_read_only {
             return;
         }
         for s in &self.sessions {
             if self.marks.awaits_handover_pin(&s.id, &s.file)
-                && let Err(e) = self.marks.finish_handover_pin(roots, &s.id, &s.file)
+                && let Err(e) = self.marks.finish_handover_pin(&roots, &s.id, &s.file)
             {
                 self.error("Could not save the handover pin", e.to_string());
                 return; // A later scan retries with fresh marks.
@@ -446,8 +625,10 @@ impl AppState {
             .launched
             .iter()
             .filter(|(id, job)| {
-                !self.tabs.get(job.tab).is_some_and(|tab| tab.term.running())
-                    && !job.file.exists()
+                !self.tabs.get(job.tab).is_some_and(|tab| {
+                    tab.session.as_deref() == Some(id.as_str())
+                        && (tab.term.running() || tab.stream.as_ref().is_some_and(|st| st.waiting.is_some()))
+                }) && !job.file.exists()
                     && !self.by_id.contains_key(*id)
             })
             .map(|(id, _)| id.clone())
@@ -466,6 +647,9 @@ impl AppState {
             .collect();
         for id in ready {
             let Some(job) = self.compact.launched.remove(&id) else { continue };
+            if let Some(saved) = &job.saved {
+                compact::mark_opened(&roots, saved);
+            }
             if self.marks.handed_over_to(&job.parent) != Some(&id) {
                 continue;
             }
@@ -531,7 +715,13 @@ impl AppState {
     /// notice. A transcript already on disk, or a session with that ID found elsewhere, is left to
     /// the scan as before (owner, 2026-12-01: the 0.1.9 review's "ghost pin").
     fn drop_unwritten_launch(&mut self, id: &str, job: LaunchFollow) {
-        if job.file.exists() || self.by_id.contains_key(id) || !self.marks.awaits_handover_pin(id, &job.file) {
+        if job.file.exists() || self.by_id.contains_key(id) {
+            return;
+        }
+        if let (Source::Real(roots), Some(saved)) = (&self.source, job.saved.as_deref()) {
+            let _ = compact::mark_unopened(roots, saved);
+        }
+        if !self.marks.awaits_handover_pin(id, &job.file) {
             return;
         }
         if let Err(e) = self.refresh_marks() {
@@ -706,31 +896,25 @@ impl AppState {
                 },
             )
         } else {
-            let Source::Real(roots) = &self.source else { return Err("Demo".into()) };
-            let roots = roots.clone();
-            let source_file = request.session.file.clone();
-            request
-                .new_tab(&roots, &self.config)
-                .and_then(|request| {
-                    let id = request.id.clone();
-                    let coverage = basis_of.and_then(|b| {
-                        claude_switch_core::handed_over::Coverage::capture(
-                            &source_file,
-                            b,
-                            &id,
-                            stamp_of(b).allows_skill_tail(),
-                        )
-                    });
-                    self.open_handover_tab(request.with_coverage(coverage)).map(move |()| id)
-                })
-                .map(|id| {
-                    // As in place (no box is shown here): the original goes once the new session is
-                    // verified and no tab runs it, if it holds nothing past the summary.
-                    if let (Some(basis), Some(job)) = (basis_of, self.compact.launched.get_mut(&id)) {
-                        job.delete = Some((from_name.clone(), stamp_of(basis)));
-                    }
-                    Outcome::NewTab
-                })
+            let Source::Real(_) = &self.source else { return Err("Demo".into()) };
+            let crate::compact_cli::Loaded { session, from, name, text, file, account, agent, marks, .. } = request;
+            self.open_handover_when_ready(
+                std::time::Instant::now(),
+                HandoverOpen {
+                    session,
+                    names: (from, name),
+                    account,
+                    text,
+                    saved: file,
+                    agent,
+                    percent: None,
+                    json_once: false,
+                    delete_original: basis_of.map(|basis| (from_name.clone(), Some(stamp_of(basis)))),
+                    expected_marks: marks,
+                    coverage_basis: basis_of.map(|b| (b, stamp_of(b).allows_skill_tail())),
+                },
+            )
+            .map(|()| Outcome::NewTab)
         };
         if let Err(e) = &result {
             self.stopped_attempt(&source_id, crate::handover_progress::Phase::Fresh, std::time::Instant::now(), e);
@@ -982,6 +1166,7 @@ mod tests {
             name: "Source name · continued".into(),
             account,
             pin_file: root.join("new.jsonl"),
+            saved: None,
             expected_marks: None,
             handover: claude_switch_core::goal::Handover::new("", String::new()),
             coverage: None,
@@ -1033,6 +1218,7 @@ mod tests {
             crate::term::Term::empty((80, 24)),
         );
         st.tabs.get_mut(source_tab).unwrap().auto.set_point(Some(compact::HardPoint::Tokens(400_000)));
+        st.tabs.get_mut(source_tab).unwrap().auto.chain.rolled(&parent, std::time::Instant::now());
         let request = NewHandover {
             launch: launch::shell(&root),
             id: id.clone(),
@@ -1041,6 +1227,7 @@ mod tests {
             name: "Source · continued".into(),
             account,
             pin_file: root.join("new.jsonl"),
+            saved: None,
             expected_marks: None,
             handover: claude_switch_core::goal::Handover::new("", String::new()),
             coverage: None,
@@ -1048,5 +1235,89 @@ mod tests {
         st.open_handover_tab(request).unwrap();
         let successor = st.tabs.by_session(&id, |t| t.id != source_tab).expect("successor tab opened");
         assert_eq!(successor.auto.point, Some(compact::HardPoint::Tokens(400_000)));
+        let mut chain = successor.auto.chain.clone();
+        chain.observe(&id, 150_000);
+        assert!(!chain.grown(&id, 169_999), "carried chain guards successor until +20K from first sample");
+        assert!(chain.grown(&id, 170_000));
+    }
+
+    #[test]
+    fn json_handover_waiting_for_trust_keeps_unopened_marker_when_closed_and_clears_on_delivery() {
+        let scratch = crate::testing::Scratch::created("cs-json-handover-marker");
+        let root = scratch.to_path_buf();
+        let roots = Roots { home: root.join("home"), appdata: root.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        st.win_file.chat_default = true;
+        st.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
+        st.streams.fake = Some(std::sync::Arc::new(claude_switch_stream::fake::Fake::new()));
+        let parent = session_id().unwrap();
+        let id = session_id().unwrap();
+        let account = st.config.current.clone();
+        let saved = compact::save_unopened(&roots, &parent, "## Goal\n\nContinue in JSON.").unwrap();
+        let mut launch = launch::shell(&root);
+        launch.program = PathBuf::from("claude");
+        launch.args = vec!["--session-id".into(), id.clone(), "--".into(), "Continue".into()];
+        let pin_file = root.join("new.jsonl");
+        let request = NewHandover {
+            launch,
+            id: id.clone(),
+            parent: parent.clone(),
+            from: "Source".into(),
+            name: "Source · continued".into(),
+            account: account.clone(),
+            pin_file: pin_file.clone(),
+            saved: Some(saved.clone()),
+            expected_marks: None,
+            handover: claude_switch_core::goal::Handover::new("", String::new()),
+            coverage: None,
+        };
+        st.open_handover_tab(request).unwrap();
+        let tab = st.compact.launched[&id].tab;
+        assert!(
+            matches!(st.dialog, Some(crate::dialogs::Dialog::Confirm { then: crate::dialogs::Pending::TrustFolder(t), .. }) if t == tab),
+            "untrusted folder defers start behind the trust confirmation"
+        );
+        // A scan while the trust dialog is open must not drop the waiting launch or clear the mark.
+        st.finish_launched_handovers();
+        assert!(st.compact.launched.contains_key(&id));
+        assert_eq!(compact::unopened(&roots).unwrap(), [(parent.clone(), saved.clone())]);
+
+        // Closing the tab before approving rolls back provenance and keeps the note offered.
+        drop(st.tabs.close(tab));
+        st.finish_launched_handovers();
+        assert!(st.compact.launched.is_empty());
+        assert_eq!(Marks::load(&roots).unwrap().handed_over_to(&parent), None);
+        assert_eq!(compact::unopened(&roots).unwrap(), [(parent.clone(), saved.clone())]);
+
+        // A subsequent launch whose transcript is written confirms delivery and settles the mark.
+        let id2 = session_id().unwrap();
+        let mut launch2 = launch::shell(&root);
+        launch2.args = vec!["--session-id".into(), id2.clone(), "--".into(), "Continue".into()];
+        let pin_file2 = root.join("new2.jsonl");
+        let request2 = NewHandover {
+            launch: launch2,
+            id: id2.clone(),
+            parent: parent.clone(),
+            from: "Source".into(),
+            name: "Source · continued".into(),
+            account,
+            pin_file: pin_file2.clone(),
+            saved: Some(saved),
+            expected_marks: None,
+            handover: claude_switch_core::goal::Handover::new("", String::new()),
+            coverage: None,
+        };
+        st.open_handover_tab(request2).unwrap();
+        std::fs::write(&pin_file2, "{\"type\":\"user\"}\n").unwrap();
+        let idx = st.sessions.len();
+        let mut session = crate::demo::scan(&st.config).sessions[0].clone();
+        session.id = id2.clone();
+        session.file = pin_file2;
+        session.cwd = root.clone();
+        session.title = "Source · continued".into();
+        st.sessions.push(session);
+        st.by_id.insert(id2, idx);
+        st.finish_launched_handovers();
+        assert!(compact::unopened(&roots).unwrap().is_empty(), "confirmed delivery settles the unopened mark");
     }
 }

@@ -168,6 +168,33 @@ mod tests {
         let synced: serde_json::Value = serde_json::from_slice(&std::fs::read(login).unwrap()).unwrap();
         assert_eq!(synced["verbose"], true);
     }
+
+    #[test]
+    fn startup_sync_does_not_skip_first_launch_seeding_for_missing_secondary_profile() {
+        let scratch = crate::testing::Scratch::created("cs-startup-seed-secondary");
+        let (mut app, login) = crate::testing::owner_session(&scratch, ID);
+        let roots = app.source.roots().unwrap().clone();
+        app.config.settings_share.set_separate("work", false);
+        let main = claude_switch_core::account(&app.config, "main").unwrap();
+        std::fs::write(accounts::claude_json(&roots, main), r#"{"mcpServers":{"demo":{"command":"echo"}}}"#).unwrap();
+        // Secondary account has never had a `.claude.json` yet.
+        std::fs::remove_file(&login).unwrap();
+        assert!(!login.exists());
+        // Simulate startup's global settings sync and cached stamp.
+        assert!(app.source.settings_sync(&app.config).is_ok());
+        assert!(!login.exists(), "global startup sync does not create a missing secondary profile");
+        app.launch_profiles =
+            Profiles::with_synced_stamp(claude_switch_core::launch::settings_sync_stamp(&roots, &app.config));
+
+        let now = Instant::now();
+        assert!(!app.launch_ready(Some("work")), "missing secondary profile must trigger Intent::Seed");
+        assert!(app.launch_profiles.busy());
+        app.settle_profile_jobs(now);
+        assert!(login.exists(), "first-launch seeding created the secondary profile");
+        let seeded: serde_json::Value = serde_json::from_slice(&std::fs::read(&login).unwrap()).unwrap();
+        assert_eq!(seeded["mcpServers"]["demo"]["command"], "echo");
+        assert!(app.launch_ready(Some("work")), "once seeded, launch is ready without another sync");
+    }
 }
 
 #[derive(Default)]
@@ -175,14 +202,16 @@ pub(crate) struct Profiles {
     cached: HashMap<PathBuf, LaunchProfile>,
     job: Option<Job<ProfileWork>>,
     openings: VecDeque<Deferred>,
+    verifying: Vec<(crate::cc_update::own::VerificationPending, Continue)>,
     synced_stamp: Option<claude_switch_core::settings_sync::SyncStamp>,
+    seeded_accounts: HashSet<String>,
     synced_accounts: HashSet<String>,
     synced_any: bool,
 }
 
 impl Profiles {
     pub(crate) fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || !self.verifying.is_empty()
     }
 
     pub(crate) fn with_synced_stamp(synced_stamp: Option<claude_switch_core::settings_sync::SyncStamp>) -> Self {
@@ -283,15 +312,29 @@ impl AppState {
         }
     }
 
+    fn needs_seed(&self, roots: &claude_switch_core::Roots, account: Option<&str>) -> bool {
+        let Some(slug) = account else { return false };
+        if !self.config.settings_share.shares(slug) {
+            return false;
+        }
+        self.config
+            .accounts
+            .iter()
+            .find(|a| a.slug == slug)
+            .is_some_and(|a| !a.primary && matches!(accounts::profile_stamp(roots, a), ProfileStamp::Missing))
+    }
+
     /// Start one worker for the stale profiles (and, when `with_sync`, pre-launch settings sync)
     /// this action needs. The caller retains its request.
     fn prepare_ready(&mut self, account: Option<&str>, with_sync: bool, consume: bool) -> bool {
         let Some(roots) = self.source.roots() else { return true };
         let current_sync_stamp =
             if with_sync { claude_switch_core::launch::settings_sync_stamp(roots, &self.config) } else { None };
-        let need_sync = current_sync_stamp.is_some()
-            && self.launch_profiles.synced_stamp != current_sync_stamp
-            && !self.sync_satisfied(account);
+        let stamp_matches = current_sync_stamp.is_some() && self.launch_profiles.synced_stamp == current_sync_stamp;
+        let need_seed = current_sync_stamp.is_some()
+            && self.needs_seed(roots, account)
+            && !account.is_some_and(|slug| stamp_matches && self.launch_profiles.seeded_accounts.contains(slug));
+        let need_sync = current_sync_stamp.is_some() && (!stamp_matches || need_seed) && !self.sync_satisfied(account);
         let stale: Vec<_> = self
             .config
             .accounts
@@ -416,6 +459,15 @@ impl AppState {
         true
     }
 
+    /// Defers a launch until an in-flight private Claude Code verification finishes off-thread.
+    pub(crate) fn defer_for_verification(
+        &mut self,
+        probe: crate::cc_update::own::VerificationPending,
+        run: impl FnOnce(&mut Self, Instant) + 'static,
+    ) {
+        self.launch_profiles.verifying.push((probe, Box::new(run)));
+    }
+
     pub(crate) fn take_launch_profiles(&mut self, now: Instant) -> bool {
         let mut changed = false;
         if let Some(job) = &self.launch_profiles.job {
@@ -426,7 +478,13 @@ impl AppState {
                     self.install_launch_profiles(work.profiles);
                     if work.did_sync {
                         if let Some(stamp) = work.synced_stamp {
-                            self.launch_profiles.synced_stamp = Some(stamp);
+                            if self.launch_profiles.synced_stamp.as_ref() != Some(&stamp) {
+                                self.launch_profiles.synced_stamp = Some(stamp);
+                                self.launch_profiles.seeded_accounts.clear();
+                            }
+                            if let Some(slug) = work.sync_account {
+                                self.launch_profiles.seeded_accounts.insert(slug);
+                            }
                         } else {
                             match work.sync_account {
                                 Some(slug) => {
@@ -459,6 +517,22 @@ impl AppState {
             }
             (opening.run)(self, now);
             changed = true;
+        }
+        if !self.quit && !self.launch_profiles.verifying.is_empty() {
+            let mut still = Vec::new();
+            let mut ready = Vec::new();
+            for (probe, run) in std::mem::take(&mut self.launch_profiles.verifying) {
+                if probe.finished() {
+                    ready.push(run);
+                } else {
+                    still.push((probe, run));
+                }
+            }
+            self.launch_profiles.verifying = still;
+            for run in ready {
+                run(self, now);
+                changed = true;
+            }
         }
         changed | self.continue_profile_restore(now)
     }

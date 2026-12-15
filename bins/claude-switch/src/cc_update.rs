@@ -308,21 +308,18 @@ impl CcUpdate {
         if self.checked.withdrawn.contains(&version) {
             return withdrawn();
         }
-        if self.checked.passed.contains(&version) || claude_switch_stream::caps::RECORDED.contains(&word) {
-            return None;
+        // Check the remembered list on disk before any positive decision: another window may have
+        // recorded a withdrawal since this window read it, and a withdrawal in either list is final.
+        let again =
+            self.remembered_path.as_deref().and_then(list::Remembered::read).map(|c| c.known_for(&self.checked_base));
+        if again.as_ref().is_some_and(|list| list.withdrawn.contains(&version)) {
+            return withdrawn();
         }
-        // Before refusing, read the remembered list once more: another window may have looked
-        // up a newer one since. It can only turn "not checked yet" into a pass, and a withdrawal
-        // in either list is final.
-        if let Some(again) =
-            self.remembered_path.as_deref().and_then(list::Remembered::read).map(|c| c.known_for(&self.checked_base))
+        if self.checked.passed.contains(&version)
+            || claude_switch_stream::caps::RECORDED.contains(&word)
+            || again.as_ref().is_some_and(|list| list.passed.contains(&version))
         {
-            if again.withdrawn.contains(&version) {
-                return withdrawn();
-            }
-            if again.passed.contains(&version) {
-                return None;
-            }
+            return None;
         }
         Some(format!("JSON mode has not been checked with Claude Code {version} yet. {reopen}"))
     }

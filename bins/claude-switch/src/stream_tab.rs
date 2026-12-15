@@ -193,6 +193,10 @@ pub struct Waiting {
     pub(crate) wake: Option<crate::tab_memory::Asleep>,
     /// The replacement pane is installed only once the new process is running.
     relaunch: Option<StreamRelaunch>,
+    /// Resolved folder and directory identity shown in the open trust confirmation dialog.
+    trust_asked: Option<(PathBuf, Option<claude_switch_core::FileId>)>,
+    /// Resolved folder and directory identity confirmed by the user for this waiting launch.
+    trusted_dir: Option<(PathBuf, claude_switch_core::FileId)>,
 }
 
 enum StreamPause {
@@ -374,6 +378,8 @@ impl StreamTab {
                 settled: false,
                 wake: None,
                 relaunch: None,
+                trust_asked: None,
+                trusted_dir: None,
             })),
             derived: None,
             owner_recorded: None,
@@ -779,11 +785,16 @@ impl AppState {
         pane.launched_at(&id, offset);
         pane.chat.set_starting_effort(crate::view::chat::effort::starting(&stream, &self.source.home()));
         pane.chat.set_starting_model(crate::view::chat::effort::starting_model(&stream, &self.source.home()));
+        let resolved_cwd = stream
+            .cwd
+            .as_deref()
+            .and_then(claude_switch_core::config::resolve_trust_dir)
+            .or_else(|| stream.cwd.clone());
         let spawn = Spawn {
             program: stream.program.clone(),
             exec_program: None,
             args: stream.args.clone(),
-            cwd: stream.cwd.clone(),
+            cwd: resolved_cwd.clone(),
             env: stream.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             env_remove: claude_switch_core::launch::child_removals(&stream).collect(),
         };
@@ -793,14 +804,14 @@ impl AppState {
             None => account.and_then(|a| crate::compact_open::transcript_path(&self.config, &named, a, &id)),
         };
         self.mark_opened_in_tab(&id, file.as_deref());
-        let folder = stream.cwd.clone().unwrap_or_default();
+        let folder = resolved_cwd.clone().unwrap_or_default();
         let mut tab = StreamTab::waiting(spawn, folder, Some(id.clone()), first, account);
         let auto = (managed, hooks, offset, resumed.is_some());
         if let Some(waiting) = tab.waiting.as_mut() {
             waiting.terminal_launch = resumed.is_none().then(|| l.clone());
             waiting.resume = resumed;
         }
-        Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: stream.cwd.clone(), auto })
+        Ok(Built { stream: tab, id, pane, label: stream.label.clone(), cwd: resolved_cwd, auto })
     }
 
     /// Read any news that arrived between drawing a button and pressing it.
@@ -997,12 +1008,29 @@ impl AppState {
             return false;
         }
         let folder = waiting.folder.clone();
-        if self.stream_needs_trust(&account, &folder) {
+        let Some(real_folder) = claude_switch_core::config::resolve_trust_dir(&folder) else {
+            self.set_waiting_asked(id, Some(START_FAILED));
+            self.warn(
+                "Claude Code could not be started",
+                format!("The working folder {} does not exist or could not be resolved.", folder.display()),
+            );
+            return false;
+        };
+        let dir_id = claude_switch_core::dir_id(&real_folder);
+        let identity_changed = waiting
+            .trusted_dir
+            .as_ref()
+            .is_some_and(|(trusted_path, trusted_id)| *trusted_path != real_folder || dir_id != Some(*trusted_id));
+        if identity_changed || self.stream_needs_trust(&account, &real_folder) {
             if self.dialog.is_some() {
                 // Another question is open: this one is asked once that one is answered.
                 return false;
             }
-            let shown = folder.display();
+            if let Some(w) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
+                w.trusted_dir = None;
+                w.trust_asked = Some((real_folder.clone(), dir_id));
+            }
+            let shown = real_folder.display();
             self.dialog = Some(Dialog::Confirm {
                 title: TRUST_TITLE.into(),
                 text: format!(
@@ -1015,7 +1043,7 @@ impl AppState {
             return false;
         }
         let suggestions = self.config.chat.prompt_suggestions;
-        let spawn = match self.prepare_stream_spawn(waiting, suggestions) {
+        let mut spawn = match self.prepare_stream_spawn(waiting, suggestions) {
             Ok(spawn) => spawn,
             Err(error) => {
                 if let Some(probe) = crate::cc_update::own::verification_pending(&error) {
@@ -1027,6 +1055,7 @@ impl AppState {
                 return false;
             }
         };
+        spawn.cwd = Some(real_folder.clone());
         let Some(session) = waiting.resume.as_deref().or(tab.session.as_deref()) else { return false };
         let reservation =
             match self.reserve_tab_resume(tab, session, waiting.account.as_deref(), waiting.resume.is_some()) {
@@ -1048,6 +1077,20 @@ impl AppState {
                     return false;
                 }
             };
+        // Re-verify the resolved destination and its directory identity immediately before spawn.
+        let still_same = dir_id.is_some()
+            && claude_switch_core::config::resolve_trust_dir(&real_folder).as_ref() == Some(&real_folder)
+            && claude_switch_core::dir_id(&real_folder) == dir_id;
+        if !still_same {
+            if let Some(reservation) = reservation {
+                let _ = reservation.finish(false);
+            }
+            if let Some(w) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
+                w.trusted_dir = None;
+                w.trust_asked = None;
+            }
+            return self.start_stream_tab(id, now);
+        }
         let spawned = self.spawn_stream(spawn);
         if let Some(reservation) = reservation
             && let Err(error) = reservation.finish(spawned.is_ok())
@@ -1152,19 +1195,45 @@ impl AppState {
 
     /// The answer to Switch's trust question for a stream tab's folder.
     pub(crate) fn confirm_stream_trust(&mut self, id: u64, start: bool) {
-        let folder = self
+        let state = self
             .tabs
-            .get(id)
-            .and_then(|t| t.stream.as_ref())
-            .and_then(|st| st.waiting.as_ref())
-            .map(|w| w.folder.clone());
-        let Some(folder) = folder else { return };
+            .get_mut(id)
+            .and_then(|t| t.stream.as_mut())
+            .and_then(|st| st.waiting.as_mut())
+            .map(|w| (w.folder.clone(), w.trust_asked.take()));
+        let Some((folder, asked)) = state else { return };
         if !start {
             self.set_waiting_asked(id, Some(NOT_STARTED));
             return;
         }
-        if self.config.chat.trust(&folder) {
+        let Some(real_folder) = claude_switch_core::config::resolve_trust_dir(&folder) else {
+            self.set_waiting_asked(id, Some(START_FAILED));
+            self.warn(
+                "Claude Code could not be started",
+                format!("The working folder {} does not exist or could not be resolved.", folder.display()),
+            );
+            return;
+        };
+        let now_id = claude_switch_core::dir_id(&real_folder);
+        let matches_asked = match (asked, now_id) {
+            (Some((asked_path, Some(asked_id))), Some(now_id)) => asked_path == real_folder && asked_id == now_id,
+            _ => false,
+        };
+        if !matches_asked {
+            // The target folder or its directory identity changed while the dialog was open: ask again.
+            if let Some(w) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
+                w.trusted_dir = None;
+            }
+            self.start_stream_tab(id, Instant::now());
+            return;
+        }
+        if self.config.chat.trust(&real_folder) {
             self.save_config();
+        }
+        if let Some(w) = self.tabs.get_mut(id).and_then(|t| t.stream.as_mut()?.waiting.as_mut()) {
+            w.folder = real_folder.clone();
+            w.spawn.cwd = Some(real_folder.clone());
+            w.trusted_dir = now_id.map(|dir_id| (real_folder, dir_id));
         }
         self.start_stream_tab(id, Instant::now());
     }

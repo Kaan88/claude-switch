@@ -774,10 +774,6 @@ impl Compact {
         }
         let Some(data) = self.data.clone() else { return };
         let Source::Real(roots) = &st.source else { return };
-        let program = match runner::claude() {
-            Ok(program) => program,
-            Err(e) => return self.error(e),
-        };
         // The account the session's tab runs as, then the one it opens as ("Hand over to X":
         // the account at its limit may not answer).
         let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
@@ -799,6 +795,7 @@ impl Compact {
         crate::auto_handover::log_handover(roots, "dialog, Claude", &self.session, cli_dir.as_deref(), set);
         let focus = self.focus.text.clone();
         self.job = Job::start(st.wake_fn(), move |cancel, _| {
+            let program = runner::claude()?;
             runner::make_with_claude(&program, &accounts, &data, &focus, || cancel.cancelled()).map(Update::Preview)
         })
         .map_err(|_| self.error("Could not start the handover worker.".into()))
@@ -863,13 +860,20 @@ impl Compact {
         };
         compact_open::validate_prompt(&self.preview.text)?;
         use crate::handover_progress::Phase as Step;
-        let saved = match compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref()) {
+        let saved = match compact_open::keep_unopened(
+            roots,
+            &self.session.id,
+            &self.preview.text,
+            self.arrived.as_deref().or(self.saved.as_deref()),
+        ) {
             Ok(saved) => saved,
             Err(why) => {
                 st.stopped_attempt(&self.session.id, Step::Save, now, &why);
                 return Err(why);
             }
         };
+        self.saved = Some(saved.clone());
+        self.arrived = Some(saved.clone());
         let basis = self.data.as_ref().map(|data| data.basis());
         let target = if self.import.is_none() {
             st.in_place_target(&self.session.id, Some(account), self.source_tab)
@@ -877,7 +881,6 @@ impl Compact {
             None
         };
         if let (Some(tab), Some(basis)) = (target, basis) {
-            self.saved = Some(saved.clone());
             let names = (self.name.clone(), name);
             let text = self.preview.text.clone();
             st.continue_in_place(tab, &self.session, names, &text, (saved, basis))
@@ -888,50 +891,27 @@ impl Compact {
             }
             return Ok(());
         }
-        let request = compact_open::prepare_in_window(
-            st,
-            &self.session,
-            (self.name.clone(), &name),
-            account,
-            &self.preview.text,
-            &saved,
-        )
-        .and_then(|request| request.with_agent(self.agent_name()))
-        .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
-        self.saved = Some(saved);
-        let id = request.id.clone();
-        let coverage =
-            basis.and_then(|b| claude_switch_core::handed_over::Coverage::capture(&self.session.file, b, &id, false));
-        let request = request.with_coverage(coverage);
         // What the summary covered, not the transcript at this click: turns added while it was
         // written in the background must keep the original.
         let original = basis.filter(|_| self.delete_original).map(crate::auto_handover::Stamp::covered_to);
-        let opened = if self.json_wanted() {
-            // As New session's box: a one-off JSON tab, not remembered, and the terminal with
-            // its reason when it cannot be one.
-            let refused = st.json_once_refused();
-            let mut result = Ok(());
-            st.start_json_once(now, refused, |st| {
-                result = st.open_handover_tab(request);
-                result.is_ok()
-            });
-            if let (Ok(()), Some(why)) = (&result, refused) {
-                st.toast(format!("Not in JSON mode: {why}. The handover runs through the terminal."), now);
-            }
-            result
-        } else {
-            st.open_handover_tab(request)
-        };
-        opened.inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
-        if self.delete_original {
-            if let Some(stamp) = original
-                && let Some(job) = st.compact.launched.get_mut(&id)
-            {
-                job.delete = Some((self.name.clone(), stamp));
-            } else {
-                st.warn("The original session was kept", "Its transcript could not be checked.".into());
-            }
-        }
+        let delete_original = self.delete_original.then(|| (self.name.clone(), original));
+        st.open_handover_when_ready(
+            now,
+            compact_open::HandoverOpen {
+                session: self.session.clone(),
+                names: (self.name.clone(), name),
+                account: account.clone(),
+                text: self.preview.text.clone(),
+                saved,
+                agent: self.agent_name().map(str::to_owned),
+                percent: None,
+                json_once: self.json_wanted(),
+                delete_original,
+                expected_marks: None,
+                coverage_basis: basis.map(|b| (b, false)),
+            },
+        )
+        .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
         Ok(())
     }
 
@@ -960,10 +940,10 @@ impl Compact {
         Ok(())
     }
 
-    /// The handover's file, kept as for "In OpenCode", before it goes to Codex or ChatGPT.
-    /// For ChatGPT (`unopened`), the exact submitted text is saved marked unopened so a shell
-    /// refusal leaves it offered at the next start.
-    fn keep_for_elsewhere(&mut self, st: &mut AppState, unopened: bool) -> Result<PathBuf, String> {
+    /// The handover's file, saved marked unopened before it goes to Codex or ChatGPT so a
+    /// refusal or crash leaves it offered at the next start and settling retires every earlier
+    /// revision covered by this review.
+    fn keep_for_elsewhere(&mut self, st: &mut AppState) -> Result<PathBuf, String> {
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
         }
@@ -971,15 +951,14 @@ impl Compact {
         compact_open::validate_prompt(&self.preview.text)?;
         Ok(match &st.source {
             Source::Real(roots) => {
-                let saved = if unopened {
-                    compact_open::keep_unopened(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?
-                } else {
-                    compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?
-                };
+                let saved = compact_open::keep_unopened(
+                    roots,
+                    &self.session.id,
+                    &self.preview.text,
+                    self.arrived.as_deref().or(self.saved.as_deref()),
+                )?;
                 self.saved = Some(saved.clone());
-                if unopened {
-                    self.arrived = Some(saved.clone());
-                }
+                self.arrived = Some(saved.clone());
                 saved
             }
             Source::Demo => PathBuf::from("demo-handover.md"),
@@ -991,7 +970,7 @@ impl Compact {
     /// when a real opening was queued off the window thread (the review stays marked unopened
     /// until the shell accepts the ChatGPT link or the Codex tab attaches).
     fn open_elsewhere(&mut self, st: &mut AppState, now: Instant, chatgpt: bool) -> Result<bool, String> {
-        let saved = self.keep_for_elsewhere(st, chatgpt)?;
+        let saved = self.keep_for_elsewhere(st)?;
         if chatgpt {
             let on_ok: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>> = match &st.source {
                 Source::Real(roots) => {
@@ -1019,17 +998,6 @@ impl Compact {
                 st.toast(ELSEWHERE_KEEPS.into(), now);
             }
             return Ok(!deferred);
-        }
-        if let Source::Real(roots) = &st.source {
-            // Keep this copy marked unopened until Codex actually starts and attaches; a crash or
-            // spawn failure leaves it offered for retry.
-            compact::mark_unopened(roots, &saved)
-                .map_err(|e| format!("Could not keep {} for recovery: {e}", saved.display()))?;
-            if self.arrived.as_ref() != Some(&saved)
-                && let Some(earlier) = self.arrived.replace(saved.clone())
-            {
-                let _ = compact::discard_unopened(roots, &earlier);
-            }
         }
         match st.continue_in_codex(&self.session, &self.preview.text, &saved)? {
             crate::codex_open::CodexStart::Demo(_) => {
@@ -1353,11 +1321,13 @@ impl Compact {
     /// (edited) file.
     pub(crate) fn opened(&mut self, st: &AppState) {
         let Source::Real(roots) = &st.source else { return };
-        // One that continues in its tab stays marked until its first message is taken
-        // (`continue_in_place`): the tab's handover clears the mark, not this click.
-        let in_place =
-            |saved: &PathBuf| st.tabs.list.iter().any(|t| t.in_place.as_ref().is_some_and(|j| &j.saved == saved));
-        if let Some(saved) = self.saved.as_ref().filter(|saved| !in_place(saved)) {
+        // One that continues in its tab or in a newly opened tab stays marked until delivery is
+        // confirmed (`continue_in_place` / `finish_launched_handovers`), not on this click.
+        let pending_delivery = |saved: &PathBuf| {
+            st.tabs.list.iter().any(|t| t.in_place.as_ref().is_some_and(|j| &j.saved == saved))
+                || st.compact.launched.values().any(|j| j.saved.as_ref() == Some(saved))
+        };
+        if let Some(saved) = self.saved.as_ref().filter(|saved| !pending_delivery(saved)) {
             compact::mark_opened(roots, saved);
         }
         if let Some(arrived) = self.arrived.take()

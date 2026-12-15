@@ -196,6 +196,52 @@ impl Remembered {
         claude_switch_core::write_app_file(path, &bytes).map_err(|e| e.to_string())
     }
 
+    /// Monotonically merges `unchecked_said` and (for the same base) `withdrawn` from another
+    /// window's on-disk record into `self`.
+    pub fn merge_monotonic(&mut self, on_disk: &Remembered) {
+        for version in &on_disk.unchecked_said {
+            if !self.unchecked_said.contains(version) {
+                self.unchecked_said.push(version.clone());
+            }
+        }
+        if !self.base.is_empty() && self.base == on_disk.base {
+            for version in &on_disk.withdrawn {
+                if !self.withdrawn.contains(version) {
+                    self.withdrawn.push(version.clone());
+                }
+            }
+            self.withdrawn.sort();
+            self.passed.retain(|v| !self.withdrawn.contains(v));
+        }
+    }
+
+    /// Locks the remembered file, merges another window's monotonic fields (`withdrawn` for the
+    /// same base and `unchecked_said`) into `self`, and writes the merged file.
+    pub fn write_merged(&mut self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let _lock = claude_switch_core::lock_app_file(path).map_err(|e| e.to_string())?;
+        if let Some(now) = Remembered::read(path) {
+            self.merge_monotonic(&now);
+        }
+        self.write(path)
+    }
+
+    /// Locks the remembered file, runs `edit` on the latest on-disk value, and writes it back
+    /// when `edit` returns `true`.
+    pub fn update_locked(path: &Path, edit: impl FnOnce(&mut Remembered) -> bool) -> Result<Remembered, String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let _lock = claude_switch_core::lock_app_file(path).map_err(|e| e.to_string())?;
+        let mut current = Remembered::read(path).unwrap_or_default();
+        if edit(&mut current) {
+            current.write(path)?;
+        }
+        Ok(current)
+    }
+
     /// The passed versions, when they were read from `base` less than [`FRESH_MS`] ago (an
     /// empty list counts: it was read, and nothing in it counted).
     pub fn fresh(&self, base: &str, now_ms: u64) -> Option<&[Version]> {

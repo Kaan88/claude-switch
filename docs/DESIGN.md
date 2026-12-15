@@ -196,6 +196,14 @@ contain local paths, headers and secrets. Sharing copies them intact to the part
 accounts and into Switch's local sync record; use **Keep own** for separate configurations.
 Reports do not need server names, commands or values.
 
+**Settings sync reads only bounded regular non-link files and rejects credentials.** Source reads
+open regular files without following links or Windows reparse points, read with a byte cap, reject
+any file sharing the identity of a `.credentials.json` store, and reject credential-shaped JSON
+objects (`claudeAiOauth`, `accessToken`, `refreshToken`, `idToken`, `mcpOAuth`, `oauthAccount`,
+`primaryApiKey`, `customApiKeyResponses`) before recording, backing up or distributing `settings.json`.
+On Unix, sensitive temporary, seeded and backup files are created `0600`, preserving any more
+restrictive existing mode during atomic replacement.
+
 **A change of the master's file runs between two syncs, in turn.** Saving on the Claude Code page
 (`settings_sync::set`) and saving `settings.json` on its Advanced page (`cc_config::save`) sync first, write, then
 sync again while holding the sync turn and the on-disk lock, so another Switch window cannot
@@ -207,13 +215,16 @@ master's `settings.json` is still missing or empty while another account has set
 failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
 change: it is saved, shared where it can be, and the accounts it did not reach are named.
 
-**Pre-launch settings sync runs off the window thread.** Before a GUI launch prepares its command
-(`launch::*_without_sync`), `launch_profiles.rs` compares a cheap metadata stamp of the sharing
-accounts' `settings.json`, `.claude.json` and `settings-sync.json` (`launch::settings_sync_stamp`)
-against the last completed sync. When anything changed, a background worker runs
-`launch::sync_settings_for` and refreshes any changed `LaunchProfile`s in the same job, then
-continues the launch on wake. A second launch for the same session, tab, new-session target or
-sign-in while that worker is running is deduplicated (`LaunchKey`) so it cannot race the first.
+**Pre-launch settings sync runs off the window thread.** Before a GUI launch (including handover
+new-tab openings) prepares its command (`launch::*_without_sync`), `launch_profiles.rs` compares a
+cheap metadata stamp of the sharing accounts' `settings.json`, `.claude.json` and
+`settings-sync.json` (`launch::settings_sync_stamp`) against the last completed sync. Seeding is
+tracked separately from the global stamp so a sharing secondary account whose `.claude.json` is
+still missing still runs `Intent::Seed` on its first launch after startup sync. When anything
+changed or seeding is needed, a background worker runs `launch::sync_settings_for` and refreshes any
+changed `LaunchProfile`s in the same job, then continues the launch on wake. A second launch for the
+same session, tab, new-session target or sign-in while that worker is running is deduplicated
+(`LaunchKey`) so it cannot race the first.
 
 **An account a sync could not write is behind, not changed.** Switch records the decision
 *before* copying files. If it cannot read or save that record, it stops. A separate file,
@@ -332,7 +343,9 @@ the title bar names them and offers Sign in and Accounts, and the Accounts dialo
 above each affected account's **Sign in to CLI** button (highlighted as primary). Whenever a
 background scan or launch-profile refresh reads a live `oauthAccount`, Switch remembers only its
 non-secret `accountUuid` → `{ email, displayName, account }` mapping in `account-logins.json` inside
-its own data folder (never tokens or credentials).
+its own data folder (never tokens or credentials). Backup discovery parses only a typed
+(`accountUuid`, `emailAddress`, `displayName`) projection from regular non-link backup files,
+imports only requested missing UUIDs, and fills only missing fields so live data always wins.
 
 ## Usage
 
@@ -580,8 +593,11 @@ running-session poll, and the tab goes (Sessions shows) when the folder does. `c
   answer appears once when it matches the last streamed message.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
-- **Cancel** (after a confirm whose Enter is Cancel): reads the job's file again, and refuses
-  plainly unless it says running and names a `childPid`. The bridge records no start time for its
+- **Cancel** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
+  `childPid` and worker process start time through the confirmation dialog; reads the job's file
+  again (bounded, single non-link regular-file handle, as for scans and log reads), and refuses
+  plainly unless it says running and still names that same owner, worker pid and start time (asking
+  the user to confirm again if any changed). The bridge records no start time for its
   worker, so the pid is taken for the job's only while Windows knows it as a child of the job's
   `owner` (Windows keeps a process's parent pid after the parent exits) created between the job's
   start and its last save (2 s of slack each way); the snapshot is taken while a handle to it is
@@ -1645,11 +1661,15 @@ still has its mark is deleted.
 A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
 to take `/clear`, follow Claude Code to the new session and get the text as its first message. Its
 kept file therefore stays marked (or is marked, for an automatic handover) until that first message
-is taken, or until the handover stops with its notice, which names the file. A crash in between
-leaves the mark, so the next start offers that handover again instead of leaving it unmentioned
-among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`). A handover that ends
-with its tab (closing the tab while the window goes on) is settled the same way: the file is kept
-and no longer marked. The limit of 20 revisions never removes a marked file; it can be pruned
+is taken, or until the handover stops with its notice, which names the file. A handover opened in a
+new tab (manual, automatic, or CLI — including a JSON tab deferred behind folder approval or a failed
+start) follows the same lifecycle: `LaunchFollow` keeps the saved note path, the exact saved revision
+stays marked unopened until the new session's transcript is confirmed (`finish_launched_handovers`),
+and a failed or abandoned launch restores the mark alongside rolling back session provenance. A crash
+in between leaves the mark, so the next start offers that handover again instead of leaving it
+unmentioned among the kept ones (`compact::mark_unopened`, `AppState::in_place_settled`). A handover
+that ends with its tab (closing the tab while the window goes on) is settled the same way: the file
+is kept and no longer marked. The limit of 20 revisions never removes a marked file; it can be pruned
 on a later save once the mark is gone.
 
 Switch checks that a manually kept file can be marked before starting `/clear`. Closing a tab or
@@ -1687,9 +1707,11 @@ process ends any other way; the handovers it left are then offered at the next s
 locks of ended windows are removed there. A mark without a name (an older build's) is offered as
 before.
 
-When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread), the exact
-submitted text is saved marked unopened before the shell call is queued (`compact_open::keep_unopened`),
-and only an `on_ok` callback on the shell worker settles the mark (`compact::settle_opened`); a shell
+When a review is opened in the ChatGPT app (`shell_open.rs`, off the window thread) or Codex CLI, the exact
+submitted text is saved marked unopened before the launch is queued (`compact_open::keep_unopened`),
+replacing from the current unopened revision (`self.arrived`, falling back to `self.saved`) so a failed
+alternate opening such as OpenCode cannot orphan the original unopened mark. Only an `on_ok` callback
+on the shell worker settles the ChatGPT mark (`compact::settle_opened`); a shell
 refusal leaves the newest text offered on the next start. When an edit replaces an earlier revision of
 the same review (`compact::save_unopened_replacing`), the new revision's mark carries the flat list of
 all earlier kept filenames of the same session that this review has replaced (`covers:<filename.md>`
@@ -2052,7 +2074,9 @@ watcher every five, so otherwise the goal's reminder would go first.
 Loop guard: after an automatic handover the new session's marker counts only once its context has grown by
 20K since it was first seen (a large handover may start inside the window); after two automatic handovers
 in a tab within 30 minutes, that tab asks first (the dialog) from then on. An automatic handover whose
-summary was dropped and made again counts once.
+summary was dropped and made again counts once. A new-tab successor carries the source tab's
+`rollover::Chain` (or starts with rollover provenance when no source tab is open) and baselines from its
+first verified sample; both the rollover trigger and the idle handover offer respect that growth guard.
 
 **Hooks and the rule (agent mode only).** A model cannot see its token count, so Switch tells it.
 A Claude tab started with compaction off while the agent mode is chosen gets, for its own process
@@ -2137,8 +2161,10 @@ long idle** (`compact.idleOffer.enabled`, on by default) and **Idle handover fro
 The decision is a pure function in the core (`rollover::idle_offer`). `ChatInfo` records the newest
 assistant usage record's timestamp (`usage_ms`) and the prompt cache TTL reported by the transcript
 (`promptCacheRequested` `"1h"` / `"5m"`, or `usage.cache_creation.ephemeral_{1h,5m}_input_tokens`),
-defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription accounts' main conversations when
-a record reports neither. Post-compaction context (`effective_context`) is used when compacted.
+replacing both on each newest accepted usage record (clearing absent fields instead of inheriting stale
+values from an earlier record) and defaulting to 1 hour (`rollover::CACHE_TTL_1H`) for subscription
+accounts' main conversations when a record reports neither. Post-compaction context (`effective_context`)
+is used when compacted.
 For terminal tabs whose Session view is hidden (`pane.model.chat` not polled), `auto_handover_tick`
 reads the shown tab's verified transcript tail off the UI thread when its file stamp changes.
 
@@ -3671,12 +3697,19 @@ The startup update can create this copy even when Claude Code is absent from the
   including filesystem change time. Verification is bound to process creation (`SpawnGuard`): on
   Windows, Switch keeps the verified executable open with `FILE_SHARE_READ` (denying writes,
   deletes and renames) and locks its three release directories without `FILE_SHARE_DELETE` from
-  the final check through `CreateProcessW` (in `Probe::run`, `Term::spawn`, `spawn_stream`,
+  the final check through `CreateProcessW` (in `Probe::run`, `Term::spawn_launch`, `spawn_stream`,
   `run_checked`, `run_unseen` and headless calls); on Linux, Switch holds an
   `O_NOFOLLOW | O_CLOEXEC` file descriptor and executes ELF binaries through `/proc/self/fd/<fd>`
-  (preserving `argv[0]`) for `Command`-based spawns (`read_own_version`, `Child::spawn`,
-  `run_checked`) while keeping the open-handle check for PTY spawns and scripts; on macOS, Switch
-  holds an `O_NOFOLLOW | O_CLOEXEC` file descriptor through spawn alongside the final stamp check.
+  across every launch mode (`read_own_version`, `Child::spawn`, `run_checked`, `run_unseen`,
+  `Term::spawn_launch` and headless calls); on macOS and any Unix path where `/proc/self/fd` cannot
+  be executed (such as scripts), Switch copies the pinned descriptor into a fresh private `0700`
+  directory, locks permissions to `0500`, re-hashes the snapshot against the verified SHA-256 and
+  size, and executes that snapshot (refusing the launch if pinning fails). Each launch selects its
+  checked copy once and carries the verified selection through preparation to spawn (with
+  `guard_spawn` re-checking identity and withdrawals at spawn); callers that need async selection
+  defer and resume their pending request when verification finishes. Withdrawals in
+  `claude-code-ok.json` are checked on disk before every positive JSON-mode decision and merged
+  monotonically under the file lock when another window writes updates.
   Existing copies without the signed files need reinstalling. Terminal restore keeps its pending
   row until the selection and probe worker finishes, and a failed reopen leaves the saved tab
   available for retry.
@@ -4647,21 +4680,27 @@ default button) names the chosen entries and explains that they are moved to the
 never hard-deleted. On Windows, removal runs on a background worker under the operation lock:
 Switch opens the project folder using its exact verbatim spelling without traversing symlinks or
 junctions, verifies the hidden file's saved identity and SHA-256 through an exclusive handle,
-checks that the path can be passed to the shell without stripping a trailing dot, trailing space,
-reserved device name or exceeding the Recycle Bin length limit (never falling back to a permanent
-delete), and checks that the drive's Recycle Bin accepts it. Before moving anything, Switch
-records a unique per-attempt staged filename (`<uuid>.rm-<nonce>`) in
-`hidden-duplicates.json`, renames the verified handle to that staged name, atomically reopens the
-same handle with read access and delete sharing (denying write sharing so bytes cannot change),
-re-checks the staged path right before recycling, moves it to the Recycle Bin, and verifies
-through the still-open guard handle that the exact file left the project directory with unchanged
-identity and digest before clearing the record. Whenever exact identity and content cannot be
-proved — including on Linux and macOS, where POSIX Trash APIs take a path and cannot exclude
-concurrent writers — Switch keeps the file and its record. Interrupted removals are recovered on
-later scans using only the record's saved provenance (never suffix-scanning directories, never
-traversing links or junctions, and verifying identity and digest before renaming back); entries
-on an offline drive stay recorded and retryable on subsequent scans without requiring a restart.
-Ordinary session-list Delete uses its existing implementation.
+checks that both the hidden path and the staged path can be passed to the shell without stripping a
+trailing dot, trailing space, reserved device name or reaching the 200 UTF-16 unit Recycle Bin
+limit (`TOO_LONG`, never falling back to a permanent delete), and checks that the drive's Recycle
+Bin accepts it. Before moving anything, Switch records a unique per-attempt staging folder name
+(`.rm-<nonce>`) in `hidden-duplicates.json`, creates that private staging folder and holds it open
+without delete sharing so it cannot be renamed or swapped for a link, moves the verified handle
+into it by handle (as `<uuid>.jsonl`), atomically reopens the same handle with read access and
+delete sharing (denying write sharing so bytes cannot change), opens and keeps a verifying handle
+on the staged path through the shell call, moves it to the Recycle Bin through `IFileOperation`
+with `FOFX_RECYCLEONDELETE` and an `IFileOperationProgressSink` that aborts any non-recycling
+delete and requires a recycled item, and verifies through the still-open guard handle that the
+exact file landed inside the Recycle Bin (same drive `$Recycle.Bin` `$R…` entry with its `$I…`
+metadata file, not merely outside the project directory) with unchanged identity and digest before
+removing the empty staging folder and clearing the record. Whenever exact identity, Recycle Bin
+placement or content cannot be proved — including on Linux and macOS, where POSIX Trash APIs take a
+path and cannot exclude concurrent writers — Switch keeps the file and its record. Interrupted
+removals are recovered on later scans using only the record's saved provenance (never
+suffix-scanning directories, never traversing links or junctions, and verifying identity and digest
+before renaming back from the staging folder); entries on an offline drive stay recorded and
+retryable on subsequent scans without requiring a restart. Ordinary session-list Delete uses its
+existing implementation.
 
 ## Background notices and notification area
 

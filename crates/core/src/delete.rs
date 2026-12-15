@@ -41,6 +41,14 @@ pub trait Bin: Send + Sync {
     fn remove_permanently(&self, path: &Path) -> io::Result<()> {
         remove_for_good(path)
     }
+
+    /// Verifies that `final_path` (the live path of the verified file handle after
+    /// `recycle_only`) actually resides inside this Recycle Bin. Defaults to `false` so
+    /// unverified destinations fail safe.
+    #[cfg(windows)]
+    fn contains_recycled(&self, _original: &Path, _final_path: &Path) -> bool {
+        false
+    }
 }
 
 /// The size of a file, or of a folder with everything in it (links not followed).
@@ -79,7 +87,10 @@ impl Bin for RecycleBin {
     #[cfg(windows)]
     fn recycle_only(&self, path: &Path) -> io::Result<()> {
         let plain = exact_shell_path(path)?;
-        recycle_windows_shell(&plain)
+        if let Some(why) = windows_bin::refuses(&plain, size_of(path)) {
+            return Err(io::Error::other(why));
+        }
+        windows_recycle_only::recycle_only(&plain)
     }
 
     /// The freedesktop Trash (`~/.local/share/Trash`, or the drive's own `.Trash-<uid>`).
@@ -136,17 +147,17 @@ impl Bin for RecycleBin {
         let _ = path;
         Ok(())
     }
+
+    #[cfg(windows)]
+    fn contains_recycled(&self, original: &Path, final_path: &Path) -> bool {
+        is_windows_recycle_bin_path(original, final_path) && has_recycle_metadata(final_path)
+    }
 }
 
-/// Past this full-path length (UTF-16 units) the Recycle Bin refuses a folder tree: MAX_PATH less
-/// room for its own folder (`C:\$Recycle.Bin\<SID>\$R…`).
+/// Past this full-path length (UTF-16 units) the Recycle Bin is not guaranteed to accept a path
+/// without offering permanent deletion: MAX_PATH less room for its own folder
+/// (`C:\$Recycle.Bin\<SID>\$R…`).
 pub const TOO_LONG: usize = 200;
-
-/// Maximum single-file path length (UTF-16 units) accepted by `SHFileOperationW` (`MAX_PATH - 1`).
-/// A single recycled file is stored flat as `$Rxxxxxx.<ext>` inside `$Recycle.Bin`, so only the
-/// input path itself is bounded by `MAX_PATH`.
-#[cfg(windows)]
-pub(crate) const MAX_SHELL_FILE_PATH: usize = 259;
 
 /// The longest full path in `path` and below it (links not followed).
 pub fn longest_path(path: &Path) -> usize {
@@ -305,7 +316,7 @@ fn recycle_windows_shell(plain: &Path) -> io::Result<()> {
 
 /// Strips `\\?\` for the Windows shell only when Win32 path normalization preserves every
 /// component's exact spelling (no trailing dot or space, no reserved device name, no UNC,
-/// and within [`MAX_SHELL_FILE_PATH`]).
+/// and shorter than [`TOO_LONG`]).
 #[cfg(windows)]
 pub(crate) fn exact_shell_path(path: &Path) -> io::Result<PathBuf> {
     use std::ffi::OsString;
@@ -364,10 +375,497 @@ pub(crate) fn exact_shell_path(path: &Path) -> io::Result<PathBuf> {
             }
         }
     }
-    if stripped_wide.len() > MAX_SHELL_FILE_PATH {
+    if stripped_wide.len() >= TOO_LONG {
         return Err(io::Error::other("the path is too long for the Recycle Bin"));
     }
     Ok(stripped)
+}
+
+/// Pure path check that `final_path` is a `$Recycle.Bin` data entry (`$R…`) on the same local
+/// drive as `original`.
+#[cfg(windows)]
+pub(crate) fn is_windows_recycle_bin_path(original: &Path, final_path: &Path) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::Component;
+
+    fn strip_local(path: &Path) -> Option<(u8, PathBuf)> {
+        const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        const VERBATIM_UNC: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.starts_with(&VERBATIM_UNC) {
+            return None;
+        }
+        let stripped = wide.strip_prefix(&VERBATIM).unwrap_or(&wide);
+        if stripped.len() < 3
+            || !is_ascii_alpha_u16(stripped[0])
+            || stripped[1] != b':' as u16
+            || stripped[2] != b'\\' as u16
+        {
+            return None;
+        }
+        let drive = (stripped[0] as u8).to_ascii_uppercase();
+        Some((drive, PathBuf::from(OsString::from_wide(stripped))))
+    }
+
+    let Some((orig_drive, _)) = strip_local(original) else { return false };
+    let Some((final_drive, final_stripped)) = strip_local(final_path) else { return false };
+    if orig_drive != final_drive {
+        return false;
+    }
+    let mut normals = Vec::new();
+    for component in final_stripped.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {}
+            Component::CurDir | Component::ParentDir => return false,
+            Component::Normal(part) => normals.push(part),
+        }
+    }
+    if normals.len() < 2 {
+        return false;
+    }
+    if !normals[0].to_str().is_some_and(|s| s.eq_ignore_ascii_case("$Recycle.Bin")) {
+        return false;
+    }
+    let Some(name) = normals.last().and_then(|s| s.to_str()) else { return false };
+    let bytes = name.as_bytes();
+    bytes.len() > 2 && bytes[0] == b'$' && bytes[1].eq_ignore_ascii_case(&b'R')
+}
+
+/// Checks that the Windows Recycle Bin metadata file (`$I…`) exists alongside a recycled `$R…`
+/// data file.
+#[cfg(windows)]
+fn has_recycle_metadata(final_path: &Path) -> bool {
+    let Some(name) = final_path.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(rest) = name.strip_prefix("$R").or_else(|| name.strip_prefix("$r")) else { return false };
+    if rest.is_empty() {
+        return false;
+    }
+    let meta_path = final_path.with_file_name(format!("$I{rest}"));
+    std::fs::symlink_metadata(&meta_path).is_ok_and(|m| m.is_file() && !is_link(&m))
+}
+
+/// Recycle-only deletion through `IFileOperation` (`FOFX_RECYCLEONDELETE`) with a progress sink
+/// that aborts any attempt by the shell to permanently delete instead of recycling.
+#[cfg(windows)]
+mod windows_recycle_only {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::{E_ABORT, E_NOINTERFACE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NORECURSION, FOF_SILENT, SHCreateItemFromParsingName,
+    };
+    use windows_sys::core::{GUID, HRESULT};
+
+    const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
+    const FOFX_EARLYFAILURE: u32 = 0x0010_0000;
+    const FOFX_ADDUNDORECORD: u32 = 0x2000_0000;
+    const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
+
+    const CLSID_FILE_OPERATION: GUID = GUID::from_u128(0x3ad05575_8857_4850_9277_11b85bdb8e09);
+    const IID_IFILE_OPERATION: GUID = GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+    const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+    const IID_IFILE_OPERATION_PROGRESS_SINK: GUID = GUID::from_u128(0x04b0f1a7_9490_44bc_96e1_4296a31252e2);
+    const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct IFileOperationVtbl {
+        base: IUnknownVtbl,
+        advise: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT,
+        unadvise: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+        set_operation_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+        set_progress_message: *const c_void,
+        set_progress_dialog: *const c_void,
+        set_properties: *const c_void,
+        set_owner_window: *const c_void,
+        apply_properties_to_item: *const c_void,
+        apply_properties_to_items: *const c_void,
+        rename_item: *const c_void,
+        rename_items: *const c_void,
+        move_item: *const c_void,
+        move_items: *const c_void,
+        copy_item: *const c_void,
+        copy_items: *const c_void,
+        delete_item: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+        delete_items: *const c_void,
+        new_item: *const c_void,
+        perform_operations: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        get_any_operations_aborted: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IFileOperationProgressSinkVtbl {
+        base: IUnknownVtbl,
+        start_operations: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        finish_operations: unsafe extern "system" fn(*mut c_void, HRESULT) -> HRESULT,
+        pre_rename_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> HRESULT,
+        post_rename_item:
+            unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16, HRESULT, *mut c_void) -> HRESULT,
+        pre_move_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, *const u16) -> HRESULT,
+        post_move_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+            HRESULT,
+            *mut c_void,
+        ) -> HRESULT,
+        pre_copy_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, *const u16) -> HRESULT,
+        post_copy_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+            HRESULT,
+            *mut c_void,
+        ) -> HRESULT,
+        pre_delete_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HRESULT,
+        post_delete_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, HRESULT, *mut c_void) -> HRESULT,
+        pre_new_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> HRESULT,
+        post_new_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *const u16,
+            *const u16,
+            u32,
+            HRESULT,
+            *mut c_void,
+        ) -> HRESULT,
+        update_progress: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT,
+        reset_timer: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        pause_timer: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        resume_timer: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    }
+
+    #[derive(Default)]
+    struct SinkState {
+        refused_nuke: AtomicBool,
+        recycled: AtomicBool,
+    }
+
+    #[repr(C)]
+    struct RecycleOnlySink {
+        vtbl: *const IFileOperationProgressSinkVtbl,
+        refs: AtomicU32,
+        state: Arc<SinkState>,
+    }
+
+    fn guid_eq(a: GUID, b: GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    unsafe extern "system" fn sink_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+        if ppv.is_null() {
+            return E_NOINTERFACE;
+        }
+        // SAFETY: `riid` is provided by COM; compare by value against known IIDs.
+        let iid = unsafe { *riid };
+        if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_IFILE_OPERATION_PROGRESS_SINK) {
+            unsafe {
+                *ppv = this;
+                sink_add_ref(this);
+            }
+            S_OK
+        } else {
+            unsafe { *ppv = ptr::null_mut() };
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn sink_add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: `this` is a live `RecycleOnlySink` allocated by `Box::into_raw`.
+        let sink = unsafe { &*(this as *const RecycleOnlySink) };
+        sink.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn sink_release(this: *mut c_void) -> u32 {
+        // SAFETY: `this` is a live `RecycleOnlySink` allocated by `Box::into_raw`.
+        let prev = unsafe { (&*(this as *const RecycleOnlySink)).refs.fetch_sub(1, Ordering::Release) };
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            // SAFETY: refcount reached zero; reclaim the allocation once.
+            unsafe { drop(Box::from_raw(this as *mut RecycleOnlySink)) };
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    unsafe extern "system" fn sink_ok_0(_: *mut c_void) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_1(_: *mut c_void, _: HRESULT) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_2(_: *mut c_void, _: u32, _: u32) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_3(_: *mut c_void, _: u32, _: *mut c_void, _: *const u16) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_4(
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *const u16,
+    ) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_5(
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        _: *const u16,
+        _: HRESULT,
+        _: *mut c_void,
+    ) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_6(
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *const u16,
+        _: HRESULT,
+        _: *mut c_void,
+    ) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn sink_ok_7(
+        _: *mut c_void,
+        _: u32,
+        _: *mut c_void,
+        _: *const u16,
+        _: *const u16,
+        _: u32,
+        _: HRESULT,
+        _: *mut c_void,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "system" fn sink_pre_delete(this: *mut c_void, flags: u32, _item: *mut c_void) -> HRESULT {
+        // SAFETY: `this` is a live `RecycleOnlySink`.
+        let sink = unsafe { &*(this as *const RecycleOnlySink) };
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE == 0 {
+            sink.state.refused_nuke.store(true, Ordering::Release);
+            return E_ABORT;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn sink_post_delete(
+        this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        hr_delete: HRESULT,
+        newly_created: *mut c_void,
+    ) -> HRESULT {
+        // SAFETY: `this` is a live `RecycleOnlySink`.
+        let sink = unsafe { &*(this as *const RecycleOnlySink) };
+        if hr_delete >= 0 && !newly_created.is_null() {
+            sink.state.recycled.store(true, Ordering::Release);
+        }
+        S_OK
+    }
+
+    static SINK_VTBL: IFileOperationProgressSinkVtbl = IFileOperationProgressSinkVtbl {
+        base: IUnknownVtbl { query_interface: sink_qi, add_ref: sink_add_ref, release: sink_release },
+        start_operations: sink_ok_0,
+        finish_operations: sink_ok_1,
+        pre_rename_item: sink_ok_3,
+        post_rename_item: sink_ok_5,
+        pre_move_item: sink_ok_4,
+        post_move_item: sink_ok_6,
+        pre_copy_item: sink_ok_4,
+        post_copy_item: sink_ok_6,
+        pre_delete_item: sink_pre_delete,
+        post_delete_item: sink_post_delete,
+        pre_new_item: sink_ok_3,
+        post_new_item: sink_ok_7,
+        update_progress: sink_ok_2,
+        reset_timer: sink_ok_0,
+        pause_timer: sink_ok_0,
+        resume_timer: sink_ok_0,
+    };
+
+    struct ComPtr(*mut c_void);
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid COM interface pointer with an `IUnknownVtbl` at slot 0.
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IUnknownVtbl);
+                    ((*vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    struct ComInit(bool);
+
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: matches a successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub(super) fn recycle_only(plain: &Path) -> io::Result<()> {
+        let wide: Vec<u16> = plain.as_os_str().encode_wide().chain([0]).collect();
+        if wide[..wide.len() - 1].contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"));
+        }
+        // SAFETY: initializing COM STA for this call.
+        let init_hr =
+            unsafe { CoInitializeEx(ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+        if init_hr == RPC_E_CHANGED_MODE {
+            let owned = plain.to_path_buf();
+            return std::thread::spawn(move || recycle_only(&owned))
+                .join()
+                .map_err(|_| io::Error::other("Recycle Bin worker panicked"))?;
+        }
+        if init_hr != S_OK && init_hr != S_FALSE {
+            return Err(io::Error::other(format!("could not initialize Windows shell (0x{:08x})", init_hr as u32)));
+        }
+        let _com = ComInit(true);
+
+        let mut raw_op = ptr::null_mut();
+        // SAFETY: valid CLSID, IID and out pointer with COM initialized.
+        let hr = unsafe {
+            CoCreateInstance(&CLSID_FILE_OPERATION, ptr::null_mut(), CLSCTX_ALL, &IID_IFILE_OPERATION, &mut raw_op)
+        };
+        if hr < 0 || raw_op.is_null() {
+            return Err(io::Error::other(format!("could not create Windows file operation (0x{:08x})", hr as u32)));
+        }
+        let op = ComPtr(raw_op);
+
+        let mut raw_item = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; `raw_item` receives an owned `IShellItem`.
+        let hr =
+            unsafe { SHCreateItemFromParsingName(wide.as_ptr(), ptr::null_mut(), &IID_ISHELL_ITEM, &mut raw_item) };
+        if hr < 0 || raw_item.is_null() {
+            return Err(io::Error::other(format!("the shell could not open the path (0x{:08x})", hr as u32)));
+        }
+        let item = ComPtr(raw_item);
+
+        let state = Arc::new(SinkState::default());
+        let sink = ComPtr(Box::into_raw(Box::new(RecycleOnlySink {
+            vtbl: &SINK_VTBL,
+            refs: AtomicU32::new(1),
+            state: state.clone(),
+        })) as *mut c_void);
+
+        let flags = (FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_NORECURSION)
+            | FOFX_RECYCLEONDELETE
+            | FOFX_EARLYFAILURE
+            | FOFX_ADDUNDORECORD;
+
+        // SAFETY: `op.0` is a valid `IFileOperation`, `item.0` is a valid `IShellItem`, and `sink.0`
+        // is a valid `IFileOperationProgressSink`.
+        unsafe {
+            let vtbl = *(op.0 as *const *const IFileOperationVtbl);
+            let hr = ((*vtbl).set_operation_flags)(op.0, flags);
+            if hr < 0 {
+                return Err(io::Error::other(format!("could not configure Recycle Bin flags (0x{:08x})", hr as u32)));
+            }
+            let hr = ((*vtbl).delete_item)(op.0, item.0, sink.0);
+            if hr < 0 {
+                return Err(io::Error::other(format!("could not queue Recycle Bin move (0x{:08x})", hr as u32)));
+            }
+            let hr = ((*vtbl).perform_operations)(op.0);
+            if state.refused_nuke.load(Ordering::Acquire) {
+                return Err(io::Error::other(
+                    "the shell would have deleted it permanently instead of moving it to the Recycle Bin",
+                ));
+            }
+            if hr < 0 {
+                return Err(io::Error::other(format!("the shell refused to recycle it (0x{:08x})", hr as u32)));
+            }
+            let mut aborted = 0i32;
+            let hr = ((*vtbl).get_any_operations_aborted)(op.0, &mut aborted);
+            if hr < 0 || aborted != 0 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "it was not moved (cancelled)"));
+            }
+        }
+        if !state.recycled.load(Ordering::Acquire) {
+            return Err(io::Error::other("the shell did not confirm a Recycle Bin entry"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn progress_sink_aborts_permanent_delete_and_requires_recycled_item() {
+            let state = Arc::new(SinkState::default());
+            let sink = ComPtr(Box::into_raw(Box::new(RecycleOnlySink {
+                vtbl: &SINK_VTBL,
+                refs: AtomicU32::new(1),
+                state: state.clone(),
+            })) as *mut c_void);
+
+            // Without TSF_DELETE_RECYCLE_IF_POSSIBLE, PreDeleteItem must abort with E_ABORT.
+            // SAFETY: `sink.0` is a live `RecycleOnlySink`.
+            let hr = unsafe { sink_pre_delete(sink.0, 0, ptr::null_mut()) };
+            assert_eq!(hr, E_ABORT);
+            assert!(state.refused_nuke.load(Ordering::Acquire));
+
+            // With TSF_DELETE_RECYCLE_IF_POSSIBLE, PreDeleteItem allows recycling.
+            state.refused_nuke.store(false, Ordering::Release);
+            let hr = unsafe { sink_pre_delete(sink.0, TSF_DELETE_RECYCLE_IF_POSSIBLE, ptr::null_mut()) };
+            assert_eq!(hr, S_OK);
+            assert!(!state.refused_nuke.load(Ordering::Acquire));
+
+            // PostDeleteItem with NULL newly_created (permanent delete) does not confirm recycling.
+            let hr = unsafe {
+                sink_post_delete(sink.0, TSF_DELETE_RECYCLE_IF_POSSIBLE, ptr::null_mut(), S_OK, ptr::null_mut())
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!state.recycled.load(Ordering::Acquire));
+
+            // PostDeleteItem with non-NULL newly_created and S_OK confirms recycling.
+            let sentinel = ptr::dangling_mut::<c_void>();
+            let hr =
+                unsafe { sink_post_delete(sink.0, TSF_DELETE_RECYCLE_IF_POSSIBLE, ptr::null_mut(), S_OK, sentinel) };
+            assert_eq!(hr, S_OK);
+            assert!(state.recycled.load(Ordering::Acquire));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -720,6 +1218,12 @@ impl Bin for FolderBin {
         remove_for_good(path)?;
         self.removed_permanently.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf());
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn contains_recycled(&self, _original: &Path, final_path: &Path) -> bool {
+        let Ok(bin_dir) = std::fs::canonicalize(&self.dir) else { return false };
+        final_path != bin_dir && final_path.parent() == Some(bin_dir.as_path())
     }
 }
 

@@ -276,8 +276,9 @@ fn resume_checked_with_sync(
     if run_sync {
         sync_settings(roots, config, account);
     }
-    let cwd = if session.cwd.is_dir() { session.cwd.clone() } else { roots.home.clone() };
-    let folder = folder_name(&session.cwd);
+    let cwd = crate::config::resolve_trust_dir(&session.cwd)
+        .unwrap_or_else(|| crate::config::resolve_trust_dir(&roots.home).unwrap_or_else(|| roots.home.clone()));
+    let folder = folder_name(&cwd);
     Ok(match app {
         App::Cli => session_launch(
             roots,

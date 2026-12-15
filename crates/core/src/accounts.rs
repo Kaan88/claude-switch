@@ -46,7 +46,8 @@ struct TrustedPaths(std::sync::Arc<HashSet<String>>);
 
 impl TrustedPaths {
     fn contains_folder(&self, folder: &std::path::Path) -> bool {
-        folder.ancestors().any(|p| self.0.contains(&crate::config::path_key(&p.to_string_lossy())))
+        let Some(real) = crate::config::resolve_trust_dir(folder) else { return false };
+        real.ancestors().any(|p| self.0.contains(&crate::config::folder_key(p)))
     }
 }
 
@@ -56,7 +57,8 @@ fn trusted_paths(projects: &serde_json::Value) -> Option<TrustedPaths> {
             .as_object()?
             .iter()
             .filter(|(_, v)| v.get("hasTrustDialogAccepted").and_then(serde_json::Value::as_bool) == Some(true))
-            .map(|(k, _)| crate::config::path_key(k))
+            .filter_map(|(k, _)| crate::config::resolve_trust_dir(std::path::Path::new(k)))
+            .map(|p| crate::config::folder_key(&p))
             .collect(),
     )))
 }
@@ -432,24 +434,38 @@ mod tests {
 
     #[test]
     fn a_folder_is_trusted_when_it_or_a_folder_above_it_was_accepted() {
-        use crate::util::testing::native;
         let t = TempDir::new("acc-trust");
         let roots = t.roots();
         let config = crate::config::load(&roots);
         let main = &config.accounts[0];
-        let at = |p: &str| folder_trusted(&roots, main, std::path::Path::new(&native(p)));
-        assert_eq!(at(r"C:\work"), None, "no file: unknown");
+        let work = t.0.join("Work");
+        let repo = work.join("repo");
+        let sub = repo.join("sub");
+        let other = t.0.join("other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let escape = repo.join("escape");
+        #[cfg(windows)]
+        crate::share::junction::create(&escape, &other).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &escape).unwrap();
+
+        let at = |p: &std::path::Path| folder_trusted(&roots, main, p);
+        assert_eq!(at(&work), None, "no file: unknown");
         let projects = serde_json::json!({"projects": {
-            native("C:/Work/repo"): {"hasTrustDialogAccepted": true},
-            native("C:/other"): {"hasTrustDialogAccepted": false},
+            repo.to_str().unwrap(): {"hasTrustDialogAccepted": true},
+            other.to_str().unwrap(): {"hasTrustDialogAccepted": false},
         }});
         put(&roots.home.join(".claude.json"), &projects.to_string());
-        assert_eq!(at(r"C:\Work\repo"), Some(true));
-        assert_eq!(at(r"C:\Work\repo\sub"), Some(true));
-        assert_eq!(at(r"C:\other"), Some(false));
-        assert_eq!(at(r"C:\Work"), Some(false));
-        // Another spelling's case is the same folder on Windows and macOS, another one on Linux.
-        assert_eq!(at(r"C:\work\repo"), Some(!cfg!(target_os = "linux")));
+        assert_eq!(at(&repo), Some(true));
+        assert_eq!(at(&sub), Some(true));
+        assert_eq!(at(&other), Some(false));
+        assert_eq!(at(&work), Some(false));
+        // Traversal and links pointing outside the trusted root must not inherit trust.
+        assert_eq!(at(&repo.join("..").join("..").join("other")), Some(false));
+        assert_eq!(at(&escape), Some(false));
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&escape);
     }
 
     #[test]
@@ -459,6 +475,7 @@ mod tests {
         let roots = t.roots();
         let main = crate::config::load(&roots).accounts.remove(0);
         let folder = roots.home.join("project");
+        std::fs::create_dir_all(&folder).unwrap();
         let path = claude_json(&roots, &main);
         put(
             &path,

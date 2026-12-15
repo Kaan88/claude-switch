@@ -33,7 +33,9 @@ mod notifications;
 mod terminal;
 pub mod theme;
 mod updates;
-pub use chat::{ChatEngine, ChatPrefs, OWN_COMMANDS, QUICK_CHIPS, command_line, folder_key, path_key};
+pub use chat::{
+    ChatEngine, ChatPrefs, OWN_COMMANDS, QUICK_CHIPS, command_line, folder_key, path_key, resolve_trust_dir,
+};
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
 pub use notifications::{

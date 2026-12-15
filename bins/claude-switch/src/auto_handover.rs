@@ -122,8 +122,8 @@ pub struct TabAuto {
 pub(crate) struct IdleSample {
     pub session: String,
     pub stamp: Stamp,
-    pub context: u64,
-    pub usage_ms: i64,
+    pub context: Option<u64>,
+    pub usage_ms: Option<i64>,
     pub cache_ttl: Option<Duration>,
     pub ended: bool,
 }
@@ -1943,6 +1943,15 @@ impl AppState {
 
     pub fn auto_handover_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = cx.now();
+        for tab in &mut self.tabs.list {
+            if let Some(session) = tab.resume_id.as_deref()
+                && let Some(pane) = tab.pane.as_ref()
+                && pane.verified_transcript().is_some()
+                && let Some(context) = pane.chat_info().effective_context()
+            {
+                tab.auto.chain.observe(session, context);
+            }
+        }
         if self.take_auto_samples(now) | self.tell_unwatched() {
             cx.request_redraw_all();
         }
@@ -2069,8 +2078,8 @@ impl AppState {
                         return None;
                     }
                     let chat = Reader::chat_tail(&file, TAIL).ok()?;
-                    let context = chat.effective_context()?;
-                    let usage_ms = chat.usage_ms?;
+                    let context = chat.effective_context();
+                    let usage_ms = chat.usage_ms;
                     let ended = chat.pending.is_none() && chat.turn_closed();
                     (stamp(&file) == Some(sampled)).then_some((
                         tab,
@@ -2260,6 +2269,9 @@ impl AppState {
             && let Some(tab) = self.tabs.get_mut(tab_id)
             && tab.resume_id.as_deref() == Some(sample.session.as_str())
         {
+            if let Some(context) = sample.context {
+                tab.auto.chain.observe(&sample.session, context);
+            }
             tab.auto.idle_sample = Some(sample);
             changed = true;
         }
@@ -2297,9 +2309,7 @@ impl AppState {
             // Decided per sample from the same window as the trigger, so a model change counts.
             let agent = rollover::effective(self.config.compact.trigger, &band) == rollover::Mode::Agent;
             toasts.extend(small_window_notice(tab, self.config.compact.trigger, &band));
-            if agent {
-                tab.auto.chain.observe(&sample.session, sample.context);
-            }
+            tab.auto.chain.observe(&sample.session, sample.context);
             let points = point(sample.model.as_deref(), sample.context, &limits, set);
             if !tab.auto.regrown(&sample.session, sample.context, points) {
                 continue;
@@ -2587,20 +2597,10 @@ impl AppState {
         }
         // The chosen writer first, then Claude (`helpers::handover_order`); both failing stops as before.
         let order = self.config.helpers.handover_order(&self.config.compact);
-        let opencode = order.iter().find_map(|w| match w {
+        let opencode_model = order.iter().find_map(|w| match w {
             claude_switch_core::helpers::Writer::OpenCode(model) => Some(model.clone()),
             claude_switch_core::helpers::Writer::Claude => None,
         });
-        let opencode = opencode.and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
-        let claude = crate::compact_runner::claude();
-        let claude = match (claude, &opencode) {
-            (Ok(program), _) => Some(program),
-            (Err(_), Some(_)) => None,
-            (Err(e), None) => {
-                t.handover_card = Some(card);
-                return self.auto_failed(tab, &session.id, &e);
-            }
-        };
         // The account the tab runs as writes (a transcript's folder cannot say: linked `projects`).
         let owners: Vec<_> = claude_switch_core::helpers::writer_accounts(&self.config, Some(&account), &account)
             .into_iter()
@@ -2627,18 +2627,19 @@ impl AppState {
             // Read here, off the window's thread: the new tab's agent is then known (review M4).
             let _ = claude_switch_core::sessions::agent_setting(&file);
             let focus = data.chosen_focus(&prefs).1;
+            let opencode =
+                opencode_model.as_deref().and_then(|model| Some((crate::compact_runner::opencode().ok()?, model)));
             let first = opencode.as_ref().map(|(program, model)| {
                 crate::compact_runner::make(&roots, program, model, &data, &focus, || cancel.cancelled())
             });
-            let model = opencode.as_ref().map(|(_, model)| model.clone()).unwrap_or_default();
-            write_in_order(
-                first,
-                claude.as_ref().map(|program| {
-                    || crate::compact_runner::make_with_claude(program, &owners, &data, &focus, || cancel.cancelled())
-                }),
-                cancel.cancelled(),
-                |why| *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why)),
-            )
+            let model = opencode.as_ref().map(|(_, model)| (*model).to_owned()).unwrap_or_default();
+            let claude_fallback = || {
+                let program = crate::compact_runner::claude()?;
+                crate::compact_runner::make_with_claude(&program, &owners, &data, &focus, || cancel.cancelled())
+            };
+            write_in_order(first, Some(claude_fallback), cancel.cancelled(), |why| {
+                *noted.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, why))
+            })
             .map(|text| Some((text, data.basis())))
         });
         match job {
@@ -3122,8 +3123,8 @@ impl AppState {
             self.auto_in_place_or_keep(source_tab, session, (from.to_owned(), name), text, (basis, sampled));
             return Ok(true);
         }
-        let saved =
-            compact::save(&roots, &session.id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+        let saved = compact::save_unopened(&roots, &session.id, text)
+            .map_err(|e| format!("Could not keep the handover: {e}"))?;
         let percent = self.tabs.get_mut(source_tab).and_then(|t| t.handover_card.as_mut()).and_then(|card| {
             card.advance(HandoverPhase::Fresh, Instant::now());
             card.percent
@@ -3142,12 +3143,23 @@ impl AppState {
             found,
             account,
         );
-        let request =
-            crate::compact_open::prepare_in_window(self, session, (from.to_owned(), &name), account, text, &saved)?
-                .with_agent(agent.as_deref())?;
-        let coverage = claude_switch_core::handed_over::Coverage::capture(&session.file, basis, &request.id, false);
         let _ = sampled;
-        self.open_handover_tab_at(request.with_coverage(coverage), percent)?;
+        self.open_handover_when_ready(
+            Instant::now(),
+            crate::compact_open::HandoverOpen {
+                session: session.clone(),
+                names: (from.to_owned(), name),
+                account: account.to_owned(),
+                text: text.to_owned(),
+                saved,
+                agent,
+                percent,
+                json_once: false,
+                delete_original: None,
+                expected_marks: None,
+                coverage_basis: Some((basis, false)),
+            },
+        )?;
         // Automatic handovers keep the original at handover time so the successor can read its
         // transcript; periodic cleanup recycles it once the successor ends or hands over again
         // (owner, 2026-12-14).
@@ -3199,7 +3211,7 @@ impl AppState {
             .idle_sample
             .as_ref()
             .filter(|s| s.session.eq_ignore_ascii_case(session))
-            .map(|s| (s.context, s.usage_ms, s.cache_ttl, s.ended));
+            .and_then(|s| s.context.zip(s.usage_ms).map(|(c, ms)| (c, ms, s.cache_ttl, s.ended)));
         let (context, usage_ms, cache_ttl, ended) = match (from_chat, from_sample) {
             (Some(a), Some(b)) => {
                 if a.1 >= b.1 {

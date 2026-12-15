@@ -147,7 +147,7 @@ pub enum Pending {
     /// A pane of a tab: (tab, pane).
     ClosePane(u64, crate::panes::PaneId),
     /// End a bridge job's worker process tree (the Workers tab).
-    CancelWorker(String),
+    CancelWorker(claude_switch_core::bridge::CancelTarget),
     /// Change MCP servers through `claude mcp` (Settings › Claude Code › Status).
     Mcp(settings::McpPlan),
     CloseOtherTabs(u64),
@@ -894,7 +894,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::RemoveHidden { records }) => st.start_remove_hidden(now, records),
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),
-            (OK, Pending::CancelWorker(id)) => st.cancel_worker(&id),
+            (OK, Pending::CancelWorker(target)) => st.cancel_worker(target),
             (OK, Pending::Mcp(plan)) => settings::mcp_run(st, plan),
             (OK, Pending::CloseOtherTabs(tab)) => st.close_other_tabs(tab),
             (OK | CANCEL, Pending::RestoreTab) => st.confirm_restore_tab(now, id == OK),

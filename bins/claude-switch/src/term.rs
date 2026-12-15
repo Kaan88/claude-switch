@@ -23,7 +23,12 @@ pub const FIRST_SIZE: (u16, u16) = (100, 30);
 /// environment, in that order; the environment's removals first, so that a variable that is both
 /// removed and set ends up set.
 pub fn command(launch: &Launch) -> Command {
-    command_with_removals(launch, claude_switch_core::launch::child_removals(launch))
+    command_with_removals(launch, None, claude_switch_core::launch::child_removals(launch))
+}
+
+/// As [`command`], but runs `exec_program` when a pinned execution path was prepared on Unix.
+pub fn command_with_exec(launch: &Launch, exec_program: Option<&Path>) -> Command {
+    command_with_removals(launch, exec_program, claude_switch_core::launch::child_removals(launch))
 }
 
 /// Claude sessions and handovers may launch bare `claude` or an absolute native executable.
@@ -31,8 +36,12 @@ pub fn is_claude_program(program: &Path) -> bool {
     program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("claude"))
 }
 
-fn command_with_removals(launch: &Launch, removals: impl IntoIterator<Item = std::ffi::OsString>) -> Command {
-    let mut c = Command::new(&launch.program).args(&launch.args);
+fn command_with_removals(
+    launch: &Launch,
+    exec_program: Option<&Path>,
+    removals: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Command {
+    let mut c = Command::new(exec_program.unwrap_or(&launch.program)).args(&launch.args);
     if let Some(dir) = &launch.cwd {
         c = c.cwd(dir);
     }
@@ -129,18 +138,44 @@ pub struct Term {
     /// (`stream_tab`). [`Term::running`] and [`Term::pid`] answer for it, so every check of
     /// "the tab's program runs" holds for a stream tab too.
     pub program: Option<std::sync::Arc<dyn claude_switch_stream::child::Link + Sync>>,
+    /// Keeps a private Unix snapshot directory alive while the terminal tab runs.
+    _own_snapshot: Option<crate::cc_update::own::SnapshotCleanup>,
 }
 
 impl Term {
+    /// Starts `launch` in a terminal of `cols` by `rows`, executing the pinned private object
+    /// when `launch.program` is Switch's checked Claude Code copy.
+    pub fn spawn_launch(
+        launch: &Launch,
+        size: (u16, u16),
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Term> {
+        let started_ms = claude_switch_core::usage::now_ms() as i64;
+        let own_guard = crate::cc_update::own::guard_spawn(&launch.program)?;
+        let spawn_cmd = command_with_exec(launch, own_guard.as_ref().and_then(|g| g.exec_path()));
+        let pty = Pty::spawn(&spawn_cmd, size.0, size.1, wake)?;
+        let mut t = Term::for_command(&command(launch), size);
+        t.pty = Some(pty);
+        t.started_ms = started_ms;
+        t._own_snapshot = own_guard.and_then(|g| g.into_snapshot_cleanup());
+        Ok(t)
+    }
+
     /// Starts `command` in a terminal of `cols` by `rows`. `wake` is called from another thread
     /// on output and at the end.
     pub fn spawn(command: &Command, size: (u16, u16), wake: impl Fn() + Send + Sync + 'static) -> io::Result<Term> {
         let started_ms = claude_switch_core::usage::now_ms() as i64;
-        let _own_guard = crate::cc_update::own::guard_spawn(Path::new(command.program()))?;
+        let own_guard = crate::cc_update::own::guard_spawn(Path::new(command.program()))?;
+        if own_guard.as_ref().and_then(|g| g.exec_path()).is_some() {
+            return Err(io::Error::other(
+                "Switch's Claude Code requires a launch specification to execute its pinned binary",
+            ));
+        }
         let pty = Pty::spawn(command, size.0, size.1, wake)?;
         let mut t = Term::for_command(command, size);
         t.pty = Some(pty);
         t.started_ms = started_ms;
+        t._own_snapshot = own_guard.and_then(|g| g.into_snapshot_cleanup());
         Ok(t)
     }
 
@@ -172,6 +207,7 @@ impl Term {
             find: None,
             changes: 0,
             program: None,
+            _own_snapshot: None,
         }
     }
 
@@ -391,9 +427,9 @@ pub(crate) mod tests {
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("CLAUDECODE")
             .env("CLAUDE_CONFIG_DIR", r"C:\a\cli");
-        assert_eq!(command_with_removals(&l, l.env_remove.iter().map(std::ffi::OsString::from)), want);
+        assert_eq!(command_with_removals(&l, None, l.env_remove.iter().map(std::ffi::OsString::from)), want);
         let bare = Launch { cwd: None, env: BTreeMap::new(), env_remove: Vec::new(), args: Vec::new(), ..l };
-        assert_eq!(command_with_removals(&bare, []), Command::new("claude"));
+        assert_eq!(command_with_removals(&bare, None, []), Command::new("claude"));
     }
 
     #[test]

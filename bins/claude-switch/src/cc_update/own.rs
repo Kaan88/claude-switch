@@ -542,31 +542,125 @@ impl ProbeStamp {
     }
 }
 
+/// Removes a private Unix snapshot directory once the spawned process no longer needs it.
+#[must_use]
+pub(crate) struct SnapshotCleanup {
+    #[cfg(unix)]
+    dir: PathBuf,
+    #[cfg(unix)]
+    file: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for SnapshotCleanup {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_file(&self.file);
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
 /// Keeps the verified private executable pinned from the final check through process creation.
 /// On Windows this holds the executable open with `FILE_SHARE_READ` (denying writes, deletes and
 /// renames) and locks the three release directories without `FILE_SHARE_DELETE`. On Linux this
 /// holds an `O_NOFOLLOW | O_CLOEXEC` file descriptor and exposes `/proc/self/fd/<fd>` for ELF
-/// binaries. On macOS it holds the `O_NOFOLLOW | O_CLOEXEC` file descriptor through spawn.
+/// binaries; on macOS (and any Unix path where `/proc/self/fd` cannot be executed) it creates a
+/// verified, re-hashed, `0500` snapshot copy in a private `0700` directory.
 #[must_use]
 pub struct SpawnGuard {
     #[cfg(windows)]
     _dirs: Vec<File>,
     file: File,
-    #[cfg(target_os = "linux")]
-    exec_fd_path: Option<PathBuf>,
+    #[cfg(unix)]
+    exec_path: Option<PathBuf>,
+    #[cfg(unix)]
+    snapshot: Option<SnapshotCleanup>,
 }
 
 impl SpawnGuard {
-    /// Platform-pinned execution path when supported (Linux ELF via `/proc/self/fd/<fd>`).
+    /// Platform-pinned execution path on Unix (`/proc/self/fd/<fd>` for Linux ELF, or a verified
+    /// private `0500` snapshot copy). `None` on Windows, where held handles pin the original path.
     pub fn exec_path(&self) -> Option<&Path> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
-            self.exec_fd_path.as_deref()
+            self.exec_path.as_deref()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             None
         }
+    }
+
+    pub(crate) fn into_snapshot_cleanup(self) -> Option<SnapshotCleanup> {
+        #[cfg(unix)]
+        {
+            self.snapshot
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    fn ensure_snapshot(&mut self, program: &Path, checksum: &str, size: u64) -> Result<(), String> {
+        use std::io::Seek as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        if self.exec_path.is_some() {
+            return Ok(());
+        }
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let base = program
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|dir| local_dir(dir, false).is_ok())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let stamp = claude_switch_core::usage::now_ms();
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(".exec-{}-{stamp}-{serial}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("Switch's Claude Code snapshot folder could not be created ({e})"))?;
+        let file_path = dir.join(super::install::PROGRAM);
+        let cleanup = SnapshotCleanup { dir: dir.clone(), file: file_path.clone() };
+        self.file.rewind().map_err(|e| format!("Switch's Claude Code could not be read for snapshot ({e})"))?;
+        {
+            let mut out = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&file_path)
+                .map_err(|e| format!("Switch's Claude Code snapshot could not be created ({e})"))?;
+            verified_copy(&mut self.file, &mut out, size, checksum, &|| false)
+                .map_err(|e| format!("Switch's Claude Code snapshot failed verification ({e})"))?;
+            out.set_permissions(fs::Permissions::from_mode(0o500))
+                .map_err(|e| format!("Switch's Claude Code snapshot permissions could not be locked ({e})"))?;
+            out.sync_all().map_err(|e| format!("Switch's Claude Code snapshot could not be flushed ({e})"))?;
+        }
+        // Re-open the immutable snapshot without following links and re-hash it.
+        let mut verify = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&file_path)
+            .map_err(|e| format!("Switch's Claude Code snapshot could not be reopened ({e})"))?;
+        let meta = verify.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err("Switch's Claude Code snapshot is not a regular file".into());
+        }
+        verified_copy(&mut verify, &mut io::sink(), size, checksum, &|| false)
+            .map_err(|e| format!("Switch's Claude Code snapshot failed re-hash ({e})"))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+            .map_err(|e| format!("Switch's Claude Code snapshot folder could not be locked ({e})"))?;
+        self.exec_path = Some(file_path);
+        self.snapshot = Some(cleanup);
+        Ok(())
     }
 }
 
@@ -628,7 +722,7 @@ fn pin_executable(path: &Path) -> Result<SpawnGuard, String> {
     let mut file = open()
         .map_err(|e| format!("Switch's Claude Code release file {} could not be pinned ({e})", path.display()))?;
     #[cfg(target_os = "linux")]
-    let exec_fd_path = {
+    let exec_path = {
         use std::io::Seek as _;
         use std::os::fd::AsRawFd as _;
         let mut magic = [0u8; 4];
@@ -641,12 +735,16 @@ fn pin_executable(path: &Path) -> Result<SpawnGuard, String> {
             None
         }
     };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let exec_path = None;
     Ok(SpawnGuard {
         #[cfg(windows)]
         _dirs: dirs,
         file,
-        #[cfg(target_os = "linux")]
-        exec_fd_path,
+        #[cfg(unix)]
+        exec_path,
+        #[cfg(unix)]
+        snapshot: None,
     })
 }
 
@@ -720,15 +818,24 @@ impl FileStamp {
     }
 }
 
+#[derive(Clone)]
+struct VerifiedProbe {
+    version: Version,
+    #[cfg(unix)]
+    checksum: String,
+    #[cfg(unix)]
+    size: u64,
+}
+
 #[derive(Default)]
 struct Probe {
-    result: OnceLock<Result<Version, ProbeError>>,
+    result: OnceLock<Result<VerifiedProbe, ProbeError>>,
     done_lock: Mutex<(bool, usize)>,
     done_cv: Condvar,
 }
 
 impl Probe {
-    fn finish(&self, value: Result<Version, ProbeError>) {
+    fn finish(&self, value: Result<VerifiedProbe, ProbeError>) {
         let _ = self.result.set(value);
         let mut state = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
         state.0 = true;
@@ -766,15 +873,33 @@ impl Probe {
         if self.result.get().is_some() {
             return;
         }
-        let outcome = (|| -> Result<Version, ProbeError> {
+        let outcome = (|| -> Result<VerifiedProbe, ProbeError> {
             let proof_stamp = stamp.clone();
             let expected_version = expected.clone();
-            let pinned = hash_phase(HASH_LIMIT, move |until| verify_installed(&proof_stamp, &expected_version, until))?;
+            let (mut pinned, checksum, size) =
+                hash_phase(HASH_LIMIT, move |until| verify_installed(&proof_stamp, &expected_version, until))?;
+            #[cfg(unix)]
+            {
+                pinned.ensure_snapshot(&stamp.program, &checksum, size)?;
+                if pinned.exec_path().is_none() {
+                    return Err("Switch's Claude Code could not be pinned for execution".to_owned().into());
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (&mut pinned, &checksum, size);
             stamp.check()?;
             let version = lookup::read_own_version(&stamp.program, pinned.exec_path(), limit)?;
             drop(pinned);
             stamp.check()?;
-            require_version(&Ok(version), expected)
+            let verified = VerifiedProbe {
+                version,
+                #[cfg(unix)]
+                checksum,
+                #[cfg(unix)]
+                size,
+            };
+            require_version(&Ok(verified.clone()), expected)?;
+            Ok(verified)
         })();
         self.finish(outcome);
     }
@@ -802,12 +927,12 @@ fn probe_for(program: &Path) -> Result<(ProbeStamp, Arc<Probe>, bool), String> {
     Ok((stamp, probe, true))
 }
 
-fn require_version(actual: &Result<Version, ProbeError>, expected: &Version) -> Result<Version, ProbeError> {
+fn require_version(actual: &Result<VerifiedProbe, ProbeError>, expected: &Version) -> Result<Version, ProbeError> {
     let actual = actual.as_ref().map_err(Clone::clone)?;
-    if actual != expected {
-        return Err(format!("Switch's Claude Code reported {actual}, expected {expected}").into());
+    if &actual.version != expected {
+        return Err(format!("Switch's Claude Code reported {}, expected {expected}", actual.version).into());
     }
-    Ok(actual.clone())
+    Ok(actual.version.clone())
 }
 
 /// Blocking probe for lookup and installation workers. A subsequent launch reuses its result.
@@ -974,7 +1099,11 @@ fn hash_phase<T: Send + 'static>(
     }
 }
 
-fn verify_installed(stamp: &ProbeStamp, version: &Version, until: Instant) -> Result<SpawnGuard, ProbeError> {
+fn verify_installed(
+    stamp: &ProbeStamp,
+    version: &Version,
+    until: Instant,
+) -> Result<(SpawnGuard, String, u64), ProbeError> {
     #[cfg(test)]
     if TEST_HASH_TIMEOUT.lock().unwrap().take_if(|path| path == &stamp.program).is_some() {
         return Err(ProbeError::HashTimeout);
@@ -995,7 +1124,7 @@ fn verify_installed(stamp: &ProbeStamp, version: &Version, until: Instant) -> Re
         return Err(ProbeError::HashTimeout);
     }
     result.map_err(|e| format!("Switch's installed Claude Code failed its SHA-256 or size check ({e})"))?;
-    Ok(pinned)
+    Ok((pinned, checksum, size))
 }
 
 #[cfg(test)]
@@ -1169,6 +1298,30 @@ pub fn program_for_with_wake(
     selected_program(program, wake, false, batch_timeouts)
 }
 
+fn verified_selection(
+    state: &FollowState,
+    program: &Path,
+    batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<io::Result<PathBuf>> {
+    if !state.enabled || !owns_path(&state.own, program) {
+        return None;
+    }
+    if batch_timeouts.is_some_and(|paths| paths.contains(program)) {
+        return Some(Err(VerificationTimeout::error(program)));
+    }
+    let stamp = ProbeStamp::read(program).ok()?;
+    let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+    let version = match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
+        Some(Ok(verified)) => verified.version.clone(),
+        _ => return None,
+    };
+    drop(probes);
+    if state.own.is_withdrawn(&version, &state.checked) {
+        return None;
+    }
+    Some(Ok(program.to_path_buf()))
+}
+
 fn selected_program(
     program: &Path,
     wake: Option<Wake>,
@@ -1176,6 +1329,9 @@ fn selected_program(
     batch_timeouts: Option<&std::collections::HashSet<PathBuf>>,
 ) -> Option<io::Result<PathBuf>> {
     let state = selection()?;
+    if let Some(verified) = verified_selection(&state, program, batch_timeouts) {
+        return Some(verified);
+    }
     (state.enabled && crate::term::is_claude_program(program) || owns_path(&state.own, program)).then(|| {
         platform().ok_or_else(|| io::Error::other(UNSUPPORTED))?;
         state.own.launch_program(&state.checked, wake, wait, batch_timeouts)
@@ -1200,38 +1356,50 @@ pub(crate) fn guard_spawn(program: &Path) -> io::Result<Option<SpawnGuard>> {
         return Ok(None);
     }
     let hint = |why| io::Error::other(format!("{why}. {REINSTALL}"));
-    let pinned = pin_executable(program).map_err(hint)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut pinned = pin_executable(program).map_err(hint)?;
     let stamp = ProbeStamp::from_pinned(program, &pinned.file).map_err(hint)?;
-    let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
-    match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
-        Some(Ok(_)) => Ok(Some(pinned)),
-        Some(Err(ProbeError::HashTimeout)) => Err(VerificationTimeout::error(program)),
-        Some(Err(ProbeError::Failed(why))) => Err(hint(why.clone())),
-        None => Err(hint("Switch's Claude Code has not been verified for this launch".into())),
+    let verified = {
+        let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        match probes.iter().find(|(cached, _)| *cached == stamp).and_then(|(_, probe)| probe.result.get()) {
+            Some(Ok(verified)) => verified.clone(),
+            Some(Err(ProbeError::HashTimeout)) => return Err(VerificationTimeout::error(program)),
+            Some(Err(ProbeError::Failed(why))) => return Err(hint(why.clone())),
+            None => return Err(hint("Switch's Claude Code has not been verified for this launch".into())),
+        }
+    };
+    if let Some(state) = selection()
+        && state.own.is_withdrawn(&verified.version, &state.checked)
+    {
+        return Err(hint(format!("Claude Code {} was withdrawn from the checked list", verified.version)));
     }
+    #[cfg(unix)]
+    {
+        pinned.ensure_snapshot(program, &verified.checksum, verified.size).map_err(hint)?;
+        if pinned.exec_path().is_none() {
+            return Err(hint("Switch's Claude Code could not be pinned for execution".into()));
+        }
+    }
+    Ok(Some(pinned))
 }
 
 /// Keeps a headless private Claude Code invocation pinned through process creation.
 pub struct Headless<'a> {
-    program: claude_switch_core::naming::Program<'a>,
-    _guard: Option<SpawnGuard>,
+    path: &'a Path,
+    env: &'static [(&'static str, &'static str)],
+    guard: Option<SpawnGuard>,
 }
 
 impl<'a> Headless<'a> {
-    pub fn program(&self) -> claude_switch_core::naming::Program<'a> {
-        claude_switch_core::naming::Program { path: self.program.path, env: self.program.env }
+    pub fn program(&self) -> claude_switch_core::naming::Program<'_> {
+        let path = self.guard.as_ref().and_then(|g| g.exec_path()).unwrap_or(self.path);
+        claude_switch_core::naming::Program { path, env: self.env }
     }
 }
 
 pub fn headless(program: &Path) -> Result<Headless<'_>, String> {
     let guard = guard_spawn(program).map_err(|e| e.to_string())?;
-    Ok(Headless {
-        program: claude_switch_core::naming::Program {
-            path: program,
-            env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] },
-        },
-        _guard: guard,
-    })
+    Ok(Headless { path: program, env: if is_own(program) { &[NO_SELF_UPDATE] } else { &[] }, guard })
 }
 
 #[cfg(test)]
@@ -1352,6 +1520,21 @@ mod tests {
                 fs::rename(release_dir, release_dir.with_file_name("moved-dir")).is_err(),
                 "pinned release directory must deny rename"
             );
+        }
+
+        #[cfg(unix)]
+        {
+            let exec = guard.exec_path().expect("Unix guard must expose a pinned execution path").to_path_buf();
+            assert_ne!(exec, program, "Unix must never execute the mutable release pathname");
+            // Replacing the release pathname while the guard is held must not affect the pinned object.
+            fs::write(&program, "#!/bin/sh\necho '9.9.9 (Claude Code)'\n").unwrap();
+            let reported = lookup::read_own_version(&program, Some(&exec), lookup::VERSION_LIMIT).unwrap();
+            assert_eq!(reported, version);
+            drop(guard);
+            assert!(!exec.exists(), "snapshot is cleaned up when the guard drops");
+            assert!(guard_spawn(&program).is_err());
+            follow(None, false);
+            return;
         }
 
         // Spawning the pinned executable still works while the guard is held.
