@@ -15,15 +15,7 @@ permissions:
 
 jobs:
   windows:
-    runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
-          github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
-          ((github.ref_type == 'branch' &&
-             (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
-            (github.event_name == 'pull_request' &&
-             github.event.pull_request.head.repo.full_name == github.repository &&
-             github.event.pull_request.user.login == 'Kaan88')) &&
-          fromJSON('["self-hosted","kweb-vm","windows"]') || 'windows-latest' }}
+    runs-on: windows-latest
     env:
       CARGO_BUILD_JOBS: '4'
     steps:
@@ -72,31 +64,12 @@ jobs:
   linux:
     # The Linux port (docs/LINUX-PORT.md): the whole workspace's tests, and the AppImage (P3)
     # built by tools/package-appimage.sh, which also runs the packed program's --help.
-    runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
-          github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
-          (github.event_name == 'pull_request' &&
-             github.event.pull_request.head.repo.full_name == github.repository &&
-             github.event.pull_request.user.login == 'Kaan88') &&
-          fromJSON('["self-hosted","kweb-vm","linux"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: '4'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Verify preinstalled system packages
-        if: runner.environment == 'self-hosted'
-        run: |
-          for package in pkg-config libfontconfig1-dev libfreetype-dev \
-            libwayland-dev libxkbcommon-dev libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
-            fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
-            squashfs-tools; do
-            if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package") != installed ]]; then
-              echo "::error::Missing VM package: $package"
-              exit 1
-            fi
-          done
       - name: Install the system libraries
-        if: runner.environment == 'github-hosted'
         # Fontconfig and Xlib-xcb are linked; Wayland and xkbcommon are opened at run
         # time, their headers are here for the crates that look for them when built.
         # squashfs-tools packs the AppImage. The fonts are a Plasma desktop's, so the layout tests
@@ -108,7 +81,7 @@ jobs:
             fonts-inter fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
             squashfs-tools
       - name: Install appimagetool
-        if: runner.environment == 'github-hosted' && github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request'
         # A pinned release, hash checked. No FUSE on the runner: unpack it and put its AppRun on PATH.
         run: |
           curl -fsSL -o "$RUNNER_TEMP/appimagetool.AppImage" \
