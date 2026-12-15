@@ -551,3 +551,152 @@ fn start_service_command_uses_sanitized_env_without_pwd() {
     assert!(envs.contains(&("PWD".into(), None)), "PWD must be removed as in opencode_tab::launch");
     assert!(envs.contains(&("ANTHROPIC_API_KEY".into(), None)), "Claude env vars must be removed");
 }
+
+#[test]
+fn cancel_handle_releases_sockets_after_requests_and_peer_sees_close() {
+    use std::sync::{Mutex, mpsc};
+
+    let dir = Scratch::created("oc-cancel-release");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-rel", "2.5.1");
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+    let client = cfg.client(reg);
+    let cancel = CancelHandle::new();
+
+    // Run many mixed requests (success, 204, refused 404/401, cut-after-read, cut-mid-body) on one CancelHandle.
+    for i in 0..20 {
+        match i % 5 {
+            0 => {
+                assert!(client.call(&Request::Active, &cancel).is_ok());
+            }
+            1 => {
+                server.on_next("POST", "/api/session/ses_1/agent", ResponseAction::Empty { status: 204 });
+                assert_eq!(
+                    client.call(&Request::SetAgent { session: "ses_1".into(), agent: "plan".into() }, &cancel).unwrap(),
+                    Value::Null
+                );
+            }
+            2 => {
+                let err = client.call(&Request::Session { session: "missing".into() }, &cancel).unwrap_err();
+                assert!(matches!(err, RequestError::Refused { status: 404, .. }));
+            }
+            3 => {
+                server.on_next("GET", "/api/session/ses_1", ResponseAction::CutAfterRead);
+                assert_eq!(
+                    client.call(&Request::Session { session: "ses_1".into() }, &cancel),
+                    Err(RequestError::Lost)
+                );
+            }
+            _ => {
+                server.on_next(
+                    "GET",
+                    "/api/session/ses_1",
+                    ResponseAction::CutMidBody { status: 200, declared_len: 200, partial: b"{\"a\":".to_vec() },
+                );
+                assert_eq!(
+                    client.call(&Request::Session { session: "ses_1".into() }, &cancel),
+                    Err(RequestError::Lost)
+                );
+            }
+        }
+        assert_eq!(cancel.active_streams(), 0, "socket entry leaked after request {i}");
+    }
+
+    // While CancelHandle is STILL alive, the fake server must see the peer close right after a request ends.
+    let (closed_tx, closed_rx) = mpsc::channel();
+    server.on_next(
+        "GET",
+        "/api/session/active",
+        ResponseAction::WaitForPeerClose {
+            timeout: Duration::from_secs(2),
+            closed: closed_tx,
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": {} }) }),
+        },
+    );
+    assert!(client.call(&Request::Active, &cancel).is_ok());
+    assert_eq!(cancel.active_streams(), 0);
+    assert!(
+        closed_rx.recv_timeout(Duration::from_secs(3)).expect("server reported close status"),
+        "server did not observe peer close while CancelHandle stayed alive"
+    );
+
+    // A failed `try_clone` must refuse registration (leaving 0 entries and closing the stream).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let err = cancel.register_with(&stream, |_| Err(std::io::Error::other("simulated clone failure"))).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert_eq!(cancel.active_streams(), 0);
+
+    // Cancel still unblocks a blocked HTTP request immediately.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    server.on_next(
+        "GET",
+        "/api/session/ses_block",
+        ResponseAction::Gate {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": {} }) }),
+        },
+    );
+    let req_cancel = CancelHandle::new();
+    let req_cancel_worker = req_cancel.clone();
+    let client_worker = client.clone();
+    let handle = std::thread::spawn(move || {
+        client_worker.call(&Request::Session { session: "ses_block".into() }, &req_cancel_worker)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).expect("blocked request reached gate");
+    assert_eq!(req_cancel.active_streams(), 1);
+    let start = std::time::Instant::now();
+    req_cancel.cancel();
+    let result = handle.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1), "cancel must unblock blocked request promptly");
+    assert_eq!(result, Err(RequestError::Lost));
+    assert_eq!(req_cancel.active_streams(), 0);
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn cancel_handle_unblocks_blocked_sse_stream_and_releases_on_drop() {
+    let dir = Scratch::created("oc-cancel-sse");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-sse-cancel", "2.5.1");
+    server.write_registration(&reg_path);
+    let cfg = fast_config(reg_path);
+    let reg = cfg.read_registration().unwrap();
+
+    // 1. Dropping an SSE stream normally removes its entry even while CancelHandle stays alive.
+    let reusable = CancelHandle::new();
+    {
+        let mut stream =
+            SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_secs(5), 1024, reusable.clone()).unwrap();
+        let _ = stream.wait_connected().unwrap();
+        assert_eq!(reusable.active_streams(), 1);
+    }
+    assert_eq!(reusable.active_streams(), 0);
+    assert!(server.wait_for_active_sse(0, Duration::from_secs(2)));
+
+    // 2. Cancelling unblocks a blocked SSE `next_event()` promptly.
+    server.script_sse(SseScript::SilentAfterConnected);
+    let sse_cancel = CancelHandle::new();
+    let mut stream =
+        SseStream::connect(&reg, cfg.sse_connect_timeout, Duration::from_secs(30), 1024, sse_cancel.clone()).unwrap();
+    let _ = stream.wait_connected().unwrap();
+    assert_eq!(sse_cancel.active_streams(), 1);
+
+    let trigger = sse_cancel.clone();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        trigger.cancel();
+    });
+    let start = std::time::Instant::now();
+    let err = stream.next_event().unwrap_err();
+    killer.join().unwrap();
+    assert_eq!(err, SseError::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(1), "cancel must unblock SSE stream promptly");
+    drop(stream);
+    assert_eq!(sse_cancel.active_streams(), 0);
+}

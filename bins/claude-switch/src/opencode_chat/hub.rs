@@ -182,7 +182,7 @@ impl Drop for Hub {
 #[derive(Default)]
 struct Outbox {
     updates: VecDeque<Update>,
-    resync_on_drain: bool,
+    notify_on_drain: bool,
 }
 
 struct ChatPort {
@@ -209,8 +209,8 @@ impl Port for ChatPort {
         let (updates, notify_drained) = {
             let mut out = self.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let updates: Vec<Update> = out.updates.drain(..).collect();
-            let notify = out.resync_on_drain;
-            out.resync_on_drain = false;
+            let notify = out.notify_on_drain;
+            out.notify_on_drain = false;
             (updates, notify)
         };
         if notify_drained {
@@ -275,6 +275,7 @@ enum StartSignal {
 #[derive(Default)]
 struct CoordInbox {
     shutdown: bool,
+    thread_exited: bool,
     attaches: VecDeque<AttachRequest>,
     detaches: Vec<ChatId>,
     drained: Vec<ChatId>,
@@ -288,6 +289,7 @@ struct CoordInbox {
 impl CoordInbox {
     fn has_work(&self) -> bool {
         self.shutdown
+            || self.thread_exited
             || !self.attaches.is_empty()
             || !self.detaches.is_empty()
             || !self.drained.is_empty()
@@ -296,6 +298,19 @@ impl CoordInbox {
             || !self.conn_signals.is_empty()
             || !self.sse_events.is_empty()
             || !self.start_signals.is_empty()
+    }
+}
+
+/// Wakes the coordinator when a short-lived SSE or start thread exits so its `JoinHandle` is
+/// reaped promptly even when no chats are attached and no timers are scheduled.
+struct ReapNotify(Arc<(Mutex<CoordInbox>, Condvar)>);
+
+impl Drop for ReapNotify {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.thread_exited = true;
+        cv.notify_one();
     }
 }
 
@@ -428,6 +443,7 @@ impl Coordinator {
                         guard = cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
+                guard.thread_exited = false;
                 (
                     guard.shutdown,
                     std::mem::take(&mut guard.attaches),
@@ -572,6 +588,9 @@ impl Coordinator {
             self.reconnect_attempt = 0;
             self.ever_connected = false;
             self.link_state = LinkState::Connecting;
+            if self.chats.capacity() > 32 {
+                self.chats.shrink_to(8);
+            }
         }
     }
 
@@ -609,7 +628,10 @@ impl Coordinator {
         let inbox = Arc::clone(&self.inbox);
         let handle = std::thread::Builder::new()
             .name(format!("opencode-sse-{attempt_id}"))
-            .spawn(move || run_connection_attempt(attempt_id, config, cancel, inbox))
+            .spawn(move || {
+                let _reap = ReapNotify(Arc::clone(&inbox));
+                run_connection_attempt(attempt_id, config, cancel, inbox);
+            })
             .expect("spawn opencode connection thread");
         self.sse_threads.push(handle);
     }
@@ -797,19 +819,20 @@ impl Coordinator {
 
     fn handle_reply(&mut self, done: CallDone, now: Instant) {
         let is_401 = matches!(done.result, Err(RequestError::Refused { status: 401, .. }));
-        let (deliver, next_mutation) = {
+        let deliver = {
             let Some(chat) = self.chats.get_mut(&done.chat_id) else {
                 return;
             };
             if chat.generation != done.generation || !chat.dispatched_tickets.remove(&done.ticket) {
                 return;
             }
-            let mut next_mut = None;
+            if chat.dispatched_tickets.is_empty() && chat.dispatched_tickets.capacity() > 32 {
+                chat.dispatched_tickets.shrink_to(8);
+            }
             if done.is_ordered_mutation && chat.mutation_in_flight == Some((done.generation, done.ticket)) {
                 chat.mutation_in_flight = None;
-                next_mut = chat.pending_mutations.pop_front();
             }
-            (true, next_mut)
+            true
         };
 
         if deliver {
@@ -819,10 +842,16 @@ impl Coordinator {
 
         if is_401 {
             // Password may have rotated: reload registration and reconnect immediately.
+            // Any queued `pending_mutations` remain intact until `invalidate_connection` settles
+            // each one once as `Lost`.
             self.invalidate_connection(now, true, false);
             return;
         }
 
+        let next_mutation = self
+            .chats
+            .get_mut(&done.chat_id)
+            .and_then(|chat| if chat.mutation_in_flight.is_none() { chat.pending_mutations.pop_front() } else { None });
         if let Some(queued) = next_mutation {
             self.dispatch_ordered_mutation(done.chat_id, queued);
             self.drain_local_inputs(now);
@@ -927,14 +956,13 @@ impl Coordinator {
 
             if overflow {
                 let mut out = chat.outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                out.updates.retain(|u| matches!(u, Update::PutBack(_)));
+                out.notify_on_drain = true;
                 if !chat.overflow_latched {
                     // Retain PutBack entries while discarding stale partial updates; a new
                     // generation will immediately re-read snapshots and send a fresh reset.
-                    out.updates.retain(|u| matches!(u, Update::PutBack(_)));
                     chat.overflow_latched = true;
                 } else {
-                    out.updates.retain(|u| matches!(u, Update::PutBack(_)));
-                    out.resync_on_drain = true;
                     chat.paused_until_drain = true;
                 }
                 (true, None)
@@ -999,7 +1027,7 @@ impl Coordinator {
         if is_ordered_mutation(&request) {
             let queued = QueuedMutation { generation, ticket, request };
             let should_dispatch_now = match self.chats.get_mut(&chat_id) {
-                Some(chat) if chat.mutation_in_flight.is_none() => true,
+                Some(chat) if chat.mutation_in_flight.is_none() && chat.pending_mutations.is_empty() => true,
                 Some(chat) if chat.pending_mutations.len() < MAX_PENDING_MUTATIONS_PER_CHAT => {
                     chat.pending_mutations.push_back(queued);
                     return;
@@ -1085,6 +1113,7 @@ impl Coordinator {
         let handle = std::thread::Builder::new()
             .name("opencode-start".into())
             .spawn(move || {
+                let _reap = ReapNotify(Arc::clone(&inbox));
                 // Always look again first before running `opencode service start`.
                 if let Ok(reg) = link_config.read_registration() {
                     match probe_server(&link_config, reg, &cancel) {

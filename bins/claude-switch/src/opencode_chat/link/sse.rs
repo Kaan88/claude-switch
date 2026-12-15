@@ -126,7 +126,7 @@ impl SseParser {
         }
 
         if self.line_buf[0] == b':' {
-            self.line_buf.clear();
+            self.clear_line_buf();
             self.ready.push_back(ParsedFrame::Comment);
             return Ok(());
         }
@@ -146,7 +146,7 @@ impl SseParser {
         if field == b"data" {
             let extra = usize::from(self.has_data) + value.len();
             if self.data_buf.len() + extra > self.max_frame_bytes {
-                self.line_buf.clear();
+                self.clear_line_buf();
                 return Err(SseError::FrameTooLarge);
             }
             if self.has_data {
@@ -156,8 +156,16 @@ impl SseParser {
             self.has_data = true;
         }
 
-        self.line_buf.clear();
+        self.clear_line_buf();
         Ok(())
+    }
+
+    fn clear_line_buf(&mut self) {
+        self.line_buf.clear();
+        // Avoid pinning a multi-megabyte allocation for hours after one large SSE frame.
+        if self.line_buf.capacity() > 64 * 1024 {
+            self.line_buf = Vec::new();
+        }
     }
 }
 

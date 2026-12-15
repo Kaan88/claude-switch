@@ -750,3 +750,42 @@ fn wake_at_effect_delivers_tick_at_requested_time() {
 
     log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Tick)));
 }
+
+#[test]
+fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
+    let dir = Scratch::created("oc-hub-401-queued");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-old", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let mut cfg = test_hub_config(reg_path.clone());
+    cfg.reg_check_interval = Duration::from_secs(60);
+
+    let hub = Hub::with_config(cfg);
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::Send(_)) => vec![
+            Effect::Call { ticket: 101, request: Request::SetAgent { session: "ses_1".into(), agent: "plan".into() } },
+            Effect::Call {
+                ticket: 102,
+                request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "after 401".into() },
+            },
+        ],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+
+    // Rotate password so ticket 101 fails with 401 while ticket 102 is queued behind it.
+    server.set_password("pw-new");
+    server.write_registration(&reg_path);
+
+    port.send(Command::Send("go".into()));
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter()
+            .any(|i| matches!(i, Input::Reply { ticket: 101, result: Err(RequestError::Refused { status: 401, .. }) }))
+            && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 102, result: Err(RequestError::Lost) }))
+            && xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
+    });
+    let count_102 = log.snapshot().into_iter().filter(|i| matches!(i, Input::Reply { ticket: 102, .. })).count();
+    assert_eq!(count_102, 1, "queued mutation ticket must be settled exactly once as Lost on 401");
+}

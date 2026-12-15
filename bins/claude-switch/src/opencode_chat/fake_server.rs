@@ -73,6 +73,13 @@ pub enum ResponseAction {
         release: Arc<Mutex<mpsc::Receiver<()>>>,
         inner: Box<ResponseAction>,
     },
+    /// Runs `inner`, then waits up to `timeout` for the peer to close its TCP socket (EOF) and
+    /// reports `true` if the peer closed before `timeout`.
+    WaitForPeerClose {
+        timeout: Duration,
+        closed: mpsc::Sender<bool>,
+        inner: Box<ResponseAction>,
+    },
 }
 
 /// Scriptable behavior for the next `GET /api/event` connection.
@@ -589,6 +596,19 @@ fn execute_action(stream: &mut TcpStream, action: ResponseAction) {
             let _ = entered.send(());
             let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(10));
             execute_action(stream, *inner);
+        }
+        ResponseAction::WaitForPeerClose { timeout, closed, inner } => {
+            execute_action(stream, *inner);
+            let _ = stream.set_read_timeout(Some(timeout));
+            let mut buf = [0u8; 16];
+            let peer_closed = match stream.read(&mut buf) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => false,
+                // ConnectionReset / ConnectionAborted also confirm the peer tore down the socket.
+                Err(_) => true,
+            };
+            let _ = closed.send(peer_closed);
         }
     }
 }

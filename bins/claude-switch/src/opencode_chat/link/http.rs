@@ -9,7 +9,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use ureq::Agent;
@@ -26,13 +26,45 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_TAG_CHARS: usize = 128;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const BUFFER_SIZE: usize = 16 * 1024;
+/// Upper bound on a single blocking socket read so cancellation wakes promptly even on Windows,
+/// where `shutdown(SD_BOTH)` does not interrupt a synchronous `recv` if the peer stays silent.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Shared cancellation handle that aborts pending connects and unblocks active socket reads/writes
 /// immediately across Windows, Linux and macOS via `TcpStream::shutdown(Shutdown::Both)`.
 #[derive(Clone, Default, Debug)]
 pub struct CancelHandle {
     cancelled: Arc<AtomicBool>,
-    streams: Arc<Mutex<Vec<TcpStream>>>,
+    state: Arc<Mutex<CancelState>>,
+}
+
+#[derive(Default, Debug)]
+struct CancelState {
+    next_id: u64,
+    streams: Vec<(u64, TcpStream)>,
+}
+
+/// Removes one registered socket clone from [`CancelHandle`] when its transport is dropped
+/// (on success, error or panic), so socket handles are neither leaked nor kept open past use.
+#[derive(Debug)]
+pub(crate) struct CancelGuard {
+    state: Arc<Mutex<CancelState>>,
+    id: u64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let removed = {
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let item = guard.streams.iter().position(|(id, _)| *id == self.id).map(|i| guard.streams.swap_remove(i));
+            if guard.streams.is_empty() && guard.streams.capacity() > 16 {
+                guard.streams.shrink_to(16);
+            }
+            item
+        };
+        // Drop the cloned `TcpStream` outside the mutex.
+        drop(removed);
+    }
 }
 
 impl CancelHandle {
@@ -44,32 +76,54 @@ impl CancelHandle {
         self.cancelled.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_streams(&self) -> usize {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).streams.len()
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         let streams = {
-            let mut guard = self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut guard.streams)
         };
-        for stream in streams {
+        for (_, stream) in streams {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
 
-    fn register(&self, stream: &TcpStream) -> bool {
+    pub(crate) fn register(&self, stream: &TcpStream) -> io::Result<CancelGuard> {
+        self.register_with(stream, TcpStream::try_clone)
+    }
+
+    pub(crate) fn register_with(
+        &self,
+        stream: &TcpStream,
+        clone_stream: impl FnOnce(&TcpStream) -> io::Result<TcpStream>,
+    ) -> io::Result<CancelGuard> {
         if self.is_cancelled() {
             let _ = stream.shutdown(Shutdown::Both);
-            return false;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "request cancelled"));
         }
-        if let Ok(cloned) = stream.try_clone() {
-            let mut guard = self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.is_cancelled() {
-                drop(guard);
-                let _ = cloned.shutdown(Shutdown::Both);
-                return false;
+        let cloned = match clone_stream(stream) {
+            Ok(cloned) => cloned,
+            Err(err) => {
+                // Never allow an uncancellable socket onto the wire.
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(err);
             }
-            guard.push(cloned);
+        };
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_cancelled() {
+            drop(guard);
+            let _ = cloned.shutdown(Shutdown::Both);
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "request cancelled"));
         }
-        true
+        guard.next_id = guard.next_id.wrapping_add(1);
+        let id = guard.next_id;
+        guard.streams.push((id, cloned));
+        Ok(CancelGuard { state: Arc::clone(&self.state), id })
     }
 }
 
@@ -148,10 +202,9 @@ impl Connector<()> for LoopbackConnector {
             match TcpStream::connect_timeout(&addr, timeout) {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
-                    if !self.cancel.register(&stream) {
-                        return Err(cancelled_err());
-                    }
+                    let cancel_guard = self.cancel.register(&stream).map_err(ureq::Error::Io)?;
                     return Ok(Some(LoopbackTransport {
+                        _cancel_guard: cancel_guard,
                         stream,
                         buffers: LazyBuffers::new(BUFFER_SIZE, BUFFER_SIZE),
                         read_timeout: self.read_timeout,
@@ -172,6 +225,7 @@ impl Connector<()> for LoopbackConnector {
 
 #[derive(Debug)]
 pub(crate) struct LoopbackTransport {
+    _cancel_guard: CancelGuard,
     stream: TcpStream,
     buffers: LazyBuffers,
     read_timeout: Option<Duration>,
@@ -209,14 +263,46 @@ impl Transport for LoopbackTransport {
         // streaming (`timeout_global(None)`), `timeout` is `NotHappening` so we fall back to
         // `self.read_timeout` (the silence limit).
         let effective = next_timeout_duration(timeout).or(self.read_timeout);
-        let _ = self.stream.set_read_timeout(effective);
-        let buf = self.buffers.input_append_buf();
-        let n = self.stream.read(buf).map_err(map_io_timeout(timeout))?;
-        if self.cancel.is_cancelled() {
-            return Err(cancelled_err());
+        let deadline = effective.map(|d| Instant::now() + d);
+
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let slice = match deadline {
+                Some(dl) => {
+                    let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    };
+                    if rem.is_zero() {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    }
+                    rem.min(CANCEL_POLL)
+                }
+                None => CANCEL_POLL,
+            };
+            let _ = self.stream.set_read_timeout(Some(slice));
+            let buf = self.buffers.input_append_buf();
+            match self.stream.read(buf) {
+                Ok(n) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(cancelled_err());
+                    }
+                    self.buffers.input_appended(n);
+                    return Ok(n > 0);
+                }
+                Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    // Loop to check `cancel` and the true `deadline`.
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(cancelled_err());
+                    }
+                    return Err(ureq::Error::Io(err));
+                }
+            }
         }
-        self.buffers.input_appended(n);
-        Ok(n > 0)
     }
 
     fn is_open(&mut self) -> bool {
