@@ -4,7 +4,10 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.23 (tag `v0.1.23`, 2026-12-14; #49 and #57 merged after it). 0.1.22 (2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
+- **Last release:** 0.1.24 (tag `v0.1.24`, 2026-12-15). Its release review was the two `gpt-6.3-astra` high reviews
+  of 2026-12-14 (owner, 2026-12-15: they count instead of Fable this time); the fixes they led to (#77 to #81) were
+  **not reviewed again**, only tested (each finding proved by a failing test, CI on Windows and Linux). 0.1.23
+  (2026-12-14; #49 and #57 merged after it). 0.1.22 (2026-12-13). 0.1.20 brought Linux (AppImage) and macOS builds and Import
   sessions; 0.1.21 Claude Code 2.1.340's screens, goals that end on MET, your own Claude Code version; 0.1.22 Codex
   app-server logs on the Workers tab. `CHANGELOG.md` has the rest. CI runs on Windows, Ubuntu and macOS.
 - **Work from here:** the items under "Open", newest first. The owner picks the order; when none is named, take them
