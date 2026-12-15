@@ -16,7 +16,7 @@ permissions:
 jobs:
   windows:
     runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+      ${{ vars.KWEB_VM_WINDOWS_WINDOWS == 'true' &&
           github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
           ((github.ref_type == 'branch' &&
              (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) ||
@@ -73,7 +73,7 @@ jobs:
     # The Linux port (docs/LINUX-PORT.md): the whole workspace's tests, and the AppImage (P3)
     # built by tools/package-appimage.sh, which also runs the packed program's --help.
     runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+      ${{ vars.KWEB_VM_LINUX_LINUX == 'true' &&
           github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
           (github.event_name == 'pull_request' &&
              github.event.pull_request.head.repo.full_name == github.repository &&
