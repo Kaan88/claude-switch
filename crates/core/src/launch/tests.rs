@@ -142,7 +142,9 @@ fn the_first_account_removes_the_config_variable_and_a_further_one_sets_it() {
     let main = resume(&roots, &config, &s, "main", App::Cli, &[]).unwrap();
     assert_eq!(main.program, PathBuf::from("claude"));
     assert_eq!(main.args, ["--resume", ID]);
-    assert_eq!(main.cwd.as_deref(), Some(folder.as_path()));
+    // The real folder: macOS's temp folder is reached through a link.
+    assert_eq!(main.cwd, crate::config::resolve_trust_dir(&folder));
+    assert!(main.cwd.is_some());
     assert!(main.env.is_empty());
     assert_eq!(main.env_remove[0], "CLAUDE_CONFIG_DIR");
     assert_eq!(main.env_remove[1..], SESSION_VARS);
@@ -322,7 +324,8 @@ fn a_gone_folder_resumes_in_the_home_folder_and_a_missing_login_is_refused() {
     let t = TempDir::new("lau-home");
     let (roots, mut config) = setup(&t);
     let s = session(&t.0.join("gone"));
-    assert_eq!(resume(&roots, &config, &s, "main", App::Cli, &[]).unwrap().cwd, Some(roots.home.clone()));
+    let home = crate::config::resolve_trust_dir(&roots.home).unwrap();
+    assert_eq!(resume(&roots, &config, &s, "main", App::Cli, &[]).unwrap().cwd, Some(home));
     assert!(matches!(resume(&roots, &config, &s, "nobody", App::Cli, &[]), Err(Refusal::NoSuchAccount(_))));
     config.accounts.push(crate::util::testing::further(&roots, "new", "New"));
     assert_eq!(
