@@ -641,6 +641,9 @@ mod sent_tests;
 mod find_tests;
 
 #[cfg(test)]
+mod opencode_trial_tests;
+
+#[cfg(test)]
 mod thumb_tests {
     use super::super::rows::THUMB_H;
     use super::*;
