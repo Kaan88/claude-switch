@@ -14,5 +14,7 @@
 pub mod fake_server;
 pub mod hub;
 pub mod link;
+#[cfg(test)]
+mod live_tests;
 pub mod session;
 pub mod types;

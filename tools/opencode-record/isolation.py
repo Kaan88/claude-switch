@@ -253,7 +253,7 @@ class IsolatedServer:
     stdout_lines: list[str] = field(default_factory=list)
     stderr_lines: list[str] = field(default_factory=list)
 
-    def start(self, timeout_s: float = 30.0) -> IsolationProof:
+    def start(self, timeout_s: float = 30.0, wait_for_models: bool = True) -> IsolationProof:
         if not self.binary.is_file():
             raise FileNotFoundError(f"OpenCode binary not found: {self.binary}")
 
@@ -316,13 +316,13 @@ class IsolatedServer:
 
         # Strict pre-flight isolation verification before any scenario runs.
         try:
-            self.proof = self._verify_isolation()
+            self.proof = self._verify_isolation(wait_for_models=wait_for_models)
         except Exception:
             self.stop()
             raise
         return self.proof
 
-    def _verify_isolation(self) -> IsolationProof:
+    def _verify_isolation(self, wait_for_models: bool = True) -> IsolationProof:
         assert self.proc is not None
         if not self.base_url.startswith("http://127.0.0.1:") or self.port <= 0:
             raise RuntimeError(f"Refusing non-loopback or zero port URL: {self.base_url}")
@@ -379,20 +379,21 @@ class IsolatedServer:
         service_json_absent = not (self.isolated.xdg_state / "opencode" / "service.json").exists()
 
         # Wait briefly for async location plugins to register our configured stub models.
-        q = urllib.parse.urlencode({"location[directory]": str(self.isolated.workspace)})
-        ready_deadline = time.monotonic() + 10.0
-        while time.monotonic() < ready_deadline:
-            req_m = urllib.request.Request(
-                f"{self.base_url}/api/model?{q}",
-                headers={"Authorization": f"Basic {token}"},
-                method="GET",
-            )
-            with opener.open(req_m, timeout=10) as resp_m:
-                if resp_m.status == 200:
-                    models_data = (json.loads(resp_m.read().decode("utf-8")) or {}).get("data") or []
-                    if any(m.get("providerID") == "stub" and m.get("id") == "stub-alpha" for m in models_data):
-                        break
-            time.sleep(0.1)
+        if wait_for_models:
+            q = urllib.parse.urlencode({"location[directory]": str(self.isolated.workspace)})
+            ready_deadline = time.monotonic() + 10.0
+            while time.monotonic() < ready_deadline:
+                req_m = urllib.request.Request(
+                    f"{self.base_url}/api/model?{q}",
+                    headers={"Authorization": f"Basic {token}"},
+                    method="GET",
+                )
+                with opener.open(req_m, timeout=10) as resp_m:
+                    if resp_m.status == 200:
+                        models_data = (json.loads(resp_m.read().decode("utf-8")) or {}).get("data") or []
+                        if any(m.get("providerID") == "stub" and m.get("id") == "stub-alpha" for m in models_data):
+                            break
+                time.sleep(0.1)
 
         return IsolationProof(
             temp_root=str(self.isolated.root),
