@@ -88,6 +88,7 @@ const SET_HANDOVER_MODEL: u32 = 96;
 const SET_USE_WORKERS: u32 = 180;
 const TEST_WORKERS: u32 = 181;
 const TEST_OPENCODE: u32 = 182;
+const SET_OPENCODE_CHAT: u32 = 183;
 const SET_AUTO_HANDOVER: u32 = 97;
 const SET_AUTO_PERCENT: u32 = 98;
 const SET_CONTINUE_IN: u32 = 120;
@@ -623,6 +624,8 @@ fn opencode(st: &AppState) -> Vec<Row> {
     let workers_check =
         check("claude-workers", h.workers_check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::Workers));
     [
+        Row::toggle(SET_OPENCODE_CHAT, "Use Switch's own chat for new OpenCode tabs", st.config.opencode_chat)
+            .help("Off: opens OpenCode in a terminal tab. Handovers stay in the terminal."),
         Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
         Row::action(TEST_WORKERS, workers_check, "Test again"),
         Row::action(TEST_OPENCODE, opencode_check, "Test again"),
@@ -809,6 +812,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
                 }
                 (SET_EMBEDDED, Value::Bool(b)) => st.config.embedded_terminal = b,
                 (SET_CLASSIC_VIEW, Value::Bool(b)) => st.config.classic_terminal_view = b,
+                (SET_OPENCODE_CHAT, Value::Bool(b)) => st.config.opencode_chat = b,
                 (claude_code::SET_KEEP_SHELLS, Value::Bool(b)) => st.config.keep_background_shells = b,
                 (SET_TRIM_IDLE, Value::Bool(b)) => st.config.idle_tabs.trim = b,
                 (SET_SLEEP_IDLE, Value::Choice(i)) => {
@@ -1209,6 +1213,7 @@ mod tests {
                 FORGET_HANDOVER_CONSENTS,
             ],
             &[
+                SET_OPENCODE_CHAT,
                 SET_USE_WORKERS,
                 TEST_WORKERS,
                 TEST_OPENCODE,
@@ -1547,5 +1552,63 @@ mod tests {
                 assert_eq!((screen.cols(), screen.rows()), (usize::from(st.grid.0), usize::from(st.grid.1)));
             }
         }
+    }
+
+    #[test]
+    fn opencode_chat_setting_row_toggles_and_renders_offscreen() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::anim::Animator;
+        use mdshared_ui::gfx::Gfx;
+
+        let mut st = AppState::new(Source::Demo, Some(true), WindowFile::default());
+        assert!(!st.config.opencode_chat, "off by default");
+        let Dialog::Settings(mut page) = settings_page(&mut st, Some(OPENCODE)) else {
+            panic!("Settings must be open")
+        };
+        assert_eq!(page.category(), OPENCODE);
+        let help = page
+            .form
+            .rows()
+            .iter()
+            .find_map(|r| match r {
+                Row::Toggle { id, label, value, help }
+                    if *id == SET_OPENCODE_CHAT && label == "Use Switch's own chat for new OpenCode tabs" =>
+                {
+                    assert!(!value);
+                    Some(help.clone())
+                }
+                _ => None,
+            })
+            .expect("OpenCode chat toggle row must exist");
+        assert!(!help.trim().is_empty() && !help.contains('\n'), "one plain line of explanation: {help}");
+
+        let window = Rect::new(0.0, 0.0, 900.0, 600.0);
+        let mut gfx = Gfx::new();
+        let mut anim = Animator::new();
+        let now = Instant::now();
+        for scale in [1.0_f32, 1.5] {
+            let mut bmp = Bitmap::new((window.w * scale) as u32, (window.h * scale) as u32);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                p.fill(window, st.pal().page);
+                anim.begin_frame(now);
+                page.draw(&mut p, &st, window, scale, &mut anim);
+                anim.end_frame();
+            }
+            assert!(bmp.pixels.iter().any(|&b| b != 0));
+            if scale == 1.0
+                && let Some(dir) = std::env::var_os("CLAUDE_SWITCH_OPENCODE_SETTINGS_SHOT")
+            {
+                let path = std::path::PathBuf::from(dir).join("settings-opencode.png");
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                bmp.write_png(&path).unwrap();
+            }
+        }
+        st.dialog = Some(Dialog::Settings(page));
+
+        settings_outcome(&mut st, Outcome::Changed { id: SET_OPENCODE_CHAT, value: Value::Bool(true) });
+        assert!(st.config.opencode_chat);
     }
 }

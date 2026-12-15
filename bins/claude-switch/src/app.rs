@@ -50,7 +50,7 @@ impl AppState {
         Rect::new(0.0, top, w, h - top)
     }
 
-    fn timers(&self, cx: &mut Cx<'_, Msg>) {
+    pub(crate) fn timers(&self, cx: &mut Cx<'_, Msg>) {
         for at in [
             self.next_poll,
             self.feed_poll,
@@ -58,6 +58,7 @@ impl AppState {
             self.tip.deadline(),
             self.toasts.deadline(),
             self.tabs.list.iter().filter_map(|t| t.pane.as_ref()?.chat.layout_notice.map(|(_, until)| until)).min(),
+            self.opencode_chat_deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
             self.marks_flush_at,
             self.memory_look,
@@ -330,6 +331,10 @@ impl AppState {
                 return;
             }
             // A key the toolkit has no name for may still have typed text for a program.
+            if self.opencode_chat_active() && self.nothing_over() && !self.picture_overlay() {
+                self.opencode_chat_key(cx, &k);
+                return;
+            }
             if !self.chat_key(cx, &k) && self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
                 self.term_key(now, &k);
             }
@@ -430,6 +435,12 @@ impl AppState {
             return;
         }
         if self.terminal_shown() {
+            if self.opencode_chat_active() {
+                if !self.picture_overlay() {
+                    self.opencode_chat_key(cx, &k);
+                }
+                return;
+            }
             if !self.picture_overlay() && !self.chat_key(cx, &k) {
                 self.term_key(now, &k);
             }
@@ -535,6 +546,9 @@ impl AppState {
         if self.field_menu_from_keyboard() {
             return true;
         }
+        if self.opencode_chat_active() && self.nothing_over() && !self.picture_overlay() {
+            return self.opencode_chat_context_menu_key(std::time::Instant::now());
+        }
         if self.focus != Focus::List || !self.nothing_over() || self.terminal_shown() || self.tabs.workers_shown() {
             return false;
         }
@@ -601,6 +615,12 @@ impl AppState {
             return;
         }
         if self.detail_scroll_press(hover, x, y) {
+            return;
+        }
+        if self.opencode_chat_active()
+            && (self.opencode_chat_overlay_open() || (hover.is_none() && self.opencode_chat_area.contains(x, y)))
+        {
+            self.opencode_chat_press(cx, x, y, Button::Left, clicks);
             return;
         }
         if self.chat_press(cx, hover, x, y, clicks) {
@@ -692,6 +712,9 @@ impl AppState {
             }
             return;
         }
+        if self.pressed.is_none() && self.opencode_chat_active() && self.opencode_chat_release(cx, x, y, Button::Left) {
+            return;
+        }
         if self.term_release(x, y, Button::Left, cx.mods()) {
             return;
         }
@@ -741,6 +764,7 @@ impl AppState {
         self.list_bar.cancel();
         self.tabs.drag = None;
         self.chat_end_drag(None);
+        self.opencode_chat_press_lost();
         if self.splitter.release() {
             self.save_window();
         }

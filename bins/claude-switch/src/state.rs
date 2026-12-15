@@ -69,6 +69,8 @@ pub enum Msg {
     /// A stream tab's process wrote something worth reading (`stream_tab`), coalesced to one
     /// pending wake until it is read.
     Stream,
+    /// A native OpenCode chat worker posted updates (`opencode_chat_tab`).
+    OpenCode,
     SessionView,
     ChatClipboard,
     AttachPictures(u64, Vec<std::path::PathBuf>, bool),
@@ -192,6 +194,8 @@ pub enum Target {
     /// A link in one of the user's own messages in Chat, for its tooltip (the address, hashed):
     /// never in the hit list, the conversation finds it (`sent_link_tip`).
     SentLink(u64),
+    /// A tooltip reported by an OpenCode chat pane (keyed by hashed text).
+    OpenCodeChatTip(u64),
 }
 
 /// Which popup menu is open.
@@ -369,6 +373,12 @@ pub struct AppState {
     pub confirm_scroll: f32,
     pub compact: crate::compact_dialog::Cache,
     pub opencode: crate::opencode_status::OpenCodeState,
+    /// Last laid-out content area of an active OpenCode chat tab.
+    pub opencode_chat_area: Rect,
+    /// True once the user confirmed the server-restart warning before `opencode --session`.
+    pub opencode_terminal_warned: bool,
+    /// Optional pane constructor for tests or custom embeddings (`opencode_chat_tab`).
+    pub(crate) opencode_pane_factory: Option<crate::opencode_chat_tab::PaneFactory>,
     pub menu: Option<(MenuKind, Menu<u32>)>,
     pub context_folder: Option<String>,
     pub palette: Option<Palette>,
@@ -567,6 +577,9 @@ impl AppState {
             confirm_scroll: 0.0,
             compact: Default::default(),
             opencode: Default::default(),
+            opencode_chat_area: Rect::default(),
+            opencode_terminal_warned: false,
+            opencode_pane_factory: None,
             menu: None,
             context_folder: None,
             palette: None,

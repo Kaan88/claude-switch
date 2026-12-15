@@ -37,12 +37,14 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     st.main_top = top;
 
     let area = Rect::new(0.0, top, w, (h - top).max(0.0));
-    let term_area = st.layout_session_view(area);
+    let term_area = if st.opencode_chat_active() { Rect::default() } else { st.layout_session_view(area) };
     if !st.tabs.is_empty() {
         st.layout_terminals(term_area, area, cx.scale());
     }
     if st.terminal_shown() {
-        if st.chat_active() {
+        if st.opencode_chat_active() {
+            st.draw_opencode_chat(cx, p, area, &pal);
+        } else if st.chat_active() {
             st.draw_chat(cx, p, area, &pal);
             if term_area.h > 0.0 {
                 st.draw_terminal(cx, p, term_area);
@@ -80,6 +82,7 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         windowlook::draw_tip(st, p, window);
     }
     st.draw_session_overlay(p, &pal, window);
+    st.draw_opencode_chat_overlay(p, &pal, window);
     windowlook::draw_overlays(st, cx, p, window);
     st.usage.repaint_at = if st.config.show_usage
         && (st.usage.popup.open || matches!(st.dialog, Some(crate::dialogs::Dialog::Accounts { .. })))

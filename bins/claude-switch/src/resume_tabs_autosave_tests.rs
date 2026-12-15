@@ -56,6 +56,7 @@ fn row(id: &str) -> Entry {
         active: false,
         chat: None,
         opencode: false,
+        opencode_chat: None,
         panes: None,
         draft: None,
         rename: None,

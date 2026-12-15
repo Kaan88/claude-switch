@@ -94,6 +94,11 @@ pub struct Tab {
     pub attention: crate::attention::TabAttention,
     /// An OpenCode tab: the folder it runs in. Not a Claude session: no account, transcript or pane.
     pub opencode: Option<PathBuf>,
+    /// Native OpenCode chat pane (`opencode_chat_tab`); `term` is empty while this is set.
+    pub opencode_chat: Option<Box<dyn crate::opencode_chat_tab::ChatPane>>,
+    /// Companion terminal tab opened via "Open in terminal" from an OpenCode chat tab for this
+    /// session id; excluded from folder-based restore while its chat tab exists.
+    pub opencode_companion: Option<String>,
     /// A Codex CLI tab (`codex_open`). Its folder is in [`Self::folder`]; not a Claude session.
     pub codex: bool,
     /// The folder the tab's program was started in, whatever it is (new panes start there).
@@ -121,6 +126,19 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub fn is_opencode_chat(&self) -> bool {
+        self.opencode_chat.is_some()
+    }
+
+    /// The OpenCode session id attached to this chat tab, if known and valid.
+    pub fn opencode_chat_session(&self) -> Option<String> {
+        self.opencode_chat.as_ref()?.attach().session.filter(|s| crate::opencode_chat_tab::valid_id(s))
+    }
+
+    pub fn opencode_chat_unsent_count(&self) -> usize {
+        self.opencode_chat.as_ref().map_or(0, |p| p.unsent_count())
+    }
+
     pub(crate) fn waiting_to_resume(&self) -> bool {
         self.memory.asleep().is_some() || self.stream.as_ref().is_some_and(|stream| stream.waiting.is_some())
     }
@@ -212,6 +230,12 @@ impl Tab {
 
     /// The running program's title or launch label; after exit, identify the original launch.
     pub fn title(&self) -> Cow<'_, str> {
+        if let Some(chat) = &self.opencode_chat {
+            if let Some(title) = chat.title().map(str::trim).filter(|t| !t.is_empty()) {
+                return title.into();
+            }
+            return self.label.as_str().into();
+        }
         if self.term.ended.is_some() {
             return format!("{}{}", self.label, ENDED_SUFFIX).into();
         }
@@ -372,6 +396,8 @@ impl Tabs {
             term,
             pane: None,
             opencode: None,
+            opencode_chat: None,
+            opencode_companion: None,
             codex: false,
             attention: Default::default(),
             folder: None,

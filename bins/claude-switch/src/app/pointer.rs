@@ -132,6 +132,9 @@ impl AppState {
         if self.divider_dragging() {
             return self.drag_divider(x, y);
         }
+        if self.opencode_chat_active() {
+            return self.opencode_chat_move(cx, x, y);
+        }
         let terminal_drag = self.tabs.shown().is_some_and(|tab| {
             let t = tab.focused_term();
             t.selecting || t.reported.is_some()
@@ -166,6 +169,16 @@ impl AppState {
                             .or_else(|| {
                                 let Target::Tab(id) = key else { return None };
                                 let tab = self.tabs.get(id)?;
+                                if let Some(chat) = &tab.opencode_chat {
+                                    let tip = if chat.running() {
+                                        "OpenCode is working · closing this tab leaves it running"
+                                    } else if chat.unsent_count() > 0 {
+                                        "Unsent message waiting · closing asks first"
+                                    } else {
+                                        "OpenCode chat · closing this tab leaves the session running"
+                                    };
+                                    return Some(tip.to_owned());
+                                }
                                 if let Some(waiting) = tab.handover_waiting() {
                                     return Some(waiting.to_owned());
                                 }
@@ -213,7 +226,8 @@ impl AppState {
                 let anchor = self.settings_peek_tip().filter(|_| layer == Layer::Dialog)?;
                 Some(Over { key: Target::SettingsPeek, text: crate::dialogs::PEEK_TIP.into(), anchor })
             })
-            .or_else(|| self.sent_link_over(layer));
+            .or_else(|| self.sent_link_over(layer))
+            .or_else(|| self.opencode_chat_tip_over(layer));
         changed |= self.tip.hover_at(cx.now(), over, self.mouse);
         cx.set_cursor(self.pointer_cursor(layer, hover, cx.size()));
         changed
@@ -231,6 +245,15 @@ impl AppState {
         Some(Over { key, text, anchor })
     }
 
+    fn opencode_chat_tip_over(&self, layer: Layer) -> Option<Over<Target>> {
+        if layer != Layer::Base {
+            return None;
+        }
+        let (text, anchor) = self.opencode_chat_tooltip(self.mouse.0, self.mouse.1)?;
+        let key = Target::OpenCodeChatTip(sent_link_key(&text));
+        Some(Over { key, text, anchor })
+    }
+
     fn pointer_cursor(&self, layer: Layer, hover: Option<Target>, (w, h): (f32, f32)) -> Cursor {
         let (x, y) = self.mouse;
         if !Rect::new(0.0, 0.0, w, h).contains(x, y) {
@@ -245,6 +268,12 @@ impl AppState {
         if (layer == Layer::Picture
             || layer == Layer::Base && !matches!(hover, Some(Target::Chat(_) | Target::Terminal)) && y >= self.main_top)
             && let Some(cursor) = self.session_pointer_cursor(x, y)
+        {
+            return cursor;
+        }
+        if layer == Layer::Base
+            && hover.is_none()
+            && let Some(cursor) = self.opencode_chat_cursor(x, y)
         {
             return cursor;
         }
