@@ -1668,3 +1668,293 @@ fn take_back_during_inflight_and_confirmed_uncertain() {
     assert!(h.status.outgoing.is_empty());
     assert_eq!(h.prompt_count(), 1);
 }
+
+#[test]
+fn repeated_not_sent_while_connected_ends_in_failed_after_limit() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    h.feed(Input::Command(Command::Send("Flaky local".into())));
+    // Initial attempt + MAX_CONNECTED_RETRIES (3) connected retries = 4 total Prompt calls.
+    for attempt in 1..=4 {
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt attempt");
+        assert_eq!(h.prompt_count(), attempt);
+        h.reply(ticket, Err(RequestError::NotSent));
+        if attempt < 4 {
+            assert_eq!(h.status.outgoing[0].state, SendState::Sending, "attempt {attempt} still Sending");
+            h.advance(Duration::from_secs(2));
+            h.feed(Input::Tick);
+        }
+    }
+    assert!(
+        matches!(&h.status.outgoing[0].state, SendState::Failed(msg) if !msg.is_empty()),
+        "must end in Failed after MAX_CONNECTED_RETRIES, got {:?}",
+        h.status.outgoing[0].state
+    );
+    // Further ticks must not retry forever.
+    for _ in 0..5 {
+        h.advance(Duration::from_secs(5));
+        h.feed(Input::Tick);
+    }
+    assert_eq!(h.prompt_count(), 4);
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+
+    // A new connection resets the connected-retry counter for a message still waiting to send.
+    let mut h2 = Harness::new(attach_session("ses_001"));
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_001");
+    h2.feed(Input::Command(Command::Send("Reset on reconnect".into())));
+    for _ in 0..3 {
+        let (t, _) = h2.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        h2.reply(t, Err(RequestError::NotSent));
+        h2.advance(Duration::from_secs(2));
+        h2.feed(Input::Tick);
+    }
+    // 3 retries used on gen 1; now disconnect + reconnect resets counter back to 0.
+    let (t4, _) = h2.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h2.feed(Input::Link(LinkState::Lost));
+    h2.reply(t4, Err(RequestError::NotSent));
+    h2.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_001");
+    let (t5, _) = h2.take_call(|r| matches!(r, Request::Prompt { .. })).expect("fresh attempt on gen 2");
+    h2.reply(t5, Err(RequestError::NotSent));
+    assert_eq!(h2.status.outgoing[0].state, SendState::Sending, "fresh retry budget on new connection");
+}
+
+#[test]
+fn create_session_repeated_not_sent_ends_in_failed_and_can_be_resent() {
+    let mut h = Harness::new(attach_fresh());
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("");
+
+    h.feed(Input::Command(Command::Send("Needs session".into())));
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+    let msg_id = h.status.outgoing[0].id.clone();
+
+    let create_count = |h: &Harness| h.all_calls.iter().filter(|r| matches!(r, Request::CreateSession { .. })).count();
+    for attempt in 1..=4 {
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("CreateSession attempt");
+        assert_eq!(create_count(&h), attempt);
+        h.reply(ticket, Err(RequestError::NotSent));
+        if attempt < 4 {
+            assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+            h.advance(Duration::from_secs(2));
+            h.feed(Input::Tick);
+        }
+    }
+    assert!(
+        matches!(&h.status.outgoing[0].state, SendState::Failed(msg) if !msg.is_empty()),
+        "waiting message must become Failed after CreateSession exhausts retries"
+    );
+    assert_eq!(h.prompt_count(), 0);
+
+    // Further ticks do not loop forever.
+    for _ in 0..5 {
+        h.advance(Duration::from_secs(5));
+        h.feed(Input::Tick);
+    }
+    assert_eq!(create_count(&h), 4);
+    assert_eq!(h.prompt_count(), 0);
+
+    // User can Resend the failed message, which tries CreateSession afresh and then sends Prompt.
+    h.feed(Input::Command(Command::Resend(msg_id.clone())));
+    assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+    let (ct, creq) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("fresh CreateSession");
+    let ses_id = match creq {
+        Request::CreateSession { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(ct, Ok(json!({"data": {"id": ses_id, "projectID": "proj_1"}})));
+    let (pt, preq) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("Prompt after CreateSession");
+    assert!(matches!(preq, Request::Prompt { id, .. } if id == msg_id));
+    h.reply(pt, Ok(json!({"data": {"id": msg_id}})));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.prompt_count(), 1);
+}
+
+#[test]
+fn resend_during_lost_check_waits_for_result_for_delivered_queued_and_absent() {
+    let setup_lost = || {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(Command::Send("Check me".into())));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        assert_eq!(h.prompt_count(), 1);
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id)).unwrap();
+        let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        // Click Resend BEFORE check answers: must NOT send a Prompt yet, nor duplicate check calls!
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        assert_eq!(h.prompt_count(), 1, "Resend during LostNeedCheck must wait for check");
+        assert!(h.take_call(|r| matches!(r, Request::Message { .. } | Request::Inbox { .. })).is_none());
+        (h, id, mt, it)
+    };
+
+    // Case 1: found delivered -> wish dropped, 0 further Prompts.
+    {
+        let (mut h, id, mt, it) = setup_lost();
+        h.reply(mt, Ok(json!({"data": {"id": id, "type": "user", "text": "Check me", "time": {"created": 1000}}})));
+        h.reply(it, Ok(json!({"data": []})));
+        assert_eq!(h.prompt_count(), 1, "0 further Prompts when found delivered");
+        assert!(h.status.outgoing.is_empty());
+        assert_eq!(h.items.len(), 1);
+    }
+
+    // Case 2: found in inbox -> wish dropped, shown as Queued, 0 further Prompts.
+    {
+        let (mut h, id, mt, it) = setup_lost();
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        h.reply(
+            it,
+            Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "Check me"}, "delivery": "steer"}]})),
+        );
+        assert_eq!(h.prompt_count(), 1, "0 further Prompts when found in inbox");
+        assert_eq!(h.status.outgoing.len(), 1);
+        assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    }
+
+    // Case 3: absent from both -> carries out remembered Resend (exactly 1 further Prompt with same id).
+    {
+        let (mut h, id, mt, it) = setup_lost();
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 1, "still waiting for inbox check");
+        h.reply(it, Ok(json!({"data": []})));
+        assert_eq!(h.prompt_count(), 2, "exactly 1 further Prompt once absent from both");
+        let (pt2, req2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("resent prompt");
+        assert!(matches!(req2, Request::Prompt { id: rid, text, .. } if rid == id && text == "Check me"));
+        h.reply(pt2, Ok(json!({"data": {"id": id}})));
+        assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    }
+}
+
+#[test]
+fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
+    let start_check = || {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(Command::Send("Flip flop".into())));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+        let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        (h, id, mt, it)
+    };
+
+    // Way 1: Resend then TakeBack -> TakeBack wins (absent -> PutBack, 0 further Prompts).
+    {
+        let (mut h, id, mt, it) = start_check();
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::TakeBack(id)));
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        h.reply(it, Ok(json!({"data": []})));
+        assert_eq!(h.prompt_count(), 1, "TakeBack overwrote Resend: 0 further Prompts");
+        assert!(h.status.outgoing.is_empty());
+        assert_eq!(h.put_backs, vec!["Flip flop"]);
+    }
+
+    // Way 2: TakeBack then Resend -> Resend wins (absent -> 1 further Prompt, no PutBack).
+    {
+        let (mut h, id, mt, it) = start_check();
+        h.feed(Input::Command(Command::TakeBack(id.clone())));
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        h.reply(it, Ok(json!({"data": []})));
+        assert_eq!(h.prompt_count(), 2, "Resend overwrote TakeBack: 1 further Prompt");
+        assert!(h.put_backs.is_empty());
+        assert!(h.take_call(|r| matches!(r, Request::Prompt { id: rid, .. } if rid == &id)).is_some());
+    }
+
+    // Way 2b: TakeBack then Resend when found in inbox -> Resend wins (shows Queued, no CancelInbox).
+    {
+        let (mut h, id, mt, it) = start_check();
+        h.feed(Input::Command(Command::TakeBack(id.clone())));
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        h.reply(
+            it,
+            Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "Flip flop"}, "delivery": "steer"}]})),
+        );
+        assert_eq!(h.prompt_count(), 1);
+        assert!(h.take_call(|r| matches!(r, Request::CancelInbox { .. })).is_none(), "Resend overwrote TakeBack");
+        assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    }
+}
+
+#[test]
+fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
+    // Subcase A: Message check fails with Lost BEFORE user clicks Resend.
+    {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(Command::Send("Check lost".into())));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        let (mt1, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+        let (it1, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        // Check's own Message answer is Lost, while Inbox returned empty.
+        h.reply(mt1, Err(RequestError::Lost));
+        h.reply(it1, Ok(json!({"data": []})));
+        assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+        assert_eq!(h.prompt_count(), 1);
+
+        // User clicks Resend: must ask for the missing Message check (not hang and not send yet!).
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        assert_eq!(h.prompt_count(), 1);
+        let (mt2, _) = h
+            .take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id))
+            .expect("re-asks Message check");
+        assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_none(), "Inbox already confirmed absent");
+        h.reply(mt2, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 2, "sends once Message check confirms 404");
+        assert!(h.take_call(|r| matches!(r, Request::Prompt { id: rid, .. } if rid == &id)).is_some());
+    }
+
+    // Subcase B: User clicks Resend WHILE check is in flight, then BOTH check answers are Lost.
+    {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(Command::Send("Both checks lost".into())));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        let (mt1, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+        let (it1, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        h.feed(Input::Command(Command::Resend(id.clone())));
+
+        h.reply(mt1, Err(RequestError::Lost));
+        h.reply(it1, Err(RequestError::Lost));
+        assert_eq!(h.prompt_count(), 1, "lost checks must never trigger Prompt");
+        assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+        assert!(h.status.notice.as_deref().unwrap_or("").contains("Could not check"));
+
+        // Clicking Resend again re-issues BOTH checks (neither is stuck InFlight).
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        let (mt2, _) =
+            h.take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id)).expect("fresh Message check");
+        let (it2, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("fresh Inbox check");
+        h.reply(mt2, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        h.reply(it2, Ok(json!({"data": []})));
+        assert_eq!(h.prompt_count(), 2);
+    }
+}

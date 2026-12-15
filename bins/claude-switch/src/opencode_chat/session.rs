@@ -19,7 +19,10 @@ use self::asks::{
     AskKind, AsksState, MAX_CATALOG_RETRIES, catalog_retry_delay, parse_agents, parse_model_ref, parse_models,
 };
 use self::reducer::Conversation;
-use self::send::{CreatingSession, MAX_PROMPT_BYTES, Outbox, OutboxActions, RETRY_DELAY, format_refusal, generate_id};
+use self::send::{
+    CreatingSession, MAX_CONNECTED_RETRIES, MAX_PROMPT_BYTES, Outbox, OutboxActions, RETRY_DELAY, format_refusal,
+    generate_id,
+};
 use crate::opencode_chat::types::{
     Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, RunState, Status,
     Update,
@@ -250,6 +253,8 @@ impl Chat {
         let Some(session) = self.session.clone() else {
             self.loaded = true;
             self.sync = None;
+            // Reset connected-retry counts on a new connection before retrying CreateSession.
+            let _ = self.outbox.on_connected(generation, false);
             // If the user already sent a message before connecting, create the session now.
             self.maybe_create_session(now, effects);
             return;
@@ -264,7 +269,8 @@ impl Chat {
             Request::Messages { session: session.clone(), cursor: None },
             PendingCall::SyncMessages { generation },
         );
-        self.call(effects, Request::Inbox { session: session.clone() }, PendingCall::SyncInbox { generation });
+        let sync_inbox_ticket =
+            self.call(effects, Request::Inbox { session: session.clone() }, PendingCall::SyncInbox { generation });
         self.call(effects, Request::Active, PendingCall::SyncActive { generation });
         self.call(
             effects,
@@ -280,12 +286,14 @@ impl Chat {
 
         // Reconcile uncertain / `Attach.unsent` / previously-in-flight prompts against the server.
         let check_ids = self.outbox.on_connected(generation, true);
+        self.outbox.mark_inbox_check_in_flight(sync_inbox_ticket);
         for id in check_ids {
-            self.call(
+            let msg_ticket = self.call(
                 effects,
                 Request::Message { session: session.clone(), id: id.clone() },
-                PendingCall::FetchMessage { generation, id, for_outbox_check: true },
+                PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true },
             );
+            self.outbox.mark_message_check_in_flight(&id, msg_ticket);
         }
 
         // Dispatch any `NotSent` prompts queued while disconnected, and any queued agent/model changes.
@@ -299,6 +307,7 @@ impl Chat {
             self.sync = None;
             self.conversation.loading_earlier = false;
             self.gap_poll_at = None;
+            self.outbox.on_disconnected();
         }
         self.link = link;
     }
@@ -766,8 +775,12 @@ impl Chat {
                     && sync.generation == generation
                 {
                     sync.pending_inbox = false;
-                    if let Ok(body) = result {
-                        sync.inbox_body = Some(body);
+                    match result {
+                        Ok(body) => sync.inbox_body = Some(body),
+                        Err(_) => {
+                            let actions = self.outbox.on_inbox_check_failed(ticket);
+                            self.apply_outbox_actions(actions, effects);
+                        }
                     }
                     self.maybe_finish_sync(now, effects);
                 }
@@ -831,12 +844,19 @@ impl Chat {
                 }
             }
             PendingCall::RefreshInbox { generation } => {
-                if generation == self.generation
-                    && let Ok(body) = result
-                {
-                    let ids = self.conversation.message_ids();
-                    let actions = self.outbox.apply_inbox_snapshot(&body, &ids);
-                    self.apply_outbox_actions(actions, effects);
+                if generation == self.generation {
+                    match result {
+                        Ok(body) => {
+                            let ids = self.conversation.message_ids();
+                            let actions = self.outbox.apply_inbox_snapshot(&body, &ids);
+                            self.apply_outbox_actions(actions, effects);
+                            self.dispatch_pending_sends(now, effects);
+                        }
+                        Err(_) => {
+                            let actions = self.outbox.on_inbox_check_failed(ticket);
+                            self.apply_outbox_actions(actions, effects);
+                        }
+                    }
                 }
             }
             PendingCall::RefreshActive { generation } => {
@@ -874,6 +894,7 @@ impl Chat {
                             set.insert(mid);
                             let actions = self.outbox.mark_delivered_ids(&set);
                             self.apply_outbox_actions(actions, effects);
+                            self.dispatch_pending_sends(now, effects);
                         }
                         if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
                             self.ensure_gap_poll_scheduled(now);
@@ -883,6 +904,11 @@ impl Chat {
                     }
                     Err(RequestError::Refused { status: 404, .. }) if for_outbox_check => {
                         let actions = self.outbox.on_message_absent(&id);
+                        self.apply_outbox_actions(actions, effects);
+                        self.dispatch_pending_sends(now, effects);
+                    }
+                    Err(_) if for_outbox_check => {
+                        let actions = self.outbox.on_message_check_failed(&id, ticket);
                         self.apply_outbox_actions(actions, effects);
                     }
                     Err(_) => {}
@@ -1084,9 +1110,24 @@ impl Chat {
                     return;
                 }
                 // `POST /api/session` with a client-made `ses_` ID is idempotent (contract §2).
+                // Bound connected retries the same way as `Prompt` so it cannot loop forever.
                 if let Some(creating) = &mut self.outbox.creating_session {
-                    creating.ticket = None;
-                    creating.retry_at = if self.connected { Some(now + RETRY_DELAY) } else { None };
+                    if self.connected {
+                        let next_retries = creating.retries.saturating_add(1);
+                        if next_retries > MAX_CONNECTED_RETRIES {
+                            let reason = "Could not create a session on the OpenCode server.".to_owned();
+                            self.notice = Some(reason.clone());
+                            self.outbox.session_create_failed(reason);
+                        } else {
+                            creating.ticket = None;
+                            creating.retries = next_retries;
+                            creating.retry_at = Some(now + RETRY_DELAY);
+                        }
+                    } else {
+                        creating.ticket = None;
+                        creating.retries = 0;
+                        creating.retry_at = None;
+                    }
                 }
             }
             Err(RequestError::Refused { status, tag, message }) => {
@@ -1308,12 +1349,12 @@ impl Chat {
                     return;
                 }
                 let has_session = self.session.is_some();
-                if self.outbox.resend(&id, has_session) {
-                    if has_session {
-                        self.dispatch_pending_sends(now, effects);
-                    } else {
-                        self.maybe_create_session(now, effects);
-                    }
+                let actions = self.outbox.resend(&id, self.connected, has_session);
+                self.apply_outbox_actions(actions, effects);
+                if has_session {
+                    self.dispatch_pending_sends(now, effects);
+                } else {
+                    self.maybe_create_session(now, effects);
                 }
             }
             Command::TakeBack(id) => {
@@ -1491,7 +1532,12 @@ impl Chat {
         {
             return;
         }
-        let ses_id = self.outbox.creating_session.as_ref().map(|c| c.id.clone()).unwrap_or_else(|| generate_id("ses_"));
+        let (ses_id, retries) = self
+            .outbox
+            .creating_session
+            .as_ref()
+            .map(|c| (c.id.clone(), c.retries))
+            .unwrap_or_else(|| (generate_id("ses_"), 0));
         let req = Request::CreateSession {
             id: ses_id.clone(),
             folder: self.folder.clone(),
@@ -1499,7 +1545,8 @@ impl Chat {
             model: self.desired_model.clone(),
         };
         let ticket = self.call(effects, req, PendingCall::CreateSession { id: ses_id.clone() });
-        self.outbox.creating_session = Some(CreatingSession { id: ses_id, ticket: Some(ticket), retry_at: None });
+        self.outbox.creating_session =
+            Some(CreatingSession { id: ses_id, ticket: Some(ticket), retry_at: None, retries });
     }
 
     fn dispatch_pending_sends(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -1561,14 +1608,16 @@ impl Chat {
                 self.outbox.mark_cancel_ticket(&id, ticket);
             }
             for id in actions.check_messages {
-                self.call(
+                let ticket = self.call(
                     effects,
                     Request::Message { session: session.clone(), id: id.clone() },
-                    PendingCall::FetchMessage { generation, id, for_outbox_check: true },
+                    PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true },
                 );
+                self.outbox.mark_message_check_in_flight(&id, ticket);
             }
             if actions.check_inbox {
-                self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
+                let ticket = self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
+                self.outbox.mark_inbox_check_in_flight(ticket);
             }
         }
     }

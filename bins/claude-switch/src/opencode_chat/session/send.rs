@@ -10,7 +10,26 @@ use crate::opencode_chat::types::{Outgoing, RequestError, SendState, Unsent};
 
 pub(super) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
-const MAX_CONNECTED_RETRIES: u8 = 3;
+pub(super) const MAX_CONNECTED_RETRIES: u8 = 3;
+
+/// Status of one half (`GET /message/{id}` or `GET /inbox`) of a `LostNeedCheck` verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckStatus {
+    /// Not started yet, or the previous check request itself failed (`Lost`/`NotSent`/etc.).
+    Needed,
+    /// A check request with this ticket is currently in flight.
+    InFlight(u64),
+    /// Server confirmed the ID is absent from this collection.
+    Absent,
+}
+
+/// User action remembered while a message's server state is still being verified.
+/// Storing a single optional wish guarantees the last click (`TakeBack` vs `Resend`) wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingWish {
+    Cancel,
+    Resend,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum OutPhase {
@@ -19,19 +38,20 @@ pub(super) enum OutPhase {
     /// Eligible to be sent (or re-sent after `NotSent`) once connected and no earlier prompt is
     /// currently `InFlight`.
     WaitingToSend { retry_at: Option<Instant>, retries: u8 },
-    /// `Request::Prompt` is currently in flight.
-    InFlight { ticket: u64, generation: u64 },
+    /// `Request::Prompt` is currently in flight; preserves `retries` so repeated `NotSent` replies
+    /// while connected stay bounded by [`MAX_CONNECTED_RETRIES`].
+    InFlight { ticket: u64, generation: u64, retries: u8 },
     /// Server accepted the prompt (200, `session.inbox.enqueued`, or `GET /inbox`).
     Queued { external: bool },
     /// `TakeBack` issued `CancelInbox`; waiting for 204 or `session.inbox.cancelled`.
     Cancelling { ticket: Option<u64> },
     /// Answer was `Lost` (or loaded from `Attach.unsent`): must check server `Message` + `Inbox`
-    /// before declaring absent. Never automatically sent again.
-    LostNeedCheck { message_checked: bool, inbox_checked: bool },
+    /// before declaring absent or carrying out a remembered `Resend`/`TakeBack`.
+    LostNeedCheck { message: CheckStatus, inbox: CheckStatus },
     /// Confirmed in neither `Message` nor `Inbox` (or no session exists yet for `Attach.unsent`).
     /// Only an explicit `Command::Resend` sends it again.
     UncertainConfirmed,
-    /// Server explicitly refused the prompt (`Refused`).
+    /// Server explicitly refused the prompt (`Refused`), or connected retries were exhausted.
     Failed(String),
 }
 
@@ -40,8 +60,8 @@ pub(super) struct OutboxEntry {
     pub id: String,
     pub text: String,
     pub phase: OutPhase,
-    /// User asked to `TakeBack` while the entry's fate on the server was not yet certain.
-    pub want_cancel: bool,
+    /// Pending user wish while an HTTP call or verification check is still open.
+    pub wish: Option<PendingWish>,
 }
 
 impl OutboxEntry {
@@ -58,6 +78,10 @@ impl OutboxEntry {
 
     pub(super) fn to_outgoing(&self) -> Outgoing {
         Outgoing { id: self.id.clone(), text: self.text.clone(), state: self.send_state() }
+    }
+
+    fn wants_cancel(&self) -> bool {
+        self.wish == Some(PendingWish::Cancel)
     }
 }
 
@@ -90,6 +114,7 @@ pub(super) struct CreatingSession {
     pub id: String,
     pub ticket: Option<u64>,
     pub retry_at: Option<Instant>,
+    pub retries: u8,
 }
 
 impl Outbox {
@@ -101,11 +126,11 @@ impl Outbox {
                 id: u.id,
                 text: u.text,
                 phase: if has_session {
-                    OutPhase::LostNeedCheck { message_checked: false, inbox_checked: false }
+                    OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed }
                 } else {
                     OutPhase::UncertainConfirmed
                 },
-                want_cancel: false,
+                wish: None,
             })
             .collect();
         Self { entries, creating_session: None, synthetic_inbox: HashMap::new() }
@@ -129,7 +154,7 @@ impl Outbox {
         } else {
             OutPhase::WaitingForSession
         };
-        self.entries.push(OutboxEntry { id, text, phase, want_cancel: false });
+        self.entries.push(OutboxEntry { id, text, phase, wish: None });
     }
 
     /// Transitions all `WaitingForSession` entries to `WaitingToSend` once the session exists.
@@ -146,6 +171,7 @@ impl Outbox {
         self.creating_session = None;
         for entry in &mut self.entries {
             if matches!(entry.phase, OutPhase::WaitingForSession) {
+                entry.wish = None;
                 entry.phase = OutPhase::Failed(reason.clone());
             }
         }
@@ -167,16 +193,54 @@ impl Outbox {
 
     pub(super) fn mark_in_flight(&mut self, id: &str, ticket: u64, generation: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-            entry.phase = OutPhase::InFlight { ticket, generation };
+            let retries = match entry.phase {
+                OutPhase::WaitingToSend { retries, .. } => retries,
+                _ => 0,
+            };
+            entry.phase = OutPhase::InFlight { ticket, generation, retries };
+        }
+    }
+
+    pub(super) fn mark_message_check_in_flight(&mut self, id: &str, ticket: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id)
+            && let OutPhase::LostNeedCheck { message, .. } = &mut entry.phase
+            && *message == CheckStatus::Needed
+        {
+            *message = CheckStatus::InFlight(ticket);
+        }
+    }
+
+    pub(super) fn mark_inbox_check_in_flight(&mut self, ticket: u64) {
+        for entry in &mut self.entries {
+            if let OutPhase::LostNeedCheck { inbox, .. } = &mut entry.phase
+                && *inbox == CheckStatus::Needed
+            {
+                *inbox = CheckStatus::InFlight(ticket);
+            }
+        }
+    }
+
+    /// Clears in-flight check statuses on disconnect so they do not stay stuck after link loss.
+    pub(super) fn on_disconnected(&mut self) {
+        for entry in &mut self.entries {
+            if let OutPhase::LostNeedCheck { message, inbox } = &mut entry.phase {
+                if matches!(message, CheckStatus::InFlight(_)) {
+                    *message = CheckStatus::Needed;
+                }
+                if matches!(inbox, CheckStatus::InFlight(_)) {
+                    *inbox = CheckStatus::Needed;
+                }
+            }
         }
     }
 
     /// Called on `Connected` for a new generation:
     /// - Any `InFlight` prompt from an earlier generation becomes `LostNeedCheck` (never auto-resent).
-    /// - Any `WaitingToSend` clears its backoff timer so it dispatches immediately.
+    /// - Any `WaitingToSend` clears its backoff timer and connected-retry count.
     /// - Any `Cancelling` clears its old ticket so it re-checks or cancels once inbox settles.
     /// - Any `UncertainConfirmed` or `LostNeedCheck` is reset to `LostNeedCheck` to verify against
     ///   the server's fresh snapshots.
+    /// - Any pending `CreateSession` resets its connected-retry count and timer.
     ///
     /// Returns message IDs that should be checked with `Request::Message { id }`.
     pub(super) fn on_connected(&mut self, new_generation: u64, has_session: bool) -> Vec<String> {
@@ -188,20 +252,20 @@ impl Outbox {
                     *retries = 0;
                 }
                 OutPhase::InFlight { generation, .. } if *generation < new_generation => {
-                    entry.phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: false };
+                    entry.phase = OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                     if has_session {
                         to_check.push(entry.id.clone());
                     }
                 }
-                OutPhase::LostNeedCheck { message_checked, inbox_checked } => {
-                    *message_checked = false;
-                    *inbox_checked = false;
+                OutPhase::LostNeedCheck { message, inbox } => {
+                    *message = CheckStatus::Needed;
+                    *inbox = CheckStatus::Needed;
                     if has_session {
                         to_check.push(entry.id.clone());
                     }
                 }
                 OutPhase::UncertainConfirmed if has_session => {
-                    entry.phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: false };
+                    entry.phase = OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                     to_check.push(entry.id.clone());
                 }
                 OutPhase::Cancelling { ticket } => {
@@ -211,7 +275,9 @@ impl Outbox {
             }
         }
         if let Some(creating) = &mut self.creating_session {
+            creating.ticket = None;
             creating.retry_at = None;
+            creating.retries = 0;
         }
         to_check
     }
@@ -231,57 +297,74 @@ impl Outbox {
             return actions;
         };
         // Ignore stale replies if the entry already moved past this ticket (e.g. via SSE).
-        let is_this_ticket = matches!(self.entries[pos].phase, OutPhase::InFlight { ticket: t, .. } if t == ticket);
+        let in_flight_retries = match self.entries[pos].phase {
+            OutPhase::InFlight { ticket: t, retries, .. } if t == ticket => Some(retries),
+            _ => None,
+        };
         match result {
             Ok(_) => {
                 if already_in_conversation {
                     let removed = self.entries.remove(pos);
-                    if removed.want_cancel {
+                    if removed.wants_cancel() {
                         actions.notice = Some("That message was already delivered to OpenCode.".to_owned());
                     }
                     return actions;
                 }
-                if self.entries[pos].want_cancel {
+                if self.entries[pos].wants_cancel() {
                     self.entries[pos].phase = OutPhase::Cancelling { ticket: None };
                     actions.cancel_on_server.push(id.to_owned());
                 } else {
+                    self.entries[pos].wish = None;
                     self.entries[pos].phase = OutPhase::Queued { external: false };
                 }
             }
             Err(RequestError::NotSent) => {
-                if !is_this_ticket {
+                let Some(prev_retries) = in_flight_retries else {
                     return actions;
-                }
-                if self.entries[pos].want_cancel {
+                };
+                if self.entries[pos].wants_cancel() {
                     let removed = self.entries.remove(pos);
                     actions.put_back.push(removed.text);
                     return actions;
                 }
-                // `NotSent`: never left this computer, so it may be sent again once connected.
-                let retries = 1;
-                let retry_at = if connected { Some(now + RETRY_DELAY) } else { None };
-                self.entries[pos].phase = OutPhase::WaitingToSend { retry_at, retries };
+                // `NotSent`: never left this computer, so retry up to `MAX_CONNECTED_RETRIES` while
+                // connected, or wait for the next connection when disconnected.
+                if connected {
+                    let next_retries = prev_retries.saturating_add(1);
+                    if next_retries > MAX_CONNECTED_RETRIES {
+                        self.entries[pos].wish = None;
+                        self.entries[pos].phase =
+                            OutPhase::Failed("Could not send the message to OpenCode.".to_owned());
+                    } else {
+                        self.entries[pos].phase =
+                            OutPhase::WaitingToSend { retry_at: Some(now + RETRY_DELAY), retries: next_retries };
+                    }
+                } else {
+                    self.entries[pos].phase = OutPhase::WaitingToSend { retry_at: None, retries: 0 };
+                }
             }
             Err(RequestError::Lost | RequestError::Unreadable(_)) => {
-                if !is_this_ticket {
+                if in_flight_retries.is_none() {
                     return actions;
                 }
                 // `Lost` (or unreadable response): NEVER auto-resend. Check Message + Inbox.
-                self.entries[pos].phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: false };
+                self.entries[pos].phase =
+                    OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                 if connected {
                     actions.check_messages.push(id.to_owned());
                     actions.check_inbox = true;
                 }
             }
             Err(RequestError::Refused { status, tag, message }) => {
-                if !is_this_ticket {
+                if in_flight_retries.is_none() {
                     return actions;
                 }
-                if self.entries[pos].want_cancel {
+                if self.entries[pos].wants_cancel() {
                     let removed = self.entries.remove(pos);
                     actions.put_back.push(removed.text);
                     return actions;
                 }
+                self.entries[pos].wish = None;
                 self.entries[pos].phase = OutPhase::Failed(format_refusal(*status, tag, message));
             }
         }
@@ -309,12 +392,14 @@ impl Outbox {
             if !text.is_empty() && entry.text.is_empty() {
                 entry.text = text;
             }
-            if entry.want_cancel {
+            if entry.wants_cancel() {
                 if !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
                     entry.phase = OutPhase::Cancelling { ticket: None };
                     actions.cancel_on_server.push(inbox_id.to_owned());
                 }
             } else if !matches!(entry.phase, OutPhase::Cancelling { .. }) {
+                // Found in inbox: drop any pending Resend wish and show as Queued.
+                entry.wish = None;
                 entry.phase = OutPhase::Queued { external: false };
             }
         } else {
@@ -323,7 +408,7 @@ impl Outbox {
                 id: inbox_id.to_owned(),
                 text,
                 phase: OutPhase::Queued { external: true },
-                want_cancel: false,
+                wish: None,
             });
         }
         actions
@@ -337,7 +422,7 @@ impl Outbox {
         }
         if let Some(pos) = self.entries.iter().position(|e| e.id == inbox_id) {
             let entry = self.entries.remove(pos);
-            if entry.want_cancel || matches!(entry.phase, OutPhase::Cancelling { .. }) {
+            if entry.wants_cancel() || matches!(entry.phase, OutPhase::Cancelling { .. }) {
                 actions.notice = Some("That message was already delivered to OpenCode.".to_owned());
             }
             return (Some(entry.text), None, actions);
@@ -353,7 +438,7 @@ impl Outbox {
             return actions;
         };
         let entry = self.entries.remove(pos);
-        if entry.want_cancel || matches!(entry.phase, OutPhase::Cancelling { .. }) {
+        if entry.wants_cancel() || matches!(entry.phase, OutPhase::Cancelling { .. }) {
             actions.put_back.push(entry.text);
         } else {
             actions.notice = Some("A queued message was cancelled in another client.".to_owned());
@@ -369,7 +454,7 @@ impl Outbox {
         while i < self.entries.len() {
             if delivered_ids.contains(&self.entries[i].id) {
                 let entry = self.entries.remove(i);
-                if entry.want_cancel || matches!(entry.phase, OutPhase::Cancelling { .. }) {
+                if entry.wants_cancel() || matches!(entry.phase, OutPhase::Cancelling { .. }) {
                     actions.notice = Some("That message was already delivered to OpenCode.".to_owned());
                 }
             } else {
@@ -402,12 +487,14 @@ impl Outbox {
                 if !text.is_empty() && entry.text.is_empty() {
                     entry.text = text;
                 }
-                if entry.want_cancel {
+                if entry.wants_cancel() {
                     if !matches!(entry.phase, OutPhase::Cancelling { ticket: Some(_) }) {
                         entry.phase = OutPhase::Cancelling { ticket: None };
                         actions.cancel_on_server.push(id.to_owned());
                     }
                 } else if !matches!(entry.phase, OutPhase::Cancelling { .. }) {
+                    // Found in inbox: drop any pending Resend wish and show as Queued.
+                    entry.wish = None;
                     entry.phase = OutPhase::Queued { external: false };
                 }
             } else {
@@ -415,7 +502,7 @@ impl Outbox {
                     id: id.to_owned(),
                     text,
                     phase: OutPhase::Queued { external: true },
-                    want_cancel: false,
+                    wish: None,
                 });
             }
         }
@@ -435,26 +522,31 @@ impl Outbox {
                 OutPhase::Queued { external: false } => {
                     // Was queued on the server, now absent from inbox and not in the loaded page:
                     // verify via `GET /message/{id}` whether it was delivered or cancelled elsewhere.
-                    self.entries[i].phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: true };
+                    self.entries[i].phase =
+                        OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Absent };
                     actions.check_messages.push(id);
                     i += 1;
                 }
                 OutPhase::Cancelling { ticket: None } => {
                     // Was being cancelled across reconnect and is no longer in inbox: verify
                     // whether it was delivered before putting text back.
-                    self.entries[i].phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: true };
+                    self.entries[i].phase =
+                        OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Absent };
                     actions.check_messages.push(id);
                     i += 1;
                 }
-                OutPhase::LostNeedCheck { message_checked, inbox_checked } => {
-                    *inbox_checked = true;
-                    if *message_checked {
-                        if self.entries[i].want_cancel {
-                            let removed = self.entries.remove(i);
-                            actions.put_back.push(removed.text);
+                OutPhase::LostNeedCheck { message, inbox } => {
+                    *inbox = CheckStatus::Absent;
+                    let msg_status = *message;
+                    if msg_status == CheckStatus::Absent {
+                        if self.resolve_absent_entry(i, &mut actions) {
                             continue;
                         }
-                        self.entries[i].phase = OutPhase::UncertainConfirmed;
+                    } else if msg_status == CheckStatus::Needed && self.entries[i].wish.is_some() {
+                        // Inbox answered absent while the message check had already failed: clear
+                        // the wish with a notice so it cannot hang silently.
+                        self.entries[i].wish = None;
+                        actions.notice = Some("Could not check message status with OpenCode. Try again.".to_owned());
                     }
                     i += 1;
                 }
@@ -472,18 +564,75 @@ impl Outbox {
         let Some(pos) = self.entries.iter().position(|e| e.id == msg_id) else {
             return actions;
         };
-        if let OutPhase::LostNeedCheck { message_checked, inbox_checked } = &mut self.entries[pos].phase {
-            *message_checked = true;
-            if *inbox_checked {
-                if self.entries[pos].want_cancel {
-                    let removed = self.entries.remove(pos);
-                    actions.put_back.push(removed.text);
-                } else {
-                    self.entries[pos].phase = OutPhase::UncertainConfirmed;
+        if let OutPhase::LostNeedCheck { message, inbox } = &mut self.entries[pos].phase {
+            *message = CheckStatus::Absent;
+            let inbox_status = *inbox;
+            if inbox_status == CheckStatus::Absent {
+                self.resolve_absent_entry(pos, &mut actions);
+            } else if inbox_status == CheckStatus::Needed && self.entries[pos].wish.is_some() {
+                self.entries[pos].wish = None;
+                actions.notice = Some("Could not check message status with OpenCode. Try again.".to_owned());
+            }
+        }
+        actions
+    }
+
+    /// Called when `GET /api/session/{id}/message/{msg_id}` fails with a non-404 error (`Lost`,
+    /// `NotSent`, `Unreadable`, `5xx`). Clears `InFlight` back to `Needed` so the check never
+    /// hangs forever.
+    pub(super) fn on_message_check_failed(&mut self, msg_id: &str, ticket: u64) -> OutboxActions {
+        let mut actions = OutboxActions::default();
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == msg_id) else {
+            return actions;
+        };
+        if let OutPhase::LostNeedCheck { message, inbox } = &mut entry.phase
+            && *message == CheckStatus::InFlight(ticket)
+        {
+            *message = CheckStatus::Needed;
+            if !matches!(inbox, CheckStatus::InFlight(_)) && entry.wish.is_some() {
+                entry.wish = None;
+                actions.notice = Some("Could not check message status with OpenCode. Try again.".to_owned());
+            }
+        }
+        actions
+    }
+
+    /// Called when `GET /api/session/{id}/inbox` fails (`Lost`, `NotSent`, `Unreadable`, `5xx`).
+    /// Clears `InFlight` back to `Needed` so no `LostNeedCheck` entry hangs forever.
+    pub(super) fn on_inbox_check_failed(&mut self, ticket: u64) -> OutboxActions {
+        let mut actions = OutboxActions::default();
+        for entry in &mut self.entries {
+            if let OutPhase::LostNeedCheck { message, inbox } = &mut entry.phase
+                && *inbox == CheckStatus::InFlight(ticket)
+            {
+                *inbox = CheckStatus::Needed;
+                if !matches!(message, CheckStatus::InFlight(_)) && entry.wish.is_some() {
+                    entry.wish = None;
+                    actions.notice = Some("Could not check message status with OpenCode. Try again.".to_owned());
                 }
             }
         }
         actions
+    }
+
+    /// Finalizes a `LostNeedCheck` entry once confirmed absent from BOTH `Message` and `Inbox`.
+    /// Returns `true` if the entry was removed from `self.entries`.
+    fn resolve_absent_entry(&mut self, pos: usize, actions: &mut OutboxActions) -> bool {
+        match self.entries[pos].wish.take() {
+            Some(PendingWish::Cancel) => {
+                let removed = self.entries.remove(pos);
+                actions.put_back.push(removed.text);
+                true
+            }
+            Some(PendingWish::Resend) => {
+                self.entries[pos].phase = OutPhase::WaitingToSend { retry_at: None, retries: 0 };
+                false
+            }
+            None => {
+                self.entries[pos].phase = OutPhase::UncertainConfirmed;
+                false
+            }
+        }
     }
 
     /// Handles `Command::TakeBack(id)`.
@@ -502,7 +651,7 @@ impl Outbox {
                 actions.put_back.push(removed.text);
             }
             OutPhase::Queued { .. } => {
-                self.entries[pos].want_cancel = true;
+                self.entries[pos].wish = Some(PendingWish::Cancel);
                 if connected && has_session {
                     self.entries[pos].phase = OutPhase::Cancelling { ticket: None };
                     actions.cancel_on_server.push(id.to_owned());
@@ -511,23 +660,30 @@ impl Outbox {
                 }
             }
             OutPhase::Cancelling { .. } => {
-                self.entries[pos].want_cancel = true;
+                self.entries[pos].wish = Some(PendingWish::Cancel);
             }
             OutPhase::InFlight { .. } => {
                 // Wait for the HTTP reply before deciding whether to drop or cancel.
-                self.entries[pos].want_cancel = true;
+                self.entries[pos].wish = Some(PendingWish::Cancel);
             }
-            OutPhase::LostNeedCheck { .. } => {
-                self.entries[pos].want_cancel = true;
+            OutPhase::LostNeedCheck { message, inbox } => {
                 if !has_session {
                     let removed = self.entries.remove(pos);
                     actions.put_back.push(removed.text);
-                } else if connected {
-                    actions.check_messages.push(id.to_owned());
-                    actions.check_inbox = true;
                 } else {
-                    actions.notice =
-                        Some("Will check with OpenCode when connected before taking this message back.".to_owned());
+                    // Last click wins: overwrites any prior `Resend` wish.
+                    self.entries[pos].wish = Some(PendingWish::Cancel);
+                    if connected {
+                        if message == CheckStatus::Needed {
+                            actions.check_messages.push(id.to_owned());
+                        }
+                        if inbox == CheckStatus::Needed {
+                            actions.check_inbox = true;
+                        }
+                    } else {
+                        actions.notice =
+                            Some("Will check with OpenCode when connected before taking this message back.".to_owned());
+                    }
                 }
             }
         }
@@ -563,10 +719,12 @@ impl Outbox {
                     actions.notice = Some("That message was already delivered to OpenCode.".to_owned());
                 } else if connected {
                     // Could have been delivered or already cancelled: check before PutBack.
-                    self.entries[pos].phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: true };
+                    self.entries[pos].phase =
+                        OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Absent };
                     actions.check_messages.push(id.to_owned());
                 } else {
-                    self.entries[pos].phase = OutPhase::LostNeedCheck { message_checked: false, inbox_checked: false };
+                    self.entries[pos].phase =
+                        OutPhase::LostNeedCheck { message: CheckStatus::Needed, inbox: CheckStatus::Needed };
                 }
             }
             Err(RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_)) => {
@@ -575,7 +733,7 @@ impl Outbox {
                 actions.notice = Some("Could not confirm cancellation of the queued message.".to_owned());
             }
             Err(RequestError::Refused { status, tag, message }) => {
-                self.entries[pos].want_cancel = false;
+                self.entries[pos].wish = None;
                 self.entries[pos].phase = OutPhase::Queued { external: false };
                 actions.notice = Some(format_refusal(*status, tag, message));
             }
@@ -585,37 +743,58 @@ impl Outbox {
 
     /// Handles `Command::Resend(id)`: explicit user click to send the exact same ID and text
     /// again for an `Uncertain` or `Failed` message.
-    pub(super) fn resend(&mut self, id: &str, has_session: bool) -> bool {
+    ///
+    /// On `LostNeedCheck` with an existing session, remembers the wish instead of sending at once
+    /// and carries it out only if the check confirms the ID is in neither `Message` nor `Inbox`
+    /// (starting any missing check if none is under way).
+    pub(super) fn resend(&mut self, id: &str, connected: bool, has_session: bool) -> OutboxActions {
+        let mut actions = OutboxActions::default();
         let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
-            return false;
+            return actions;
         };
         match entry.phase {
-            OutPhase::LostNeedCheck { .. } | OutPhase::UncertainConfirmed | OutPhase::Failed(_) => {
-                entry.want_cancel = false;
+            OutPhase::UncertainConfirmed | OutPhase::Failed(_) => {
+                entry.wish = None;
                 entry.phase = if has_session {
                     OutPhase::WaitingToSend { retry_at: None, retries: 0 }
                 } else {
                     OutPhase::WaitingForSession
                 };
-                true
             }
-            _ => false,
+            OutPhase::LostNeedCheck { message, inbox } => {
+                if !has_session {
+                    entry.wish = None;
+                    entry.phase = OutPhase::WaitingForSession;
+                } else {
+                    // Last click wins: overwrites any prior `Cancel` wish.
+                    entry.wish = Some(PendingWish::Resend);
+                    if connected {
+                        if message == CheckStatus::Needed {
+                            actions.check_messages.push(id.to_owned());
+                        }
+                        if inbox == CheckStatus::Needed {
+                            actions.check_inbox = true;
+                        }
+                    } else {
+                        actions.notice =
+                            Some("Will check with OpenCode when connected before resending this message.".to_owned());
+                    }
+                }
+            }
+            _ => {}
         }
+        actions
     }
 
     /// Clears retry timers that have become due on `Input::Tick`.
     pub(super) fn on_tick(&mut self, now: Instant) -> bool {
         let mut ready = false;
         for entry in &mut self.entries {
-            if let OutPhase::WaitingToSend { retry_at, retries } = &mut entry.phase
+            if let OutPhase::WaitingToSend { retry_at, .. } = &mut entry.phase
                 && retry_at.is_some_and(|at| now >= at)
             {
-                if *retries > MAX_CONNECTED_RETRIES {
-                    entry.phase = OutPhase::Failed("Could not send the message to OpenCode.".to_owned());
-                } else {
-                    *retry_at = None;
-                    ready = true;
-                }
+                *retry_at = None;
+                ready = true;
             }
         }
         if let Some(creating) = &mut self.creating_session
