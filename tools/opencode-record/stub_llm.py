@@ -361,6 +361,10 @@ class StubLLMServer:
                     self._stream_text(model, cmpl_id, text_chunks=["Plain reply from ", f"{model}."], delay_s=0.02)
                     return
 
+                if tag == "fast":
+                    self._stream_text(model, cmpl_id, text_chunks=["ok"], delay_s=0.0)
+                    return
+
                 if tag == "direct-tools":
                     if tool_count == 0:
                         self._stream_tool_call(model, cmpl_id, "shell", {"command": "echo hello-from-shell"})
@@ -394,6 +398,21 @@ class StubLLMServer:
                         self._stream_tool_call(model, cmpl_id, "execute", {"code": code})
                     else:
                         self._stream_text(model, cmpl_id, text_chunks=["Code Mode execute finished."])
+                    return
+
+                if tag == "codemode-with-fail":
+                    if tool_count == 0:
+                        code = "\n".join(
+                            [
+                                'await tools.read({ path: "sample.txt" });',
+                                'await tools.shell({ command: "echo codemode-before-fail" });',
+                                'await tools.edit({ path: "sample.txt", oldString: "NO_SUCH_LINE_LIVE_TEST", newString: "nope" });',
+                                'return { ok: true };',
+                            ]
+                        )
+                        self._stream_tool_call(model, cmpl_id, "execute", {"code": code})
+                    else:
+                        self._stream_text(model, cmpl_id, text_chunks=["Code Mode execute failure handled."])
                     return
 
                 if tag == "perm-once":
