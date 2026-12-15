@@ -136,6 +136,21 @@ Memory, CPU, sessions, first checks:
 
 ## Completed follow-ups
 
+- **Astra review fixes, five branches** (merged 2026-12-15, PRs #77 to #81; from the two `gpt-6.3-astra` high
+  reviews of 2026-12-14, the batch #61 to #76 and the broad one). #81 delete safety, by the owner's rule of
+  2026-12-15: unattended deletes only recycle and keep an item they cannot recycle with a notice, a manual Delete asks
+  "Delete permanently?" (Cancel default), messages say what happened; plus saved handover coverage
+  (`handedOverCoverage`), protected waiting tabs and restores, no cleanup on a damaged config or partial scan,
+  rechecks under the delete lock, exact-file confirmation, account-root containment, a complete copy before
+  "Open a copy, then delete". #77 hidden duplicates: private locked staging, `IFileOperation` recycle-only with no
+  permanent fallback, 200-unit limit back. #78 handover flow: unopened mark kept until delivery, growth guard carried
+  to successors, fresh idle timing, no stale ChatGPT offer. #79 checked copy: one selection per launch (new-terminal
+  handovers work again), Unix pinning on every launch path, handover preparation off the window thread, seeding,
+  cross-window withdrawals. #80 security: settings sync never follows links or spreads credentials, folder trust on
+  resolved paths, 0600 files on Unix, login backups never overwrite, Workers cancel bound to the confirmed process,
+  bounded bridge reads. Checked: `cargo test --workspace` on Windows per branch and after each merge of `main`, CI on
+  Windows and Linux, CodeQL. Not checked: the Unix code on Linux and macOS hosts beyond CI's Linux run, the real
+  Recycle Bin, live handovers against real Claude Code.
 - **Saved tabs and the checked Claude Code copy** (merged 2026-12-15, PR #74): #49's reservation holds for deferred
   JSON tabs (regression test for the expired-reservation race); a broken active copy falls back offline to a verified,
   non-withdrawn previous release; copy selection and metadata reads run on a worker; `SpawnGuard` pins the checked
