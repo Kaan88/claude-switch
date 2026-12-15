@@ -992,6 +992,7 @@ impl AppState {
                 }
                 true
             }
+            ui::Release::Copy(_) | ui::Release::OpenLink(_) => true,
         }
     }
 

@@ -308,6 +308,9 @@ impl Ui {
             && link == target
         {
             if links::url(&target) {
+                if m.is_memory() {
+                    return Release::OpenLink(target);
+                }
                 if let Err(e) = crate::shell_open::open_url("Could not open the link", &target) {
                     crate::shell_open::global().report("Could not open the link", e.to_string());
                 }
@@ -394,17 +397,34 @@ impl Ui {
                 }
             }
             Action::CopyCode(code) => {
+                if m.is_memory() {
+                    let text = code.to_string();
+                    self.copied = Some(code);
+                    return Release::Copy(text);
+                }
                 if platform::set_clipboard_text(&code) {
                     self.copied = Some(code);
                 }
             }
-            Action::CopyPaste(text) => match super::super::chat::copy_text(&text) {
-                Ok(()) => self.copied = Some(text),
-                Err(error) => return Release::ClipboardError(error),
-            },
+            Action::CopyPaste(text) => {
+                if m.is_memory() {
+                    let copied = text.to_string();
+                    self.copied = Some(text);
+                    return Release::Copy(copied);
+                }
+                match super::super::chat::copy_text(&text) {
+                    Ok(()) => self.copied = Some(text),
+                    Err(error) => return Release::ClipboardError(error),
+                }
+            }
             Action::CopyMessage(id) => {
                 if let Some(source) = self.message_source(&Id::Message(id)) {
                     let source: Arc<str> = Arc::from(source);
+                    if m.is_memory() {
+                        let copied = source.to_string();
+                        self.copied = Some(source);
+                        return Release::Copy(copied);
+                    }
                     match super::super::chat::copy_text(&source) {
                         Ok(()) => self.copied = Some(source),
                         Err(error) => return Release::ClipboardError(error),
