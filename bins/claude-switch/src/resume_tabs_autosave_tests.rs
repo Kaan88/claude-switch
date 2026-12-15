@@ -469,6 +469,8 @@ fn a_chosen_replacement_is_restored_before_the_waiting_child_starts() {
     std::fs::remove_dir(&old).unwrap();
     let chosen = scratch.join("replacement");
     std::fs::create_dir(&chosen).unwrap();
+    // Chat starts in the resolved folder; macOS's temp folder is reached through a link.
+    let chosen = claude_switch_core::config::resolve_trust_dir(&chosen).unwrap();
     before.config.embedded_terminal = true;
     before.win_file.chat_default = true;
     before.config.chat.engine = Some(claude_switch_core::config::ChatEngine::Json);
