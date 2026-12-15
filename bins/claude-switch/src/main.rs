@@ -53,6 +53,7 @@ mod list;
 mod list_bar;
 mod local_clock;
 mod meaning;
+mod opencode_chat;
 mod opencode_status;
 mod opencode_tab;
 mod panes;
