@@ -1,5 +1,1490 @@
 //! The pane of an OpenCode chat (docs/OPENCODE-CHAT.md): the conversation through `view::ui` and
-//! `Model::in_memory`, the message box, and the cards for what OpenCode asks.
+//! `Model::in_memory`, outgoing messages under the conversation, the cards for what OpenCode asks,
+//! and the message box with model/agent pickers.
+
+// Built in parts; taken out when the tab uses it.
+#![allow(dead_code)]
 
 mod asks;
 mod composer;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use mdshared_ui::anim::Animator;
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Face, Painter, Rect, mix};
+use mdshared_ui::glyph;
+use mdshared_ui::host::Button;
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::menu::Menu;
+use mdshared_ui::termview::Scheme;
+use mdshared_ui::textfield::{EditLabels, FieldArea, FieldColors, FieldHit, FieldInput, FieldOutcome, Preedit};
+use mdshared_ui::theme::Palette;
+
+use crate::fieldmouse::with_gfx;
+use crate::opencode_chat::types::{Ask, Attach, Command, LinkState, Port, RunState, SendState, Status, Unsent, Update};
+use crate::termfind::{Bar as FindBar, FindControl};
+use crate::view::look;
+use crate::view::model::Model;
+use crate::view::ui::{self, Reading, Ui};
+use crate::view::working::Footer;
+
+use self::composer::{Composer, ComposerAction};
+
+/// Height of the quiet one-line `Status.notice` strip under the composer box.
+const NOTICE_LINE_H: f32 = 20.0;
+/// Height of an outgoing message bubble, matching Claude's Chat (`QUEUED_BUBBLE`).
+const OUTGOING_BUBBLE_H: f32 = 34.0;
+/// Max characters shown in an outgoing message bubble's single-line preview.
+const OUTGOING_BUBBLE_CHARS: usize = 160;
+/// Height of an outgoing action button pill ("Send again" / "Take back").
+const OUTGOING_BTN_H: f32 = 22.0;
+/// Height reserved for the empty-chat welcome header above the composer.
+const WELCOME_H: f32 = 112.0;
+/// Minimum conversation height before shrinking the outgoing band.
+const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
+
+/// What `OpenCodePane` asks its host (tab/window) to perform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneEvent {
+    OpenTerminal,
+    Copy(String),
+    OpenLink(String),
+    Redraw,
+}
+
+/// What the asks cards (`view/opencode/asks.rs`) ask `OpenCodePane` to perform.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AskEvent {
+    Command(Command),
+    Terminal,
+    Redraw,
+}
+
+/// Interface to the permission/question cards built separately in `view/opencode/asks.rs`.
+/// Joining the real `asks::Asks` is implementing this trait for it and passing it in `new`.
+trait AskCards {
+    fn set(&mut self, asks: &[Ask]);
+    fn height(&mut self, width: f32, p: &mut Painter) -> f32;
+    fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette);
+    fn key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, repeat: bool) -> Option<AskEvent>;
+    fn text(&mut self, text: &str) -> Option<AskEvent>;
+    fn pointer_move(&mut self, x: f32, y: f32) -> Option<AskEvent>;
+    fn pointer_press(&mut self, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Option<AskEvent>;
+    fn pointer_release(&mut self, x: f32, y: f32, button: Button, mods: Mods) -> Option<AskEvent>;
+    fn lost(&mut self);
+}
+
+#[derive(Default)]
+struct StubAsks;
+
+impl AskCards for StubAsks {
+    fn set(&mut self, _asks: &[Ask]) {}
+    fn height(&mut self, _width: f32, _p: &mut Painter) -> f32 {
+        0.0
+    }
+    fn draw(&mut self, _p: &mut Painter, _area: Rect, _pal: &Palette) {}
+    fn key(&mut self, _name: Option<&KeyName>, _mods: Mods, _text: Option<&str>, _repeat: bool) -> Option<AskEvent> {
+        None
+    }
+    fn text(&mut self, _text: &str) -> Option<AskEvent> {
+        None
+    }
+    fn pointer_move(&mut self, _x: f32, _y: f32) -> Option<AskEvent> {
+        None
+    }
+    fn pointer_press(&mut self, _x: f32, _y: f32, _button: Button, _clicks: u32, _mods: Mods) -> Option<AskEvent> {
+        None
+    }
+    fn pointer_release(&mut self, _x: f32, _y: f32, _button: Button, _mods: Mods) -> Option<AskEvent> {
+        None
+    }
+    fn lost(&mut self) {}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutgoingHit {
+    Resend(String),
+    TakeBack(String),
+}
+
+struct OutgoingRowLayout {
+    bubble_text: String,
+    note: String,
+    warn: bool,
+    buttons: Vec<(OutgoingHit, &'static str, f32)>,
+    stacked: bool,
+    note_h: f32,
+    total_h: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PaneLayout {
+    area: Rect,
+    column: (f32, f32),
+    conv: Rect,
+    outgoing: Rect,
+    asks: Rect,
+    notice_line: Rect,
+    welcome: Rect,
+}
+
+pub struct OpenCodePane {
+    port: Box<dyn Port>,
+    folder: PathBuf,
+    model: Model,
+    ui: Ui,
+    status: Status,
+    composer: Composer,
+    asks: Box<dyn AskCards>,
+    layout: PaneLayout,
+    outgoing_hits: Vec<(Rect, OutgoingHit)>,
+    outgoing_hover: Option<OutgoingHit>,
+    outgoing_pressed: Option<OutgoingHit>,
+    conv_menu: Option<Menu<u32>>,
+    find_input: FieldInput,
+    find_hits: Vec<(Rect, FindControl)>,
+    find_hover: Option<FindControl>,
+    find_pressed: Option<FindControl>,
+    find_field_rect: Rect,
+    anim: Animator,
+    anim_deadline: Option<Instant>,
+    blink: Option<Duration>,
+    turn_started: Option<Instant>,
+    working_deadline: Option<Instant>,
+    terminal_colours: Option<Scheme>,
+    diff_colours: Option<look::Diff>,
+    high_contrast: bool,
+    scale: f32,
+    mouse: (f32, f32),
+    window_focused: bool,
+    conv_focused: bool,
+    earlier_pending: bool,
+}
+
+impl OpenCodePane {
+    pub fn new(port: Box<dyn Port>, folder: PathBuf, draft: String) -> Self {
+        Self::with_asks(port, folder, draft, Box::new(StubAsks))
+    }
+
+    fn with_asks(port: Box<dyn Port>, folder: PathBuf, draft: String, asks: Box<dyn AskCards>) -> Self {
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        let mut pane = Self {
+            port,
+            folder,
+            model: Model::in_memory(),
+            ui,
+            status: Status::default(),
+            composer: Composer::new(draft),
+            asks,
+            layout: PaneLayout::default(),
+            outgoing_hits: Vec::new(),
+            outgoing_hover: None,
+            outgoing_pressed: None,
+            conv_menu: None,
+            find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
+            find_hits: Vec::new(),
+            find_hover: None,
+            find_pressed: None,
+            find_field_rect: Rect::default(),
+            anim: Animator::new(),
+            anim_deadline: None,
+            blink: Some(Duration::from_millis(530)),
+            turn_started: None,
+            working_deadline: None,
+            terminal_colours: None,
+            diff_colours: None,
+            high_contrast: false,
+            scale: 1.0,
+            mouse: (-1.0, -1.0),
+            window_focused: true,
+            conv_focused: false,
+            earlier_pending: false,
+        };
+        pane.drain();
+        pane
+    }
+
+    /// Drains updates from the port into the in-memory model and status.
+    /// Safe to call for hidden tabs without ever calling [`draw`](Self::draw).
+    pub fn drain(&mut self) -> bool {
+        let updates = self.port.drain();
+        if updates.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for update in updates {
+            match update {
+                Update::Items { reset, upsert, remove } => {
+                    if reset {
+                        self.model.set_items(upsert);
+                        self.earlier_pending = false;
+                    } else {
+                        for (id, item) in upsert {
+                            self.model.upsert_item(id, item);
+                        }
+                        for id in remove {
+                            self.model.remove_item(id);
+                        }
+                        if self.earlier_pending {
+                            self.earlier_pending = false;
+                            self.model.earlier_version = self.model.earlier_version.wrapping_add(1);
+                        }
+                    }
+                    changed = true;
+                }
+                Update::Status(st) => {
+                    let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping);
+                    let now_running = matches!(st.run, RunState::Running | RunState::Stopping);
+                    if !was_running && now_running {
+                        self.turn_started = Some(Instant::now());
+                    } else if !now_running {
+                        self.turn_started = None;
+                        self.working_deadline = None;
+                    }
+                    self.model.has_earlier = st.has_earlier;
+                    self.model.loaded = st.loaded;
+                    self.asks.set(&st.asks);
+                    self.status = *st;
+                    changed = true;
+                }
+                Update::PutBack(text) => {
+                    changed |= self.composer.put_back(&text);
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn draft(&self) -> &str {
+        self.composer.text()
+    }
+
+    /// The tab's saved row: folder, session, project, and unsent messages (never queued ones).
+    pub fn attach(&self) -> Attach {
+        let unsent = self
+            .status
+            .outgoing
+            .iter()
+            .filter(|o| !matches!(o.state, SendState::Queued))
+            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone() })
+            .collect();
+        Attach {
+            folder: self.folder.clone(),
+            session: self.status.session.clone(),
+            project: self.status.project.clone(),
+            unsent,
+        }
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub fn set_reading(&mut self, reading: Reading) {
+        self.ui.set_chat_reading(reading);
+    }
+
+    pub fn set_terminal_colours(&mut self, scheme: Scheme) {
+        self.terminal_colours = Some(scheme);
+        self.diff_colours = Some(look::Diff::from_ansi(&scheme.ansi));
+    }
+
+    pub fn set_diff_colours(&mut self, diff: look::Diff) {
+        self.diff_colours = Some(diff);
+    }
+
+    pub fn set_high_contrast(&mut self, on: bool) {
+        self.high_contrast = on;
+        self.composer.set_high_contrast(on);
+    }
+
+    pub fn set_blink(&mut self, blink: Option<Duration>) {
+        self.blink = blink;
+    }
+
+    pub fn animating(&self) -> bool {
+        self.ui.animating()
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.ui.scroll_deadline(),
+            self.ui.find_deadline(),
+            self.composer.deadline(),
+            self.find_input.deadline(),
+            self.working_deadline,
+            self.anim_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn find_field_area(&self) -> FieldArea {
+        let rect = if self.find_field_rect.w > 0.0 { self.find_field_rect } else { Rect::new(0.0, 0.0, 200.0, 34.0) };
+        FieldArea::new(rect, FieldHit { area: rect, face: Face::Ui, size: 13.0, scale: self.scale })
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = self.drain();
+        changed |= self.composer.tick(now);
+        if self.find_field_rect.w > 0.0 {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = with_gfx(|gfx| self.find_input.tick(&mut find.field, gfx, area, now));
+                changed |= o.redraw();
+            }
+        }
+        if self.working_deadline.is_some_and(|due| now >= due) {
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn ime_caret(&self) -> Option<Rect> {
+        if self.find_focused() && self.find_field_rect.w > 0.0 {
+            return Some(self.find_field_rect);
+        }
+        self.composer.ime_caret()
+    }
+
+    pub fn focus(&mut self, focused: bool) -> bool {
+        let changed = self.window_focused != focused;
+        self.window_focused = focused;
+        if !focused {
+            return self.lost_press() || changed;
+        }
+        changed
+    }
+
+    /// Cancels every held drag or button press across the pane without firing actions.
+    pub fn lost_press(&mut self) -> bool {
+        let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
+        changed |= self.composer.cancel();
+        changed |= self.find_input.cancel();
+        self.ui.pointer_lost();
+        self.asks.lost();
+        changed
+    }
+
+    pub fn pointer_left(&mut self) -> bool {
+        self.mouse = (-1.0, -1.0);
+        self.outgoing_hover = None;
+        self.find_hover = None;
+        self.composer.pointer_left();
+        self.ui.pointer_left();
+        true
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
+        self.scale = p.scale;
+        self.window_focused = focused;
+        self.anim.begin_frame(now);
+        self.anim.set_system_reduced(!motion);
+
+        // Pass diff and terminal colours into Ui (auto-derived from palette if host did not set them).
+        let scheme = self.terminal_colours.unwrap_or_else(|| crate::termtheme::scheme("auto", pal));
+        let diff = self.diff_colours.unwrap_or_else(|| look::Diff::from_ansi(&scheme.ansi));
+        self.ui.set_diff_colours(diff);
+        self.ui.set_terminal_colours(scheme);
+        self.sync_working(now);
+
+        let column = self.ui.column_for(area.x, area.w);
+        let (_, box_w) = Composer::column_box(area, column);
+
+        let notice_text = self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
+
+        let composer_layout = self.composer.measure(p, area, column, &self.status, (area.h - notice_line_h).max(0.0));
+        let asks_h = if self.status.asks.is_empty() { 0.0 } else { self.asks.height(box_w, p).max(0.0) };
+        let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
+
+        let outgoing_rows = self.measure_outgoing(p, column.1);
+        let raw_outgoing_h: f32 =
+            outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
+
+        let empty_welcome = self.is_welcome();
+        let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap;
+        let max_outgoing_h = (area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
+        let outgoing_h = raw_outgoing_h.min(max_outgoing_h);
+
+        let (conv_rect, welcome_rect, outgoing_rect, asks_rect, composer_top, notice_line_rect) = if empty_welcome {
+            let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
+            let top = if area.h >= group_h + 24.0 {
+                area.y + ((area.h - group_h) * 0.44).round()
+            } else {
+                area.y + (area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
+            };
+            let welcome =
+                Rect::new(column.0, top.max(area.y), column.1, WELCOME_H.min((top.max(area.y) - area.y) + WELCOME_H));
+            let comp_top = (welcome.bottom()).min(area.bottom() - composer_layout.total_h - notice_line_h).max(area.y);
+            let notice_r = Rect::new(
+                composer_layout.box_frame.x + 8.0,
+                comp_top + composer_layout.total_h - 6.0,
+                (composer_layout.box_frame.w - 16.0).max(0.0),
+                notice_line_h,
+            );
+            (Rect::new(area.x, area.y, area.w, 0.0), welcome, Rect::default(), Rect::default(), comp_top, notice_r)
+        } else {
+            let notice_y = area.bottom() - notice_line_h;
+            let comp_top = (notice_y - composer_layout.total_h).max(area.y);
+            let asks_r = if asks_h > 0.0 {
+                let (bx, bw) = Composer::column_box(area, column);
+                Rect::new(bx, (comp_top - asks_gap - asks_h).max(area.y), bw, asks_h)
+            } else {
+                Rect::default()
+            };
+            let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
+            let out_r = if outgoing_h > 0.0 {
+                Rect::new(column.0, (above_asks - outgoing_h).max(area.y), column.1, outgoing_h)
+            } else {
+                Rect::default()
+            };
+            let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_asks };
+            let conv_r = Rect::new(area.x, area.y, area.w, (conv_bottom - area.y).max(0.0));
+            let notice_r = Rect::new(
+                composer_layout.box_frame.x + 8.0,
+                notice_y - 2.0,
+                (composer_layout.box_frame.w - 16.0).max(0.0),
+                notice_line_h,
+            );
+            (conv_r, Rect::default(), out_r, asks_r, comp_top, notice_r)
+        };
+
+        self.layout = PaneLayout {
+            area,
+            column,
+            conv: conv_rect,
+            outgoing: outgoing_rect,
+            asks: asks_rect,
+            notice_line: notice_line_rect,
+            welcome: welcome_rect,
+        };
+
+        // Paint page background so gaps between conversation, outgoing band, asks and composer match.
+        p.fill(area, pal.page);
+
+        let bg_mouse = if self.popup_open() { (-1.0, -1.0) } else { self.mouse };
+
+        // 1. Conversation or empty-chat welcome.
+        if welcome_rect.h > 0.0 {
+            self.draw_welcome(p, pal, welcome_rect);
+        } else if conv_rect.h > 0.0 {
+            self.ui.set_empty_line(self.empty_conversation_line());
+            self.ui.draw(p, pal, conv_rect, &mut self.model, bg_mouse, now, motion);
+            self.flush_earlier();
+            self.draw_find_bar(p, pal, conv_rect, focused);
+        }
+
+        // 2. Outgoing messages directly under the conversation.
+        self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
+
+        // 3. Permission / form ask cards above the composer.
+        if asks_rect.h > 0.0 {
+            self.asks.draw(p, asks_rect, pal);
+        }
+
+        // 4. Composer box.
+        let composer_focused = focused && !self.find_focused() && !self.popup_open();
+        self.composer.draw(
+            p,
+            pal,
+            composer_layout,
+            composer_top,
+            &self.status,
+            self.mouse,
+            composer_focused,
+            &mut self.anim,
+            self.blink,
+        );
+
+        // 5. Quiet one-line `Status.notice` under the box.
+        if let Some(notice) = notice_text
+            && notice_line_rect.h > 0.0
+            && notice_line_rect.w > 8.0
+        {
+            p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, pal.muted, notice_line_rect.w);
+        }
+
+        // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
+        if let Some(menu) = &mut self.conv_menu {
+            menu.draw_in(p, pal, area);
+        }
+        if self.find_input.menu_open() {
+            self.find_input.draw_menu(p, pal, area);
+        }
+        self.composer.draw_overlays(p, pal, area);
+        self.anim_deadline = self.anim.end_frame();
+    }
+
+    fn is_welcome(&self) -> bool {
+        self.model.items.is_empty() && self.status.outgoing.is_empty() && self.status.asks.is_empty()
+    }
+
+    fn empty_conversation_line(&self) -> Option<&'static str> {
+        if !self.model.items.is_empty() || !self.status.outgoing.is_empty() {
+            return None;
+        }
+        match self.status.link {
+            LinkState::Connecting => Some("Connecting to OpenCode…"),
+            LinkState::Starting => Some("Starting OpenCode…"),
+            _ if !self.status.loaded => Some("Reading the conversation…"),
+            _ => None,
+        }
+    }
+
+    fn draw_welcome(&self, p: &mut Painter, pal: &Palette, area: Rect) {
+        let clip = p.clip(area);
+        let folder_str = self.folder.display().to_string();
+        let name = self.folder.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("this folder");
+        let heading = format!("What should OpenCode do in {name}?");
+        let size = if p.measure(Face::Semibold, 24.0, &heading) <= area.w { 24.0 } else { 19.0 };
+        let hw = p.measure(Face::Semibold, size, &heading).min(area.w);
+        let mut y = area.y + 16.0;
+        p.text(Face::Semibold, size, area.x + (area.w - hw) / 2.0, y + 14.0, &heading, pal.text, hw + 1.0);
+        y += 34.0;
+
+        let mut facts = folder_str;
+        if let Some(cur) = &self.status.model {
+            let model_name = self
+                .status
+                .models
+                .iter()
+                .find(|m| m.provider == cur.provider && m.id == cur.id)
+                .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
+                .unwrap_or(cur.id.as_str());
+            facts.push_str("  ·  ");
+            facts.push_str(model_name);
+            if let Some(v) = &cur.variant
+                && !v.is_empty()
+            {
+                facts.push_str(" (");
+                facts.push_str(v);
+                facts.push(')');
+            }
+        }
+        let fw = p.measure(Face::Ui, 13.0, &facts).min(area.w);
+        p.text(Face::Ui, 13.0, area.x + (area.w - fw) / 2.0, y + 10.0, &facts, pal.muted, fw + 1.0);
+        y += 26.0;
+
+        if matches!(self.status.link, LinkState::Ready { .. }) {
+            let hint = "Write a message below. Enter sends, Shift+Enter adds a line.";
+            let hint_w = p.measure(Face::Ui, 12.0, hint).min(area.w);
+            p.text(Face::Ui, 12.0, area.x + (area.w - hint_w) / 2.0, y + 8.0, hint, pal.faint, hint_w + 1.0);
+        }
+        p.restore(clip);
+    }
+
+    fn sync_working(&mut self, now: Instant) {
+        let asking = !self.status.asks.is_empty();
+        self.ui.hide_working(asking);
+        match self.status.run {
+            RunState::Running | RunState::Stopping => {
+                let since = *self.turn_started.get_or_insert(now);
+                let age = now.saturating_duration_since(since).as_secs();
+                let elapsed = format_elapsed(age);
+                let label = if self.status.run == RunState::Stopping {
+                    format!("Stopping… ({elapsed})")
+                } else {
+                    format!("Working… ({elapsed})")
+                };
+                self.ui.set_working(Some(Footer { label, stop: None }));
+                self.working_deadline = (!asking).then(|| since + Duration::from_secs(age + 1));
+            }
+            RunState::Idle | RunState::Broken => {
+                self.ui.set_working(None);
+                self.working_deadline = None;
+            }
+        }
+    }
+
+    fn measure_outgoing(&self, p: &mut Painter, col_w: f32) -> Vec<OutgoingRowLayout> {
+        let mut out = Vec::with_capacity(self.status.outgoing.len());
+        for item in &self.status.outgoing {
+            let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
+            let (note, warn, buttons) = match &item.state {
+                SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
+                SendState::Queued => (
+                    "Queued: goes in after the current step".to_owned(),
+                    false,
+                    vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")],
+                ),
+                SendState::Uncertain => (
+                    "OpenCode may not have received this.".to_owned(),
+                    true,
+                    vec![
+                        (OutgoingHit::Resend(item.id.clone()), "Send again"),
+                        (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
+                    ],
+                ),
+                SendState::Failed(reason) => {
+                    let msg = if reason.trim().is_empty() {
+                        "Could not send this message.".to_owned()
+                    } else {
+                        reason.trim().to_owned()
+                    };
+                    (
+                        msg,
+                        true,
+                        vec![
+                            (OutgoingHit::Resend(item.id.clone()), "Send again"),
+                            (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
+                        ],
+                    )
+                }
+            };
+            let measured_btns: Vec<(OutgoingHit, &'static str, f32)> = buttons
+                .into_iter()
+                .map(|(hit, label)| {
+                    let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
+                    (hit, label, w)
+                })
+                .collect();
+            let btns_w: f32 = measured_btns.iter().map(|(_, _, w)| *w).sum::<f32>()
+                + 6.0 * measured_btns.len().saturating_sub(1) as f32;
+            let note_w = 16.0 + p.measure(Face::Ui, 11.5, &note);
+            let gap = if measured_btns.is_empty() { 0.0 } else { 10.0 };
+            let stacked = !measured_btns.is_empty() && (note_w + gap + btns_w > col_w);
+            let note_h = if stacked || note_w > col_w {
+                p.paragraph_height(Face::Ui, 11.5, (col_w - 18.0).max(60.0), &note).ceil().max(18.0)
+            } else {
+                OUTGOING_BTN_H
+            };
+            let controls_h = if stacked { note_h + 4.0 + OUTGOING_BTN_H } else { note_h.max(OUTGOING_BTN_H) };
+            let total_h = OUTGOING_BUBBLE_H + 5.0 + controls_h + 8.0;
+            out.push(OutgoingRowLayout { bubble_text, note, warn, buttons: measured_btns, stacked, note_h, total_h });
+        }
+        out
+    }
+
+    fn draw_outgoing(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        area: Rect,
+        rows: &[OutgoingRowLayout],
+        mouse: (f32, f32),
+    ) {
+        self.outgoing_hits.clear();
+        if rows.is_empty() || area.h <= 0.0 || area.w <= 0.0 {
+            return;
+        }
+        let clip = p.clip(area);
+        let edge = look::edge(pal);
+        let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
+        let mut y = area.y + 4.0;
+        for row in rows {
+            if y >= area.bottom() {
+                break;
+            }
+            let bw = (p.measure(Face::Ui, 13.5, &row.bubble_text) + 32.0).clamp(80.0_f32.min(area.w), max_bubble_w);
+            let bubble = Rect::new(area.right() - bw, y, bw, OUTGOING_BUBBLE_H);
+            let border = if row.warn { mix(edge, pal.warn, 0.55) } else { edge };
+            p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
+            p.text(
+                Face::Ui,
+                13.5,
+                bubble.x + 16.0,
+                bubble.cy(),
+                &row.bubble_text,
+                pal.muted,
+                (bubble.w - 32.0).max(0.0),
+            );
+
+            let icon = if row.warn { glyph::WARN } else { glyph::RECENT };
+            let note_ink = if row.warn { pal.warn } else { pal.muted };
+            let note_top = bubble.bottom() + 5.0;
+
+            if row.stacked {
+                let text_w = (area.w - 18.0).max(60.0);
+                let line_w = p.measure(Face::Ui, 11.5, &row.note).min(text_w);
+                let start_x = (area.right() - line_w - 16.0).max(area.x);
+                p.icon(icon, 11.5, start_x + 6.0, note_top + 8.0, note_ink);
+                p.paragraph(
+                    Face::Ui,
+                    11.5,
+                    start_x + 16.0,
+                    note_top,
+                    (area.right() - start_x - 16.0).max(0.0),
+                    &row.note,
+                    note_ink,
+                );
+                let btn_y = note_top + row.note_h + 4.0;
+                self.draw_outgoing_buttons(p, pal, area, btn_y, &row.buttons, mouse);
+            } else {
+                let btns_w: f32 = row.buttons.iter().map(|(_, _, w)| *w).sum::<f32>()
+                    + 6.0 * row.buttons.len().saturating_sub(1) as f32;
+                let gap = if row.buttons.is_empty() { 0.0 } else { 10.0 };
+                let nw = p.measure(Face::Ui, 11.5, &row.note);
+                let avail_note = (area.w - btns_w - gap - 18.0).max(0.0);
+                let shown_nw = nw.min(avail_note);
+                let cy = note_top + OUTGOING_BTN_H / 2.0;
+
+                if nw > avail_note && row.buttons.is_empty() {
+                    let start_x = area.x;
+                    p.icon(icon, 11.5, start_x + 6.0, note_top + 8.0, note_ink);
+                    p.paragraph(
+                        Face::Ui,
+                        11.5,
+                        start_x + 16.0,
+                        note_top,
+                        (area.w - 16.0).max(0.0),
+                        &row.note,
+                        note_ink,
+                    );
+                } else {
+                    let note_right = area.right() - btns_w - gap;
+                    let text_x = (note_right - shown_nw).max(area.x + 16.0);
+                    p.icon(icon, 11.5, text_x - 10.0, cy, note_ink);
+                    p.text(Face::Ui, 11.5, text_x, cy, &row.note, note_ink, shown_nw + 2.0);
+                }
+                if !row.buttons.is_empty() {
+                    self.draw_outgoing_buttons(p, pal, area, note_top, &row.buttons, mouse);
+                }
+            }
+            y += row.total_h;
+        }
+        p.restore(clip);
+    }
+
+    fn draw_outgoing_buttons(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        clip_area: Rect,
+        y: f32,
+        buttons: &[(OutgoingHit, &'static str, f32)],
+        mouse: (f32, f32),
+    ) {
+        let edge = look::edge(pal);
+        let mut x = clip_area.right();
+        for (hit, label, w) in buttons.iter().rev() {
+            x -= *w;
+            let r = Rect::new(x, y, *w, OUTGOING_BTN_H);
+            let hot = r.contains(mouse.0, mouse.1) && clip_area.contains(mouse.0, mouse.1);
+            let pressed = hot && self.outgoing_pressed.as_ref() == Some(hit);
+            let primary = matches!(hit, OutgoingHit::Resend(_));
+            let fill = if pressed {
+                pal.press
+            } else if hot {
+                pal.hover
+            } else {
+                pal.page
+            };
+            let border = if primary && !pressed { mix(edge, pal.accent, 0.45) } else { edge };
+            let ink = if hot || primary { pal.text } else { pal.muted };
+            p.frame(r, OUTGOING_BTN_H / 2.0, fill, border);
+            p.text_center(Face::Semibold, 11.5, r, label, ink);
+            if r.bottom() <= clip_area.bottom() + 1.0 && r.y >= clip_area.y - 1.0 {
+                self.outgoing_hits.push((r, hit.clone()));
+            }
+            x -= 6.0;
+        }
+    }
+
+    fn draw_find_bar(&mut self, p: &mut Painter, pal: &Palette, conv_area: Rect, window_focused: bool) {
+        self.find_hits.clear();
+        self.find_field_rect = Rect::default();
+        let popup_open = self.popup_open();
+        let hover = self.find_hover.filter(|_| !popup_open);
+        let Some(find) = self.ui.find_mut() else { return };
+        let bar = FindBar::layout(conv_area);
+        if bar.card.w < 52.0 {
+            return;
+        }
+        let focused = window_focused && find.focused && !popup_open;
+        let caret_on = find.field.blink_caret(&mut self.anim, "opencode-find-caret", self.blink, focused);
+        let clip = p.clip(conv_area);
+        let invalid = find.invalid().is_some();
+        let edge = if invalid {
+            pal.danger
+        } else if focused {
+            pal.accent
+        } else {
+            pal.popup_line
+        };
+        p.frame(bar.card, 6.0, pal.popup, edge);
+        p.icon(glyph::SEARCH, 14.0, bar.icon.cx(), bar.icon.cy(), pal.muted);
+        let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
+        let placeholder = if find.options.regex { "Find (regular expression)" } else { "Find" };
+        find.field.draw(p, bar.field, Face::Ui, 13.0, &colors, placeholder, focused, caret_on);
+        self.find_field_rect = bar.field;
+        let count = find.count();
+        let none = invalid || (find.matches().is_empty() && !find.field.is_empty());
+        p.text(
+            Face::Ui,
+            12.0,
+            bar.count.x,
+            bar.count.cy(),
+            &count,
+            if none { pal.danger } else { pal.muted },
+            bar.count.w,
+        );
+
+        let draw_btn = |p: &mut Painter, r: Rect, control: FindControl, on: bool, hover: Option<FindControl>| {
+            if on {
+                p.rbox(r, 5.0, mix(pal.popup, pal.accent, 0.28));
+            } else if hover == Some(control) {
+                p.rbox(r, 5.0, pal.hover);
+            }
+        };
+        let o = find.options;
+        let ink = |on: bool| if on { pal.text } else { pal.muted };
+        draw_btn(p, bar.case, FindControl::Case, o.match_case, hover);
+        p.text_center(Face::Ui, 12.0, bar.case, "Aa", ink(o.match_case));
+        draw_btn(p, bar.word, FindControl::Word, o.whole_word, hover);
+        let word = Rect::new(bar.word.x, bar.word.y - 1.0, bar.word.w, bar.word.h);
+        p.text_center(Face::Ui, 12.0, word, "ab", ink(o.whole_word));
+        p.fill(Rect::new(bar.word.x + 8.0, bar.word.bottom() - 7.0, bar.word.w - 16.0, 1.0), ink(o.whole_word));
+        draw_btn(p, bar.regex, FindControl::Regex, o.regex, hover);
+        p.text_center(Face::Mono, 12.0, bar.regex, ".*", ink(o.regex));
+        for (r, control, icon) in [
+            (bar.previous, FindControl::Previous, glyph::UP),
+            (bar.next, FindControl::Next, glyph::DOWN),
+            (bar.close, FindControl::Close, glyph::CLOSE),
+        ] {
+            draw_btn(p, r, control, false, hover);
+            let ic = if control != FindControl::Close && find.matches().is_empty() { pal.faint } else { pal.text };
+            p.icon(icon, 14.0, r.cx(), r.cy(), ic);
+        }
+        p.restore(clip);
+
+        self.find_hits.push((bar.card, FindControl::Field));
+        self.find_hits.push((bar.field, FindControl::Text));
+        for (r, control) in [
+            (bar.case, FindControl::Case),
+            (bar.word, FindControl::Word),
+            (bar.regex, FindControl::Regex),
+            (bar.previous, FindControl::Previous),
+            (bar.next, FindControl::Next),
+            (bar.close, FindControl::Close),
+        ] {
+            self.find_hits.push((r, control));
+        }
+    }
+
+    fn popup_open(&self) -> bool {
+        self.conv_menu.is_some() || self.find_input.menu_open() || self.composer.popup_open()
+    }
+
+    fn find_focused(&self) -> bool {
+        self.ui.find().is_some_and(|f| f.focused)
+    }
+
+    fn blur_find(&mut self) {
+        if let Some(find) = self.ui.find_mut() {
+            find.focused = false;
+        }
+        self.find_input.close_menu();
+    }
+
+    fn flush_earlier(&mut self) {
+        if self.model.take_earlier_requested() {
+            self.earlier_pending = true;
+            self.port.send(Command::Earlier);
+        }
+    }
+
+    fn handle_composer_action(&mut self, action: ComposerAction) -> Option<PaneEvent> {
+        match action {
+            ComposerAction::Unused => None,
+            ComposerAction::Taken => None,
+            ComposerAction::Redraw => Some(PaneEvent::Redraw),
+            ComposerAction::Send(text) => {
+                self.port.send(Command::Send(text));
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Stop => {
+                self.port.send(Command::Stop);
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::StartServer => {
+                self.port.send(Command::StartServer);
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
+            ComposerAction::PickModel(model) => {
+                self.port.send(Command::Model(model));
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::PickAgent(agent) => {
+                self.port.send(Command::Agent(agent));
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
+        }
+    }
+
+    fn handle_ask_event(&mut self, event: Option<AskEvent>) -> Option<PaneEvent> {
+        match event? {
+            AskEvent::Command(cmd) => {
+                self.port.send(cmd);
+                Some(PaneEvent::Redraw)
+            }
+            AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
+            AskEvent::Redraw => Some(PaneEvent::Redraw),
+        }
+    }
+
+    fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
+        self.outgoing_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
+    }
+
+    fn hit_find(&self, x: f32, y: f32) -> Option<FindControl> {
+        self.find_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, c)| *c)
+    }
+
+    pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.conv_menu.is_some() || self.find_input.menu_open() {
+            return Cursor::Default;
+        }
+        if let Some(c) = self.composer.cursor(x, y) {
+            return c;
+        }
+        if let Some(ctrl) = self.hit_find(x, y) {
+            return match ctrl {
+                FindControl::Text => Cursor::Text,
+                FindControl::Field => Cursor::Default,
+                _ => Cursor::Hand,
+            };
+        }
+        if self.hit_outgoing(x, y).is_some() {
+            return Cursor::Hand;
+        }
+        if let Some(c) = self.ui.pointer_cursor(x, y) {
+            return c;
+        }
+        Cursor::Default
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
+        self.mouse = (x, y);
+        if let Some(menu) = &mut self.conv_menu {
+            return menu.pointer(x, y).then_some(PaneEvent::Redraw);
+        }
+        if (self.find_input.menu_open() || self.find_input.is_dragging()) && self.find_field_rect.w > 0.0 {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = with_gfx(|gfx| self.find_input.pointer_move(&mut find.field, gfx, area, (x, y), now));
+                if o.taken() {
+                    return o.redraw().then_some(PaneEvent::Redraw);
+                }
+            }
+        }
+        if self.composer.popup_open() {
+            let act = self.composer.pointer_move(x, y, now);
+            return self.handle_composer_action(act);
+        }
+
+        let mut redraw = false;
+        let prev_find = self.find_hover;
+        self.find_hover = self.hit_find(x, y);
+        if self.find_hover != prev_find {
+            redraw = true;
+        }
+        let prev_out = self.outgoing_hover.clone();
+        self.outgoing_hover = self.hit_outgoing(x, y);
+        if self.outgoing_hover != prev_out {
+            redraw = true;
+        }
+
+        if self.layout.asks.h > 0.0
+            && self.layout.asks.contains(x, y)
+            && let Some(ev) = self.asks.pointer_move(x, y)
+        {
+            return self.handle_ask_event(Some(ev));
+        }
+
+        let comp = self.composer.pointer_move(x, y, now);
+        if comp.taken() {
+            let ev = self.handle_composer_action(comp);
+            return ev.or(redraw.then_some(PaneEvent::Redraw));
+        }
+
+        if self.ui.moved(x, y) {
+            redraw = true;
+        }
+        redraw.then_some(PaneEvent::Redraw)
+    }
+
+    pub fn pointer_press(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        clicks: u32,
+        mods: Mods,
+        now: Instant,
+    ) -> Option<PaneEvent> {
+        self.mouse = (x, y);
+        // 1. Conversation context menu.
+        if let Some(mut menu) = self.conv_menu.take() {
+            if button == Button::Left && menu.contains(x, y) {
+                menu.pointer(x, y);
+                if let Some(id) = menu.chosen()
+                    && let Some(text) = self.ui.menu_text(id)
+                {
+                    return Some(PaneEvent::Copy(text));
+                }
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 2. Find bar edit menu or find bar controls.
+        if self.find_input.menu_open() {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = match button {
+                    Button::Left => {
+                        with_gfx(|gfx| self.find_input.press(&mut find.field, gfx, area, (x, y), mods, now))
+                    }
+                    Button::Right => {
+                        with_gfx(|gfx| self.find_input.secondary_press(&mut find.field, gfx, area, (x, y), now))
+                    }
+                    _ => self.find_input.other_press((x, y)),
+                };
+                if o == FieldOutcome::Edited {
+                    self.ui.find_edited(now);
+                }
+                return Some(PaneEvent::Redraw);
+            }
+        }
+
+        // 3. Composer popups (model/agent picker or editor context menu).
+        if self.composer.popup_open() {
+            let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
+            return self.handle_composer_action(act);
+        }
+
+        // 4. Find bar.
+        if let Some(ctrl) = self.hit_find(x, y) {
+            self.conv_focused = false;
+            self.ui.blur();
+            if let Some(find) = self.ui.find_mut() {
+                find.focused = true;
+            }
+            if ctrl == FindControl::Text {
+                let area = self.find_field_area();
+                if let Some(find) = self.ui.find_mut() {
+                    let o = match button {
+                        Button::Left => {
+                            with_gfx(|gfx| self.find_input.press(&mut find.field, gfx, area, (x, y), mods, now))
+                        }
+                        Button::Right => {
+                            with_gfx(|gfx| self.find_input.secondary_press(&mut find.field, gfx, area, (x, y), now))
+                        }
+                        _ => FieldOutcome::Unused,
+                    };
+                    if o == FieldOutcome::Edited {
+                        self.ui.find_edited(now);
+                    }
+                }
+                return Some(PaneEvent::Redraw);
+            }
+            if button == Button::Left && ctrl != FindControl::Field {
+                self.find_pressed = Some(ctrl);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        // Press elsewhere blurs find bar (keeps it open, matching Claude's Chat).
+        self.blur_find();
+
+        // 5. Ask cards.
+        if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
+            self.conv_focused = false;
+            self.ui.blur();
+            let ev = self.asks.pointer_press(x, y, button, clicks, mods);
+            return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
+        }
+
+        // 6. Outgoing message buttons.
+        if button == Button::Left
+            && let Some(hit) = self.hit_outgoing(x, y)
+        {
+            self.outgoing_pressed = Some(hit);
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 7. Composer box.
+        if self.composer.contains(x, y) {
+            self.conv_focused = false;
+            self.ui.blur();
+            let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
+            return self.handle_composer_action(act);
+        }
+
+        // 8. Conversation area.
+        if self.layout.conv.contains(x, y) {
+            self.conv_focused = true;
+            if button == Button::Right {
+                if let Some(items) = self.ui.context_menu(x, y) {
+                    let mut menu = Menu::new(items, x, y, false);
+                    menu.set_high_contrast(self.high_contrast);
+                    self.conv_menu = Some(menu);
+                    return Some(PaneEvent::Redraw);
+                }
+                return None;
+            }
+            if button == Button::Left {
+                self.ui.press(x, y, clicks, mods, &mut self.model);
+                return Some(PaneEvent::Redraw);
+            }
+        }
+        None
+    }
+
+    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
+        self.mouse = (x, y);
+        if self.find_input.is_dragging() {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = with_gfx(|gfx| self.find_input.release(&mut find.field, gfx, area, (x, y), now));
+                if o.taken() {
+                    return o.redraw().then_some(PaneEvent::Redraw);
+                }
+            }
+        }
+        if button == Button::Left
+            && let Some(ctrl) = self.find_pressed.take()
+        {
+            if self.hit_find(x, y) == Some(ctrl) {
+                self.apply_find_control(ctrl, now);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+        if button == Button::Left
+            && let Some(hit) = self.outgoing_pressed.take()
+        {
+            if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
+                match hit {
+                    OutgoingHit::Resend(id) => self.port.send(Command::Resend(id)),
+                    OutgoingHit::TakeBack(id) => self.port.send(Command::TakeBack(id)),
+                }
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        let comp = self.composer.pointer_release(x, y, button, now, &self.status);
+        if comp.taken() {
+            return self.handle_composer_action(comp);
+        }
+
+        if self.layout.asks.h > 0.0
+            && let Some(ev) = self.asks.pointer_release(x, y, button, mods)
+        {
+            return self.handle_ask_event(Some(ev));
+        }
+
+        if button == Button::Left && self.ui.owns_pointer(x, y) {
+            let rel = self.ui.release(x, y, mods, &mut self.model);
+            self.flush_earlier();
+            return match rel {
+                ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
+                ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
+                ui::Release::Miss => None,
+                _ => Some(PaneEvent::Redraw),
+            };
+        }
+        None
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, _now: Instant) -> Option<PaneEvent> {
+        if let Some(menu) = &mut self.conv_menu {
+            return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
+        }
+        if self.find_input.menu_open() {
+            let o = self.find_input.wheel((x, y), -dy);
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        let comp = self.composer.wheel(x, y, dx, dy);
+        if comp.taken() {
+            return self.handle_composer_action(comp);
+        }
+        if self.layout.conv.contains(x, y) || self.layout.outgoing.contains(x, y) {
+            return self.ui.wheel(x, y, dy).then_some(PaneEvent::Redraw);
+        }
+        None
+    }
+
+    pub fn key(
+        &mut self,
+        name: Option<&KeyName>,
+        mods: Mods,
+        text: Option<&str>,
+        repeat: bool,
+        now: Instant,
+    ) -> Option<PaneEvent> {
+        // 1. Conversation context menu.
+        if let Some(mut menu) = self.conv_menu.take() {
+            if let Some(name) = name {
+                match name {
+                    KeyName::Escape => return Some(PaneEvent::Redraw),
+                    KeyName::Up => {
+                        menu.step(false);
+                        self.conv_menu = Some(menu);
+                        return Some(PaneEvent::Redraw);
+                    }
+                    KeyName::Down => {
+                        menu.step(true);
+                        self.conv_menu = Some(menu);
+                        return Some(PaneEvent::Redraw);
+                    }
+                    KeyName::Enter | KeyName::Space => {
+                        if let Some(id) = menu.chosen()
+                            && let Some(text) = self.ui.menu_text(id)
+                        {
+                            return Some(PaneEvent::Copy(text));
+                        }
+                        return Some(PaneEvent::Redraw);
+                    }
+                    _ => {}
+                }
+            }
+            self.conv_menu = Some(menu);
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 2. Composer popup (model/agent picker or editor context menu).
+        if self.composer.popup_open() {
+            let act = self.composer.key(name, mods, text, repeat, &self.status);
+            return self.handle_composer_action(act);
+        }
+
+        // 3. Ctrl+Shift+F opens/focuses Find in conversation.
+        if let Some(name) = name
+            && crate::termkeys::is_find(name, mods)
+            && !self.is_welcome()
+        {
+            self.ui.find_open();
+            self.conv_focused = false;
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 4. Find bar when focused.
+        if self.find_focused() {
+            return self.find_key(name, mods, text, now);
+        }
+
+        // 5. Ask cards when visible.
+        if !self.status.asks.is_empty()
+            && let Some(ev) = self.asks.key(name, mods, text, repeat)
+        {
+            return self.handle_ask_event(Some(ev));
+        }
+
+        // 6. Conversation selection copy/select-all/escape when conversation owns it.
+        if let Some(name) = name {
+            if matches!(name, KeyName::Char('c' | 'C'))
+                && mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && !self.composer.has_selection()
+                && let Some(sel) = self.ui.selected_text()
+            {
+                return Some(PaneEvent::Copy(sel));
+            }
+            if self.conv_focused
+                && matches!(name, KeyName::Char('a' | 'A'))
+                && mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && self.ui.select_all()
+            {
+                return Some(PaneEvent::Redraw);
+            }
+            if *name == KeyName::Escape && mods.none() && self.ui.has_selection() && self.ui.key(name, mods) {
+                return Some(PaneEvent::Redraw);
+            }
+        }
+
+        // 7. Composer editor.
+        let act = self.composer.key(name, mods, text, repeat, &self.status);
+        if act.taken() {
+            return self.handle_composer_action(act);
+        }
+
+        // 8. Fallback to Ui (e.g. Escape closing overlay/markdown).
+        if let Some(name) = name
+            && self.ui.key(name, mods)
+        {
+            return Some(PaneEvent::Redraw);
+        }
+        None
+    }
+
+    pub fn menu_key(&mut self, now: Instant) -> Option<PaneEvent> {
+        if self.find_focused() {
+            let shift = Mods { shift: true, ..Mods::default() };
+            return self.find_key(Some(&KeyName::F(10)), shift, None, now);
+        }
+        let act = self.composer.menu_key();
+        self.handle_composer_action(act)
+    }
+
+    pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
+        if text.is_empty() {
+            return None;
+        }
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.text(&mut find.field, text);
+            if o == FieldOutcome::Edited {
+                self.ui.find_edited(now);
+            }
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if !self.status.asks.is_empty()
+            && !self.composer.popup_open()
+            && let Some(ev) = self.asks.text(text)
+        {
+            return self.handle_ask_event(Some(ev));
+        }
+        let act = self.composer.text_input(text);
+        self.handle_composer_action(act)
+    }
+
+    pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.preedit(&mut find.field, preedit);
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        let act = self.composer.preedit_input(preedit);
+        self.handle_composer_action(act)
+    }
+
+    pub fn ime_disabled(&mut self) -> Option<PaneEvent> {
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.preedit(&mut find.field, None);
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        let act = self.composer.ime_disabled();
+        self.handle_composer_action(act)
+    }
+
+    fn find_key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, now: Instant) -> Option<PaneEvent> {
+        let Some(name) = name else {
+            return match text.filter(|t| !t.is_empty()) {
+                Some(t) => self.text(t, now),
+                None => None,
+            };
+        };
+        if !self.find_input.menu_open() {
+            let only_shift = mods.shift && !mods.ctrl && !mods.alt;
+            match name {
+                KeyName::Escape => {
+                    self.ui.find_close();
+                    self.find_input.close_menu();
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Enter | KeyName::F(3) => {
+                    self.ui.find_step(!only_shift, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Up if mods.none() => {
+                    self.ui.find_step(true, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Down if mods.none() => {
+                    self.ui.find_step(false, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Char('c' | 'C') if mods.alt && !mods.ctrl => {
+                    self.apply_find_control(FindControl::Case, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Char('w' | 'W') if mods.alt && !mods.ctrl => {
+                    self.apply_find_control(FindControl::Word, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Char('r' | 'R') if mods.alt && !mods.ctrl => {
+                    self.apply_find_control(FindControl::Regex, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                _ => {}
+            }
+        }
+        let area = self.find_field_area();
+        if let Some(find) = self.ui.find_mut() {
+            let o = with_gfx(|gfx| self.find_input.key(&mut find.field, gfx, area, name, mods, text));
+            if o == FieldOutcome::Edited {
+                self.ui.find_edited(now);
+            }
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        None
+    }
+
+    fn apply_find_control(&mut self, control: FindControl, now: Instant) {
+        match control {
+            FindControl::Case => {
+                if let Some(find) = self.ui.find_mut() {
+                    find.options.match_case = !find.options.match_case;
+                }
+                self.ui.find_edited(now);
+            }
+            FindControl::Word => {
+                if let Some(find) = self.ui.find_mut() {
+                    find.options.whole_word = !find.options.whole_word;
+                }
+                self.ui.find_edited(now);
+            }
+            FindControl::Regex => {
+                if let Some(find) = self.ui.find_mut() {
+                    find.options.regex = !find.options.regex;
+                }
+                self.ui.find_edited(now);
+            }
+            FindControl::Previous => self.ui.find_step(true, now),
+            FindControl::Next => self.ui.find_step(false, now),
+            FindControl::Close => {
+                self.ui.find_close();
+                self.find_input.close_menu();
+            }
+            FindControl::Field | FindControl::Text => {}
+        }
+    }
+}
+
+fn single_line_preview(text: &str, max_chars: usize) -> String {
+    text.split_whitespace()
+        .scan(0usize, |chars, word| {
+            *chars += word.chars().count() + 1;
+            (*chars <= max_chars).then_some(word)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_elapsed(age: u64) -> String {
+    match (age / 3600, (age / 60) % 60, age % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
+        (hours, minutes, seconds) => format!("{hours}h {minutes:02}m {seconds:02}s"),
+    }
+}
+
+#[cfg(test)]
+impl OpenCodePane {
+    fn outgoing_hit_rect(&self, target: &OutgoingHit) -> Option<Rect> {
+        self.outgoing_hits.iter().rev().find_map(|(r, h)| (h == target).then_some(*r))
+    }
+
+    fn find_hit_rect(&self, target: FindControl) -> Option<Rect> {
+        self.find_hits.iter().rev().find_map(|(r, h)| (*h == target).then_some(*r))
+    }
+
+    fn paste_into_composer(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {
+        self.composer.paste_text(plain, html, as_plain)
+    }
+}

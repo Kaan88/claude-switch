@@ -390,6 +390,8 @@ pub struct Model {
     markdown: Option<io::Result<Document>>,
     /// True when items are pushed in memory instead of read from a Claude transcript file.
     in_memory: bool,
+    /// Set by `earlier()` on an in-memory model for its host (e.g. `OpenCodePane`) to take.
+    earlier_requested: AtomicBool,
     session: Option<String>,
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Event>,
@@ -525,6 +527,7 @@ impl Model {
             markdown_ticket: 0,
             markdown: None,
             in_memory: false,
+            earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
             rx,
@@ -815,6 +818,7 @@ impl Model {
             markdown_ticket: 0,
             markdown: None,
             in_memory: true,
+            earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
             rx,
@@ -886,7 +890,17 @@ impl Model {
         branch_cut(&self.items, &self.chat, item)
     }
     pub fn earlier(&self) {
-        let _ = self.tx.send(Command::Earlier(self.generation));
+        if self.in_memory {
+            self.earlier_requested.store(true, Ordering::Release);
+        } else {
+            let _ = self.tx.send(Command::Earlier(self.generation));
+        }
+    }
+
+    /// Takes a pending "Load earlier" request recorded by `earlier()` on an in-memory model.
+    #[allow(dead_code)] // Used by view::opencode until tabs wire it in.
+    pub fn take_earlier_requested(&self) -> bool {
+        self.earlier_requested.swap(false, Ordering::AcqRel)
     }
     pub fn select_agent(&self, agent: Option<&str>) {
         let _ = self.tx.send(Command::Select(agent.map(str::to_owned)));

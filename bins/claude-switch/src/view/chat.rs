@@ -52,6 +52,9 @@ pub use paint::strip_button;
 pub(in crate::view) use pasted::{line_breaks, paste_summary};
 pub(in crate::view) use queued::Each as QueuedEach;
 pub(in crate::view) use queued::Shown as QueuedShown;
+#[cfg(test)]
+pub(in crate::view) use queued::StreamQueued;
+pub(in crate::view) use rich_paste::pasted as rich_paste;
 pub use shortcuts::MenuMode;
 
 use std::path::PathBuf;
