@@ -1,0 +1,871 @@
+//! OpenCode tool projection: name mapping for Switch's icons and verbs, unified diff hunks,
+//! bounded output, and Code Mode (`execute`/`codemode`) inner-call unpacking.
+
+use std::collections::BTreeMap;
+
+use claude_switch_core::transcript::{Hunk, Item, ItemKind, Patch, ToolCard, ToolState};
+use serde_json::Value;
+
+/// Maximum displayed tool output per call (256 KiB, per docs/OPENCODE-CHAT-PLAN.md §7).
+pub(super) const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+const TRUNCATED_SUFFIX: &str = "\n… (output truncated at 256 KiB)";
+
+/// Maximum lines kept across hunks of one edit patch (matches `crates/core/src/transcript/chat.rs`).
+const MAX_PATCH_LINES: usize = 60;
+const MAX_PREVIEW_LINES: usize = 10;
+const MAX_LINE_CHARS: usize = 240;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_SUMMARY_CHARS: usize = 320;
+const MAX_COMMAND_CHARS: usize = 8192;
+const MAX_INNER_CALLS_RAW: usize = 512;
+const COMPACT_THRESHOLD: usize = 10;
+/// Maximum number of emitted rows per top-level tool part (must stay below reducer's block stride).
+pub(super) const MAX_TOOL_ROWS: usize = 48;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct InnerCall {
+    pub tool: String,
+    pub status: String,
+    pub input: Option<Value>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FilePatch {
+    pub file: String,
+    pub patch: String,
+    pub additions: Option<usize>,
+    pub deletions: Option<usize>,
+}
+
+/// Wire-level state of one tool call inside an assistant message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ToolPart {
+    pub id: String,
+    pub raw_name: String,
+    /// Partial JSON text streamed before `session.tool.called`.
+    pub input_text: String,
+    pub input: Option<Value>,
+    pub output: String,
+    pub error: Option<String>,
+    pub status: WireToolStatus,
+    pub metadata_error: bool,
+    pub files: Vec<FilePatch>,
+    pub inner_calls: Vec<InnerCall>,
+    pub created_ms: Option<i64>,
+    pub ran_ms: Option<i64>,
+    pub completed_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WireToolStatus {
+    #[default]
+    Streaming,
+    Running,
+    Completed,
+    Error,
+}
+
+impl ToolPart {
+    pub(super) fn new(id: String, raw_name: String, created_ms: Option<i64>) -> Self {
+        Self { id, raw_name, created_ms, ..Self::default() }
+    }
+
+    pub(super) fn is_codemode(&self) -> bool {
+        is_codemode_name(&self.raw_name)
+    }
+
+    pub(super) fn duration_ms(&self) -> Option<u64> {
+        let end = self.completed_ms?;
+        let start = self.ran_ms.or(self.created_ms)?;
+        u64::try_from(end.saturating_sub(start)).ok()
+    }
+
+    /// Merge metadata from a progress, terminal, or snapshot frame.
+    /// Does NOT clear existing `inner_calls` or `files` when omitted (the first Code Mode
+    /// progress frames carry only `{"background": true}`).
+    pub(super) fn apply_metadata(&mut self, metadata: Option<&Value>) {
+        let Some(meta) = metadata.and_then(Value::as_object) else { return };
+        if let Some(err) = meta.get("error").and_then(Value::as_bool) {
+            self.metadata_error = err;
+        }
+        if let Some(calls) = meta.get("toolCalls").and_then(Value::as_array) {
+            self.inner_calls = parse_inner_calls(calls);
+        }
+        if let Some(files) = meta.get("files").and_then(Value::as_array) {
+            let parsed = parse_file_patches(files);
+            if !parsed.is_empty() {
+                self.files = parsed;
+            }
+        }
+    }
+
+    /// Parse a tool part from a `GET /api/session/{id}/message` snapshot's `content[]` entry.
+    pub(super) fn from_snapshot(part: &Value) -> Option<Self> {
+        let id = part.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
+        let raw_name = part.get("name").and_then(Value::as_str).unwrap_or("tool").to_owned();
+        let mut tool = Self::new(id, raw_name, None);
+        if let Some(time) = part.get("time").and_then(Value::as_object) {
+            tool.created_ms = time.get("created").and_then(Value::as_i64);
+            tool.ran_ms = time.get("ran").and_then(Value::as_i64);
+            tool.completed_ms = time.get("completed").and_then(Value::as_i64);
+        }
+        let Some(state) = part.get("state").and_then(Value::as_object) else {
+            return Some(tool);
+        };
+        tool.status = match state.get("status").and_then(Value::as_str) {
+            Some("streaming") => WireToolStatus::Streaming,
+            Some("running") => WireToolStatus::Running,
+            Some("completed") => WireToolStatus::Completed,
+            Some("error") => WireToolStatus::Error,
+            _ => WireToolStatus::Running,
+        };
+        if let Some(input) = state.get("input") {
+            if let Some(s) = input.as_str() {
+                tool.input_text = truncate_bytes(s, MAX_COMMAND_CHARS);
+                if let Ok(parsed) = serde_json::from_str::<Value>(s)
+                    && parsed.is_object()
+                {
+                    tool.input = Some(parsed);
+                }
+            } else if !input.is_null() {
+                tool.input = Some(input.clone());
+            }
+        }
+        if let Some(content) = state.get("content") {
+            let text = extract_content_text(content);
+            if !text.is_empty() {
+                tool.output = truncate_output(&text);
+            }
+        }
+        if let Some(err) = state.get("error") {
+            tool.error = extract_error_text(err).map(|e| truncate_output(&e));
+        }
+        tool.apply_metadata(state.get("metadata"));
+        Some(tool)
+    }
+
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.id.len()
+            + self.raw_name.len()
+            + self.input_text.len()
+            + self.output.len()
+            + self.error.as_ref().map_or(0, String::len)
+            + self.files.iter().map(|f| f.file.len() + f.patch.len()).sum::<usize>()
+            + self.inner_calls.len() * 128
+            + 128
+    }
+
+    /// Project this wire tool call into one or more Switch `Item`s (1 row for normal tools,
+    /// 1 "Script" row + unpacked inner call rows for `execute`/`codemode`).
+    pub(super) fn project(&self, timestamp: Option<String>) -> Vec<Item> {
+        if self.is_codemode() { self.project_codemode(timestamp) } else { vec![self.project_direct(timestamp)] }
+    }
+
+    fn effective_state(&self) -> ToolState {
+        match self.status {
+            WireToolStatus::Streaming | WireToolStatus::Running => ToolState::Running,
+            WireToolStatus::Error => ToolState::Failed,
+            WireToolStatus::Completed => {
+                let inner_failed =
+                    self.inner_calls.iter().any(|c| matches!(c.status.as_str(), "error" | "interrupted"));
+                if self.metadata_error || inner_failed { ToolState::Failed } else { ToolState::Ok }
+            }
+        }
+    }
+
+    fn project_direct(&self, timestamp: Option<String>) -> Item {
+        let state = self.effective_state();
+        let input = self.input.as_ref();
+        let mapped = map_tool_name(&self.raw_name, input);
+        let output = combine_output(&self.output, self.error.as_deref());
+        let (summary, file_path, card) = build_tool_view(&mapped, input, &self.input_text, &output, state, &self.files);
+        Item {
+            timestamp,
+            kind: ItemKind::Tool {
+                id: self.id.clone(),
+                name: mapped,
+                summary,
+                file_path,
+                state,
+                duration_ms: self.duration_ms(),
+                pictures: Vec::new(),
+                subagent: None,
+                card,
+                denial: None,
+            },
+        }
+    }
+
+    fn project_codemode(&self, timestamp: Option<String>) -> Vec<Item> {
+        let state = self.effective_state();
+        let code = self.input.as_ref().and_then(|v| v.get("code").and_then(Value::as_str)).unwrap_or(&self.input_text);
+        let code_bounded = truncate_bytes(code, MAX_COMMAND_CHARS);
+        let summary = first_non_empty_line(&code_bounded)
+            .map(|l| short_chars(l, MAX_SUMMARY_CHARS))
+            .unwrap_or_else(|| "Code Mode script".to_owned());
+        let output = combine_output(&self.output, self.error.as_deref());
+        let result = output_lines(&output);
+        let card = Some(ToolCard::Shell {
+            command: if code_bounded.is_empty() { "Code Mode script".to_owned() } else { code_bounded },
+            result,
+        });
+
+        let mut rows = Vec::with_capacity(1 + self.inner_calls.len().min(COMPACT_THRESHOLD + 4));
+        rows.push(Item {
+            timestamp: timestamp.clone(),
+            kind: ItemKind::Tool {
+                id: self.id.clone(),
+                name: "Script".to_owned(),
+                summary,
+                file_path: None,
+                state,
+                duration_ms: self.duration_ms(),
+                pictures: Vec::new(),
+                subagent: None,
+                card,
+                denial: None,
+            },
+        });
+
+        let projected_inner = self.project_inner_calls(&timestamp);
+        rows.extend(projected_inner.into_iter().take(MAX_TOOL_ROWS - 1));
+        rows
+    }
+
+    fn project_inner_calls(&self, timestamp: &Option<String>) -> Vec<Item> {
+        if self.inner_calls.is_empty() {
+            return Vec::new();
+        }
+        let duration = self.duration_ms();
+        let mut raw_entries: Vec<InnerRow> = self
+            .inner_calls
+            .iter()
+            .enumerate()
+            .map(|(idx, call)| {
+                let state = match call.status.as_str() {
+                    "running" => ToolState::Running,
+                    "error" | "interrupted" => ToolState::Failed,
+                    "completed" => ToolState::Ok,
+                    _ if matches!(self.status, WireToolStatus::Streaming | WireToolStatus::Running) => {
+                        ToolState::Running
+                    }
+                    _ => ToolState::Ok,
+                };
+                let input = call.input.as_ref();
+                let mapped = map_tool_name(&call.tool, input);
+                let inner_output = inner_call_output(call);
+                let matching_files = matching_files_for_inner(&mapped, input, &self.files);
+                let (summary, file_path, card) =
+                    build_tool_view(&mapped, input, "", &inner_output, state, &matching_files);
+                InnerRow { id: format!("{}:{idx}", self.id), name: mapped, summary, file_path, state, card, count: 1 }
+            })
+            .collect();
+
+        if raw_entries.len() > COMPACT_THRESHOLD {
+            raw_entries = compact_inner_rows(raw_entries, &self.id);
+        }
+
+        raw_entries
+            .into_iter()
+            .map(|r| {
+                let summary = if r.count > 1 {
+                    if r.summary.is_empty() {
+                        format!("×{}", r.count)
+                    } else {
+                        format!("{} (×{})", r.summary, r.count)
+                    }
+                } else {
+                    r.summary
+                };
+                Item {
+                    timestamp: timestamp.clone(),
+                    kind: ItemKind::Tool {
+                        id: r.id,
+                        name: r.name,
+                        summary,
+                        file_path: if r.count > 1 { None } else { r.file_path },
+                        state: r.state,
+                        duration_ms: duration,
+                        pictures: Vec::new(),
+                        subagent: None,
+                        card: r.card,
+                        denial: None,
+                    },
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InnerRow {
+    id: String,
+    name: String,
+    summary: String,
+    file_path: Option<String>,
+    state: ToolState,
+    card: Option<ToolCard>,
+    count: usize,
+}
+
+/// Above 10 inner calls: collapse consecutive equal completed calls, and if still above 10,
+/// keep every failed and running call visible while summarizing excess completed calls by tool
+/// name with counts.
+fn compact_inner_rows(rows: Vec<InnerRow>, parent_id: &str) -> Vec<InnerRow> {
+    // Pass 1: collapse consecutive equal Ok calls (never collapse Running or Failed).
+    let mut collapsed: Vec<InnerRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let same_as_prev = row.state == ToolState::Ok
+            && collapsed.last().is_some_and(|prev| {
+                prev.state == ToolState::Ok
+                    && prev.name == row.name
+                    && prev.summary == row.summary
+                    && prev.file_path == row.file_path
+                    && prev.card.is_none()
+                    && row.card.is_none()
+            });
+        if same_as_prev {
+            if let Some(prev) = collapsed.last_mut() {
+                prev.count += row.count;
+            }
+        } else {
+            collapsed.push(row);
+        }
+    }
+    if collapsed.len() <= COMPACT_THRESHOLD {
+        return collapsed;
+    }
+
+    // Pass 2: collapse non-adjacent equal Ok calls in first-seen order.
+    let mut deduped: Vec<InnerRow> = Vec::with_capacity(collapsed.len());
+    let mut ok_index: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for row in collapsed {
+        if row.state == ToolState::Ok && row.card.is_none() {
+            let key = (row.name.clone(), row.summary.clone());
+            if let Some(&pos) = ok_index.get(&key) {
+                deduped[pos].count += row.count;
+                continue;
+            }
+            ok_index.insert(key, deduped.len());
+        }
+        deduped.push(row);
+    }
+    if deduped.len() <= COMPACT_THRESHOLD {
+        return deduped;
+    }
+
+    // Pass 3: keep every Failed and Running row unconditionally (up to MAX_TOOL_ROWS - 2),
+    // keep the leading Ok rows that fit within COMPACT_THRESHOLD - 1, and roll up the rest into
+    // one counted summary row so the list stays compact and readable.
+    let special_count = deduped.iter().filter(|r| r.state != ToolState::Ok).count();
+    let ok_budget = COMPACT_THRESHOLD.saturating_sub(1).saturating_sub(special_count);
+    let mut out = Vec::with_capacity(COMPACT_THRESHOLD.max(special_count + 1));
+    let mut ok_kept = 0usize;
+    let mut rolled_total = 0usize;
+    let mut rolled_by_tool: BTreeMap<String, usize> = BTreeMap::new();
+    for row in deduped {
+        if row.state != ToolState::Ok {
+            out.push(row);
+        } else if ok_kept < ok_budget {
+            ok_kept += 1;
+            out.push(row);
+        } else {
+            rolled_total += row.count;
+            *rolled_by_tool.entry(row.name).or_default() += row.count;
+        }
+    }
+    if rolled_total > 0 {
+        let breakdown: Vec<String> =
+            rolled_by_tool.into_iter().map(|(name, n)| if n > 1 { format!("{name} ×{n}") } else { name }).collect();
+        out.push(InnerRow {
+            id: format!("{parent_id}:more"),
+            name: "Script".to_owned(),
+            summary: format!("{rolled_total} more calls ({})", breakdown.join(", ")),
+            file_path: None,
+            state: ToolState::Ok,
+            card: None,
+            count: 1,
+        });
+    }
+    out
+}
+
+pub(super) fn is_codemode_name(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "execute" | "codemode")
+}
+
+/// Map OpenCode tool names to the names `view/ui/rows.rs` recognizes for icons and verbs.
+pub(super) fn map_tool_name(raw: &str, input: Option<&Value>) -> String {
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "shell" | "bash" | "powershell" | "terminal" => "Bash".to_owned(),
+        "read" | "read_file" | "view" => "Read".to_owned(),
+        "edit" | "str_replace" | "patch" | "apply_patch" => "Edit".to_owned(),
+        "write" | "write_file" | "create" => "Write".to_owned(),
+        "grep" | "search" | "ripgrep" => "Grep".to_owned(),
+        "glob" | "list" | "find" | "ls" => "Glob".to_owned(),
+        "webfetch" | "web_fetch" | "fetch" => "WebFetch".to_owned(),
+        "websearch" | "web_search" => "WebSearch".to_owned(),
+        "todowrite" | "todo_write" | "todoread" | "todo" | "task_list" | "taskcreate" | "taskupdate" | "tasks" => {
+            "TodoWrite".to_owned()
+        }
+        "subagent" | "agent" | "task" => "Agent".to_owned(),
+        "question" | "ask_user_question" => "AskUserQuestion".to_owned(),
+        "execute" | "codemode" => "Script".to_owned(),
+        "bun" => match input.and_then(|v| v.get("method").and_then(Value::as_str)).map(str::to_ascii_lowercase) {
+            Some(ref m) if matches!(m.as_str(), "shell" | "spawn" | "exec" | "$") => "Bash".to_owned(),
+            Some(ref m) if matches!(m.as_str(), "read" | "file") => "Read".to_owned(),
+            Some(ref m) if m == "write" => "Write".to_owned(),
+            Some(ref m) if m == "fetch" => "WebFetch".to_owned(),
+            Some(m) if !m.is_empty() => short_chars(&format!("Bun.{m}"), 120),
+            _ => "Bun".to_owned(),
+        },
+        _ => short_chars(raw, 120),
+    }
+}
+
+fn build_tool_view(
+    mapped: &str,
+    input: Option<&Value>,
+    raw_input: &str,
+    output: &str,
+    state: ToolState,
+    files: &[FilePatch],
+) -> (String, Option<String>, Option<ToolCard>) {
+    match mapped {
+        "Bash" => {
+            let cmd = input
+                .and_then(|v| v.get("command").or_else(|| v.get("cmd")).and_then(Value::as_str))
+                .unwrap_or(raw_input);
+            let cmd_bounded = truncate_bytes(cmd, MAX_COMMAND_CHARS);
+            let summary = short_chars(cmd_bounded.trim(), MAX_SUMMARY_CHARS);
+            let card = Some(ToolCard::Shell { command: cmd_bounded, result: output_lines(output) });
+            (summary, None, card)
+        }
+        "Read" => {
+            let path = extract_path(input);
+            let summary = path.clone().unwrap_or_else(|| short_chars(raw_input, MAX_SUMMARY_CHARS));
+            let card = shell_output_card(&summary, output);
+            (summary, path, card)
+        }
+        "Edit" | "Write" => {
+            let path = extract_path(input)
+                .or_else(|| files.first().map(|f| f.file.clone()).filter(|p| p.len() <= MAX_PATH_BYTES));
+            let summary = path.clone().unwrap_or_else(|| short_chars(raw_input, MAX_SUMMARY_CHARS));
+            let card = build_edit_card(mapped, path.as_deref(), input, state, files);
+            (summary, path, card)
+        }
+        "Grep" => {
+            let pattern =
+                input.and_then(|v| v.get("pattern").or_else(|| v.get("query")).and_then(Value::as_str)).unwrap_or("");
+            let path = extract_path(input);
+            let summary = match (pattern.is_empty(), path) {
+                (false, Some(p)) => short_chars(&format!("{pattern} in {p}"), MAX_SUMMARY_CHARS),
+                (false, None) => short_chars(pattern, MAX_SUMMARY_CHARS),
+                (true, Some(p)) => short_chars(&p, MAX_SUMMARY_CHARS),
+                (true, None) => short_chars(raw_input, MAX_SUMMARY_CHARS),
+            };
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        "Glob" => {
+            let pattern =
+                input.and_then(|v| v.get("pattern").or_else(|| v.get("glob")).and_then(Value::as_str)).unwrap_or("");
+            let path = extract_path(input);
+            let summary = match (pattern.is_empty(), path) {
+                (false, Some(p)) => short_chars(&format!("{pattern} in {p}"), MAX_SUMMARY_CHARS),
+                (false, None) => short_chars(pattern, MAX_SUMMARY_CHARS),
+                (true, Some(p)) => short_chars(&p, MAX_SUMMARY_CHARS),
+                (true, None) => short_chars(raw_input, MAX_SUMMARY_CHARS),
+            };
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        "WebFetch" => {
+            let url = input.and_then(|v| v.get("url").and_then(Value::as_str)).unwrap_or(raw_input);
+            let summary = short_chars(url, MAX_SUMMARY_CHARS);
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        "WebSearch" => {
+            let query = input.and_then(|v| v.get("query").and_then(Value::as_str)).unwrap_or(raw_input);
+            let summary = short_chars(query, MAX_SUMMARY_CHARS);
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        "TodoWrite" => {
+            let summary = input
+                .and_then(|v| v.get("todos").or_else(|| v.get("tasks")).and_then(Value::as_array))
+                .map(|a| format!("{} items", a.len()))
+                .unwrap_or_default();
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        "Agent" => {
+            let desc = input.and_then(|v| v.get("description").and_then(Value::as_str)).filter(|s| !s.is_empty());
+            let agent = input.and_then(|v| v.get("agent").or_else(|| v.get("subagent_type")).and_then(Value::as_str));
+            let summary = match (agent, desc) {
+                (Some(a), Some(d)) => short_chars(&format!("{a}: {d}"), MAX_SUMMARY_CHARS),
+                (None, Some(d)) => short_chars(d, MAX_SUMMARY_CHARS),
+                (Some(a), None) => short_chars(a, MAX_SUMMARY_CHARS),
+                (None, None) => short_chars(raw_input, MAX_SUMMARY_CHARS),
+            };
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        "AskUserQuestion" => {
+            let summary = input
+                .and_then(|v| v.get("questions").and_then(Value::as_array))
+                .and_then(|arr| arr.first())
+                .and_then(|q| q.get("question").or_else(|| q.get("header")).and_then(Value::as_str))
+                .map(|s| short_chars(s, MAX_SUMMARY_CHARS))
+                .unwrap_or_default();
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+        _ => {
+            let summary = first_string_field(input)
+                .map(|s| short_chars(s, MAX_SUMMARY_CHARS))
+                .unwrap_or_else(|| short_chars(raw_input, MAX_SUMMARY_CHARS));
+            let card = shell_output_card(&summary, output);
+            (summary, None, card)
+        }
+    }
+}
+
+fn shell_output_card(header: &str, output: &str) -> Option<ToolCard> {
+    if output.trim().is_empty() {
+        return None;
+    }
+    Some(ToolCard::Shell { command: short_chars(header, MAX_SUMMARY_CHARS), result: output_lines(output) })
+}
+
+fn build_edit_card(
+    mapped: &str,
+    path: Option<&str>,
+    input: Option<&Value>,
+    state: ToolState,
+    files: &[FilePatch],
+) -> Option<ToolCard> {
+    let path = path.filter(|p| !p.is_empty() && p.len() <= MAX_PATH_BYTES)?;
+    let file_patch = files.iter().find(|f| f.file == path).or_else(|| files.first());
+    let hunks = if state == ToolState::Failed {
+        Vec::new()
+    } else {
+        file_patch.map(|f| parse_unified_patch(&f.patch)).unwrap_or_default()
+    };
+
+    let (preview_added, preview_removed, preview_lines) = edit_preview_from_input(mapped, input);
+    let (patch_added, patch_removed, patch_preview) =
+        if !hunks.is_empty() { counts_and_preview_from_hunks(&hunks) } else { (0, 0, Vec::new()) };
+    let added =
+        file_patch.and_then(|f| f.additions).unwrap_or(if !hunks.is_empty() { patch_added } else { preview_added });
+    let removed =
+        file_patch.and_then(|f| f.deletions).unwrap_or(if !hunks.is_empty() { patch_removed } else { preview_removed });
+    let lines = if !preview_lines.is_empty() { preview_lines } else { patch_preview };
+    let patch = (!hunks.is_empty()).then(|| Box::new(Patch { hunks }));
+
+    Some(ToolCard::Edit { path: path.to_owned(), added, removed, lines, patch })
+}
+
+fn edit_preview_from_input(mapped: &str, input: Option<&Value>) -> (usize, usize, Vec<String>) {
+    let Some(input) = input else { return (0, 0, Vec::new()) };
+    let (old_str, new_str) = if mapped == "Write" {
+        ("", input.get("content").and_then(Value::as_str).unwrap_or(""))
+    } else {
+        let old = input.get("oldString").or_else(|| input.get("old_string")).and_then(Value::as_str).unwrap_or("");
+        let new = input.get("newString").or_else(|| input.get("new_string")).and_then(Value::as_str).unwrap_or("");
+        (old, new)
+    };
+    if old_str.is_empty() && new_str.is_empty() {
+        return (0, 0, Vec::new());
+    }
+    let (mut old, mut new) = (old_str.lines(), new_str.lines());
+    while let (Some(a), Some(b)) = (old.clone().next(), new.clone().next()) {
+        if a != b {
+            break;
+        }
+        old.next();
+        new.next();
+    }
+    while let (Some(a), Some(b)) = (old.clone().next_back(), new.clone().next_back()) {
+        if a != b {
+            break;
+        }
+        old.next_back();
+        new.next_back();
+    }
+    let added = new.clone().count();
+    let removed = old.clone().count();
+    let lines = old
+        .take(MAX_PREVIEW_LINES)
+        .map(|s| format!("− {}", short_chars(s, 180)))
+        .chain(new.take(MAX_PREVIEW_LINES).map(|s| format!("+ {}", short_chars(s, 180))))
+        .collect();
+    (added, removed, lines)
+}
+
+fn counts_and_preview_from_hunks(hunks: &[Hunk]) -> (usize, usize, Vec<String>) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut del_lines = Vec::new();
+    let mut add_lines = Vec::new();
+    for hunk in hunks {
+        for line in &hunk.lines {
+            if let Some(rest) = line.strip_prefix('-') {
+                removed += 1;
+                if del_lines.len() < MAX_PREVIEW_LINES {
+                    del_lines.push(format!("− {}", short_chars(rest, 180)));
+                }
+            } else if let Some(rest) = line.strip_prefix('+') {
+                added += 1;
+                if add_lines.len() < MAX_PREVIEW_LINES {
+                    add_lines.push(format!("+ {}", short_chars(rest, 180)));
+                }
+            }
+        }
+    }
+    del_lines.extend(add_lines);
+    (added, removed, del_lines)
+}
+
+/// Parses a standard unified diff (such as OpenCode's `metadata.files[].patch`) into bounded
+/// Switch `Hunk`s. Never panics on malformed input.
+pub(super) fn parse_unified_patch(raw: &str) -> Vec<Hunk> {
+    let mut out: Vec<Hunk> = Vec::new();
+    let mut kept = 0usize;
+    let mut current: Option<(usize, usize, Vec<String>)> = None;
+
+    let flush = |current: &mut Option<(usize, usize, Vec<String>)>, out: &mut Vec<Hunk>, kept: &mut usize| {
+        let Some((old_start, new_start, lines)) = current.take() else { return };
+        if lines.is_empty() {
+            return;
+        }
+        let room = MAX_PATCH_LINES.saturating_sub(*kept);
+        if room == 0 {
+            if let Some(last) = out.last_mut() {
+                last.more = last.more.saturating_add(lines.len());
+            }
+            return;
+        }
+        let more = lines.len().saturating_sub(room);
+        *kept += lines.len().min(room);
+        out.push(Hunk {
+            old_start,
+            new_start,
+            lines: lines.into_iter().take(room).map(|l| short_chars(&l, MAX_LINE_CHARS)).collect(),
+            more,
+        });
+    };
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((old_start, new_start)) = parse_hunk_header(line) {
+            flush(&mut current, &mut out, &mut kept);
+            current = Some((old_start, new_start, Vec::new()));
+            continue;
+        }
+        let Some((_, _, lines)) = current.as_mut() else { continue };
+        if line.starts_with("Index:") || line.starts_with("diff --git") || line.starts_with("===") {
+            flush(&mut current, &mut out, &mut kept);
+            continue;
+        }
+        if line.starts_with('\\') {
+            // "\ No newline at end of file"
+            continue;
+        }
+        if line.starts_with([' ', '-', '+']) {
+            lines.push(line.to_owned());
+        } else if line.is_empty() {
+            // Trailing newline after the last line of the patch ends the split iterator with "".
+            continue;
+        } else {
+            flush(&mut current, &mut out, &mut kept);
+        }
+    }
+    flush(&mut current, &mut out, &mut kept);
+    out
+}
+
+/// Parses `@@ -<old>[,<n>] +<new>[,<m>] @@...` into `(old_start, new_start)`.
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start: usize = old_part.split(',').next()?.parse().ok()?;
+    let new_start: usize = new_part.split(',').next()?.parse().ok()?;
+    Some((old_start, new_start))
+}
+
+fn parse_inner_calls(calls: &[Value]) -> Vec<InnerCall> {
+    calls
+        .iter()
+        .take(MAX_INNER_CALLS_RAW)
+        .filter_map(|v| {
+            let obj = v.as_object()?;
+            let tool = obj.get("tool").or_else(|| obj.get("name")).and_then(Value::as_str)?.to_owned();
+            let status = obj.get("status").and_then(Value::as_str).unwrap_or("running").to_owned();
+            let input = obj.get("input").filter(|v| !v.is_null()).cloned();
+            let metadata = obj.get("metadata").filter(|v| !v.is_null()).cloned();
+            Some(InnerCall { tool, status, input, metadata })
+        })
+        .collect()
+}
+
+fn parse_file_patches(files: &[Value]) -> Vec<FilePatch> {
+    files
+        .iter()
+        .take(64)
+        .filter_map(|v| {
+            let obj = v.as_object()?;
+            let file = obj.get("file").or_else(|| obj.get("path")).and_then(Value::as_str)?.to_owned();
+            let patch = obj.get("patch").and_then(Value::as_str).unwrap_or("").to_owned();
+            let additions = obj.get("additions").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let deletions = obj.get("deletions").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            Some(FilePatch { file, patch, additions, deletions })
+        })
+        .collect()
+}
+
+fn matching_files_for_inner(mapped: &str, input: Option<&Value>, outer_files: &[FilePatch]) -> Vec<FilePatch> {
+    if !matches!(mapped, "Edit" | "Write") || outer_files.is_empty() {
+        return Vec::new();
+    }
+    if let Some(path) = extract_path(input) {
+        outer_files.iter().filter(|f| f.file == path).cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn inner_call_output(call: &InnerCall) -> String {
+    let Some(meta) = call.metadata.as_ref().and_then(Value::as_object) else {
+        return String::new();
+    };
+    if let Some(out) = meta.get("output").and_then(Value::as_str) {
+        return truncate_output(out);
+    }
+    if let Some(err) = meta.get("error").and_then(extract_error_text) {
+        return truncate_output(&err);
+    }
+    String::new()
+}
+
+fn extract_path(input: Option<&Value>) -> Option<String> {
+    let obj = input?.as_object()?;
+    for key in ["path", "filePath", "file_path", "file"] {
+        if let Some(p) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= MAX_PATH_BYTES) {
+            return Some(p.to_owned());
+        }
+    }
+    None
+}
+
+fn first_string_field(input: Option<&Value>) -> Option<&str> {
+    let obj = input?.as_object()?;
+    for key in ["command", "path", "url", "query", "pattern", "description", "text"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Some(s);
+        }
+    }
+    obj.values().find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+}
+
+pub(super) fn extract_content_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_owned();
+    }
+    let Some(arr) = content.as_array() else { return String::new() };
+    let mut out = String::new();
+    for item in arr {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+            if out.len() > MAX_TOOL_OUTPUT_BYTES + 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn extract_error_text(error: &Value) -> Option<String> {
+    if let Some(s) = error.as_str().filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    let obj = error.as_object()?;
+    if let Some(msg) = obj.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(msg.to_owned());
+    }
+    obj.get("type").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn combine_output(output: &str, error: Option<&str>) -> String {
+    match (output.is_empty(), error.filter(|e| !e.is_empty())) {
+        (true, None) => String::new(),
+        (false, None) => output.to_owned(),
+        (true, Some(e)) => e.to_owned(),
+        (false, Some(e)) => {
+            if output.contains(e) {
+                output.to_owned()
+            } else {
+                truncate_output(&format!("{output}\n{e}"))
+            }
+        }
+    }
+}
+
+fn output_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect()
+}
+
+/// Truncate tool output to `MAX_TOOL_OUTPUT_BYTES` (256 KiB) with a visible truncation notice.
+pub(super) fn truncate_output(text: &str) -> String {
+    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return text.to_owned();
+    }
+    let budget = MAX_TOOL_OUTPUT_BYTES.saturating_sub(TRUNCATED_SUFFIX.len());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    out.push_str(&text[..end]);
+    out.push_str(TRUNCATED_SUFFIX);
+    out
+}
+
+pub(super) fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&text[..end]);
+    out.push('…');
+    out
+}
+
+pub(super) fn short_chars(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| !l.is_empty())
+}

@@ -1,1 +1,1712 @@
-//! One chat's state: inputs in, effects out (see `types`). No threads, files or network here.
+//! One chat's state: inputs in, effects out (see `types`). No threads, files, network or clock
+//! of its own.
+
+mod asks;
+mod reducer;
+mod send;
+mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use self::asks::{
+    AskKind, AsksState, MAX_CATALOG_RETRIES, catalog_retry_delay, parse_agents, parse_model_ref, parse_models,
+};
+use self::reducer::Conversation;
+use self::send::{
+    CreatingSession, MAX_CONNECTED_RETRIES, MAX_PROMPT_BYTES, Outbox, OutboxActions, RETRY_DELAY, format_refusal,
+    generate_id,
+};
+use crate::opencode_chat::types::{
+    Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, RunState, Status,
+    Update,
+};
+
+const MAX_SEEN_EVENT_IDS: usize = 8192;
+const MAX_BUFFERED_EVENTS: usize = 4096;
+const GAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug)]
+enum PendingCall {
+    CreateSession { id: String },
+    SyncSession { generation: u64 },
+    SyncMessages { generation: u64 },
+    SyncInbox { generation: u64 },
+    SyncActive { generation: u64 },
+    SyncPermissions { generation: u64 },
+    SyncForms { generation: u64 },
+    RefreshSession { generation: u64 },
+    RefreshMessages { generation: u64 },
+    RefreshInbox { generation: u64 },
+    RefreshActive { generation: u64 },
+    EarlierMessages { generation: u64 },
+    FetchMessage { generation: u64, id: String, for_outbox_check: bool },
+    Children { generation: u64, parent: String },
+    RefreshPermissions { generation: u64, session: String },
+    RefreshForms { generation: u64, session: String },
+    Agents { generation: u64 },
+    Models { generation: u64 },
+    Prompt { id: String },
+    CancelInbox { id: String },
+    Interrupt,
+    SetAgent { agent: String },
+    SetModel { model: ModelRef },
+    PermissionReply { session: String, id: String, decision: Decision },
+    FormReply { session: String, id: String },
+    FormCancel { session: String, id: String },
+}
+
+struct SyncState {
+    generation: u64,
+    pending_session: bool,
+    pending_messages: bool,
+    pending_inbox: bool,
+    pending_active: bool,
+    pending_permissions: bool,
+    pending_forms: bool,
+    session_body: Option<Value>,
+    messages_body: Option<Value>,
+    inbox_body: Option<Value>,
+    active_body: Option<Value>,
+    permissions_body: Option<Value>,
+    forms_body: Option<Value>,
+    buffered_events: Vec<Value>,
+    overflowed: bool,
+}
+
+impl SyncState {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            pending_session: true,
+            pending_messages: true,
+            pending_inbox: true,
+            pending_active: true,
+            pending_permissions: true,
+            pending_forms: true,
+            session_body: None,
+            messages_body: None,
+            inbox_body: None,
+            active_body: None,
+            permissions_body: None,
+            forms_body: None,
+            buffered_events: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    fn all_settled(&self) -> bool {
+        !self.pending_session
+            && !self.pending_messages
+            && !self.pending_inbox
+            && !self.pending_active
+            && !self.pending_permissions
+            && !self.pending_forms
+    }
+}
+
+pub struct Chat {
+    folder: PathBuf,
+    session: Option<String>,
+    project: Option<String>,
+    title: Option<String>,
+    /// Server-confirmed agent (or pre-creation choice before a session exists).
+    agent: Option<String>,
+    /// Server-confirmed model (or pre-creation choice before a session exists).
+    model: Option<ModelRef>,
+    /// Pre-creation agent/model choice, passed into `CreateSession`.
+    desired_agent: Option<String>,
+    desired_model: Option<ModelRef>,
+    /// Serialized post-creation agent/model change state.
+    in_flight_agent: Option<String>,
+    queued_agent: Option<String>,
+    in_flight_model: Option<ModelRef>,
+    queued_model: Option<ModelRef>,
+
+    agents: Vec<crate::opencode_chat::types::AgentInfo>,
+    models: Vec<crate::opencode_chat::types::ModelInfo>,
+    agents_retries: u8,
+    models_retries: u8,
+    agents_retry_at: Option<Instant>,
+    models_retry_at: Option<Instant>,
+
+    link: LinkState,
+    connected: bool,
+    generation: u64,
+    run: RunState,
+    loaded: bool,
+    staged_revert: bool,
+    notice: Option<String>,
+
+    conversation: Conversation,
+    outbox: Outbox,
+    asks: AsksState,
+
+    sync: Option<SyncState>,
+    next_ticket: u64,
+    pending_calls: HashMap<u64, PendingCall>,
+
+    seen_events: HashSet<String>,
+    seen_event_order: VecDeque<String>,
+
+    gap_poll_at: Option<Instant>,
+    scheduled_wake: Option<Instant>,
+    last_status: Option<Status>,
+}
+
+impl Chat {
+    pub fn new(attach: Attach) -> Self {
+        let has_session = attach.session.is_some();
+        let outbox = Outbox::from_unsent(attach.unsent, has_session);
+        Self {
+            folder: attach.folder,
+            session: attach.session,
+            project: attach.project,
+            title: None,
+            agent: None,
+            model: None,
+            desired_agent: None,
+            desired_model: None,
+            in_flight_agent: None,
+            queued_agent: None,
+            in_flight_model: None,
+            queued_model: None,
+            agents: Vec::new(),
+            models: Vec::new(),
+            agents_retries: 0,
+            models_retries: 0,
+            agents_retry_at: None,
+            models_retry_at: None,
+            link: LinkState::Connecting,
+            connected: false,
+            generation: 0,
+            run: RunState::Idle,
+            loaded: !has_session,
+            staged_revert: false,
+            notice: None,
+            conversation: Conversation::default(),
+            outbox,
+            asks: AsksState::default(),
+            sync: None,
+            next_ticket: 1,
+            pending_calls: HashMap::new(),
+            seen_events: HashSet::new(),
+            seen_event_order: VecDeque::new(),
+            gap_poll_at: None,
+            scheduled_wake: None,
+            last_status: None,
+        }
+    }
+
+    fn call(&mut self, effects: &mut Vec<Effect>, request: Request, kind: PendingCall) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        self.pending_calls.insert(ticket, kind);
+        effects.push(Effect::Call { ticket, request });
+        ticket
+    }
+
+    fn sending_blocked_reason(&self) -> Option<String> {
+        if let LinkState::Unsupported { why, .. } = &self.link {
+            return Some(if why.is_empty() {
+                "Sending is disabled for this OpenCode version.".to_owned()
+            } else {
+                format!("Sending is disabled: {why}")
+            });
+        }
+        if self.staged_revert {
+            return Some(
+                "This session has a staged revert in OpenCode. Resolve it in OpenCode before sending.".to_owned(),
+            );
+        }
+        None
+    }
+
+    fn handle_connected(&mut self, now: Instant, generation: u64, version: String, effects: &mut Vec<Effect>) {
+        if generation < self.generation {
+            return;
+        }
+        self.generation = generation;
+        self.connected = true;
+        if !matches!(self.link, LinkState::Unsupported { .. }) {
+            self.link = LinkState::Ready { version };
+        }
+        self.agents_retries = 0;
+        self.models_retries = 0;
+        self.agents_retry_at = None;
+        self.models_retry_at = None;
+        self.asks.reset_settled_for_generation();
+        self.conversation.loading_earlier = false;
+        self.in_flight_agent = None;
+        self.in_flight_model = None;
+
+        // Always fetch agents and models for the folder.
+        self.call(effects, Request::Agents { folder: self.folder.clone() }, PendingCall::Agents { generation });
+        self.call(effects, Request::Models { folder: self.folder.clone() }, PendingCall::Models { generation });
+
+        let Some(session) = self.session.clone() else {
+            self.loaded = true;
+            self.sync = None;
+            // Reset connected-retry counts on a new connection before retrying CreateSession.
+            let _ = self.outbox.on_connected(generation, false);
+            // If the user already sent a message before connecting, create the session now.
+            self.maybe_create_session(now, effects);
+            return;
+        };
+
+        // Start a synchronized snapshot cycle for this generation; events arriving meanwhile are
+        // buffered and replayed over the snapshots by identity.
+        self.sync = Some(SyncState::new(generation));
+        self.call(effects, Request::Session { session: session.clone() }, PendingCall::SyncSession { generation });
+        self.call(
+            effects,
+            Request::Messages { session: session.clone(), cursor: None },
+            PendingCall::SyncMessages { generation },
+        );
+        let sync_inbox_ticket =
+            self.call(effects, Request::Inbox { session: session.clone() }, PendingCall::SyncInbox { generation });
+        self.call(effects, Request::Active, PendingCall::SyncActive { generation });
+        self.call(
+            effects,
+            Request::Permissions { session: session.clone() },
+            PendingCall::SyncPermissions { generation },
+        );
+        self.call(effects, Request::Forms { session: session.clone() }, PendingCall::SyncForms { generation });
+        self.call(
+            effects,
+            Request::Children { parent: session.clone() },
+            PendingCall::Children { generation, parent: session.clone() },
+        );
+
+        // Reconcile uncertain / `Attach.unsent` / previously-in-flight prompts against the server.
+        let check_ids = self.outbox.on_connected(generation, true);
+        self.outbox.mark_inbox_check_in_flight(sync_inbox_ticket);
+        for id in check_ids {
+            let msg_ticket = self.call(
+                effects,
+                Request::Message { session: session.clone(), id: id.clone() },
+                PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true },
+            );
+            self.outbox.mark_message_check_in_flight(&id, msg_ticket);
+        }
+
+        // Dispatch any `NotSent` prompts queued while disconnected, and any queued agent/model changes.
+        self.dispatch_pending_sends(now, effects);
+        self.dispatch_pending_selections(effects);
+    }
+
+    fn handle_link(&mut self, link: LinkState) {
+        self.connected = matches!(link, LinkState::Ready { .. });
+        if !self.connected {
+            self.sync = None;
+            self.conversation.loading_earlier = false;
+            self.gap_poll_at = None;
+            self.outbox.on_disconnected();
+        }
+        self.link = link;
+    }
+
+    fn handle_event(&mut self, now: Instant, generation: u64, event: Value, effects: &mut Vec<Effect>) {
+        if !self.connected || generation != self.generation {
+            return;
+        }
+        if let Some(sync) = self.sync.as_mut()
+            && sync.generation == generation
+        {
+            if sync.buffered_events.len() < MAX_BUFFERED_EVENTS {
+                sync.buffered_events.push(event);
+            } else {
+                sync.overflowed = true;
+            }
+            return;
+        }
+        self.apply_event(now, &event, effects);
+    }
+
+    fn apply_event(&mut self, now: Instant, event: &Value, effects: &mut Vec<Effect>) {
+        let Some(obj) = event.as_object() else { return };
+        if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && !self.record_seen_event(id)
+        {
+            return;
+        }
+        let Some(ev_type) = obj.get("type").and_then(Value::as_str) else { return };
+        let created_ms = obj.get("created").and_then(Value::as_i64);
+        let data = obj.get("data").unwrap_or(&Value::Null);
+
+        match ev_type {
+            "provider.updated" | "model.updated" => {
+                if self.connected {
+                    let generation = self.generation;
+                    self.call(
+                        effects,
+                        Request::Models { folder: self.folder.clone() },
+                        PendingCall::Models { generation },
+                    );
+                }
+            }
+            "session.created" => {
+                let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
+                if let Some(parent) = data.get("parentID").and_then(Value::as_str) {
+                    let label = data
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| data.get("agent").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
+                    if self.asks.register_child(self.session.as_deref(), sid, parent, label) && self.connected {
+                        let generation = self.generation;
+                        self.call(
+                            effects,
+                            Request::Permissions { session: sid.to_owned() },
+                            PendingCall::RefreshPermissions { generation, session: sid.to_owned() },
+                        );
+                        self.call(
+                            effects,
+                            Request::Forms { session: sid.to_owned() },
+                            PendingCall::RefreshForms { generation, session: sid.to_owned() },
+                        );
+                    }
+                } else if self.session.as_deref() == Some(sid) {
+                    if let Some(proj) = data.get("projectID").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.project = Some(proj.to_owned());
+                    }
+                    if let Some(model) = data.get("model").and_then(parse_model_ref) {
+                        self.model = Some(model);
+                    }
+                    if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.agent = Some(agent.to_owned());
+                    }
+                }
+            }
+            "session.renamed" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(title) = data.get("title").and_then(Value::as_str)
+                {
+                    self.title = Some(title.to_owned());
+                }
+            }
+            "session.deleted" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.run = RunState::Idle;
+                    self.notice = Some("This session was deleted on the OpenCode server.".to_owned());
+                }
+            }
+            "session.agent.selected" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.agent = Some(agent.to_owned());
+                }
+            }
+            "session.model.selected" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(model) = data.get("model").and_then(parse_model_ref)
+                {
+                    self.model = Some(model);
+                }
+            }
+            "session.execution.started" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    if self.run == RunState::Broken {
+                        self.notice = None;
+                    }
+                    if self.run != RunState::Stopping {
+                        self.run = RunState::Running;
+                    }
+                }
+            }
+            "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.run = RunState::Idle;
+                    self.gap_poll_at = None;
+                    let outcome = match ev_type {
+                        "session.execution.succeeded" => "succeeded",
+                        "session.execution.interrupted" => "interrupted",
+                        _ => "failed",
+                    };
+                    if outcome != "succeeded" {
+                        let step_err = data.get("error").filter(|v| !v.is_null()).map(|e| reducer::StepError {
+                            aborted: outcome == "interrupted"
+                                || e.get("type").and_then(Value::as_str) == Some("aborted"),
+                            message: tools::extract_error_text(e).unwrap_or_else(|| {
+                                if outcome == "interrupted" {
+                                    "Turn interrupted".to_owned()
+                                } else {
+                                    "Turn failed".to_owned()
+                                }
+                            }),
+                        });
+                        let synthetic_id = obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| format!("idle_{id}"))
+                            .unwrap_or_else(|| format!("idle_{outcome}"));
+                        self.conversation.record_execution_end_notice(synthetic_id, outcome, step_err, created_ms);
+                    }
+                    // If a resent already-delivered prompt stayed Queued during a no-op run
+                    // (contract §9), reconcile Inbox + Messages now.
+                    if self.outbox.has_queued()
+                        && self.connected
+                        && let Some(session) = self.session.clone()
+                    {
+                        let generation = self.generation;
+                        self.call(
+                            effects,
+                            Request::Inbox { session: session.clone() },
+                            PendingCall::RefreshInbox { generation },
+                        );
+                        self.call(
+                            effects,
+                            Request::Messages { session, cursor: None },
+                            PendingCall::RefreshMessages { generation },
+                        );
+                    }
+                }
+            }
+            "session.retry.scheduled" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    let attempt = data.get("attempt").and_then(Value::as_u64);
+                    let msg = data.get("error").and_then(tools::extract_error_text);
+                    self.notice = Some(match (attempt, msg) {
+                        (Some(n), Some(m)) => format!("Retrying after error (attempt {n}): {m}"),
+                        (Some(n), None) => format!("Retrying after provider error (attempt {n})."),
+                        (None, Some(m)) => format!("Retrying after error: {m}"),
+                        (None, None) => "Retrying after provider error.".to_owned(),
+                    });
+                    if self.run != RunState::Stopping {
+                        self.run = RunState::Running;
+                    }
+                }
+            }
+            "session.compacted" | "session.compaction.completed" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|s| format!("compact_{s}"))
+                        .unwrap_or_else(|| "compact_notice".to_owned());
+                    let text = data
+                        .get("description")
+                        .or_else(|| data.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Conversation compacted.")
+                        .to_owned();
+                    self.conversation.append_compaction_notice(id, text, created_ms);
+                }
+            }
+            "session.inbox.enqueued" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(inbox_id) = data.get("inboxID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let item = data.get("item").unwrap_or(&Value::Null);
+                    let already = self.conversation.has_message(inbox_id);
+                    let actions = self.outbox.on_inbox_enqueued(inbox_id, item, already);
+                    self.apply_outbox_actions(actions, effects);
+                    self.dispatch_pending_sends(now, effects);
+                }
+            }
+            "session.inbox.delivered" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(inbox_id) = data.get("inboxID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let (user_text, synth_item, actions) = self.outbox.on_inbox_delivered(inbox_id);
+                    self.apply_outbox_actions(actions, effects);
+                    if let Some(text) = user_text {
+                        self.conversation.upsert_user_message(inbox_id.to_owned(), text, created_ms);
+                    } else if let Some(synth) = synth_item {
+                        self.conversation.upsert_synthetic_message(inbox_id.to_owned(), &synth, created_ms);
+                    } else if !self.conversation.has_message(inbox_id)
+                        && self.connected
+                        && let Some(session) = self.session.clone()
+                    {
+                        // Delivered an ID whose enqueue we never saw: fetch that message directly.
+                        let generation = self.generation;
+                        self.call(
+                            effects,
+                            Request::Message { session, id: inbox_id.to_owned() },
+                            PendingCall::FetchMessage { generation, id: inbox_id.to_owned(), for_outbox_check: false },
+                        );
+                    }
+                    self.dispatch_pending_sends(now, effects);
+                }
+            }
+            "session.inbox.cancelled" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(inbox_id) = data.get("inboxID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let actions = self.outbox.on_inbox_cancelled(inbox_id);
+                    self.apply_outbox_actions(actions, effects);
+                    self.dispatch_pending_sends(now, effects);
+                }
+            }
+            "session.step.started" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let started_ms = data.get("started").and_then(Value::as_i64).or(created_ms);
+                    if let Some(agent) = data.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.agent = Some(agent.to_owned());
+                    }
+                    if let Some(model) = data.get("model").and_then(parse_model_ref) {
+                        self.model = Some(model);
+                    }
+                    if self.run == RunState::Idle || self.run == RunState::Broken {
+                        self.run = RunState::Running;
+                        self.notice = None;
+                    }
+                    self.conversation.on_step_started(mid, started_ms);
+                }
+            }
+            "session.step.ended" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.conversation.on_step_ended(mid);
+                }
+            }
+            "session.step.failed" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.conversation.on_step_failed(mid, data.get("error").unwrap_or(&Value::Null));
+                }
+            }
+            "session.text.started" | "session.reasoning.started" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let is_reasoning = ev_type == "session.reasoning.started";
+                    self.conversation.on_text_started(mid, ordinal, is_reasoning, self.generation, created_ms);
+                }
+            }
+            "session.text.delta" | "session.reasoning.delta" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(delta) = data.get("delta").and_then(Value::as_str)
+                {
+                    let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let is_reasoning = ev_type == "session.reasoning.delta";
+                    let gapped =
+                        self.conversation.on_text_delta(mid, ordinal, is_reasoning, delta, self.generation, created_ms);
+                    if gapped {
+                        self.ensure_gap_poll_scheduled(now);
+                    }
+                }
+            }
+            "session.text.ended" | "session.reasoning.ended" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(text) = data.get("text").and_then(Value::as_str)
+                {
+                    let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let is_reasoning = ev_type == "session.reasoning.ended";
+                    self.conversation.on_text_ended(mid, ordinal, is_reasoning, text, created_ms);
+                    if self.conversation.open_gapped_assistant_ids().is_empty() {
+                        self.gap_poll_at = None;
+                    }
+                }
+            }
+            "session.tool.input.started" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    self.conversation.on_tool_input_started(mid, call_id, name, created_ms);
+                }
+            }
+            "session.tool.input.delta" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(delta) = data.get("delta").and_then(Value::as_str)
+                {
+                    self.conversation.on_tool_input_delta(mid, call_id, delta);
+                }
+            }
+            "session.tool.input.ended" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(text) = data.get("text").and_then(Value::as_str)
+                {
+                    self.conversation.on_tool_input_ended(mid, call_id, text);
+                }
+            }
+            "session.tool.called" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.conversation.on_tool_called(mid, call_id, data.get("input"), created_ms);
+                }
+            }
+            "session.tool.progress" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.conversation.on_tool_progress(mid, call_id, data.get("metadata"));
+                }
+            }
+            "session.tool.success" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.conversation.on_tool_success(
+                        mid,
+                        call_id,
+                        data.get("content"),
+                        data.get("metadata"),
+                        created_ms,
+                    );
+                }
+            }
+            "session.tool.failed" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(mid) = data.get("assistantMessageID").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(call_id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    self.conversation.on_tool_failed(
+                        mid,
+                        call_id,
+                        data.get("error"),
+                        data.get("content"),
+                        data.get("metadata"),
+                        created_ms,
+                    );
+                }
+            }
+            "permission.asked" => {
+                self.asks.upsert_permission_value(self.session.as_deref(), data);
+            }
+            "permission.replied" => {
+                let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
+                let req_id = data.get("requestID").or_else(|| data.get("id")).and_then(Value::as_str).unwrap_or("");
+                if !sid.is_empty() && !req_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
+                    self.asks.mark_settled(AskKind::Permission, sid, req_id);
+                }
+            }
+            "form.created" => {
+                let form = data.get("form").unwrap_or(data);
+                self.asks.upsert_form_value(self.session.as_deref(), form);
+            }
+            "form.replied" | "form.cancelled" => {
+                let sid = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
+                let form_id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                if !sid.is_empty() && !form_id.is_empty() && self.asks.is_owned_session(self.session.as_deref(), sid) {
+                    self.asks.mark_settled(AskKind::Form, sid, form_id);
+                }
+            }
+            // Unknown or non-conversation events (usage, instructions, shell.created,
+            // experimental.job.updated, tool.durable, step.first-token, step.streamed, etc.)
+            // are safely ignored.
+            _ => {}
+        }
+    }
+
+    fn handle_reply(
+        &mut self,
+        now: Instant,
+        ticket: u64,
+        result: Result<Value, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(call) = self.pending_calls.remove(&ticket) else { return };
+        match call {
+            PendingCall::CreateSession { id } => {
+                self.handle_create_session_reply(now, id, ticket, result, effects);
+            }
+            PendingCall::SyncSession { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync.generation == generation
+                {
+                    sync.pending_session = false;
+                    match result {
+                        Ok(body) => sync.session_body = Some(body),
+                        Err(RequestError::Refused { status: 404, .. }) => {
+                            self.notice = Some("That session was not found on the OpenCode server.".to_owned());
+                        }
+                        Err(_) => {}
+                    }
+                    self.maybe_finish_sync(now, effects);
+                }
+            }
+            PendingCall::SyncMessages { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync.generation == generation
+                {
+                    sync.pending_messages = false;
+                    match result {
+                        Ok(body) => sync.messages_body = Some(body),
+                        Err(RequestError::Refused { status: 404, .. }) => {
+                            self.notice = Some("That session was not found on the OpenCode server.".to_owned());
+                        }
+                        Err(RequestError::Refused { status, tag, message }) => {
+                            self.notice = Some(format_refusal(status, &tag, &message));
+                        }
+                        Err(RequestError::Unreadable(why)) => {
+                            self.notice = Some(format!("Could not read conversation history: {why}"));
+                        }
+                        Err(_) => {}
+                    }
+                    self.maybe_finish_sync(now, effects);
+                }
+            }
+            PendingCall::SyncInbox { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync.generation == generation
+                {
+                    sync.pending_inbox = false;
+                    match result {
+                        Ok(body) => sync.inbox_body = Some(body),
+                        Err(_) => {
+                            let actions = self.outbox.on_inbox_check_failed(ticket);
+                            self.apply_outbox_actions(actions, effects);
+                        }
+                    }
+                    self.maybe_finish_sync(now, effects);
+                }
+            }
+            PendingCall::SyncActive { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync.generation == generation
+                {
+                    sync.pending_active = false;
+                    if let Ok(body) = result {
+                        sync.active_body = Some(body);
+                    }
+                    self.maybe_finish_sync(now, effects);
+                }
+            }
+            PendingCall::SyncPermissions { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync.generation == generation
+                {
+                    sync.pending_permissions = false;
+                    if let Ok(body) = result {
+                        sync.permissions_body = Some(body);
+                    }
+                    self.maybe_finish_sync(now, effects);
+                }
+            }
+            PendingCall::SyncForms { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync.generation == generation
+                {
+                    sync.pending_forms = false;
+                    if let Ok(body) = result {
+                        sync.forms_body = Some(body);
+                    }
+                    self.maybe_finish_sync(now, effects);
+                }
+            }
+            PendingCall::RefreshSession { generation } => {
+                if generation == self.generation
+                    && let Ok(body) = result
+                {
+                    self.apply_session_info(&body);
+                }
+            }
+            PendingCall::RefreshMessages { generation } => {
+                if generation == self.generation
+                    && let Ok(body) = result
+                {
+                    self.conversation.apply_newest_snapshot(&body, generation);
+                    let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
+                    self.apply_outbox_actions(actions, effects);
+                }
+            }
+            PendingCall::RefreshInbox { generation } => {
+                if generation == self.generation {
+                    match result {
+                        Ok(body) => {
+                            let ids = self.conversation.message_ids();
+                            let actions = self.outbox.apply_inbox_snapshot(&body, &ids);
+                            self.apply_outbox_actions(actions, effects);
+                            self.dispatch_pending_sends(now, effects);
+                        }
+                        Err(_) => {
+                            let actions = self.outbox.on_inbox_check_failed(ticket);
+                            self.apply_outbox_actions(actions, effects);
+                        }
+                    }
+                }
+            }
+            PendingCall::RefreshActive { generation } => {
+                if generation == self.generation
+                    && let Ok(body) = result
+                {
+                    self.apply_active_snapshot(&body);
+                }
+            }
+            PendingCall::EarlierMessages { generation } => {
+                self.conversation.loading_earlier = false;
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(body) => {
+                        self.conversation.apply_earlier_page(&body, generation);
+                        let actions = self.outbox.mark_delivered_ids(&self.conversation.message_ids());
+                        self.apply_outbox_actions(actions, effects);
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                    }
+                    Err(_) => {}
+                }
+            }
+            PendingCall::FetchMessage { generation, id, for_outbox_check } => {
+                if generation != self.generation {
+                    return;
+                }
+                match result {
+                    Ok(body) => {
+                        if let Some(mid) = self.conversation.apply_single_message(&body, generation) {
+                            let mut set = HashSet::new();
+                            set.insert(mid);
+                            let actions = self.outbox.mark_delivered_ids(&set);
+                            self.apply_outbox_actions(actions, effects);
+                            self.dispatch_pending_sends(now, effects);
+                        }
+                        if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
+                            self.ensure_gap_poll_scheduled(now);
+                        } else {
+                            self.gap_poll_at = None;
+                        }
+                    }
+                    Err(RequestError::Refused { status: 404, .. }) if for_outbox_check => {
+                        let actions = self.outbox.on_message_absent(&id);
+                        self.apply_outbox_actions(actions, effects);
+                        self.dispatch_pending_sends(now, effects);
+                    }
+                    Err(_) if for_outbox_check => {
+                        let actions = self.outbox.on_message_check_failed(&id, ticket);
+                        self.apply_outbox_actions(actions, effects);
+                    }
+                    Err(_) => {}
+                }
+            }
+            PendingCall::Children { generation, parent } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Ok(body) = result {
+                    let child_ids = self.asks.apply_children_snapshot(self.session.as_deref(), &parent, &body);
+                    for cid in child_ids {
+                        self.call(
+                            effects,
+                            Request::Permissions { session: cid.clone() },
+                            PendingCall::RefreshPermissions { generation, session: cid.clone() },
+                        );
+                        self.call(
+                            effects,
+                            Request::Forms { session: cid.clone() },
+                            PendingCall::RefreshForms { generation, session: cid },
+                        );
+                    }
+                }
+            }
+            PendingCall::RefreshPermissions { generation, session } => {
+                if generation == self.generation
+                    && let Ok(body) = result
+                {
+                    self.asks.apply_permissions_snapshot(self.session.as_deref(), &session, &body);
+                }
+            }
+            PendingCall::RefreshForms { generation, session } => {
+                if generation == self.generation
+                    && let Ok(body) = result
+                {
+                    self.asks.apply_forms_snapshot(self.session.as_deref(), &session, &body);
+                }
+            }
+            PendingCall::Agents { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Ok(body) = result {
+                    let parsed = parse_agents(&body);
+                    if parsed.is_empty() && self.agents_retries < MAX_CATALOG_RETRIES {
+                        let delay = catalog_retry_delay(self.agents_retries);
+                        self.agents_retries += 1;
+                        self.agents_retry_at = Some(now + delay);
+                    } else {
+                        self.agents = parsed;
+                        self.agents_retry_at = None;
+                    }
+                }
+            }
+            PendingCall::Models { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Ok(body) = result {
+                    let parsed = parse_models(&body);
+                    if parsed.is_empty() && self.models_retries < MAX_CATALOG_RETRIES {
+                        let delay = catalog_retry_delay(self.models_retries);
+                        self.models_retries += 1;
+                        self.models_retry_at = Some(now + delay);
+                    } else {
+                        self.models = parsed;
+                        self.models_retry_at = None;
+                    }
+                }
+            }
+            PendingCall::Prompt { id } => {
+                let already = self.conversation.has_message(&id);
+                let actions = self.outbox.on_prompt_reply(&id, ticket, result.as_ref(), already, self.connected, now);
+                self.apply_outbox_actions(actions, effects);
+                self.dispatch_pending_sends(now, effects);
+            }
+            PendingCall::CancelInbox { id } => {
+                let already = self.conversation.has_message(&id);
+                let actions = self.outbox.on_cancel_reply(&id, result.as_ref(), already, self.connected);
+                self.apply_outbox_actions(actions, effects);
+            }
+            PendingCall::Interrupt => match result {
+                Ok(body) => {
+                    if body.get("interrupted").and_then(Value::as_bool) == Some(false) && self.connected {
+                        let generation = self.generation;
+                        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+                    }
+                }
+                Err(RequestError::Refused { status, tag, message }) => {
+                    self.notice = Some(format_refusal(status, &tag, &message));
+                    if self.connected {
+                        let generation = self.generation;
+                        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+                    } else {
+                        self.run = RunState::Idle;
+                    }
+                }
+                Err(_) => {
+                    if self.connected {
+                        let generation = self.generation;
+                        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+                    }
+                }
+            },
+            PendingCall::SetAgent { agent } => {
+                self.in_flight_agent = None;
+                match result {
+                    Ok(_) => {
+                        if self.queued_agent.is_some() {
+                            self.dispatch_pending_selections(effects);
+                        } else if self.agent.as_deref() != Some(agent.as_str())
+                            && self.connected
+                            && let Some(session) = self.session.clone()
+                        {
+                            let generation = self.generation;
+                            self.call(
+                                effects,
+                                Request::Session { session },
+                                PendingCall::RefreshSession { generation },
+                            );
+                        }
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                        self.dispatch_pending_selections(effects);
+                    }
+                    Err(_) => {
+                        self.notice = Some("Could not change agent on the OpenCode server.".to_owned());
+                    }
+                }
+            }
+            PendingCall::SetModel { model } => {
+                self.in_flight_model = None;
+                match result {
+                    Ok(_) => {
+                        if self.queued_model.is_some() {
+                            self.dispatch_pending_selections(effects);
+                        } else if self.model.as_ref() != Some(&model)
+                            && self.connected
+                            && let Some(session) = self.session.clone()
+                        {
+                            let generation = self.generation;
+                            self.call(
+                                effects,
+                                Request::Session { session },
+                                PendingCall::RefreshSession { generation },
+                            );
+                        }
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                        self.dispatch_pending_selections(effects);
+                    }
+                    Err(_) => {
+                        self.notice = Some("Could not change model on the OpenCode server.".to_owned());
+                    }
+                }
+            }
+            PendingCall::PermissionReply { session, id, decision } => {
+                self.handle_ask_reply(now, AskKind::Permission, &session, &id, Some(decision), result, effects);
+            }
+            PendingCall::FormReply { session, id } | PendingCall::FormCancel { session, id } => {
+                self.handle_ask_reply(now, AskKind::Form, &session, &id, None, result, effects);
+            }
+        }
+    }
+
+    fn handle_create_session_reply(
+        &mut self,
+        now: Instant,
+        requested_id: String,
+        ticket: u64,
+        result: Result<Value, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.session.is_some() {
+            return;
+        }
+        let is_current = self.outbox.creating_session.as_ref().is_some_and(|c| c.ticket == Some(ticket));
+        match result {
+            Ok(body) => {
+                let data = body.get("data").filter(|v| v.is_object()).unwrap_or(&body);
+                let sid = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&requested_id)
+                    .to_owned();
+                self.session = Some(sid);
+                self.loaded = true;
+                self.apply_session_info(&body);
+                self.outbox.session_ready();
+                self.dispatch_pending_sends(now, effects);
+                self.dispatch_pending_selections(effects);
+            }
+            Err(RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_)) => {
+                if !is_current {
+                    return;
+                }
+                // `POST /api/session` with a client-made `ses_` ID is idempotent (contract §2).
+                // Bound connected retries the same way as `Prompt` so it cannot loop forever.
+                if let Some(creating) = &mut self.outbox.creating_session {
+                    if self.connected {
+                        let next_retries = creating.retries.saturating_add(1);
+                        if next_retries > MAX_CONNECTED_RETRIES {
+                            let reason = "Could not create a session on the OpenCode server.".to_owned();
+                            self.notice = Some(reason.clone());
+                            self.outbox.session_create_failed(reason);
+                        } else {
+                            creating.ticket = None;
+                            creating.retries = next_retries;
+                            creating.retry_at = Some(now + RETRY_DELAY);
+                        }
+                    } else {
+                        creating.ticket = None;
+                        creating.retries = 0;
+                        creating.retry_at = None;
+                    }
+                }
+            }
+            Err(RequestError::Refused { status, tag, message }) => {
+                if !is_current {
+                    return;
+                }
+                let reason = format_refusal(status, &tag, &message);
+                self.notice = Some(reason.clone());
+                self.outbox.session_create_failed(reason);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ask_reply(
+        &mut self,
+        now: Instant,
+        kind: AskKind,
+        session: &str,
+        id: &str,
+        decision: Option<Decision>,
+        result: Result<Value, RequestError>,
+        effects: &mut Vec<Effect>,
+    ) {
+        match result {
+            Ok(_) => {
+                // Wait for the settlement event, or ask again after `ASK_CONFIRM_DELAY`.
+                self.asks.answer_accepted(kind, session, id, now);
+                // `Always` or `Reject` can settle sibling permissions on the server.
+                if matches!(decision, Some(Decision::Always | Decision::Reject)) && self.connected {
+                    let generation = self.generation;
+                    self.call(
+                        effects,
+                        Request::Permissions { session: session.to_owned() },
+                        PendingCall::RefreshPermissions { generation, session: session.to_owned() },
+                    );
+                }
+            }
+            Err(RequestError::Refused { status: 404 | 409, .. }) => {
+                // 404 / 409 means it was already settled elsewhere.
+                self.asks.mark_settled(kind, session, id);
+                self.notice = Some("That request was already settled elsewhere.".to_owned());
+            }
+            Err(RequestError::Refused { status, tag, message }) => {
+                self.asks.answer_failed(kind, session, id);
+                self.notice = Some(format_refusal(status, &tag, &message));
+            }
+            Err(RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_)) => {
+                // Never repeat an approval automatically; refresh the list to see if it settled.
+                self.asks.answer_failed(kind, session, id);
+                self.notice = Some("Could not confirm the answer with OpenCode.".to_owned());
+                if self.connected {
+                    let generation = self.generation;
+                    match kind {
+                        AskKind::Permission => {
+                            self.call(
+                                effects,
+                                Request::Permissions { session: session.to_owned() },
+                                PendingCall::RefreshPermissions { generation, session: session.to_owned() },
+                            );
+                        }
+                        AskKind::Form => {
+                            self.call(
+                                effects,
+                                Request::Forms { session: session.to_owned() },
+                                PendingCall::RefreshForms { generation, session: session.to_owned() },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_finish_sync(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let ready = self.sync.as_ref().is_some_and(SyncState::all_settled);
+        if !ready {
+            return;
+        }
+        let Some(sync) = self.sync.take() else { return };
+        let generation = sync.generation;
+
+        if let Some(body) = &sync.session_body {
+            self.apply_session_info(body);
+        }
+        if let Some(body) = &sync.messages_body {
+            self.conversation.apply_newest_snapshot(body, generation);
+            self.loaded = true;
+        }
+        let delivered_ids = self.conversation.message_ids();
+        let actions = self.outbox.mark_delivered_ids(&delivered_ids);
+        self.apply_outbox_actions(actions, effects);
+
+        if let Some(body) = &sync.inbox_body {
+            let actions = self.outbox.apply_inbox_snapshot(body, &delivered_ids);
+            self.apply_outbox_actions(actions, effects);
+        }
+        if let Some(body) = &sync.active_body {
+            self.apply_active_snapshot(body);
+        }
+        if let Some(body) = &sync.permissions_body
+            && let Some(session) = self.session.as_deref()
+        {
+            self.asks.apply_permissions_snapshot(self.session.as_deref(), session, body);
+        }
+        if let Some(body) = &sync.forms_body
+            && let Some(session) = self.session.as_deref()
+        {
+            self.asks.apply_forms_snapshot(self.session.as_deref(), session, body);
+        }
+
+        // Replay all events of this generation that arrived during snapshot fetching.
+        for event in &sync.buffered_events {
+            self.apply_event(now, event, effects);
+        }
+
+        if sync.overflowed
+            && self.connected
+            && let Some(session) = self.session.clone()
+        {
+            // Buffer overflowed during sync: trigger a fresh message & active refresh.
+            self.call(
+                effects,
+                Request::Messages { session: session.clone(), cursor: None },
+                PendingCall::RefreshMessages { generation },
+            );
+            self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+        }
+
+        if !self.conversation.open_gapped_assistant_ids().is_empty() && self.run == RunState::Running {
+            self.ensure_gap_poll_scheduled(now);
+        }
+        self.dispatch_pending_sends(now, effects);
+    }
+
+    fn apply_session_info(&mut self, body: &Value) {
+        let data = body.get("data").filter(|v| v.is_object()).unwrap_or(body);
+        let Some(obj) = data.as_object() else { return };
+        if let Some(proj) = obj.get("projectID").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.project = Some(proj.to_owned());
+        }
+        if let Some(title) = obj.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.title = Some(title.to_owned());
+        }
+        if let Some(agent) = obj.get("agent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.agent = Some(agent.to_owned());
+        }
+        if let Some(model) = obj.get("model").and_then(parse_model_ref) {
+            self.model = Some(model);
+        }
+        self.staged_revert = obj.get("revert").is_some_and(|v| !v.is_null());
+        if self.staged_revert {
+            self.notice =
+                Some("This session has a staged revert in OpenCode. Resolve it in OpenCode before sending.".to_owned());
+        }
+        // Intentionally NEVER inspect `time.busy`: it stays stale after a server crash (contract §11).
+    }
+
+    fn apply_active_snapshot(&mut self, body: &Value) {
+        let Some(session) = self.session.as_deref() else { return };
+        let active_map = body.get("data").and_then(Value::as_object).or_else(|| body.as_object());
+        let is_active = active_map
+            .and_then(|map| map.get(session))
+            .and_then(|entry| entry.get("type").and_then(Value::as_str))
+            .is_some_and(|t| matches!(t, "running" | "retry"));
+
+        if is_active {
+            if self.run == RunState::Broken {
+                self.notice = None;
+            }
+            if self.run != RunState::Stopping {
+                self.run = RunState::Running;
+            }
+        } else if self.conversation.has_open_turn() {
+            // Reconnected to an open turn that is no longer active (server stopped/crashed):
+            // report `RunState::Broken` and never auto-resume (contract §11).
+            self.run = RunState::Broken;
+            self.gap_poll_at = None;
+            self.notice = Some(if self.outbox.has_queued() {
+                "The previous turn ended when the OpenCode server stopped. Nothing goes on by itself, including messages waiting in the inbox."
+                    .to_owned()
+            } else {
+                "The previous turn ended when the OpenCode server stopped. Nothing goes on by itself.".to_owned()
+            });
+        } else {
+            self.run = RunState::Idle;
+            self.gap_poll_at = None;
+        }
+    }
+
+    fn handle_command(&mut self, now: Instant, command: Command, effects: &mut Vec<Effect>) {
+        match command {
+            Command::Send(text) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                if text.len() > MAX_PROMPT_BYTES {
+                    self.notice = Some("Message is too long to send (limit is 1 MiB).".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                if let Some(reason) = self.sending_blocked_reason() {
+                    self.notice = Some(reason);
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                let id = generate_id("msg_");
+                let has_session = self.session.is_some();
+                self.outbox.enqueue_new(id, text, has_session);
+                if has_session {
+                    self.dispatch_pending_sends(now, effects);
+                } else {
+                    self.maybe_create_session(now, effects);
+                }
+            }
+            Command::Resend(id) => {
+                if let Some(reason) = self.sending_blocked_reason() {
+                    self.notice = Some(reason);
+                    return;
+                }
+                let has_session = self.session.is_some();
+                let actions = self.outbox.resend(&id, self.connected, has_session);
+                self.apply_outbox_actions(actions, effects);
+                if has_session {
+                    self.dispatch_pending_sends(now, effects);
+                } else {
+                    self.maybe_create_session(now, effects);
+                }
+            }
+            Command::TakeBack(id) => {
+                let actions = self.outbox.take_back(&id, self.connected, self.session.is_some());
+                self.apply_outbox_actions(actions, effects);
+                self.dispatch_pending_sends(now, effects);
+            }
+            Command::Stop => {
+                if let Some(session) = self.session.clone()
+                    && self.connected
+                    && self.run != RunState::Stopping
+                {
+                    self.run = RunState::Stopping;
+                    self.call(effects, Request::Interrupt { session }, PendingCall::Interrupt);
+                }
+            }
+            Command::Earlier => {
+                if let Some(session) = self.session.clone()
+                    && self.connected
+                    && !self.conversation.loading_earlier
+                    && let Some(cursor) = self.conversation.earlier_cursor.clone()
+                {
+                    let generation = self.generation;
+                    self.conversation.loading_earlier = true;
+                    self.call(
+                        effects,
+                        Request::Messages { session, cursor: Some(cursor) },
+                        PendingCall::EarlierMessages { generation },
+                    );
+                }
+            }
+            Command::Agent(agent) => {
+                if agent.is_empty() {
+                    return;
+                }
+                if self.session.is_none() {
+                    self.desired_agent = Some(agent.clone());
+                    self.agent = Some(agent);
+                } else {
+                    self.queued_agent = Some(agent);
+                    self.dispatch_pending_selections(effects);
+                }
+            }
+            Command::Model(model) => {
+                if self.session.is_none() {
+                    self.desired_model = Some(model.clone());
+                    self.model = Some(model);
+                } else {
+                    self.queued_model = Some(model);
+                    self.dispatch_pending_selections(effects);
+                }
+            }
+            Command::Permission { id, decision } => {
+                if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
+                    self.notice = Some("Cannot answer permission request while disconnected.".to_owned());
+                    return;
+                }
+                if let Some(session) = self.asks.start_answer(AskKind::Permission, &id) {
+                    self.call(
+                        effects,
+                        Request::PermissionReply { session: session.clone(), id: id.clone(), decision },
+                        PendingCall::PermissionReply { session, id, decision },
+                    );
+                }
+            }
+            Command::FormReply { id, answer } => {
+                if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
+                    self.notice = Some("Cannot answer form while disconnected.".to_owned());
+                    return;
+                }
+                if let Some(session) = self.asks.start_answer(AskKind::Form, &id) {
+                    self.call(
+                        effects,
+                        Request::FormReply { session: session.clone(), id: id.clone(), answer },
+                        PendingCall::FormReply { session, id },
+                    );
+                }
+            }
+            Command::FormCancel { id } => {
+                if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
+                    self.notice = Some("Cannot cancel form while disconnected.".to_owned());
+                    return;
+                }
+                if let Some(session) = self.asks.start_answer(AskKind::Form, &id) {
+                    self.call(
+                        effects,
+                        Request::FormCancel { session: session.clone(), id: id.clone() },
+                        PendingCall::FormCancel { session, id },
+                    );
+                }
+            }
+            Command::StartServer => {
+                effects.push(Effect::StartServer);
+            }
+        }
+    }
+
+    fn handle_tick(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.scheduled_wake = None;
+        if !self.connected {
+            return;
+        }
+        let generation = self.generation;
+
+        // 1. Poll open gapped assistant messages while the session is still running.
+        if self.gap_poll_at.is_some_and(|at| now >= at) {
+            self.gap_poll_at = None;
+            if self.run == RunState::Running
+                && let Some(session) = self.session.clone()
+            {
+                let gapped = self.conversation.open_gapped_assistant_ids();
+                if !gapped.is_empty() {
+                    for id in gapped {
+                        self.call(
+                            effects,
+                            Request::Message { session: session.clone(), id: id.clone() },
+                            PendingCall::FetchMessage { generation, id, for_outbox_check: false },
+                        );
+                    }
+                    self.gap_poll_at = Some(now + GAP_POLL_INTERVAL);
+                }
+            }
+        }
+
+        // 2. Cold-start empty model / agent list retries.
+        if self.agents_retry_at.is_some_and(|at| now >= at) {
+            self.agents_retry_at = None;
+            self.call(effects, Request::Agents { folder: self.folder.clone() }, PendingCall::Agents { generation });
+        }
+        if self.models_retry_at.is_some_and(|at| now >= at) {
+            self.models_retry_at = None;
+            self.call(effects, Request::Models { folder: self.folder.clone() }, PendingCall::Models { generation });
+        }
+
+        // 3. Confirm settled asks if the SSE event didn't arrive within `ASK_CONFIRM_DELAY`.
+        for (kind, session) in self.asks.take_due_confirmations(now) {
+            match kind {
+                AskKind::Permission => {
+                    self.call(
+                        effects,
+                        Request::Permissions { session: session.clone() },
+                        PendingCall::RefreshPermissions { generation, session },
+                    );
+                }
+                AskKind::Form => {
+                    self.call(
+                        effects,
+                        Request::Forms { session: session.clone() },
+                        PendingCall::RefreshForms { generation, session },
+                    );
+                }
+            }
+        }
+
+        // 4. Retry `NotSent` prompts or `CreateSession`.
+        if self.outbox.on_tick(now) {
+            if self.session.is_none() {
+                self.maybe_create_session(now, effects);
+            } else {
+                self.dispatch_pending_sends(now, effects);
+            }
+        }
+    }
+
+    fn maybe_create_session(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.session.is_some() || !self.connected || self.sending_blocked_reason().is_some() {
+            return;
+        }
+        let needs_session = self.outbox.entries.iter().any(|e| matches!(e.phase, send::OutPhase::WaitingForSession));
+        if !needs_session {
+            return;
+        }
+        if let Some(creating) = &self.outbox.creating_session
+            && (creating.ticket.is_some() || creating.retry_at.is_some_and(|at| now < at))
+        {
+            return;
+        }
+        let (ses_id, retries) = self
+            .outbox
+            .creating_session
+            .as_ref()
+            .map(|c| (c.id.clone(), c.retries))
+            .unwrap_or_else(|| (generate_id("ses_"), 0));
+        let req = Request::CreateSession {
+            id: ses_id.clone(),
+            folder: self.folder.clone(),
+            agent: self.desired_agent.clone(),
+            model: self.desired_model.clone(),
+        };
+        let ticket = self.call(effects, req, PendingCall::CreateSession { id: ses_id.clone() });
+        self.outbox.creating_session =
+            Some(CreatingSession { id: ses_id, ticket: Some(ticket), retry_at: None, retries });
+    }
+
+    fn dispatch_pending_sends(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let Some(session) = self.session.clone() else { return };
+        if !self.connected || self.sending_blocked_reason().is_some() {
+            return;
+        }
+        if let Some((id, text)) = self.outbox.next_to_send(now) {
+            let generation = self.generation;
+            let ticket = self.call(
+                effects,
+                Request::Prompt { session, id: id.clone(), text },
+                PendingCall::Prompt { id: id.clone() },
+            );
+            self.outbox.mark_in_flight(&id, ticket, generation);
+        }
+    }
+
+    fn dispatch_pending_selections(&mut self, effects: &mut Vec<Effect>) {
+        let Some(session) = self.session.clone() else { return };
+        if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
+            return;
+        }
+        if self.in_flight_agent.is_none()
+            && let Some(agent) = self.queued_agent.take()
+        {
+            self.in_flight_agent = Some(agent.clone());
+            self.call(
+                effects,
+                Request::SetAgent { session: session.clone(), agent: agent.clone() },
+                PendingCall::SetAgent { agent },
+            );
+        }
+        if self.in_flight_model.is_none()
+            && let Some(model) = self.queued_model.take()
+        {
+            self.in_flight_model = Some(model.clone());
+            self.call(effects, Request::SetModel { session, model: model.clone() }, PendingCall::SetModel { model });
+        }
+    }
+
+    fn apply_outbox_actions(&mut self, actions: OutboxActions, effects: &mut Vec<Effect>) {
+        if let Some(notice) = actions.notice {
+            self.notice = Some(notice);
+        }
+        for text in actions.put_back {
+            effects.push(Effect::Update(Update::PutBack(text)));
+        }
+        if self.connected
+            && let Some(session) = self.session.clone()
+        {
+            let generation = self.generation;
+            for id in actions.cancel_on_server {
+                let ticket = self.call(
+                    effects,
+                    Request::CancelInbox { session: session.clone(), id: id.clone() },
+                    PendingCall::CancelInbox { id: id.clone() },
+                );
+                self.outbox.mark_cancel_ticket(&id, ticket);
+            }
+            for id in actions.check_messages {
+                let ticket = self.call(
+                    effects,
+                    Request::Message { session: session.clone(), id: id.clone() },
+                    PendingCall::FetchMessage { generation, id: id.clone(), for_outbox_check: true },
+                );
+                self.outbox.mark_message_check_in_flight(&id, ticket);
+            }
+            if actions.check_inbox {
+                let ticket = self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
+                self.outbox.mark_inbox_check_in_flight(ticket);
+            }
+        }
+    }
+
+    fn ensure_gap_poll_scheduled(&mut self, now: Instant) {
+        if self.gap_poll_at.is_none() && self.connected {
+            self.gap_poll_at = Some(now + GAP_POLL_INTERVAL);
+        }
+    }
+
+    fn is_main_session(&self, sid: Option<&str>) -> bool {
+        matches!((self.session.as_deref(), sid), (Some(a), Some(b)) if a == b)
+    }
+
+    fn record_seen_event(&mut self, id: &str) -> bool {
+        if !self.seen_events.insert(id.to_owned()) {
+            return false;
+        }
+        self.seen_event_order.push_back(id.to_owned());
+        if self.seen_event_order.len() > MAX_SEEN_EVENT_IDS
+            && let Some(old) = self.seen_event_order.pop_front()
+        {
+            self.seen_events.remove(&old);
+        }
+        true
+    }
+
+    fn current_status(&self) -> Status {
+        Status {
+            link: self.link.clone(),
+            run: self.run.clone(),
+            session: self.session.clone(),
+            project: self.project.clone(),
+            title: self.title.clone(),
+            agent: self.agent.clone(),
+            model: self.model.clone(),
+            agents: self.agents.clone(),
+            models: self.models.clone(),
+            outgoing: self.outbox.snapshot(),
+            asks: self.asks.snapshot(),
+            has_earlier: self.conversation.has_earlier(),
+            loaded: self.loaded,
+            notice: self.notice.clone(),
+        }
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        [
+            self.gap_poll_at,
+            self.agents_retry_at,
+            self.models_retry_at,
+            self.asks.next_deadline(),
+            self.outbox.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn flush_updates(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(items_update) = self.conversation.take_update() {
+            effects.push(Effect::Update(items_update));
+        }
+        let status = self.current_status();
+        if self.last_status.as_ref() != Some(&status) {
+            self.last_status = Some(status.clone());
+            effects.push(Effect::Update(Update::Status(Box::new(status))));
+        }
+        if let Some(wake) = self.next_wake()
+            && self.scheduled_wake.is_none_or(|prev| wake < prev)
+        {
+            self.scheduled_wake = Some(wake);
+            effects.push(Effect::WakeAt(wake));
+        }
+    }
+}
+
+impl Machine for Chat {
+    fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match input {
+            Input::Connected { generation, version } => self.handle_connected(now, generation, version, &mut effects),
+            Input::Link(link) => self.handle_link(link),
+            Input::Event { generation, event } => self.handle_event(now, generation, event, &mut effects),
+            Input::Reply { ticket, result } => self.handle_reply(now, ticket, result, &mut effects),
+            Input::Command(cmd) => self.handle_command(now, cmd, &mut effects),
+            Input::Tick => self.handle_tick(now, &mut effects),
+        }
+        self.flush_updates(&mut effects);
+        effects
+    }
+}
