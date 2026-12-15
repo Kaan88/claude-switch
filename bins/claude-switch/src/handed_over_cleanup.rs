@@ -52,18 +52,20 @@ pub(crate) fn removed_notice(count: usize) -> String {
 }
 
 impl AppState {
-    /// Session ids currently held by an open/sleeping tab or an in-progress handover in this
-    /// window (lowercased).
+    /// Session ids currently held by an open/sleeping/deferred tab, a pending restore request, or
+    /// an in-progress handover in this window (lowercased).
     fn handed_over_busy_tabs(&self) -> HashSet<String> {
         let mut busy = HashSet::new();
         for t in &self.tabs.list {
-            let active =
-                t.term.running() || t.memory.asleep().is_some() || (self.source.is_demo() && t.term.ended.is_none());
+            let active = t.any_running() || t.waiting_to_resume() || (self.source.is_demo() && t.term.ended.is_none());
             if active {
                 if let Some(id) = &t.session {
                     busy.insert(id.to_ascii_lowercase());
                 }
                 if let Some(id) = &t.resume_id {
+                    busy.insert(id.to_ascii_lowercase());
+                }
+                if let Some(id) = t.stream.as_ref().and_then(|s| s.waiting_resume_id()) {
                     busy.insert(id.to_ascii_lowercase());
                 }
             }
@@ -73,6 +75,9 @@ impl AppState {
                     busy.insert(link.new.to_ascii_lowercase());
                 }
             }
+        }
+        for id in self.restore.protected_session_ids() {
+            busy.insert(id.to_ascii_lowercase());
         }
         for (id, job) in &self.compact.launched {
             busy.insert(id.to_ascii_lowercase());
@@ -85,7 +90,10 @@ impl AppState {
     /// session looks eligible. Does nothing on the window thread if there are no candidates.
     pub(crate) fn start_handed_over_cleanup(&mut self) {
         if !self.config.compact.cleanup_handed_over
+            || self.config_damaged
             || !self.scanned
+            || !self.scan_complete
+            || self.autosave.unread
             || self.handed_over_cleanup.job.is_some()
             || self.marks_job.is_some()
         {
@@ -177,16 +185,30 @@ impl AppState {
                 }
             }
         }
+        let mut unrecyclable_notice: Option<String> = None;
         for failed in &report.failed {
             eprintln!("claude-switch: handed-over cleanup kept {}: {}", failed.id, failed.reason);
             let key = failed.id.to_ascii_lowercase();
             if let Some(sk) = skip_keys.get(&key) {
                 self.handed_over_cleanup.skipped.insert(key, sk.clone());
             }
+            if failed.reason.contains("cannot go to the Recycle Bin") && unrecyclable_notice.is_none() {
+                let title = self
+                    .by_id
+                    .get(&failed.id)
+                    .map(|&i| self.title_of(&self.sessions[i]).to_owned())
+                    .unwrap_or_else(|| failed.id.clone());
+                unrecyclable_notice =
+                    Some(format!("Kept handed-over session \u{201c}{title}\u{201d}: {}", failed.reason));
+            }
+        }
+        let notified = unrecyclable_notice.is_some();
+        if let Some(notice) = unrecyclable_notice {
+            self.toast(notice, now);
         }
 
         if report.removed.is_empty() {
-            return false;
+            return notified;
         }
 
         let removed_ids: HashSet<String> = report.removed.iter().map(|r| r.id.clone()).collect();
@@ -317,9 +339,13 @@ mod tests {
         std::fs::write(&fc, format!("{}\n", turn("user", "u3", "2026-12-14T10:20:00Z"))).unwrap();
 
         let mut marks = Marks::default();
+        let cov_a = handed_over::Coverage::capture(&fa, std::fs::metadata(&fa).unwrap().len(), B, false).unwrap();
+        let cov_b = handed_over::Coverage::capture(&fb, std::fs::metadata(&fb).unwrap().len(), C, false).unwrap();
         marks.set_handed_over_to(A, B);
+        marks.set_handed_over_coverage(A, &cov_a);
         marks.set_parent(B, A);
         marks.set_handed_over_to(B, C);
+        marks.set_handed_over_coverage(B, &cov_b);
         marks.set_parent(C, B);
         marks.save(&roots).unwrap();
         st.marks = marks;
@@ -338,6 +364,18 @@ mod tests {
             }
         }
         st.scanned = true;
+        st.scan_complete = true;
+
+        // With damaged config or incomplete scan, nothing starts (Findings 4 & 5).
+        st.config_damaged = true;
+        st.start_handed_over_cleanup();
+        assert!(!st.handed_over_cleanup.running());
+        st.config_damaged = false;
+
+        st.scan_complete = false;
+        st.start_handed_over_cleanup();
+        assert!(!st.handed_over_cleanup.running());
+        st.scan_complete = true;
 
         // With setting off, nothing starts.
         st.config.compact.cleanup_handed_over = false;
@@ -356,6 +394,36 @@ mod tests {
             st.toasts.find(|t| t == "Removed 2 handed-over sessions; they are in the Recycle Bin").is_some(),
             "expected combined notice"
         );
+    }
+
+    #[test]
+    fn deferred_stream_tab_and_pending_restore_are_protected_from_cleanup() {
+        let dir = crate::testing::Scratch::created("ho-deferred-tab");
+        let roots = claude_switch_core::Roots { home: dir.join("home"), appdata: dir.join("appdata") };
+        let mut st = AppState::new(Source::Real(roots), Some(false), Default::default());
+        // A deferred JSON/stream tab (waiting_to_resume) protects its session & resume_id.
+        let tab = st.tabs.open(
+            crate::tabs::NewTab { label: "S".into(), color: [0; 3], session: Some(B.into()), account: None },
+            crate::term::Term::empty((80, 24)),
+        );
+        let spawn = claude_switch_stream::child::Spawn {
+            program: PathBuf::from("claude"),
+            exec_program: None,
+            args: Vec::new(),
+            cwd: Some(dir.to_path_buf()),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        };
+        let stream =
+            crate::stream_tab::StreamTab::waiting(spawn, dir.to_path_buf(), Some(B.into()), None, Some("main"));
+        let tab_ref = st.tabs.get_mut(tab).unwrap();
+        tab_ref.resume_id = Some(C.into());
+        tab_ref.stream = Some(stream);
+        assert!(tab_ref.waiting_to_resume());
+        let busy = st.handed_over_busy_tabs();
+        assert!(busy.contains(&B.to_ascii_lowercase()));
+        assert!(busy.contains(&C.to_ascii_lowercase()));
+        assert!(st.delete_block(B) == Some("Open in a tab"));
     }
 
     #[test]

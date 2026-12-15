@@ -908,6 +908,7 @@ impl Compact {
                 json_once: self.json_wanted(),
                 delete_original,
                 expected_marks: None,
+                coverage_basis: basis.map(|b| (b, false)),
             },
         )
         .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;

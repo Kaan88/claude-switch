@@ -340,6 +340,27 @@ pub struct Restore {
     pub(crate) processes: Option<process::Snapshot>,
 }
 
+impl Restore {
+    /// Every non-empty session id currently held by pending, waiting, paused, kept, or deferred
+    /// restore requests, so background cleanup never deletes a transcript waiting to be restored.
+    pub(crate) fn protected_session_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for entry in self
+            .pending
+            .iter()
+            .chain(self.waiting.iter())
+            .chain(self.paused_row())
+            .chain(self.kept.iter())
+            .chain(self.deferred.iter())
+        {
+            if !entry.id.is_empty() {
+                ids.push(entry.id.clone());
+            }
+        }
+        ids
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     claude_switch_core::launch::validate_session_id(id).is_ok()
 }

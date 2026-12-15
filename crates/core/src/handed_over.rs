@@ -12,9 +12,10 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
+use ring::digest::{Context, SHA256};
 use serde_json::Value;
 
-use crate::delete::{Bin, delete_unattended, is_link};
+use crate::delete::{Bin, account_projects_roots, delete_unattended, in_account_projects, is_link};
 use crate::duplicates::MAX_TRANSCRIPT;
 use crate::marks::Marks;
 use crate::sessions::Stamp;
@@ -77,6 +78,210 @@ impl KeepReason {
     }
 }
 
+/// The exact source transcript boundary a handover summary covered, persisted with the
+/// `handedOverTo` link so periodic cleanup only removes originals whose coverage can be shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    /// The successor session id this boundary belongs to (lowercased).
+    pub successor: String,
+    /// Canonical path of the source transcript when the summary was read.
+    pub file: PathBuf,
+    /// Byte length of the source transcript covered by the summary.
+    pub covered_bytes: u64,
+    /// Lowercase SHA-256 hex digest of the first `covered_bytes` bytes of `file`.
+    pub digest: String,
+    /// True for skill-initiated handovers (`/switch-compact`), where the skill's own
+    /// closing tool-result/assistant tail past `covered_bytes` is allowed.
+    pub skill_tail: bool,
+}
+
+/// More appended than this since a summary is not read through; it counts as a change.
+const COVER_READ: u64 = 8 * 1024 * 1024;
+/// Maximum conversation records allowed in a skill-initiated handover's own closing tail.
+const SKILL_TAIL: usize = 12;
+
+/// Records Claude Code appends to a transcript that do not change the conversation.
+const BOOKKEEPING: &[&str] = &[
+    "cost-state",
+    "last-prompt",
+    "data-flow-records",
+    "data-flow-incomplete",
+    "atis-latch",
+    "session-owner",
+    "mode",
+    "permission-mode",
+    "tools-used",
+    "custom-title",
+    "ai-title",
+    "agent-name",
+    "summary",
+    "file-history-snapshot",
+    "pr-link",
+    "artifact-comment-monitor",
+    "artifact-autoreact-ledger",
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "derived-from",
+    "relocated",
+    "frame-link",
+    "bridge-session",
+];
+
+const BOOKKEEPING_SYSTEM: &[&str] =
+    &["stop_hook_summary", "turn_duration", "away_summary", "informational", "local_command"];
+
+/// True when `record` is a bookkeeping entry Claude Code appends without adding conversation.
+pub fn bookkeeping_record(record: &Value) -> bool {
+    let kind = record["type"].as_str().unwrap_or_default();
+    match kind {
+        "system" => record["subtype"].as_str().is_some_and(|s| BOOKKEEPING_SYSTEM.contains(&s)),
+        "attachment" => record["attachment"]["type"].as_str().is_some_and(|s| s != "queued_command"),
+        "queue-operation" => record["operation"].as_str().is_some_and(|op| op != "enqueue"),
+        _ => BOOKKEEPING.contains(&kind),
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_prefix(file: &mut File, len: u64) -> Option<String> {
+    let mut ctx = Context::new(&SHA256);
+    let mut remaining = len;
+    let mut buf = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        ctx.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Some(hex_lower(ctx.finish().as_ref()))
+}
+
+fn verify_tail(bytes: &[u8], skill_tail: bool) -> bool {
+    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+        return false;
+    }
+    let mut turns = 0usize;
+    for line in bytes.split(|&b| b == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)) {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { return false };
+        if !record.is_object() {
+            return false;
+        }
+        if bookkeeping_record(&record) {
+            continue;
+        }
+        if !skill_tail {
+            return false;
+        }
+        let tool_results_only = || {
+            record["message"]["content"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "tool_result"))
+        };
+        match record["type"].as_str() {
+            Some("assistant") => turns += 1,
+            Some("user") if tool_results_only() => turns += 1,
+            _ => return false,
+        }
+        if turns > SKILL_TAIL {
+            return false;
+        }
+    }
+    true
+}
+
+impl Coverage {
+    /// Captures the covered boundary of `file` up to `covered_bytes` for handover to `successor`.
+    pub fn capture(file: &Path, covered_bytes: u64, successor: &str, skill_tail: bool) -> Option<Self> {
+        crate::launch::validate_session_id(successor).ok()?;
+        if covered_bytes > MAX_TRANSCRIPT {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(file).ok()?;
+        if !meta.is_file() || is_link(&meta) {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(file).ok()?;
+        let mut f = File::open(file).ok()?;
+        let before = Stamp::of_file(&f)?;
+        if before.size() < covered_bytes || before.size() > MAX_TRANSCRIPT {
+            return None;
+        }
+        let digest = sha256_prefix(&mut f, covered_bytes)?;
+        // Reject if the file shrank or was replaced while hashing.
+        let after = Stamp::of_file(&f)?;
+        if after.size() < covered_bytes {
+            return None;
+        }
+        Some(Self { successor: successor.to_ascii_lowercase(), file: canonical, covered_bytes, digest, skill_tail })
+    }
+
+    /// Verifies that `file` is the same canonical transcript, its first `covered_bytes` still
+    /// match `digest`, and anything appended past `covered_bytes` is only bookkeeping (or a
+    /// skill's closing tail when `skill_tail` is set). Returns the verified handle stamp.
+    pub fn verify(&self, file: &Path) -> Result<Stamp, KeepReason> {
+        if self.covered_bytes > MAX_TRANSCRIPT || self.digest.len() != 64 {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        let meta = std::fs::symlink_metadata(file).map_err(|_| KeepReason::OriginalUnverifiable)?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        let canonical = std::fs::canonicalize(file).map_err(|_| KeepReason::OriginalUnverifiable)?;
+        if canonical != self.file {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        let mut f = File::open(file).map_err(|_| KeepReason::OriginalUnverifiable)?;
+        let before = Stamp::of_file(&f).ok_or(KeepReason::OriginalUnverifiable)?;
+        if before.size() > MAX_TRANSCRIPT {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        if before.size() < self.covered_bytes {
+            return Err(KeepReason::OriginalChanged);
+        }
+        let tail_len = before.size() - self.covered_bytes;
+        if tail_len > COVER_READ {
+            return Err(KeepReason::OriginalChanged);
+        }
+        let digest = sha256_prefix(&mut f, self.covered_bytes).ok_or(KeepReason::OriginalUnverifiable)?;
+        if !digest.eq_ignore_ascii_case(&self.digest) {
+            return Err(KeepReason::OriginalChanged);
+        }
+        let mut tail = Vec::with_capacity(tail_len as usize);
+        if (&f).take(tail_len.saturating_add(1)).read_to_end(&mut tail).is_err() {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        if tail.len() as u64 != tail_len {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        if !verify_tail(&tail, self.skill_tail) {
+            return Err(KeepReason::OriginalChanged);
+        }
+        let same_handle = Stamp::of_file(&f) == Some(before);
+        let path_meta = std::fs::symlink_metadata(file).map_err(|_| KeepReason::OriginalUnverifiable)?;
+        if !path_meta.is_file() || is_link(&path_meta) {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        let reopened = File::open(file).map_err(|_| KeepReason::OriginalUnverifiable)?;
+        let same_path = Stamp::of_file(&reopened) == Some(before);
+        if !same_handle || !same_path {
+            return Err(KeepReason::OriginalUnverifiable);
+        }
+        Ok(before)
+    }
+}
+
 /// A handed-over session eligible to be moved to the Recycle Bin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
@@ -86,6 +291,8 @@ pub struct Ready {
     pub reason: ReadyReason,
     /// The original transcript's stamp when verified unchanged; re-checked under the delete lock.
     pub stamp: Stamp,
+    /// The persisted coverage boundary verified for this handover.
+    pub coverage: Coverage,
 }
 
 /// A handed-over session that was kept and why.
@@ -156,9 +363,6 @@ fn is_non_conversation(kind: &str, v: &Value) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct Turns {
     first_turn_ms: Option<i64>,
-    last_turn_ms: Option<i64>,
-    has_undated_turn: bool,
-    stamp: Stamp,
 }
 
 /// Reads conversation turn timestamps from a transcript, refusing symlinks, oversized files,
@@ -177,8 +381,6 @@ fn read_turns(file: &Path) -> Option<Turns> {
     let mut line = Vec::new();
     let mut total = 0u64;
     let mut first_turn_ms: Option<i64> = None;
-    let mut last_turn_ms: Option<i64> = None;
-    let mut has_undated_turn = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).ok()?;
@@ -202,9 +404,6 @@ fn read_turns(file: &Path) -> Option<Turns> {
         }
         if let Some(at) = v["timestamp"].as_str().and_then(crate::transcript::timestamp_ms) {
             first_turn_ms = Some(first_turn_ms.map_or(at, |cur| cur.min(at)));
-            last_turn_ms = Some(last_turn_ms.map_or(at, |cur| cur.max(at)));
-        } else {
-            has_undated_turn = true;
         }
     }
     let same_handle = Stamp::of_file(&f) == Some(before);
@@ -217,22 +416,16 @@ fn read_turns(file: &Path) -> Option<Turns> {
     if !same_handle || !same_path || total != before.size() {
         return None;
     }
-    Some(Turns { first_turn_ms, last_turn_ms, has_undated_turn, stamp: before })
+    Some(Turns { first_turn_ms })
 }
 
-fn account_projects_roots(config: &Config) -> Vec<PathBuf> {
-    config.accounts.iter().filter_map(|a| std::fs::canonicalize(a.cli_dir.join("projects")).ok()).collect()
-}
-
-fn in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {
+fn file_in_account_projects(file: &Path, projects_roots: &[PathBuf]) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(file) else { return false };
     if !meta.is_file() || is_link(&meta) {
         return false;
     }
     let Ok(canonical) = std::fs::canonicalize(file) else { return false };
-    let in_projects_dir =
-        canonical.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "projects");
-    in_projects_dir && projects_roots.iter().any(|root| canonical.starts_with(root))
+    in_account_projects(&canonical, projects_roots)
 }
 
 fn read_cached(cache: &mut HashMap<String, Option<Turns>>, key: &str, file: &Path) -> Option<Turns> {
@@ -310,16 +503,15 @@ pub fn plan(
             out.kept.push(keep(KeepReason::OriginalOpenInTab));
             continue;
         }
-        if !in_account_projects(&entry.file, &projects_roots) {
+        if !file_in_account_projects(&entry.file, &projects_roots) {
             out.kept.push(keep(KeepReason::OutsideAccountRoot));
             continue;
         }
 
-        let Some(successor_first_ms) = started_first_ms(successor_id, marks, &by_id, &all_ambiguous, &mut turns_cache)
-        else {
+        if started_first_ms(successor_id, marks, &by_id, &all_ambiguous, &mut turns_cache).is_none() {
             out.kept.push(keep(KeepReason::SuccessorNeverStarted));
             continue;
-        };
+        }
 
         // Condition 2: the successor has itself handed over to a started session (chain).
         // Guard against cycles by requiring the next session to differ from both original and successor.
@@ -339,29 +531,29 @@ pub fn plan(
             continue;
         };
 
-        let Some(orig_turns) = read_cached(&mut turns_cache, &o_key, &entry.file) else {
+        // Require persisted coverage boundary for this exact handover link; keep originals whose
+        // coverage cannot be shown.
+        let Some(coverage) =
+            marks.handed_over_coverage(&entry.id).filter(|c| c.successor.eq_ignore_ascii_case(successor_id))
+        else {
             out.kept.push(keep(KeepReason::OriginalUnverifiable));
             continue;
         };
-        if orig_turns.has_undated_turn {
-            out.kept.push(keep(KeepReason::OriginalUnverifiable));
-            continue;
-        }
-        let Some(last_turn_ms) = orig_turns.last_turn_ms else {
-            out.kept.push(keep(KeepReason::OriginalUnverifiable));
-            continue;
+        let stamp = match coverage.verify(&entry.file) {
+            Ok(stamp) => stamp,
+            Err(keep_reason) => {
+                out.kept.push(keep(keep_reason));
+                continue;
+            }
         };
-        if last_turn_ms > successor_first_ms {
-            out.kept.push(keep(KeepReason::OriginalChanged));
-            continue;
-        }
 
         out.ready.push(Ready {
             id: entry.id.clone(),
             file: entry.file.clone(),
             successor_id: successor_id.to_owned(),
             reason,
-            stamp: orig_turns.stamp,
+            stamp,
+            coverage,
         });
     }
     out
@@ -391,6 +583,13 @@ pub fn cleanup(
 
     for item in planned.ready {
         let also = || -> Result<(), String> {
+            let (saved_config, damaged) = crate::config::load_checked(roots);
+            if damaged {
+                return Err("config.json could not be read".into());
+            }
+            if !saved_config.compact.cleanup_handed_over {
+                return Err("automatic handed-over cleanup is turned off".into());
+            }
             let meta = std::fs::symlink_metadata(&item.file).map_err(|e| format!("could not read transcript: {e}"))?;
             if !meta.is_file() || is_link(&meta) {
                 return Err("transcript is no longer a plain file".into());
@@ -399,7 +598,10 @@ pub fn cleanup(
             if Stamp::of_file(&f) != Some(item.stamp) {
                 return Err("the original transcript changed while checking".into());
             }
-            if !in_account_projects(&item.file, &projects_roots) {
+            let saved_roots = account_projects_roots(&saved_config);
+            if !file_in_account_projects(&item.file, &projects_roots)
+                || !file_in_account_projects(&item.file, &saved_roots)
+            {
                 return Err("transcript is outside configured account folders".into());
             }
             let saved = Marks::load_for_inventory(roots).map_err(|e| e.to_string())?;
@@ -408,6 +610,9 @@ pub fn cleanup(
             }
             if !saved.handed_over_to(&item.id).is_some_and(|to| to.eq_ignore_ascii_case(&item.successor_id)) {
                 return Err("its handover link changed".into());
+            }
+            if saved.handed_over_coverage(&item.id).as_ref() != Some(&item.coverage) {
+                return Err("its handover coverage boundary changed".into());
             }
             if item.reason == ReadyReason::SuccessorEnded {
                 let (running, gap) = crate::running::scan_explained(roots, config);

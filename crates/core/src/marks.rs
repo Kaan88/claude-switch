@@ -39,8 +39,14 @@ pub struct LinkUndo(Vec<(String, &'static str, Option<Value>, Value)>);
 
 impl LinkUndo {
     pub fn between(before: &Marks, after: &Marks, old: &str, new: &str) -> Self {
-        let fields =
-            [(old, "handedOverTo"), (new, "parentSessionId"), (new, "handoverFrom"), (new, "name"), (new, "file")];
+        let fields = [
+            (old, "handedOverTo"),
+            (old, "handedOverCoverage"),
+            (new, "parentSessionId"),
+            (new, "handoverFrom"),
+            (new, "name"),
+            (new, "file"),
+        ];
         Self(
             fields
                 .into_iter()
@@ -457,6 +463,46 @@ impl Marks {
 
     pub fn clear_handed_over_to(&mut self, id: &str) {
         self.clear_session_key(id, "handedOverTo");
+        self.clear_session_key(id, "handedOverCoverage");
+    }
+
+    /// The covered transcript boundary recorded with `handedOverTo` for session `id`.
+    pub fn handed_over_coverage(&self, id: &str) -> Option<crate::handed_over::Coverage> {
+        let obj = self.data["sessions"][id]["handedOverCoverage"].as_object()?;
+        let successor = obj.get("successor")?.as_str()?;
+        crate::launch::validate_session_id(successor).ok()?;
+        let file = obj.get("file")?.as_str().filter(|s| !s.is_empty())?;
+        let covered_bytes = obj.get("coveredBytes")?.as_u64()?;
+        let digest = obj.get("digest")?.as_str().filter(|d| d.len() == 64)?;
+        let skill_tail = obj.get("skillTail").and_then(Value::as_bool).unwrap_or(false);
+        Some(crate::handed_over::Coverage {
+            successor: successor.to_ascii_lowercase(),
+            file: std::path::PathBuf::from(file),
+            covered_bytes,
+            digest: digest.to_ascii_lowercase(),
+            skill_tail,
+        })
+    }
+
+    pub fn set_handed_over_coverage(&mut self, id: &str, coverage: &crate::handed_over::Coverage) -> bool {
+        crate::launch::validate_session_id(id).is_ok()
+            && crate::launch::validate_session_id(&coverage.successor).is_ok()
+            && self.set(
+                "sessions",
+                id,
+                "handedOverCoverage",
+                json!({
+                    "successor": coverage.successor.to_ascii_lowercase(),
+                    "file": coverage.file.to_string_lossy(),
+                    "coveredBytes": coverage.covered_bytes,
+                    "digest": coverage.digest.to_ascii_lowercase(),
+                    "skillTail": coverage.skill_tail,
+                }),
+            )
+    }
+
+    pub fn clear_handed_over_coverage(&mut self, id: &str) {
+        self.clear_session_key(id, "handedOverCoverage");
     }
 
     /// Names reserved for new handovers not yet visible in the index. Never overrides a native title.

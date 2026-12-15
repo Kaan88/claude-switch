@@ -66,6 +66,14 @@ impl Fixture {
     }
 }
 
+fn link_covered(marks: &mut Marks, from: &Entry, to: &str) {
+    let len = std::fs::metadata(&from.file).unwrap().len();
+    let cov = Coverage::capture(&from.file, len, to, false).unwrap();
+    assert!(marks.set_handed_over_to(&from.id, to));
+    assert!(marks.set_handed_over_coverage(&from.id, &cov));
+    marks.set_parent(to, &from.id);
+}
+
 fn set(ids: &[&str]) -> HashSet<String> {
     ids.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -87,8 +95,7 @@ fn successor_ended_recycles_original_and_cleans_marks_and_meaning() {
 
     let mut marks = Marks::default();
     marks.rename(A, &orig.file, "Work");
-    marks.set_handed_over_to(A, B);
-    marks.set_parent(B, A);
+    link_covered(&mut marks, &orig, B);
     f.save_marks(&mut marks);
 
     let meaning_path = crate::meaning::Cache::path(&f.roots);
@@ -156,12 +163,9 @@ fn successor_handed_over_recycles_chain_behind_active_tip() {
     let d = f.write_session(D, &[turn("user", "u4", "2026-12-14T10:30:00Z")]);
 
     let mut marks = Marks::default();
-    marks.set_handed_over_to(A, B);
-    marks.set_parent(B, A);
-    marks.set_handed_over_to(B, C);
-    marks.set_parent(C, B);
-    marks.set_handed_over_to(C, D);
-    marks.set_parent(D, C);
+    link_covered(&mut marks, &a, B);
+    link_covered(&mut marks, &b, C);
+    link_covered(&mut marks, &c, D);
     f.save_marks(&mut marks);
 
     // D is still open in a tab: A and B can go (their successors handed over to started sessions),
@@ -240,42 +244,94 @@ fn successor_never_started_stays() {
 #[test]
 fn changed_original_stays_while_bookkeeping_tail_still_recycles() {
     let f = Fixture::new("ho-changed");
-    let orig = f.write_session(
-        A,
-        &[
-            turn("user", "u1", "2026-12-14T10:00:00Z"),
-            turn("assistant", "a1", "2026-12-14T10:01:00Z"),
-            // User resumed A after handover to B and sent another message:
-            turn("user", "u3", "2026-12-14T10:05:00Z"),
-        ],
-    );
-    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
-
+    // Original at handover summary time (10:00-10:01):
+    let base_lines = vec![turn("user", "u1", "2026-12-14T10:00:00Z"), turn("assistant", "a1", "2026-12-14T10:01:00Z")];
+    let orig = f.write_session(A, &base_lines);
     let mut marks = Marks::default();
-    marks.set_handed_over_to(A, B);
-    marks.set_parent(B, A);
+    link_covered(&mut marks, &orig, B);
+
+    // Scenario (Finding 2): user adds a turn at 10:02 BEFORE successor B starts at 10:05.
+    let mut with_extra_turn = base_lines.clone();
+    with_extra_turn.push(turn("user", "u3", "2026-12-14T10:02:00Z"));
+    let orig_extra = f.write_session(A, &with_extra_turn);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:05:00Z")]);
     f.save_marks(&mut marks);
 
-    let report =
-        cleanup(&f.roots, &f.config, &[orig.clone(), succ.clone()], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
-    assert!(report.removed.is_empty());
-    assert_eq!(report.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OriginalChanged }]);
-    assert!(orig.file.exists());
-
-    // Now replace A with only a bookkeeping record after B started: still unchanged and recycles.
-    let orig_bookkeeping = f.write_session(
-        A,
-        &[
-            turn("user", "u1", "2026-12-14T10:00:00Z"),
-            turn("assistant", "a1", "2026-12-14T10:01:00Z"),
-            bookkeeping("cost-state", "2026-12-14T10:05:00Z"),
-        ],
+    let report = cleanup(
+        &f.roots,
+        &f.config,
+        &[orig_extra.clone(), succ.clone()],
+        &set(&[]),
+        &set(&[]),
+        &set(&[]),
+        &f.bin,
+        false,
     );
+    assert!(report.removed.is_empty(), "turn added between summary and successor start must be kept");
+    assert_eq!(report.kept, vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OriginalChanged }]);
+    assert!(orig_extra.file.exists());
+
+    // Now replace A with the covered prefix plus only a bookkeeping record: still covered and recycles.
+    let mut with_bookkeeping = base_lines;
+    with_bookkeeping.push(bookkeeping("cost-state", "2026-12-14T10:05:00Z"));
+    let orig_bookkeeping = f.write_session(A, &with_bookkeeping);
     let report2 =
         cleanup(&f.roots, &f.config, &[orig_bookkeeping.clone(), succ], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
     assert_eq!(report2.removed.len(), 1);
     assert_eq!(report2.removed[0].id, A);
     assert!(!orig_bookkeeping.file.exists());
+}
+
+#[test]
+fn original_without_persisted_coverage_stays() {
+    let f = Fixture::new("ho-no-cov");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let mut marks = Marks::default();
+    marks.set_handed_over_to(A, B);
+    marks.set_parent(B, A);
+    f.save_marks(&mut marks);
+
+    let report = cleanup(&f.roots, &f.config, &[orig.clone(), succ], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(report.removed.is_empty());
+    assert_eq!(
+        report.kept,
+        vec![Kept { id: A.into(), successor_id: B.into(), reason: KeepReason::OriginalUnverifiable }]
+    );
+    assert!(orig.file.exists());
+}
+
+#[test]
+fn damaged_or_disabled_saved_config_stops_cleanup_under_lock() {
+    let f = Fixture::new("ho-damaged-cfg");
+    let orig = f.write_session(A, &[turn("user", "u1", "2026-12-14T10:00:00Z")]);
+    let succ = f.write_session(B, &[turn("user", "u2", "2026-12-14T10:02:00Z")]);
+    let mut marks = Marks::default();
+    link_covered(&mut marks, &orig, B);
+    f.save_marks(&mut marks);
+
+    // Damaged config.json: load_checked returns damaged = true and cleanup_handed_over = false.
+    put(&f.roots.config_file(), "{not valid json");
+    let (loaded, damaged) = crate::config::load_checked(&f.roots);
+    assert!(damaged);
+    assert!(!loaded.compact.cleanup_handed_over);
+
+    // Even if called with a stale in-memory config that had cleanup_handed_over = true,
+    // cleanup rechecks config.json under the lock and refuses.
+    let report =
+        cleanup(&f.roots, &f.config, &[orig.clone(), succ.clone()], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(report.removed.is_empty());
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].reason.contains("config.json"), "{}", report.failed[0].reason);
+    assert!(orig.file.exists());
+
+    // Valid config turning cleanup off is also respected under the lock.
+    put(&f.roots.config_file(), r#"{"compact":{"cleanupHandedOver":false}}"#);
+    let report2 = cleanup(&f.roots, &f.config, &[orig.clone(), succ], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);
+    assert!(report2.removed.is_empty());
+    assert_eq!(report2.failed.len(), 1);
+    assert!(report2.failed[0].reason.contains("turned off"), "{}", report2.failed[0].reason);
+    assert!(orig.file.exists());
 }
 
 #[test]
@@ -313,8 +369,7 @@ fn bin_refusal_keeps_file_and_reports_failure() {
     f.bin.refuse = Some(format!("{A}.jsonl"));
 
     let mut marks = Marks::default();
-    marks.set_handed_over_to(A, B);
-    marks.set_parent(B, A);
+    link_covered(&mut marks, &orig, B);
     f.save_marks(&mut marks);
 
     let report = cleanup(&f.roots, &f.config, &[orig.clone(), succ], &set(&[]), &set(&[]), &set(&[]), &f.bin, false);

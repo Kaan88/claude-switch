@@ -25,6 +25,9 @@ pub struct NewHandover {
     pub(crate) expected_marks: Option<Marks>,
     /// The goal its document names and its first message (`goal::Handover`).
     pub handover: claude_switch_core::goal::Handover,
+    /// The covered boundary of the source transcript when the summary was read; persisted with
+    /// `handedOverTo` so periodic cleanup only removes originals whose coverage can be shown.
+    pub coverage: Option<claude_switch_core::handed_over::Coverage>,
 }
 
 impl NewHandover {
@@ -35,6 +38,11 @@ impl NewHandover {
 
     pub fn expecting_marks(mut self, marks: Marks) -> Self {
         self.expected_marks = Some(marks);
+        self
+    }
+
+    pub fn with_coverage(mut self, coverage: Option<claude_switch_core::handed_over::Coverage>) -> Self {
+        self.coverage = coverage;
         self
     }
 }
@@ -291,6 +299,7 @@ fn prepare_checked(
         saved: Some(saved.to_path_buf()),
         expected_marks: None,
         handover: claude_switch_core::goal::Handover::new(text, first_prompt(text, saved)?),
+        coverage: None,
     })
 }
 
@@ -305,6 +314,9 @@ pub(crate) struct HandoverOpen {
     pub json_once: bool,
     pub delete_original: Option<(String, Option<crate::auto_handover::Stamp>)>,
     pub expected_marks: Option<Marks>,
+    /// Covered byte length and `skill_tail` flag of the source transcript, captured into
+    /// `handedOverCoverage` when the handover opens (including when deferred behind verification).
+    pub coverage_basis: Option<(u64, bool)>,
 }
 
 impl AppState {
@@ -378,6 +390,15 @@ impl AppState {
         .with_agent(open.agent.as_deref())?;
         if let Some(marks) = open.expected_marks {
             request = request.expecting_marks(marks);
+        }
+        if let Some((covered_bytes, skill_tail)) = open.coverage_basis {
+            let coverage = claude_switch_core::handed_over::Coverage::capture(
+                &open.session.file,
+                covered_bytes,
+                &request.id,
+                skill_tail,
+            );
+            request = request.with_coverage(coverage);
         }
         let id = request.id.clone();
         let opened = if open.json_once {
@@ -469,6 +490,7 @@ impl AppState {
         // Persist under the exact UUID, never infer it from file creation time.
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&request.parent).map(str::to_owned);
+        let earlier_coverage = self.marks.handed_over_coverage(&request.parent);
         if !self.marks.set_handover_from(&request.id, &request.from)
             || !self.marks.set_parent(&request.id, &request.parent)
             || !self.marks.set_handover_launch_name(&request.id, &request.name, claude_switch_core::usage::now_ms())
@@ -477,6 +499,12 @@ impl AppState {
         {
             self.marks = old;
             return Err("Could not record the new session's provenance.".into());
+        }
+        match &request.coverage {
+            Some(cov) => {
+                let _ = self.marks.set_handed_over_coverage(&request.parent, cov);
+            }
+            None => self.marks.clear_handed_over_coverage(&request.parent),
         }
         if let Some(percent) = percent {
             self.marks.set_launch_percent(&request.id, percent);
@@ -517,10 +545,11 @@ impl AppState {
                     goal: request.handover,
                     delete: None,
                     earlier,
+                    earlier_coverage,
                 },
             );
         } else {
-            self.undo_handover_tab(&request, &old, earlier.as_deref());
+            self.undo_handover_tab(&request, &old, earlier.as_deref(), earlier_coverage.as_ref());
         }
         result.map(drop).map_err(|e| format!("Could not start Claude Code in a terminal tab ({e})."))
     }
@@ -529,12 +558,26 @@ impl AppState {
     /// itself (the save may have brought in another window's changes, which stay). `before` is
     /// the marks before the links were set, `earlier` the session `parent` was handed over to
     /// then.
-    pub(crate) fn undo_handover_tab(&mut self, request: &NewHandover, before: &Marks, earlier: Option<&str>) {
+    pub(crate) fn undo_handover_tab(
+        &mut self,
+        request: &NewHandover,
+        before: &Marks,
+        earlier: Option<&str>,
+        earlier_coverage: Option<&claude_switch_core::handed_over::Coverage>,
+    ) {
         // Remove the reservation for the new id. No pin was moved.
         self.marks.restore_entry(&request.id, before);
         // An earlier handover of the same session keeps its mark.
         match earlier {
-            Some(to) => _ = self.marks.set_handed_over_to(&request.parent, to),
+            Some(to) => {
+                let _ = self.marks.set_handed_over_to(&request.parent, to);
+                match earlier_coverage {
+                    Some(cov) => {
+                        let _ = self.marks.set_handed_over_coverage(&request.parent, cov);
+                    }
+                    None => self.marks.clear_handed_over_coverage(&request.parent),
+                }
+            }
             None => self.marks.clear_handed_over_to(&request.parent),
         }
         // A failed save of the rollback is tried again, including at exit.
@@ -557,6 +600,7 @@ pub(crate) struct LaunchFollow {
     pub(crate) delete: Option<(String, crate::auto_handover::Stamp)>,
     /// The session `parent` was handed over to before this launch, put back if it never starts.
     earlier: Option<String>,
+    earlier_coverage: Option<claude_switch_core::handed_over::Coverage>,
 }
 
 impl AppState {
@@ -637,7 +681,17 @@ impl AppState {
                 continue;
             }
             if self.original_unchanged(&id, stamp) {
-                self.start_delete(std::time::Instant::now(), &id, name, true, Some("The handover session started."));
+                let canonical = self.by_id.get(&id).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
+                let guard =
+                    crate::delete::DeleteGuard { canonical, stamp: None, coverage: Some(stamp), carry_copy: None };
+                self.start_delete_guarded(
+                    std::time::Instant::now(),
+                    &id,
+                    name,
+                    true,
+                    Some("The handover session started."),
+                    guard,
+                );
             } else {
                 self.report_delete(
                     std::time::Instant::now(),
@@ -692,7 +746,15 @@ impl AppState {
         self.marks.restore_entry(id, &Marks::default());
         if self.marks.handed_over_to(&job.parent).is_some_and(|to| to.eq_ignore_ascii_case(id)) {
             match job.earlier.as_deref() {
-                Some(to) => _ = self.marks.set_handed_over_to(&job.parent, to),
+                Some(to) => {
+                    let _ = self.marks.set_handed_over_to(&job.parent, to);
+                    match job.earlier_coverage.as_ref() {
+                        Some(cov) => {
+                            let _ = self.marks.set_handed_over_coverage(&job.parent, cov);
+                        }
+                        None => self.marks.clear_handed_over_coverage(&job.parent),
+                    }
+                }
                 None => self.marks.clear_handed_over_to(&job.parent),
             }
         }
@@ -849,6 +911,7 @@ impl AppState {
                     json_once: false,
                     delete_original: basis_of.map(|basis| (from_name.clone(), Some(stamp_of(basis)))),
                     expected_marks: marks,
+                    coverage_basis: basis_of.map(|b| (b, stamp_of(b).allows_skill_tail())),
                 },
             )
             .map(|()| Outcome::NewTab)
@@ -1106,6 +1169,7 @@ mod tests {
             saved: None,
             expected_marks: None,
             handover: claude_switch_core::goal::Handover::new("", String::new()),
+            coverage: None,
         };
         assert!(st.open_handover_tab(request).unwrap_err().contains("Could not start"));
         let marks = Marks::load(&roots).unwrap();
@@ -1166,6 +1230,7 @@ mod tests {
             saved: None,
             expected_marks: None,
             handover: claude_switch_core::goal::Handover::new("", String::new()),
+            coverage: None,
         };
         st.open_handover_tab(request).unwrap();
         let successor = st.tabs.by_session(&id, |t| t.id != source_tab).expect("successor tab opened");
@@ -1204,6 +1269,7 @@ mod tests {
             saved: Some(saved.clone()),
             expected_marks: None,
             handover: claude_switch_core::goal::Handover::new("", String::new()),
+            coverage: None,
         };
         st.open_handover_tab(request).unwrap();
         let tab = st.compact.launched[&id].tab;
@@ -1239,6 +1305,7 @@ mod tests {
             saved: Some(saved),
             expected_marks: None,
             handover: claude_switch_core::goal::Handover::new("", String::new()),
+            coverage: None,
         };
         st.open_handover_tab(request2).unwrap();
         std::fs::write(&pin_file2, "{\"type\":\"user\"}\n").unwrap();

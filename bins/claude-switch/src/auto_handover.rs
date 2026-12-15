@@ -3157,6 +3157,7 @@ impl AppState {
                 json_once: false,
                 delete_original: None,
                 expected_marks: None,
+                coverage_basis: Some((basis, false)),
             },
         )?;
         // Automatic handovers keep the original at handover time so the successor can read its

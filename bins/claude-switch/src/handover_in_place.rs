@@ -81,6 +81,7 @@ pub struct InPlace {
 pub struct EarlyLink {
     pub(crate) new: String,
     earlier: Option<String>,
+    earlier_coverage: Option<claude_switch_core::handed_over::Coverage>,
     before: ContinuationMarks,
     after: ContinuationMarks,
 }
@@ -636,14 +637,22 @@ impl AppState {
         // The gate can withdraw its own exact /clear without moving the user's keyboard focus.
         // Linked early (`in_place_link`) and stopped before the handover went on: the links go,
         // as if never made, and so does the `/rename` waiting for its first turn.
-        if let Some(EarlyLink { new, earlier, before, after }) = &job.linked {
+        if let Some(EarlyLink { new, earlier, earlier_coverage, before, after }) = &job.linked {
             if let Err(e) = self.refresh_marks() {
                 self.error("Could not read session marks", e);
             }
             self.marks.undo_continuation(new, before, after);
             if self.marks.handed_over_to(&job.from_session).is_some_and(|to| to.eq_ignore_ascii_case(new)) {
                 match earlier {
-                    Some(to) => _ = self.marks.set_handed_over_to(&job.from_session, to),
+                    Some(to) => {
+                        let _ = self.marks.set_handed_over_to(&job.from_session, to);
+                        match earlier_coverage {
+                            Some(cov) => {
+                                let _ = self.marks.set_handed_over_coverage(&job.from_session, cov);
+                            }
+                            None => self.marks.clear_handed_over_coverage(&job.from_session),
+                        }
+                    }
                     None => self.marks.clear_handed_over_to(&job.from_session),
                 }
             }
@@ -800,6 +809,7 @@ impl AppState {
             self.error("Could not read session marks", e);
         }
         let earlier = self.marks.handed_over_to(&from_session).map(str::to_owned);
+        let earlier_coverage = self.marks.handed_over_coverage(&from_session);
         let before = self.marks.continuation_marks(new);
         let after = self.link_continuation(tab, new, (&from_session, &from_name, &name), false);
         if let Some(job) = self.tabs.get_mut(tab).and_then(|t| t.in_place.as_mut()) {
@@ -807,7 +817,7 @@ impl AppState {
                 card.advance(Phase::Send, Instant::now());
                 card.destination = Some(new.to_owned());
             }
-            job.linked = Some(EarlyLink { new: new.to_owned(), earlier, before, after });
+            job.linked = Some(EarlyLink { new: new.to_owned(), earlier, earlier_coverage, before, after });
         }
     }
 
@@ -845,7 +855,22 @@ impl AppState {
             let percent = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()?.seen.progress.as_ref()?.percent);
             self.marks.complete_handover(new, from, percent);
         }
+        let coverage = self.tabs.get(tab).and_then(|t| t.in_place.as_ref()).and_then(|job| {
+            let from_file = job
+                .auto_basis
+                .as_ref()
+                .map(|(f, _)| f.as_path())
+                .or_else(|| self.by_id.get(from).map(|&i| self.sessions[i].file.as_path()))?;
+            let skill_tail = job.seen.original.is_some_and(|s| s.allows_skill_tail());
+            claude_switch_core::handed_over::Coverage::capture(from_file, job.basis, new, skill_tail)
+        });
         self.marks.set_handed_over_to(from, new);
+        match &coverage {
+            Some(cov) => {
+                let _ = self.marks.set_handed_over_coverage(from, cov);
+            }
+            None => self.marks.clear_handed_over_coverage(from),
+        }
         if let Some(file) = &file {
             self.marks.rename(new, file, name);
         }
@@ -1001,7 +1026,11 @@ impl AppState {
                     Some(AFTER),
                 );
             }
-            Ok(()) => self.start_delete(now, &old, title, true, Some(AFTER)),
+            Ok(()) => {
+                let canonical = self.by_id.get(&old).and_then(|&i| std::fs::canonicalize(&self.sessions[i].file).ok());
+                let guard = crate::delete::DeleteGuard { canonical, stamp: None, coverage: stamp, carry_copy: None };
+                self.start_delete_guarded(now, &old, title, true, Some(AFTER), guard);
+            }
             Err(why) => self.report_delete(now, &title, crate::delete::Deleted::Kept(why), Some(AFTER)),
         }
     }
