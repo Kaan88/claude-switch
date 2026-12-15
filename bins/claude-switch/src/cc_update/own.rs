@@ -1533,18 +1533,19 @@ mod tests {
             drop(guard);
             assert!(!exec.exists(), "snapshot is cleaned up when the guard drops");
             assert!(guard_spawn(&program).is_err());
-            follow(None, false);
-            return;
         }
 
-        // Spawning the pinned executable still works while the guard is held.
-        let reported = lookup::read_own_version(&program, guard.exec_path(), lookup::VERSION_LIMIT).unwrap();
-        assert_eq!(reported, version);
-        drop(guard);
+        #[cfg(windows)]
+        {
+            // Spawning the pinned executable still works while the guard is held.
+            let reported = lookup::read_own_version(&program, guard.exec_path(), lookup::VERSION_LIMIT).unwrap();
+            assert_eq!(reported, version);
+            drop(guard);
 
-        // Once dropped, tampering is possible again and the next guard_spawn refuses it.
-        fs::write(&program, b"tampered").unwrap();
-        assert!(guard_spawn(&program).is_err());
+            // Once dropped, tampering is possible again and the next guard_spawn refuses it.
+            fs::write(&program, b"tampered").unwrap();
+            assert!(guard_spawn(&program).is_err());
+        }
         follow(None, false);
     }
 }
