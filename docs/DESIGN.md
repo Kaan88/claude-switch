@@ -215,13 +215,16 @@ master's `settings.json` is still missing or empty while another account has set
 failure (a read-only file elsewhere, a `.claude.json` that could not be written) does not stop the
 change: it is saved, shared where it can be, and the accounts it did not reach are named.
 
-**Pre-launch settings sync runs off the window thread.** Before a GUI launch prepares its command
-(`launch::*_without_sync`), `launch_profiles.rs` compares a cheap metadata stamp of the sharing
-accounts' `settings.json`, `.claude.json` and `settings-sync.json` (`launch::settings_sync_stamp`)
-against the last completed sync. When anything changed, a background worker runs
-`launch::sync_settings_for` and refreshes any changed `LaunchProfile`s in the same job, then
-continues the launch on wake. A second launch for the same session, tab, new-session target or
-sign-in while that worker is running is deduplicated (`LaunchKey`) so it cannot race the first.
+**Pre-launch settings sync runs off the window thread.** Before a GUI launch (including handover
+new-tab openings) prepares its command (`launch::*_without_sync`), `launch_profiles.rs` compares a
+cheap metadata stamp of the sharing accounts' `settings.json`, `.claude.json` and
+`settings-sync.json` (`launch::settings_sync_stamp`) against the last completed sync. Seeding is
+tracked separately from the global stamp so a sharing secondary account whose `.claude.json` is
+still missing still runs `Intent::Seed` on its first launch after startup sync. When anything
+changed or seeding is needed, a background worker runs `launch::sync_settings_for` and refreshes any
+changed `LaunchProfile`s in the same job, then continues the launch on wake. A second launch for the
+same session, tab, new-session target or sign-in while that worker is running is deduplicated
+(`LaunchKey`) so it cannot race the first.
 
 **An account a sync could not write is behind, not changed.** Switch records the decision
 *before* copying files. If it cannot read or save that record, it stops. A separate file,
@@ -3694,12 +3697,19 @@ The startup update can create this copy even when Claude Code is absent from the
   including filesystem change time. Verification is bound to process creation (`SpawnGuard`): on
   Windows, Switch keeps the verified executable open with `FILE_SHARE_READ` (denying writes,
   deletes and renames) and locks its three release directories without `FILE_SHARE_DELETE` from
-  the final check through `CreateProcessW` (in `Probe::run`, `Term::spawn`, `spawn_stream`,
+  the final check through `CreateProcessW` (in `Probe::run`, `Term::spawn_launch`, `spawn_stream`,
   `run_checked`, `run_unseen` and headless calls); on Linux, Switch holds an
   `O_NOFOLLOW | O_CLOEXEC` file descriptor and executes ELF binaries through `/proc/self/fd/<fd>`
-  (preserving `argv[0]`) for `Command`-based spawns (`read_own_version`, `Child::spawn`,
-  `run_checked`) while keeping the open-handle check for PTY spawns and scripts; on macOS, Switch
-  holds an `O_NOFOLLOW | O_CLOEXEC` file descriptor through spawn alongside the final stamp check.
+  across every launch mode (`read_own_version`, `Child::spawn`, `run_checked`, `run_unseen`,
+  `Term::spawn_launch` and headless calls); on macOS and any Unix path where `/proc/self/fd` cannot
+  be executed (such as scripts), Switch copies the pinned descriptor into a fresh private `0700`
+  directory, locks permissions to `0500`, re-hashes the snapshot against the verified SHA-256 and
+  size, and executes that snapshot (refusing the launch if pinning fails). Each launch selects its
+  checked copy once and carries the verified selection through preparation to spawn (with
+  `guard_spawn` re-checking identity and withdrawals at spawn); callers that need async selection
+  defer and resume their pending request when verification finishes. Withdrawals in
+  `claude-code-ok.json` are checked on disk before every positive JSON-mode decision and merged
+  monotonically under the file lock when another window writes updates.
   Existing copies without the signed files need reinstalling. Terminal restore keeps its pending
   row until the selection and probe worker finishes, and a failed reopen leaves the saved tab
   available for retry.

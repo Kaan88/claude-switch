@@ -1868,3 +1868,106 @@ fn a_reused_pid_never_credits_another_sessions_version_to_a_tab() {
     app.cc_note_versions();
     assert_eq!(app.cc_tab_version(app.tabs.get(tabs[1].0).unwrap()), None);
 }
+
+#[test]
+fn json_refusal_checks_disk_withdrawals_before_in_memory_passed_and_recorded() {
+    let dir = Scratch::created("cs-cc-disk-withdrawal");
+    let remembered_path = dir.join("claude-code-ok.json");
+    let base = "https://updates.example/cs";
+    let recorded = claude_switch_stream::caps::RECORDED[0];
+    let recorded_v = v(recorded);
+    let in_memory_v = v("2.1.340");
+
+    let mut initial = list::Remembered::default();
+    initial.took(base, 1_000, &list::List { passed: vec![in_memory_v.clone()], withdrawn: vec![] });
+    initial.write(&remembered_path).unwrap();
+
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    app.config.updates.base = base.into();
+    app.config.updates.claude_code = true;
+    app.cc_update = CcUpdate::with_seams(seams(&dir, None, Vec::new()));
+    app.cc_read_checked();
+    assert!(app.cc_json_refusal(Some("2.1.340")).is_none());
+    assert!(app.cc_json_refusal(Some(recorded)).is_none());
+
+    // Another window writes a withdrawal for both the in-memory passed version and a RECORDED one.
+    let mut updated = list::Remembered::default();
+    updated.took(base, 2_000, &list::List { passed: vec![], withdrawn: vec![in_memory_v, recorded_v] });
+    updated.write(&remembered_path).unwrap();
+
+    let refused_passed = app.cc_json_refusal(Some("2.1.340")).expect("in-memory passed must be refused");
+    assert!(refused_passed.contains("withdrawn"), "{refused_passed}");
+    let refused_recorded = app.cc_json_refusal(Some(recorded)).expect("RECORDED version must be refused");
+    assert!(refused_recorded.contains("withdrawn"), "{refused_recorded}");
+}
+
+#[test]
+fn lookup_merges_withdrawals_written_by_another_window() {
+    let dir = Scratch::created("cs-cc-merge-withdrawal");
+    let remembered_path = dir.join("claude-code-ok.json");
+    let base = "https://updates.example/cs";
+
+    let mut initial = list::Remembered::default();
+    initial.took(base, 1_000, &list::List { passed: vec![v("2.1.335")], withdrawn: vec![] });
+    initial.write(&remembered_path).unwrap();
+
+    let race_path = remembered_path.clone();
+    let ask = lookup::Ask {
+        base: base.into(),
+        remembered: Some(remembered_path.clone()),
+        program: None,
+        own: None,
+        own_version: None,
+        native: None,
+        versions: None,
+        fetch: Arc::new(move |_, _| {
+            // Another window withdraws 2.1.335 while this lookup is fetching an older/cached list.
+            let mut other = list::Remembered::read(&race_path).unwrap_or_default();
+            other.took(base, 2_000, &list::List { passed: vec![v("2.1.340")], withdrawn: vec![v("2.1.335")] });
+            other.write(&race_path).unwrap();
+            Ok(b"claude-code-ok: 1\nok: 2.1.335\nok: 2.1.340\n".to_vec())
+        }),
+        running: Arc::new(Vec::new),
+        now_ms: 1_000 + list::FRESH_MS + 10,
+        limit: LOOKUP_LIMIT,
+        version_limit: Duration::from_secs(2),
+        cancel: Arc::new(AtomicBool::new(false)),
+        install: false,
+    };
+
+    let answer = lookup::run(&ask, || {});
+    assert!(answer.known.withdrawn.contains(&v("2.1.335")), "answer.known={:?}", answer.known);
+    assert!(!answer.known.passed.contains(&v("2.1.335")), "answer.known={:?}", answer.known);
+    let saved = list::Remembered::read(&remembered_path).unwrap();
+    assert!(saved.withdrawn.contains(&v("2.1.335")), "saved={saved:?}");
+    assert!(!saved.passed.contains(&v("2.1.335")), "saved={saved:?}");
+}
+
+#[test]
+fn verified_own_selection_carries_through_second_lookup_without_would_block() {
+    let dir = Scratch::created("cs-cc-own-carry-selection");
+    let target = own::Own { home: dir.join("own") };
+    let mut app = own_window(&dir, "2.1.335", Arc::new(fake_release));
+    until_released(&mut app);
+    let expected = current(&target);
+    own::follow(Some(target.clone()), true);
+
+    // First selection (as in handover prep or CLI worker handoff): resolves and removes from SELECTIONS.
+    let selected = wait(|| match own::program_for(Path::new("claude")).unwrap() {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+        other => Some(other),
+    })
+    .unwrap();
+    assert_eq!(selected, expected);
+
+    // Second lookup with the carried verified path (as in tab_launch) must succeed immediately,
+    // never returning WouldBlock, and guard_spawn must accept the pinned binary.
+    let carried = own::program_for_with_wake(&selected, None, None).unwrap().unwrap();
+    assert_eq!(carried, expected);
+    assert!(own::guard_spawn(&carried).unwrap().is_some());
+
+    // Tampering with the binary invalidates the carried selection and guard_spawn refuses it.
+    saying(&selected, "2.1.334 (Claude Code)");
+    assert!(own::guard_spawn(&selected).is_err());
+    own::follow(None, false);
+}

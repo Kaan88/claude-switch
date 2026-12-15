@@ -533,19 +533,29 @@ pub struct Loaded {
     pub basis: Option<u64>,
     /// See [`Handoff::skill`].
     pub skill: bool,
-    agent: Option<String>,
-    marks: Option<Marks>,
+    pub(crate) agent: Option<String>,
+    pub(crate) marks: Option<Marks>,
 }
 
 impl Loaded {
-    pub fn new_tab(
+    pub fn new_tab_with_program(
         self,
         roots: &Roots,
         config: &claude_switch_core::Config,
+        program: std::path::PathBuf,
     ) -> Result<compact_open::NewHandover, String> {
         let Loaded { session, from, name, text, file, account, agent, marks, .. } = self;
-        let request = compact_open::prepare(roots, config, &session, (from, &name), &account, &text, &file)?
-            .with_agent(agent.as_deref())?;
+        let request = compact_open::prepare_with_program(
+            roots,
+            config,
+            &session,
+            (from, &name),
+            &account,
+            &text,
+            &file,
+            program,
+        )?
+        .with_agent(agent.as_deref())?;
         Ok(match marks {
             Some(marks) => request.expecting_marks(marks),
             None => request,
@@ -556,10 +566,8 @@ impl Loaded {
 pub fn handoff(roots: &Roots, args: Handoff) -> Result<compact_open::NewHandover, String> {
     let config = config::load(roots);
     crate::cc_update::own::follow(Some(crate::cc_update::own::Own::at(roots)), config.updates.own_copy);
-    if let Some(result) = crate::cc_update::own::program_for_worker(Path::new("claude")) {
-        result.map_err(|e| e.to_string())?;
-    }
-    load(roots, args)?.new_tab(roots, &config)
+    let program = crate::run::native_program_worker(Path::new("claude")).map_err(|e| e.to_string())?;
+    load(roots, args)?.new_tab_with_program(roots, &config, program)
 }
 
 pub fn load(roots: &Roots, args: Handoff) -> Result<Loaded, String> {

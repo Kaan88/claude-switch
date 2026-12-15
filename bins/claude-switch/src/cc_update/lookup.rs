@@ -232,20 +232,14 @@ pub fn run(ask: &Ask, listed: impl FnOnce()) -> Answer {
         let tell_not_native = shown.is_some() && remembered.not_native != shown;
         next.not_native = shown;
         let cancelled = cancelled();
-        // Another window may have said a version was not checked since this lookup read the
-        // file: read that list again right before writing, and keep what it added.
-        if !cancelled && let Some(now) = ask.remembered.as_deref().and_then(Remembered::read) {
-            for version in now.unchecked_said {
-                if !next.unchecked_said.contains(&version) {
-                    next.unchecked_said.push(version);
-                }
+        // Another window may have recorded a withdrawal or said a version was not checked since
+        // this lookup read the file: merge those monotonically under the file lock before writing.
+        if !cancelled && let Some(file) = &ask.remembered {
+            if next != remembered {
+                let _ = next.write_merged(file);
+            } else if let Some(now) = Remembered::read(file) {
+                next.merge_monotonic(&now);
             }
-        }
-        if !cancelled
-            && next != remembered
-            && let Some(file) = &ask.remembered
-        {
-            let _ = next.write(file);
         }
         let known = next.known_for(&ask.base);
         let checked_ms = (!next.base.is_empty()).then_some(next.checked_ms);
@@ -321,11 +315,21 @@ pub fn counting(
     Arc::new(move || {
         let mut list = read_list(&base, &fetch, super::LOOKUP_LIMIT).map_err(|why| why.to_string())?;
         list.withdrawn.extend_from_slice(&withdrawn);
-        let mut seen = remembered.as_deref().and_then(Remembered::read).unwrap_or_default();
-        seen.took(&base, claude_switch_core::usage::now_ms(), &list);
-        if let Some(file) = &remembered {
-            let _ = seen.write(file);
-        }
+        let seen = if let Some(file) = &remembered {
+            Remembered::update_locked(file, |seen| {
+                seen.took(&base, claude_switch_core::usage::now_ms(), &list);
+                true
+            })
+            .unwrap_or_else(|_| {
+                let mut seen = Remembered::read(file).unwrap_or_default();
+                seen.took(&base, claude_switch_core::usage::now_ms(), &list);
+                seen
+            })
+        } else {
+            let mut seen = Remembered::default();
+            seen.took(&base, claude_switch_core::usage::now_ms(), &list);
+            seen
+        };
         let _ = checked.send(List { passed: seen.passed.clone(), withdrawn: seen.withdrawn });
         Ok(seen.passed)
     })
