@@ -12,9 +12,12 @@ pub(super) fn git_global_config() -> std::ffi::OsString {
     std::env::var_os(GLOBAL_CONFIG).unwrap_or_else(|| if cfg!(windows) { "NUL" } else { "/dev/null" }.into())
 }
 
-/// Git in `dir`, as a fixture's author, with no system or user configuration.
+/// Git in `dir`, as a fixture's author, with no system or user configuration. Without the upkeep a
+/// commit starts: on macOS and Linux it goes on in the background and touches the repository while
+/// a test compares its files.
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .args(["-c", "maintenance.auto=false"])
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -87,6 +90,15 @@ fn snapshot_files(root: &Path) -> FileSnapshot {
     files
 }
 
+/// The files added, removed or changed between two snapshots; their contents are too long to print.
+fn changed_files(before: &FileSnapshot, after: &FileSnapshot) -> Vec<PathBuf> {
+    let mut changed: Vec<_> =
+        before.keys().chain(after.keys()).filter(|path| before.get(*path) != after.get(*path)).cloned().collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
 #[test]
 fn worktree_inventory_reports_history_and_preserves_repository_files() {
     let t = TempDir::new("hk-worktrees");
@@ -109,7 +121,7 @@ fn worktree_inventory_reports_history_and_preserves_repository_files() {
     places.busy = vec![used.join("sub")];
     let before = snapshot_files(&t.0);
     let found = scan(&places, &roots, &config, &HashSet::new());
-    assert_eq!(snapshot_files(&t.0), before);
+    assert_eq!(changed_files(&before, &snapshot_files(&t.0)), Vec::<PathBuf>::new());
     assert!(found.problems.is_empty(), "{:?}", found.problems);
     assert_eq!(found.worktrees.len(), 5, "the main worktree is not listed");
 
@@ -150,7 +162,7 @@ fn clean_and_missing_checkouts_are_listed_with_their_commit_state() {
     std::fs::remove_dir_all(t.0.join("gone")).unwrap();
     let before = snapshot_files(&t.0);
     let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(snapshot_files(&t.0), before);
+    assert_eq!(changed_files(&before, &snapshot_files(&t.0)), Vec::<PathBuf>::new());
     assert!(by_name(&found, "clean").merged == Some(true));
     let gone = by_name(&found, "gone");
     assert!(gone.gone && gone.merged == Some(true));
@@ -680,7 +692,7 @@ fn inventory_ignores_inherited_git_config_and_trace_targets() {
         let found = scan(&places(root, &[&main]), &roots, &config, &HashSet::new());
         let work = by_name(&found, "work");
         assert!(work.history_error.is_none());
-        assert_eq!(snapshot_files(root), before);
+        assert_eq!(changed_files(&before, &snapshot_files(root)), Vec::<PathBuf>::new());
         return;
     }
 
@@ -803,7 +815,7 @@ fn empty_and_non_empty_former_worktrees_are_preserved_read_only() {
 
     let before = snapshot_files(&t.0);
     let found = scan(&places(&t.0, &[&main]), &roots, &config, &HashSet::new());
-    assert_eq!(snapshot_files(&t.0), before);
+    assert_eq!(changed_files(&before, &snapshot_files(&t.0)), Vec::<PathBuf>::new());
     let empty = found.loose.iter().find(|l| key(&l.path) == key(&empty_former)).expect("empty former listed");
     assert!(empty.error.is_none());
     let dirty = found.loose.iter().find(|l| key(&l.path) == key(&dirty_former)).expect("dirty former listed");
