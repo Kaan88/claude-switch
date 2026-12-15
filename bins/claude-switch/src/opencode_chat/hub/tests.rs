@@ -1,0 +1,752 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+use serde_json::{Value, json};
+
+use super::{Hub, HubConfig, backoff_delay, push_coalesced};
+use crate::opencode_chat::fake_server::{FakeServer, Fixture, ResponseAction};
+use crate::opencode_chat::link::LinkConfig;
+use crate::opencode_chat::types::{
+    Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, Status, Update,
+};
+use crate::testing::Scratch;
+
+fn test_hub_config(reg_path: PathBuf) -> HubConfig {
+    HubConfig {
+        link: LinkConfig {
+            registration_path: Some(reg_path),
+            connect_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            sse_connect_timeout: Duration::from_secs(5),
+            sse_silence_timeout: Duration::from_secs(5),
+            registration_retry_attempts: 5,
+            registration_retry_delay: Duration::from_millis(15),
+            start_server: Arc::new(|| Err("starter not configured".into())),
+            ..LinkConfig::default()
+        },
+        backoff_min: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(120),
+        reg_check_interval: Duration::from_millis(30),
+        start_grace: Duration::from_millis(500),
+        wake_interval: Duration::from_millis(25),
+        normal_workers: 2,
+        urgent_workers: 2,
+        max_updates_per_chat: 64,
+        max_sse_queue: 128,
+        max_pending_normal: 32,
+        max_pending_urgent: 16,
+    }
+}
+
+type HandlerFn = Box<dyn FnMut(Instant, &Input) -> Vec<Effect> + Send>;
+
+struct RecordedInputs {
+    inputs: Mutex<Vec<Input>>,
+    cv: Condvar,
+}
+
+impl RecordedInputs {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { inputs: Mutex::new(Vec::new()), cv: Condvar::new() })
+    }
+
+    fn push(&self, input: Input) {
+        self.inputs.lock().unwrap().push(input);
+        self.cv.notify_all();
+    }
+
+    fn snapshot(&self) -> Vec<Input> {
+        self.inputs.lock().unwrap().clone()
+    }
+
+    fn wait_for(&self, timeout: Duration, mut pred: impl FnMut(&[Input]) -> bool) -> Vec<Input> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inputs.lock().unwrap();
+        while !pred(&guard) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for expected machine inputs; got: {guard:?}");
+            };
+            let (g, _) = self.cv.wait_timeout(guard, left).unwrap();
+            guard = g;
+        }
+        guard.clone()
+    }
+}
+
+struct TestMachine {
+    log: Arc<RecordedInputs>,
+    on_input: HandlerFn,
+}
+
+impl TestMachine {
+    fn recording() -> (Box<dyn Machine>, Arc<RecordedInputs>) {
+        Self::with_handler(|_, _| Vec::new())
+    }
+
+    fn with_handler(
+        on_input: impl FnMut(Instant, &Input) -> Vec<Effect> + Send + 'static,
+    ) -> (Box<dyn Machine>, Arc<RecordedInputs>) {
+        let log = RecordedInputs::new();
+        let machine = Self { log: Arc::clone(&log), on_input: Box::new(on_input) };
+        (Box::new(machine), log)
+    }
+}
+
+impl Machine for TestMachine {
+    fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
+        let effects = (self.on_input)(now, &input);
+        self.log.push(input);
+        effects
+    }
+}
+
+fn dummy_item(offset: u64, text: &str) -> (ItemId, Item) {
+    (
+        ItemId { offset, block: 0 },
+        Item { timestamp: None, kind: ItemKind::Assistant { markdown: text.into(), thought: false } },
+    )
+}
+
+#[test]
+fn backoff_grows_exponentially_with_jitter_and_caps_at_max() {
+    let min = Duration::from_millis(250);
+    let max = Duration::from_secs(10);
+
+    let d0_low = backoff_delay(0, min, max, 0);
+    let d0_high = backoff_delay(0, min, max, 255);
+    assert!(d0_low >= min && d0_high <= Duration::from_millis(290));
+    assert!(d0_high > d0_low, "jitter must vary delay");
+
+    let d1 = backoff_delay(1, min, max, 128);
+    let d2 = backoff_delay(2, min, max, 128);
+    let d3 = backoff_delay(3, min, max, 128);
+    assert!(d1 < d2 && d2 < d3);
+
+    let capped = backoff_delay(12, min, max, 255);
+    assert_eq!(capped, max);
+}
+
+#[test]
+fn connected_only_arrives_after_server_connected_frame() {
+    let dir = Scratch::created("oc-hub-connected-gate");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-gate", "2.5.1");
+    server.set_auto_server_connected(false);
+    server.write_registration(&reg_path);
+
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (machine, log) = TestMachine::recording();
+    let _port = hub.open(Attach::default(), machine, || {});
+
+    assert!(server.wait_for_sse_connections(1, Duration::from_secs(5)));
+    // Wait briefly and confirm Connected has NOT been delivered yet.
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !log.snapshot().iter().any(|i| matches!(i, Input::Connected { .. })),
+        "Connected must not fire before server.connected"
+    );
+
+    server.push_event(&json!({ "id": "e1", "type": "server.connected", "data": { "stream": "s1" } }));
+    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, version } if version == "2.5.1"))
+    });
+    assert!(inputs.iter().any(|i| matches!(i, Input::Link(LinkState::Ready { version }) if version == "2.5.1")));
+}
+
+#[test]
+fn reconnect_after_sse_cut_bumps_generation_and_delivers_inflight_ticket_once_as_lost() {
+    let dir = Scratch::created("oc-hub-reconnect");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-rec", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/prompt",
+        ResponseAction::Gate {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": { "id": "msg_1" } }) }),
+        },
+    );
+
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::Send(text)) => vec![Effect::Call {
+            ticket: 77,
+            request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: text.clone() },
+        }],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+
+    // Fire a prompt and wait until the server has received it and is holding at the gate.
+    port.send(Command::Send("hello".into()));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("request reached gate");
+
+    // Cut the SSE stream while ticket 77 is still in flight.
+    server.cut_sse();
+
+    // Ticket 77 must be delivered as Lost, and hub must reconnect with generation > 1.
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Reply { ticket: 77, result: Err(RequestError::Lost) }))
+            && xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
+    });
+
+    // Release the old server response and verify ticket 77 is NOT delivered a second time!
+    let _ = release_tx.send(());
+    std::thread::sleep(Duration::from_millis(60));
+    let replies_for_77: Vec<_> =
+        log.snapshot().into_iter().filter(|i| matches!(i, Input::Reply { ticket: 77, .. })).collect();
+    assert_eq!(replies_for_77.len(), 1, "ticket must be delivered exactly once");
+}
+
+#[test]
+fn changed_password_causes_401_then_recovers_with_new_registration() {
+    let dir = Scratch::created("oc-hub-401-pw");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("old-pw", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let mut cfg = test_hub_config(reg_path.clone());
+    // Disable periodic reg check so recovery is specifically triggered by the 401 reply!
+    cfg.reg_check_interval = Duration::from_secs(60);
+
+    let hub = Hub::with_config(cfg);
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::Earlier) => {
+            vec![Effect::Call { ticket: 10, request: Request::Active }]
+        }
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+
+    // Rotate password on server AND update service.json.
+    server.set_password("new-pw");
+    server.write_registration(&reg_path);
+
+    // Next HTTP call using the old client hits 401 -> delivered once, and hub reloads service.json.
+    port.send(Command::Earlier);
+    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter()
+            .any(|i| matches!(i, Input::Reply { ticket: 10, result: Err(RequestError::Refused { status: 401, .. }) }))
+            && xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
+    });
+    assert!(inputs.iter().any(|i| matches!(i, Input::Connected { generation: 2, .. })));
+}
+
+#[test]
+fn server_swap_in_middle_of_events_switches_port_password_and_generation() {
+    let dir = Scratch::created("oc-hub-swap");
+    let reg_path = dir.join("service.json");
+    let server_a = FakeServer::with_pid("pw-alpha", "2.5.1", 1001);
+    server_a.write_registration(&reg_path);
+
+    let hub = Hub::with_config(test_hub_config(reg_path.clone()));
+    let (machine, log) = TestMachine::recording();
+    let _port = hub.open(Attach::default(), machine, || {});
+
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    server_a.push_event(&json!({ "id": "e1", "type": "from.a" }));
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Event { generation: 1, event } if event["type"] == "from.a"))
+    });
+
+    // Start Server B on another port & password and replace service.json while Server A stays alive!
+    let server_b = FakeServer::with_pid("pw-beta", "2.5.2", 2002);
+    server_b.write_registration(&reg_path);
+
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter()
+            .any(|i| matches!(i, Input::Connected { generation, version } if *generation >= 2 && version == "2.5.2"))
+    });
+
+    // Server A's old SSE should be dropped and events from Server B arrive on the new generation.
+    assert!(server_a.wait_for_active_sse(0, Duration::from_secs(5)));
+    server_b.push_event(&json!({ "id": "e2", "type": "from.b" }));
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter()
+            .any(|i| matches!(i, Input::Event { generation, event } if *generation >= 2 && event["type"] == "from.b"))
+    });
+}
+
+#[test]
+fn two_chats_share_one_sse_connection_and_dropping_last_port_closes_it() {
+    let dir = Scratch::created("oc-hub-two-chats");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-two", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (m1, log1) = TestMachine::recording();
+    let (m2, log2) = TestMachine::recording();
+
+    let port1 = hub.open(Attach::default(), m1, || {});
+    log1.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+
+    let port2 = hub.open(Attach::default(), m2, || {});
+    log2.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+
+    // Only ONE SSE connection for both chats.
+    assert_eq!(server.sse_connection_count(), 1);
+    assert_eq!(server.active_sse_count(), 1);
+
+    // Both chats receive the broadcast event.
+    server.push_event(&json!({ "id": "e1", "type": "shared.ev" }));
+    log1.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "shared.ev"))
+    });
+    log2.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "shared.ev"))
+    });
+
+    // Dropping port 1 keeps SSE open for chat 2.
+    drop(port1);
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(server.active_sse_count(), 1);
+    server.push_event(&json!({ "id": "e2", "type": "still.alive" }));
+    log2.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "still.alive"))
+    });
+
+    // Dropping the last port closes SSE immediately without blocking the caller.
+    let drop_start = Instant::now();
+    drop(port2);
+    assert!(drop_start.elapsed() < Duration::from_millis(50), "Port::drop must never block");
+    assert!(server.wait_for_active_sse(0, Duration::from_secs(5)), "last port drop must close SSE");
+}
+
+#[test]
+fn slow_requests_do_not_delay_stop_or_replies() {
+    let dir = Scratch::created("oc-hub-urgent");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-urgent", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let mut cfg = test_hub_config(reg_path);
+    cfg.normal_workers = 2;
+    cfg.urgent_workers = 2;
+
+    // Gate both normal workers with slow Messages calls.
+    let (e1_tx, e1_rx) = mpsc::channel();
+    let (r1_tx, r1_rx) = mpsc::channel();
+    let (e2_tx, e2_rx) = mpsc::channel();
+    let (r2_tx, r2_rx) = mpsc::channel();
+    server.on_next(
+        "GET",
+        "/api/session/ses_1/message",
+        ResponseAction::Gate {
+            entered: e1_tx,
+            release: Arc::new(Mutex::new(r1_rx)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": [] }) }),
+        },
+    );
+    server.on_next(
+        "GET",
+        "/api/session/ses_1/message",
+        ResponseAction::Gate {
+            entered: e2_tx,
+            release: Arc::new(Mutex::new(r2_rx)),
+            inner: Box::new(ResponseAction::Json { status: 200, body: json!({ "data": [] }) }),
+        },
+    );
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/interrupt",
+        ResponseAction::Json { status: 200, body: json!({ "interrupted": true }) },
+    );
+    server.on_next("POST", "/api/session/ses_1/permission/per_1/reply", ResponseAction::Empty { status: 204 });
+
+    let hub = Hub::with_config(cfg);
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::Earlier) => vec![
+            Effect::Call { ticket: 1, request: Request::Messages { session: "ses_1".into(), cursor: None } },
+            Effect::Call { ticket: 2, request: Request::Messages { session: "ses_1".into(), cursor: None } },
+        ],
+        Input::Command(Command::Stop) => {
+            vec![Effect::Call { ticket: 3, request: Request::Interrupt { session: "ses_1".into() } }]
+        }
+        Input::Command(Command::Permission { id, decision }) => vec![Effect::Call {
+            ticket: 4,
+            request: Request::PermissionReply { session: "ses_1".into(), id: id.clone(), decision: *decision },
+        }],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
+
+    // Saturate all 2 normal workers.
+    port.send(Command::Earlier);
+    e1_rx.recv_timeout(Duration::from_secs(5)).expect("slow req 1 entered");
+    e2_rx.recv_timeout(Duration::from_secs(5)).expect("slow req 2 entered");
+
+    // Stop and PermissionReply must finish immediately while slow requests are still blocked!
+    port.send(Command::Stop);
+    port.send(Command::Permission { id: "per_1".into(), decision: Decision::Once });
+
+    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(v) } if v["interrupted"] == true))
+            && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 4, result: Ok(Value::Null) }))
+    });
+    assert!(
+        !inputs.iter().any(|i| matches!(i, Input::Reply { ticket: 1 | 2, .. })),
+        "slow requests were still gated when urgent calls completed"
+    );
+
+    let _ = r1_tx.send(());
+    let _ = r2_tx.send(());
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Reply { ticket: 1, result: Ok(_) }))
+            && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 2, result: Ok(_) }))
+    });
+}
+
+#[test]
+fn mutating_commands_of_one_chat_execute_in_strict_order() {
+    let dir = Scratch::created("oc-hub-order");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-order", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let (m_entered_tx, m_entered_rx) = mpsc::channel();
+    let (m_release_tx, m_release_rx) = mpsc::channel();
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/model",
+        ResponseAction::Gate {
+            entered: m_entered_tx,
+            release: Arc::new(Mutex::new(m_release_rx)),
+            inner: Box::new(ResponseAction::Empty { status: 204 }),
+        },
+    );
+    server.on_next("POST", "/api/session/ses_1/agent", ResponseAction::Empty { status: 204 });
+    server.on_next(
+        "POST",
+        "/api/session/ses_1/prompt",
+        ResponseAction::Json { status: 200, body: json!({ "data": { "id": "msg_1" } }) },
+    );
+
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::Send(_)) => vec![
+            Effect::Call {
+                ticket: 1,
+                request: Request::SetModel {
+                    session: "ses_1".into(),
+                    model: ModelRef { provider: "stub".into(), id: "stub-beta".into(), variant: None },
+                },
+            },
+            Effect::Call { ticket: 2, request: Request::SetAgent { session: "ses_1".into(), agent: "plan".into() } },
+            Effect::Call {
+                ticket: 3,
+                request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "go".into() },
+            },
+        ],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
+
+    port.send(Command::Send("burst".into()));
+    m_entered_rx.recv_timeout(Duration::from_secs(5)).expect("SetModel reached server");
+
+    // While SetModel is held, SetAgent and Prompt must NOT have been sent yet!
+    std::thread::sleep(Duration::from_millis(60));
+    let seen_paths: Vec<String> =
+        server.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
+    assert_eq!(seen_paths, vec!["/api/session/ses_1/model"]);
+
+    // Release SetModel; SetAgent and Prompt must then arrive strictly in order.
+    let _ = m_release_tx.send(());
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(_) }))
+    });
+
+    let all_posts: Vec<String> = server.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
+    assert_eq!(all_posts, vec!["/api/session/ses_1/model", "/api/session/ses_1/agent", "/api/session/ses_1/prompt"]);
+}
+
+#[test]
+fn chat_outbox_overflow_forces_new_generation_instead_of_dropping_single_events() {
+    let dir = Scratch::created("oc-hub-overflow");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-ovf", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let mut cfg = test_hub_config(reg_path);
+    cfg.max_updates_per_chat = 2;
+
+    let hub = Hub::with_config(cfg);
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Event { event, .. } => {
+            // Emit alternating Status and Items so they don't coalesce and hit the cap of 2.
+            let n = event["n"].as_u64().unwrap_or(0);
+            vec![
+                Effect::Update(Update::Items { reset: false, upsert: vec![dummy_item(n, "x")], remove: vec![] }),
+                Effect::Update(Update::Status(Box::new(Status { notice: Some(format!("{n}")), ..Status::default() }))),
+            ]
+        }
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+
+    // Push several events without draining: outbox overflows and hub issues a fresh generation.
+    for n in 1..=4 {
+        server.push_event(&json!({ "id": format!("e{n}"), "type": "burst", "n": n }));
+    }
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
+    });
+    let _ = port.drain();
+}
+
+#[test]
+fn updates_coalesce_in_order_and_wakes_are_throttled() {
+    // Pure coalescing order check: adjacent Status merges, adjacent Items merges, PutBack stays in order.
+    let mut q = VecDeque::new();
+    assert!(!push_coalesced(
+        &mut q,
+        Update::Status(Box::new(Status { notice: Some("1".into()), ..Status::default() })),
+        10
+    ));
+    assert!(!push_coalesced(
+        &mut q,
+        Update::Status(Box::new(Status { notice: Some("2".into()), ..Status::default() })),
+        10
+    ));
+    assert!(!push_coalesced(
+        &mut q,
+        Update::Items { reset: false, upsert: vec![dummy_item(1, "a")], remove: vec![] },
+        10
+    ));
+    assert!(!push_coalesced(
+        &mut q,
+        Update::Items { reset: false, upsert: vec![dummy_item(1, "ab"), dummy_item(2, "c")], remove: vec![] },
+        10
+    ));
+    assert!(!push_coalesced(&mut q, Update::PutBack("draft".into()), 10));
+    assert!(!push_coalesced(
+        &mut q,
+        Update::Status(Box::new(Status { notice: Some("3".into()), ..Status::default() })),
+        10
+    ));
+
+    assert_eq!(q.len(), 4);
+    assert!(matches!(&q[0], Update::Status(s) if s.notice.as_deref() == Some("2")));
+    assert!(matches!(&q[1], Update::Items { upsert, .. } if upsert.len() == 2));
+    assert_eq!(q[2], Update::PutBack("draft".into()));
+    assert!(matches!(&q[3], Update::Status(s) if s.notice.as_deref() == Some("3")));
+
+    // Live wake throttling check.
+    let dir = Scratch::created("oc-hub-wake");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-wake", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let mut cfg = test_hub_config(reg_path);
+    cfg.wake_interval = Duration::from_millis(60);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    let hub = Hub::with_config(cfg);
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Event { event, .. } => {
+            let n = event["n"].as_u64().unwrap_or(0);
+            vec![Effect::Update(Update::Items { reset: false, upsert: vec![dummy_item(n, "delta")], remove: vec![] })]
+        }
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, move || {
+        wakes_clone.fetch_add(1, Ordering::SeqCst);
+    });
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { .. })));
+
+    for n in 1..=20 {
+        server.push_event(&json!({ "id": format!("w{n}"), "type": "delta", "n": n }));
+    }
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().filter(|i| matches!(i, Input::Event { event, .. } if event["type"] == "delta")).count() == 20
+    });
+    // Wait for trailing coalesced wake.
+    std::thread::sleep(Duration::from_millis(90));
+    let total_wakes = wakes.load(Ordering::SeqCst);
+    assert!((1..=5).contains(&total_wakes), "expected coalesced wakes (got {total_wakes})");
+
+    let drained = port.drain();
+    let total_items: usize = drained
+        .iter()
+        .map(|u| match u {
+            Update::Items { upsert, .. } => upsert.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(total_items, 20, "all 20 upserts preserved in order");
+}
+
+#[test]
+fn start_server_runs_only_when_absent_and_looks_again_first() {
+    // Case 1: server absent -> StartServer transitions to Starting, invokes starter, then connects.
+    let dir = Scratch::created("oc-hub-start");
+    let reg_path = dir.join("service.json");
+    let starter_calls = Arc::new(AtomicUsize::new(0));
+    let spawned_server: Arc<Mutex<Option<FakeServer>>> = Arc::new(Mutex::new(None));
+
+    let mut cfg = test_hub_config(reg_path.clone());
+    let sc = Arc::clone(&starter_calls);
+    let ss = Arc::clone(&spawned_server);
+    let rp = reg_path.clone();
+    cfg.link.start_server = Arc::new(move || {
+        sc.fetch_add(1, Ordering::SeqCst);
+        let srv = FakeServer::start("pw-started", "2.5.1");
+        srv.write_registration(&rp);
+        *ss.lock().unwrap() = Some(srv);
+        Ok(())
+    });
+
+    let hub = Hub::with_config(cfg);
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::StartServer) => vec![Effect::StartServer],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer))));
+    assert_eq!(starter_calls.load(Ordering::SeqCst), 0, "server must never start unasked");
+
+    port.send(Command::StartServer);
+    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Link(LinkState::Starting)))
+            && xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
+    });
+    assert_eq!(starter_calls.load(Ordering::SeqCst), 1);
+    assert!(inputs.iter().any(|i| matches!(i, Input::Link(LinkState::Ready { .. }))));
+
+    // Case 2: server appeared on disk right before StartServer -> looks again first, starter NOT called!
+    drop(port);
+    drop(hub);
+    let dir2 = Scratch::created("oc-hub-start-already");
+    let reg2 = dir2.join("service.json");
+    let starter_calls2 = Arc::new(AtomicUsize::new(0));
+    let mut cfg2 = test_hub_config(reg2.clone());
+    cfg2.backoff_min = Duration::from_secs(5);
+    cfg2.backoff_max = Duration::from_secs(5);
+    let sc2 = Arc::clone(&starter_calls2);
+    cfg2.link.start_server = Arc::new(move || {
+        sc2.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let hub2 = Hub::with_config(cfg2);
+    let (m2, log2) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::StartServer) => vec![Effect::StartServer],
+        _ => Vec::new(),
+    });
+    let port2 = hub2.open(Attach::default(), m2, || {});
+    log2.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer))));
+
+    // Another app starts OpenCode before the user clicks Start.
+    let existing = FakeServer::start("pw-existing", "2.5.1");
+    existing.write_registration(&reg2);
+
+    port2.send(Command::StartServer);
+    log2.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
+    });
+    assert_eq!(starter_calls2.load(Ordering::SeqCst), 0, "must not start when server is already running");
+}
+
+#[test]
+fn unsupported_version_disables_mutations_and_recovers_when_replaced() {
+    let dir = Scratch::created("oc-hub-unsup");
+    let reg_path = dir.join("service.json");
+    let bad_srv = FakeServer::with_pid("pw-v3", "3.0.0", 3003);
+    bad_srv.write_registration(&reg_path);
+
+    let hub = Hub::with_config(test_hub_config(reg_path.clone()));
+    let (machine, log) = TestMachine::with_handler(|_, input| match input {
+        Input::Command(Command::Send(text)) => vec![Effect::Call {
+            ticket: 55,
+            request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: text.clone() },
+        }],
+        _ => Vec::new(),
+    });
+    let port = hub.open(Attach::default(), machine, || {});
+
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Link(LinkState::Unsupported { version, .. }) if version == "3.0.0"))
+    });
+    // Mutating requests on Unsupported are refused locally as NotSent.
+    port.send(Command::Send("blocked".into()));
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Reply { ticket: 55, result: Err(RequestError::NotSent) }))
+    });
+    assert!(
+        !bad_srv.requests().iter().any(|r| r.method == "POST"),
+        "unsupported server must never receive mutating POSTs"
+    );
+
+    // Replacing registration with a supported 2.5.1 server recovers automatically.
+    let good_srv = FakeServer::with_pid("pw-v2", "2.5.1", 2005);
+    good_srv.write_registration(&reg_path);
+    log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().any(|i| matches!(i, Input::Connected { version, .. } if version == "2.5.1"))
+    });
+}
+
+#[test]
+fn recorded_fixture_02_streams_through_hub() {
+    let dir = Scratch::created("oc-hub-fix02");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-f02", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let fixture = Fixture::load("2.5.1", "02-session-stream-and-error.jsonl");
+    let expected_events = fixture.sse_events().into_iter().filter(|e| e["type"] != "server.connected").count();
+    assert!(expected_events > 10);
+
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (machine, log) = TestMachine::recording();
+    let _port = hub.open(Attach::default(), machine, || {});
+
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Connected { generation: 1, .. })));
+    fixture.replay_sse(&server);
+
+    let inputs = log.wait_for(Duration::from_secs(5), |xs| {
+        xs.iter().filter(|i| matches!(i, Input::Event { generation: 1, .. })).count() == expected_events
+    });
+    assert!(
+        inputs
+            .iter()
+            .any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "session.execution.succeeded"))
+    );
+    assert!(
+        inputs.iter().any(|i| matches!(i, Input::Event { event, .. } if event["type"] == "session.execution.failed"))
+    );
+}
+
+#[test]
+fn wake_at_effect_delivers_tick_at_requested_time() {
+    let dir = Scratch::created("oc-hub-wake-at");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("pw-tick", "2.5.1");
+    server.write_registration(&reg_path);
+
+    let hub = Hub::with_config(test_hub_config(reg_path));
+    let (machine, log) = TestMachine::with_handler(|now, input| match input {
+        Input::Connected { .. } => vec![Effect::WakeAt(now + Duration::from_millis(30))],
+        _ => Vec::new(),
+    });
+    let _port = hub.open(Attach::default(), machine, || {});
+
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Tick)));
+}
