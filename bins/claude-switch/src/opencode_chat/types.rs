@@ -29,6 +29,60 @@ pub struct AgentInfo {
     pub name: String,
 }
 
+/// One slash command reported by `GET /api/command`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+}
+
+/// Live compaction status driven by `POST /compact` and `session.compaction.*` SSE events.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum CompactionState {
+    #[default]
+    Idle,
+    /// `POST /compact` is in flight or accepted, awaiting `session.compaction.started`.
+    Requested,
+    /// `session.compaction.started` arrived; `preview` holds bounded streamed `.delta` text.
+    Running { reason: Option<String>, preview: String },
+}
+
+impl CompactionState {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+/// One file diff entry returned on a staged revert (`Session.Revert.files[]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertFile {
+    pub file: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub status: String,
+}
+
+/// Active staged revert boundary on the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertInfo {
+    pub message_id: String,
+    pub part_id: Option<String>,
+    pub files: Vec<RevertFile>,
+    /// Number of loaded messages hidden behind `message_id` (inclusive).
+    pub hidden_messages: usize,
+}
+
+/// An in-flight undo/redo operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevertBusy {
+    /// Interrupting a running turn and waiting for idle before staging the revert.
+    Interrupting { message_id: String },
+    /// `POST /revert/stage` is in flight.
+    Staging { message_id: String },
+    /// `DELETE /revert` is in flight.
+    Clearing,
+}
+
 /// What a tab starts its chat with, and what its saved row keeps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attach {
@@ -218,6 +272,10 @@ pub struct Status {
     pub model: Option<ModelRef>,
     pub agents: Vec<AgentInfo>,
     pub models: Vec<ModelInfo>,
+    pub commands: Vec<CommandInfo>,
+    pub compaction: CompactionState,
+    pub revert: Option<RevertInfo>,
+    pub revert_busy: Option<RevertBusy>,
     pub outgoing: Vec<Outgoing>,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
@@ -280,6 +338,22 @@ pub enum Command {
     },
     /// The user asked for the server to be started.
     StartServer,
+    /// Runs a server slash command (`POST /api/session/{id}/command`). `raw` is kept so it can be
+    /// put back into the box if refused or not sent.
+    Slash {
+        name: String,
+        text: String,
+        raw: String,
+    },
+    /// Triggers session compaction (`POST /api/session/{id}/compact`).
+    Compact,
+    /// Stages a revert at `message_id` (interrupting and waiting for idle first if running).
+    RevertStage {
+        message_id: String,
+        files: bool,
+    },
+    /// Clears a staged revert (Redo: `DELETE /api/session/{id}/revert`).
+    RevertClear,
 }
 
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
@@ -371,6 +445,25 @@ pub enum Request {
     },
     Children {
         parent: String,
+    },
+    Commands {
+        folder: PathBuf,
+    },
+    RunCommand {
+        session: String,
+        name: String,
+        text: String,
+    },
+    Compact {
+        session: String,
+    },
+    RevertStage {
+        session: String,
+        message_id: String,
+        files: bool,
+    },
+    RevertClear {
+        session: String,
     },
 }
 

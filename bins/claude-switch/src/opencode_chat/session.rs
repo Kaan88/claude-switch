@@ -1,11 +1,14 @@
 //! One chat's state: inputs in, effects out (see `types`). No threads, files, network or clock
 //! of its own.
 
+mod actions;
 mod asks;
 mod reducer;
 mod send;
 mod tools;
 
+#[cfg(test)]
+mod actions_tests;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +18,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use self::actions::{
+    ActionsState, MAX_COMMAND_CATALOG_RETRIES, PendingRevertStage, PendingSlashCommand, REVERT_IDLE_TIMEOUT,
+    parse_commands, parse_revert,
+};
 use self::asks::{
     AskKind, AsksState, MAX_CATALOG_RETRIES, StartAnswerError, catalog_retry_delay, parse_agents, parse_model_ref,
     parse_models,
@@ -25,8 +32,8 @@ use self::send::{
     generate_id,
 };
 use crate::opencode_chat::types::{
-    Attach, Command, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError, RunState, Status,
-    Update,
+    Attach, Command, CompactionState, Decision, Effect, Input, LinkState, Machine, ModelRef, Request, RequestError,
+    RevertBusy, RunState, Status, Update,
 };
 
 pub fn new_message_id() -> String {
@@ -62,6 +69,7 @@ enum PendingCall {
     RefreshForms { generation: u64, session: String, snapshot_seq: u64 },
     Agents { generation: u64 },
     Models { generation: u64 },
+    Commands { generation: u64 },
     Prompt { id: String },
     CancelInbox { id: String },
     Interrupt,
@@ -70,6 +78,10 @@ enum PendingCall {
     PermissionReply { session: String, id: String, decision: Decision },
     FormReply { session: String, id: String },
     FormCancel { session: String, id: String },
+    RunCommand { name: String, raw: String },
+    Compact,
+    RevertStage { message_id: String, restore_text: Option<String> },
+    RevertClear,
 }
 
 struct SyncState {
@@ -163,12 +175,12 @@ pub struct Chat {
     generation: u64,
     run: RunState,
     loaded: bool,
-    staged_revert: bool,
     notice: Option<String>,
 
     conversation: Conversation,
     outbox: Outbox,
     asks: AsksState,
+    actions: ActionsState,
 
     sync: Option<SyncState>,
     next_ticket: u64,
@@ -220,11 +232,11 @@ impl Chat {
             generation: 0,
             run: RunState::Idle,
             loaded,
-            staged_revert: false,
             notice: None,
             conversation: Conversation::default(),
             outbox,
             asks: AsksState::default(),
+            actions: ActionsState::default(),
             sync: None,
             next_ticket: 1,
             pending_calls: HashMap::new(),
@@ -256,10 +268,8 @@ impl Chat {
                 format!("Sending is disabled: {why}")
             });
         }
-        if self.staged_revert {
-            return Some(
-                "This session has a staged revert in OpenCode. Resolve it in OpenCode before sending.".to_owned(),
-            );
+        if self.actions.has_in_flight_revert() {
+            return Some("Wait for the current undo/redo to finish before sending.".to_owned());
         }
         None
     }
@@ -281,13 +291,15 @@ impl Chat {
         self.planned_probe_retries = 0;
         self.planned_probe_retry_at = None;
         self.asks.on_connected();
+        self.actions.on_connected();
         self.conversation.loading_earlier = false;
         self.in_flight_agent = None;
         self.in_flight_model = None;
 
-        // Always fetch agents and models for the folder.
+        // Always fetch agents, models, and slash commands for the folder.
         self.call(effects, Request::Agents { folder: self.folder.clone() }, PendingCall::Agents { generation });
         self.call(effects, Request::Models { folder: self.folder.clone() }, PendingCall::Models { generation });
+        self.call(effects, Request::Commands { folder: self.folder.clone() }, PendingCall::Commands { generation });
 
         if let Some(session) = self.session.clone() {
             self.start_session_sync(now, generation, session, None, effects);
@@ -390,6 +402,9 @@ impl Chat {
             self.scheduled_wake = None;
             self.asks.on_disconnected();
             self.outbox.on_disconnected();
+            if let Some(msg) = self.actions.on_disconnected() {
+                self.notice = Some(msg);
+            }
         }
         self.link = link;
     }
@@ -435,6 +450,16 @@ impl Chat {
                         effects,
                         Request::Models { folder: self.folder.clone() },
                         PendingCall::Models { generation },
+                    );
+                }
+            }
+            "command.updated" => {
+                if self.connected {
+                    let generation = self.generation;
+                    self.call(
+                        effects,
+                        Request::Commands { folder: self.folder.clone() },
+                        PendingCall::Commands { generation },
                     );
                 }
             }
@@ -518,6 +543,9 @@ impl Chat {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
                     self.run = RunState::Idle;
                     self.gap_poll_at = None;
+                    if self.actions.compaction.is_active() {
+                        self.actions.compaction = CompactionState::Idle;
+                    }
                     let outcome = match ev_type {
                         "session.execution.succeeded" => "succeeded",
                         "session.execution.interrupted" => "interrupted",
@@ -561,6 +589,7 @@ impl Chat {
                             PendingCall::RefreshMessages { generation, snapshot_seq },
                         );
                     }
+                    self.maybe_continue_pending_revert(effects);
                 }
             }
             "session.retry.scheduled" => {
@@ -578,20 +607,81 @@ impl Chat {
                     }
                 }
             }
-            "session.compacted" | "session.compaction.completed" => {
+            "session.compaction.started" => {
                 if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.actions.on_compaction_started(data);
+                    if self.run != RunState::Stopping {
+                        self.run = RunState::Running;
+                    }
+                }
+            }
+            "session.compaction.delta" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.actions.on_compaction_delta(data);
+                }
+            }
+            "session.compaction.ended" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    let summary = self.actions.on_compaction_ended(data);
                     let id = obj
                         .get("id")
                         .and_then(Value::as_str)
                         .map(|s| format!("compact_{s}"))
                         .unwrap_or_else(|| "compact_notice".to_owned());
-                    let text = data
-                        .get("description")
-                        .or_else(|| data.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Conversation compacted.")
-                        .to_owned();
-                    self.conversation.append_compaction_notice(id, text, created_ms);
+                    self.conversation.append_compaction_notice(id, summary, created_ms);
+                    if self.connected
+                        && let Some(session) = self.session.clone()
+                    {
+                        let generation = self.generation;
+                        let snapshot_seq = self.conversation.mutation_seq();
+                        self.call(
+                            effects,
+                            Request::Messages { session: session.clone(), cursor: None },
+                            PendingCall::RefreshMessages { generation, snapshot_seq },
+                        );
+                        if self.actions.revert.is_some() {
+                            self.call(
+                                effects,
+                                Request::Session { session: session.clone() },
+                                PendingCall::RefreshSession { generation },
+                            );
+                            self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
+                        }
+                    }
+                }
+            }
+            "session.compaction.failed" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    let err = data.get("error").and_then(tools::extract_error_text);
+                    self.notice = Some(self.actions.on_compaction_failed(err));
+                }
+            }
+            "session.revert.staged" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str))
+                    && let Some(rev) = data.get("revert").and_then(parse_revert)
+                {
+                    let mid = rev.message_id.clone();
+                    self.conversation.set_revert_boundary(Some(&mid));
+                    self.actions.revert = Some(rev);
+                    if let Some(text) = self.actions.take_put_back_for(&mid) {
+                        effects.push(Effect::Update(Update::PutBack(text)));
+                    }
+                }
+            }
+            "session.revert.cleared" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.actions.revert = None;
+                    self.actions.clear_put_back();
+                    self.conversation.set_revert_boundary(None);
+                    self.refresh_after_revert_change(effects, false);
+                }
+            }
+            "session.revert.committed" => {
+                if self.is_main_session(data.get("sessionID").and_then(Value::as_str)) {
+                    self.actions.revert = None;
+                    self.actions.clear_put_back();
+                    self.conversation.set_revert_boundary(None);
+                    self.refresh_after_revert_change(effects, false);
                 }
             }
             "session.inbox.enqueued" => {
@@ -616,6 +706,7 @@ impl Chat {
                     } else if let Some(synth) = synth_item {
                         self.conversation.upsert_synthetic_message(inbox_id.to_owned(), &synth, created_ms);
                     } else if !self.conversation.has_message(inbox_id)
+                        && !self.actions.is_compaction_inbox_id(inbox_id)
                         && self.connected
                         && let Some(session) = self.session.clone()
                     {
@@ -1002,7 +1093,7 @@ impl Chat {
                 if generation == self.generation
                     && let Ok(body) = result
                 {
-                    self.apply_active_snapshot(&body);
+                    self.apply_active_snapshot(&body, effects);
                 }
             }
             PendingCall::EarlierMessages { generation } => {
@@ -1125,6 +1216,22 @@ impl Chat {
                     }
                 }
             }
+            PendingCall::Commands { generation } => {
+                if generation != self.generation {
+                    return;
+                }
+                if let Ok(body) = result {
+                    let parsed = parse_commands(&body);
+                    if parsed.is_empty() && self.actions.commands_retries < MAX_COMMAND_CATALOG_RETRIES {
+                        let delay = catalog_retry_delay(self.actions.commands_retries);
+                        self.actions.commands_retries += 1;
+                        self.actions.commands_retry_at = Some(now + delay);
+                    } else {
+                        self.actions.commands = parsed;
+                        self.actions.commands_retry_at = None;
+                    }
+                }
+            }
             PendingCall::Prompt { id } => {
                 let already = self.conversation.has_message(&id);
                 let actions = self.outbox.on_prompt_reply(&id, ticket, result.as_ref(), already, self.connected, now);
@@ -1219,6 +1326,137 @@ impl Chat {
             PendingCall::FormReply { session, id } | PendingCall::FormCancel { session, id } => {
                 self.handle_ask_reply(now, AskKind::Form, &session, &id, None, result, effects);
             }
+            PendingCall::RunCommand { name, raw } => {
+                self.actions.pending_command = None;
+                match result {
+                    Ok(_) => {
+                        if self.actions.revert.is_some() {
+                            self.refresh_after_revert_change(effects, true);
+                        }
+                    }
+                    Err(RequestError::NotSent) => {
+                        self.notice = Some(format!("Could not send /{name} to OpenCode."));
+                        effects.push(Effect::Update(Update::PutBack(raw)));
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                        effects.push(Effect::Update(Update::PutBack(raw)));
+                    }
+                    Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                        self.notice = Some(format!(
+                            "Could not confirm whether /{name} ran on OpenCode — check the conversation before running it again."
+                        ));
+                        self.resync_after_ambiguous_action(effects);
+                    }
+                }
+            }
+            PendingCall::Compact => match result {
+                Ok(body) => {
+                    let data = body.get("data").filter(|v| v.is_object()).unwrap_or(&body);
+                    if let Some(id) = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        self.actions.remember_compaction_inbox_id(id);
+                    }
+                    if self.actions.revert.is_some() {
+                        self.refresh_after_revert_change(effects, true);
+                    }
+                }
+                Err(RequestError::NotSent) => {
+                    self.actions.compaction = CompactionState::Idle;
+                    self.notice = Some("Could not send /compact to OpenCode.".to_owned());
+                }
+                Err(RequestError::Refused { status, tag, message }) => {
+                    self.actions.compaction = CompactionState::Idle;
+                    self.notice = Some(format_refusal(status, &tag, &message));
+                }
+                Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                    self.actions.compaction = CompactionState::Idle;
+                    self.notice = Some(
+                        "Could not confirm whether compaction started on OpenCode — refreshing session.".to_owned(),
+                    );
+                    self.resync_after_ambiguous_action(effects);
+                }
+            },
+            PendingCall::RevertStage { message_id, restore_text } => {
+                self.actions.revert_busy = None;
+                self.actions.pending_revert_stage = None;
+                match result {
+                    Ok(body) => {
+                        let data = body.get("data").filter(|v| v.is_object()).unwrap_or(&body);
+                        let rev = parse_revert(data).unwrap_or(crate::opencode_chat::types::RevertInfo {
+                            message_id: message_id.clone(),
+                            part_id: None,
+                            files: Vec::new(),
+                            hidden_messages: 0,
+                        });
+                        let file_count = rev.files.len();
+                        let mid = rev.message_id.clone();
+                        self.conversation.set_revert_boundary(Some(&mid));
+                        self.actions.revert = Some(rev);
+                        if let Some(text) =
+                            self.actions.take_put_back_for(&mid).or_else(|| self.actions.take_put_back_for(&message_id))
+                        {
+                            effects.push(Effect::Update(Update::PutBack(text)));
+                        }
+                        let _ = restore_text;
+                        self.notice = Some(if file_count == 1 {
+                            "Undone (1 file restored). Edit and send to keep, or Redo.".to_owned()
+                        } else if file_count > 1 {
+                            format!("Undone ({file_count} files restored). Edit and send to keep, or Redo.")
+                        } else {
+                            "Undone to before that message. Edit and send to keep, or Redo.".to_owned()
+                        });
+                        if self.connected
+                            && let Some(session) = self.session.clone()
+                        {
+                            let generation = self.generation;
+                            self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
+                        }
+                    }
+                    Err(RequestError::NotSent) => {
+                        self.actions.clear_put_back();
+                        self.notice = Some("Could not reach OpenCode to undo — nothing changed.".to_owned());
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.actions.clear_put_back();
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                        if status == 409 {
+                            self.resync_after_ambiguous_action(effects);
+                        }
+                    }
+                    Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                        self.actions.clear_put_back();
+                        self.notice = Some(
+                            "Could not confirm undo with OpenCode — resyncing boundary, messages and inbox.".to_owned(),
+                        );
+                        self.resync_after_ambiguous_action(effects);
+                    }
+                }
+            }
+            PendingCall::RevertClear => {
+                self.actions.revert_busy = None;
+                match result {
+                    Ok(_) => {
+                        self.actions.revert = None;
+                        self.actions.clear_put_back();
+                        self.conversation.set_revert_boundary(None);
+                        self.notice = Some("Redo complete — restored conversation and files.".to_owned());
+                        self.refresh_after_revert_change(effects, true);
+                    }
+                    Err(RequestError::NotSent) => {
+                        self.notice = Some("Could not reach OpenCode to redo.".to_owned());
+                    }
+                    Err(RequestError::Refused { status, tag, message }) => {
+                        self.notice = Some(format_refusal(status, &tag, &message));
+                        self.resync_after_ambiguous_action(effects);
+                    }
+                    Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                        self.notice = Some(
+                            "Could not confirm redo with OpenCode — resyncing boundary, messages and inbox.".to_owned(),
+                        );
+                        self.resync_after_ambiguous_action(effects);
+                    }
+                }
+            }
         }
     }
 
@@ -1251,6 +1489,7 @@ impl Chat {
                 self.outbox.session_ready();
                 self.dispatch_pending_sends(now, effects);
                 self.dispatch_pending_selections(effects);
+                self.dispatch_pending_actions(effects);
             }
             Err(err @ (RequestError::NotSent | RequestError::Lost | RequestError::Unreadable(_))) => {
                 if !is_current {
@@ -1269,6 +1508,9 @@ impl Chat {
                             let reason = "Could not create a session on the OpenCode server.".to_owned();
                             self.notice = Some(reason.clone());
                             self.outbox.session_create_failed(reason);
+                            if let Some(cmd) = self.actions.pending_command.take() {
+                                effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+                            }
                         } else {
                             creating.ticket = None;
                             creating.retries = next_retries;
@@ -1288,6 +1530,9 @@ impl Chat {
                 let reason = format_refusal(status, &tag, &message);
                 self.notice = Some(reason.clone());
                 self.outbox.session_create_failed(reason);
+                if let Some(cmd) = self.actions.pending_command.take() {
+                    effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+                }
             }
         }
     }
@@ -1384,7 +1629,7 @@ impl Chat {
             self.apply_outbox_actions(actions, effects);
         }
         if let Some(body) = &sync.active_body {
-            self.apply_active_snapshot(body);
+            self.apply_active_snapshot(body, effects);
         }
         if let Some(body) = &sync.permissions_body
             && let Some(session) = self.session.as_deref()
@@ -1437,15 +1682,13 @@ impl Chat {
         if let Some(model) = obj.get("model").and_then(parse_model_ref) {
             self.model = Some(model);
         }
-        self.staged_revert = obj.get("revert").is_some_and(|v| !v.is_null());
-        if self.staged_revert {
-            self.notice =
-                Some("This session has a staged revert in OpenCode. Resolve it in OpenCode before sending.".to_owned());
-        }
+        let revert = obj.get("revert").and_then(parse_revert);
+        self.conversation.set_revert_boundary(revert.as_ref().map(|r| r.message_id.as_str()));
+        self.actions.revert = revert;
         // Intentionally NEVER inspect `time.busy`: it stays stale after a server crash (contract §11).
     }
 
-    fn apply_active_snapshot(&mut self, body: &Value) {
+    fn apply_active_snapshot(&mut self, body: &Value, effects: &mut Vec<Effect>) {
         let Some(session) = self.session.as_deref() else { return };
         let active_map = body.get("data").and_then(Value::as_object).or_else(|| body.as_object());
         let is_active = active_map
@@ -1464,6 +1707,7 @@ impl Chat {
             // Reconnected to an open turn that is no longer active (server stopped/crashed):
             // report `RunState::Broken` and never auto-resume (contract §11).
             self.run = RunState::Broken;
+            self.actions.compaction = CompactionState::Idle;
             self.gap_poll_at = None;
             self.notice = Some(if self.outbox.has_queued() {
                 "The previous turn ended when the OpenCode server stopped. Nothing goes on by itself, including messages waiting in the inbox."
@@ -1471,9 +1715,12 @@ impl Chat {
             } else {
                 "The previous turn ended when the OpenCode server stopped. Nothing goes on by itself.".to_owned()
             });
+            self.maybe_continue_pending_revert(effects);
         } else {
             self.run = RunState::Idle;
+            self.actions.compaction = CompactionState::Idle;
             self.gap_poll_at = None;
+            self.maybe_continue_pending_revert(effects);
         }
     }
 
@@ -1656,6 +1903,101 @@ impl Chat {
             Command::StartServer => {
                 effects.push(Effect::StartServer);
             }
+            Command::Slash { name, text, raw } => {
+                let name = name.trim().trim_start_matches('/').to_owned();
+                if name.is_empty() {
+                    return;
+                }
+                if let Some(reason) = self.sending_blocked_reason() {
+                    self.notice = Some(reason);
+                    effects.push(Effect::Update(Update::PutBack(raw)));
+                    return;
+                }
+                if !self.connected {
+                    self.notice = Some("OpenCode is not connected right now.".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(raw)));
+                    return;
+                }
+                if self.actions.pending_command.is_some() {
+                    self.notice = Some("Wait for the current command to finish.".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(raw)));
+                    return;
+                }
+                self.actions.pending_command = Some(PendingSlashCommand { name, text, raw, in_flight: false });
+                if self.session.is_some() {
+                    self.dispatch_pending_actions(effects);
+                } else {
+                    self.maybe_create_session(now, effects);
+                }
+            }
+            Command::Compact => {
+                if let Some(reason) = self.sending_blocked_reason() {
+                    self.notice = Some(reason);
+                    return;
+                }
+                if !self.connected {
+                    self.notice = Some("OpenCode is not connected right now.".to_owned());
+                    return;
+                }
+                let Some(session) = self.session.clone() else {
+                    self.notice = Some("Nothing to compact yet — send a message first.".to_owned());
+                    return;
+                };
+                if self.actions.compaction.is_active() {
+                    self.notice = Some("Compaction is already running.".to_owned());
+                    return;
+                }
+                self.actions.compaction = CompactionState::Requested;
+                self.call(effects, Request::Compact { session }, PendingCall::Compact);
+            }
+            Command::RevertStage { message_id, files } => {
+                if message_id.is_empty() {
+                    return;
+                }
+                if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
+                    self.notice = Some("Cannot undo while disconnected from OpenCode.".to_owned());
+                    return;
+                }
+                let Some(session) = self.session.clone() else {
+                    self.notice = Some("No active session to undo.".to_owned());
+                    return;
+                };
+                if self.actions.has_in_flight_revert() {
+                    self.notice = Some("An undo or redo is already in progress.".to_owned());
+                    return;
+                }
+                let restore_text = self.conversation.user_message_text(&message_id).map(str::to_owned);
+                if matches!(self.run, RunState::Running | RunState::Stopping) || self.actions.compaction.is_active() {
+                    self.actions.revert_busy = Some(RevertBusy::Interrupting { message_id: message_id.clone() });
+                    self.actions.pending_revert_stage = Some(PendingRevertStage {
+                        message_id,
+                        files,
+                        restore_text,
+                        waiting_for_idle: true,
+                        wait_deadline: Some(now + REVERT_IDLE_TIMEOUT),
+                    });
+                    if self.run != RunState::Stopping {
+                        self.run = RunState::Stopping;
+                        self.call(effects, Request::Interrupt { session }, PendingCall::Interrupt);
+                    }
+                } else {
+                    self.begin_revert_stage(session, message_id, files, restore_text, effects);
+                }
+            }
+            Command::RevertClear => {
+                if !self.connected || matches!(self.link, LinkState::Unsupported { .. }) {
+                    self.notice = Some("Cannot redo while disconnected from OpenCode.".to_owned());
+                    return;
+                }
+                let Some(session) = self.session.clone() else {
+                    return;
+                };
+                if self.actions.has_in_flight_revert() || self.actions.revert.is_none() {
+                    return;
+                }
+                self.actions.revert_busy = Some(RevertBusy::Clearing);
+                self.call(effects, Request::RevertClear { session }, PendingCall::RevertClear);
+            }
         }
     }
 
@@ -1694,6 +2036,16 @@ impl Chat {
         if self.models_retry_at.is_some_and(|at| now >= at) {
             self.models_retry_at = None;
             self.call(effects, Request::Models { folder: self.folder.clone() }, PendingCall::Models { generation });
+        }
+        if self.actions.commands_retry_at.is_some_and(|at| now >= at) {
+            self.actions.commands_retry_at = None;
+            self.call(effects, Request::Commands { folder: self.folder.clone() }, PendingCall::Commands { generation });
+        }
+        if self.actions.pending_revert_stage.as_ref().is_some_and(|p| p.wait_deadline.is_some_and(|at| now >= at)) {
+            self.actions.pending_revert_stage = None;
+            self.actions.revert_busy = None;
+            self.notice = Some("OpenCode did not become idle in time — undo cancelled.".to_owned());
+            self.resync_after_ambiguous_action(effects);
         }
 
         // 3. Confirm settled asks if the SSE event didn't arrive within `ASK_CONFIRM_DELAY`.
@@ -1760,7 +2112,8 @@ impl Chat {
             self.ensure_planned_session_probe(effects);
             return;
         }
-        let needs_session = self.outbox.entries.iter().any(|e| matches!(e.phase, send::OutPhase::WaitingForSession));
+        let needs_session = self.outbox.entries.iter().any(|e| matches!(e.phase, send::OutPhase::WaitingForSession))
+            || self.actions.needs_session();
         if !needs_session {
             return;
         }
@@ -1887,7 +2240,103 @@ impl Chat {
         true
     }
 
+    fn dispatch_pending_actions(&mut self, effects: &mut Vec<Effect>) {
+        let Some(session) = self.session.clone() else { return };
+        if !self.connected || self.sending_blocked_reason().is_some() {
+            return;
+        }
+        if let Some(cmd) = self.actions.pending_command.as_mut()
+            && !cmd.in_flight
+        {
+            cmd.in_flight = true;
+            let name = cmd.name.clone();
+            let text = cmd.text.clone();
+            let raw = cmd.raw.clone();
+            self.call(
+                effects,
+                Request::RunCommand { session, name: name.clone(), text },
+                PendingCall::RunCommand { name, raw },
+            );
+        }
+    }
+
+    fn begin_revert_stage(
+        &mut self,
+        session: String,
+        message_id: String,
+        files: bool,
+        restore_text: Option<String>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(text) = &restore_text {
+            self.actions.arm_put_back(message_id.clone(), text.clone());
+        }
+        self.actions.revert_busy = Some(RevertBusy::Staging { message_id: message_id.clone() });
+        self.call(
+            effects,
+            Request::RevertStage { session, message_id: message_id.clone(), files },
+            PendingCall::RevertStage { message_id, restore_text },
+        );
+    }
+
+    fn maybe_continue_pending_revert(&mut self, effects: &mut Vec<Effect>) {
+        if matches!(self.run, RunState::Running | RunState::Stopping) || self.actions.compaction.is_active() {
+            return;
+        }
+        let Some(pending) = self.actions.pending_revert_stage.take() else {
+            return;
+        };
+        if !pending.waiting_for_idle {
+            return;
+        }
+        if !self.connected {
+            self.actions.revert_busy = None;
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.actions.revert_busy = None;
+            return;
+        };
+        self.begin_revert_stage(session, pending.message_id, pending.files, pending.restore_text, effects);
+    }
+
+    fn refresh_after_revert_change(&mut self, effects: &mut Vec<Effect>, include_session: bool) {
+        if !self.connected {
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        let generation = self.generation;
+        let snapshot_seq = self.conversation.mutation_seq();
+        if include_session {
+            self.call(
+                effects,
+                Request::Session { session: session.clone() },
+                PendingCall::RefreshSession { generation },
+            );
+        }
+        self.call(
+            effects,
+            Request::Messages { session: session.clone(), cursor: None },
+            PendingCall::RefreshMessages { generation, snapshot_seq },
+        );
+        self.call(effects, Request::Inbox { session }, PendingCall::RefreshInbox { generation });
+    }
+
+    fn resync_after_ambiguous_action(&mut self, effects: &mut Vec<Effect>) {
+        if !self.connected {
+            return;
+        }
+        self.refresh_after_revert_change(effects, true);
+        let generation = self.generation;
+        self.call(effects, Request::Active, PendingCall::RefreshActive { generation });
+    }
+
     fn current_status(&self) -> Status {
+        let revert = self.actions.revert.as_ref().map(|r| {
+            let mut copy = r.clone();
+            copy.hidden_messages = self.conversation.count_reverted_user_messages(&r.message_id);
+            copy
+        });
         Status {
             link: self.link.clone(),
             run: self.run.clone(),
@@ -1898,6 +2347,10 @@ impl Chat {
             model: self.model.clone(),
             agents: self.agents.clone(),
             models: self.models.clone(),
+            commands: self.actions.commands.clone(),
+            compaction: self.actions.compaction.clone(),
+            revert,
+            revert_busy: self.actions.revert_busy.clone(),
             outgoing: self.outbox.snapshot(),
             asks: self.asks.snapshot(),
             has_earlier: self.conversation.has_earlier(),
@@ -1917,6 +2370,7 @@ impl Chat {
             self.planned_probe_retry_at,
             self.asks.next_deadline(),
             self.outbox.next_deadline(),
+            self.actions.next_deadline(),
         ]
         .into_iter()
         .flatten()

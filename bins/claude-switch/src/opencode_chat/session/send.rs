@@ -437,6 +437,9 @@ impl Outbox {
     ) -> OutboxActions {
         let mut actions = OutboxActions::default();
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("user");
+        if item_type == "compaction" {
+            return actions;
+        }
         if item_type != "user" {
             self.synthetic_inbox.insert(inbox_id.to_owned(), item.clone());
             return actions;
@@ -534,6 +537,9 @@ impl Outbox {
         for item in arr {
             let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("user");
+            if item_type == "compaction" {
+                continue;
+            }
             if item_type != "user" {
                 if self.synthetic_inbox.len() < MAX_EXTERNAL_INBOX || self.synthetic_inbox.contains_key(id) {
                     self.synthetic_inbox.insert(id.to_owned(), item.clone());

@@ -1,0 +1,646 @@
+//! Unit and FakeServer integration tests for OpenCode v2 slash commands, `/compact`, and undo/redo.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
+use serde_json::{Value, json};
+
+use crate::opencode_chat::fake_server::{FakeServer, ResponseAction};
+use crate::opencode_chat::hub::{Hub, HubConfig};
+use crate::opencode_chat::link::LinkConfig;
+use crate::opencode_chat::session::Chat;
+use crate::opencode_chat::types::{
+    Attach, Command, CompactionState, Effect, Input, LinkState, Machine, Request, RequestError, RevertBusy, RunState,
+    Status, Update,
+};
+
+// ---- Pure state machine harness -------------------------------------------------------------
+
+struct Harness {
+    chat: Chat,
+    now: Instant,
+    generation: u64,
+    items: BTreeMap<ItemId, Item>,
+    status: Status,
+    put_backs: Vec<String>,
+    calls: Vec<(u64, Request)>,
+}
+
+impl Harness {
+    fn attached(session: &str) -> Self {
+        Self {
+            chat: Chat::new(Attach {
+                folder: PathBuf::from("C:/repo"),
+                session: Some(session.into()),
+                ..Default::default()
+            }),
+            now: Instant::now(),
+            generation: 0,
+            items: BTreeMap::new(),
+            status: Status::default(),
+            put_backs: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    fn new_chat() -> Self {
+        Self {
+            chat: Chat::new(Attach { folder: PathBuf::from("C:/repo"), ..Default::default() }),
+            now: Instant::now(),
+            generation: 0,
+            items: BTreeMap::new(),
+            status: Status::default(),
+            put_backs: Vec::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, input: Input) {
+        let effects = self.chat.handle(self.now, input);
+        for eff in effects {
+            match eff {
+                Effect::Call { ticket, request } => self.calls.push((ticket, request)),
+                Effect::Update(Update::Items { reset, upsert, remove }) => {
+                    if reset {
+                        self.items.clear();
+                    }
+                    for id in remove {
+                        self.items.remove(&id);
+                    }
+                    for (id, item) in upsert {
+                        self.items.insert(id, item);
+                    }
+                }
+                Effect::Update(Update::Status(st)) => self.status = *st,
+                Effect::Update(Update::PutBack(text)) => self.put_backs.push(text),
+                Effect::WakeAt(_) | Effect::StartServer => {}
+            }
+        }
+    }
+
+    fn connect(&mut self) {
+        self.generation += 1;
+        self.feed(Input::Connected { generation: self.generation, version: "2.5.1".into() });
+    }
+
+    fn take_call(&mut self, pred: impl Fn(&Request) -> bool) -> Option<(u64, Request)> {
+        let pos = self.calls.iter().position(|(_, r)| pred(r))?;
+        Some(self.calls.remove(pos))
+    }
+
+    fn reply(&mut self, ticket: u64, res: Result<Value, RequestError>) {
+        self.feed(Input::Reply { ticket, result: res });
+    }
+
+    fn event(&mut self, event: Value) {
+        self.feed(Input::Event { generation: self.generation, event });
+    }
+
+    fn settle_sync(&mut self, messages: Value, revert: Value, active: Value) {
+        let session_body = json!({
+            "data": {
+                "id": "ses_1",
+                "title": "Test",
+                "agent": "build",
+                "revert": revert,
+            }
+        });
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Session { .. })) {
+            self.reply(t, Ok(session_body));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Messages { .. })) {
+            self.reply(t, Ok(messages));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Inbox { .. })) {
+            self.reply(t, Ok(json!({ "data": [] })));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Active)) {
+            self.reply(t, Ok(active));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Permissions { .. })) {
+            self.reply(t, Ok(json!({ "data": [] })));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Forms { .. })) {
+            self.reply(t, Ok(json!({ "data": [] })));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Children { .. })) {
+            self.reply(t, Ok(json!({ "data": [] })));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Agents { .. })) {
+            self.reply(t, Ok(json!({ "data": [] })));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Models { .. })) {
+            self.reply(t, Ok(json!({ "data": [] })));
+        }
+        if let Some((t, _)) = self.take_call(|r| matches!(r, Request::Commands { .. })) {
+            self.reply(
+                t,
+                Ok(json!({
+                    "data": [
+                        { "name": "review", "description": "Review changes" },
+                        { "name": "deploy-check", "description": "Check deploy readiness\nwith newline" }
+                    ]
+                })),
+            );
+        }
+    }
+
+    fn prompts(&self) -> Vec<(Option<String>, String)> {
+        self.items
+            .values()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Prompt { text, uuid, .. } => Some((uuid.clone(), text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn compactions(&self) -> Vec<String> {
+        self.items
+            .values()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Notice { kind: NoticeKind::Compaction, text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn two_turn_messages() -> Value {
+    // Newest first (`order=desc`), as OpenCode returns.
+    json!({
+        "data": [
+            { "id": "msg_i2", "type": "idle", "outcome": "succeeded" },
+            { "id": "msg_a2", "type": "assistant", "finish": "stop", "content": [{ "type": "text", "text": "Second answer" }] },
+            { "id": "msg_u2", "type": "user", "text": "Second prompt" },
+            { "id": "msg_i1", "type": "idle", "outcome": "succeeded" },
+            { "id": "msg_a1", "type": "assistant", "finish": "stop", "content": [{ "type": "text", "text": "First answer" }] },
+            { "id": "msg_u1", "type": "user", "text": "First prompt" }
+        ]
+    })
+}
+
+// ---- Slash command tests --------------------------------------------------------------------
+
+#[test]
+fn command_catalog_loads_refreshes_on_event_and_dispatches_without_losing_draft() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
+
+    assert_eq!(h.status.commands.len(), 2);
+    assert_eq!(h.status.commands[0].name, "deploy-check");
+    assert_eq!(h.status.commands[0].description, "Check deploy readiness with newline");
+    assert_eq!(h.status.commands[1].name, "review");
+
+    // `command.updated` refreshes the catalog.
+    h.event(json!({ "id": "evt_cmd_1", "type": "command.updated", "data": {} }));
+    let (t, _) = h.take_call(|r| matches!(r, Request::Commands { .. })).expect("refresh commands");
+    h.reply(t, Ok(json!({ "data": [{ "name": "audit", "description": "Run audit" }] })));
+    assert_eq!(h.status.commands.len(), 1);
+    assert_eq!(h.status.commands[0].name, "audit");
+
+    // Dispatch a slash command -> POST /api/session/ses_1/command.
+    h.feed(Input::Command(Command::Slash {
+        name: "audit".into(),
+        text: "crates/core".into(),
+        raw: "/audit crates/core".into(),
+    }));
+    let (t, req) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).expect("run command call");
+    assert_eq!(req, Request::RunCommand { session: "ses_1".into(), name: "audit".into(), text: "crates/core".into() });
+    // Refusal puts the original command text back into the box.
+    h.reply(t, Err(RequestError::Refused { status: 400, tag: "BadRequest".into(), message: "Unknown arg".into() }));
+    assert_eq!(h.put_backs, vec!["/audit crates/core"]);
+    assert!(h.status.notice.as_deref().unwrap_or("").contains("BadRequest"));
+
+    // Lost response NEVER auto-retries and triggers resync.
+    h.put_backs.clear();
+    h.calls.clear();
+    h.feed(Input::Command(Command::Slash { name: "audit".into(), text: "".into(), raw: "/audit".into() }));
+    let (t, _) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).expect("run command call 2");
+    h.reply(t, Err(RequestError::Lost));
+    assert!(h.take_call(|r| matches!(r, Request::RunCommand { .. })).is_none(), "must never auto-retry Lost command");
+    assert!(h.put_backs.is_empty(), "lost command may have run, so do not put back as unsent");
+    assert!(h.take_call(|r| matches!(r, Request::Messages { .. })).is_some());
+    assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_some());
+}
+
+#[test]
+fn slash_command_on_new_chat_creates_session_first_and_puts_back_on_create_failure() {
+    let mut h = Harness::new_chat();
+    h.connect();
+    for pred in [
+        |r: &Request| matches!(r, Request::Agents { .. }),
+        |r: &Request| matches!(r, Request::Models { .. }),
+        |r: &Request| matches!(r, Request::Commands { .. }),
+    ] {
+        if let Some((t, _)) = h.take_call(pred) {
+            h.reply(t, Ok(json!({ "data": [] })));
+        }
+    }
+
+    h.feed(Input::Command(Command::Slash {
+        name: "review".into(),
+        text: "HEAD~1".into(),
+        raw: "/review HEAD~1".into(),
+    }));
+    let (t, _) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("creates session first");
+    h.reply(t, Ok(json!({ "data": { "id": "ses_new" } })));
+
+    let (t, req) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).expect("dispatches command after create");
+    assert_eq!(req, Request::RunCommand { session: "ses_new".into(), name: "review".into(), text: "HEAD~1".into() });
+    h.reply(t, Ok(Value::Null));
+    assert!(h.put_backs.is_empty());
+}
+
+// ---- /compact tests -------------------------------------------------------------------------
+
+#[test]
+fn compact_tracks_v2_events_and_materializes_summary_without_duplicates() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
+
+    h.feed(Input::Command(Command::Compact));
+    assert_eq!(h.status.compaction, CompactionState::Requested);
+    let (t, req) = h.take_call(|r| matches!(r, Request::Compact { .. })).expect("compact call");
+    assert_eq!(req, Request::Compact { session: "ses_1".into() });
+    h.reply(
+        t,
+        Ok(json!({
+            "data": {
+                "id": "msg_cmp_in",
+                "sessionID": "ses_1",
+                "time": { "created": 1700000000000i64 },
+                "type": "compaction",
+                "payload": {},
+                "delivery": "steer"
+            }
+        })),
+    );
+
+    // Server delivers the compaction inbox item: must NOT create a bogus synthetic message or fetch.
+    h.event(json!({
+        "id": "evt_in_enq",
+        "type": "session.inbox.enqueued",
+        "data": { "sessionID": "ses_1", "inboxID": "msg_cmp_in", "item": { "id": "msg_cmp_in", "type": "compaction", "payload": {} } }
+    }));
+    h.event(json!({
+        "id": "evt_in_del",
+        "type": "session.inbox.delivered",
+        "data": { "sessionID": "ses_1", "inboxID": "msg_cmp_in" }
+    }));
+    assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+
+    // Live v2 compaction events: started -> delta -> ended.
+    h.event(json!({
+        "id": "evt_c1",
+        "type": "session.compaction.started",
+        "data": { "sessionID": "ses_1", "reason": "manual", "inputID": "msg_cmp_in" }
+    }));
+    assert_eq!(h.status.compaction, CompactionState::Running { reason: Some("manual".into()), preview: String::new() });
+    assert_eq!(h.status.run, RunState::Running);
+
+    h.event(json!({
+        "id": "evt_c2",
+        "type": "session.compaction.delta",
+        "data": { "sessionID": "ses_1", "text": "Summarized " }
+    }));
+    h.event(json!({
+        "id": "evt_c3",
+        "type": "session.compaction.delta",
+        "data": { "sessionID": "ses_1", "text": "2 turns." }
+    }));
+    assert_eq!(
+        h.status.compaction,
+        CompactionState::Running { reason: Some("manual".into()), preview: "Summarized 2 turns.".into() }
+    );
+
+    h.event(json!({
+        "id": "evt_c4",
+        "type": "session.compaction.ended",
+        "data": { "sessionID": "ses_1", "reason": "manual", "text": "Final compaction summary." }
+    }));
+    assert_eq!(h.status.compaction, CompactionState::Idle);
+    assert_eq!(h.compactions(), vec!["Final compaction summary."]);
+
+    // RefreshMessages replaces the temporary live notice with the authoritative server compaction record.
+    let (t, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).expect("refresh messages after compact");
+    h.reply(
+        t,
+        Ok(json!({
+            "data": [
+                { "id": "msg_cmp_rec", "type": "compaction", "summary": "Authoritative server summary." },
+                { "id": "msg_i2", "type": "idle", "outcome": "succeeded" },
+                { "id": "msg_a2", "type": "assistant", "finish": "stop", "content": [{ "type": "text", "text": "Second answer" }] },
+                { "id": "msg_u2", "type": "user", "text": "Second prompt" },
+                { "id": "msg_i1", "type": "idle", "outcome": "succeeded" },
+                { "id": "msg_a1", "type": "assistant", "finish": "stop", "content": [{ "type": "text", "text": "First answer" }] },
+                { "id": "msg_u1", "type": "user", "text": "First prompt" }
+            ]
+        })),
+    );
+    assert_eq!(h.compactions(), vec!["Authoritative server summary."], "no duplicate compaction card");
+}
+
+#[test]
+fn compact_failed_clears_progress_and_surfaces_error() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
+
+    h.event(json!({
+        "id": "evt_cf1",
+        "type": "session.compaction.started",
+        "data": { "sessionID": "ses_1", "reason": "auto" }
+    }));
+    assert!(h.status.compaction.is_active());
+
+    h.event(json!({
+        "id": "evt_cf2",
+        "type": "session.compaction.failed",
+        "data": { "sessionID": "ses_1", "reason": "auto", "error": { "message": "Context overflow" } }
+    }));
+    assert_eq!(h.status.compaction, CompactionState::Idle);
+    assert_eq!(h.status.notice.as_deref(), Some("Compaction failed: Context overflow"));
+}
+
+// ---- Undo / Redo (Revert) tests -------------------------------------------------------------
+
+#[test]
+fn undo_interrupts_running_turn_waits_for_idle_stages_restores_prompt_once_and_redo_clears() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": { "ses_1": { "type": "running" } } }));
+    assert_eq!(h.status.run, RunState::Running);
+    assert_eq!(h.prompts().len(), 2);
+
+    // Stage undo while running: must interrupt FIRST, not call /revert/stage yet.
+    h.feed(Input::Command(Command::RevertStage { message_id: "msg_u2".into(), files: true }));
+    assert_eq!(h.status.revert_busy, Some(RevertBusy::Interrupting { message_id: "msg_u2".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::RevertStage { .. })).is_none());
+    let (ti, _) = h.take_call(|r| matches!(r, Request::Interrupt { .. })).expect("interrupt first");
+    h.reply(ti, Ok(json!({ "interrupted": true })));
+
+    // Still waiting for idle execution event before staging.
+    assert!(h.take_call(|r| matches!(r, Request::RevertStage { .. })).is_none());
+
+    // Turn finishes as interrupted -> immediately stages revert!
+    h.event(json!({
+        "id": "evt_int",
+        "type": "session.execution.interrupted",
+        "data": { "sessionID": "ses_1", "reason": "user" }
+    }));
+    assert_eq!(h.status.revert_busy, Some(RevertBusy::Staging { message_id: "msg_u2".into() }));
+    let (ts, req) = h.take_call(|r| matches!(r, Request::RevertStage { .. })).expect("stage after idle");
+    assert_eq!(req, Request::RevertStage { session: "ses_1".into(), message_id: "msg_u2".into(), files: true });
+
+    let revert_json = json!({
+        "messageID": "msg_u2",
+        "files": [{ "file": "sample.txt", "additions": 1, "deletions": 1, "status": "modified" }]
+    });
+
+    // Both SSE `session.revert.staged` AND HTTP 200 arrive: prompt must be PutBack strictly ONCE!
+    h.event(json!({
+        "id": "evt_rs",
+        "type": "session.revert.staged",
+        "data": { "sessionID": "ses_1", "revert": revert_json }
+    }));
+    assert_eq!(h.put_backs, vec!["Second prompt"]);
+    h.reply(ts, Ok(json!({ "data": revert_json })));
+    assert_eq!(h.put_backs, vec!["Second prompt"], "must not duplicate PutBack on HTTP 200 after SSE");
+
+    // Conversation hides msg_u2 and later; status reports hidden_messages=1 and 1 file.
+    assert_eq!(h.prompts(), vec![(Some("msg_u1".into()), "First prompt".into())]);
+    let rev = h.status.revert.as_ref().expect("staged revert");
+    assert_eq!(rev.message_id, "msg_u2");
+    assert_eq!(rev.hidden_messages, 1);
+    assert_eq!(rev.files.len(), 1);
+    assert_eq!(rev.files[0].file, "sample.txt");
+
+    // Redo clears the boundary and brings msg_u2 back!
+    h.feed(Input::Command(Command::RevertClear));
+    let (tc, _) = h.take_call(|r| matches!(r, Request::RevertClear { .. })).expect("revert clear");
+    h.reply(tc, Ok(Value::Null));
+    h.event(json!({ "id": "evt_rc", "type": "session.revert.cleared", "data": { "sessionID": "ses_1" } }));
+    assert!(h.status.revert.is_none());
+    assert_eq!(h.prompts().len(), 2);
+}
+
+#[test]
+fn ambiguous_revert_outcome_resyncs_boundary_messages_and_inbox_without_retrying() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
+
+    h.feed(Input::Command(Command::RevertStage { message_id: "msg_u2".into(), files: true }));
+    let (t, _) = h.take_call(|r| matches!(r, Request::RevertStage { .. })).expect("stage");
+    h.reply(t, Err(RequestError::Lost));
+
+    assert!(h.status.revert_busy.is_none());
+    assert!(h.put_backs.is_empty(), "ambiguous outcome must not overwrite or duplicate draft");
+    assert!(h.take_call(|r| matches!(r, Request::RevertStage { .. })).is_none(), "never auto-retry Lost revert");
+    assert!(h.take_call(|r| matches!(r, Request::Session { .. })).is_some(), "resyncs boundary via Session");
+    assert!(h.take_call(|r| matches!(r, Request::Messages { .. })).is_some(), "resyncs Messages");
+    assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_some(), "resyncs Inbox");
+    assert!(h.take_call(|r| matches!(r, Request::Active)).is_some(), "resyncs Active");
+}
+
+#[test]
+fn sending_prompt_while_reverted_is_allowed_and_commit_event_clears_boundary() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), json!({ "messageID": "msg_u2" }), json!({ "data": {} }));
+    assert!(h.status.revert.is_some());
+    assert_eq!(h.prompts().len(), 1);
+
+    h.feed(Input::Command(Command::Send { id: "msg_u3".into(), text: "Edited prompt".into() }));
+    let (tp, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("sending while reverted allowed");
+    assert_eq!(req, Request::Prompt { session: "ses_1".into(), id: "msg_u3".into(), text: "Edited prompt".into() });
+    h.reply(tp, Ok(json!({ "data": { "id": "msg_u3", "type": "user" } })));
+
+    h.event(json!({
+        "id": "evt_comm",
+        "type": "session.revert.committed",
+        "data": { "sessionID": "ses_1", "to": "msg_u2" }
+    }));
+    assert!(h.status.revert.is_none());
+    assert!(h.take_call(|r| matches!(r, Request::Messages { .. })).is_some());
+    assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_some());
+}
+
+// ---- FakeServer end-to-end Hub + HTTP + SSE test --------------------------------------------
+
+#[test]
+fn fake_server_end_to_end_commands_compact_and_revert() {
+    let srv = FakeServer::start("secret-actions", "2.5.1");
+    let temp = crate::testing::Scratch::created("cs-oc-actions-fake");
+    let reg_path = temp.join("service.json");
+    srv.write_registration(&reg_path);
+
+    let state = Arc::new(Mutex::new((
+        Value::Null, // current revert
+        two_turn_messages(),
+    )));
+
+    srv.on("GET", "/api/agent", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    srv.on("GET", "/api/model", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    srv.on("GET", "/api/command", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [{ "name": "review", "description": "Review branch" }] }),
+    });
+    let st_s = Arc::clone(&state);
+    srv.on("GET", "/api/session/ses_f1", move |_| {
+        let rev = st_s.lock().unwrap().0.clone();
+        ResponseAction::Json { status: 200, body: json!({ "data": { "id": "ses_f1", "revert": rev } }) }
+    });
+    let st_m = Arc::clone(&state);
+    srv.on("GET", "/api/session/ses_f1/message", move |_| {
+        let msgs = st_m.lock().unwrap().1.clone();
+        ResponseAction::Json { status: 200, body: msgs }
+    });
+    srv.on("GET", "/api/session/ses_f1/inbox", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    srv.on("GET", "/api/session/ses_f1/permission", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": [] }),
+    });
+    srv.on("GET", "/api/session/ses_f1/form", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    srv.on("GET", "/api/session", |_| ResponseAction::Json { status: 200, body: json!({ "data": [] }) });
+    srv.on("POST", "/api/session/ses_f1/command", |_| ResponseAction::Empty { status: 204 });
+    srv.on("POST", "/api/session/ses_f1/compact", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({ "data": { "id": "msg_cmp1", "sessionID": "ses_f1", "type": "compaction", "payload": {}, "delivery": "steer", "time": { "created": 1 } } }),
+    });
+    let st_stage = Arc::clone(&state);
+    srv.on("POST", "/api/session/ses_f1/revert/stage", move |req| {
+        let body = req.json().unwrap();
+        let mid = body["messageID"].as_str().unwrap().to_owned();
+        let rev = json!({ "messageID": mid, "files": [{ "file": "src/lib.rs", "additions": 0, "deletions": 2, "status": "modified" }] });
+        st_stage.lock().unwrap().0 = rev.clone();
+        ResponseAction::Json { status: 200, body: json!({ "data": rev }) }
+    });
+    let st_clear = Arc::clone(&state);
+    srv.on("DELETE", "/api/session/ses_f1/revert", move |_| {
+        st_clear.lock().unwrap().0 = Value::Null;
+        ResponseAction::Empty { status: 204 }
+    });
+
+    let hub = Hub::with_config(HubConfig {
+        link: LinkConfig {
+            registration_path: Some(reg_path),
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(5),
+            sse_connect_timeout: Duration::from_secs(2),
+            sse_silence_timeout: Duration::from_secs(10),
+            ..LinkConfig::default()
+        },
+        backoff_min: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(100),
+        wake_interval: Duration::from_millis(5),
+        ..HubConfig::default()
+    });
+
+    let woke = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let w = Arc::clone(&woke);
+    let attach = Attach { folder: temp.to_path_buf(), session: Some("ses_f1".into()), ..Default::default() };
+    let port = hub.open(attach.clone(), Box::new(Chat::new(attach)), move || {
+        let (l, cv) = &*w;
+        *l.lock().unwrap() += 1;
+        cv.notify_all();
+    });
+
+    let mut status = Status::default();
+    let mut items = BTreeMap::<ItemId, Item>::new();
+    let mut put_backs = Vec::<String>::new();
+    type WaitPred = Box<dyn FnMut(&Status, &BTreeMap<ItemId, Item>, &[String]) -> bool>;
+    let mut wait = |label: &str, mut pred: WaitPred| {
+        let dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            for u in port.drain() {
+                match u {
+                    Update::Items { reset, upsert, remove } => {
+                        if reset {
+                            items.clear();
+                        }
+                        for id in remove {
+                            items.remove(&id);
+                        }
+                        for (id, it) in upsert {
+                            items.insert(id, it);
+                        }
+                    }
+                    Update::Status(st) => status = *st,
+                    Update::PutBack(t) => put_backs.push(t),
+                }
+            }
+            if pred(&status, &items, &put_backs) {
+                return;
+            }
+            assert!(Instant::now() < dl, "timed out waiting for {label}; status={status:?}");
+            let (l, cv) = &*woke;
+            let g = l.lock().unwrap();
+            let _ = cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+        }
+    };
+
+    wait(
+        "ready with command catalog",
+        Box::new(|st, _, _| matches!(st.link, LinkState::Ready { .. }) && st.loaded && st.commands.len() == 1),
+    );
+
+    // 1. Run slash command over HTTP.
+    assert!(port.send(Command::Slash {
+        name: "review".into(),
+        text: "--staged".into(),
+        raw: "/review --staged".into(),
+    }));
+    assert!(srv.wait_for_requests(Duration::from_secs(3), |reqs| {
+        reqs.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/api/session/ses_f1/command"
+                && r.json().is_some_and(|j| j["name"] == "review" && j["text"] == "--staged")
+        })
+    }));
+
+    // 2. Compact + live SSE events.
+    assert!(port.send(Command::Compact));
+    assert!(srv.wait_for_requests(Duration::from_secs(3), |reqs| {
+        reqs.iter().any(|r| r.method == "POST" && r.path == "/api/session/ses_f1/compact")
+    }));
+    srv.push_event(&json!({ "id": "e1", "type": "session.compaction.started", "data": { "sessionID": "ses_f1", "reason": "manual" } }));
+    srv.push_event(&json!({ "id": "e2", "type": "session.compaction.delta", "data": { "sessionID": "ses_f1", "text": "Compacting turns..." } }));
+    wait(
+        "compaction running preview",
+        Box::new(
+            |st, _, _| matches!(&st.compaction, CompactionState::Running { preview, .. } if preview.contains("Compacting turns")),
+        ),
+    );
+    state.lock().unwrap().1["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "msg_cmp_done", "type": "compaction", "summary": "Done summary." }));
+    srv.push_event(&json!({ "id": "e3", "type": "session.compaction.ended", "data": { "sessionID": "ses_f1", "reason": "manual", "text": "Done summary." } }));
+    wait(
+        "compaction ended",
+        Box::new(|st, its, _| {
+            st.compaction == CompactionState::Idle
+                && its.values().any(|i| matches!(&i.kind, ItemKind::Notice { kind: NoticeKind::Compaction, .. }))
+        }),
+    );
+
+    // 3. Undo stage -> restores prompt -> Redo clear.
+    assert!(port.send(Command::RevertStage { message_id: "msg_u2".into(), files: true }));
+    wait(
+        "revert staged and prompt put back",
+        Box::new(|st, _, pb| {
+            st.revert.as_ref().is_some_and(|r| r.message_id == "msg_u2" && r.files.len() == 1)
+                && pb.iter().any(|t| t == "Second prompt")
+        }),
+    );
+
+    assert!(port.send(Command::RevertClear));
+    wait("revert cleared", Box::new(|st, _, _| st.revert.is_none()));
+}

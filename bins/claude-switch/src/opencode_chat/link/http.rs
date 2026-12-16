@@ -521,6 +521,47 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 body: None,
             })
         }
+        Request::Commands { folder } => {
+            let dir = path_utf8(folder)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Get,
+                path_and_query: format!("/api/command?location%5Bdirectory%5D={}", percent_encode(dir)),
+                body: None,
+            })
+        }
+        Request::RunCommand { session, name, text } => {
+            let s = encode_segment(session)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Post,
+                path_and_query: format!("/api/session/{s}/command"),
+                body: Some(serde_json::json!({ "name": name, "text": text })),
+            })
+        }
+        Request::Compact { session } => {
+            let s = encode_segment(session)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Post,
+                path_and_query: format!("/api/session/{s}/compact"),
+                body: Some(serde_json::json!({})),
+            })
+        }
+        Request::RevertStage { session, message_id, files } => {
+            let s = encode_segment(session)?;
+            validate_id(message_id)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Post,
+                path_and_query: format!("/api/session/{s}/revert/stage"),
+                body: Some(serde_json::json!({ "messageID": message_id, "files": files })),
+            })
+        }
+        Request::RevertClear { session } => {
+            let s = encode_segment(session)?;
+            Ok(EncodedRequest {
+                method: HttpMethod::Delete,
+                path_and_query: format!("/api/session/{s}/revert"),
+                body: None,
+            })
+        }
     }
 }
 
