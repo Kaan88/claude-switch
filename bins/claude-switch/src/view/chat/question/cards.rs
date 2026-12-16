@@ -2972,4 +2972,78 @@ mod tests {
             "a preview at its scroll limit releases wheel input to the card"
         );
     }
+
+    /// Recheck #2 (P2): two terminal-read form pages with identical question text and choices
+    /// (e.g. `Client` and `Server` both asking "Enable?" with `Yes` / `No`) have distinct card keys
+    /// via their active tab/page identity, so keyboard focus never carries from one page to the
+    /// next and a fresh cooldown runs on the new page (both styled ANSI tabs and colourless tabs).
+    #[test]
+    fn identical_terminal_form_pages_never_carry_focus_or_skip_cooldown_across_tabs() {
+        let make_screen = |tab_row: &str| {
+            format!(
+                "cursor 10 0\n\n{}\n{tab_row}\n\nEnable?\n\n❯ 1. Yes\n  2. No\n{}\n  3. Chat about this\n\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel",
+                "─".repeat(100),
+                "─".repeat(100),
+            )
+        };
+        let cases = [
+            (
+                "ANSI highlighted active tab",
+                make_screen("←  \x1b[7m☐ Client\x1b[0m  ☐ Server  ✔ Submit  →"),
+                make_screen("←  ☒ Client  \x1b[7m☐ Server\x1b[0m  ✔ Submit  →"),
+            ),
+            (
+                "colourless screen tabs",
+                make_screen("←  ☐ Client  ☐ Server  ✔ Submit  →"),
+                make_screen("←  ☒ Client  ☐ Server  ✔ Submit  →"),
+            ),
+        ];
+
+        for (label, client_screen, server_screen) in cases {
+            let demo = Transcript::new_showcase(None).unwrap();
+            let (mut st, id) = shots::chat_window(true, &demo);
+            shots::running(&mut st, id, "Waiting for your answer");
+            let t0 = shots::show(&mut st, id, &client_screen, Instant::now() + Duration::from_secs(1));
+            let mut anim = mdshared_ui::anim::Animator::new();
+            shots::frame_at(&mut st, &mut anim, t0, WINDOW);
+            let gen_client = chat(&mut st, id).question.card_gen;
+
+            // Arm Client and focus Yes via Tab while the terminal still shows Client.
+            let t1 = t0 + ARM_DELAY;
+            shots::frame_at(&mut st, &mut anim, t1, WINDOW);
+            assert!(key(shots::tab(&mut st, id), t1, &KeyName::Tab, Mods::default(), None));
+            assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(0)), "{label}: Yes focused on Client");
+
+            // Terminal switches to Server (identical "Enable?" / Yes / No, different active tab).
+            let t2 = shots::show(&mut st, id, &server_screen, t1 + Duration::from_millis(50));
+            shots::frame_at(&mut st, &mut anim, t2, WINDOW);
+            assert_ne!(chat(&mut st, id).question.card_gen, gen_client, "{label}: Server must bump card_gen");
+            assert_eq!(chat(&mut st, id).question.focus_target, None, "{label}: Yes focus must not carry to Server");
+            assert!(chat(&mut st, id).question.is_cooling(t2 + Duration::from_millis(100)), "{label}: Server cools");
+
+            // Enter during cooldown sends nothing.
+            chat(&mut st, id).writes.clear();
+            assert!(key(
+                shots::tab(&mut st, id),
+                t2 + Duration::from_millis(100),
+                &KeyName::Enter,
+                Mods::default(),
+                None
+            ));
+            assert!(chat(&mut st, id).writes.is_empty(), "{label}: Enter during cooldown ignored");
+
+            // Enter after cooldown without fresh Tab/arrows still sends nothing (focus guard).
+            let armed_server = t2 + ARM_DELAY;
+            shots::frame_at(&mut st, &mut anim, armed_server, WINDOW);
+            assert!(key(shots::tab(&mut st, id), armed_server, &KeyName::Enter, Mods::default(), None));
+            assert!(chat(&mut st, id).writes.is_empty(), "{label}: Enter without fresh focus on Server refused");
+            assert_eq!(chat(&mut st, id).question.guard_notice(), Some(ENTER_GUARD_NOTICE));
+
+            // Fresh Tab + Enter on Server now answers Server.
+            assert!(key(shots::tab(&mut st, id), armed_server, &KeyName::Tab, Mods::default(), None));
+            assert_eq!(chat(&mut st, id).question.focus_target, Some(Hit::Option(0)));
+            assert!(key(shots::tab(&mut st, id), armed_server, &KeyName::Enter, Mods::default(), None));
+            assert!(!chat(&mut st, id).writes.is_empty(), "{label}: fresh Tab+Enter answers Server");
+        }
+    }
 }

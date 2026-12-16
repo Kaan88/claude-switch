@@ -90,6 +90,7 @@ const REVIEW_DIFFERS: &str =
 const OTHER_TAKEN: &str =
     "The terminal's \"Type something\" row already holds other text, so nothing more was sent. Check the terminal.";
 const UNANSWERED: &str = "Answer this question first: pick a choice or type an answer.";
+const RECHECK_ANSWER: &str = "Options changed. Review and answer this question before submitting.";
 const BOTH: &str = "Pick one choice or type an answer for this question, not both.";
 /// How many rows above its entries a form question's tab row and text may use.
 const FORM_ROWS: usize = 20;
@@ -504,21 +505,42 @@ impl MenuShown {
         self.choices.is_empty()
     }
 
-    /// Card-identity key for cooldown and focus: preserves the menu/form page's identity while
-    /// ignoring mutable checkbox tick marks and per-tab answered checkmarks so toggling options
-    /// on a terminal-read multi-select form never restarts the card cooldown.
+    /// Card-identity key for cooldown and focus: preserves the menu/form page's identity —
+    /// including which tab/page of a multi-tab terminal form is active — while ignoring mutable
+    /// checkbox tick marks and per-tab answered checkmarks so toggling options on the same page
+    /// never restarts the card cooldown, yet switching pages always clears focus and restarts it.
     fn card_key(&self) -> MenuKey {
+        let mut has_checkboxes = false;
+        let mut any_checked = false;
         let choices = self
             .choices
             .iter()
             .map(|c| match screens::checkbox(c) {
-                Some((_, rest)) => (true, rest.to_owned()),
+                Some((checked, rest)) => {
+                    has_checkboxes = true;
+                    any_checked |= checked;
+                    (true, rest.to_owned())
+                }
                 None => (false, c.clone()),
             })
             .collect();
-        let form_tabs = self.form.as_ref().map(|f| FormTabsKey {
-            questions: f.questions.iter().map(|(label, _)| label.clone()).collect(),
-            answers: f.answers.clone(),
+        let form_tabs = self.form.as_ref().map(|f| {
+            // Prefer the terminal's exact highlighted tab (or review page). On a colourless screen
+            // without tab styling: single-select forms advance the first unticked tab on page
+            // change (`f.current`), while multi-select forms tick the current tab before moving on
+            // so subtracting 1 when any box on this page is ticked keeps the page index stable
+            // across checkbox toggles and bumps it as soon as the next unticked page appears.
+            let active_page = if f.current_exact || !has_checkboxes {
+                f.current
+            } else {
+                let answered = f.questions.iter().take_while(|(_, a)| *a).count();
+                Some(if any_checked { answered.saturating_sub(1) } else { answered })
+            };
+            FormTabsKey {
+                questions: f.questions.iter().map(|(label, _)| label.clone()).collect(),
+                active_page,
+                answers: f.answers.clone(),
+            }
         });
         MenuKey {
             title: self.title.clone(),
@@ -527,9 +549,6 @@ impl MenuShown {
             esc: self.esc,
             notes: self.notes.clone(),
             question: self.question,
-            // For multi-tab forms `form_panel` derives `header` from the first unticked tab when
-            // no ANSI reverse-video highlight is present, so ticking a checkbox can flip it while
-            // staying on the same page; `title` + `choices` + `form_tabs` identify the page.
             header: if self.form.is_some() { String::new() } else { self.header.clone() },
             form_tabs,
         }
@@ -539,6 +558,7 @@ impl MenuShown {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FormTabsKey {
     questions: Vec<String>,
+    active_page: Option<usize>,
     answers: Vec<(String, String)>,
 }
 
@@ -773,13 +793,16 @@ pub(super) struct Card {
 /// each owns its own "Other" free-text field; nothing reaches the terminal before Submit.
 #[derive(Default)]
 pub(super) struct Picks {
-    /// Squashed `(question, option_labels)` for each slot so source swaps for the same request
-    /// preserve answers matched by question text and option label.
+    /// Exact `(question, option_labels)` for each slot so source swaps for the same request
+    /// preserve answers only on exact unique matches.
     sig: Vec<(String, Vec<String>)>,
     pub(super) chosen: Vec<Vec<bool>>,
     pub(super) fields: Vec<TextField>,
     pub(super) hits: Vec<Option<FieldHit>>,
     pub(super) missing: Vec<bool>,
+    /// Questions whose previous selection(s) were dropped during a source-swap remap and must be
+    /// explicitly re-answered before Submit will send the form.
+    pub(super) needs_review: Vec<bool>,
     /// Which question's "Other" field currently has keyboard focus when `Card::focus` is true.
     pub(super) active_field: Option<usize>,
     /// Top and bottom y offset (relative to body start) of each question block, as last painted.
@@ -789,8 +812,11 @@ pub(super) struct Picks {
 impl Picks {
     /// Fits the form's storage to `questions`, keeping existing picks and "Other" text only when
     /// question text and option labels have a unique exact match (no space-squashing and no
-    /// guessing on ambiguous duplicates; unmatched or ambiguous answers are cleared).
-    pub(super) fn fit(&mut self, questions: &[Question]) {
+    /// guessing on ambiguous duplicates). If ANY selection of a question cannot be remapped
+    /// uniquely and exactly, that question's entire answer is cleared and marked missing /
+    /// needing review so Submit never silently sends a partial multi-select answer. Returns the
+    /// first question index whose answer was dropped, if any.
+    pub(super) fn fit(&mut self, questions: &[Question]) -> Option<usize> {
         let new_sig: Vec<(String, Vec<String>)> = questions
             .iter()
             .map(|q| (q.question.clone(), q.options.iter().map(|o| o.label.clone()).collect()))
@@ -798,9 +824,10 @@ impl Picks {
         if self.sig == new_sig
             && self.chosen.len() == questions.len()
             && self.fields.len() == questions.len()
+            && self.needs_review.len() == questions.len()
             && self.chosen.iter().zip(questions).all(|(chosen, q)| chosen.len() == q.options.len())
         {
-            return;
+            return None;
         }
         let mut old = std::mem::take(self);
         let mut chosen: Vec<Vec<bool>> = questions.iter().map(|q| vec![false; q.options.len()]).collect();
@@ -812,7 +839,13 @@ impl Picks {
             })
             .collect();
         let mut missing = vec![false; questions.len()];
+        let mut needs_review = vec![false; questions.len()];
+        let mut spans = vec![(0.0, 0.0); questions.len()];
         let mut active_field = None;
+        let mut old_matched = vec![false; old.sig.len()];
+        let mut new_matched = vec![false; questions.len()];
+        let mut first_dropped: Option<usize> = None;
+
         for (new_qi, (new_q, new_opts)) in new_sig.iter().enumerate() {
             let new_q_unique = new_sig.iter().filter(|(q, _)| q == new_q).count() == 1;
             let mut old_matches = old.sig.iter().enumerate().filter(|(_, (oq, _))| oq == new_q);
@@ -820,6 +853,48 @@ impl Picks {
                 (true, Some((i, _)), None) => i,
                 _ => continue,
             };
+            old_matched[old_qi] = true;
+            new_matched[new_qi] = true;
+            if let Some(&old_span) = old.spans.get(old_qi) {
+                spans[new_qi] = old_span;
+            }
+            let mut mapped_row = vec![false; new_opts.len()];
+            let mut dropped_selection = false;
+            if let (Some(old_chosen), Some((_, old_opts))) = (old.chosen.get(old_qi), old.sig.get(old_qi)) {
+                let picked_count = old_chosen.iter().filter(|&&on| on).count();
+                if !questions[new_qi].multi_select && picked_count > 1 {
+                    dropped_selection = true;
+                } else {
+                    for (old_oi, &on) in old_chosen.iter().enumerate() {
+                        if !on {
+                            continue;
+                        }
+                        let Some(old_label) = old_opts.get(old_oi) else {
+                            dropped_selection = true;
+                            continue;
+                        };
+                        if old_opts.iter().filter(|l| *l == old_label).count() != 1 {
+                            dropped_selection = true;
+                            continue;
+                        }
+                        let mut new_matches = new_opts.iter().enumerate().filter(|(_, nl)| *nl == old_label);
+                        if let (Some((new_oi, _)), None) = (new_matches.next(), new_matches.next()) {
+                            mapped_row[new_oi] = true;
+                        } else {
+                            dropped_selection = true;
+                        }
+                    }
+                }
+            }
+            if dropped_selection {
+                // Drop the entire answer for this question (never keep a partial multi-select or
+                // lone Other text) and require the user to review and re-answer before Submit.
+                missing[new_qi] = true;
+                needs_review[new_qi] = true;
+                first_dropped.get_or_insert(new_qi);
+                continue;
+            }
+            chosen[new_qi] = mapped_row;
             if let Some(old_field) = old.fields.get_mut(old_qi) {
                 fields[new_qi] = std::mem::take(old_field);
                 fields[new_qi].set_undo(true);
@@ -827,26 +902,29 @@ impl Picks {
             if let Some(&old_missing) = old.missing.get(old_qi) {
                 missing[new_qi] = old_missing;
             }
+            if let Some(&old_review) = old.needs_review.get(old_qi) {
+                needs_review[new_qi] = old_review;
+            }
             if old.active_field == Some(old_qi) {
                 active_field = Some(new_qi);
             }
-            if let (Some(old_chosen), Some((_, old_opts))) = (old.chosen.get(old_qi), old.sig.get(old_qi)) {
-                let picked_count = old_chosen.iter().filter(|&&on| on).count();
-                if !questions[new_qi].multi_select && picked_count > 1 {
-                    continue;
-                }
-                for (old_oi, &on) in old_chosen.iter().enumerate() {
-                    if !on {
-                        continue;
+        }
+        // If any previously answered question disappeared or became ambiguous by question text,
+        // mark every unmatched question in the new list as needing review so Submit refuses.
+        let lost_unmatched_answer = old.sig.iter().enumerate().any(|(old_qi, _)| {
+            !old_matched[old_qi]
+                && (old.chosen.get(old_qi).is_some_and(|r| r.iter().any(|&on| on))
+                    || old.fields.get(old_qi).is_some_and(|f| !collapse(f.text()).is_empty()))
+        });
+        if lost_unmatched_answer {
+            for new_qi in 0..questions.len() {
+                if !new_matched[new_qi] {
+                    if let Some(&old_span) = old.spans.get(new_qi) {
+                        spans[new_qi] = old_span;
                     }
-                    let Some(old_label) = old_opts.get(old_oi) else { continue };
-                    if old_opts.iter().filter(|l| *l == old_label).count() != 1 {
-                        continue;
-                    }
-                    let mut new_matches = new_opts.iter().enumerate().filter(|(_, nl)| *nl == old_label);
-                    if let (Some((new_oi, _)), None) = (new_matches.next(), new_matches.next()) {
-                        chosen[new_qi][new_oi] = true;
-                    }
+                    missing[new_qi] = true;
+                    needs_review[new_qi] = true;
+                    first_dropped.get_or_insert(new_qi);
                 }
             }
         }
@@ -856,9 +934,11 @@ impl Picks {
             fields,
             hits: vec![None; questions.len()],
             missing,
+            needs_review,
             active_field,
-            spans: vec![(0.0, 0.0); questions.len()],
+            spans,
         };
+        first_dropped
     }
 
     /// First non-empty text across the form's fields (preferring the active field).
@@ -1268,10 +1348,20 @@ impl Card {
 
     /// Question `qi`'s "Other" field changed: clear error, missing flag, and (for single-choice)
     /// any selected radio option once custom text is typed.
+    pub(super) fn fit_form(&mut self, questions: &[Question]) {
+        if let Some(bad_qi) = self.form.fit(questions) {
+            self.error = Some(RECHECK_ANSWER);
+            self.scroll_question_into_view(bad_qi);
+        }
+    }
+
     pub(super) fn form_field_edited(&mut self, qi: usize, model: &Model) {
         self.error = None;
         if let Some(m) = self.form.missing.get_mut(qi) {
             *m = false;
+        }
+        if let Some(r) = self.form.needs_review.get_mut(qi) {
+            *r = false;
         }
         let non_empty = self.form.fields.get(qi).is_some_and(|f| !f.text().trim().is_empty());
         if non_empty
@@ -1546,6 +1636,9 @@ fn form_answers(questions: &[Question], picks: &Picks) -> Result<Vec<Answer>, (u
         .iter()
         .enumerate()
         .map(|(k, question)| {
+            if picks.needs_review.get(k).copied().unwrap_or(false) {
+                return Err((k, RECHECK_ANSWER));
+            }
             let raw = picks.fields.get(k).map_or("", TextField::text);
             let text = collapse(raw);
             let text = match text {
@@ -1575,7 +1668,9 @@ fn mark_form_missing(questions: &[Question], picks: &mut Picks, bad_qi: usize) {
     for (k, q) in questions.iter().enumerate() {
         let has_pick = picks.chosen.get(k).is_some_and(|r| r.iter().any(|&on| on));
         let has_text = picks.fields.get(k).is_some_and(|f| !collapse(f.text()).is_empty());
-        picks.missing[k] = k == bad_qi || (!has_pick && !has_text) || (!q.multi_select && has_pick && has_text);
+        let needs_review = picks.needs_review.get(k).copied().unwrap_or(false);
+        picks.missing[k] =
+            k == bad_qi || needs_review || (!has_pick && !has_text) || (!q.multi_select && has_pick && has_text);
     }
 }
 
@@ -2286,7 +2381,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
                 && form(questions)
             {
                 let questions = questions.to_vec();
-                chat.question.form.fit(&questions);
+                chat.question.fit_form(&questions);
             }
             chat.question.focus = true;
             chat.question.form.active_field = Some(qi);
@@ -2326,7 +2421,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         && matches!(hit, Hit::FormOption(_, _) | Hit::Option(_) | Hit::Answer | Hit::Submit)
     {
         let card = &mut pane.chat.question;
-        card.form.fit(&questions);
+        card.fit_form(&questions);
         if hit != Hit::Submit && hit != Hit::Answer {
             return press_form(card, hit, &questions);
         }
@@ -2466,7 +2561,7 @@ fn busy(chat: &mut Chat) -> bool {
 
 /// A pick in an all-on-one-card form: nothing goes to the terminal before Submit.
 fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
-    card.form.fit(questions);
+    card.fit_form(questions);
     let (qi, oi) = match hit {
         Hit::FormOption(qi, oi) => (qi, oi),
         Hit::Option(oi) => (0, oi),
@@ -2486,6 +2581,9 @@ fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
     if let Some(m) = card.form.missing.get_mut(qi) {
         *m = false;
     }
+    if let Some(r) = card.form.needs_review.get_mut(qi) {
+        *r = false;
+    }
     card.error = None;
     true
 }
@@ -2494,7 +2592,7 @@ fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
 /// the form's first question; `advance` sends the rest one checked key at a time.
 fn submit_form(tab: &mut Tab, now: Instant, item: ItemId, questions: Vec<Question>) -> bool {
     let card = &mut tab.pane.as_mut().unwrap().chat.question;
-    card.form.fit(&questions);
+    card.fit_form(&questions);
     let answers = match form_answers(&questions, &card.form) {
         Ok(answers) => answers,
         Err((bad_qi, error)) => {
@@ -3160,7 +3258,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     {
         // Owned: a call built from the request lives in the card itself.
         let questions = questions.to_vec();
-        chat.question.form.fit(&questions);
+        chat.question.fit_form(&questions);
     }
     let rewind = rewind_shown(&chat.question, model);
     // A permission prompt read from the screen is shown whole: it may take more of the window

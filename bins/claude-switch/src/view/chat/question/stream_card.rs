@@ -293,7 +293,7 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
         && form(questions)
     {
         let questions = questions.to_vec();
-        card.form.fit(&questions);
+        card.fit_form(&questions);
     }
     true
 }
@@ -477,7 +477,7 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
                 && form(questions)
             {
                 let questions = questions.to_vec();
-                card.form.fit(&questions);
+                card.fit_form(&questions);
             }
             card.focus = true;
             card.form.active_field = Some(qi);
@@ -582,7 +582,7 @@ fn press_main(
             // picks stay in the card until Submit, then go as one answer per question.
             return match hit {
                 Hit::FormOption(_, _) | Hit::Option(_) | Hit::Answer | Hit::Submit => {
-                    card.form.fit(&questions);
+                    card.fit_form(&questions);
                     if hit != Hit::Submit && hit != Hit::Answer {
                         press_form(card, hit, &questions);
                         return None;
@@ -1549,10 +1549,11 @@ mod tests {
             options: vec![option("A B"), option("C")],
             multi_select: false,
         }];
-        picks.fit(&space_only);
+        assert_eq!(picks.fit(&space_only), Some(0));
         assert_eq!(picks.chosen[0], [false, false], "must not squash spaces to match A B");
+        assert!(picks.missing[0] && picks.needs_review[0], "single-select drop marks question for review");
 
-        // Ambiguous duplicate option label in new options: cleared.
+        // Ambiguous duplicate option label in new options: cleared and marked for review.
         picks.fit(&initial);
         picks.chosen[0][1] = true;
         let dup_opts = vec![Question {
@@ -1561,18 +1562,21 @@ mod tests {
             options: vec![option("A B"), option("AB"), option("AB")],
             multi_select: false,
         }];
-        picks.fit(&dup_opts);
+        assert_eq!(picks.fit(&dup_opts), Some(0));
         assert_eq!(picks.chosen[0], [false, false, false], "ambiguous duplicate option clears selection");
+        assert!(picks.missing[0] && picks.needs_review[0]);
 
-        // Ambiguous duplicate question text: cleared.
+        // Ambiguous duplicate question text: cleared and marked for review.
         picks.fit(&initial);
         picks.chosen[0][1] = true;
         picks.fields[0].set_text("note");
         let dup_qs = vec![initial[0].clone(), initial[0].clone()];
-        picks.fit(&dup_qs);
+        assert_eq!(picks.fit(&dup_qs), Some(0));
         assert_eq!(picks.chosen[0], [false, false, false]);
         assert_eq!(picks.chosen[1], [false, false, false]);
         assert_eq!(picks.fields[0].text(), "");
+        assert_eq!(picks.missing, [true, true]);
+        assert_eq!(picks.needs_review, [true, true]);
     }
 
     /// Paints the stream tab's card in a `w x h` window at `now` and returns its painted `Hit`s.
@@ -1662,5 +1666,120 @@ mod tests {
         assert_eq!(card(&app, tab).focus_target, Some(Hit::Option(0)));
         assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Enter, Mods::default(), None));
         assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("sa_long_2"));
+    }
+
+    /// Recheck #2 (P1): when a source swap drops any selection of a question (e.g. multi-select
+    /// `Build` + `Test` where `Build` becomes duplicated), the entire answer for that question is
+    /// cleared (never keeping a partial multi-select), marked missing/needing review, and Submit
+    /// refuses while scrolling the question back into view with a notice.
+    #[test]
+    fn dropping_any_selection_on_source_swap_clears_that_question_marks_missing_refuses_submit_and_scrolls_it_into_view()
+     {
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f_partial","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Steps?","header":"Steps","options":[{"label":"Build","description":""},{"label":"Test","description":""},{"label":"Lint","description":""}],"multiSelect":true},{"question":"Mode?","header":"Mode","options":[{"label":"Fast","description":""},{"label":"Safe","description":""}],"multiSelect":false},{"question":"Target?","header":"Target","options":[{"label":"Debug","description":""},{"label":"Release","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_partial"}}"#;
+        feed(&mut app, tab, &fake, ask);
+
+        // Pick Build + Test (plus Other text) on Q0, Fast on Q1, Debug on Q2.
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 0)));
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 1)));
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.form.fields[0].set_text("extra");
+        assert!(press_on(&mut app, tab, Hit::FormOption(1, 0)));
+        assert!(press_on(&mut app, tab, Hit::FormOption(2, 0)));
+
+        // Paint in a short window and scroll down so Q0 is offscreen above the viewport.
+        let t0 = Instant::now();
+        let (w, h) = (752.0, 420.0);
+        paint_stream_card(&mut app, tab, w, h, t0);
+        let armed = t0 + super::super::ARM_DELAY;
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let over = (pane.chat.question.natural - pane.chat.question.rect.h).max(0.0).floor();
+            assert!(over > 40.0, "form must scroll in short window (over={over})");
+            pane.chat.question.scroll = over;
+        }
+        paint_stream_card(&mut app, tab, w, h, armed);
+        assert!(card(&app, tab).scroll > card(&app, tab).form.spans[0].0, "Q0 is scrolled offscreen");
+
+        // Matching transcript arrives with Q0 options ["Test", "Build", "Build"]: Build is now
+        // ambiguous while Test still has a unique exact match.
+        let transcript_qs = vec![
+            Question {
+                header: "Steps".into(),
+                question: "Steps?".into(),
+                options: vec![option("Test"), option("Build"), option("Build")],
+                multi_select: true,
+            },
+            Question {
+                header: "Mode".into(),
+                question: "Mode?".into(),
+                options: vec![option("Fast"), option("Safe")],
+                multi_select: false,
+            },
+            Question {
+                header: "Target".into(),
+                question: "Target?".into(),
+                options: vec![option("Debug"), option("Release")],
+                multi_select: false,
+            },
+        ];
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let kind = ItemKind::Tool {
+                id: "toolu_partial".into(),
+                name: QUESTION_TOOL.into(),
+                summary: QUESTION_TOOL.into(),
+                file_path: None,
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: Some(ToolCard::Questions(transcript_qs)),
+            };
+            pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+            pane.model.chat.pending = Some(AT);
+        }
+        let _ =
+            crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), armed, true, true, &app.cc_update, false);
+        // The entire answer for Q0 must be cleared (no partial "Test" or lone "extra"), marked
+        // missing/needing review, with Q1 and Q2 untouched.
+        let c = card(&app, tab);
+        assert_eq!(c.form.chosen[0], [false, false, false], "no partial multi-select kept");
+        assert_eq!(c.form.fields[0].text(), "", "Other text for the affected question is cleared too");
+        assert_eq!(c.form.chosen[1], [true, false], "unaffected Q1 answer kept");
+        assert_eq!(c.form.chosen[2], [true, false], "unaffected Q2 answer kept");
+        assert_eq!(c.form.missing, [true, false, false]);
+        assert_eq!(c.form.needs_review, [true, false, false]);
+        assert_eq!(c.error, Some(super::super::RECHECK_ANSWER));
+
+        // Even if Q0 is scrolled offscreen again when Submit answers is clicked, Submit refuses,
+        // keeps the notice, and scrolls Q0 back into view.
+        paint_stream_card(&mut app, tab, w, h, armed);
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let over = (pane.chat.question.natural - pane.chat.question.rect.h).max(0.0).floor();
+            pane.chat.question.scroll = over;
+        }
+        paint_stream_card(&mut app, tab, w, h, armed);
+        let scrolled_away = card(&app, tab).scroll;
+        assert!(scrolled_away > 0.0);
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Submit));
+        assert!(allowed(&fake).is_none(), "Submit must never send a partial multi-select answer");
+        let c = card(&app, tab);
+        assert_eq!(c.error, Some(super::super::RECHECK_ANSWER));
+        assert!(c.form.missing[0]);
+        assert!(c.scroll < scrolled_away, "Submit scrolled Q0 back into view ({} < {})", c.scroll, scrolled_away);
+
+        // Once the user explicitly re-answers Q0, Submit succeeds with their fresh choice.
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::FormOption(0, 0)));
+        assert!(!card(&app, tab).form.needs_review[0] && !card(&app, tab).form.missing[0]);
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("Submit succeeds after re-answering Q0");
+        assert_eq!(id, "f_partial");
+        assert_eq!(input["answers"], serde_json::json!({"Steps?": "Test", "Mode?": "Fast", "Target?": "Debug"}));
     }
 }

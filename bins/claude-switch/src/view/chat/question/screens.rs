@@ -791,6 +791,9 @@ pub(super) struct FormTabs {
     pub questions: Vec<(String, bool)>,
     /// The highlighted tab, when it can be read (Submit is after the questions).
     pub current: Option<usize>,
+    /// True when `current` came directly from terminal highlight styling (or the review panel),
+    /// false when it was inferred from answered tick marks on a colourless screen.
+    pub current_exact: bool,
     /// The terminal's review, not a reconstruction of answers on unseen pages.
     pub answers: Vec<(String, String)>,
 }
@@ -831,7 +834,7 @@ fn form_tabs(screen: &Screen, row: usize) -> Option<FormTabs> {
         })
         .collect();
     let current = if let [at] = selected.as_slice() { Some(*at) } else { None };
-    Some(FormTabs { questions, current, answers: Vec::new() })
+    Some(FormTabs { questions, current, current_exact: current.is_some(), answers: Vec::new() })
 }
 
 /// The 2.1.340 tab row's tabs, with the current one where exactly one tab is in reverse video
@@ -859,7 +862,7 @@ fn ask_form_tabs(screen: &Screen, row: usize, raw: &str, questions: Vec<(String,
         from = at + want.len();
     }
     let current = if let [at] = selected.as_slice() { Some(*at) } else { None };
-    FormTabs { questions, current, answers: Vec::new() }
+    FormTabs { questions, current, current_exact: current.is_some(), answers: Vec::new() }
 }
 
 /// The form header immediately under a rule, above this menu's entries. Search up to the
@@ -989,6 +992,7 @@ fn review_panel(screen: &Screen) -> Option<Panel> {
     let mut form = form_tabs(screen, bar)?;
     (form.questions.len() == review.answers.len()).then_some(())?;
     form.current = Some(form.questions.len());
+    form.current_exact = true;
     form.answers = review.answers.clone();
     let answers: Vec<String> = review.answers.iter().map(|(q, a)| format!("{q} → {a}")).collect();
     let menu = Menu { entries, lines: rows.into_iter().map(|(_, text)| text).collect(), footer };
