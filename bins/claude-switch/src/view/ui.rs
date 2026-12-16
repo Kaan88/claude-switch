@@ -121,6 +121,7 @@ pub struct Ui {
     markdown_visibility: Visibility,
     chat_reading: Reading,
     selection: Option<select::Selection>,
+    selection_paint: select::PaintCache,
     /// Find in the conversation (Chat), while its bar is open.
     find: Option<find::ConvFind>,
     /// Which parts of the messages Switch sent from the message box were long pastes

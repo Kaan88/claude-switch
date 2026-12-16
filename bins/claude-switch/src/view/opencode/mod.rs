@@ -201,6 +201,7 @@ pub struct OpenCodePane {
     scale: f32,
     mouse: (f32, f32),
     window_focused: bool,
+    usage_open: bool,
     conv_focused: bool,
     earlier_pending: bool,
     ime_surface: ImeSurface,
@@ -276,6 +277,7 @@ impl OpenCodePane {
             scale: 1.0,
             mouse: (-1.0, -1.0),
             window_focused: true,
+            usage_open: false,
             conv_focused: false,
             earlier_pending: false,
             ime_surface: ImeSurface::Composer,
@@ -887,7 +889,7 @@ impl OpenCodePane {
         p.fill(area, pal.page);
 
         let popup = self.popup_open();
-        self.ui.working_covered = popup || self.revert.is_open();
+        self.ui.working_covered = self.usage_open || popup || self.revert.is_open();
         let bg_mouse = if popup { (-1.0, -1.0) } else { self.mouse };
 
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
@@ -2585,6 +2587,7 @@ impl ChatPane for OpenCodePane {
 
     fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool {
         self.mouse = ctx.mouse;
+        self.usage_open = ctx.usage_open;
         self.set_blink(ctx.blink);
         self.set_reading(ctx.reading);
         self.set_terminal_colours(ctx.scheme);

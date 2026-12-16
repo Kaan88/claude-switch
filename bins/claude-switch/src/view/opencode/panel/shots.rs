@@ -378,6 +378,22 @@ fn chat_motion_panel_overlays_stop_working_frames() {
     }
 }
 
+#[test]
+fn chat_motion_usage_popup_pauses_working_without_taking_focus() {
+    let mut pane = sample_pane(false);
+    pane.status.run = RunState::Running;
+    let mut bmp = Bitmap::new(900, 640);
+    let mut gfx = Gfx::new();
+    let mut now = Instant::now();
+    for open in [false, true, false] {
+        pane.usage_open = open;
+        pane.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.), &DARK, Rect::new(0., 0., 900., 640.), now, true, true);
+        assert_eq!(pane.animating(), !open);
+        assert_eq!(pane.working_deadline.is_some(), !open);
+        now += std::time::Duration::from_millis(20);
+    }
+}
+
 fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
     let pal = if dark { &DARK } else { &LIGHT };
     let mut gfx = Gfx::new();

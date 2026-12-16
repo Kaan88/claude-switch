@@ -58,7 +58,7 @@ impl Ui {
         let start = self.rows.partition_point(|r| r.bottom() < self.offset);
         let mouse = self.mouse;
         let mut today = None;
-        let ends = self.selection.as_ref().and_then(|s| s.ends(&self.rows));
+        let ends = self.selection.as_ref().and_then(|s| self.selection_paint.resolve(s, self.rows_gen, &self.rows));
         for (index, row) in self.rows.iter().enumerate().skip(start) {
             let y = body.y + row.top - self.offset;
             if y >= body.bottom() {

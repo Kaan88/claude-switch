@@ -26,6 +26,32 @@ pub(super) struct Selection {
     pub focus: End,
 }
 
+type Ends = ((usize, usize), (usize, usize));
+
+/// Keep the stable anchor and focus for input. Only their row indices depend
+/// on layout, and a missing endpoint stays missing until the rows change.
+#[derive(Default)]
+pub(super) struct PaintCache {
+    key: Option<(u64, Selection)>,
+    ends: Option<Ends>,
+    #[cfg(test)]
+    pub(super) resolutions: usize,
+}
+
+impl PaintCache {
+    pub(super) fn resolve(&mut self, selection: &Selection, generation: u64, rows: &[Row]) -> Option<Ends> {
+        if !self.key.as_ref().is_some_and(|(g, s)| *g == generation && s == selection) {
+            self.key = Some((generation, selection.clone()));
+            self.ends = selection.ends(rows);
+            #[cfg(test)]
+            {
+                self.resolutions += 1;
+            }
+        }
+        self.ends
+    }
+}
+
 /// The menu's items, by id.
 pub(super) const COPY: u32 = 0;
 pub(super) const SELECT_ALL: u32 = 1;
@@ -68,14 +94,14 @@ impl Selection {
     }
 
     /// Both ends as (row index, byte), in reading order. `None` when a row has gone.
-    pub fn ends(&self, rows: &[Row]) -> Option<((usize, usize), (usize, usize))> {
+    pub fn ends(&self, rows: &[Row]) -> Option<Ends> {
         let at = |(id, byte): &End| Some((rows.iter().position(|r| r.id == *id)?, *byte));
         let (a, b) = (at(&self.anchor)?, at(&self.focus)?);
         Some(if a <= b { (a, b) } else { (b, a) })
     }
 
     /// The selected bytes of row `index`, given the ordered [`Self::ends`].
-    pub fn range_in(ends: ((usize, usize), (usize, usize)), index: usize, text: &str) -> Option<Range<usize>> {
+    pub fn range_in(ends: Ends, index: usize, text: &str) -> Option<Range<usize>> {
         let ((first, from), (last, to)) = ends;
         if index < first || index > last {
             return None;

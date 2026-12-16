@@ -111,7 +111,7 @@ impl View {
 }
 
 #[test]
-fn chat_motion_pulse_reuses_jump_layout_and_limits_paint_to_strip_height() {
+fn chat_motion_pulse_reuses_jump_layout_and_selection_endpoints() {
     let mut m = Model::in_memory();
     for i in 0..320 {
         prompt(&mut m, i, &format!("Question {i}"), false);
@@ -120,7 +120,24 @@ fn chat_motion_pulse_reuses_jump_layout_and_limits_paint_to_strip_height() {
     v.ui.set_working(Some(crate::view::working::Footer { label: "Working…".into(), stop: None }));
     let start = Instant::now();
     let mut bmp = Bitmap::new(700, 200);
-    for i in 0..4 {
+    for i in 0..9 {
+        // Click in the last prompt, leave the empty selection for several
+        // pulses, then extend it backwards across two prompts with Shift.
+        if i == 1 || i == 5 {
+            let extend = i == 5;
+            let row = &v.ui.rows[v.ui.rows.len() - if extend { 2 } else { 1 }];
+            let x = v.ui.body.x + row.geo.tx + 28.;
+            let y = v.ui.body.y + row.top + row.geo.ty + 7. - v.ui.offset;
+            let mods = Mods { shift: extend, ..Mods::default() };
+            v.ui.press(x, y, 1, mods, &mut m);
+            v.ui.release(x, y, mods, &mut m);
+            assert!(v.ui.selection.is_some());
+            assert_eq!(v.ui.has_selection(), extend);
+            if extend {
+                let copied = v.ui.selected_text().unwrap();
+                assert!(copied.contains("318\n\nQ"), "{copied:?}");
+            }
+        }
         let now = start + std::time::Duration::from_millis(i * 20);
         v.ui.motion.begin(now, true, &m, 0, None);
         v.ui.draw(
@@ -133,6 +150,8 @@ fn chat_motion_pulse_reuses_jump_layout_and_limits_paint_to_strip_height() {
             true,
         );
         assert!(v.ui.motion.moving() && v.ui.animating());
+        let changes = usize::from(i >= 1) + usize::from(i >= 5);
+        assert_eq!(v.ui.selection_paint.resolutions, changes, "pulse {i}");
         assert_eq!(v.ui.jump.builds, 1);
         assert_eq!(v.ui.jump.marks.len(), 320);
         assert!(v.ui.jump.ink.len() <= 200);
@@ -156,6 +175,7 @@ fn chat_motion_pulse_reuses_jump_layout_and_limits_paint_to_strip_height() {
     assert_eq!(v.ui.jump.builds, 2, "jump button changed strip height");
     prompt(&mut m, 321, "Another question", false);
     v.draw(&mut m, (-1., -1.));
+    assert_eq!(v.ui.selection_paint.resolutions, 3, "new layout resolves the selection again");
     assert_eq!(v.ui.jump.builds, 3, "a prompt arrived");
     assert_eq!(v.ui.jump.marks.len(), 321);
 }

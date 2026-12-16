@@ -3126,6 +3126,7 @@ fn queued_take_back(try_move: bool) {
             now,
             mouse: (0.0, 0.0),
             focused: true,
+            usage_open: false,
             motion: false,
             blink: None,
             diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
