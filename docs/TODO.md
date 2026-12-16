@@ -165,6 +165,38 @@ Paths are relative to `bins/claude-switch/src/`.
   The first sync checks that history has readable messages; later refreshes do not, so a
   malformed non-empty reply could clear the shown history.
   (found 2026-12-16 in the history-retry re-check)
+- **High, theoretical** — `crates/opencode/src/lib.rs:57–64` (repository root),
+  `opencode_chat/link/service.rs:443–451`, `opencode_chat/link/http.rs:848–865`,
+  `view/opencode/composer.rs:1617–1626`. A failed server start shows the start of its stderr in
+  the banner, cleaned of control characters but not of credentials. No sign that OpenCode prints
+  any there.
+  (found 2026-12-16 in the v0.1.25 broad review, Astra)
+- **Medium** — `opencode_chat/session.rs:690–695, 1095–1110`, `opencode_chat_tab.rs:599–602`,
+  `view/opencode/composer.rs:1660–1666`. A session deleted by another client while shown: the
+  live delete event sets Idle and a notice but not `session_missing`, so sending and Terminal stay
+  available on the deleted id until a 404 arrives.
+  (found 2026-12-16 in the v0.1.25 broad review, Astra)
+- **Medium** — `opencode_chat/hub.rs:612–622, 649–656, 712–729, 783`, `view/opencode/composer.rs:1617–1645`.
+  A server stopped for good after a connection leaves every chat reconnecting as `Lost`, with no
+  Start OpenCode button; new chats inherit it. Closing the chats or starting the server elsewhere
+  recovers.
+  (found 2026-12-16 in the v0.1.25 broad review, Astra)
+- **Medium** — `view/opencode/composer.rs:1646–1657`, `opencode_chat_tab.rs:823–836, 1197`. "Open
+  in terminal" on an unsupported server does nothing in a fresh chat that has no session id yet.
+  (found 2026-12-16 in the v0.1.25 broad review, Astra)
+- **Medium** — `view/attach.rs:156–192`, `opencode_chat_tab.rs:569–578, 673–695`. A file dropped
+  on an OpenCode tab just switched to Chat, while it is still picking or attaching, is pasted into
+  the hidden OpenCode terminal or split shell. Only in that short in-between state.
+  (found 2026-12-16 in the v0.1.25 broad review, Neon)
+- **Medium** — `panes.rs:327–329, 432–468, 559–564`, `actions.rs:1904–1907`,
+  `opencode_chat_tab.rs:569–578, 688–695`. A split OpenCode terminal tab switched to Chat still
+  offers Next pane and Close pane until attaching ends: Next pane focuses hidden panes, Close pane
+  can close a hidden idle shell. Needs a split OpenCode tab and a pane command in that window.
+  (found 2026-12-16 in the v0.1.25 broad review, Neon)
+- **Medium** — `view/opencode/mod.rs:2573–2596`, `view/opencode/composer.rs:1496–1527`,
+  `view/opencode/slash.rs:121–153`. A handover into OpenCode chat whose text starts with a known
+  `/command` is left unsent in the box with no notice. Handover texts start with prose.
+  (found 2026-12-16 in the v0.1.25 broad review, Neon)
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
