@@ -462,9 +462,7 @@ impl AppState {
                     pane.merge_saved(draft.as_deref(), &attach.unsent);
                 }
                 let id = tab.id;
-                if !self.tabs.restoring_in_background {
-                    self.show_tab(id);
-                }
+                self.show_tab(id);
                 return Ok(id);
             }
         }
@@ -483,7 +481,7 @@ impl AppState {
             Some(factory) => factory(attach, draft, wake),
             None => make_pane(attach, draft, wake, demo),
         };
-        if self.window_focused && !self.tabs.restoring_in_background {
+        if self.window_focused {
             pane.focus(Instant::now(), true);
         }
         if let Some(id) = moved {

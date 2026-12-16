@@ -371,14 +371,17 @@ impl AppState {
     /// Chat's layout.
     pub fn can_split(&self, id: u64) -> bool {
         self.tabs.get(id).is_some_and(|t| {
-            !t.is_opencode_chat() && t.panes.count() < MAX_PANES && !t.pane.as_ref().is_some_and(|p| p.chat.enabled)
+            t.opencode_lookup.is_none()
+                && !t.is_opencode_chat()
+                && t.panes.count() < MAX_PANES
+                && !t.pane.as_ref().is_some_and(|p| p.chat.enabled)
         })
     }
 
     /// Splits the focused pane of tab `id` and starts a shell in the new one.
     pub fn split_pane(&mut self, now: Instant, id: u64, axis: Axis) {
         if !self.can_split(id) {
-            if self.tabs.get(id).is_some_and(Tab::is_opencode_chat) {
+            if self.tabs.get(id).is_some_and(|t| t.is_opencode_chat() || t.opencode_lookup.is_some()) {
                 return;
             }
             let full = self.tabs.get(id).is_some_and(|t| t.panes.count() >= MAX_PANES);

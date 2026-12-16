@@ -42,9 +42,11 @@ as the fallback. There is no web view or OpenCode crate dependency.
   unsent message always returns to native chat. Automatic restore keeps the saved mode and defers
   saved terminal IDs for a click. For a terminal without an ID, Switch looks up the newest
   root session in the folder. It checks the resolved ID before launching the terminal, skips
-  duplicates with a notice and starts fresh only for an empty list. If the server cannot verify
-  the session, the row stays available for retry. Claude rows restore before any terminal lookup.
-  Late results return to their saved positions and respect tab switches during lookup.
+  duplicates with a notice and starts fresh only for an empty list. The terminal tab opens
+  immediately in its saved position and shows **Finding the session…**. Claude tabs and keyboard
+  shortcuts work while the lookup runs. Switch saves the original row in place until the terminal
+  starts. If verification fails, press Enter in the tab or choose **Retry session lookup** in
+  its tab menu.
   Each lookup has five seconds across all pages and checks. Duplicate detection uses native
   chat IDs and terminals launched in that batch. Earlier terminal launch hints cannot block a
   chat from reopening. Saved split shells reopen in their own tabs

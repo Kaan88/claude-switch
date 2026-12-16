@@ -99,7 +99,10 @@ pub struct Tab {
     /// Companion terminal tab opened via "Open in terminal" from an OpenCode chat tab for this
     /// session id; excluded from folder-based restore while its chat tab exists.
     pub opencode_companion: Option<String>,
-    /// Until a restored terminal's picker is confirmed, autosave the original terminal row.
+    /// A terminal's launch id is evidence for duplicate detection only within its restore batch.
+    pub(crate) opencode_batch: Option<u64>,
+    pub(crate) opencode_lookup: Option<crate::resume_tabs::TerminalLookup>,
+    /// Save the original row while verifying a terminal or waiting for a chat picker choice.
     pub(crate) pending_opencode: Option<Box<crate::resume_tabs::PendingTerminal>>,
     /// A Codex CLI tab (`codex_open`). Its folder is in [`Self::folder`]; not a Claude session.
     pub codex: bool,
@@ -316,9 +319,6 @@ pub struct Tabs {
     /// tab), so a background opening knows not to steal focus even if the user switched away and
     /// back.
     selection_gen: u64,
-    /// Set only during synchronous insertion of a late restore result, so
-    /// opening its tabs doesn't send a spurious blur to the user's current tab.
-    pub(crate) restoring_in_background: bool,
     pub drag: Option<crate::tabcontrols::Drag>,
 }
 
@@ -370,7 +370,7 @@ impl Tabs {
 
     /// Opens a tab and shows it. Its id.
     pub fn open(&mut self, new: NewTab, term: Term) -> u64 {
-        self.open_with_focus(new, term, !self.restoring_in_background)
+        self.open_with_focus(new, term, true)
     }
 
     /// Opens a tab without switching focus to it. Its id.
@@ -419,6 +419,8 @@ impl Tabs {
             opencode_chat: None,
             opencode_companion: None,
             pending_opencode: None,
+            opencode_lookup: None,
+            opencode_batch: None,
             codex: false,
             attention: Default::default(),
             folder: None,
