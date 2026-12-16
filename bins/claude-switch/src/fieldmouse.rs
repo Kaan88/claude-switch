@@ -43,6 +43,8 @@ pub enum FieldId {
     ImportB,
     /// The answer field of Chat's question or permission card.
     Question,
+    /// The "Other" free-text field of question `n` in an all-on-one-card form.
+    QuestionForm(usize),
     /// A text row of the Settings form, by its setting id.
     Settings(u32),
     /// The find bar's box over the terminal shown.
@@ -200,7 +202,7 @@ impl AppState {
             {
                 Some(FieldId::CompactName)
             }
-            (None, target) if Self::is_question_field(target) => Some(FieldId::Question),
+            (None, target) if Self::question_field_id(target).is_some() => Self::question_field_id(target),
             _ => None,
         }
     }
@@ -227,6 +229,7 @@ impl AppState {
                 Some(f(field, hit))
             }
             (FieldId::Question, None) => self.question_field_parts().map(|(field, hit)| f(field, hit)),
+            (FieldId::QuestionForm(qi), None) => self.question_form_field_parts(qi).map(|(field, hit)| f(field, hit)),
             _ => None,
         }
     }
@@ -243,6 +246,7 @@ impl AppState {
             (FieldId::CompactName, Some(Dialog::Compact(compact))) => compact.focus_name(),
             (FieldId::ImportA | FieldId::ImportB, Some(Dialog::Import(d))) => d.focus_field(id == FieldId::ImportB),
             (FieldId::Question, None) => self.focus_question_field(),
+            (FieldId::QuestionForm(qi), None) => self.focus_question_form_field(qi),
             _ => {} // The Settings form focuses its own rows.
         }
     }
@@ -267,6 +271,7 @@ impl AppState {
                 self.dialog = Some(dialog);
             }
             FieldId::Question => self.question_field_edited(),
+            FieldId::QuestionForm(qi) => self.question_form_field_edited(qi),
             FieldId::Name | FieldId::CompactName | FieldId::Settings(_) => {}
         }
     }
@@ -276,6 +281,9 @@ impl AppState {
         let Some(id) = self.field_under(x, y) else { return false };
         if matches!(id, FieldId::Settings(_)) {
             return false; // The form takes its own presses.
+        }
+        if matches!(id, FieldId::Question | FieldId::QuestionForm(_)) && self.question_field_cooling(now) {
+            return false;
         }
         self.focus_field(id);
         let mut mouse = std::mem::take(&mut self.field_mouse);
@@ -361,6 +369,9 @@ impl AppState {
     /// A right press on a field opens Cut, Copy, Paste, Select all. True when it did.
     pub(crate) fn field_menu(&mut self, x: f32, y: f32, now: Instant) -> bool {
         let Some(id) = self.field_under(x, y) else { return false };
+        if matches!(id, FieldId::Question | FieldId::QuestionForm(_)) && self.question_field_cooling(now) {
+            return true;
+        }
         self.mouse = (x, y);
         self.field_mouse.cancel();
         self.focus_field(id);
@@ -419,7 +430,7 @@ impl AppState {
             Some(_) => None,
             None if self.palette.is_some() || self.menu.is_some() => None,
             None if self.find_focused() => Some(FieldId::TermFind),
-            None if self.question_focused() => Some(FieldId::Question),
+            None if self.question_focused() => self.focused_question_field(),
             None if self.focus == Focus::Search && !self.terminal_shown() && !self.tabs.workers_shown() => {
                 Some(FieldId::Search)
             }

@@ -39,9 +39,10 @@ const MIN_FONT: f32 = 9.0;
 /// A tab's widest step, for measuring lines.
 const TAB: usize = 8;
 
-/// The preview's place as laid out: its width and how many of its rows show.
+/// The preview's place as laid out: its question index, width and how many of its rows show.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::view::chat) struct Size {
+    pub question: usize,
     pub w: f32,
     pub rows: usize,
     /// One row's height.
@@ -65,9 +66,9 @@ struct Laid {
     grids: Vec<Option<Grid>>,
 }
 
-/// The card's previews: which shows, how far it is scrolled, the selection in it.
+/// One question's preview pane: which option shows, how far it is scrolled, and its selection.
 #[derive(Default)]
-pub(in crate::view::chat) struct State {
+struct Pane {
     /// The option shown, from the pointer or the keyboard; the first with a preview without.
     at: Option<usize>,
     laid: Option<Laid>,
@@ -79,7 +80,17 @@ pub(in crate::view::chat) struct State {
     dragging: bool,
     /// Where the last frame drew the shown grid: inside its box, and its top (scrolled).
     view: Rect,
+    /// Visible slice of `view` clipped to the card's scroll body (empty when scrolled offscreen).
+    hit: Rect,
     top: f32,
+}
+
+/// All preview panes on the card, indexed by question (0 for a single question).
+#[derive(Default)]
+pub(in crate::view::chat) struct State {
+    panes: Vec<Pane>,
+    /// The question whose preview pane was most recently interacted with.
+    active: Option<usize>,
 }
 
 /// How many cells a line takes, a tab its widest step.
@@ -87,8 +98,7 @@ fn cells(line: &str) -> usize {
     line.chars().map(|c| if c == '\t' { TAB } else { usize::from(char_width(c)) }).sum()
 }
 
-impl State {
-    /// The option whose preview shows.
+impl Pane {
     fn shown(&self) -> Option<usize> {
         let laid = self.laid.as_ref()?;
         self.at.filter(|&at| at < laid.grids.len()).or_else(|| laid.grids.iter().position(Option::is_some))
@@ -99,7 +109,6 @@ impl State {
         self.laid.as_ref()?.grids.get(at)?.as_ref()
     }
 
-    /// Shows option `at`: from the top, with no selection.
     fn show(&mut self, at: usize) {
         if self.shown() != Some(at) {
             self.scroll = 0;
@@ -109,15 +118,15 @@ impl State {
         self.at = Some(at);
     }
 
-    /// The pointer is over option `at` of the card's list.
-    pub(super) fn hover(&mut self, at: usize) {
+    fn hover(&mut self, at: usize) -> bool {
         if self.laid.as_ref().is_some_and(|laid| at < laid.grids.len()) {
             self.show(at);
+            return true;
         }
+        false
     }
 
-    /// ↑ or ↓: the previous or next option's preview. False when the card has no previews.
-    pub(super) fn step(&mut self, down: bool) -> bool {
+    fn step(&mut self, down: bool) -> bool {
         let Some(count) = self.laid.as_ref().map(|laid| laid.grids.len()) else { return false };
         let at = self.shown().unwrap_or(0);
         let to = if down { (at + 1).min(count.saturating_sub(1)) } else { at.saturating_sub(1) };
@@ -125,22 +134,20 @@ impl State {
         true
     }
 
-    /// No previews: the card shows none.
-    pub(super) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.laid = None;
         self.view = Rect::default();
+        self.hit = Rect::default();
         self.dragging = false;
+        self.selection = None;
     }
 
-    /// A press anywhere but in the preview: its selection goes, so Ctrl+C copies what was
-    /// selected since (the conversation, the message box), not this.
-    pub(in crate::view::chat) fn unselect(&mut self) {
+    fn unselect(&mut self) {
         self.selection = None;
         self.dragging = false;
     }
 
-    /// The shown preview's plain text, or the selected part of it.
-    pub(in crate::view::chat) fn copy_text(&self, selected: bool) -> Option<String> {
+    fn copy_text(&self, selected: bool) -> Option<String> {
         let text = self.grid()?.text();
         if !selected {
             return Some(text.to_owned());
@@ -155,14 +162,12 @@ impl State {
         Some(grid.at((x - self.view.x).max(0.0), (y - self.top).max(0.0)))
     }
 
-    /// A press in the preview: a selection starts there.
-    pub(in crate::view::chat) fn press(&mut self, x: f32, y: f32) {
+    fn press(&mut self, x: f32, y: f32) {
         self.selection = self.place_at(x, y).map(|at| (at, at));
         self.dragging = self.selection.is_some();
     }
 
-    /// The pointer moved with the button down: true while a selection in the preview follows it.
-    pub(in crate::view::chat) fn drag_to(&mut self, x: f32, y: f32) -> bool {
+    fn drag_to(&mut self, x: f32, y: f32) -> bool {
         if !self.dragging {
             return false;
         }
@@ -181,8 +186,7 @@ impl State {
         true
     }
 
-    /// The button went up: true when a selection in the preview was being made.
-    pub(in crate::view::chat) fn release(&mut self, point: Option<(f32, f32)>) -> bool {
+    fn release(&mut self, point: Option<(f32, f32)>) -> bool {
         if let Some((x, y)) = point {
             self.drag_to(x, y);
         }
@@ -193,9 +197,8 @@ impl State {
         self.laid.as_ref().map_or(16.0, |laid| laid.metrics.cell_h()).max(1.0)
     }
 
-    /// The wheel over the preview: true when it scrolled (a preview longer than its box).
-    pub(in crate::view::chat) fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if !self.view.contains(x, y) {
+    fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if !self.hit.contains(x, y) {
             return false;
         }
         let rows = self.grid().map_or(0, |g| (g.height() / self.cell()).round() as usize);
@@ -205,8 +208,176 @@ impl State {
             return false;
         }
         let step = 3;
-        self.scroll = if dy < 0.0 { (self.scroll + step).min(over) } else { self.scroll.saturating_sub(step) };
+        let next = if dy < 0.0 { (self.scroll + step).min(over) } else { self.scroll.saturating_sub(step) };
+        if next == self.scroll {
+            return false;
+        }
+        self.scroll = next;
         true
+    }
+
+    fn lay_pane(
+        &mut self,
+        question: usize,
+        width: f32,
+        scale: f32,
+        options: &[QuestionOption],
+    ) -> Option<(Size, bool)> {
+        if options.iter().all(|o| o.preview.is_empty()) {
+            self.clear();
+            return None;
+        }
+        let side = width >= SIDE_MIN;
+        let pane_w = if side { (width * SIDE_SHARE).floor() } else { width };
+        let grid_w = (pane_w - 2.0 * INNER).max(1.0);
+        let same_texts =
+            self.laid.as_ref().is_some_and(|laid| laid.texts.iter().eq(options.iter().map(|o| &o.preview)));
+        let fresh = same_texts && self.laid.as_ref().is_some_and(|laid| laid.width == grid_w && laid.scale == scale);
+        if !same_texts {
+            // Another question: from its first preview, at the top.
+            self.at = None;
+            self.scroll = 0;
+            self.selection = None;
+            self.dragging = false;
+        }
+        if !fresh {
+            let texts: Vec<String> = options.iter().map(|o| o.preview.clone()).collect();
+            let widest = texts.iter().flat_map(|t| t.lines()).map(cells).max().unwrap_or(0);
+            let metrics = fit(&mut self.look, widest, grid_w, scale);
+            let grids = texts.iter().map(|t| (!t.is_empty()).then(|| Grid::new(t, metrics, grid_w))).collect();
+            let labels = options.iter().map(|o| o.label.clone()).collect();
+            self.laid = Some(Laid { texts, labels, width: grid_w, scale, metrics, grids });
+        }
+        let laid = self.laid.as_ref()?;
+        let cell = laid.metrics.cell_h().max(1.0);
+        // As tall as the tallest preview (up to the bound): the card does not jump as the pointer
+        // moves from one option to the next.
+        let rows = laid.grids.iter().flatten().map(|g| (g.height() / cell).round() as usize).max().unwrap_or(1);
+        Some((Size { question, w: pane_w, rows: rows.clamp(1, MAX_ROWS), cell }, side))
+    }
+}
+
+impl State {
+    fn active_pane_index(&self) -> Option<usize> {
+        self.active
+            .filter(|&qi| self.panes.get(qi).is_some_and(|p| p.laid.is_some()))
+            .or_else(|| self.panes.iter().position(|p| p.laid.is_some()))
+    }
+
+    pub(super) fn shown_option(&self) -> Option<(usize, usize)> {
+        let qi = self.active_pane_index()?;
+        Some((qi, self.panes.get(qi)?.shown()?))
+    }
+
+    /// The pointer or keyboard focus is over option `at` of question `qi`.
+    pub(super) fn hover_for(&mut self, qi: usize, at: usize) {
+        if let Some(pane) = self.panes.get_mut(qi)
+            && pane.hover(at)
+        {
+            self.active = Some(qi);
+        }
+    }
+
+    /// The pointer is over option `at` of a single-question card.
+    pub(super) fn hover(&mut self, at: usize) {
+        self.hover_for(0, at);
+    }
+
+    /// ↑ or ↓: the previous or next option's preview on the active preview pane.
+    pub(super) fn step(&mut self, down: bool) -> bool {
+        let Some(qi) = self.active_pane_index() else { return false };
+        if self.panes[qi].step(down) {
+            self.active = Some(qi);
+            return true;
+        }
+        false
+    }
+
+    /// No previews: the card shows none.
+    pub(super) fn clear(&mut self) {
+        for pane in &mut self.panes {
+            pane.clear();
+        }
+        self.active = None;
+    }
+
+    /// A press anywhere but in a preview: all preview selections go, so Ctrl+C copies what was
+    /// selected since (the conversation, the message box), not this.
+    pub(in crate::view::chat) fn unselect(&mut self) {
+        for pane in &mut self.panes {
+            pane.unselect();
+        }
+    }
+
+    /// The shown preview's plain text, or the selected part of it, for question `qi`.
+    pub(in crate::view::chat) fn copy_text_for(&self, qi: usize, selected: bool) -> Option<String> {
+        self.panes.get(qi)?.copy_text(selected)
+    }
+
+    /// The selected (or active) preview's plain text (for Ctrl+C and single-question tests).
+    pub(in crate::view::chat) fn copy_text(&self, selected: bool) -> Option<String> {
+        if selected {
+            return self.panes.iter().find_map(|p| p.copy_text(true));
+        }
+        let qi = self.active_pane_index()?;
+        self.panes.get(qi)?.copy_text(false)
+    }
+
+    /// A press in question `qi`'s preview: a selection starts there (clearing any other pane).
+    pub(in crate::view::chat) fn press_for(&mut self, qi: usize, x: f32, y: f32) {
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if i != qi {
+                pane.unselect();
+            }
+        }
+        if let Some(pane) = self.panes.get_mut(qi) {
+            pane.press(x, y);
+            self.active = Some(qi);
+        }
+    }
+
+    /// The pointer moved with the button down: true while a selection in any preview follows it.
+    pub(in crate::view::chat) fn drag_to(&mut self, x: f32, y: f32) -> bool {
+        self.panes.iter_mut().any(|pane| pane.drag_to(x, y))
+    }
+
+    /// The button went up: true when a selection in any preview was being made.
+    pub(in crate::view::chat) fn release(&mut self, point: Option<(f32, f32)>) -> bool {
+        let mut any = false;
+        for pane in &mut self.panes {
+            any |= pane.release(point);
+        }
+        any
+    }
+
+    /// Clears every pane's visible hit rectangle before a new frame paints, so panes scrolled
+    /// completely offscreen never retain stale rectangles from an earlier frame.
+    pub(super) fn clear_hits(&mut self) {
+        for pane in &mut self.panes {
+            pane.hit = Rect::default();
+        }
+    }
+
+    /// Clips every painted pane's wheel hit rectangle to the card's visible scroll viewport.
+    pub(super) fn clip_hits(&mut self, shown: Rect) {
+        for pane in &mut self.panes {
+            pane.hit = cards::clip_rect(pane.hit, shown).unwrap_or_default();
+        }
+    }
+
+    /// The wheel over any visible preview pane: true when it scrolled.
+    pub(in crate::view::chat) fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        self.panes.iter_mut().any(|pane| pane.wheel(x, y, dy))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pane_hit(&self, qi: usize) -> Rect {
+        self.panes.get(qi).map_or_else(Rect::default, |p| p.hit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pane_scroll(&self, qi: usize) -> usize {
+        self.panes.get(qi).map_or(0, |p| p.scroll)
     }
 }
 
@@ -222,57 +393,55 @@ fn fit(look: &mut Look, widest: usize, width: f32, scale: f32) -> Metrics {
     }
 }
 
-/// Lays out the previews of `options` (the question the card shows) for a card `width` wide at
-/// `scale`, where the parts hold a [`Part::Preview`]: beside the choices (the part before it
-/// then holds its size, and the preview part goes) or under them. Without a preview to show the
-/// preview part goes. Grids are made again only when the texts, the width or the scale changed.
-pub(super) fn lay(card: &mut Card, parts: &mut Vec<Part>, width: f32, scale: f32, options: &[QuestionOption]) {
-    let Some(at) = parts.iter().position(|p| matches!(p, Part::Preview(_))) else {
-        card.previews.clear();
-        return;
-    };
-    if options.iter().all(|o| o.preview.is_empty()) {
-        parts.remove(at);
+/// Lays out previews for every question in `questions` that carries a [`Part::Preview`] in
+/// `parts`: each preview stands beside its own question's [`Part::Choices`] when `width >= SIDE_MIN`
+/// or directly under it otherwise.
+pub(super) fn lay_all(card: &mut Card, parts: &mut Vec<Part>, width: f32, scale: f32, questions: &[Question]) {
+    if questions.is_empty() || !parts.iter().any(|p| matches!(p, Part::Preview(_))) {
         card.previews.clear();
         return;
     }
-    let side = width >= SIDE_MIN;
-    let pane_w = if side { (width * SIDE_SHARE).floor() } else { width };
-    let grid_w = (pane_w - 2.0 * INNER).max(1.0);
-    let state = &mut card.previews;
-    let same_texts = state.laid.as_ref().is_some_and(|laid| laid.texts.iter().eq(options.iter().map(|o| &o.preview)));
-    let fresh = same_texts && state.laid.as_ref().is_some_and(|laid| laid.width == grid_w && laid.scale == scale);
-    if !same_texts {
-        // Another question: from its first preview, at the top.
-        state.at = None;
-        state.scroll = 0;
-        state.selection = None;
-        state.dragging = false;
-    }
-    if !fresh {
-        let texts: Vec<String> = options.iter().map(|o| o.preview.clone()).collect();
-        let widest = texts.iter().flat_map(|t| t.lines()).map(cells).max().unwrap_or(0);
-        let metrics = fit(&mut state.look, widest, grid_w, scale);
-        let grids = texts.iter().map(|t| (!t.is_empty()).then(|| Grid::new(t, metrics, grid_w))).collect();
-        let labels = options.iter().map(|o| o.label.clone()).collect();
-        state.laid = Some(Laid { texts, labels, width: grid_w, scale, metrics, grids });
-    }
-    let Some(laid) = state.laid.as_ref() else { return };
-    let cell = laid.metrics.cell_h().max(1.0);
-    // As tall as the tallest preview (up to the bound): the card does not jump as the pointer
-    // moves from one option to the next.
-    let rows = laid.grids.iter().flatten().map(|g| (g.height() / cell).round() as usize).max().unwrap_or(1);
-    let size = Size { w: pane_w, rows: rows.clamp(1, MAX_ROWS), cell };
-    if side {
-        parts.remove(at);
-        if let Some(Part::Choices { side, .. }) =
-            parts[..at].iter_mut().rev().find(|p| matches!(p, Part::Choices { .. }))
-        {
-            *side = Some(size);
+    card.previews.panes.resize_with(questions.len(), Pane::default);
+    let mut used = vec![false; questions.len()];
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts.drain(..) {
+        match part {
+            Part::Preview(size) => {
+                let qi = size.question;
+                let Some(q) = questions.get(qi) else { continue };
+                let Some((laid_size, side)) = card.previews.panes[qi].lay_pane(qi, width, scale, &q.options) else {
+                    continue;
+                };
+                used[qi] = true;
+                if side {
+                    if let Some(Part::Choices { side: slot, .. }) =
+                        out.iter_mut().rev().find(|p| matches!(p, Part::Choices { .. }))
+                    {
+                        *slot = Some(laid_size);
+                    }
+                } else {
+                    out.push(Part::Preview(laid_size));
+                }
+            }
+            other => out.push(other),
         }
-    } else {
-        parts[at] = Part::Preview(size);
     }
+    *parts = out;
+    for (qi, &has) in used.iter().enumerate() {
+        if !has {
+            card.previews.panes[qi].clear();
+        }
+    }
+    if !used.iter().any(|&has| has) {
+        card.previews.active = None;
+    }
+}
+
+/// Lays out the previews of `options` for a single question (index 0).
+#[cfg(test)]
+pub(super) fn lay(card: &mut Card, parts: &mut Vec<Part>, width: f32, scale: f32, options: &[QuestionOption]) {
+    let q = Question { header: String::new(), question: String::new(), options: options.to_vec(), multi_select: false };
+    lay_all(card, parts, width, scale, &[q]);
 }
 
 impl Draw<'_> {
@@ -286,11 +455,12 @@ impl Draw<'_> {
         size: &Size,
     ) {
         let pal = self.pal;
-        let state = &mut chat.question.previews;
+        let qi = size.question;
+        let Some(state) = chat.question.previews.panes.get_mut(qi) else { return };
         let Some(shown) = state.shown() else { return };
         let label = state.laid.as_ref().and_then(|laid| laid.labels.get(shown).cloned()).unwrap_or_default();
         let cy = r.y + HEADER / 2.0 - 2.0;
-        let copy_w = self.plain(p, hits, r.right() + 8.0, cy, "Copy", Hit::CopyPreview, false);
+        let copy_w = self.plain(p, hits, r.right() + 8.0, cy, "Copy", Hit::CopyPreview(qi), false);
         let word = "Preview";
         let word_w = p.measure(Face::Ui, 11.5, word);
         p.text(Face::Ui, 11.5, r.x, cy, word, pal.muted, word_w + 2.0);
@@ -300,11 +470,12 @@ impl Draw<'_> {
         p.frame(frame, 6.0, self.scheme.background, pal.line);
         let inside =
             Rect::new(frame.x + INNER, frame.y + INNER, (frame.w - 2.0 * INNER).max(0.0), size.rows as f32 * size.cell);
-        let target = Target::Chat(Control::Question(Hit::Preview));
+        let target = Target::Chat(Control::Question(Hit::Preview(qi)));
         hits.push((frame, target));
-        let State { laid, look, scroll, selection, view, top, .. } = state;
+        let Pane { laid, look, scroll, selection, view, hit, top, .. } = state;
         let Some(grid) = laid.as_ref().and_then(|laid| laid.grids.get(shown)).and_then(Option::as_ref) else {
             *view = Rect::default();
+            *hit = Rect::default();
             p.text(
                 Face::Ui,
                 12.0,
@@ -320,6 +491,7 @@ impl Draw<'_> {
         let over = rows.saturating_sub(size.rows);
         *scroll = (*scroll).min(over);
         *view = inside;
+        *hit = inside;
         *top = inside.y - *scroll as f32 * size.cell;
         look.scheme = Some(self.scheme);
         look.loud = true;
@@ -352,16 +524,22 @@ mod tests {
         let options = [option("Boxed", "+-----+\n| Map |\n+-----+"), option("Tree", "cache/\n  12/")];
         let mut card = Card::default();
         let mut parts = vec![
-            Part::Choices { rows: Vec::new(), enabled: true, side: None },
-            Part::Preview(Size { w: 400.0, rows: 0, cell: 0.0 }),
+            Part::Choices {
+                rows: Vec::new(),
+                enabled: true,
+                side: None,
+                kind: cards::ChoiceKind::Radio,
+                missing: false,
+            },
+            Part::Preview(Size { question: 0, w: 400.0, rows: 0, cell: 0.0 }),
         ];
         lay(&mut card, &mut parts, 400.0, 1.0, &options);
         let state = &mut card.previews;
         // As the last frame drew it.
-        state.view = Rect::new(0.0, 0.0, 380.0, 200.0);
-        state.top = 0.0;
+        state.panes[0].view = Rect::new(0.0, 0.0, 380.0, 200.0);
+        state.panes[0].top = 0.0;
         let select = |state: &mut State| {
-            state.press(0.0, 1.0);
+            state.press_for(0, 0.0, 1.0);
             assert!(state.drag_to(300.0, 40.0));
             assert!(state.release(None));
         };
@@ -375,8 +553,8 @@ mod tests {
         assert!(state.step(true));
         assert_eq!(state.copy_text(true), None);
         // A pane not drawn yet never panics on a drag.
-        state.view = Rect::default();
-        state.dragging = true;
+        state.panes[0].view = Rect::default();
+        state.panes[0].dragging = true;
         state.drag_to(5.0, 5.0);
     }
 }

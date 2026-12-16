@@ -388,6 +388,7 @@ fn a_subagents_prompt_shows_whole_in_the_card_and_is_answered_with_checked_keys(
     let shown = f.card().prompt.clone().expect("the prompt as the screen has it");
     assert!(shown.whole && f.card().shown.is_none() && f.card().menu.is_none());
     assert_eq!(shown.rows[0], "Bash command · from the general-purpose agent");
+    assert_eq!(shown.subagent.as_deref(), Some("general-purpose"));
     assert_eq!(shown.rows[4], "mkdir sub_probe_five");
     assert_eq!(shown.question, "Do you want to proceed?");
     assert_eq!(shown.choices.len(), 4);
@@ -462,6 +463,7 @@ fn two_calls_of_one_message_are_answered_one_prompt_at_a_time() {
     f.show(PERM_TWO_FIRST);
     assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Approval)));
     assert_eq!(f.card().prompt.as_ref().unwrap().rows[0], "Bash command", "the prompt names no source");
+    assert_eq!(f.card().prompt.as_ref().unwrap().subagent, None);
     assert_eq!(f.card().prompt.as_ref().unwrap().rows[4], "mkdir par_a");
     f.read_card();
     // Yes is highlighted already: Enter at once.
@@ -889,4 +891,38 @@ fn the_warning_takes_its_last_row_when_the_symlink_words_wrap_alone() {
     // Without the symlink words, the warning ends where it says so.
     let outside = rows(&["Create file", "a.md", r"This will modify C:\x\a.md (outside working directory)", "1 hi"]);
     assert_eq!(screens::warning(&outside), Some(2..3));
+}
+
+/// Finding #7: a scrolling prompt wraps at the paint width (with scrollbar gutter subtracted) so
+/// long ASCII command rows never set the sticky `clipped` flag and choices unlock at the end.
+#[test]
+fn a_scrolling_prompt_wraps_for_the_scrollbar_width_and_enables_choices_at_the_end() {
+    // Long ASCII command rows that fill every column of a wrapped line in a short window where
+    // the well scrolls and reserves the 8 px scrollbar gutter.
+    let wide_cmd = "echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let screen = tall(24).replace("echo step 1\r", &format!("{wide_cmd}\r"));
+    for (w, h) in [(500.0, 430.0), (700.0, 430.0)] {
+        let mut f = Live::new();
+        f.turn();
+        let now = f.now;
+        f.tab().term.screen = Screen::new(100, 40, 0);
+        f.tab().term.screen.feed(screen.as_bytes());
+        f.chat().output(now, true, false);
+        f.pass(QUIET);
+        let mut reached_end = false;
+        for _ in 0..40 {
+            let hits = f.paint(w, h);
+            assert!(
+                !f.card().prompt_view.clipped,
+                "wrapped ASCII line must not clip against scrollbar width at {w}x{h}"
+            );
+            if !hits.contains(&Hit::More) {
+                assert!(hits.contains(&Hit::Option(0)), "choices unlock once scrolled to the end at {w}x{h}");
+                reached_end = true;
+                break;
+            }
+            f.click(Hit::More);
+        }
+        assert!(reached_end, "never reached the end of the prompt at {w}x{h}");
+    }
 }

@@ -74,6 +74,10 @@ pub(super) const WAITING: &str = "Sending your answer to the terminal…";
 const ASKING: &str = "Waiting for your answer";
 /// Said once a key went nowhere while a card stands in the composer's place.
 const TYPED_AWAY: &str = "Typing goes to the card's field once you click it. Your draft waits in the message box.";
+/// How long a newly appeared card ignores clicks and keys so accidental input never approves it.
+pub(super) const ARM_DELAY: Duration = Duration::from_millis(500);
+pub(super) const COOLING_NOTICE: &str = "Just appeared — wait a moment.";
+pub(super) const ENTER_GUARD_NOTICE: &str = "Use Tab or arrow keys to choose an action.";
 const APPROVING: &str = "Waiting for your approval";
 const ESC: &[u8] = b"\x1b";
 const NO_ESC: &str = "This menu does not offer Esc. Use the terminal.";
@@ -86,6 +90,7 @@ const REVIEW_DIFFERS: &str =
 const OTHER_TAKEN: &str =
     "The terminal's \"Type something\" row already holds other text, so nothing more was sent. Check the terminal.";
 const UNANSWERED: &str = "Answer this question first: pick a choice or type an answer.";
+const RECHECK_ANSWER: &str = "Options changed. Review and answer this question before submitting.";
 const BOTH: &str = "Pick one choice or type an answer for this question, not both.";
 /// How many rows above its entries a form question's tab row and text may use.
 const FORM_ROWS: usize = 20;
@@ -338,7 +343,11 @@ fn subagent_may_prompt(model: &Model) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Option(usize),
+    /// Option `1` of question `0` in an all-on-one-card multi-question or multi-select form.
+    FormOption(usize, usize),
     Field,
+    /// The "Other" free-text field of question `0` in an all-on-one-card form.
+    FormField(usize),
     /// Answer a question with the field's text ("Type something").
     Answer,
     ChatAbout,
@@ -355,11 +364,6 @@ pub enum Hit {
     Escape,
     /// Click the explicitly labelled button that applies the marks in Recently blocked.
     ApplyBlocked,
-    /// A form's previous and next question in the card (nothing is sent).
-    Back,
-    Next,
-    /// A form's tab: its question, or the Submit step after the last (nothing is sent).
-    Page(usize),
     /// Send the form's answers.
     Submit,
     /// Confirm or cancel the displayed terminal review, not the transcript form's local review.
@@ -367,6 +371,8 @@ pub enum Hit {
     ScreenCancel,
     /// Scroll a long permission prompt on (nothing is sent).
     More,
+    /// Expand or collapse a long command / file list well (nothing is sent).
+    ToggleWell,
     /// In Claude Code's list of blocked calls: Enter on the highlighted call (approve, or unmark).
     Approve,
     /// In that list: `r` on the highlighted call (retry, or make a retry an approval).
@@ -377,10 +383,10 @@ pub enum Hit {
     AskRetry,
     /// Show or fold the list of denied permissions (nothing is sent).
     Denials(bool),
-    /// The preview of an option: a press starts a selection in it (nothing is sent).
-    Preview,
-    /// Copy the shown preview's text (nothing is sent).
-    CopyPreview,
+    /// The preview of question `0`: a press starts a selection in it (nothing is sent).
+    Preview(usize),
+    /// Copy the shown preview's text for question `0` (nothing is sent).
+    CopyPreview(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +504,74 @@ impl MenuShown {
     pub(super) fn panel(&self) -> bool {
         self.choices.is_empty()
     }
+
+    /// Card-identity key for cooldown and focus: preserves the menu/form page's identity —
+    /// including which tab/page of a multi-tab terminal form is active — while ignoring mutable
+    /// checkbox tick marks and per-tab answered checkmarks so toggling options on the same page
+    /// never restarts the card cooldown, yet switching pages always clears focus and restarts it.
+    fn card_key(&self) -> MenuKey {
+        let mut has_checkboxes = false;
+        let mut any_checked = false;
+        let choices = self
+            .choices
+            .iter()
+            .map(|c| match screens::checkbox(c) {
+                Some((checked, rest)) => {
+                    has_checkboxes = true;
+                    any_checked |= checked;
+                    (true, rest.to_owned())
+                }
+                None => (false, c.clone()),
+            })
+            .collect();
+        let form_tabs = self.form.as_ref().map(|f| {
+            // Prefer the terminal's exact highlighted tab (or review page). On a colourless screen
+            // without tab styling: single-select forms advance the first unticked tab on page
+            // change (`f.current`), while multi-select forms tick the current tab before moving on
+            // so subtracting 1 when any box on this page is ticked keeps the page index stable
+            // across checkbox toggles and bumps it as soon as the next unticked page appears.
+            let active_page = if f.current_exact || !has_checkboxes {
+                f.current
+            } else {
+                let answered = f.questions.iter().take_while(|(_, a)| *a).count();
+                Some(if any_checked { answered.saturating_sub(1) } else { answered })
+            };
+            FormTabsKey {
+                questions: f.questions.iter().map(|(label, _)| label.clone()).collect(),
+                active_page,
+                answers: f.answers.clone(),
+            }
+        });
+        MenuKey {
+            title: self.title.clone(),
+            choices,
+            rows: self.rows.clone(),
+            esc: self.esc,
+            notes: self.notes.clone(),
+            question: self.question,
+            header: if self.form.is_some() { String::new() } else { self.header.clone() },
+            form_tabs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormTabsKey {
+    questions: Vec<String>,
+    active_page: Option<usize>,
+    answers: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuKey {
+    title: String,
+    choices: Vec<(bool, String)>,
+    rows: Vec<String>,
+    esc: bool,
+    notes: Vec<String>,
+    question: bool,
+    header: String,
+    form_tabs: Option<FormTabsKey>,
 }
 
 /// The menu, panel or question the screen shows, as the menu card reads it: a question's preview
@@ -548,10 +622,51 @@ pub(super) struct Shown {
     matched: bool,
 }
 
+/// Identifies the subject currently shown on a docked card so [`Card::card_gen`] bumps whenever a
+/// new card appears (triggering the 500 ms input cooldown and clearing keyboard focus), while
+/// staying stable across in-card interactions such as picking options, typing or expanding the well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum CardKey {
+    #[default]
+    None,
+    Stream {
+        request: String,
+        prompt: Option<prompt::Prompt>,
+        shown: Option<Shown>,
+    },
+    Rewind(bool),
+    Prompt(prompt::Prompt),
+    Blocked {
+        entries: Vec<String>,
+        detail: Vec<String>,
+    },
+    Item {
+        generation: u64,
+        item: ItemId,
+        shown: Option<Shown>,
+    },
+    Menu(Box<MenuKey>),
+}
+
 #[derive(Default)]
 pub(super) struct Card {
     revision: u64,
     pub(super) painted_revision: Option<(u64, usize)>,
+    /// Incremented whenever a new card subject replaces the previous one.
+    pub(super) card_gen: u64,
+    /// The `card_gen` last painted on screen (`None` before any frame has painted a docked card).
+    pub(super) painted_gen: Option<u64>,
+    /// Cooldown deadline (`now + ARM_DELAY`) while a newly appeared card ignores clicks and keys.
+    pub(super) armed_at: Option<Instant>,
+    /// Quiet status notice when a click or key arrived during the cooldown.
+    pub(super) cooling_notice: bool,
+    /// Quiet status notice when Enter was pressed before focusing a control with Tab or arrows.
+    pub(super) focus_notice: bool,
+    /// Currently focused control on the card (always `None` on a newly appeared card).
+    pub(super) focus_target: Option<Hit>,
+    /// Ordered focusable controls recorded during the last paint, with optional body-scroll span.
+    pub(super) focus_stops: Vec<(Hit, Option<(f32, f32)>)>,
+    card_key: CardKey,
     pub(super) field: TextField,
     /// The field's text rectangle as last drawn, for the pointer.
     hit: Option<FieldHit>,
@@ -594,6 +709,14 @@ pub(super) struct Card {
     /// box uses it; `natural` stays the content's own height (for the wheel).
     tallest: Option<(KeptKey, f32)>,
     scroll: f32,
+    /// Scroll offset and expanded toggle for a permission card's command/file well.
+    pub(super) well_scroll: f32,
+    pub(super) well_expanded: bool,
+    /// Last painted well geometry and overflow, for wheel routing.
+    pub(super) well_rect: Option<Rect>,
+    pub(super) well_over: f32,
+    /// Measured monospace character width for wrapping well lines (0 before first paint).
+    pub(super) well_mono: f32,
     /// The scale the card was last painted at (0 before the first paint), and that it changed:
     /// the question is measured at it.
     painted_scale: f32,
@@ -646,15 +769,17 @@ pub(super) struct Card {
     /// The notice a click got because other keys were on their way: it goes when they have.
     busy: Option<&'static str>,
     /// What the user picked in a form's card.
-    form: Picks,
+    pub(super) form: Picks,
     /// The form's question the terminal shows (the number of questions for its review), read as
     /// before every key; `None` when the screen shows none of them.
     pub(super) form_shown: Option<usize>,
     /// The terminal shows the question without "Chat about this" (Claude Code 2.1.340 on): the
     /// card does not offer it either. False while the screen shows no question.
     pub(super) no_chat_about: bool,
-    /// The previews of the question's options, as the card shows them.
+    /// The previews of the question's options, as the card shows them (one pane per question with previews).
     pub(in crate::view::chat) previews: preview::State,
+    /// Last painted body viewport height, for scrolling an unanswered form question into view.
+    pub(super) body_h: f32,
     /// The card stands in the composer's place: it waits for an answer, and nothing is sent
     /// past it. (The denied permissions and the background agents sit over the composer.)
     docked: bool,
@@ -664,27 +789,175 @@ pub(super) struct Card {
     pub(super) colours: Option<crate::view::look::Diff>,
 }
 
-/// A form's answers as picked in the card, per question. Nothing reaches the terminal before
-/// Submit. The field holds the text of the question on `page`; `texts` keeps the others'.
-#[derive(Clone, Debug, Default)]
+/// A form's answers as picked in the card, per question. All questions appear on one card and
+/// each owns its own "Other" free-text field; nothing reaches the terminal before Submit.
+#[derive(Default)]
 pub(super) struct Picks {
-    page: usize,
-    chosen: Vec<Vec<bool>>,
-    texts: Vec<String>,
+    /// Exact `(question, option_labels)` for each slot so source swaps for the same request
+    /// preserve answers only on exact unique matches.
+    sig: Vec<(String, Vec<String>)>,
+    pub(super) chosen: Vec<Vec<bool>>,
+    pub(super) fields: Vec<TextField>,
+    pub(super) hits: Vec<Option<FieldHit>>,
+    pub(super) missing: Vec<bool>,
+    /// Questions whose previous selection(s) were dropped during a source-swap remap and must be
+    /// explicitly re-answered before Submit will send the form.
+    pub(super) needs_review: Vec<bool>,
+    /// Which question's "Other" field currently has keyboard focus when `Card::focus` is true.
+    pub(super) active_field: Option<usize>,
+    /// Top and bottom y offset (relative to body start) of each question block, as last painted.
+    pub(super) spans: Vec<(f32, f32)>,
 }
 
 impl Picks {
-    /// Starts over unless the picks are for these questions.
-    fn fit(&mut self, questions: &[Question], field: &TextField) {
-        let same = self.chosen.len() == questions.len()
-            && self.chosen.iter().zip(questions).all(|(chosen, q)| chosen.len() == q.options.len());
-        if !same {
-            let mut texts = vec![String::new(); questions.len()];
-            if let Some(first) = texts.first_mut() {
-                *first = field.text().to_owned();
-            }
-            *self = Picks { page: 0, chosen: questions.iter().map(|q| vec![false; q.options.len()]).collect(), texts };
+    /// Fits the form's storage to `questions`, keeping existing picks and "Other" text only when
+    /// question text and option labels have a unique exact match (no space-squashing and no
+    /// guessing on ambiguous duplicates). If ANY selection of a question cannot be remapped
+    /// uniquely and exactly, that question's entire answer is cleared and marked missing /
+    /// needing review so Submit never silently sends a partial multi-select answer. Returns the
+    /// first question index whose answer was dropped, if any.
+    pub(super) fn fit(&mut self, questions: &[Question]) -> Option<usize> {
+        let new_sig: Vec<(String, Vec<String>)> = questions
+            .iter()
+            .map(|q| (q.question.clone(), q.options.iter().map(|o| o.label.clone()).collect()))
+            .collect();
+        if self.sig == new_sig
+            && self.chosen.len() == questions.len()
+            && self.fields.len() == questions.len()
+            && self.needs_review.len() == questions.len()
+            && self.chosen.iter().zip(questions).all(|(chosen, q)| chosen.len() == q.options.len())
+        {
+            return None;
         }
+        let mut old = std::mem::take(self);
+        let mut chosen: Vec<Vec<bool>> = questions.iter().map(|q| vec![false; q.options.len()]).collect();
+        let mut fields: Vec<TextField> = (0..questions.len())
+            .map(|_| {
+                let mut f = TextField::new();
+                f.set_undo(true);
+                f
+            })
+            .collect();
+        let mut missing = vec![false; questions.len()];
+        let mut needs_review = vec![false; questions.len()];
+        let mut spans = vec![(0.0, 0.0); questions.len()];
+        let mut active_field = None;
+        let mut old_matched = vec![false; old.sig.len()];
+        let mut new_matched = vec![false; questions.len()];
+        let mut first_dropped: Option<usize> = None;
+
+        for (new_qi, (new_q, new_opts)) in new_sig.iter().enumerate() {
+            let new_q_unique = new_sig.iter().filter(|(q, _)| q == new_q).count() == 1;
+            let mut old_matches = old.sig.iter().enumerate().filter(|(_, (oq, _))| oq == new_q);
+            let old_qi = match (new_q_unique, old_matches.next(), old_matches.next()) {
+                (true, Some((i, _)), None) => i,
+                _ => continue,
+            };
+            old_matched[old_qi] = true;
+            new_matched[new_qi] = true;
+            if let Some(&old_span) = old.spans.get(old_qi) {
+                spans[new_qi] = old_span;
+            }
+            let mut mapped_row = vec![false; new_opts.len()];
+            let mut dropped_selection = false;
+            if let (Some(old_chosen), Some((_, old_opts))) = (old.chosen.get(old_qi), old.sig.get(old_qi)) {
+                let picked_count = old_chosen.iter().filter(|&&on| on).count();
+                if !questions[new_qi].multi_select && picked_count > 1 {
+                    dropped_selection = true;
+                } else {
+                    for (old_oi, &on) in old_chosen.iter().enumerate() {
+                        if !on {
+                            continue;
+                        }
+                        let Some(old_label) = old_opts.get(old_oi) else {
+                            dropped_selection = true;
+                            continue;
+                        };
+                        if old_opts.iter().filter(|l| *l == old_label).count() != 1 {
+                            dropped_selection = true;
+                            continue;
+                        }
+                        let mut new_matches = new_opts.iter().enumerate().filter(|(_, nl)| *nl == old_label);
+                        if let (Some((new_oi, _)), None) = (new_matches.next(), new_matches.next()) {
+                            mapped_row[new_oi] = true;
+                        } else {
+                            dropped_selection = true;
+                        }
+                    }
+                }
+            }
+            if dropped_selection {
+                // Drop the entire answer for this question (never keep a partial multi-select or
+                // lone Other text) and require the user to review and re-answer before Submit.
+                missing[new_qi] = true;
+                needs_review[new_qi] = true;
+                first_dropped.get_or_insert(new_qi);
+                continue;
+            }
+            chosen[new_qi] = mapped_row;
+            if let Some(old_field) = old.fields.get_mut(old_qi) {
+                fields[new_qi] = std::mem::take(old_field);
+                fields[new_qi].set_undo(true);
+            }
+            if let Some(&old_missing) = old.missing.get(old_qi) {
+                missing[new_qi] = old_missing;
+            }
+            if let Some(&old_review) = old.needs_review.get(old_qi) {
+                needs_review[new_qi] = old_review;
+            }
+            if old.active_field == Some(old_qi) {
+                active_field = Some(new_qi);
+            }
+        }
+        // If any previously answered question disappeared or became ambiguous by question text,
+        // mark every unmatched question in the new list as needing review so Submit refuses.
+        let lost_unmatched_answer = old.sig.iter().enumerate().any(|(old_qi, _)| {
+            !old_matched[old_qi]
+                && (old.chosen.get(old_qi).is_some_and(|r| r.iter().any(|&on| on))
+                    || old.fields.get(old_qi).is_some_and(|f| !collapse(f.text()).is_empty()))
+        });
+        if lost_unmatched_answer {
+            for new_qi in 0..questions.len() {
+                if !new_matched[new_qi] {
+                    if let Some(&old_span) = old.spans.get(new_qi) {
+                        spans[new_qi] = old_span;
+                    }
+                    missing[new_qi] = true;
+                    needs_review[new_qi] = true;
+                    first_dropped.get_or_insert(new_qi);
+                }
+            }
+        }
+        *self = Picks {
+            sig: new_sig,
+            chosen,
+            fields,
+            hits: vec![None; questions.len()],
+            missing,
+            needs_review,
+            active_field,
+            spans,
+        };
+        first_dropped
+    }
+
+    /// First non-empty text across the form's fields (preferring the active field).
+    pub(super) fn any_text(&self) -> String {
+        if let Some(i) = self.active_field
+            && let Some(f) = self.fields.get(i)
+        {
+            let t = collapse(f.text());
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        for f in &self.fields {
+            let t = collapse(f.text());
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        String::new()
     }
 }
 
@@ -744,6 +1017,31 @@ impl Card {
         self.scroll
     }
 
+    /// The wheel over a scrollable command/file well: true when the well scrolled.
+    pub(in crate::view::chat) fn wheel_well(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        let Some(well) = self.well_rect else { return false };
+        if !well.contains(x, y) || self.well_over <= 0.5 {
+            return false;
+        }
+        let delta = if dy.abs() <= 2.0 { if dy < 0.0 { cards::WHEEL_STEP } else { -cards::WHEEL_STEP } } else { -dy };
+        let next = (self.well_scroll + delta).clamp(0.0, self.well_over);
+        if (next - self.well_scroll).abs() > 0.25 {
+            self.well_scroll = next;
+            return true;
+        }
+        false
+    }
+
+    /// Toggles the well between bounded collapsed height and expanded height.
+    pub(super) fn toggle_well(&mut self) {
+        self.well_expanded = !self.well_expanded;
+        if !self.well_expanded {
+            self.well_scroll = 0.0;
+        }
+        self.laid = None;
+        self.relayout = true;
+    }
+
     /// The wheel over a card taller than its room: true when the card took it.
     pub(in crate::view::chat) fn wheel_card(&mut self, x: f32, y: f32, dy: f32) -> bool {
         if !self.rect.contains(x, y) || self.natural <= self.rect.h {
@@ -765,6 +1063,248 @@ impl Card {
         self.typed_away.then_some(TYPED_AWAY)
     }
 
+    /// Quiet card-level guard notices (cooldown or Enter focus guard), ahead of `TYPED_AWAY`.
+    pub(super) fn guard_notice(&self) -> Option<&'static str> {
+        if self.cooling_notice {
+            Some(COOLING_NOTICE)
+        } else if self.focus_notice {
+            Some(ENTER_GUARD_NOTICE)
+        } else {
+            None
+        }
+    }
+
+    /// Bumps [`Self::card_gen`] and resets cooldown/focus whenever the shown card subject changes.
+    fn sync_card_key(&mut self, key: CardKey) {
+        if self.card_key != key {
+            self.card_key = key;
+            self.card_gen = self.card_gen.wrapping_add(1);
+            self.armed_at = None;
+            self.cooling_notice = false;
+            self.focus_notice = false;
+            self.focus_target = None;
+            self.focus = false;
+            self.form.active_field = None;
+            self.focus_stops.clear();
+        }
+    }
+
+    /// True while a newly painted docked card is still in its first [`ARM_DELAY`] half-second (or a
+    /// new docked card replaced a previously painted one and has not been painted yet). Never true
+    /// when no docked card is active (such as a denial strip or background strip over the composer).
+    pub(super) fn is_cooling(&self, now: Instant) -> bool {
+        if self.card_key == CardKey::None {
+            return false;
+        }
+        self.armed_at.is_some_and(|at| now < at) || self.painted_gen.is_some_and(|g| g != self.card_gen)
+    }
+
+    /// True when a pointer press or click on `hit` must be ignored because the card is cooling.
+    /// Used on both mouse-down and activation so a press started during cooldown never acts on release.
+    pub(super) fn press_blocked_by_cooldown(&self, hit: Hit, now: Instant) -> bool {
+        !matches!(hit, Hit::Preview(_) | Hit::CopyPreview(_) | Hit::Denials(_) | Hit::More)
+            && self.blocked.is_none()
+            && self.is_cooling(now)
+    }
+
+    /// Clears the cooldown once `now` reaches `armed_at`. Returns true when state changed.
+    pub(super) fn expire_cooldown(&mut self, now: Instant) -> bool {
+        if self.armed_at.is_some_and(|at| now >= at) {
+            self.armed_at = None;
+            self.cooling_notice = false;
+            return true;
+        }
+        false
+    }
+
+    /// Records a focusable control in visual paint order (deduplicated by [`Hit`]).
+    pub(super) fn push_focus_stop(&mut self, hit: Hit, span: Option<(f32, f32)>) {
+        if !self.focus_stops.iter().any(|(h, _)| *h == hit) {
+            self.focus_stops.push((hit, span));
+        }
+    }
+
+    /// Ordered focus stops: from the last paint when available, else derived from card state so
+    /// keyboard navigation works identically in headless unit tests.
+    fn focus_stops_for(&self, model: &Model) -> Vec<(Hit, Option<(f32, f32)>)> {
+        if !self.focus_stops.is_empty() {
+            return self.focus_stops.clone();
+        }
+        let mut stops = Vec::new();
+        if let Some(rewind) = &self.rewind
+            && rewind_shown(self, model)
+        {
+            if let Some(actions) = &rewind.actions {
+                for i in 0..actions.choices.len() {
+                    stops.push((Hit::Option(i), None));
+                }
+            }
+            if rewind.choosing() {
+                stops.push((Hit::Escape, None));
+            }
+            return stops;
+        }
+        if let Some(prompt) = &self.prompt {
+            for i in 0..prompt.choices.len() {
+                stops.push((Hit::Option(i), None));
+            }
+            stops.push((Hit::Escape, None));
+            return stops;
+        }
+        if let Some(blocked) = &self.blocked {
+            for i in 0..blocked.entries.len() {
+                stops.push((Hit::Option(i), None));
+            }
+            stops.push((Hit::Approve, None));
+            stops.push((Hit::Retry, None));
+            if blocked.marked() {
+                stops.push((Hit::ApplyBlocked, None));
+            } else {
+                stops.push((Hit::Escape, None));
+            }
+            return stops;
+        }
+        match card_call(self, model).map(|p| p.kind) {
+            Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
+                if form(questions) {
+                    for (qi, q) in questions.iter().enumerate() {
+                        for oi in 0..q.options.len() {
+                            stops.push((Hit::FormOption(qi, oi), None));
+                        }
+                        if !q.options.iter().any(|o| !o.preview.is_empty()) {
+                            stops.push((Hit::FormField(qi), None));
+                        }
+                    }
+                    stops.push((Hit::Submit, None));
+                } else {
+                    let q = &questions[0];
+                    for oi in 0..q.options.len() {
+                        stops.push((Hit::Option(oi), None));
+                    }
+                    if !q.options.iter().any(|o| !o.preview.is_empty()) {
+                        stops.push((Hit::Field, None));
+                        stops.push((Hit::Answer, None));
+                    }
+                }
+                if self.answerable.is_some() && self.step.is_none() {
+                    stops.push((Hit::Escape, None));
+                }
+            }
+            Some(Kind::Tool(_)) if self.shown.is_some() => {
+                if let Some(shown) = &self.shown {
+                    for i in 0..shown.choices.len() {
+                        stops.push((Hit::Option(i), None));
+                    }
+                    if shown.deny.is_some() {
+                        stops.push((Hit::Field, None));
+                        stops.push((Hit::Deny, None));
+                    }
+                    if self.answerable.is_some() && self.step.is_none() {
+                        stops.push((Hit::Escape, None));
+                    }
+                }
+            }
+            _ => {
+                if let Some(menu) = &self.menu {
+                    if menu.form.as_ref().is_some_and(|f| !f.answers.is_empty()) {
+                        stops.push((Hit::ScreenCancel, None));
+                        stops.push((Hit::ScreenSubmit, None));
+                    } else {
+                        for i in 0..menu.choices.len() {
+                            stops.push((Hit::Option(i), None));
+                        }
+                        if menu.other.is_some() {
+                            stops.push((Hit::Field, None));
+                            stops.push((Hit::Answer, None));
+                        }
+                    }
+                    if menu.esc {
+                        stops.push((Hit::Escape, None));
+                    }
+                }
+            }
+        }
+        stops
+    }
+
+    /// Moves keyboard focus across the card's interactive controls (`Tab` / arrows).
+    fn step_focus(&mut self, model: &Model, forward: bool, wrap: bool) -> bool {
+        let stops = self.focus_stops_for(model);
+        if stops.is_empty() {
+            return false;
+        }
+        let next = match self.focus_target.and_then(|cur| stops.iter().position(|(h, _)| *h == cur)) {
+            None => {
+                if forward {
+                    0
+                } else {
+                    stops.len() - 1
+                }
+            }
+            Some(i) if forward => {
+                if i + 1 < stops.len() {
+                    i + 1
+                } else if wrap {
+                    0
+                } else {
+                    i
+                }
+            }
+            Some(i) => {
+                if i > 0 {
+                    i - 1
+                } else if wrap {
+                    stops.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let (hit, span) = stops[next];
+        self.apply_focus_target(hit, span);
+        true
+    }
+
+    /// Applies `hit` as the card's keyboard-focused control, syncing text-field focus, previews
+    /// and scroll position.
+    fn apply_focus_target(&mut self, hit: Hit, span: Option<(f32, f32)>) {
+        self.focus_target = Some(hit);
+        self.focus_notice = false;
+        self.typed_away = false;
+        match hit {
+            Hit::Field => {
+                self.focus = true;
+                self.form.active_field = None;
+            }
+            Hit::FormField(qi) => {
+                self.focus = true;
+                self.form.active_field = Some(qi);
+            }
+            _ => {
+                self.focus = false;
+                self.form.active_field = None;
+            }
+        }
+        match hit {
+            Hit::Option(at) => self.previews.hover(at),
+            Hit::FormOption(qi, at) => self.previews.hover_for(qi, at),
+            _ => {}
+        }
+        if let Some((top, bottom)) = span
+            && bottom > top
+            && self.body_h > 0.0
+        {
+            let over = (self.natural - self.rect.h).max(0.0).floor();
+            if over > 0.5 {
+                if top < self.scroll {
+                    self.scroll = top.clamp(0.0, over);
+                } else if bottom > self.scroll + self.body_h {
+                    self.scroll = (bottom - self.body_h).clamp(0.0, over);
+                }
+            }
+        }
+    }
+
     /// Something wants a card in the composer's place: a CLI menu, a permission prompt read from
     /// the screen or for the pending call, or Claude's pending question. A new session's
     /// greeting then gives way, so the card is laid out at the window's foot.
@@ -782,10 +1322,23 @@ impl Card {
         self.asks(model) || rewind_shown(self, model)
     }
 
+    /// Whether any text field on the card currently holds text.
+    pub(super) fn has_text(&self) -> bool {
+        !self.field.text().is_empty() || self.form.fields.iter().any(|f| !f.text().is_empty())
+    }
+
     /// The answer field and where it was last drawn, for the pointer.
     pub(super) fn field_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {
         self.field.set_undo(true);
         (&mut self.field, self.hit)
+    }
+
+    /// Question `qi`'s "Other" field and where it was last drawn, for the pointer.
+    pub(super) fn form_field_parts(&mut self, qi: usize) -> Option<(&mut TextField, Option<FieldHit>)> {
+        let field = self.form.fields.get_mut(qi)?;
+        field.set_undo(true);
+        let hit = self.form.hits.get(qi).copied().flatten();
+        Some((field, hit))
     }
 
     /// The answer field's text changed through its menu: what an edit by a key does next.
@@ -793,16 +1346,60 @@ impl Card {
         self.error = None;
     }
 
+    /// Question `qi`'s "Other" field changed: clear error, missing flag, and (for single-choice)
+    /// any selected radio option once custom text is typed.
+    pub(super) fn fit_form(&mut self, questions: &[Question]) {
+        if let Some(bad_qi) = self.form.fit(questions) {
+            self.error = Some(RECHECK_ANSWER);
+            self.scroll_question_into_view(bad_qi);
+        }
+    }
+
+    pub(super) fn form_field_edited(&mut self, qi: usize, model: &Model) {
+        self.error = None;
+        if let Some(m) = self.form.missing.get_mut(qi) {
+            *m = false;
+        }
+        if let Some(r) = self.form.needs_review.get_mut(qi) {
+            *r = false;
+        }
+        let non_empty = self.form.fields.get(qi).is_some_and(|f| !f.text().trim().is_empty());
+        if non_empty
+            && let Some(Kind::Question(Some(questions))) = card_call(self, model).map(|p| p.kind)
+            && questions.get(qi).is_some_and(|q| !q.multi_select)
+            && let Some(row) = self.form.chosen.get_mut(qi)
+        {
+            row.fill(false);
+        }
+    }
+
+    /// Scrolls the form card so question `qi` is inside the visible viewport.
+    pub(super) fn scroll_question_into_view(&mut self, qi: usize) {
+        let Some(&(top, bottom)) = self.form.spans.get(qi) else { return };
+        if bottom <= top || self.body_h <= 0.0 {
+            return;
+        }
+        let over = (self.natural - self.rect.h).max(0.0).floor();
+        if over <= 0.5 {
+            return;
+        }
+        if top < self.scroll {
+            self.scroll = top.clamp(0.0, over);
+        } else if bottom > self.scroll + self.body_h {
+            self.scroll = (bottom - self.body_h).clamp(0.0, over);
+        }
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
-        let background = self.background_step.as_ref().map(|(_, due, _)| *due);
-        let rewind = self.rewind.as_ref().and_then(|r| r.due);
-        self.step
-            .as_ref()
-            .map(|step| step.due)
-            .or(background)
-            .or(self.agent_step.as_ref().map(|step| step.due))
-            .or(self.agent_send.as_ref().map(agent_send::Step::due))
-            .or(rewind)
+        let candidates = [
+            self.armed_at,
+            self.step.as_ref().map(|step| step.due),
+            self.background_step.as_ref().map(|(_, due, _)| *due),
+            self.agent_step.as_ref().map(|step| step.due),
+            self.agent_send.as_ref().map(agent_send::Step::due),
+            self.rewind.as_ref().and_then(|r| r.due),
+        ];
+        candidates.into_iter().flatten().min()
     }
 }
 
@@ -1031,43 +1628,18 @@ fn typed_shows(multi: bool, row: &str, text: &str) -> bool {
     }
 }
 
-/// What the card holds for each question of a form, as the review writes it (the chosen labels
-/// in order, then the text); empty where it holds nothing. Not checked: Submit checks.
-pub(super) fn form_summary(questions: &[Question], picks: &Picks, field: &TextField) -> Vec<String> {
-    questions
-        .iter()
-        .enumerate()
-        .map(|(k, q)| {
-            let raw = if k == picks.page { field.text() } else { picks.texts.get(k).map_or("", String::as_str) };
-            let chosen = picks.chosen.get(k).map_or(&[][..], Vec::as_slice);
-            let mut parts: Vec<String> =
-                q.options.iter().zip(chosen).filter(|(_, on)| **on).map(|(o, _)| collapse(&o.label)).collect();
-            parts.extend(Some(collapse(raw)).filter(|t| !t.is_empty()));
-            parts.join(", ")
-        })
-        .collect()
-}
-
-/// A question's answer as the review writes it: the chosen labels in order, then the text.
-fn answer_line(question: &Question, answer: &Answer) -> String {
-    let mut parts: Vec<String> = answer.picks.iter().map(|&i| collapse(&question.options[i].label)).collect();
-    parts.extend(answer.text.clone());
-    parts.join(", ")
-}
-
 /// The answers the card holds, checked: every question answered, a single choice by one choice
 /// or a text, texts short, without control characters and not starting with a digit. `Err`
-/// names the question to show and why.
-fn form_answers(
-    questions: &[Question],
-    picks: &Picks,
-    field: &TextField,
-) -> Result<Vec<Answer>, (usize, &'static str)> {
+/// names the first offending question and why.
+fn form_answers(questions: &[Question], picks: &Picks) -> Result<Vec<Answer>, (usize, &'static str)> {
     questions
         .iter()
         .enumerate()
         .map(|(k, question)| {
-            let raw = if k == picks.page { field.text() } else { picks.texts.get(k).map_or("", String::as_str) };
+            if picks.needs_review.get(k).copied().unwrap_or(false) {
+                return Err((k, RECHECK_ANSWER));
+            }
+            let raw = picks.fields.get(k).map_or("", TextField::text);
             let text = collapse(raw);
             let text = match text {
                 _ if text.is_empty() => None,
@@ -1087,6 +1659,26 @@ fn form_answers(
             }
         })
         .collect()
+}
+
+/// Marks every unanswered question (plus `bad_qi`) in `picks.missing` so validation highlights all
+/// incomplete questions at once.
+fn mark_form_missing(questions: &[Question], picks: &mut Picks, bad_qi: usize) {
+    picks.missing.resize(questions.len(), false);
+    for (k, q) in questions.iter().enumerate() {
+        let has_pick = picks.chosen.get(k).is_some_and(|r| r.iter().any(|&on| on));
+        let has_text = picks.fields.get(k).is_some_and(|f| !collapse(f.text()).is_empty());
+        let needs_review = picks.needs_review.get(k).copied().unwrap_or(false);
+        picks.missing[k] =
+            k == bad_qi || needs_review || (!has_pick && !has_text) || (!q.multi_select && has_pick && has_text);
+    }
+}
+
+/// A question's answer as the review writes it: the chosen labels in order, then the text.
+fn answer_line(question: &Question, answer: &Answer) -> String {
+    let mut parts: Vec<String> = answer.picks.iter().map(|&i| collapse(&question.options[i].label)).collect();
+    parts.extend(answer.text.clone());
+    parts.join(", ")
 }
 
 /// The next key of a form, from a screen that must show what the last key should have led to:
@@ -1368,6 +1960,11 @@ impl Chat {
         if collapse(self.question.field.text()) == *text {
             self.question.field.clear();
         }
+        for field in &mut self.question.form.fields {
+            if collapse(field.text()) == *text {
+                field.clear();
+            }
+        }
         self.hold_text(text.clone());
     }
 
@@ -1442,9 +2039,15 @@ impl Chat {
             let rewind = self.question.rewind.take();
             let painted_form = self.question.painted_form.take();
             let error = self.question.error.filter(|_| agent_step.is_some() || step.is_some());
+            let card_gen = self.question.card_gen;
+            let painted_gen = self.question.painted_gen;
+            let card_key = std::mem::take(&mut self.question.card_key);
             self.question = Card {
                 revision: self.question.revision,
                 painted_revision: self.question.painted_revision,
+                card_gen,
+                painted_gen,
+                card_key,
                 item,
                 field,
                 held,
@@ -1485,9 +2088,19 @@ impl Chat {
         if self.question.prompt != prompt {
             self.question.prompt_view = prompt::View::default();
             self.question.prompt = prompt;
+            self.question.well_scroll = 0.0;
+            self.question.well_expanded = false;
+            self.question.well_rect = None;
+            self.question.well_over = 0.0;
             changed = true;
         }
-        changed |= self.question.shown != shown;
+        if self.question.shown != shown {
+            self.question.well_scroll = 0.0;
+            self.question.well_expanded = false;
+            self.question.well_rect = None;
+            self.question.well_over = 0.0;
+            changed = true;
+        }
         self.question.approval = shown.is_some();
         let answerable = pending.as_ref().filter(|_| !self.question.failed).filter(|p| match p.kind {
             Kind::Question(questions) => questions.is_some_and(answerable),
@@ -1569,6 +2182,22 @@ impl Chat {
             self.question.field.clear();
         }
         self.question.shown = shown;
+        let next_key = if rewind_shown(&self.question, model) {
+            CardKey::Rewind(self.question.rewind.as_ref().is_some_and(|r| r.choosing()))
+        } else if let Some(p) = &self.question.prompt {
+            CardKey::Prompt(p.clone())
+        } else if let Some(b) = &self.question.blocked {
+            CardKey::Blocked { entries: b.entries.clone(), detail: b.detail.clone() }
+        } else if let Some(item) = self.question.item
+            && (self.question.shown.is_some() || matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_))))
+        {
+            CardKey::Item { generation: model.chat.generation, item, shown: self.question.shown.clone() }
+        } else if let Some(menu) = &self.question.menu {
+            CardKey::Menu(Box::new(menu.card_key()))
+        } else {
+            CardKey::None
+        };
+        self.question.sync_card_key(next_key);
         changed |= self.question.sync_denials(denials::current(model));
         changed |= std::mem::replace(&mut self.question.answerable, answerable) != answerable;
         if changed {
@@ -1648,6 +2277,7 @@ pub(super) fn note_user_answer(chat: &mut Chat, hit: Hit) {
     if matches!(
         hit,
         Hit::Option(_)
+            | Hit::FormOption(_, _)
             | Hit::Answer
             | Hit::ChatAbout
             | Hit::Deny
@@ -1689,7 +2319,12 @@ fn rewind_shown(card: &Card, model: &Model) -> bool {
 /// A click in the card. Writes nothing unless the screen shows the same prompt.
 pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     if tab.stream.is_some() {
-        let pane = tab.pane.as_ref().expect("Chat pane");
+        let pane = tab.pane.as_mut().expect("Chat pane");
+        pane.chat.question.expire_cooldown(now);
+        if pane.chat.question.press_blocked_by_cooldown(hit, now) {
+            pane.chat.question.cooling_notice = true;
+            return true;
+        }
         if matches!(hit, Hit::Option(_) | Hit::Escape | Hit::Close) && rewind_shown(&pane.chat.question, &pane.model) {
             return rewind::press(tab, now, hit);
         }
@@ -1697,15 +2332,23 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         return stream_card::press(tab, now, hit);
     }
     let pane = tab.pane.as_mut().expect("Chat pane");
+    pane.chat.question.expire_cooldown(now);
+    // `More` only scrolls a long screen prompt; `blocked` enforces its own `prompt::SEEN`
+    // dwell on every mark/apply action while still letting the user inspect other blocked calls.
+    if pane.chat.question.press_blocked_by_cooldown(hit, now) {
+        pane.chat.question.cooling_notice = true;
+        if pane.chat.question.prompt.is_some() && matches!(hit, Hit::Option(_)) {
+            pane.chat.question.error = Some(pane.chat.question.prompt_view.block_reason());
+        }
+        return true;
+    }
+    pane.chat.question.focus_notice = false;
     note_user_answer(&mut pane.chat, hit);
     let before = pane.chat.question.menu.as_ref().filter(|menu| menu.form.is_some()).cloned();
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
-    if !matches!(hit, Hit::Open | Hit::Denials(_))
-        && chat
-            .question
-            .painted_revision
-            .is_some_and(|stamp| stamp != (chat.question.revision, chat.question.form.page))
+    if !matches!(hit, Hit::Open | Hit::Denials(_) | Hit::ToggleWell)
+        && chat.question.painted_revision.is_some_and(|stamp| stamp != (chat.question.revision, 0))
     {
         if chat.question.blocked.is_some() {
             chat.question.error = Some(blocked::LIST_CHANGED);
@@ -1729,15 +2372,33 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     match hit {
         Hit::Field => {
             chat.question.focus = true;
+            chat.question.form.active_field = None;
+            chat.question.focus_target = Some(Hit::Field);
+            return true;
+        }
+        Hit::FormField(qi) => {
+            if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, &pane.model).map(|p| p.kind)
+                && form(questions)
+            {
+                let questions = questions.to_vec();
+                chat.question.fit_form(&questions);
+            }
+            chat.question.focus = true;
+            chat.question.form.active_field = Some(qi);
+            chat.question.focus_target = Some(Hit::FormField(qi));
             return true;
         }
         Hit::Open => {
             chat.open_drawer();
             return true;
         }
+        Hit::ToggleWell => {
+            chat.question.toggle_well();
+            return true;
+        }
         Hit::Denials(_) | Hit::Review | Hit::AskRetry => return denials::press(tab, now, hit),
         // The preview only looks: a press there selects (see `input.rs`), Copy is the window's.
-        Hit::Preview | Hit::CopyPreview => return false,
+        Hit::Preview(_) | Hit::CopyPreview(_) => return false,
         Hit::Option(_) | Hit::Escape | Hit::Close if rewind_shown(&chat.question, &pane.model) => {
             return rewind::press(tab, now, hit);
         }
@@ -1757,14 +2418,11 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
         _ => None,
     });
     if let Some((item, questions)) = form.clone()
-        && matches!(hit, Hit::Option(_) | Hit::Back | Hit::Next | Hit::Answer | Hit::Submit | Hit::Page(_))
+        && matches!(hit, Hit::FormOption(_, _) | Hit::Option(_) | Hit::Answer | Hit::Submit)
     {
-        // Enter in the field (`Answer`) turns the page, and on the last question submits.
         let card = &mut pane.chat.question;
-        card.form.fit(&questions, &card.field);
-        // Enter on the Submit step submits, as its button does; elsewhere it turns the page.
-        let review = card.form.page >= questions.len();
-        if hit != Hit::Submit && !(hit == Hit::Answer && review) {
+        card.fit_form(&questions);
+        if hit != Hit::Submit && hit != Hit::Answer {
             return press_form(card, hit, &questions);
         }
         if busy(&mut pane.chat) {
@@ -1829,7 +2487,12 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     }
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     let shown = chat.question.shown.clone().unwrap_or_default();
-    let text = collapse(chat.question.field.text());
+    let text = if matches!(subject, Subject::FormQuestion { .. }) {
+        let form_text = chat.question.form.any_text();
+        if form_text.is_empty() { collapse(chat.question.field.text()) } else { form_text }
+    } else {
+        collapse(chat.question.field.text())
+    };
     let (target, then) = match (&subject, hit) {
         (Subject::Question(q), Hit::Option(i)) if i < q.options.len() => (Some(i), Then::Choose),
         (Subject::Tool { choices, .. } | Subject::Plan { choices }, Hit::Option(i)) if i < choices.len() => {
@@ -1876,6 +2539,8 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     };
     chat.question.error = None;
     chat.question.focus = false;
+    chat.question.form.active_field = None;
+    chat.question.focus_target = None;
     let epoch = chat.output_epoch;
     let step = Step { item: Some(item), subject, target, then, stage: Stage::Moving, due: now + STEP, epoch };
     start(tab, now, step, from)
@@ -1894,50 +2559,32 @@ fn busy(chat: &mut Chat) -> bool {
     true
 }
 
-impl Card {
-    /// Shows question `to` of the form, keeping the field's text for the one it leaves.
-    fn turn(&mut self, to: usize) {
-        if let Some(text) = self.form.texts.get_mut(self.form.page) {
-            *text = self.field.text().to_owned();
-        }
-        self.form.page = to;
-        let text = self.form.texts.get(to).cloned().unwrap_or_default();
-        self.field.set_text(&text);
-        self.error = None;
-        // The Submit step has no field: the keys go back to the card.
-        if to >= self.form.texts.len() {
-            self.focus = false;
-        }
-    }
-}
-
-/// A pick or a page turn in a form's card: nothing goes to the terminal.
+/// A pick in an all-on-one-card form: nothing goes to the terminal before Submit.
 fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
-    card.form.fit(questions, &card.field);
-    let page = card.form.page.min(questions.len());
-    match hit {
-        Hit::Option(i) => {
-            let Some(row) = card.form.chosen.get_mut(page).filter(|row| i < row.len()) else { return false };
-            if questions[page].multi_select {
-                row[i] = !row[i];
-            } else {
-                let on = !row[i];
-                row.fill(false);
-                row[i] = on;
-            }
-            card.error = None;
-        }
-        Hit::Back => match page.checked_sub(1) {
-            Some(to) => card.turn(to),
-            None => return false,
-        },
-        // Enter in the field turns the page too; after the last question comes the Submit step
-        // (where Enter submits, see `press`).
-        Hit::Next | Hit::Answer if page < questions.len() => card.turn(page + 1),
-        Hit::Page(to) if to <= questions.len() && to != page => card.turn(to),
-        Hit::Page(_) => {}
+    card.fit_form(questions);
+    let (qi, oi) = match hit {
+        Hit::FormOption(qi, oi) => (qi, oi),
+        Hit::Option(oi) => (0, oi),
         _ => return false,
+    };
+    let Some(row) = card.form.chosen.get_mut(qi).filter(|row| oi < row.len()) else { return false };
+    if questions[qi].multi_select {
+        row[oi] = !row[oi];
+    } else {
+        let on = !row[oi];
+        row.fill(false);
+        row[oi] = on;
+        if on && let Some(field) = card.form.fields.get_mut(qi) {
+            field.clear();
+        }
     }
+    if let Some(m) = card.form.missing.get_mut(qi) {
+        *m = false;
+    }
+    if let Some(r) = card.form.needs_review.get_mut(qi) {
+        *r = false;
+    }
+    card.error = None;
     true
 }
 
@@ -1945,14 +2592,13 @@ fn press_form(card: &mut Card, hit: Hit, questions: &[Question]) -> bool {
 /// the form's first question; `advance` sends the rest one checked key at a time.
 fn submit_form(tab: &mut Tab, now: Instant, item: ItemId, questions: Vec<Question>) -> bool {
     let card = &mut tab.pane.as_mut().unwrap().chat.question;
-    card.form.fit(&questions, &card.field);
-    let answers = match form_answers(&questions, &card.form, &card.field) {
+    card.fit_form(&questions);
+    let answers = match form_answers(&questions, &card.form) {
         Ok(answers) => answers,
-        Err((page, error)) => {
-            if page != card.form.page {
-                card.turn(page);
-            }
+        Err((bad_qi, error)) => {
+            mark_form_missing(&questions, &mut card.form, bad_qi);
             card.error = Some(error);
+            card.scroll_question_into_view(bad_qi);
             return true;
         }
     };
@@ -1972,6 +2618,8 @@ fn submit_form(tab: &mut Tab, now: Instant, item: ItemId, questions: Vec<Questio
     };
     chat.question.error = None;
     chat.question.focus = false;
+    chat.question.form.active_field = None;
+    chat.question.focus_target = None;
     let epoch = chat.output_epoch;
     run.expect = expect;
     run.why = why;
@@ -2019,7 +2667,14 @@ fn start(tab: &mut Tab, now: Instant, mut step: Step, from: usize) -> bool {
     };
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
-        Ok(()) => chat.question.step = Some(step),
+        Ok(()) => {
+            if step.then != Then::Rest {
+                chat.question.focus = false;
+                chat.question.form.active_field = None;
+                chat.question.focus_target = None;
+            }
+            chat.question.step = Some(step);
+        }
         Err(error) => {
             if let Subject::HandoverRead { path, .. } = &step.subject {
                 super::in_place::read_gave_up(path, error);
@@ -2047,6 +2702,8 @@ fn escape(tab: &mut Tab, now: Instant, item: Option<ItemId>, subject: Subject) -
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             chat.question.error = None;
             chat.question.focus = false;
+            chat.question.form.active_field = None;
+            chat.question.focus_target = None;
             chat.question.step = Some(step);
         }
         Err(error) => tab.pane.as_mut().unwrap().chat.question_failed(error),
@@ -2148,7 +2805,9 @@ fn arrived(tab: &mut Tab, step: &mut Step, now: Instant) -> Result<(), &'static 
 /// Moves an answer in flight on; true when the card changed.
 pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     let pane = tab.pane.as_mut().expect("Chat pane");
-    let changed = pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen)
+    let cooled = pane.chat.question.expire_cooldown(now);
+    let changed = cooled
+        | pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen)
         | background::advance_background(tab, now)
         | background::advance_agent(tab, now, may_write)
         | agent_send::advance(tab, now, may_write)
@@ -2215,7 +2874,14 @@ pub(super) fn advance(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
     };
     let chat = &mut tab.pane.as_mut().unwrap().chat;
     match result {
-        Ok(()) => chat.question.step = Some(step),
+        Ok(()) => {
+            if step.then != Then::Rest {
+                chat.question.focus = false;
+                chat.question.form.active_field = None;
+                chat.question.focus_target = None;
+            }
+            chat.question.step = Some(step);
+        }
         Err(error) => {
             if let Subject::HandoverRead { path, .. } = &step.subject {
                 super::in_place::read_gave_up(path, error);
@@ -2316,64 +2982,175 @@ fn look(screen: &Screen, step: &Step, now: Instant, may_act: bool) -> Action {
     }
 }
 
-/// A key while the card's field has the keyboard. Enter answers, Escape leaves the field.
+/// A key while a docked card is shown. A newly appeared card ignores keys for its first
+/// [`ARM_DELAY`]; Tab and arrows focus controls; Enter approves or activates only once a control
+/// was focused. Non-docked overlays (denial strip, background strip) never capture composer keys.
 pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text: Option<&str>) -> bool {
-    let chat = &mut tab.pane.as_mut().expect("Chat pane").chat;
-    if !chat.question.visible() {
+    let pane = tab.pane.as_mut().expect("Chat pane");
+    let chat = &mut pane.chat;
+    chat.question.expire_cooldown(now);
+    let card_active =
+        chat.question.docked() || chat.question.asks(&pane.model) || rewind_shown(&chat.question, &pane.model);
+    if !card_active {
         chat.question.focus = false;
-    }
-    // ↑ and ↓ show the previous or next option's preview, whether or not the field has the keys.
-    if mods.none()
-        && matches!(name, KeyName::Up | KeyName::Down)
-        && chat.question.visible()
-        && chat.question.previews.step(*name == KeyName::Down)
-    {
-        return true;
-    }
-    // On a form's Submit step (no field) Enter is Submit answers, with the button's checks.
-    let form = &chat.question.form;
-    let screen_review = chat
-        .question
-        .painted_form
-        .as_ref()
-        .and_then(|menu| menu.form.as_ref())
-        .is_some_and(|form| !form.answers.is_empty());
-    if mods.none()
-        && *name == KeyName::Enter
-        && chat.question.visible()
-        && (screen_review || !form.texts.is_empty() && form.page >= form.texts.len())
-    {
-        press(tab, now, if screen_review { Hit::ScreenSubmit } else { Hit::Submit });
-        return true;
-    }
-    if !chat.question.focus {
+        chat.question.form.active_field = None;
+        chat.question.focus_target = None;
         return false;
     }
-    match name {
-        KeyName::Enter if mods.none() => {
-            let hit = if chat.question.approval { Hit::Deny } else { Hit::Answer };
-            press(tab, now, hit);
+    // A newly appeared card ignores all keys for its first half second.
+    if chat.question.is_cooling(now) {
+        if matches!(
+            name,
+            KeyName::Enter
+                | KeyName::Space
+                | KeyName::Escape
+                | KeyName::Tab
+                | KeyName::Up
+                | KeyName::Down
+                | KeyName::Left
+                | KeyName::Right
+        ) {
+            chat.question.cooling_notice = true;
         }
-        KeyName::Escape => {
-            note_user_answer(chat, Hit::Escape);
-            chat.question.focus = false;
+        return true;
+    }
+    // Tab / Shift+Tab navigates across all controls on the card (and wraps).
+    if *name == KeyName::Tab && !mods.ctrl && !mods.alt && chat.question.step_focus(&pane.model, !mods.shift, true) {
+        return true;
+    }
+    // ↑ and ↓ navigate controls (and step previews when a preview question has no focus yet).
+    if mods.none() && matches!(name, KeyName::Up | KeyName::Down) {
+        let down = *name == KeyName::Down;
+        if chat.question.focus_target.is_none() && chat.question.previews.step(down) {
+            if let Some((qi, at)) = chat.question.previews.shown_option() {
+                let hit = match card_call(&chat.question, &pane.model).map(|p| p.kind) {
+                    Some(Kind::Question(Some(qs))) if form(qs) => Hit::FormOption(qi, at),
+                    _ => Hit::Option(at),
+                };
+                chat.question.apply_focus_target(hit, None);
+            }
+            return true;
         }
-        _ => {
-            chat.question.field.set_undo(true);
-            if chat.question.field.handle_key(name, mods, text, true).is_some() {
-                chat.question.error = None;
+        if chat.question.step_focus(&pane.model, down, false) {
+            return true;
+        }
+    }
+    // ← and → step focus when not editing text.
+    if mods.none()
+        && !chat.question.focus
+        && matches!(name, KeyName::Left | KeyName::Right)
+        && chat.question.step_focus(&pane.model, *name == KeyName::Right, false)
+    {
+        return true;
+    }
+    // Ctrl+Enter submits an all-on-one-card form from anywhere inside it (never approves a permission).
+    let is_form_card = matches!(
+        card_call(&chat.question, &pane.model).map(|p| p.kind),
+        Some(Kind::Question(Some(questions))) if form(questions)
+    );
+    if mods.ctrl && !mods.alt && *name == KeyName::Enter && is_form_card {
+        press(tab, now, Hit::Submit);
+        return true;
+    }
+    // Space activates a keyboard-focused non-field control.
+    if mods.none()
+        && *name == KeyName::Space
+        && !chat.question.focus
+        && let Some(hit) = chat.question.focus_target
+    {
+        press(tab, now, hit);
+        return true;
+    }
+    // Focused text field editing (Enter, Escape, and text keys).
+    if chat.question.focus {
+        if let Some(qi) = chat.question.form.active_field {
+            match name {
+                KeyName::Enter if mods.none() => {
+                    // Enter in an Other field moves to the next Other field and never submits
+                    // unless Submit answers is explicitly focused (or Ctrl+Enter is pressed).
+                    let next_field = chat
+                        .question
+                        .focus_stops_for(&pane.model)
+                        .into_iter()
+                        .find(|(hit, _)| matches!(hit, Hit::FormField(next) if *next > qi));
+                    if let Some((hit, span)) = next_field {
+                        chat.question.apply_focus_target(hit, span);
+                    } else {
+                        chat.question.focus = false;
+                        chat.question.form.active_field = None;
+                        chat.question.focus_target = None;
+                    }
+                }
+                KeyName::Escape => {
+                    note_user_answer(chat, Hit::Escape);
+                    chat.question.focus = false;
+                    chat.question.form.active_field = None;
+                    chat.question.focus_target = None;
+                }
+                _ => {
+                    if let Some(field) = chat.question.form.fields.get_mut(qi) {
+                        field.set_undo(true);
+                        if field.handle_key(name, mods, text, true).is_some() {
+                            chat.question.form_field_edited(qi, &pane.model);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        match name {
+            KeyName::Enter if mods.none() => {
+                let hit = if chat.question.approval { Hit::Deny } else { Hit::Answer };
+                press(tab, now, hit);
+            }
+            KeyName::Escape => {
+                note_user_answer(chat, Hit::Escape);
+                chat.question.focus = false;
+                chat.question.focus_target = None;
+            }
+            _ => {
+                chat.question.field.set_undo(true);
+                if chat.question.field.handle_key(name, mods, text, true).is_some() {
+                    chat.question.error = None;
+                }
             }
         }
+        return true;
     }
-    true
+    // Enter outside a text field: approves or activates ONLY once a control was focused via Tab/arrows.
+    if mods.none() && *name == KeyName::Enter {
+        if let Some(hit) = chat.question.focus_target {
+            press(tab, now, hit);
+        } else {
+            chat.question.focus_notice = true;
+        }
+        return true;
+    }
+    false
 }
 
-pub(super) fn text(chat: &mut Chat, text: &str) -> bool {
-    if !chat.question.visible() {
+pub(super) fn text(chat: &mut Chat, model: &Model, now: Instant, text: &str) -> bool {
+    chat.question.expire_cooldown(now);
+    let card_active = chat.question.docked() || chat.question.asks(model) || rewind_shown(&chat.question, model);
+    if !card_active {
         chat.question.focus = false;
+        chat.question.form.active_field = None;
+        chat.question.focus_target = None;
+        return false;
+    }
+    if chat.question.is_cooling(now) {
+        return true;
     }
     if !chat.question.focus {
         return false;
+    }
+    if let Some(qi) = chat.question.form.active_field {
+        if let Some(field) = chat.question.form.fields.get_mut(qi) {
+            field.set_undo(true);
+            field.insert(text);
+            chat.question.form_field_edited(qi, model);
+        }
+        return true;
     }
     chat.question.field.set_undo(true);
     chat.question.field.insert(text);
@@ -2384,9 +3161,8 @@ const CHOICE: f32 = 28.0;
 const LINE: f32 = 16.0;
 const FIELD: f32 = 30.0;
 const STATUS: f32 = 22.0;
-const DETAIL_LINES: usize = 6;
-/// The plan's lines a card built from the request alone shows (the conversation does not).
-const PLAN_LINES: usize = 60;
+/// Maximum lines kept for a tool's detail well so huge inputs remain bounded in memory.
+const MAX_WELL_LINES: usize = 4000;
 /// The summary of a call built from its request alone (`stream_card`), never a transcript's.
 pub(super) const REQUEST_SUMMARY: &str = "\u{0}request";
 const BODY_LINES: usize = 4;
@@ -2404,7 +3180,8 @@ fn copied_row(p: &mut Painter, face: Face, size: f32, x: f32, cy: f32, text: &st
     }
 }
 
-/// The tool call as the transcript has it, a few lines for the card, and how many more it has.
+/// The tool call as the transcript has it: all lines for the scrollable well, plus any lines
+/// past `MAX_WELL_LINES`.
 pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
     let ItemKind::Tool { summary, file_path, card, .. } = kind else { return (Vec::new(), 0) };
     if is_plan(kind) {
@@ -2413,8 +3190,8 @@ pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
             && let Some(ToolCard::Plan(plan)) = card
         {
             let mut lines: Vec<String> = plan.lines().map(str::to_owned).collect();
-            let more = lines.len().saturating_sub(PLAN_LINES);
-            lines.truncate(PLAN_LINES);
+            let more = lines.len().saturating_sub(MAX_WELL_LINES);
+            lines.truncate(MAX_WELL_LINES);
             return (lines, more);
         }
         return (vec!["The plan is shown above, in the conversation.".to_owned()], 0);
@@ -2424,10 +3201,14 @@ pub(super) fn detail(kind: &ItemKind) -> (Vec<String>, usize) {
         Some(ToolCard::Edit { path, added, removed, lines, .. }) => {
             std::iter::once(format!("{path}  +{added} −{removed}")).chain(lines.iter().cloned()).collect()
         }
-        _ => file_path.iter().cloned().chain(std::iter::once(summary.clone()).filter(|s| !s.is_empty())).collect(),
+        _ => file_path
+            .iter()
+            .flat_map(|s| s.lines().map(str::to_owned))
+            .chain(summary.lines().map(str::to_owned).filter(|s| !s.is_empty()))
+            .collect(),
     };
-    let more = lines.len().saturating_sub(DETAIL_LINES);
-    lines.truncate(DETAIL_LINES);
+    let more = lines.len().saturating_sub(MAX_WELL_LINES);
+    lines.truncate(MAX_WELL_LINES);
     (lines, more)
 }
 
@@ -2469,6 +3250,7 @@ fn kept_height(kept: &mut Option<(KeptKey, f32)>, key: Option<KeptKey>, natural:
 
 pub(super) fn place(chat: &mut Chat, model: &Model) {
     chat.question.hit = None; // Only a field painted in this frame may take a drag.
+    chat.question.form.hits.fill(None);
     let frame = chat.layout.box_frame;
     let inner_w = (frame.w - 2.0 * cards::INSET).max(1.0);
     if let Some(Kind::Question(Some(questions))) = card_call(&chat.question, model).map(|p| p.kind)
@@ -2476,7 +3258,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     {
         // Owned: a call built from the request lives in the card itself.
         let questions = questions.to_vec();
-        chat.question.form.fit(&questions, &chat.question.field);
+        chat.question.fit_form(&questions);
     }
     let rewind = rewind_shown(&chat.question, model);
     // A permission prompt read from the screen is shown whole: it may take more of the window
@@ -2491,15 +3273,12 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         cards::no_terminal(parts);
     }
     if let Some(parts) = &mut parts {
-        let options = match card_call(&chat.question, model).map(|p| p.kind) {
-            Some(Kind::Question(Some(questions))) if !questions.is_empty() => {
-                let page = if form(questions) { chat.question.form.page } else { 0 };
-                questions.get(page).map_or_else(Vec::new, |q| q.options.clone())
-            }
+        let questions = match card_call(&chat.question, model).map(|p| p.kind) {
+            Some(Kind::Question(Some(questions))) if !questions.is_empty() => questions.to_vec(),
             _ => Vec::new(),
         };
         let scale = chat.question.scale();
-        preview::lay(&mut chat.question, parts, inner_w, scale, &options);
+        preview::lay_all(&mut chat.question, parts, inner_w, scale, &questions);
         cards::wrap_notes(parts, inner_w, scale);
     } else {
         chat.question.previews.clear();
@@ -2507,7 +3286,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
     let (wanted, docked) = if rewind {
         (chat.question.rewind.as_ref().map(|r| old(rewind::height(r))), true)
     } else if screen_prompt {
-        (Some(prompt::height(&mut chat.question, prompt::text_width(frame.w))), true)
+        (Some(prompt::height(&mut chat.question, frame.w)), true)
     } else if let Some(inside) = blocked::height(&chat.question) {
         (Some(old(inside)), true)
     } else if let Some(parts) = &parts {
@@ -2532,6 +3311,10 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         chat.question.natural = 0.0;
         chat.question.tallest = None;
         chat.question.scroll = 0.0;
+        chat.question.well_scroll = 0.0;
+        chat.question.well_expanded = false;
+        chat.question.well_rect = None;
+        chat.question.well_over = 0.0;
         return;
     };
     chat.question.natural = wanted;
@@ -2545,7 +3328,7 @@ pub(super) fn place(chat: &mut Chat, model: &Model) {
         let mut h = wanted.min(room);
         if let Some(parts) = &mut parts {
             // Denser, then shorter where it can be read elsewhere; what still does not fit scrolls.
-            chat.question.density = cards::fit(parts, room - denied_row);
+            chat.question.density = cards::fit(parts, room - denied_row, chat.question.well_expanded);
             chat.question.natural = cards::height(parts, chat.question.density) + denied_row;
             let question = card_call(&chat.question, model)
                 .filter(|p| matches!(p.kind, Kind::Question(Some(_))))
@@ -2620,18 +3403,38 @@ impl Draw<'_> {
     /// Called by the Chat painter.
     pub(super) fn card(&self, p: &mut Painter, chat: &mut Chat, model: &Model, hits: &mut Vec<(Rect, Target)>) {
         chat.question.painted_form = None;
-        chat.question.painted_revision = Some((chat.question.revision, chat.question.form.page));
+        chat.question.painted_revision = Some((chat.question.revision, 0));
         chat.question.painted_tasks = chat.question.agents.iter().map(|a| a.task.clone()).collect();
+        chat.question.well_rect = None;
+        chat.question.well_over = 0.0;
+        chat.question.previews.clear_hits();
+        chat.question.focus_stops.clear();
+        chat.question.expire_cooldown(self.now);
         let r = chat.question.rect;
         // What was laid out can have nothing left to show by the time it is drawn: "Run in
         // background" went onto the command's own line while the conversation was drawn in this
         // frame. No card is drawn then; before, it fell through to the denials' strip and read
         // "✗ 0 permissions denied" for a frame (owner, 2026-12-03).
         let Some(body) = body(&chat.question, model).filter(|_| r.h > 0.0) else { return };
+        if chat.question.docked {
+            if chat.question.painted_gen != Some(chat.question.card_gen) {
+                chat.question.painted_gen = Some(chat.question.card_gen);
+                chat.question.armed_at = Some(self.now + ARM_DELAY);
+                chat.question.focus_target = None;
+                chat.question.cooling_notice = false;
+                chat.question.focus_notice = false;
+            }
+        } else {
+            chat.question.painted_gen = None;
+            chat.question.armed_at = None;
+            chat.question.cooling_notice = false;
+        }
         let pal = self.pal;
         if chat.question.docked {
-            // The composer's own box: same width, radius, surface and shadow.
-            crate::view::look::raised_box(p, pal, r, false);
+            // The composer's own box: same width, radius, surface and shadow; accented border
+            // when keyboard-focused, matching OpenCode's cards.
+            let focused_card = self.focused && (chat.question.focus_target.is_some() || chat.question.focus);
+            crate::view::look::raised_box(p, pal, r, focused_card);
         } else {
             p.frame(r, 8.0, pal.popup, pal.popup_line);
         }

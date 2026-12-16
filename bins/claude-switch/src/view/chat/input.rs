@@ -789,12 +789,13 @@ impl AppState {
         if !self.chat_takes_input() {
             return false;
         }
-        let chat = &mut self.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat;
+        let pane = self.tabs.shown_mut().unwrap().pane.as_mut().unwrap();
+        let chat = &mut pane.chat;
         if chat.hold_shell_key() {
             return true;
         }
         chat.typed_at = Some(cx.now());
-        if super::question::text(chat, text) {
+        if super::question::text(chat, &pane.model, cx.now(), text) {
             return true;
         }
         if chat.question.docked() {
@@ -816,15 +817,35 @@ impl AppState {
         true
     }
 
-    /// Whether `target` is the answer field of the question or permission card.
+    /// Maps a card text-field target to its [`FieldId`], if `target` is one.
+    pub(crate) fn question_field_id(target: Target) -> Option<crate::fieldmouse::FieldId> {
+        match target {
+            Target::Chat(Control::Question(super::question::Hit::Field)) => Some(crate::fieldmouse::FieldId::Question),
+            Target::Chat(Control::Question(super::question::Hit::FormField(qi))) => {
+                Some(crate::fieldmouse::FieldId::QuestionForm(qi))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `target` is an answer field of the question or permission card.
     pub(crate) fn is_question_field(target: Target) -> bool {
-        target == Target::Chat(Control::Question(super::question::Hit::Field))
+        Self::question_field_id(target).is_some()
     }
 
     /// The card's answer field and where it was last drawn, while the card is shown.
     pub(crate) fn question_field_parts(&mut self) -> Option<(&mut TextField, Option<FieldHit>)> {
         let chat = &mut self.tabs.shown_mut()?.pane.as_mut()?.chat;
         (chat.enabled && chat.question.visible()).then(|| chat.question.field_parts()).filter(|(_, hit)| hit.is_some())
+    }
+
+    /// Question `qi`'s "Other" text field and where it was last drawn, while the form card is shown.
+    pub(crate) fn question_form_field_parts(&mut self, qi: usize) -> Option<(&mut TextField, Option<FieldHit>)> {
+        let chat = &mut self.tabs.shown_mut()?.pane.as_mut()?.chat;
+        (chat.enabled && chat.question.visible())
+            .then(|| chat.question.form_field_parts(qi))
+            .flatten()
+            .filter(|(_, hit)| hit.is_some())
     }
 
     /// The answer field of the shown card has the keyboard.
@@ -839,17 +860,59 @@ impl AppState {
             && pane.chat.question.focus
     }
 
+    /// Which card text field currently has the keyboard.
+    pub(crate) fn focused_question_field(&self) -> Option<crate::fieldmouse::FieldId> {
+        let pane = self.tabs.shown()?.pane.as_ref()?;
+        if !pane.chat.question.focus {
+            return None;
+        }
+        Some(match pane.chat.question.form.active_field {
+            Some(qi) => crate::fieldmouse::FieldId::QuestionForm(qi),
+            None => crate::fieldmouse::FieldId::Question,
+        })
+    }
+
     /// Gives the answer field the keyboard, as a click on it does.
     pub(crate) fn focus_question_field(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
             pane.chat.question.focus = true;
+            pane.chat.question.form.active_field = None;
+            pane.chat.question.focus_target = Some(super::question::Hit::Field);
         }
+    }
+
+    /// Gives question `qi`'s "Other" field the keyboard, as a click on it does.
+    pub(crate) fn focus_question_form_field(&mut self, qi: usize) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            pane.chat.question.focus = true;
+            pane.chat.question.form.active_field = Some(qi);
+            pane.chat.question.focus_target = Some(super::question::Hit::FormField(qi));
+        }
+    }
+
+    /// True while a card's text field is blocked by the new-card half-second cooldown.
+    pub(crate) fn question_field_cooling(&mut self, now: Instant) -> bool {
+        let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) else { return false };
+        let card = &mut pane.chat.question;
+        card.expire_cooldown(now);
+        if card.is_cooling(now) {
+            card.cooling_notice = true;
+            return true;
+        }
+        false
     }
 
     /// The answer field's text changed through its menu.
     pub(crate) fn question_field_edited(&mut self) {
         if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
             pane.chat.question.field_edited();
+        }
+    }
+
+    /// Question `qi`'s "Other" field changed through its menu.
+    pub(crate) fn question_form_field_edited(&mut self, qi: usize) {
+        if let Some(pane) = self.tabs.shown_mut().and_then(|tab| tab.pane.as_mut()) {
+            pane.chat.question.form_field_edited(qi, &pane.model);
         }
     }
 
@@ -893,6 +956,18 @@ impl AppState {
     }
 
     pub fn chat_press(&mut self, cx: &Cx<'_, Msg>, target: Option<Target>, x: f32, y: f32, clicks: u32) -> bool {
+        self.chat_press_at(target, x, y, clicks, cx.mods(), cx.now())
+    }
+
+    pub(crate) fn chat_press_at(
+        &mut self,
+        target: Option<Target>,
+        x: f32,
+        y: f32,
+        clicks: u32,
+        mods: Mods,
+        now: Instant,
+    ) -> bool {
         if !self.chat_active() || self.picture_overlay() {
             return false;
         }
@@ -902,7 +977,7 @@ impl AppState {
         // A click says where the keyboard goes: keys held for a shell are let go.
         chat.release_shell_keys();
         use super::question::Hit as Q;
-        if !matches!(target, Some(Target::Chat(Control::Question(Q::Preview | Q::CopyPreview)))) {
+        if !matches!(target, Some(Target::Chat(Control::Question(Q::Preview(_) | Q::CopyPreview(_))))) {
             chat.question.previews.unselect();
         }
         if !matches!(
@@ -923,7 +998,15 @@ impl AppState {
             chat.popups.close();
         }
         chat.drawer_focus = target == Some(Target::Terminal);
-        chat.question.focus &= matches!(target, Some(Target::Chat(Control::Question(_))));
+        let on_card = matches!(target, Some(Target::Chat(Control::Question(_))));
+        chat.question.focus &= on_card;
+        if !chat.question.focus {
+            chat.question.form.active_field = None;
+        }
+        if !on_card {
+            chat.question.focus_target = None;
+            chat.question.focus_notice = false;
+        }
         match target {
             Some(Target::Chat(Control::Grip)) => {
                 chat.resizing = Some((y, chat.layout.drawer.h));
@@ -942,19 +1025,40 @@ impl AppState {
                     chat.editor_words = Some(chat.editor.selection());
                     chat.editor_drag = true;
                 } else {
-                    chat.editor.point(x, y, cx.mods().shift);
+                    chat.editor.point(x, y, mods.shift);
                     chat.editor_drag = true;
                 }
                 true
             }
             Some(Target::Chat(Control::CommandBackground)) => true,
-            Some(Target::Chat(Control::Question(super::question::Hit::Preview))) => {
-                chat.question.previews.press(x, y);
+            Some(Target::Chat(Control::Question(super::question::Hit::Preview(qi)))) => {
+                chat.question.previews.press_for(qi, x, y);
                 true
             }
             // The answer field places its caret and selects as the app's other fields do.
             Some(t) if Self::is_question_field(t) => {
-                self.field_press(x, y, cx.mods(), cx.now());
+                chat.question.expire_cooldown(now);
+                if chat.question.is_cooling(now) {
+                    chat.question.cooling_notice = true;
+                    chat.question.focus = false;
+                    chat.question.form.active_field = None;
+                    self.pressed = None;
+                    self.chat_press_subject = None;
+                    return true;
+                }
+                self.field_press(x, y, mods, now);
+                true
+            }
+            Some(Target::Chat(Control::Question(hit))) => {
+                chat.question.expire_cooldown(now);
+                if chat.question.press_blocked_by_cooldown(hit, now) {
+                    chat.question.cooling_notice = true;
+                    self.pressed = None;
+                    self.chat_press_subject = None;
+                    return true;
+                }
+                self.chat_press_subject = target.and_then(|target| self.chat_subject(target));
+                self.pressed = target;
                 true
             }
             Some(Target::Chat(_)) => {
@@ -1077,10 +1181,10 @@ impl AppState {
                 self.goal_row_click();
                 return self.arm_chat_tick(cx);
             }
-            Control::Question(super::question::Hit::CopyPreview) => {
+            Control::Question(super::question::Hit::CopyPreview(qi)) => {
                 let text = self.tabs.shown().and_then(|t| t.pane.as_ref()).and_then(|pane| {
                     let previews = &pane.chat.question.previews;
-                    previews.copy_text(true).or_else(|| previews.copy_text(false))
+                    previews.copy_text_for(qi, true).or_else(|| previews.copy_text_for(qi, false))
                 });
                 if let Some(text) = text {
                     platform::set_clipboard_text(&text);

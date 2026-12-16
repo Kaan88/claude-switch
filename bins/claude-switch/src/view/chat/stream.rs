@@ -390,6 +390,7 @@ pub(crate) fn drain(
     chat.reason = reason;
     chat.last_gate = Some(gate);
     changed |= super::question::stream_card::sync(chat, &pane.model, &st.session);
+    changed |= chat.question.expire_cooldown(now);
     changed |= sync_queued(chat, &st.session);
     Drained { redraw: strip || shown && changed, rename }
 }
