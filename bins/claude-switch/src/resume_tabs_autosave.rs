@@ -701,27 +701,31 @@ fn outcome(done: &Outcome) -> Result<bool, Refusal> {
 /// the same draft in the same folder). Open tabs are never left out, also not two alike. At most
 /// one row stays active: an open tab's, when one is.
 pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>) -> Vec<Entry> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     // Match occurrences across sources, not within a source. Two actual OpenCode
     // tabs in the same folder in one snapshot must survive the next save.
     let mut copies = HashMap::<String, usize>::new();
     let mut sessions = HashMap::new();
-    let mut oc_sessions = HashSet::new();
-    for row in &rows {
+    let mut oc_sessions: HashMap<String, usize> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
         *copies.entry(super::offer::key(row)).or_default() += 1;
         if !row.id.is_empty() {
             sessions.insert(row.id.to_ascii_lowercase(), row.draft.clone());
         }
         if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()) {
-            oc_sessions.insert(sid.to_owned());
+            oc_sessions.entry(sid.to_owned()).or_insert(idx);
         }
     }
     let mut active = rows.iter().any(|r| r.active);
     for mut row in extra {
-        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()) {
-            if !oc_sessions.insert(sid.to_owned()) {
+        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()).map(str::to_owned) {
+            if let Some(&idx) = oc_sessions.get(&sid) {
+                if let (Some(kept), Some(extra_oc)) = (rows[idx].opencode_chat.as_mut(), row.opencode_chat) {
+                    super::merge_opencode_chat(kept, extra_oc);
+                }
                 continue;
             }
+            oc_sessions.insert(sid, rows.len());
             row.active &= !active;
             active |= row.active;
             rows.push(row);
