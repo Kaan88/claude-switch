@@ -467,9 +467,7 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
     card.focus_notice = false;
     match hit {
         Hit::Field => {
-            card.focus = true;
-            card.form.active_field = None;
-            card.focus_target = Some(Hit::Field);
+            pane.chat.focus_question_field(None);
             return true;
         }
         Hit::FormField(qi) => {
@@ -479,9 +477,7 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
                 let questions = questions.to_vec();
                 card.fit_form(&questions);
             }
-            card.focus = true;
-            card.form.active_field = Some(qi);
-            card.focus_target = Some(Hit::FormField(qi));
+            pane.chat.focus_question_field(Some(qi));
             return true;
         }
         Hit::Open => {

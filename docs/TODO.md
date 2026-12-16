@@ -52,6 +52,55 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+## Logged review findings (not blocking)
+
+Paths are relative to `bins/claude-switch/src/`. The chat-motion line numbers refer to
+`feature/opencode-chat-motion`, which may land later.
+
+- **High** — `view/chat/question/stream_card.rs:276–297`, `view/chat/question.rs:1078–1089`.
+  A JSON question first drawn from the request remaps selections when the transcript arrives,
+  but keyboard focus keeps its numeric index. Enter can choose a different option only if the
+  sources order the options differently and an option already has focus.
+  (found 2026-12-16 in the PR #85 review)
+- **High** — `fieldmouse.rs:398–418`, `view/chat/input.rs:843–849`. Open the edit menu on
+  question A, then choose Paste after Claude withdraws A and shows B. The menu remembers only
+  the field index, so it edits B even during cooldown. This requires replacement while the menu
+  is open.
+  (found 2026-12-16 in the PR #85 review)
+- **High** — `view/chat/question/stream_card.rs:427–439, 525–531`. Only a successful submit
+  clears the shared field. The next JSON request can inherit text if Claude cancels the previous
+  request while the user is editing a single answer or denial. Predates #85.
+  (found 2026-12-16 in the PR #85 review)
+- **Medium** — `view/chat/question/screens.rs:1142–1147`, `view/chat/question.rs:1444–1447`.
+  A custom answer can stall on a screen-only Claude Code 2.1.340 single-choice page ending in
+  “Type something else”, as in `ask340_form_page2.ansi`. The notes vector lacks that row's
+  index, so echo verification fails and Enter never follows. Predates #85.
+  (found 2026-12-16 in the PR #85 review)
+- **Medium** — `view/chat/question.rs:3102–3104, 3121–3124`, `view/chat/input.rs:686–688`.
+  Enter on the keyboard-focused “Open terminal” button moves focus to the drawer. A repeat can
+  answer the highlighted choice if the user holds Enter through the repeat delay.
+  (found 2026-12-16 in the PR #85 review)
+- **Medium** — `fieldmouse.rs:377`, `app.rs:421, 624`, `termfind.rs:544`. With Chat search
+  focused, right-click a card field and choose Paste: later typing still edits the search query
+  and Enter moves between matches. Needs search to stay focused and a right-click before any
+  left-click on the field. Predates the card focus fix.
+  (found 2026-12-16 in the card focus re-check)
+- **Medium** — `view/chat/drawer_panes.rs:65–78`, `view/chat/input.rs:694, 794, 967`. If Claude
+  takes over a focused split-shell drawer and the user right-clicks a card field first, the
+  shell's keyboard hold stays on, and typing and Enter are swallowed until a left-click. Needs
+  that takeover followed at once by the context menu. Predates the card focus fix.
+  (found 2026-12-16 in the card focus re-check)
+- **Medium** — `view/ui.rs:818–820`, `app/events.rs:105–114`, `opencode_chat_tab.rs:1050–1058`.
+  If a hidden OpenCode tab changes title while the displayed chat glides, a tab-strip-only repaint
+  advances the scroll offset and rebuilds hit targets without redrawing the transcript. A click
+  in the brief interval before the next full repaint can hit another row.
+  (found 2026-12-16 in the chat-motion review)
+- **Medium** — `view/ui/motion.rs:223–229`, `view/preview.rs:1463–1474, 1487–1495`. With the
+  reader scrolled far up, each appended chunk still requests selection geometry. For very large,
+  fast answers this can trigger extra exact Markdown layout and evict visible entries from the
+  renderer cache.
+  (found 2026-12-16 in the chat-motion review)
+
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
 Each was built and tested offline (tests, recorded screens, pictures) but never seen in the running
