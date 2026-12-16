@@ -197,6 +197,18 @@ Paths are relative to `bins/claude-switch/src/`.
   `view/opencode/slash.rs:121–153`. A handover into OpenCode chat whose text starts with a known
   `/command` is left unsent in the box with no notice. Handover texts start with prose.
   (found 2026-12-16 in the v0.1.25 broad review, Neon)
+- **Medium** — `resume_tabs.rs:591, 2563–2574`. Two restore rows for the same OpenCode session, one
+  lookup failing first, and the restored terminal switching to another session before the retry:
+  duplicate detection can then focus that terminal. Predates #96.
+  (found 2026-12-16 in the session-pick review)
+- **Medium** — `view/opencode/asks/draw.rs:217–220`. A subagent title too long for the 900-point
+  column keeps both approvals disabled, even after widening; Reject still works. Needs an unusually
+  long title or a narrow pane.
+  (found 2026-12-16 in the queued-message review)
+- **Medium** — `tools/opencode-record/compat.py:167–173, 195–205`. A force-killed compatibility run
+  leaves its scratch folder and `.running` marker, which later pruning never removes. Normal exits
+  and exceptions clean up.
+  (found 2026-12-16 in the OpenCode compatibility check review)
 
 ## Owner's live checks (released in 0.1.17, not yet seen)
 
