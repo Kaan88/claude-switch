@@ -89,6 +89,7 @@ impl AppState {
     }
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
+        let showed_history = self.config.show_opencode_sessions;
         let done = match done {
             Some(done) => done,
             None => Err(Box::new((
@@ -140,6 +141,9 @@ impl AppState {
                 }
                 self.error("The settings were not saved", error.to_string());
             }
+        }
+        if showed_history != self.config.show_opencode_sessions {
+            self.set_opencode_sessions(self.config.show_opencode_sessions);
         }
     }
 

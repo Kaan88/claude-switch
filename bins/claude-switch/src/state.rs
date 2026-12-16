@@ -140,6 +140,7 @@ pub enum Target {
     Pin(usize),
     ListMode(claude_switch_core::grouping::Mode),
     ListGrouping,
+    OpenCodeSessions,
     ThreadToggle(usize),
     Related(usize),
     ListFilter(Filter),
@@ -223,6 +224,8 @@ pub struct ViewGroup {
     pub name: String,
     /// The folder, lower case, as the key of its collapsed state.
     pub key: String,
+    /// View indices. Values below sessions.len() are Claude rows. Higher
+    /// indices address OpenCode history only. Use session_at or history_at.
     pub rows: Vec<usize>,
 }
 
@@ -383,6 +386,7 @@ pub struct AppState {
     pub menu: Option<(MenuKind, Menu<u32>)>,
     pub context_folder: Option<String>,
     pub palette: Option<Palette>,
+    pub oc_history: crate::list::opencode::History,
     pub palette_sessions: HashMap<u32, String>,
     pub keymap: Keymap,
     pub tip: Tooltip<Target>,
@@ -584,6 +588,7 @@ impl AppState {
             menu: None,
             context_folder: None,
             palette: None,
+            oc_history: Default::default(),
             palette_sessions: HashMap::new(),
             keymap: Keymap::new(crate::actions::COMMANDS),
             tip: Tooltip::new(),
@@ -734,6 +739,7 @@ impl AppState {
         .ok();
         if self.scan_job.is_some() {
             self.last_scan = Some(now);
+            self.load_opencode_history();
         }
     }
 
@@ -785,6 +791,7 @@ impl AppState {
         if let Some(reader) = &mut self.details_reader {
             changed |= crate::keytrace::time("details_collect", || reader.collect());
         }
+        changed |= self.collect_opencode_history();
         changed |= self.take_conversation_search();
         changed |= self.take_related();
         changed |= self.take_folder_check();
@@ -853,6 +860,9 @@ impl AppState {
         self.reload_new_session();
         let keep = self.selected.clone();
         self.last_account = None;
+        if self.history_cursor().is_some() {
+            return;
+        }
         match keep {
             Some(id)
                 if self.by_id.contains_key(&id)
@@ -875,6 +885,9 @@ impl AppState {
 
     /// The session of a list entry, when it is a row.
     pub fn session_at(&self, entry: usize) -> Option<usize> {
+        self.view_index(entry).filter(|&i| i < self.sessions.len())
+    }
+    pub fn view_index(&self, entry: usize) -> Option<usize> {
         match self.sections.entry(entry)? {
             Entry::Row { group, row } => self.groups.get(group)?.rows.get(row).copied(),
             Entry::Heading(_) => None,
@@ -893,7 +906,12 @@ impl AppState {
     }
 
     pub fn select_first(&mut self) {
-        match self.sections.nav(None, mdshared_ui::rows::Nav::Home).and_then(|e| self.session_at(e)) {
+        self.oc_history.selected = None;
+        let first = self.sections.nav(None, mdshared_ui::rows::Nav::Home);
+        if first.is_some_and(|e| self.select_history(e)) {
+            return;
+        }
+        match first.and_then(|e| self.session_at(e)) {
             Some(i) => {
                 let id = self.sessions[i].id.clone();
                 self.select(&id);
@@ -909,6 +927,7 @@ impl AppState {
 
     /// Selects a session and starts reading its preview.
     pub fn select(&mut self, id: &str) {
+        self.oc_history.selected = None;
         if self.selected.as_deref() == Some(id) {
             return;
         }

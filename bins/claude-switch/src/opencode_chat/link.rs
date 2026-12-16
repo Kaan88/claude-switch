@@ -137,6 +137,46 @@ pub(crate) fn resolve_terminal(
     exact: Option<SessionTarget>,
     budget: Duration,
 ) -> Result<Option<SessionTarget>, &'static str> {
+    bounded(budget, move |worker| lookup_terminal(&config, &folder, exact, worker, false))
+}
+
+pub(crate) fn verify_listed(
+    config: LinkConfig,
+    folder: PathBuf,
+    target: SessionTarget,
+    budget: Duration,
+) -> Result<SessionTarget, &'static str> {
+    bounded(budget, move |worker| {
+        lookup_terminal(&config, &folder, Some(target), worker, true)?.ok_or("Session unavailable")
+    })
+}
+
+pub(crate) fn list_all(
+    config: LinkConfig,
+    budget: Duration,
+) -> Result<Vec<(super::types::SessionSummary, PathBuf)>, &'static str> {
+    bounded(budget, move |cancel| {
+        const OFFLINE: &str = "Server unavailable";
+        let registration = config.read_registration().map_err(|_| OFFLINE)?;
+        let ProbeOutcome::Ready { client, .. } = probe_server(&config, registration, cancel) else {
+            return Err(OFFLINE);
+        };
+        let mut listing = super::session::listing::Listing::default();
+        let mut cursor = None;
+        loop {
+            let page = client.call(&Request::AllSessions { cursor }, cancel).map_err(|_| OFFLINE)?;
+            cursor = listing.append_page(&page, None)?;
+            if cursor.is_none() {
+                return Ok(listing.all());
+            }
+        }
+    })
+}
+
+fn bounded<T: Send + 'static>(
+    budget: Duration,
+    work: impl FnOnce(&CancelHandle) -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
     // Health checks, all cursor pages and the final metadata GET share one
     // deadline. Interrupt even a slow response that is still delivering bytes.
     let deadline = std::time::Instant::now() + budget;
@@ -146,7 +186,7 @@ pub(crate) fn resolve_terminal(
     std::thread::Builder::new()
         .name("opencode-restore".into())
         .spawn(move || {
-            let result = lookup_terminal(&config, &folder, exact, &worker);
+            let result = work(&worker);
             let _ = tx.send(result);
         })
         .map_err(|_| "could not start session lookup")?;
@@ -165,6 +205,7 @@ fn lookup_terminal(
     folder: &std::path::Path,
     exact: Option<SessionTarget>,
     cancel: &CancelHandle,
+    root_only: bool,
 ) -> Result<Option<SessionTarget>, &'static str> {
     use super::session::listing::{Listing, WRONG_LOCATION, in_folder};
     const OFFLINE: &str = "start the OpenCode server and retry to verify the saved session";
@@ -195,7 +236,10 @@ fn lookup_terminal(
         .call(&Request::Session { session: target.id.clone() }, cancel)
         .map_err(|_| "could not verify the saved OpenCode session")?;
     let data = &body["data"];
-    if data["id"].as_str() != Some(&target.id) || !in_folder(data, folder, target.project.as_deref()) {
+    if (root_only && (!data["parentID"].is_null() || !data["time"]["archived"].is_null()))
+        || data["id"].as_str() != Some(&target.id)
+        || !in_folder(data, folder, target.project.as_deref())
+    {
         return Err(WRONG_LOCATION);
     }
     Ok(Some(SessionTarget { id: target.id, project: data["projectID"].as_str().map(str::to_owned) }))

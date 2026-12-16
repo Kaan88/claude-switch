@@ -138,6 +138,7 @@ pub fn config() -> Config {
         meaning: Default::default(),
         helpers: Default::default(),
         opencode_chat: false,
+        show_opencode_sessions: true,
         updates: Default::default(),
         welcome_seen: true,
         import_folder: String::new(),

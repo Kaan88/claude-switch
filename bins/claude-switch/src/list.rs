@@ -4,6 +4,7 @@
 pub mod field_chips;
 pub mod grouping;
 pub mod model;
+pub mod opencode;
 pub mod search;
 
 use claude_switch_core::grouping::Mode;
@@ -21,7 +22,7 @@ use mdshared_ui::tokens::legible;
 use crate::state::{AppState, Focus, Msg, Target};
 use model::Filter;
 
-const CONTROLS_H: f32 = 101.0;
+const CONTROLS_H: f32 = 131.0;
 
 /// The controls' height: the field chips add a row while the search box has text.
 fn controls_h(st: &AppState) -> f32 {
@@ -122,7 +123,7 @@ pub fn draw_with(
     let old = p.clip(area);
     let now = now_ms();
     let offset = claude_switch_core::clock::local_offset_minutes();
-    let cursor = st.selected.as_ref().and_then(|id| st.entry_of(id));
+    let cursor = st.selected.as_ref().and_then(|id| st.entry_of(id)).or_else(|| st.history_cursor());
     let first_hit = st.hits.len();
     for i in st.sections.visible() {
         let r = st.sections.rect(area, i);
@@ -260,6 +261,31 @@ fn controls(st: &mut AppState, p: &mut Painter, r: Rect) {
         st.hits.push((rect, target));
         x += (width + gap) * scale;
     }
+    use mdshared_ui::toggle::{self, Toggle};
+    let t = Target::OpenCodeSessions;
+    let line = Rect::new(r.x + 12., r.y + 99., r.w - 24., 28.);
+    let switch = Rect::new(line.x, line.cy() - toggle::TOGGLE_H / 2., toggle::TOGGLE_W, toggle::TOGGLE_H);
+    toggle::draw_toggle(
+        p,
+        &pal,
+        switch,
+        &Toggle::new(st.config.show_opencode_sessions),
+        toggle::Look { hovered: st.hover == Some(t), ..Default::default() },
+    );
+    let x = switch.right() + 8.;
+    let width = p.text(Face::Ui, 12., x, line.cy(), opencode::LABEL, pal.text, line.right() - x);
+    if st.oc_history.failed {
+        p.text(
+            Face::Ui,
+            11.5,
+            x + width + 10.,
+            line.cy(),
+            "Unavailable",
+            pal.muted,
+            (line.right() - x - width - 10.).max(0.),
+        );
+    }
+    st.hits.push((line, t));
     if st.field_chips_shown() {
         field_chips::draw(st, p, r, r.y + CONTROLS_H - 1.0);
     }
@@ -374,6 +400,30 @@ fn row(
     clock: (u64, i32),
 ) -> bool {
     let pal = *st.pal();
+    if let Some((s, folder)) = st.history_at(i) {
+        let area = Rect::new(r.x + 6., r.y + 1., r.w - 12., r.h - 2.);
+        let target = Target::Entry(i);
+        draw_row_fill(p, &pal, area, st.hover == Some(target), st.pressed == Some(target), selected);
+        let x = area.x + 12.;
+        let badge = Rect::new(x, area.cy() + 1., 67., 18.);
+        p.frame(badge, 5., pal.on, pal.line);
+        p.text_center(Face::Semibold, 11., badge, "OpenCode", pal.text);
+        let age = ago_at(clock.0, s.updated, clock.1);
+        let ax = area.right() - 10. - p.measure(Face::Ui, 11.5, &age);
+        p.text(Face::Ui, 11.5, ax, area.cy() - 10., &age, pal.muted, area.right() - ax);
+        p.text(Face::Semibold, 13., x, area.cy() - 10., &s.title, pal.text, (ax - x - 8.).max(0.));
+        p.text(
+            Face::Ui,
+            12.,
+            badge.right() + 7.,
+            badge.cy(),
+            &claude_switch_core::sessions::folder_name(folder),
+            pal.muted,
+            area.right() - badge.right() - 16.,
+        );
+        st.hits.push((r, target));
+        return false;
+    }
     let Some(si) = st.session_at(i) else { return false };
     let s = &st.sessions[si];
     let rr = Rect::new(r.x + 6.0, r.y + 1.0, r.w - 12.0, r.h - 2.0);
@@ -551,12 +601,9 @@ pub fn key(st: &mut AppState, k: &mdshared_ui::keys::KeyName) -> bool {
         KeyName::End => Nav::End,
         _ => return false,
     };
-    let cursor = st.selected.clone().and_then(|id| st.entry_of(&id));
-    if let Some(e) = st.sections.nav(cursor, nav)
-        && let Some(si) = st.session_at(e)
-    {
-        let id = st.sessions[si].id.clone();
-        st.select(&id);
+    let cursor = st.selected.clone().and_then(|id| st.entry_of(&id)).or_else(|| st.history_cursor());
+    if let Some(e) = st.sections.nav(cursor, nav) {
+        click(st, e);
         st.sections.scroll = st.sections.reveal(e);
     }
     true
@@ -575,7 +622,9 @@ pub fn click(st: &mut AppState, entry: usize) {
             }
         }
         Some(Entry::Row { .. }) => {
-            if let Some(si) = st.session_at(entry) {
+            if !st.select_history(entry)
+                && let Some(si) = st.session_at(entry)
+            {
                 let id = st.sessions[si].id.clone();
                 st.select(&id);
             }

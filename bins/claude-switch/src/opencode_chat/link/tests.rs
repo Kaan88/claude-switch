@@ -847,3 +847,51 @@ fn undo_with_files_rechecks_project_before_writing() {
     assert_eq!(server.requests().len(), 1);
     assert_eq!(server.requests()[0].method, "GET");
 }
+
+#[test]
+fn all_folders_pages_are_read_only_and_recheck_project_and_root() {
+    let dir = Scratch::created("oc-list");
+    let reg = dir.join("service.json");
+    let server = FakeServer::start("local", "2.5.1");
+    server.write_registration(&reg);
+    let config = fast_config(reg);
+    let row = json!({"id":"ses_one","title":"History","location":{"directory":dir.join("")},"projectID":"p","time":{"updated":8}});
+    let mut child = row.clone();
+    child["id"] = json!("ses_child");
+    child["parentID"] = json!("ses_one");
+    let mut archived = row.clone();
+    archived["id"] = json!("ses_archived");
+    archived["time"]["archived"] = json!(12);
+    let respond = |path: &str, body: Value| server.on_next("GET", path, ResponseAction::Json { status: 200, body });
+    respond("/api/session?limit=100", json!({"data":[child,archived],"cursor":{"next":"page+2"}}));
+    respond("/api/session?limit=100&cursor=page%2B2", json!({"data":[row]}));
+    let rows = super::list_all(config.clone(), TEST_TIMEOUT).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.id, "ses_one");
+    for (key, value) in
+        [("projectID", json!("other")), ("parentID", json!("ses_parent")), ("location", json!({"directory":"wrong"}))]
+    {
+        let mut moved = row.clone();
+        moved[key] = value;
+        respond("/api/session/ses_one", json!({"data":moved}));
+        let target = crate::opencode_chat::types::SessionTarget { id: "ses_one".into(), project: Some("p".into()) };
+        assert!(super::verify_listed(config.clone(), rows[0].1.clone(), target, TEST_TIMEOUT).is_err());
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn all_folders_stalled_page_has_one_deadline() {
+    let dir = Scratch::created("oc-list-timeout");
+    let reg = dir.join("service.json");
+    let server = FakeServer::start("local", "2.5.1");
+    server.write_registration(&reg);
+    server.on_next(
+        "GET",
+        "/api/session",
+        ResponseAction::Slow { delay: Duration::from_secs(5), inner: Box::new(ResponseAction::Empty { status: 204 }) },
+    );
+    let start = std::time::Instant::now();
+    assert!(super::list_all(fast_config(reg), Duration::from_millis(250)).unwrap_err().contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}

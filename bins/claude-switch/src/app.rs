@@ -177,6 +177,10 @@ impl AppState {
                 self.save_config();
                 self.rebuild_after_mode_change();
             }
+            Target::OpenCodeSessions => {
+                self.set_opencode_sessions(!self.config.show_opencode_sessions);
+                self.save_config();
+            }
             Target::ListGrouping => {
                 use claude_switch_core::grouping::Mode;
                 match self.list_mode() {
@@ -669,9 +673,11 @@ impl AppState {
                 {
                     return;
                 }
-                let row = self.session_at(e).is_some();
+                let row = self.view_index(e).is_some();
                 list::click(self, e);
-                if clicks == 2 && row {
+                if clicks == 2 && self.history_at(e).is_some() {
+                    self.command(cx.now(), actions::OPEN_LAST, None);
+                } else if clicks == 2 && row {
                     self.command(cx.now(), actions::row_double_click(cx.mods().shift), None);
                 }
             }

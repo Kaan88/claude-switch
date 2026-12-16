@@ -183,6 +183,10 @@ pub enum Pending {
         piece: crate::helpers_offer::Piece,
         yes_then: Option<&'static str>,
     },
+    OpenHistory {
+        target: crate::opencode_chat::types::SessionTarget,
+        folder: std::path::PathBuf,
+    },
     RestartOpenCode(crate::opencode_status::Restart),
     /// Open an OpenCode chat session in a companion terminal tab after the one-time server warning.
     OpenOpencodeTerminal {
@@ -922,6 +926,10 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::UnarchiveAll) => st.unarchive(now, None),
             (OK | CANCEL, Pending::UseHelper { piece, yes_then }) => st.answer_helper(piece, id == OK, yes_then),
             (OK | CANCEL, Pending::RestartOpenCode(request)) => st.confirm_restart_opencode(request, id == OK),
+            (OK, Pending::OpenHistory { target, folder }) => {
+                st.opencode_terminal_warned = true;
+                st.verify_history(target, folder, false);
+            }
             (OK, Pending::OpenOpencodeTerminal { tab, session, folder }) => {
                 st.confirm_open_opencode_terminal(tab, session, folder);
             }

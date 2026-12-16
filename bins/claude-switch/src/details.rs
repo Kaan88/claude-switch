@@ -32,6 +32,21 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let pal = *st.pal();
     p.fill(area, pal.page);
     st.details_scroll.area = area;
+    if let Some((s, path)) = st.history_cursor().and_then(|e| st.history_at(e)) {
+        let old = p.clip(area);
+        let x = area.x + PAD;
+        let w = area.w - 2. * PAD;
+        let y = area.y + 24.;
+        p.text(Face::Semibold, 13., x, y, "OpenCode", pal.accent, w);
+        let y = y + 22.;
+        let y = y + p.paragraph_wrapped(Face::Semibold, 18., x, y, w, &s.title, pal.text, Wrap::Words) + 6.;
+        let y = y
+            + p.paragraph_wrapped(Face::Mono, 12., x, y, w, &path.display().to_string(), pal.muted, Wrap::Anywhere)
+            + 16.;
+        p.text(Face::Ui, 13., x, y, "Double-click the session or press Enter to open it.", pal.muted, w);
+        p.restore(old);
+        return;
+    }
     let Some(s) = st.selected_session().cloned() else {
         let text = if st.scanned { "Select a session on the left." } else { "" };
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);

@@ -57,8 +57,36 @@ as the fallback. There is no web view or OpenCode crate dependency.
   chat IDs and terminals launched in that batch. Earlier terminal launch hints cannot block a
   chat from reopening. Saved split shells reopen in their own tabs
   when the main pane becomes a chat or reuses another tab.
-- The Sessions list and the session rows in the command palette come from Claude’s transcripts.
-  OpenCode history is fetched on demand and stays out of that index.
+
+## Sessions and the command palette
+
+**Show OpenCode sessions** is on by default. Use the switch below the filters in Sessions
+or the same switch in **Settings → OpenCode**, just below the chat preference. It controls
+both Sessions and Ctrl+K. Turning it off removes the OpenCode rows and leaves Claude’s
+selection, transcript index and scan alone. The chat’s folder-specific `/sessions` picker
+works either way.
+
+With **All** selected, look for the **OpenCode** badge beside the folder. Search by title
+or folder, including `title:` and `in:`. The palette searches titles and shows OpenCode
+and the folder in the hint. The rows use the server’s last update time. Claude’s pins,
+threads and group order stay in place. Claude-only filters and conversation search,
+handover, usage and account history use only Claude sessions.
+
+The list refreshes in the background on enable and alongside a normal refresh. It reads
+the chat server registration, checks compatibility and walks `GET /api/session` without a
+directory filter. All pages share a five-second deadline. Only unarchived root sessions
+are shown. A missing server, timeout or error leaves the list with a quiet **Unavailable**
+beside the switch. Listing never starts a server, invokes the CLI or writes OpenCode data.
+
+Press Enter, double-click a row or choose it in Ctrl+K. Switch reuses an open tab when
+possible. A terminal’s launch ID and folder are the only available hint if someone
+changed sessions inside the terminal. For a new tab, **Use Switch's own chat for new
+OpenCode tabs** chooses native chat or `opencode --session`. The first terminal launch
+asks for confirmation. Switch verifies the ID, directory, project and root status before
+opening, after any confirmation. Switching tabs while verification runs cancels the choice.
+
+The private live harness’s `live_18` scenario creates sessions in two folders, lists both
+and verifies each target. Run it through `tools/opencode-record/live.py` only.
 
 ## Decisions
 

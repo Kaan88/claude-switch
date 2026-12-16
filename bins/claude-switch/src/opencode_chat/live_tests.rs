@@ -1538,3 +1538,23 @@ fn live_17_sessions_lists_project_and_opens_exact_history_in_another_chat() {
     source.drain();
     assert!(source.status.session.is_none() && source.items.is_empty());
 }
+
+#[test]
+#[ignore = "live test: run via tools/opencode-record/live.py"]
+fn live_18_sessions_all_folders_and_verified_open() {
+    let reg = require_temp_path("OPENCODE_LIVE_SERVICE_JSON");
+    let folder = require_temp_path("OPENCODE_LIVE_WORKSPACE");
+    let other = folder.join("other-folder");
+    std::fs::create_dir_all(&other).unwrap();
+    let seeds = [folder, other].map(|dir| (seed_session_with_permissions(&reg, &dir, json!([])), dir));
+    let config = live_hub_config(reg).link;
+    let budget = Duration::from_secs(5);
+    let rows = super::link::list_all(config.clone(), budget).unwrap();
+    for (id, dir) in seeds {
+        let (row, path) = rows.iter().find(|(row, _)| row.id == id).expect("root listed");
+        assert!(super::session::listing::same_folder(path, &dir));
+        assert!(!row.title.is_empty() && row.updated > 0);
+        let target = super::types::SessionTarget { id, project: row.project.clone() };
+        assert_eq!(super::link::verify_listed(config.clone(), dir, target.clone(), budget).unwrap(), target);
+    }
+}

@@ -487,6 +487,9 @@ pub trait Port: Send {
 /// subagent's permission is answered on the subagent's session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    AllSessions {
+        cursor: Option<String>,
+    },
     Sessions {
         folder: PathBuf,
         cursor: Option<String>,
