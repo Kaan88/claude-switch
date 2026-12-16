@@ -756,3 +756,37 @@ fn host_commit_routing_does_not_carry_state_across_opencode_tab_switches() {
 
 #[path = "integration_tests.rs"]
 mod integration_tests;
+
+#[test]
+fn verified_picker_moves_the_existing_session_tab_with_its_draft_and_unsent() {
+    use crate::opencode_chat::types::SessionTarget;
+    let mut st = demo();
+    let old = std::env::temp_dir().join("old");
+    let new = std::env::temp_dir().join("new");
+    let unsent = vec![Unsent::new("msg_pending", "unconfirmed")];
+    let stale = st
+        .open_opencode_chat_tab(
+            Attach {
+                folder: old,
+                session: Some("ses_moved".into()),
+                project: Some("before".into()),
+                unsent: unsent.clone(),
+                ..Default::default()
+            },
+            Some("draft with spaces  ".into()),
+        )
+        .unwrap();
+    let source = st.open_opencode_chat_tab(Attach { folder: new.clone(), ..Default::default() }, None).unwrap();
+    let target = SessionTarget { id: "ses_moved".into(), project: Some("after".into()) };
+    st.apply_opencode_actions(source, Instant::now(), vec![HostAction::OpenSession(Some(target))]);
+    assert_eq!(st.tabs.active, Some(stale));
+    assert_eq!(st.tabs.list.len(), 2);
+    let pane = st.tabs.shown().unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(pane.draft().as_deref(), Some("draft with spaces  "));
+    let attach = pane.attach();
+    assert_eq!(attach.folder, new);
+    assert_eq!(attach.project.as_deref(), Some("after"));
+    assert_eq!(attach.unsent, unsent);
+    assert!(st.tabs.get(source).unwrap().opencode_chat_session().is_none());
+    assert!(!st.toasts.is_empty());
+}

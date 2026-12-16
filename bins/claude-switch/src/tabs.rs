@@ -99,6 +99,8 @@ pub struct Tab {
     /// Companion terminal tab opened via "Open in terminal" from an OpenCode chat tab for this
     /// session id; excluded from folder-based restore while its chat tab exists.
     pub opencode_companion: Option<String>,
+    /// Until a restored terminal's picker is confirmed, autosave the original terminal row.
+    pub(crate) pending_opencode: Option<Box<crate::resume_tabs::PendingTerminal>>,
     /// A Codex CLI tab (`codex_open`). Its folder is in [`Self::folder`]; not a Claude session.
     pub codex: bool,
     /// The folder the tab's program was started in, whatever it is (new panes start there).
@@ -413,6 +415,7 @@ impl Tabs {
             opencode: None,
             opencode_chat: None,
             opencode_companion: None,
+            pending_opencode: None,
             codex: false,
             attention: Default::default(),
             folder: None,

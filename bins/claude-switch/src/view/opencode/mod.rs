@@ -172,6 +172,7 @@ pub struct OpenCodePane {
     defer_checkpoint: bool,
     composer: Composer,
     browse_on_ready: bool,
+    terminal_picker: bool,
     started_with: Option<String>,
     asks: Asks,
     panel: SidePanel,
@@ -245,6 +246,7 @@ impl OpenCodePane {
             defer_checkpoint: false,
             composer: Composer::new(draft),
             browse_on_ready: false,
+            terminal_picker: false,
             started_with: None,
             asks: Asks::default(),
             panel: SidePanel::default(),
@@ -942,7 +944,7 @@ impl OpenCodePane {
                 && (self.status.wrong_location || (self.draft().is_empty() && self.status.session.is_none()))
             {
                 let action = self.composer.browse_sessions(&self.status);
-                self.composer.mark_started_with(self.started_with.take());
+
                 self.handle_composer_action(action, now);
             }
         }
@@ -1522,6 +1524,7 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::ListSessions(request) => {
+                self.composer.mark_started_with(self.started_with.clone());
                 if !self.port.send(Command::ListSessions { request }) {
                     let list = crate::opencode_chat::types::SessionList {
                         request,
@@ -2505,6 +2508,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
 
 impl ChatPane for OpenCodePane {
     fn browse_sessions_when_ready(&mut self, started_with: Option<String>) {
+        self.terminal_picker = true;
         self.started_with = started_with;
         self.browse_on_ready = true;
     }
@@ -2583,7 +2587,14 @@ impl ChatPane for OpenCodePane {
 
     fn leave_tab(&mut self) {
         self.lost_press();
-        self.composer.leave_tab();
+        self.composer.leave_tab(self.terminal_picker);
+        if !self.terminal_picker {
+            self.browse_on_ready = false;
+        }
+    }
+
+    fn session_chosen(&mut self) {
+        self.terminal_picker = false;
         self.browse_on_ready = false;
         self.started_with = None;
     }

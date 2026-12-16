@@ -805,7 +805,8 @@ fn terminal_launch_is_a_labelled_hint_and_requires_a_new_enter_press() {
         Some(SessionCheck { request: 2, target: Ok(SessionTarget { id: "ses_A".into(), project: None }) });
     port.push(Update::Status(Box::new(st)));
     assert!(ChatPane::drain(&mut pane, now).actions.is_empty());
-    assert!(pane.composer.picker_kind().is_none());
+    assert!(pane.composer.picker_kind().is_some(), "the terminal picker remains disarmed");
+    assert!(port.take_commands().is_empty());
 }
 
 #[test]
@@ -835,4 +836,27 @@ fn toolbar_keeps_whitespace_and_unrelated_tokens_for_all_commands() {
             assert!(!port.take_commands().iter().any(|c| matches!(c, Command::Compact { .. } | Command::Slash { .. })));
         }
     }
+}
+
+#[test]
+fn loading_sessions_preserves_new_session_over_terminal_hint() {
+    use crate::opencode_chat::types::{SessionList, SessionSummary};
+    use crate::opencode_chat_tab::ChatPane;
+    let port = TestPort::default();
+    let mut status = Status { link: LinkState::Ready { version: "2.5.1".into() }, ..Default::default() };
+    port.push(Update::Status(Box::new(status.clone())));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    pane.browse_sessions_when_ready(Some("ses_A".into()));
+    paint(&mut pane);
+    let now = Instant::now();
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    status.sessions = Some(SessionList {
+        request: 1,
+        rows: Ok([SessionSummary { id: "ses_A".into(), title: "Original".into(), updated: 1, project: None }].into()),
+    });
+    port.push(Update::Status(Box::new(status)));
+    pane.drain();
+    paint(&mut pane);
+    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now), Some(PaneEvent::NewSession));
+    assert_eq!(port.take_commands(), [Command::ListSessions { request: 1 }]);
 }

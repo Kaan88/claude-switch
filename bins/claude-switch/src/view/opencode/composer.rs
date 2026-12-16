@@ -688,8 +688,17 @@ impl Composer {
         }
     }
 
-    pub fn leave_tab(&mut self) {
-        self.picker = None;
+    pub fn leave_tab(&mut self, keep_sessions: bool) {
+        // A terminal confirmation belongs to this tab. A verification in flight
+        // must never take focus after leaving it, even if its reply arrives late.
+        if keep_sessions && self.picker_kind() == Some(PickerKind::Sessions) {
+            if let Some(picker) = &mut self.picker {
+                picker.checking = None;
+                picker.cascade.cancel_wait();
+            }
+        } else {
+            self.picker = None;
+        }
         self.slash.close();
         self.editor.close_menu();
     }
@@ -724,6 +733,9 @@ impl Composer {
         picker.waiting = None;
         let anchor =
             self.hits.iter().find(|(_, h)| *h == ToolbarHit::Commands).map_or(self.layout.toolbar, |(r, _)| *r);
+        // New session is the only selectable row during loading. An explicit
+        // keyboard or pointer selection takes priority over the launch hint.
+        let chose_new = picker.cascade.menu(0).is_some_and(|menu| menu.hover == Some(0));
         let mut cascade = build_sessions_cascade(anchor, status, Some(list), picker.started_with.as_deref());
         cascade.set_high_contrast(self.high_contrast);
         if let Some(old) = picker.cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
@@ -731,7 +743,9 @@ impl Composer {
         {
             std::mem::swap(old, new);
         }
-        if let Some(id) = &picker.started_with
+        if chose_new {
+            cascade.highlight(0, 0);
+        } else if let Some(id) = &picker.started_with
             && let Ok(rows) = &list.rows
             && cascade.menu(0).is_some_and(|menu| menu.query().is_empty())
             && let Some(i) = rows.iter().position(|row| &row.id == id)

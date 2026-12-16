@@ -296,6 +296,9 @@ impl RestoreApproval {
     }
 }
 
+/// Keep the saved terminal intact while a chat is only showing its session picker.
+pub(crate) struct PendingTerminal(Entry);
+
 enum OpenCodeRestore {
     New(u64),
     Reused(u64),
@@ -402,8 +405,13 @@ pub struct Restore {
     pending: VecDeque<Entry>,
     /// Explicit choice for OpenCode sessions in this reopen batch, including across pauses.
     opencode_choice: Option<bool>,
+    /// Only launches in this batch are evidence for suppressing a duplicate.
+    /// An older terminal may have switched sessions internally.
+    opencode_launches: HashMap<String, u64>,
     #[cfg(test)]
     test_opencode_registration: Option<PathBuf>,
+    #[cfg(test)]
+    test_opencode_budget: Option<std::time::Duration>,
     waiting: Option<Entry>,
     pause: Option<RestorePause>,
     profile_wait: bool,
@@ -907,6 +915,13 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                 let project = attach.project.filter(|s| crate::opencode_chat_tab::valid_id(s));
                 let draft = pane.draft().filter(|s| !s.is_empty());
                 let unsent = clean_oc_unsent(&attach.unsent);
+                if let Some(saved) = &t.pending_opencode
+                    && session.is_none()
+                    && draft.is_none()
+                    && unsent.is_empty()
+                {
+                    return Some(Entry { active: tabs.active == Some(t.id), ..saved.0.clone() });
+                }
                 return Some(Entry::opencode_chat(
                     attach.folder,
                     tabs.active == Some(t.id),
@@ -1660,6 +1675,7 @@ impl AppState {
         }
         self.restore.pending.clear();
         self.restore.opencode_choice = None;
+        self.restore.opencode_launches.clear();
         self.restore.waiting = None;
         self.restore.offered_approval = None;
         self.restore.pause = None;
@@ -1784,6 +1800,16 @@ impl AppState {
         if !self.scanned || self.restore.started || self.restore.pending.is_empty() {
             return;
         }
+        // Keep the order within each group. Claude restores (including their
+        // confirmations and profile checks) never queue behind an OpenCode probe.
+        if self
+            .restore
+            .pending
+            .iter()
+            .any(|row| row.opencode && !row.reopens_in_chat(self.restore.opencode_choice, self.config.opencode_chat))
+        {
+            self.restore.pending.make_contiguous().sort_by_key(|row| row.opencode);
+        }
         self.restore.timed_out_programs.clear();
         self.restore.initial = self.tabs.active;
         self.restore.started = true;
@@ -1864,6 +1890,7 @@ impl AppState {
         self.restore.active = None;
         self.restore.initial = None;
         self.restore.opencode_choice = None;
+        self.restore.opencode_launches.clear();
         if !failures.is_empty() {
             self.toast(format!("{TOAST_PREFIX}{}", failures.join("; ")), now);
         }
@@ -2239,16 +2266,15 @@ impl AppState {
             self.restore_opencode(&item, Err("no test registration"));
             return false;
         }
-        if !item.cwd.is_dir() {
-            self.restore_opencode(&item, Err("folder unavailable"));
-            return false;
-        }
+        let budget = std::time::Duration::from_secs(5);
+        #[cfg(test)]
+        let budget = self.restore.test_opencode_budget.unwrap_or(budget);
         // The paused row remains part of autosaves. Never probe or start a server on the UI thread.
         let folder = item.cwd.clone();
         let project = item.opencode_chat.as_ref().and_then(|oc| oc.project.clone());
         match Job::start(self.wake_fn(), move |_, _| {
             let config = crate::opencode_chat::link::LinkConfig { registration_path, ..Default::default() };
-            crate::opencode_chat::link::resolve_terminal(&config, &folder, exact.as_deref(), project.as_deref())
+            crate::opencode_chat::link::resolve_terminal(config, folder, exact, project, budget)
         }) {
             Ok(job) => {
                 self.restore.pause = Some(RestorePause::OpenCode(Box::new(item), job));
@@ -2312,7 +2338,7 @@ impl AppState {
         if let Some(sid) = session {
             let label = crate::opencode_tab::label(&item.cwd);
             if let Some(tab) = self.tabs.list.iter().find(|t| {
-                t.opencode_companion.as_deref() == Some(sid)
+                self.restore.opencode_launches.get(sid) == Some(&t.id)
                     || t.opencode_chat.as_ref().is_some_and(|pane| {
                         let a = pane.attach();
                         a.session.or(a.planned_session).as_deref() == Some(sid)
@@ -2345,8 +2371,12 @@ impl AppState {
             }
         }
         if !chat {
-            let start = resolved.map_or(Start::Fresh, Start::Session);
-            return self.open_opencode_tab(&item.cwd, start).map(OpenCodeRestore::New);
+            let start = resolved.clone().map_or(Start::Fresh, Start::Session);
+            let id = self.open_opencode_tab(&item.cwd, start)?;
+            if let Some(sid) = resolved {
+                self.restore.opencode_launches.insert(sid, id);
+            }
+            return Ok(OpenCodeRestore::New(id));
         }
         if let Some(oc) = &item.opencode_chat {
             let attach = Attach {
@@ -2358,7 +2388,9 @@ impl AppState {
             };
             return self.open_opencode_chat_tab(attach, oc.draft.clone()).map(OpenCodeRestore::New);
         }
-        self.browse_project_chat(item.cwd.clone(), item.opencode_companion.clone()).map(OpenCodeRestore::New)
+        let id = self.browse_project_chat(item.cwd.clone(), item.opencode_companion.clone())?;
+        self.tabs.get_mut(id).unwrap().pending_opencode = Some(Box::new(PendingTerminal(item.clone())));
+        Ok(OpenCodeRestore::New(id))
     }
 
     /// A row that could not be reopened, and what it held typed in its message box, is never
@@ -3685,6 +3717,181 @@ mod tests {
         let tab = app.tabs.shown().unwrap();
         assert!(tab.is_opencode_chat());
         assert!(tab.opencode_chat_session().is_none(), "a folder alone cannot identify a session");
+    }
+
+    #[test]
+    fn batch_reopen_keeps_each_pending_picker_hint_and_original_terminal_snapshot() {
+        use crate::opencode_chat::types::{Command, LinkState, Port, SessionList, SessionSummary, Status, Update};
+        use crate::opencode_chat_tab::DrawCtx;
+        use crate::view::{Reading, look, opencode::OpenCodePane};
+        use mdshared_ui::{
+            gfx::{Gfx, Painter, Rect},
+            host::KeyPress,
+            keys::KeyName,
+            theme::DARK,
+        };
+        use std::sync::{Arc, Mutex};
+        struct PickerPort {
+            updates: Mutex<Vec<Update>>,
+            choices: Arc<Mutex<Vec<String>>>,
+        }
+        fn ready() -> Status {
+            Status { link: LinkState::Ready { version: "2.5.1".into() }, ..Default::default() }
+        }
+        impl Port for PickerPort {
+            fn send(&self, command: Command) -> bool {
+                match command {
+                    Command::ListSessions { request } => {
+                        let rows = ["ses_A", "ses_B"].map(|id| SessionSummary {
+                            id: id.into(),
+                            title: id.into(),
+                            updated: 1,
+                            project: None,
+                        });
+                        self.updates.lock().unwrap().push(Update::Status(Box::new(Status {
+                            sessions: Some(SessionList { request, rows: Ok(rows.into()) }),
+                            ..ready()
+                        })));
+                    }
+                    Command::CheckSession { session, .. } => self.choices.lock().unwrap().push(session),
+                    _ => panic!("unexpected command"),
+                }
+                true
+            }
+            fn drain(&self) -> Vec<Update> {
+                std::mem::take(&mut *self.updates.lock().unwrap())
+            }
+        }
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.scanned = true;
+        let choices = Arc::new(Mutex::new(Vec::new()));
+        let log = choices.clone();
+        app.opencode_pane_factory = Some(Box::new(move |attach, _, _| {
+            let port =
+                PickerPort { updates: Mutex::new(vec![Update::Status(Box::new(ready()))]), choices: log.clone() };
+            Box::new(OpenCodePane::with_attach(Box::new(port), attach, String::new()))
+        }));
+        let original = ["ses_A", "ses_B"].map(|sid| Entry {
+            opencode_companion: Some(sid.into()),
+            ..Entry::opencode(std::env::temp_dir(), sid == "ses_A")
+        });
+        app.restore.pending = original.clone().into();
+        let now = Instant::now();
+        app.restore_with_opencode(now, true);
+        assert_eq!(decode(&encode(snapshot(&app.tabs))), VecDeque::from(original.clone()));
+        let ids = [app.tabs.list[0].id, app.tabs.list[1].id];
+        let ctx = DrawCtx {
+            now,
+            mouse: (-1., -1.),
+            focused: true,
+            motion: false,
+            blink: None,
+            diff: look::Diff::from_ansi(&app.term_colours.0.ansi),
+            scheme: app.term_colours.0,
+            reading: Reading::from_key(&app.win_file.chat_reading),
+            high_contrast: false,
+        };
+        let mut bmp = mdshared_text::Bitmap::new(900, 700);
+        let mut gfx = Gfx::new();
+        for id in ids {
+            app.show_tab(id);
+            let pane = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap();
+            pane.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.), &DARK, Rect::new(0., 0., 900., 700.), ctx);
+            pane.drain(now);
+        }
+        for id in ids {
+            app.show_tab(id);
+            let pane = app.tabs.shown_mut().unwrap().opencode_chat.as_mut().unwrap();
+            let mut key = KeyPress { name: Some(KeyName::Enter), mods: Default::default(), text: None, repeat: true };
+            pane.key(now, &key);
+            key.repeat = false;
+            pane.key(now, &key);
+        }
+        assert_eq!(*choices.lock().unwrap(), ["ses_A", "ses_B"]);
+        app.show_tab(ids[0]);
+        assert_eq!(rows(&app.tabs, true), original);
+        app.apply_opencode_actions(ids[0], now, vec![crate::opencode_chat_tab::HostAction::OpenSession(None)]);
+        assert_eq!(app.tabs.list.len(), 3, "New session opens a separate tab");
+        let saved = snapshot(&app.tabs);
+        assert!(saved[0].opencode_chat.is_some());
+        assert_eq!(saved[1], original[1]);
+    }
+
+    #[test]
+    fn claude_restores_before_stalled_opencode_page_and_lookup_times_out() {
+        use crate::opencode_chat::fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let dir = crate::testing::Scratch::created("oc-restore-stall");
+        let reg = dir.join("service.json");
+        let server = FakeServer::start("private", "2.5.1");
+        server.write_registration(&reg);
+        let (entered, wait) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        server.on_next(
+            "GET",
+            "/api/session",
+            ResponseAction::Json {
+                status: 200,
+                body: json!({
+                    "data":[{"id":"ses_a","location":{"directory":dir.to_path_buf()}}],
+                    "cursor":{"next":"second"}
+                }),
+            },
+        );
+        server.on_next(
+            "GET",
+            "/api/session?cursor=second&limit=100",
+            ResponseAction::Gate {
+                entered,
+                release: Arc::new(Mutex::new(gate)),
+                inner: Box::new(ResponseAction::Json { status: 200, body: json!({"data":[]}) }),
+            },
+        );
+        let mut app = AppState::new(Source::Demo, None, Default::default());
+        app.apply_scan(crate::demo::scan(&app.config));
+        let id = app.sessions[2].id.clone();
+        app.restore.pending = [Entry::opencode(dir.to_path_buf(), false), Entry { active: true, ..entry(&id) }].into();
+        app.restore.test_opencode_registration = Some(reg);
+        app.restore.test_opencode_budget = Some(Duration::from_secs(1));
+        let start = Instant::now();
+        app.restore_with_opencode(start, false);
+        assert!(app.tabs.list.iter().any(|t| t.resume_id.as_deref() == Some(id.as_str())));
+        wait.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(app.restore.started);
+        while app.restore.started {
+            assert!(start.elapsed() < Duration::from_secs(4), "a page stalled the batch");
+            app.continue_paused_restore(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(release);
+        assert_eq!(app.tabs.list.len(), 1);
+        assert_eq!(app.restore.retry_count(), 1);
+        assert_eq!(app.tabs.shown().unwrap().resume_id.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn live_terminal_hint_does_not_shadow_saved_chat_or_its_draft() {
+        for draft in [None, Some("keep my draft".to_owned())] {
+            let mut app = AppState::new(Source::Demo, None, Default::default());
+            app.scanned = true;
+            let folder = std::env::temp_dir();
+            let terminal = app.open_opencode_tab(&folder, crate::opencode_tab::Start::Session("ses_A".into())).unwrap();
+            let chat = OpenCodeChatRow {
+                session: Some("ses_A".into()),
+                planned_session: None,
+                project: None,
+                draft: draft.clone(),
+                unsent: vec![],
+            };
+            app.restore.pending.push_back(Entry::opencode_chat(folder, true, chat, 0));
+            app.restore_with_opencode(Instant::now(), true);
+            assert_eq!(app.restore.retry_count(), 0);
+            let shown = app.tabs.shown().unwrap();
+            assert_ne!(shown.id, terminal);
+            assert_eq!(shown.opencode_chat_session().as_deref(), Some("ses_A"));
+            assert_eq!(shown.opencode_chat.as_ref().unwrap().draft(), draft);
+        }
     }
 
     #[test]
