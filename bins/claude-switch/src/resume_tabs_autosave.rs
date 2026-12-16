@@ -71,26 +71,26 @@ pub(crate) struct Done {
 
 /// Retries of one file after a failed write.
 #[derive(Default)]
-struct Retry {
+pub(super) struct Retry {
     reported: bool,
     failures: u32,
     at: Option<Instant>,
 }
 
 impl Retry {
-    fn waiting(&self, now: Instant) -> bool {
+    pub(super) fn waiting(&self, now: Instant) -> bool {
         self.at.is_some_and(|at| at > now)
     }
 
     /// True when this failure is to be reported (the first since the last success).
-    fn failed(&mut self, now: Instant) -> bool {
+    pub(super) fn failed(&mut self, now: Instant) -> bool {
         let wait = BACKOFF.saturating_mul(1 << self.failures.min(5)).min(BACKOFF_MAX);
         self.failures += 1;
         self.at = Some(now + wait);
         !std::mem::replace(&mut self.reported, true)
     }
 
-    fn succeeded(&mut self) {
+    pub(super) fn succeeded(&mut self) {
         *self = Self::default();
     }
 }
@@ -101,7 +101,7 @@ pub struct Autosave {
     pub due: Option<Instant>,
     /// window.ini as this window last read or wrote it.
     window: Option<String>,
-    tabs_retry: Retry,
+    pub(super) tabs_retry: Retry,
     window_retry: Retry,
     /// The write under way on the writer thread.
     pub(crate) writing: Option<Ticket<Done>>,
@@ -128,6 +128,13 @@ pub struct Autosave {
     adopted: Vec<Left>,
     /// Older side files already superseded by the files we are adopting.
     pub(super) absorbed: std::collections::BTreeSet<String>,
+    /// Monotonic counter bumped whenever an OpenCode tab stages a Send / TakeBack checkpoint.
+    opencode_gen: u64,
+    /// `opencode_gen` captured by the currently running `self.writing` write (0 when none).
+    writing_opencode_gen: u64,
+    /// OpenCode tabs `(tab_id, required_gen)` waiting for a completed disk write before
+    /// dispatching their staged Send / TakeBack commands.
+    pending_opencode: Vec<(u64, u64)>,
 }
 
 impl Autosave {
@@ -256,6 +263,104 @@ impl AppState {
         self.autosave_write(None, window, None, now);
     }
 
+    /// Stages an OpenCode Send/TakeBack checkpoint for `tab_id` and guarantees the staged command
+    /// is never dispatched until a disk write carrying that record has completed (or immediately
+    /// when saved-tab persistence is disabled). If another write is in flight, queues behind it.
+    pub(crate) fn checkpoint_opencode(&mut self, tab_id: u64, now: Instant) {
+        if self.quit {
+            return;
+        }
+        self.autosave.opencode_gen += 1;
+        let seq = self.autosave.opencode_gen;
+        if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+            pane.tag_staged_ops(seq);
+        } else {
+            return;
+        }
+        self.autosave.pending_opencode.push((tab_id, seq));
+        self.autosave_collect(now);
+        let _ = self.drive_opencode_checkpoints(now);
+    }
+
+    fn drive_opencode_checkpoints(&mut self, now: Instant) -> bool {
+        if self.autosave.pending_opencode.is_empty() || self.quit {
+            return false;
+        }
+        if self.autosave.writing.is_some() {
+            self.autosave.due = Some(now);
+            return false;
+        }
+        let target_gen = self.autosave.opencode_gen;
+        let persistence_disabled = self.source.window_file().is_none()
+            || (self.win_file.restore_tabs == RestoreTabs::Never && !self.restore.after_update);
+        if persistence_disabled {
+            return self.dispatch_opencode_checkpoints(target_gen, now);
+        }
+        // Cut short any backoff after a prior write failure: this save was explicitly requested.
+        self.autosave.tabs_retry.at = None;
+        let side = self.side_plan(now);
+        let tabs = self.tabs_plan(now);
+        if side.is_none() && tabs.is_none() {
+            return self.rollback_opencode_checkpoints(
+                target_gen,
+                "Could not save before sending — the message is still in the box.",
+                now,
+            );
+        }
+        self.autosave_write(tabs, None, side, now)
+    }
+
+    fn dispatch_opencode_checkpoints(&mut self, up_to_gen: u64, now: Instant) -> bool {
+        let mut ready_tabs = Vec::new();
+        self.autosave.pending_opencode.retain(|&(tab_id, req_gen)| {
+            if req_gen <= up_to_gen {
+                if !ready_tabs.contains(&tab_id) {
+                    ready_tabs.push(tab_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if ready_tabs.is_empty() {
+            return false;
+        }
+        for tab_id in ready_tabs {
+            if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+                let _ = pane.dispatch_staged_ops(up_to_gen);
+            }
+        }
+        self.autosave_soon(now);
+        true
+    }
+
+    fn rollback_opencode_checkpoints(&mut self, up_to_gen: u64, notice: &str, now: Instant) -> bool {
+        let mut failed_tabs = Vec::new();
+        self.autosave.pending_opencode.retain(|&(tab_id, req_gen)| {
+            if req_gen <= up_to_gen {
+                if !failed_tabs.contains(&tab_id) {
+                    failed_tabs.push(tab_id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if failed_tabs.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for tab_id in failed_tabs {
+            if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|t| t.opencode_chat.as_mut()) {
+                changed |= pane.rollback_staged_ops(up_to_gen, notice);
+            }
+        }
+        if changed {
+            self.autosave_soon(now);
+        }
+        changed
+    }
+
     /// Hands the planned writes to the writer thread (in tests: writes them here and applies the
     /// result). True when something was shown.
     fn autosave_write(
@@ -268,9 +373,15 @@ impl AppState {
         if tabs.is_none() && window.is_none() && side.is_none() {
             return false;
         }
+        let captured_gen = if (tabs.is_some() || side.is_some()) && !self.autosave.pending_opencode.is_empty() {
+            self.autosave.opencode_gen
+        } else {
+            0
+        };
         if save_queue::inline() {
-            return self.autosave_apply(run(tabs, window, side), now);
+            return self.finish_autosave_write(run(tabs, window, side), false, captured_gen, now);
         }
+        self.autosave.writing_opencode_gen = captured_gen;
         self.autosave.writing = Some(save_queue::submit(self.wake_fn(), move || run(tabs, window, side)));
         false
     }
@@ -337,23 +448,53 @@ impl AppState {
     /// Applies a write that has ended. True when something was shown.
     pub fn autosave_collect(&mut self, now: Instant) -> bool {
         let Some(ticket) = &self.autosave.writing else { return false };
-        let done = match ticket.poll() {
+        let (done, lost) = match ticket.poll() {
             Poll::Pending => return false,
-            Poll::Done(done) => done,
+            Poll::Done(done) => (done, false),
             // Nothing is known of it: the baseline stays, so the next check plans it again.
-            Poll::Lost => Done::default(),
+            Poll::Lost => (Done::default(), true),
         };
         self.autosave.writing = None;
-        self.autosave_apply(done, now) | self.autosave_hint()
+        let written_gen = std::mem::take(&mut self.autosave.writing_opencode_gen);
+        self.finish_autosave_write(done, lost, written_gen, now)
     }
 
     /// Waits for a write still under way and applies it, before a synchronous write (the exit,
     /// and rare explicit actions: dismissing the offer, taking over, reading the file again).
     pub fn autosave_drain(&mut self) {
         if let Some(ticket) = self.autosave.writing.take() {
-            let done = ticket.wait().unwrap_or_default();
-            self.autosave_apply(done, Instant::now());
+            let written_gen = std::mem::take(&mut self.autosave.writing_opencode_gen);
+            let (done, lost) = match ticket.wait() {
+                Some(done) => (done, false),
+                None => (Done::default(), true),
+            };
+            let _ = self.finish_autosave_write(done, lost, written_gen, Instant::now());
         }
+    }
+
+    fn finish_autosave_write(&mut self, done: Done, lost: bool, written_gen: u64, now: Instant) -> bool {
+        let conflict = matches!(&done.tabs, Some((_, Err(Refusal::Invalid(_)))));
+        let tab_ok = matches!(&done.tabs, Some((_, Ok(())))) || matches!(&done.side, Some((_, Ok(()))));
+        let tab_err = matches!(&done.tabs, Some((_, Err(e))) if !matches!(e, Refusal::Invalid(_)))
+            || matches!(&done.side, Some((_, Err(_))));
+        let mut shown = self.autosave_apply(done, now) | self.autosave_hint();
+        if !self.autosave.pending_opencode.is_empty() && !self.quit {
+            if written_gen > 0 {
+                if tab_ok {
+                    shown |= self.dispatch_opencode_checkpoints(written_gen, now);
+                } else if !conflict && (tab_err || lost) {
+                    shown |= self.rollback_opencode_checkpoints(
+                        written_gen,
+                        "Could not save before sending — the message is still in the box.",
+                        now,
+                    );
+                }
+            }
+            if !self.autosave.pending_opencode.is_empty() {
+                shown |= self.drive_opencode_checkpoints(now);
+            }
+        }
+        shown
     }
 
     fn autosave_apply(&mut self, done: Done, now: Instant) -> bool {
@@ -537,9 +678,14 @@ impl AppState {
         if !self.autosave.carried.is_empty() {
             let open: std::collections::HashSet<String> =
                 self.tabs.list.iter().filter_map(|t| saved_id(t, true)).map(|id| id.to_ascii_lowercase()).collect();
-            self.autosave
-                .carried
-                .retain(|row| row.draft.is_some() || row.id.is_empty() || !open.contains(&row.id.to_ascii_lowercase()));
+            let open_oc: std::collections::HashSet<String> =
+                self.tabs.list.iter().filter_map(crate::tabs::Tab::opencode_chat_session).collect();
+            self.autosave.carried.retain(|row| {
+                if let Some(oc) = &row.opencode_chat {
+                    return row.has_saved_draft() || oc.session.as_deref().is_none_or(|sid| !open_oc.contains(sid));
+                }
+                row.draft.is_some() || row.id.is_empty() || !open.contains(&row.id.to_ascii_lowercase())
+            });
         }
         if self.autosave.tabs_retry.waiting(now) {
             return None;
@@ -552,12 +698,13 @@ impl AppState {
             // No file yet and nothing to save: nothing to write either.
             None => text == "[]",
         };
-        if unchanged {
+        let needs_checkpoint = !self.autosave.pending_opencode.is_empty();
+        if unchanged && !needs_checkpoint {
             // The file holds all there is to save, so also whatever was taken in from other
             // windows' files and is still to reopen.
             self.autosave.saved_adopted();
         }
-        (!unchanged).then_some(Planned { file, text, baseline })
+        (!unchanged || needs_checkpoint).then_some(Planned { file, text, baseline })
     }
 
     /// The tabs of a window that does not write the saved tabs (a second window, or one whose
@@ -594,11 +741,8 @@ impl AppState {
             }
         }
         let side = self.autosave.side.as_ref()?;
-        (side.written.as_deref() != Some(text.as_str())).then(|| Planned {
-            file: side.file.clone(),
-            text,
-            baseline: None,
-        })
+        (side.written.as_deref() != Some(text.as_str()) || !self.autosave.pending_opencode.is_empty())
+            .then(|| Planned { file: side.file.clone(), text, baseline: None })
     }
 
     /// Include everything a receipt claims this private file has replaced.
@@ -613,7 +757,7 @@ impl AppState {
         self.autosave_drain();
         let Some(file) = path(&self.source) else { return Ok(()) };
         let text = if self.restore.second_window {
-            encode(rows(&self.tabs, true).into_iter().filter(|r| r.draft.is_some()))
+            encode(rows(&self.tabs, true).into_iter().filter(Entry::has_saved_draft))
         } else {
             self.side_text(&file)
         };
@@ -701,14 +845,31 @@ pub(super) fn union(mut rows: Vec<Entry>, extra: impl IntoIterator<Item = Entry>
     // tabs in the same folder in one snapshot must survive the next save.
     let mut copies = HashMap::<String, usize>::new();
     let mut sessions = HashMap::new();
-    for row in &rows {
+    let mut oc_sessions: HashMap<String, usize> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
         *copies.entry(super::offer::key(row)).or_default() += 1;
         if !row.id.is_empty() {
             sessions.insert(row.id.to_ascii_lowercase(), row.draft.clone());
         }
+        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()) {
+            oc_sessions.entry(sid.to_owned()).or_insert(idx);
+        }
     }
     let mut active = rows.iter().any(|r| r.active);
     for mut row in extra {
+        if let Some(sid) = row.opencode_chat.as_ref().and_then(|oc| oc.session.as_deref()).map(str::to_owned) {
+            if let Some(&idx) = oc_sessions.get(&sid) {
+                if let (Some(kept), Some(extra_oc)) = (rows[idx].opencode_chat.as_mut(), row.opencode_chat) {
+                    super::merge_opencode_chat(kept, extra_oc);
+                }
+                continue;
+            }
+            oc_sessions.insert(sid, rows.len());
+            row.active &= !active;
+            active |= row.active;
+            rows.push(row);
+            continue;
+        }
         if !row.id.is_empty() {
             match sessions.entry(row.id.to_ascii_lowercase()) {
                 std::collections::hash_map::Entry::Occupied(seen) => {

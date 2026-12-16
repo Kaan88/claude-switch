@@ -27,6 +27,8 @@ const GOAL_END: u32 = GOAL + 3;
 const COPY_PROTOCOL: u32 = 100_020;
 /// Per-tab automatic handover point override (`tab_handover_point_menu`).
 const HANDOVER_POINT: u32 = 100_021;
+/// Open an OpenCode chat tab's session in a companion terminal tab (`opencode --session`).
+const OPEN_IN_TERMINAL: u32 = 100_022;
 
 #[derive(Clone, Copy)]
 pub struct Drag {
@@ -91,6 +93,19 @@ impl AppState {
 
     pub fn tab_menu(&mut self, id: u64, anchor: Rect) {
         let Some(tab) = self.tabs.get(id) else { return };
+        if tab.is_opencode_chat() {
+            let folder = self.tab_folder(id).is_some();
+            let has_session = tab.opencode_chat_session().is_some();
+            let items = vec![
+                Item::new(OPEN_IN_TERMINAL, "Open in terminal").enabled(has_session),
+                Item::new(OPEN_FOLDER, "Open working folder").enabled(folder),
+                Item::new(RENAME, "Rename tab…").sep(),
+                Item::new(CLOSE, "Close").hint("session stays running"),
+                Item::new(CLOSE_OTHERS, "Close others").enabled(self.tabs.list.len() > 1),
+            ];
+            self.menu = Some((MenuKind::Tab(id), Menu::new(items, 0.0, 0.0, false).around(anchor)));
+            return;
+        }
         let can_copy = tab.resume_id.as_ref().is_some_and(|id| self.by_id.contains_key(id));
         let mut items: Vec<_> = self
             .config
@@ -142,6 +157,9 @@ impl AppState {
                     .rename
                     .as_deref()
                     .or_else(|| tab.session.as_deref().and_then(|id| self.marks.name(id)))
+                    .or_else(|| {
+                        tab.opencode_chat.as_ref().and_then(|c| c.title()).map(str::trim).filter(|t| !t.is_empty())
+                    })
                     .unwrap_or_else(|| {
                         if tab.term.ended.is_some() || tab.program_title.trim().is_empty() {
                             &tab.label
@@ -151,6 +169,7 @@ impl AppState {
                     });
                 self.dialog = Some(dialogs::name_dialog("Rename tab", title, NameFor::Tab(id)));
             }
+            OPEN_IN_TERMINAL => self.ask_open_opencode_terminal(id),
             CLOSE => self.ask_close_tab(id),
             FIND => {
                 self.show_tab(id);
@@ -184,10 +203,42 @@ impl AppState {
                 }
             }
             CLOSE_OTHERS => {
-                if self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running()) {
+                let running = self.tabs.list.iter().any(|tab| tab.id != id && tab.any_running());
+                let unsent: usize = self
+                    .tabs
+                    .list
+                    .iter()
+                    .filter(|tab| tab.id != id)
+                    .map(crate::tabs::Tab::opencode_chat_unsent_count)
+                    .sum();
+                let drafts: usize =
+                    self.tabs.list.iter().filter(|tab| tab.id != id && tab.opencode_chat_has_draft()).count();
+                if running || unsent > 0 || drafts > 0 {
+                    let mut parts = Vec::new();
+                    if running {
+                        parts.push("Their running programs will end.".to_owned());
+                    }
+                    match unsent {
+                        0 => {}
+                        1 => parts.push(
+                            "This message may not have reached OpenCode. Closing its tab discards it.".to_owned(),
+                        ),
+                        n => parts.push(format!(
+                            "These {n} messages may not have reached OpenCode. Closing their tabs discards them."
+                        )),
+                    }
+                    match drafts {
+                        0 => {}
+                        1 => parts.push(
+                            "An OpenCode chat tab holds an unsent draft. Closing its tab discards it.".to_owned(),
+                        ),
+                        n => parts.push(format!(
+                            "{n} OpenCode chat tabs hold unsent drafts. Closing their tabs discards them."
+                        )),
+                    }
                     self.dialog = Some(Dialog::Confirm {
                         title: "Close the other tabs?".into(),
-                        text: "Their running programs will end.".into(),
+                        text: parts.join(" "),
                         ok: "Close".into(),
                         then: Pending::CloseOtherTabs(id),
                     });
@@ -213,7 +264,11 @@ impl AppState {
             let session = tab.resume_id.as_ref().or(tab.session.as_ref())?;
             Some(self.sessions.get(*self.by_id.get(session)?)?.cwd.clone())
         };
-        tab.cwd.clone().or_else(listed).filter(|cwd| !cwd.as_os_str().is_empty())
+        tab.cwd
+            .clone()
+            .or_else(|| tab.opencode_chat.as_ref().map(|c| c.attach().folder))
+            .or_else(listed)
+            .filter(|cwd| !cwd.as_os_str().is_empty())
     }
 
     /// A tab that runs a Claude session renames the session: its mark (list, search, the tab

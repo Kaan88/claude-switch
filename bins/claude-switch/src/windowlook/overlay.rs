@@ -20,6 +20,7 @@ pub(crate) enum Cards {
 impl Cards {
     pub(crate) fn for_frame(st: &AppState, p: &Painter) -> Self {
         if st.terminal_shown()
+            && !st.opencode_chat_active()
             && (!st.chat_active() || st.term_area.h > 0.0)
             && st.config.appearance.terminal_opacity < 100
             && p.frost_key().is_some()

@@ -107,6 +107,7 @@ impl AppState {
         self.window_focused
             && self.nothing_over()
             && self.terminal_shown()
+            && !self.opencode_chat_active()
             && !self.chat_takes_input()
             && !self.tabs.shown().is_some_and(|tab| tab.focused_term().find.as_ref().is_some_and(|find| find.focused))
     }
@@ -326,26 +327,39 @@ impl AppState {
 
     /// Tells the programs of the tab left and the tab shown that the keyboard moved, when they
     /// asked to be told.
-    fn report_switch(&mut self, before: Option<u64>) {
+    pub(crate) fn report_switch(&mut self, before: Option<u64>) {
         let now = self.tabs.active;
         if before == now {
             return;
         }
         self.clear_session_text_focus();
+        let at = Instant::now();
         if let Some(tab) = before.and_then(|id| self.tabs.get_mut(id)) {
             tab.focused_term_mut().stop_pointer();
             if let Some(pane) = &mut tab.pane {
                 pane.chat.end_drag(None);
             }
+            if let Some(chat) = &mut tab.opencode_chat {
+                chat.press_lost();
+            }
+        }
+        // A hidden OpenCode chat suppresses paint timers while away; catch up overdue ones when shown.
+        if let Some(tab) = now.and_then(|id| self.tabs.get_mut(id))
+            && let Some(chat) = &mut tab.opencode_chat
+            && chat.deadline().is_some_and(|due| due <= at)
+        {
+            chat.tick(at);
         }
         if !self.window_focused {
             return;
         }
         for (id, on) in [(before, false), (now, true)] {
-            if let Some(tab) = id.and_then(|id| self.tabs.get(id))
-                && let Some(b) = input::encode_focus(on, &tab.focused_term().screen.modes())
-            {
-                tab.focused_term().write(&b);
+            if let Some(tab) = id.and_then(|id| self.tabs.get_mut(id)) {
+                if let Some(chat) = &mut tab.opencode_chat {
+                    chat.focus(at, on);
+                } else if let Some(b) = input::encode_focus(on, &tab.focused_term().screen.modes()) {
+                    tab.focused_term().write(&b);
+                }
             }
         }
     }
@@ -379,6 +393,36 @@ impl AppState {
     /// them, and the question says so rather than losing them unseen (review 2, 2026-12-03).
     pub fn ask_close_tab(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
+        if tab.is_opencode_chat() {
+            // Closing an OpenCode chat leaves its session running on the server; ask when
+            // messages may not have reached OpenCode yet or the message box holds a draft.
+            let unsent = tab.opencode_chat_unsent_count();
+            let has_draft = tab.opencode_chat_has_draft();
+            if unsent > 0 || has_draft {
+                let mut parts = Vec::new();
+                match unsent {
+                    0 => {}
+                    1 => parts
+                        .push("This message may not have reached OpenCode. Closing the tab discards it.".to_owned()),
+                    n => parts.push(format!(
+                        "These {n} messages may not have reached OpenCode. Closing the tab discards them."
+                    )),
+                }
+                if has_draft {
+                    parts.push("The message box holds an unsent draft. Closing the tab discards it.".to_owned());
+                }
+                parts.push("The session keeps running in OpenCode.".to_owned());
+                self.dialog = Some(Dialog::Confirm {
+                    title: "Close this tab?".into(),
+                    text: parts.join(" "),
+                    ok: "Close".into(),
+                    then: Pending::CloseTab(id),
+                });
+            } else {
+                self.close_tab_now(id);
+            }
+            return;
+        }
         let untaken = tab.stream.as_ref().map_or(0, |st| st.session.untaken().len());
         if tab.any_running() || untaken > 0 {
             let ends = tab.any_running().then(|| "The session ends.".to_owned());
@@ -414,11 +458,20 @@ impl AppState {
         if before == Some(id) {
             self.tabs.close(id);
             let now = self.tabs.active;
-            if let Some(tab) = now.and_then(|n| self.tabs.get(n))
-                && self.window_focused
-                && let Some(b) = input::encode_focus(true, &tab.focused_term().screen.modes())
-            {
-                tab.focused_term().write(&b);
+            if let Some(tab) = now.and_then(|n| self.tabs.get_mut(n)) {
+                if let Some(chat) = &mut tab.opencode_chat {
+                    let at = Instant::now();
+                    if chat.deadline().is_some_and(|due| due <= at) {
+                        chat.tick(at);
+                    }
+                    if self.window_focused {
+                        chat.focus(at, true);
+                    }
+                } else if self.window_focused
+                    && let Some(b) = input::encode_focus(true, &tab.focused_term().screen.modes())
+                {
+                    tab.focused_term().write(&b);
+                }
             }
         } else {
             self.tabs.close(id);
@@ -447,25 +500,45 @@ impl AppState {
             return false;
         }
         let n = self.tabs.running();
+        let unsent: usize = self.tabs.list.iter().map(crate::tabs::Tab::opencode_chat_unsent_count).sum();
+        let saved = self.win_file.restore_tabs != crate::winfile::RestoreTabs::Never;
+        let lost_drafts: usize =
+            if saved { 0 } else { self.tabs.list.iter().filter(|tab| tab.opencode_chat_has_draft()).count() };
         let handovers = self.handover_close_note();
-        if n == 0 && handovers.is_none() {
+        if n == 0 && unsent == 0 && lost_drafts == 0 && handovers.is_none() {
             return true;
         }
         // The confirmation replaces the dialog: an open review waits in the strip if you stay.
         self.park_open_review(std::time::Instant::now());
-        let mut text = match n {
-            0 => String::new(),
-            1 => "A terminal tab is still running. Its program ends.".to_string(),
-            n => format!("{n} terminal tabs are still running. Their programs end."),
-        };
-        if let Some(note) = handovers {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&note);
+        let mut parts = Vec::new();
+        match n {
+            0 => {}
+            1 => parts.push("A terminal tab is still running. Its program ends.".to_string()),
+            n => parts.push(format!("{n} terminal tabs are still running. Their programs end.")),
         }
-        self.dialog =
-            Some(Dialog::Confirm { title: "Close the window?".into(), text, ok: "Close".into(), then: Pending::Quit });
+        match (unsent, saved) {
+            (0, _) => {}
+            (1, true) => parts.push("This message may not have reached OpenCode. It is kept in the saved tab.".into()),
+            (1, false) => parts.push("This message may not have reached OpenCode.".into()),
+            (m, true) => {
+                parts.push(format!("{m} messages may not have reached OpenCode. They are kept in the saved tabs."));
+            }
+            (m, false) => parts.push(format!("{m} messages may not have reached OpenCode.")),
+        }
+        match lost_drafts {
+            0 => {}
+            1 => parts.push("An OpenCode chat tab holds an unsent draft. Closing the window discards it.".into()),
+            m => parts.push(format!("{m} OpenCode chat tabs hold unsent drafts. Closing the window discards them.")),
+        }
+        if let Some(note) = handovers {
+            parts.push(note);
+        }
+        self.dialog = Some(Dialog::Confirm {
+            title: "Close the window?".into(),
+            text: parts.join(" "),
+            ok: "Close".into(),
+            then: Pending::Quit,
+        });
         false
     }
 
@@ -630,13 +703,16 @@ impl AppState {
     }
 
     fn copy_selection(&mut self) {
-        let Some(tab) = self.tabs.shown_mut() else { return };
+        let Some(tab) = self.tabs.shown_mut().filter(|t| !t.is_opencode_chat()) else { return };
         if let Some(text) = tab.focused_term_mut().take_selected_text(false).filter(|t| !t.is_empty()) {
             platform::set_clipboard_text(&text);
         }
     }
 
     pub fn paste(&mut self) {
+        if self.opencode_chat_paste(Instant::now()) {
+            return;
+        }
         if !self.chat_paste() {
             self.paste_terminal(platform::clipboard_text);
         }
@@ -843,6 +919,10 @@ impl AppState {
     /// The window got or lost the keyboard.
     pub fn term_focus(&mut self, on: bool) {
         self.window_focused = on;
+        if self.opencode_chat_active() {
+            self.opencode_chat_focus(Instant::now(), on);
+            return;
+        }
         if let Some(tab) = self.tabs.shown()
             && let Some(b) = input::encode_focus(on, &tab.focused_term().screen.modes())
         {
@@ -866,6 +946,9 @@ impl AppState {
         let full_grid = grid(full);
         let mut focused_area = None;
         for tab in &mut self.tabs.list {
+            if tab.is_opencode_chat() {
+                continue;
+            }
             let active = self.tabs.active == Some(tab.id);
             let area = if tab.pane.as_ref().is_some_and(|p| p.chat.enabled) {
                 if !active || shown.h <= 0.0 {

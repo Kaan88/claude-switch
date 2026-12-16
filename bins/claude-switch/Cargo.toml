@@ -34,6 +34,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ring = "0.17"
 base64 = "0.23"
 tempfile = "3"
+unicode-normalization = "0.1"
+unicode-security = "0.1"
+unicode-segmentation = "1"
 
 [target.'cfg(unix)'.dependencies]
 # The Claude Code installer's process group: stopped, let go and ended together (`cc_update`).

@@ -100,6 +100,8 @@ pub struct Ui {
     tool_expanded: BTreeSet<ItemId>,
     tool_jump: Option<(ItemId, bool)>,
     chat: bool,
+    /// Opt-in for in-memory chats (OpenCode native chat) to offer the Rewind/Undo action on prompts.
+    memory_rewind: bool,
     cache: Option<(u64, u64, f32, f32, Palette)>,
     generation: Option<u64>,
     offset: f32,
@@ -203,6 +205,10 @@ pub(super) enum Release {
     Rewind(ItemId),
     /// A new session from a copy of the conversation cut at the message.
     Branch(ItemId),
+    /// In-memory conversation: text copied by a code or message button, for the host.
+    Copy(String),
+    /// In-memory conversation: URL clicked in a message, for the host.
+    OpenLink(String),
 }
 
 const PAD: f32 = 12.0;
@@ -270,9 +276,58 @@ impl Ui {
         }
     }
 
+    /// Enables the under-prompt Rewind/Undo action on an in-memory conversation model.
+    pub(in crate::view) fn set_memory_rewind(&mut self, allow: bool) {
+        if self.memory_rewind != allow {
+            self.memory_rewind = allow;
+            self.cache = None;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn offset(&self) -> f32 {
         self.offset
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_earlier_rect(&self) -> Option<Rect> {
+        self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::Earlier).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_code_copy_rect(&self) -> Option<Rect> {
+        self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::CopyCode(_)).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_edit_card_rect(&self) -> Option<Rect> {
+        self.hits.iter().rev().find_map(|(r, a)| matches!(a, Action::Tool(_)).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_content_height(&self) -> f32 {
+        self.rows.last().map_or(0.0, |r| r.bottom())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_link_point(&self, url: &str) -> Option<(f32, f32)> {
+        for row in &self.rows {
+            let Some(body) = &row.body else { continue };
+            let x0 = self.body.x + row.geo.tx;
+            let y0 = self.body.y + row.top - self.offset + row.geo.ty;
+            let mut dy = 4.0;
+            while dy < body.height() {
+                let mut dx = 4.0;
+                while dx < row.geo.tw {
+                    if body.point(dx, dy).1 == Some(url) {
+                        return Some((x0 + dx, y0 + dy));
+                    }
+                    dx += 14.0;
+                }
+                dy += 10.0;
+            }
+        }
+        None
     }
 
     /// Draws the conversation alone, for the Sessions details: no heading, no Attach, no pages.
@@ -704,6 +759,7 @@ impl Ui {
                 offer: self.offer.map(|(id, _)| id),
                 awaiting: self.awaiting,
                 actions: rows::MessageActions::of(m, self.chat)
+                    .with_memory_rewind(m, self.memory_rewind)
                     // A subagent's transcript holds another file's offsets.
                     .with_pastes(self.pastes.as_ref(), m.session_id().filter(|_| m.agent.is_none())),
                 cells,

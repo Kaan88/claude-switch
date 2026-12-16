@@ -221,7 +221,7 @@ pub fn draw_below_title_with(
 ) -> (f32, Option<Rect>) {
     let pal = *st.pal();
     let mut moving = None;
-    let terminal = st.terminal_shown().then(|| st.terminal_scheme());
+    let terminal = (st.terminal_shown() && !st.opencode_chat_active()).then(|| st.terminal_scheme());
     let mut top = TITLE_H;
     if st.tabs.strip_shown() {
         let look = tabs::Look {

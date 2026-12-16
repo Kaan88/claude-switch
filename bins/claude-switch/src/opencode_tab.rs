@@ -24,6 +24,8 @@ pub enum Start {
     Continue,
     /// A handover: this text is the first prompt.
     Prompt(String),
+    /// An exact session opened beside a native OpenCode chat tab (`--session <id>`).
+    Session(String),
 }
 
 pub fn label(folder: &Path) -> String {
@@ -42,6 +44,7 @@ pub fn launch(program: &Path, folder: &Path, start: &Start) -> Launch {
         Start::Fresh => {}
         Start::Continue => l.args.push("--continue".into()),
         Start::Prompt(text) => l.args.extend(["--prompt".into(), text.clone()]),
+        Start::Session(id) => l.args.extend(["--session".into(), id.clone()]),
     }
     l.args.push(folder.to_string_lossy().into_owned());
     l.label = label(folder);
@@ -81,10 +84,11 @@ impl AppState {
         }
         let id = if self.source.is_demo() {
             let mut term = crate::term::Term::empty(self.grid);
-            let what = match &start {
-                Start::Fresh => "new session",
-                Start::Continue => "--continue",
-                Start::Prompt(_) => "--prompt with the handover",
+            let what: std::borrow::Cow<'_, str> = match &start {
+                Start::Fresh => "new session".into(),
+                Start::Continue => "--continue".into(),
+                Start::Prompt(_) => "--prompt with the handover".into(),
+                Start::Session(id) => format!("--session {id}").into(),
             };
             term.feed(format!("Demo OpenCode tab ({what}); no program started\r\n").as_bytes());
             let color = self.pal().muted;

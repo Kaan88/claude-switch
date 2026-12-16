@@ -1,0 +1,2640 @@
+//! The pane of an OpenCode chat (docs/OPENCODE-CHAT.md): the conversation through `view::ui` and
+//! `Model::in_memory`, outgoing messages under the conversation, the cards for what OpenCode asks,
+//! and the message box with model/agent pickers.
+
+#[cfg(test)]
+mod actions_shots;
+#[cfg(test)]
+mod actions_tests;
+mod asks;
+mod composer;
+mod panel;
+mod revert;
+mod slash;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use mdshared_ui::anim::Animator;
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Face, Painter, Rect, mix};
+use mdshared_ui::glyph;
+use mdshared_ui::host::{Button, KeyPress};
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::menu::Menu;
+use mdshared_ui::termview::Scheme;
+#[cfg(test)]
+use mdshared_ui::textfield::Preedit;
+use mdshared_ui::textfield::{EditLabels, FieldArea, FieldColors, FieldHit, FieldInput, FieldOutcome};
+use mdshared_ui::theme::Palette;
+
+use crate::fieldmouse::with_gfx;
+use crate::opencode_chat::types::{
+    Attach, Command, LinkState, Outgoing, Port, REVERT_CHANGED, RevertInfo, RunState, SendState, Status, Unsent, Update,
+};
+use crate::opencode_chat_tab::{ChatPane, Drained, DrawCtx, HostAction, InputOutcome};
+use crate::termfind::{Bar as FindBar, FindControl};
+use crate::view::look;
+use crate::view::model::Model;
+use crate::view::ui::{self, Reading, Ui};
+use crate::view::working::Footer;
+
+use self::asks::{AskEvent, Asks};
+use self::composer::{Composer, ComposerAction};
+use self::panel::{PanelEvent, SidePanel};
+use self::revert::{RevertAction, RevertCard};
+
+/// Conversation context menu ID for staging a revert at the right-clicked user prompt.
+const MENU_UNDO: u32 = 100;
+
+/// Height of the quiet one-line `Status.notice` strip under the composer box.
+const NOTICE_LINE_H: f32 = 20.0;
+/// Height of an outgoing message bubble, matching Claude's Chat (`QUEUED_BUBBLE`).
+const OUTGOING_BUBBLE_H: f32 = 34.0;
+/// Max characters shown in an outgoing message bubble's single-line preview.
+const OUTGOING_BUBBLE_CHARS: usize = 160;
+/// Height of an outgoing action button pill ("Send again" / "Take back").
+const OUTGOING_BTN_H: f32 = 22.0;
+/// Height reserved for the empty-chat welcome header above the composer.
+const WELCOME_H: f32 = 112.0;
+/// Minimum conversation height before shrinking the outgoing band.
+const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
+
+/// What `OpenCodePane` asks its host (tab/window) to perform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneEvent {
+    OpenTerminal,
+    Copy(String),
+    Cut(String),
+    OpenLink(String),
+    Redraw,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutgoingHit {
+    Resend(String),
+    TakeBack(String),
+}
+
+struct OutgoingRowLayout {
+    bubble_text: String,
+    note: String,
+    warn: bool,
+    buttons: Vec<(OutgoingHit, &'static str, f32)>,
+    stacked: bool,
+    note_h: f32,
+    total_h: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PaneLayout {
+    conv: Rect,
+    outgoing: Rect,
+    asks: Rect,
+    revert: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImeSurface {
+    Overlay,
+    Composer,
+    Find,
+    Asks,
+    PickerFilter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StagedOpKind {
+    Send(Unsent),
+    SendCommitRevert { record: Unsent, expected: RevertInfo },
+    Slash { record: Unsent, name: String, text: String },
+    Compact { record: Unsent, restore_draft: bool },
+    TakeBack(Unsent),
+}
+
+impl StagedOpKind {
+    fn restore_draft(&self) -> bool {
+        match self {
+            Self::TakeBack(_) => false,
+            Self::Compact { restore_draft, .. } => *restore_draft,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedOp {
+    checkpoint_gen: Option<u64>,
+    kind: StagedOpKind,
+}
+
+impl StagedOp {
+    fn unsent(&self) -> &Unsent {
+        match &self.kind {
+            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::SendCommitRevert { record, .. }
+            | StagedOpKind::Slash { record, .. }
+            | StagedOpKind::Compact { record, .. } => record,
+        }
+    }
+}
+
+struct Submitted {
+    operation: u64,
+    record: Unsent,
+}
+
+pub struct OpenCodePane {
+    port: Box<dyn Port>,
+    folder: PathBuf,
+    model: Model,
+    ui: Ui,
+    status: Status,
+    /// Session ID generated before the first send on a new tab; persisted in `Attach.planned_session`
+    /// until the core confirms a real `status.session`.
+    planned_session: Option<String>,
+    /// Staged Send / TakeBack operations persisted in `attach()` waiting for the host's checkpoint
+    /// write to finish before dispatching over the port.
+    pending_ops: Vec<StagedOp>,
+    next_operation: u64,
+    /// Sends accepted by `Port::send` awaiting an explicit operation acknowledgement from the core.
+    staged_sends: Vec<Submitted>,
+    /// Take Back requests accepted by `Port::send` awaiting an explicit operation acknowledgement.
+    staged_take_backs: Vec<Submitted>,
+    /// Saved messages dispatched via `Command::Adopt` awaiting an explicit operation acknowledgement.
+    adopting_unsent: Vec<Submitted>,
+    /// Saved messages whose `Command::Adopt` was refused by a full/closed port; retried on drain.
+    unadopted_unsent: Vec<Unsent>,
+    /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
+    defer_checkpoint: bool,
+    composer: Composer,
+    asks: Asks,
+    panel: SidePanel,
+    revert: RevertCard,
+    layout: PaneLayout,
+    outgoing_hits: Vec<(Rect, OutgoingHit)>,
+    outgoing_hover: Option<OutgoingHit>,
+    outgoing_pressed: Option<OutgoingHit>,
+    conv_menu: Option<Menu<u32>>,
+    find_input: FieldInput,
+    find_hits: Vec<(Rect, FindControl)>,
+    find_hover: Option<FindControl>,
+    find_pressed: Option<FindControl>,
+    find_field_rect: Rect,
+    anim: Animator,
+    anim_deadline: Option<Instant>,
+    blink: Option<Duration>,
+    turn_started: Option<Instant>,
+    working_deadline: Option<Instant>,
+    terminal_colours: Option<Scheme>,
+    diff_colours: Option<look::Diff>,
+    high_contrast: bool,
+    scale: f32,
+    mouse: (f32, f32),
+    window_focused: bool,
+    conv_focused: bool,
+    earlier_pending: bool,
+    ime_surface: ImeSurface,
+    ime_cancel_needed: bool,
+}
+
+impl OpenCodePane {
+    #[cfg(test)]
+    pub fn new(port: Box<dyn Port>, folder: PathBuf, draft: String) -> Self {
+        Self::with_attach(port, Attach { folder, ..Attach::default() }, draft)
+    }
+
+    /// Constructs the pane seeded from `attach` so immediate saves or quits after restore keep the
+    /// session, planned session, project, and unsent prompts even before the first hub status arrives.
+    pub fn with_attach(port: Box<dyn Port>, attach: Attach, draft: String) -> Self {
+        let mut ui = Ui::default();
+        ui.set_chat(true);
+        ui.set_memory_rewind(true);
+        let planned_session =
+            if attach.session.is_some() { None } else { attach.planned_session.filter(|s| !s.is_empty()) };
+        let seeded_outgoing: Vec<Outgoing> = attach
+            .unsent
+            .into_iter()
+            .filter(|u| !u.id.is_empty() && !u.text.is_empty())
+            .map(|u| Outgoing {
+                id: u.id,
+                text: u.text,
+                state: if u.cancelling { SendState::Cancelling } else { SendState::Uncertain },
+            })
+            .collect();
+        let status =
+            Status { session: attach.session, project: attach.project, outgoing: seeded_outgoing, ..Status::default() };
+        let mut pane = Self {
+            port,
+            folder: attach.folder,
+            model: Model::in_memory(),
+            ui,
+            status,
+            planned_session,
+            pending_ops: Vec::new(),
+            next_operation: 1,
+            staged_sends: Vec::new(),
+            staged_take_backs: Vec::new(),
+            adopting_unsent: Vec::new(),
+            unadopted_unsent: Vec::new(),
+            defer_checkpoint: false,
+            composer: Composer::new(draft),
+            asks: Asks::default(),
+            panel: SidePanel::default(),
+            revert: RevertCard::default(),
+            layout: PaneLayout::default(),
+            outgoing_hits: Vec::new(),
+            outgoing_hover: None,
+            outgoing_pressed: None,
+            conv_menu: None,
+            find_input: FieldInput::new().labels(EditLabels::ENGLISH).undo_rows(true),
+            find_hits: Vec::new(),
+            find_hover: None,
+            find_pressed: None,
+            find_field_rect: Rect::default(),
+            anim: Animator::new(),
+            anim_deadline: None,
+            blink: Some(Duration::from_millis(530)),
+            turn_started: None,
+            working_deadline: None,
+            terminal_colours: None,
+            diff_colours: None,
+            high_contrast: false,
+            scale: 1.0,
+            mouse: (-1.0, -1.0),
+            window_focused: true,
+            conv_focused: false,
+            earlier_pending: false,
+            ime_surface: ImeSurface::Composer,
+            ime_cancel_needed: false,
+        };
+        pane.drain();
+        pane
+    }
+
+    /// Drains updates from the port into the in-memory model and status.
+    /// Safe to call for hidden tabs without ever calling [`draw`](Self::draw).
+    pub fn drain(&mut self) -> bool {
+        if !self.unadopted_unsent.is_empty() {
+            let batch = std::mem::take(&mut self.unadopted_unsent);
+            self.unadopted_unsent = self.submit_adoptions(batch);
+        }
+        let updates = self.port.drain();
+        if updates.is_empty() {
+            return false;
+        }
+        let had_preedit = self.has_preedit();
+        let mut changed = false;
+        for update in updates {
+            match update {
+                Update::Items { reset, upsert, remove } => {
+                    if reset {
+                        self.model.set_items(upsert);
+                        self.earlier_pending = false;
+                    } else {
+                        for (id, item) in upsert {
+                            self.model.upsert_item(id, item);
+                        }
+                        for id in remove {
+                            self.model.remove_item(id);
+                        }
+                        if self.earlier_pending {
+                            self.earlier_pending = false;
+                            self.model.earlier_version = self.model.earlier_version.wrapping_add(1);
+                        }
+                    }
+                    changed = true;
+                }
+                Update::Status(st) => {
+                    let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
+                        || self.status.compaction.is_active();
+                    let now_running =
+                        matches!(st.run, RunState::Running | RunState::Stopping) || st.compaction.is_active();
+                    if !was_running && now_running {
+                        self.turn_started = Some(Instant::now());
+                    } else if !now_running {
+                        self.turn_started = None;
+                        self.working_deadline = None;
+                    }
+                    if st.session.is_some() {
+                        self.planned_session = None;
+                    }
+                    self.model.has_earlier = st.has_earlier;
+                    self.model.loaded = st.loaded;
+                    let ack = st.acknowledged_operation;
+                    self.staged_sends.retain(|s| s.operation > ack);
+                    self.adopting_unsent.retain(|s| s.operation > ack);
+                    self.staged_take_backs.retain(|s| s.operation > ack);
+                    self.asks.set(&st.asks);
+                    if self.revert.boundary_changed(st.revert.as_ref()) {
+                        self.revert.close();
+                        self.composer.set_notice(REVERT_CHANGED);
+                    } else if st.session_sync_pending || !matches!(st.link, LinkState::Ready { .. }) {
+                        self.revert.close();
+                    }
+                    self.status = *st;
+                    changed = true;
+                }
+                Update::PutBack { id, text } => {
+                    self.status.outgoing.retain(|o| o.id != id);
+                    self.staged_sends.retain(|s| s.record.id != id);
+                    self.staged_take_backs.retain(|s| s.record.id != id);
+                    self.adopting_unsent.retain(|s| s.record.id != id);
+                    self.unadopted_unsent.retain(|u| u.id != id);
+                    self.pending_ops.retain(|op| op.unsent().id != id);
+                    self.composer.put_back(&text);
+                    changed = true;
+                }
+            }
+        }
+        self.sync_ime_surface(had_preedit);
+        changed
+    }
+
+    pub fn draft(&self) -> &str {
+        self.composer.text()
+    }
+
+    fn outgoing_count(&self) -> usize {
+        self.status.outgoing.len()
+            + self.staged_sends.iter().filter(|s| !self.status.outgoing.iter().any(|o| o.id == s.record.id)).count()
+            + self
+                .pending_ops
+                .iter()
+                .filter(|op| {
+                    !matches!(op.kind, StagedOpKind::TakeBack(_))
+                        && !self.status.outgoing.iter().any(|o| o.id == op.unsent().id)
+                        && !self.staged_sends.iter().any(|s| s.record.id == op.unsent().id)
+                })
+                .count()
+    }
+
+    fn has_untagged_staged_ops(&self) -> bool {
+        self.pending_ops.iter().any(|op| op.checkpoint_gen.is_none())
+    }
+
+    fn has_pending_or_staged_take_back(&self, id: &str) -> bool {
+        self.staged_take_backs.iter().any(|u| u.record.id == id)
+            || self.pending_ops.iter().any(|op| matches!(&op.kind, StagedOpKind::TakeBack(u) if u.id == id))
+    }
+
+    /// The tab's saved row: folder, session, planned session, project, and unsent messages
+    /// (keeping `Sending`, `Cancelling`, `Uncertain`, `Failed`, plus staged/pending sends,
+    /// staged/pending Take Backs with `cancelling: true`, and unconfirmed adopted prompts;
+    /// never a plain `Queued` prompt unless Take Back was requested).
+    pub fn attach(&self) -> Attach {
+        let mut unsent: Vec<Unsent> = self
+            .status
+            .outgoing
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.state,
+                    SendState::Sending
+                        | SendState::Cancelling
+                        | SendState::CancelUnconfirmed
+                        | SendState::Uncertain
+                        | SendState::Failed(_)
+                )
+            })
+            .map(|o| Unsent { id: o.id.clone(), text: o.text.clone(), cancelling: o.state.is_cancelling() })
+            .collect();
+        for u in self
+            .staged_sends
+            .iter()
+            .map(|s| &s.record)
+            .chain(self.pending_ops.iter().map(StagedOp::unsent))
+            .chain(self.staged_take_backs.iter().map(|s| &s.record))
+            .chain(self.adopting_unsent.iter().map(|s| &s.record))
+            .chain(self.unadopted_unsent.iter())
+        {
+            if let Some(existing) = unsent.iter_mut().find(|existing| existing.id == u.id) {
+                existing.cancelling |= u.cancelling;
+            } else {
+                unsent.push(u.clone());
+            }
+        }
+        Attach {
+            folder: self.folder.clone(),
+            session: self.status.session.clone(),
+            planned_session: if self.status.session.is_some() { None } else { self.planned_session.clone() },
+            project: self.status.project.clone(),
+            unsent,
+        }
+    }
+
+    /// Merges a saved draft and unsent messages from a duplicate tab row for the same session
+    /// without sending anything by itself. Unsent messages are handed to the core via
+    /// [`Command::Adopt`] so Resend / Take Back only appear after server reconciliation.
+    pub fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
+        if let Some(d) = draft.filter(|s| !s.trim().is_empty())
+            && self.composer.text().trim() != d.trim()
+        {
+            self.composer.put_back(d);
+        }
+        let mut to_adopt = Vec::new();
+        for u in unsent {
+            if u.id.is_empty() || u.text.is_empty() {
+                continue;
+            }
+            if (!u.cancelling && self.status.outgoing.iter().any(|o| o.id == u.id))
+                || self.status.outgoing.iter().any(|o| o.id == u.id && o.state.is_cancelling())
+                || self.staged_sends.iter().any(|o| o.record.id == u.id && (!u.cancelling || o.record.cancelling))
+                || self.pending_ops.iter().any(|op| op.unsent().id == u.id && (!u.cancelling || op.unsent().cancelling))
+                || self.staged_take_backs.iter().any(|o| o.record.id == u.id)
+                || self.adopting_unsent.iter().any(|o| o.record.id == u.id && (!u.cancelling || o.record.cancelling))
+                || self.unadopted_unsent.iter().any(|o| o.id == u.id && (!u.cancelling || o.cancelling))
+                || to_adopt.iter().any(|o: &Unsent| o.id == u.id)
+            {
+                continue;
+            }
+            to_adopt.push(u.clone());
+        }
+        if !to_adopt.is_empty() {
+            let refused = self.submit_adoptions(to_adopt);
+            if !refused.is_empty() {
+                self.composer.set_notice("Could not reconcile restored messages right now — will retry.");
+            }
+            for u in refused {
+                if let Some(existing) = self.unadopted_unsent.iter_mut().find(|a| a.id == u.id) {
+                    existing.cancelling |= u.cancelling;
+                } else {
+                    self.unadopted_unsent.push(u);
+                }
+            }
+        }
+    }
+
+    fn operation_token(&mut self) -> u64 {
+        let token = self.next_operation;
+        self.next_operation += 1;
+        token
+    }
+
+    fn submit_adoptions(&mut self, unsent: Vec<Unsent>) -> Vec<Unsent> {
+        let operation = self.operation_token();
+        if !self.port.send(Command::Adopt { operation, unsent: unsent.clone() }) {
+            return unsent;
+        }
+        for mut record in unsent {
+            if let Some(existing) = self.adopting_unsent.iter_mut().find(|s| s.record.id == record.id) {
+                record.cancelling |= existing.record.cancelling;
+                *existing = Submitted { operation, record };
+            } else {
+                self.adopting_unsent.push(Submitted { operation, record });
+            }
+        }
+        Vec::new()
+    }
+
+    /// Tags all newly staged Send/TakeBack operations with the checkpoint generation that must
+    /// finish writing to disk before they may be dispatched.
+    pub fn tag_staged_ops(&mut self, seq: u64) {
+        for op in &mut self.pending_ops {
+            if op.checkpoint_gen.is_none() {
+                op.checkpoint_gen = Some(seq);
+            }
+        }
+    }
+
+    /// Dispatches staged Send/TakeBack operations whose checkpoint generation `<= up_to_gen`.
+    /// On `Port::send` refusal, restores a staged Send back into the composer and shows a notice.
+    pub fn dispatch_staged_ops(&mut self, up_to_gen: u64) -> bool {
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for op in self.pending_ops.drain(..) {
+            if op.checkpoint_gen.is_some_and(|generation| generation <= up_to_gen) {
+                ready.push(op);
+            } else {
+                keep.push(op);
+            }
+        }
+        self.pending_ops = keep;
+        let mut dispatched = false;
+        for op in ready {
+            let operation = self.operation_token();
+            let record = op.unsent().clone();
+            let id = record.id.clone();
+            let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
+            let restore_draft = op.kind.restore_draft();
+            let command = match op.kind {
+                StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
+                StagedOpKind::SendCommitRevert { expected, .. } => {
+                    Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
+                }
+                StagedOpKind::Slash { name, text, .. } => {
+                    Command::Slash { operation, id, name, text, raw: record.text.clone() }
+                }
+                StagedOpKind::Compact { .. } => {
+                    Command::Compact { operation, id, raw: restore_draft.then(|| record.text.clone()) }
+                }
+                StagedOpKind::TakeBack(_) => Command::TakeBack { operation, id },
+            };
+            if self.port.send(command) {
+                let submitted = if take_back { &mut self.staged_take_backs } else { &mut self.staged_sends };
+                submitted.push(Submitted { operation, record });
+                dispatched = true;
+            } else {
+                if restore_draft {
+                    self.composer.put_back(&record.text);
+                }
+                self.composer.set_notice(if take_back {
+                    "Could not take back right now — try again."
+                } else if restore_draft {
+                    "Could not send right now — the message is still in the box."
+                } else {
+                    "Could not start compaction right now — try again."
+                });
+            }
+        }
+        dispatched
+    }
+
+    /// Rolls back staged Send/TakeBack operations whose checkpoint write failed (`<= up_to_gen`).
+    pub fn rollback_staged_ops(&mut self, up_to_gen: u64, notice: &str) -> bool {
+        let mut failed = Vec::new();
+        let mut keep = Vec::new();
+        for op in self.pending_ops.drain(..) {
+            if op.checkpoint_gen.is_some_and(|generation| generation <= up_to_gen) {
+                failed.push(op);
+            } else {
+                keep.push(op);
+            }
+        }
+        self.pending_ops = keep;
+        if failed.is_empty() {
+            return false;
+        }
+        let had_send = failed.iter().any(|op| !matches!(op.kind, StagedOpKind::TakeBack(_)));
+        for op in failed.into_iter().rev() {
+            if op.kind.restore_draft() {
+                self.composer.put_back(&op.unsent().text);
+            }
+        }
+        if had_send {
+            self.composer.set_notice(notice);
+        } else {
+            self.composer.set_notice("Could not save before taking back — try again.");
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub fn set_reading(&mut self, reading: Reading) {
+        self.ui.set_chat_reading(reading);
+    }
+
+    pub fn set_terminal_colours(&mut self, scheme: Scheme) {
+        self.terminal_colours = Some(scheme);
+        self.diff_colours = Some(look::Diff::from_ansi(&scheme.ansi));
+    }
+
+    pub fn set_diff_colours(&mut self, diff: look::Diff) {
+        self.diff_colours = Some(diff);
+    }
+
+    pub fn set_high_contrast(&mut self, on: bool) {
+        self.high_contrast = on;
+        self.composer.set_high_contrast(on);
+    }
+
+    pub fn set_blink(&mut self, blink: Option<Duration>) {
+        self.blink = blink;
+    }
+
+    pub fn animating(&self) -> bool {
+        self.ui.animating()
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.ui.scroll_deadline(),
+            self.ui.find_deadline(),
+            self.composer.deadline(),
+            self.asks.deadline(),
+            self.panel.deadline(),
+            self.revert.deadline(),
+            self.find_input.deadline(),
+            self.working_deadline,
+            self.anim_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn find_field_area(&self) -> FieldArea {
+        let rect = if self.find_field_rect.w > 0.0 { self.find_field_rect } else { Rect::new(0.0, 0.0, 200.0, 34.0) };
+        FieldArea::new(rect, FieldHit { area: rect, face: Face::Ui, size: 13.0, scale: self.scale })
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = self.drain();
+        changed |= self.composer.tick(now);
+        if let Some(ev) = self.asks.tick(now) {
+            changed |= self.handle_ask_event(Some(ev)).is_some();
+        }
+        changed |= self.revert.tick(now);
+        if self.find_field_rect.w > 0.0 {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = with_gfx(|gfx| self.find_input.tick(&mut find.field, gfx, area, now));
+                changed |= o.redraw();
+            }
+        }
+        if self.working_deadline.is_some_and(|due| now >= due) {
+            self.working_deadline = None;
+            changed = true;
+        }
+        if self.anim_deadline.is_some_and(|due| now >= due) {
+            self.anim_deadline = None;
+            changed = true;
+        }
+        if self.ui.scroll_deadline().is_some_and(|due| now >= due)
+            || self.ui.find_deadline().is_some_and(|due| now >= due)
+            || self.panel.deadline().is_some_and(|due| now >= due)
+        {
+            changed = true;
+        }
+        changed
+    }
+
+    fn current_ime_surface(&self) -> ImeSurface {
+        if self.revert_owns_keys() || self.panel.overlay_open() {
+            ImeSurface::Overlay
+        } else if self.find_focused() {
+            ImeSurface::Find
+        } else if self.composer.picker_has_filter() {
+            ImeSurface::PickerFilter
+        } else if self.asks.has_focus() {
+            ImeSurface::Asks
+        } else {
+            ImeSurface::Composer
+        }
+    }
+
+    pub fn has_preedit(&self) -> bool {
+        self.composer.has_preedit()
+            || self.asks.has_preedit()
+            || self.ui.find().is_some_and(|f| f.field.preedit().is_some())
+    }
+
+    pub fn clear_all_preedits(&mut self) -> bool {
+        let mut cleared = self.composer.clear_all_preedits();
+        cleared |= self.asks.preedit(None).is_some();
+        if let Some(find) = self.ui.find_mut() {
+            cleared |= self.find_input.preedit(&mut find.field, None).redraw();
+        }
+        cleared
+    }
+
+    fn sync_ime_surface(&mut self, had_preedit: bool) {
+        let next = self.current_ime_surface();
+        if next != self.ime_surface {
+            if had_preedit || self.has_preedit() {
+                self.clear_all_preedits();
+                self.ime_cancel_needed = true;
+            }
+            self.ime_surface = next;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn take_ime_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.ime_cancel_needed)
+    }
+
+    #[cfg(test)]
+    pub fn ime_caret(&self) -> Option<Rect> {
+        if self.find_focused() && self.find_field_rect.w > 0.0 {
+            return Some(self.find_field_rect);
+        }
+        if self.asks.has_focus() {
+            return self.asks.ime_rect();
+        }
+        self.composer.ime_caret()
+    }
+
+    pub fn focus(&mut self, focused: bool) -> bool {
+        let changed = self.window_focused != focused;
+        self.window_focused = focused;
+        if !focused {
+            return self.lost_press() | self.revert.close() | changed;
+        }
+        changed
+    }
+
+    /// Cancels every held drag or button press across the pane without firing actions.
+    pub fn lost_press(&mut self) -> bool {
+        let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
+        changed |= self.composer.cancel();
+        changed |= self.find_input.cancel();
+        changed |= self.revert.cancel_press();
+        self.ui.pointer_lost();
+        changed |= self.asks.lost().is_some();
+        changed |= self.panel.cancel();
+        changed
+    }
+
+    pub fn pointer_left(&mut self) -> bool {
+        self.mouse = (-1.0, -1.0);
+        self.outgoing_hover = None;
+        self.find_hover = None;
+        self.composer.pointer_left();
+        self.revert.pointer_left();
+        self.ui.pointer_left();
+        self.asks.pointer_move(-1.0, -1.0, Instant::now());
+        self.panel.pointer_left();
+        true
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, now: Instant, motion: bool, focused: bool) {
+        self.scale = p.scale;
+        self.window_focused = focused;
+        self.anim.begin_frame(now);
+        self.anim.set_system_reduced(!motion);
+
+        // Pass diff and terminal colours into Ui (auto-derived from palette if host did not set them).
+        let scheme = self.terminal_colours.unwrap_or_else(|| crate::termtheme::scheme("auto", pal));
+        let diff = self.diff_colours.unwrap_or_else(|| look::Diff::from_ansi(&scheme.ansi));
+        self.ui.set_diff_colours(diff);
+        self.ui.set_terminal_colours(scheme);
+        self.sync_working(now);
+
+        let side_w = self.panel.width_for(area, &self.status.panels);
+        let main_area = Rect::new(area.x, area.y, (area.w - side_w).max(0.0), area.h);
+        let side_area =
+            if side_w > 0.0 { Rect::new(main_area.right(), area.y, side_w, area.h) } else { Rect::default() };
+
+        let column = self.ui.column_for(main_area.x, main_area.w);
+        let (_, box_w) = Composer::column_box(main_area, column);
+
+        let (notice_text, notice_warn) = if let Some(msg) = self.composer.limit_notice() {
+            (Some(msg.to_owned()), true)
+        } else {
+            (self.status.notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), false)
+        };
+        let notice_line_h = if notice_text.is_some() { NOTICE_LINE_H } else { 0.0 };
+
+        let composer_layout =
+            self.composer.measure(p, main_area, column, &self.status, (main_area.h - notice_line_h).max(0.0));
+        // The pane starts below the title, tabs and banners. Keep the whole card in the space
+        // above the composer so its scroll viewport and input bounds are actually on screen.
+        let available_card_h = (main_area.h - composer_layout.total_h - notice_line_h).max(0.0);
+        let revert_h = if self.revert.is_open() {
+            self.revert.height(box_w, p).clamp(0.0, (available_card_h - 6.0).max(0.0))
+        } else {
+            0.0
+        };
+        let revert_gap = if revert_h > 0.0 { 6.0 } else { 0.0 };
+        let available_asks_h = (available_card_h - revert_h - revert_gap - 6.0).max(0.0);
+        let asks_h = self.asks.height(box_w, p).clamp(0.0, available_asks_h);
+        let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
+
+        let outgoing_rows = self.measure_outgoing(p, column.1);
+        let raw_outgoing_h: f32 =
+            outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
+
+        let empty_welcome = self.is_welcome();
+        let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap + revert_h + revert_gap;
+        let max_outgoing_h = (main_area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
+        let outgoing_h = raw_outgoing_h.min(max_outgoing_h);
+
+        let (conv_rect, welcome_rect, outgoing_rect, asks_rect, revert_rect, composer_top, notice_line_rect) =
+            if empty_welcome {
+                let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
+                let top = if main_area.h >= group_h + 24.0 {
+                    main_area.y + ((main_area.h - group_h) * 0.44).round()
+                } else {
+                    main_area.y + (main_area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
+                };
+                let welcome = Rect::new(
+                    column.0,
+                    top.max(main_area.y),
+                    column.1,
+                    WELCOME_H.min((top.max(main_area.y) - main_area.y) + WELCOME_H),
+                );
+                let comp_top = (welcome.bottom())
+                    .min(main_area.bottom() - composer_layout.total_h - notice_line_h)
+                    .max(main_area.y);
+                let notice_r = Rect::new(
+                    composer_layout.box_frame.x + 8.0,
+                    comp_top + composer_layout.total_h - 6.0,
+                    (composer_layout.box_frame.w - 16.0).max(0.0),
+                    notice_line_h,
+                );
+                (
+                    Rect::new(main_area.x, main_area.y, main_area.w, 0.0),
+                    welcome,
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                    comp_top,
+                    notice_r,
+                )
+            } else {
+                let notice_y = main_area.bottom() - notice_line_h;
+                let comp_top = (notice_y - composer_layout.total_h).max(main_area.y);
+                let (bx, bw) = Composer::column_box(main_area, column);
+                let asks_r = if asks_h > 0.0 {
+                    Rect::new(bx, (comp_top - asks_gap - asks_h).max(main_area.y), bw, asks_h)
+                } else {
+                    Rect::default()
+                };
+                let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
+                let rev_r = if revert_h > 0.0 {
+                    Rect::new(bx, (above_asks - revert_gap - revert_h).max(main_area.y), bw, revert_h)
+                } else {
+                    Rect::default()
+                };
+                let above_cards = if revert_h > 0.0 { rev_r.y } else { above_asks };
+                let out_r = if outgoing_h > 0.0 {
+                    Rect::new(column.0, (above_cards - outgoing_h).max(main_area.y), column.1, outgoing_h)
+                } else {
+                    Rect::default()
+                };
+                let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
+                let conv_r = Rect::new(main_area.x, main_area.y, main_area.w, (conv_bottom - main_area.y).max(0.0));
+                let notice_r = Rect::new(
+                    composer_layout.box_frame.x + 8.0,
+                    notice_y - 2.0,
+                    (composer_layout.box_frame.w - 16.0).max(0.0),
+                    notice_line_h,
+                );
+                (conv_r, Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
+            };
+
+        self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect, revert: revert_rect };
+
+        // Paint page background so gaps between conversation, outgoing band, asks and composer match.
+        p.fill(area, pal.page);
+
+        let bg_mouse = if self.popup_open() { (-1.0, -1.0) } else { self.mouse };
+
+        // 1. Conversation or empty-chat welcome.
+        if welcome_rect.h > 0.0 {
+            self.draw_welcome(p, pal, welcome_rect);
+        } else if conv_rect.h > 0.0 {
+            self.ui.set_empty_line(self.empty_conversation_line());
+            self.ui.draw(p, pal, conv_rect, &mut self.model, bg_mouse, now, motion);
+            self.flush_earlier();
+            self.draw_find_bar(p, pal, conv_rect, focused);
+        }
+
+        // 2. Outgoing messages directly under the conversation.
+        self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
+
+        // 3. Composer box.
+        let composer_focused =
+            focused && !self.find_focused() && !self.asks.has_focus() && !self.revert.is_open() && !self.popup_open();
+        self.composer.draw(
+            p,
+            pal,
+            composer_layout,
+            composer_top,
+            &self.status,
+            self.mouse,
+            composer_focused,
+            &mut self.anim,
+            self.blink,
+        );
+
+        // 4. Quiet one-line `Status.notice` (or composer limit refusal) under the box.
+        if let Some(notice) = notice_text
+            && notice_line_rect.h > 0.0
+            && notice_line_rect.w > 8.0
+        {
+            let ink = if notice_warn { pal.warn } else { pal.muted };
+            p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, ink, notice_line_rect.w);
+        }
+
+        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
+        self.asks.draw(p, asks_rect, pal, focused && !self.revert.is_open() && !self.popup_open());
+        if revert_rect.h > 0.0 {
+            self.revert.draw(p, revert_rect, pal, now);
+        }
+
+        // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
+        let composer_box = Rect::new(
+            composer_layout.box_frame.x,
+            composer_top + composer_layout.box_frame.y,
+            composer_layout.box_frame.w,
+            composer_layout.box_frame.h,
+        );
+        self.panel.draw_rail(
+            p,
+            pal,
+            main_area,
+            side_area,
+            composer_box,
+            &self.status.panels,
+            diff,
+            bg_mouse,
+            now,
+            motion,
+        );
+
+        // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu, panel modals.
+        if let Some(menu) = &mut self.conv_menu {
+            menu.draw_in(p, pal, area);
+        }
+        if self.find_input.menu_open() {
+            self.find_input.draw_menu(p, pal, area);
+        }
+        self.composer.draw_overlays(p, pal, area, &self.status);
+        self.panel.draw_overlays(p, pal, area, &self.status.panels, diff, now, motion);
+        self.anim_deadline = self.anim.end_frame();
+    }
+
+    fn is_welcome(&self) -> bool {
+        self.model.items.is_empty()
+            && self.status.outgoing.is_empty()
+            && self.staged_sends.is_empty()
+            && self.status.asks.is_empty()
+            && !self.revert.is_open()
+            && self.status.revert.is_none()
+            && !self.status.compaction.is_active()
+    }
+
+    fn empty_conversation_line(&self) -> Option<&'static str> {
+        if !self.model.items.is_empty() || !self.status.outgoing.is_empty() || !self.staged_sends.is_empty() {
+            return None;
+        }
+        match self.status.link {
+            LinkState::Connecting => Some("Connecting to OpenCode…"),
+            LinkState::Starting => Some("Starting OpenCode…"),
+            _ if !self.status.loaded => Some("Reading the conversation…"),
+            _ => None,
+        }
+    }
+
+    fn draw_welcome(&self, p: &mut Painter, pal: &Palette, area: Rect) {
+        let clip = p.clip(area);
+        let folder_str = self.folder.display().to_string();
+        let name = self.folder.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("this folder");
+        let heading = format!("What should OpenCode do in {name}?");
+        let size = if p.measure(Face::Semibold, 24.0, &heading) <= area.w { 24.0 } else { 19.0 };
+        let hw = p.measure(Face::Semibold, size, &heading).min(area.w);
+        let mut y = area.y + 16.0;
+        p.text(Face::Semibold, size, area.x + (area.w - hw) / 2.0, y + 14.0, &heading, pal.text, hw + 1.0);
+        y += 34.0;
+
+        let mut facts = folder_str;
+        if let Some(cur) = &self.status.model {
+            let model_name = self
+                .status
+                .models
+                .iter()
+                .find(|m| m.provider == cur.provider && m.id == cur.id)
+                .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
+                .unwrap_or(cur.id.as_str());
+            facts.push_str("  ·  ");
+            facts.push_str(model_name);
+            if let Some(v) = &cur.variant
+                && !v.is_empty()
+            {
+                facts.push_str(" (");
+                facts.push_str(v);
+                facts.push(')');
+            }
+        }
+        let fw = p.measure(Face::Ui, 13.0, &facts).min(area.w);
+        p.text(Face::Ui, 13.0, area.x + (area.w - fw) / 2.0, y + 10.0, &facts, pal.muted, fw + 1.0);
+        y += 26.0;
+
+        if matches!(self.status.link, LinkState::Ready { .. }) {
+            let hint = "Write a message below. Enter sends, Shift+Enter adds a line.";
+            let hint_w = p.measure(Face::Ui, 12.0, hint).min(area.w);
+            p.text(Face::Ui, 12.0, area.x + (area.w - hint_w) / 2.0, y + 8.0, hint, pal.faint, hint_w + 1.0);
+        }
+        p.restore(clip);
+    }
+
+    fn sync_working(&mut self, now: Instant) {
+        let asking = !self.status.asks.is_empty();
+        self.ui.hide_working(asking);
+        let compacting = self.status.compaction.is_active();
+        if compacting || matches!(self.status.run, RunState::Running | RunState::Stopping) {
+            let since = *self.turn_started.get_or_insert(now);
+            let age = now.saturating_duration_since(since).as_secs();
+            let elapsed = format_elapsed(age);
+            let label = if self.status.run == RunState::Stopping {
+                format!("Stopping… ({elapsed})")
+            } else if compacting {
+                format!("Compacting… ({elapsed})")
+            } else {
+                format!("Working… ({elapsed})")
+            };
+            self.ui.set_working(Some(Footer { label, stop: None }));
+            self.working_deadline = (!asking).then(|| since + Duration::from_secs(age + 1));
+        } else {
+            self.ui.set_working(None);
+            self.working_deadline = None;
+        }
+    }
+
+    fn measure_outgoing(&self, p: &mut Painter, col_w: f32) -> Vec<OutgoingRowLayout> {
+        let mut staged_items: Vec<Outgoing> = self
+            .staged_sends
+            .iter()
+            .filter(|s| !self.status.outgoing.iter().any(|o| o.id == s.record.id))
+            .map(|s| Outgoing { id: s.record.id.clone(), text: s.record.text.clone(), state: SendState::Sending })
+            .collect();
+        for op in &self.pending_ops {
+            let s = op.unsent();
+            if !matches!(op.kind, StagedOpKind::TakeBack(_))
+                && !self.status.outgoing.iter().any(|o| o.id == s.id)
+                && !staged_items.iter().any(|o| o.id == s.id)
+            {
+                staged_items.push(Outgoing { id: s.id.clone(), text: s.text.clone(), state: SendState::Sending });
+            }
+        }
+        let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
+        for item in self.status.outgoing.iter().chain(&staged_items) {
+            let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
+            let effective_state =
+                if self.has_pending_or_staged_take_back(&item.id) { &SendState::Cancelling } else { &item.state };
+            let (note, warn, buttons) = match effective_state {
+                SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
+                SendState::Queued => (
+                    "Queued: goes in after the current step".to_owned(),
+                    false,
+                    vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")],
+                ),
+                SendState::Cancelling => ("Taking back…".to_owned(), false, Vec::new()),
+                SendState::CancelUnconfirmed => (
+                    "Could not confirm Take Back.".to_owned(),
+                    true,
+                    vec![(OutgoingHit::TakeBack(item.id.clone()), "Try Take Back again")],
+                ),
+                SendState::Uncertain if item.id.starts_with(crate::opencode_chat::types::ACTION_ID_PREFIX) => (
+                    "Check the conversation before running this again.".to_owned(),
+                    true,
+                    vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")],
+                ),
+                SendState::Uncertain => (
+                    "OpenCode may not have received this.".to_owned(),
+                    true,
+                    vec![
+                        (OutgoingHit::Resend(item.id.clone()), "Send again"),
+                        (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
+                    ],
+                ),
+                SendState::Failed(reason) => {
+                    let msg = if reason.trim().is_empty() {
+                        "Could not send this message.".to_owned()
+                    } else {
+                        reason.trim().to_owned()
+                    };
+                    (
+                        msg,
+                        true,
+                        vec![
+                            (OutgoingHit::Resend(item.id.clone()), "Send again"),
+                            (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
+                        ],
+                    )
+                }
+            };
+            let measured_btns: Vec<(OutgoingHit, &'static str, f32)> = buttons
+                .into_iter()
+                .map(|(hit, label)| {
+                    let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
+                    (hit, label, w)
+                })
+                .collect();
+            let btns_w: f32 = measured_btns.iter().map(|(_, _, w)| *w).sum::<f32>()
+                + 6.0 * measured_btns.len().saturating_sub(1) as f32;
+            let note_w = 16.0 + p.measure(Face::Ui, 11.5, &note);
+            let gap = if measured_btns.is_empty() { 0.0 } else { 10.0 };
+            let stacked = !measured_btns.is_empty() && (note_w + gap + btns_w > col_w);
+            let note_h = if stacked || note_w > col_w {
+                p.paragraph_height(Face::Ui, 11.5, (col_w - 18.0).max(60.0), &note).ceil().max(18.0)
+            } else {
+                OUTGOING_BTN_H
+            };
+            let controls_h = if stacked { note_h + 4.0 + OUTGOING_BTN_H } else { note_h.max(OUTGOING_BTN_H) };
+            let total_h = OUTGOING_BUBBLE_H + 5.0 + controls_h + 8.0;
+            out.push(OutgoingRowLayout { bubble_text, note, warn, buttons: measured_btns, stacked, note_h, total_h });
+        }
+        out
+    }
+
+    fn draw_outgoing(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        area: Rect,
+        rows: &[OutgoingRowLayout],
+        mouse: (f32, f32),
+    ) {
+        self.outgoing_hits.clear();
+        if rows.is_empty() || area.h <= 0.0 || area.w <= 0.0 {
+            return;
+        }
+        let clip = p.clip(area);
+        let edge = look::edge(pal);
+        let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
+        let mut y = area.y + 4.0;
+        for row in rows {
+            if y >= area.bottom() {
+                break;
+            }
+            let bw = (p.measure(Face::Ui, 13.5, &row.bubble_text) + 32.0).clamp(80.0_f32.min(area.w), max_bubble_w);
+            let bubble = Rect::new(area.right() - bw, y, bw, OUTGOING_BUBBLE_H);
+            let border = if row.warn { mix(edge, pal.warn, 0.55) } else { edge };
+            p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
+            p.text(
+                Face::Ui,
+                13.5,
+                bubble.x + 16.0,
+                bubble.cy(),
+                &row.bubble_text,
+                pal.muted,
+                (bubble.w - 32.0).max(0.0),
+            );
+
+            let icon = if row.warn { glyph::WARN } else { glyph::RECENT };
+            let note_ink = if row.warn { pal.warn } else { pal.muted };
+            let note_top = bubble.bottom() + 5.0;
+
+            if row.stacked {
+                let text_w = (area.w - 18.0).max(60.0);
+                let line_w = p.measure(Face::Ui, 11.5, &row.note).min(text_w);
+                let start_x = (area.right() - line_w - 16.0).max(area.x);
+                p.icon(icon, 11.5, start_x + 6.0, note_top + 8.0, note_ink);
+                p.paragraph(
+                    Face::Ui,
+                    11.5,
+                    start_x + 16.0,
+                    note_top,
+                    (area.right() - start_x - 16.0).max(0.0),
+                    &row.note,
+                    note_ink,
+                );
+                let btn_y = note_top + row.note_h + 4.0;
+                self.draw_outgoing_buttons(p, pal, area, btn_y, &row.buttons, mouse);
+            } else {
+                let btns_w: f32 = row.buttons.iter().map(|(_, _, w)| *w).sum::<f32>()
+                    + 6.0 * row.buttons.len().saturating_sub(1) as f32;
+                let gap = if row.buttons.is_empty() { 0.0 } else { 10.0 };
+                let nw = p.measure(Face::Ui, 11.5, &row.note);
+                let avail_note = (area.w - btns_w - gap - 18.0).max(0.0);
+                let shown_nw = nw.min(avail_note);
+                let cy = note_top + OUTGOING_BTN_H / 2.0;
+
+                if nw > avail_note && row.buttons.is_empty() {
+                    let start_x = area.x;
+                    p.icon(icon, 11.5, start_x + 6.0, note_top + 8.0, note_ink);
+                    p.paragraph(
+                        Face::Ui,
+                        11.5,
+                        start_x + 16.0,
+                        note_top,
+                        (area.w - 16.0).max(0.0),
+                        &row.note,
+                        note_ink,
+                    );
+                } else {
+                    let note_right = area.right() - btns_w - gap;
+                    let text_x = (note_right - shown_nw).max(area.x + 16.0);
+                    p.icon(icon, 11.5, text_x - 10.0, cy, note_ink);
+                    p.text(Face::Ui, 11.5, text_x, cy, &row.note, note_ink, shown_nw + 2.0);
+                }
+                if !row.buttons.is_empty() {
+                    self.draw_outgoing_buttons(p, pal, area, note_top, &row.buttons, mouse);
+                }
+            }
+            y += row.total_h;
+        }
+        p.restore(clip);
+    }
+
+    fn draw_outgoing_buttons(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        clip_area: Rect,
+        y: f32,
+        buttons: &[(OutgoingHit, &'static str, f32)],
+        mouse: (f32, f32),
+    ) {
+        let edge = look::edge(pal);
+        let mut x = clip_area.right();
+        for (hit, label, w) in buttons.iter().rev() {
+            x -= *w;
+            let r = Rect::new(x, y, *w, OUTGOING_BTN_H);
+            let hot = r.contains(mouse.0, mouse.1) && clip_area.contains(mouse.0, mouse.1);
+            let pressed = hot && self.outgoing_pressed.as_ref() == Some(hit);
+            let primary = matches!(hit, OutgoingHit::Resend(_));
+            let fill = if pressed {
+                pal.press
+            } else if hot {
+                pal.hover
+            } else {
+                pal.page
+            };
+            let border = if primary && !pressed { mix(edge, pal.accent, 0.45) } else { edge };
+            let ink = if hot || primary { pal.text } else { pal.muted };
+            p.frame(r, OUTGOING_BTN_H / 2.0, fill, border);
+            p.text_center(Face::Semibold, 11.5, r, label, ink);
+            if r.bottom() <= clip_area.bottom() + 1.0 && r.y >= clip_area.y - 1.0 {
+                self.outgoing_hits.push((r, hit.clone()));
+            }
+            x -= 6.0;
+        }
+    }
+
+    fn draw_find_bar(&mut self, p: &mut Painter, pal: &Palette, conv_area: Rect, window_focused: bool) {
+        self.find_hits.clear();
+        self.find_field_rect = Rect::default();
+        let popup_open = self.popup_open();
+        let hover = self.find_hover.filter(|_| !popup_open);
+        let Some(find) = self.ui.find_mut() else { return };
+        let bar = FindBar::layout(conv_area);
+        if bar.card.w < 52.0 {
+            return;
+        }
+        let focused = window_focused && find.focused && !popup_open;
+        let caret_on = find.field.blink_caret(&mut self.anim, "opencode-find-caret", self.blink, focused);
+        let clip = p.clip(conv_area);
+        let invalid = find.invalid().is_some();
+        let edge = if invalid {
+            pal.danger
+        } else if focused {
+            pal.accent
+        } else {
+            pal.popup_line
+        };
+        p.frame(bar.card, 6.0, pal.popup, edge);
+        p.icon(glyph::SEARCH, 14.0, bar.icon.cx(), bar.icon.cy(), pal.muted);
+        let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
+        let placeholder = if find.options.regex { "Find (regular expression)" } else { "Find" };
+        find.field.draw(p, bar.field, Face::Ui, 13.0, &colors, placeholder, focused, caret_on);
+        self.find_field_rect = bar.field;
+        let count = find.count();
+        let none = invalid || (find.matches().is_empty() && !find.field.is_empty());
+        p.text(
+            Face::Ui,
+            12.0,
+            bar.count.x,
+            bar.count.cy(),
+            &count,
+            if none { pal.danger } else { pal.muted },
+            bar.count.w,
+        );
+
+        let draw_btn = |p: &mut Painter, r: Rect, control: FindControl, on: bool, hover: Option<FindControl>| {
+            if on {
+                p.rbox(r, 5.0, mix(pal.popup, pal.accent, 0.28));
+            } else if hover == Some(control) {
+                p.rbox(r, 5.0, pal.hover);
+            }
+        };
+        let o = find.options;
+        let ink = |on: bool| if on { pal.text } else { pal.muted };
+        draw_btn(p, bar.case, FindControl::Case, o.match_case, hover);
+        p.text_center(Face::Ui, 12.0, bar.case, "Aa", ink(o.match_case));
+        draw_btn(p, bar.word, FindControl::Word, o.whole_word, hover);
+        let word = Rect::new(bar.word.x, bar.word.y - 1.0, bar.word.w, bar.word.h);
+        p.text_center(Face::Ui, 12.0, word, "ab", ink(o.whole_word));
+        p.fill(Rect::new(bar.word.x + 8.0, bar.word.bottom() - 7.0, bar.word.w - 16.0, 1.0), ink(o.whole_word));
+        draw_btn(p, bar.regex, FindControl::Regex, o.regex, hover);
+        p.text_center(Face::Mono, 12.0, bar.regex, ".*", ink(o.regex));
+        for (r, control, icon) in [
+            (bar.previous, FindControl::Previous, glyph::UP),
+            (bar.next, FindControl::Next, glyph::DOWN),
+            (bar.close, FindControl::Close, glyph::CLOSE),
+        ] {
+            draw_btn(p, r, control, false, hover);
+            let ic = if control != FindControl::Close && find.matches().is_empty() { pal.faint } else { pal.text };
+            p.icon(icon, 14.0, r.cx(), r.cy(), ic);
+        }
+        p.restore(clip);
+
+        self.find_hits.push((bar.card, FindControl::Field));
+        self.find_hits.push((bar.field, FindControl::Text));
+        for (r, control) in [
+            (bar.case, FindControl::Case),
+            (bar.word, FindControl::Word),
+            (bar.regex, FindControl::Regex),
+            (bar.previous, FindControl::Previous),
+            (bar.next, FindControl::Next),
+            (bar.close, FindControl::Close),
+        ] {
+            self.find_hits.push((r, control));
+        }
+    }
+
+    fn popup_open(&self) -> bool {
+        self.conv_menu.is_some()
+            || self.find_input.menu_open()
+            || self.composer.popup_open()
+            || self.asks.menu_open()
+            || self.panel.overlay_open()
+    }
+
+    fn find_focused(&self) -> bool {
+        self.ui.find().is_some_and(|f| f.focused)
+    }
+
+    fn revert_owns_keys(&self) -> bool {
+        self.revert.is_open()
+            && !self.find_focused()
+            && !self.asks.has_focus()
+            && !self.conv_focused
+            && !self.popup_open()
+    }
+
+    fn focus_revert(&mut self) {
+        self.asks.clear_focus();
+        self.blur_find();
+        self.conv_focused = false;
+        self.ui.blur();
+    }
+
+    fn redo(&mut self, expected: RevertInfo, restore_files: bool) {
+        if self.status.revert.as_ref().is_none_or(|current| !current.same_boundary(&expected)) {
+            self.composer.set_notice(REVERT_CHANGED);
+        } else if !self.port.send(Command::RevertClear { expected, restore_files }) {
+            self.composer.set_notice("Could not redo right now — try again.");
+        }
+    }
+
+    fn blur_find(&mut self) {
+        if let Some(find) = self.ui.find_mut() {
+            find.focused = false;
+        }
+        self.find_input.close_menu();
+    }
+
+    fn flush_earlier(&mut self) {
+        if self.model.take_earlier_requested() {
+            if self.port.send(Command::Earlier) {
+                self.earlier_pending = true;
+            } else {
+                self.composer.set_notice("Could not load earlier messages right now — try again.");
+            }
+        }
+    }
+
+    fn handle_composer_action(&mut self, action: ComposerAction, now: Instant) -> Option<PaneEvent> {
+        if self.status.session_sync_pending
+            && matches!(
+                action,
+                ComposerAction::Send(_)
+                    | ComposerAction::RunSlash { .. }
+                    | ComposerAction::Compact(_)
+                    | ComposerAction::Undo
+                    | ComposerAction::Redo
+            )
+        {
+            self.composer.set_notice(
+                self.status
+                    .notice
+                    .as_deref()
+                    .unwrap_or("Waiting for OpenCode to synchronize the session and staged undo."),
+            );
+            return Some(PaneEvent::Redraw);
+        }
+        match action {
+            ComposerAction::Unused => None,
+            ComposerAction::Taken => None,
+            ComposerAction::Redraw => Some(PaneEvent::Redraw),
+            ComposerAction::Send(text) => {
+                if let Some(rev) = self.status.revert.clone() {
+                    if self.status.revert_busy.is_some() {
+                        self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
+                        return Some(PaneEvent::Redraw);
+                    }
+                    self.focus_revert();
+                    self.revert.open_commit_send(text, &rev, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                if self.status.session.is_none() && self.planned_session.is_none() {
+                    self.planned_session = Some(crate::opencode_chat::new_session_id());
+                }
+                let id = crate::opencode_chat::new_message_id();
+                self.stage_send(StagedOpKind::Send(Unsent::new(id, text)));
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::RunSlash { name, text, raw } => {
+                if self.status.revert.is_some() {
+                    self.composer
+                        .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
+                    return Some(PaneEvent::Redraw);
+                }
+                if self.status.session.is_none() && self.planned_session.is_none() {
+                    self.planned_session = Some(crate::opencode_chat::new_session_id());
+                }
+                let record = action_record(raw);
+                self.stage_send(StagedOpKind::Slash { record, name, text });
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Compact(raw) => {
+                if self.status.revert.is_some() {
+                    self.composer
+                        .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
+                    return Some(PaneEvent::Redraw);
+                }
+                let restore_draft = raw.is_some();
+                let record = action_record(raw.unwrap_or_else(|| "/compact".to_owned()));
+                self.stage_send(StagedOpKind::Compact { record, restore_draft });
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Undo => {
+                self.open_revert_for_latest(now);
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Redo => {
+                if self.status.revert_busy.is_some() {
+                    self.composer.set_notice("Wait for the current undo/redo to finish.");
+                } else if let Some(expected) = self.status.revert.clone() {
+                    if expected.files.is_empty() {
+                        self.redo(expected, false);
+                    } else {
+                        self.focus_revert();
+                        self.revert.open_redo(expected, now);
+                    }
+                } else {
+                    self.composer.set_notice("Nothing to redo.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Stop => {
+                if !self.port.send(Command::Stop) {
+                    self.composer.set_notice("Could not send Stop right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::StartServer => {
+                if !self.port.send(Command::StartServer) {
+                    self.composer.set_notice("Could not ask to start OpenCode right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::OpenTerminal => Some(PaneEvent::OpenTerminal),
+            ComposerAction::PickModel(model) => {
+                if !self.port.send(Command::Model(model)) {
+                    self.composer.set_notice("Could not change model right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::PickAgent(agent) => {
+                if !self.port.send(Command::Agent(agent)) {
+                    self.composer.set_notice("Could not change agent right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
+            ComposerAction::Cut(text) => Some(PaneEvent::Cut(text)),
+        }
+    }
+
+    fn stage_send(&mut self, kind: StagedOpKind) {
+        // The checkpoint gives ownership to the staged record in the same snapshot.
+        if kind.restore_draft() {
+            self.composer.clear_draft();
+        }
+        self.pending_ops.push(StagedOp { checkpoint_gen: None, kind });
+        if !self.defer_checkpoint {
+            self.tag_staged_ops(0);
+            let _ = self.dispatch_staged_ops(0);
+        }
+    }
+
+    fn handle_ask_event(&mut self, event: Option<AskEvent>) -> Option<PaneEvent> {
+        match event? {
+            AskEvent::Command(cmd) => {
+                if !self.port.send(cmd) {
+                    self.asks.send_failed();
+                }
+                Some(PaneEvent::Redraw)
+            }
+            AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
+            AskEvent::Redraw => Some(PaneEvent::Redraw),
+        }
+    }
+
+    fn handle_panel_event(&mut self, event: PanelEvent) -> Option<PaneEvent> {
+        match event {
+            PanelEvent::None => None,
+            PanelEvent::Redraw => Some(PaneEvent::Redraw),
+            PanelEvent::Command(cmd) => {
+                let _ = self.port.send(cmd);
+                Some(PaneEvent::Redraw)
+            }
+        }
+    }
+
+    fn handle_revert_action(&mut self, action: RevertAction) -> Option<PaneEvent> {
+        match action {
+            RevertAction::Unused => None,
+            RevertAction::Redraw => Some(PaneEvent::Redraw),
+            RevertAction::Stage { message_id, files } => {
+                if !self.port.send(Command::RevertStage { message_id, files }) {
+                    self.composer.set_notice("Could not start undo right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            RevertAction::CommitAndSend { text, expected } => {
+                if self.status.revert.as_ref().is_none_or(|current| !current.same_boundary(&expected)) {
+                    self.composer.set_notice(REVERT_CHANGED);
+                    return Some(PaneEvent::Redraw);
+                }
+                if self.draft() != text {
+                    self.composer.set_notice("The message changed. Send again to confirm the updated draft.");
+                    return Some(PaneEvent::Redraw);
+                }
+                if !matches!(self.status.link, LinkState::Ready { .. }) {
+                    self.composer.set_notice("OpenCode is not connected — the message is still in the box.");
+                    return Some(PaneEvent::Redraw);
+                }
+                if self.status.revert_busy.is_some() {
+                    self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
+                    return Some(PaneEvent::Redraw);
+                }
+                let id = crate::opencode_chat::new_message_id();
+                self.stage_send(StagedOpKind::SendCommitRevert { record: Unsent::new(id, text), expected });
+                Some(PaneEvent::Redraw)
+            }
+            RevertAction::Redo { expected } => {
+                self.redo(expected, true);
+                Some(PaneEvent::Redraw)
+            }
+        }
+    }
+
+    fn open_revert_for_item(&mut self, id: claude_switch_core::transcript::ItemId, now: Instant) {
+        if self.status.session_sync_pending {
+            self.composer.set_notice("Waiting for OpenCode to synchronize the session and staged undo.");
+            return;
+        }
+        if !matches!(self.status.link, LinkState::Ready { .. }) {
+            self.composer.set_notice("Cannot undo while disconnected from OpenCode.");
+            return;
+        }
+        if self.status.revert_busy.is_some() {
+            self.composer.set_notice("Wait for the current undo/redo to finish.");
+            return;
+        }
+        let found =
+            self.model.items.get(&id).and_then(|item| match &item.kind {
+                claude_switch_core::transcript::ItemKind::Prompt {
+                    text, uuid: Some(msg_id), synthetic: false, ..
+                } if !msg_id.is_empty() => Some((msg_id.clone(), text.clone())),
+                _ => None,
+            });
+        let Some((msg_id, text)) = found else {
+            self.composer.set_notice("Only a sent user message can be undone to.");
+            return;
+        };
+        let running =
+            matches!(self.status.run, RunState::Running | RunState::Stopping) || self.status.compaction.is_active();
+        self.focus_revert();
+        self.revert.open(msg_id, text, running, now);
+    }
+
+    fn open_revert_for_latest(&mut self, now: Instant) {
+        let latest = self.model.items.iter().rev().find_map(|(&id, item)| {
+            matches!(
+                &item.kind,
+                claude_switch_core::transcript::ItemKind::Prompt { uuid: Some(m), synthetic: false, .. } if !m.is_empty()
+            )
+            .then_some(id)
+        });
+        match latest {
+            Some(id) => self.open_revert_for_item(id, now),
+            None => self.composer.set_notice("Nothing to undo yet."),
+        }
+    }
+
+    fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
+        self.outgoing_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
+    }
+
+    fn hit_find(&self, x: f32, y: f32) -> Option<FindControl> {
+        self.find_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, c)| *c)
+    }
+
+    pub fn cursor(&self, x: f32, y: f32) -> Cursor {
+        if self.panel.overlay_open()
+            && let Some(c) = self.panel.cursor(x, y)
+        {
+            return c;
+        }
+        if self.conv_menu.is_some() || self.find_input.menu_open() || self.asks.menu_open() {
+            return Cursor::Default;
+        }
+        if let Some(c) = self.revert.cursor(x, y) {
+            return c;
+        }
+        if let Some(c) = self.asks.cursor_at(x, y) {
+            return c;
+        }
+        if let Some(c) = self.composer.cursor(x, y) {
+            return c;
+        }
+        if let Some(c) = self.panel.cursor(x, y) {
+            return c;
+        }
+        if let Some(ctrl) = self.hit_find(x, y) {
+            return match ctrl {
+                FindControl::Text => Cursor::Text,
+                FindControl::Field => Cursor::Default,
+                _ => Cursor::Hand,
+            };
+        }
+        if self.hit_outgoing(x, y).is_some() {
+            return Cursor::Hand;
+        }
+        if let Some(c) = self.ui.pointer_cursor(x, y) {
+            return c;
+        }
+        Cursor::Default
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32, now: Instant) -> Option<PaneEvent> {
+        self.mouse = (x, y);
+        if self.panel.overlay_open() {
+            let ev = self.panel.pointer_move(x, y);
+            return self.handle_panel_event(ev);
+        }
+        if let Some(menu) = &mut self.conv_menu {
+            return menu.pointer(x, y).then_some(PaneEvent::Redraw);
+        }
+        if (self.find_input.menu_open() || self.find_input.is_dragging()) && self.find_field_rect.w > 0.0 {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = with_gfx(|gfx| self.find_input.pointer_move(&mut find.field, gfx, area, (x, y), now));
+                if o.taken() {
+                    return o.redraw().then_some(PaneEvent::Redraw);
+                }
+            }
+        }
+        if self.asks.menu_open() {
+            let ev = self.asks.pointer_move(x, y, now);
+            return self.handle_ask_event(ev);
+        }
+        if self.composer.popup_open() {
+            let act = self.composer.pointer_move(x, y, now);
+            return self.handle_composer_action(act, now);
+        }
+
+        let mut redraw = false;
+        let prev_find = self.find_hover;
+        self.find_hover = self.hit_find(x, y);
+        if self.find_hover != prev_find {
+            redraw = true;
+        }
+        let prev_out = self.outgoing_hover.clone();
+        self.outgoing_hover = self.hit_outgoing(x, y);
+        if self.outgoing_hover != prev_out {
+            redraw = true;
+        }
+
+        if self.layout.revert.h > 0.0 {
+            let rev = self.revert.pointer_move(x, y);
+            if !matches!(rev, RevertAction::Unused) {
+                redraw = true;
+            }
+            if self.revert.contains(x, y) {
+                return redraw.then_some(PaneEvent::Redraw);
+            }
+        }
+
+        if self.layout.asks.h > 0.0
+            && let Some(ev) = self.asks.pointer_move(x, y, now)
+        {
+            let handled = self.handle_ask_event(Some(ev));
+            if self.layout.asks.contains(x, y) {
+                return handled;
+            }
+            redraw |= handled.is_some();
+        }
+
+        let comp = self.composer.pointer_move(x, y, now);
+        if comp.taken() {
+            let ev = self.handle_composer_action(comp, now);
+            return ev.or(redraw.then_some(PaneEvent::Redraw));
+        }
+
+        let panel_ev = self.panel.pointer_move(x, y);
+        if panel_ev != PanelEvent::None {
+            return self.handle_panel_event(panel_ev).or(redraw.then_some(PaneEvent::Redraw));
+        }
+
+        if self.ui.moved(x, y) {
+            redraw = true;
+        }
+        redraw.then_some(PaneEvent::Redraw)
+    }
+
+    pub fn pointer_press(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        clicks: u32,
+        mods: Mods,
+        now: Instant,
+    ) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.pointer_press_inner(x, y, button, clicks, mods, now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn pointer_press_inner(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: Button,
+        clicks: u32,
+        mods: Mods,
+        now: Instant,
+    ) -> Option<PaneEvent> {
+        self.mouse = (x, y);
+        // 0. Panel modal overlays (diff viewer / Magic Context detail popup).
+        if self.panel.overlay_open() {
+            let ev = self.panel.pointer_press(x, y, button).unwrap_or(PanelEvent::Redraw);
+            return self.handle_panel_event(ev);
+        }
+        // 1. Conversation context menu.
+        if let Some(mut menu) = self.conv_menu.take() {
+            if button == Button::Left && menu.contains(x, y) {
+                menu.pointer(x, y);
+                if let Some(id) = menu.chosen() {
+                    if id == MENU_UNDO {
+                        if let Some(item_id) = self.ui.menu_item() {
+                            self.open_revert_for_item(item_id, now);
+                        }
+                        return Some(PaneEvent::Redraw);
+                    }
+                    if let Some(text) = self.ui.menu_text(id) {
+                        return Some(PaneEvent::Copy(text));
+                    }
+                }
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 2. Find bar edit menu or find bar controls.
+        if self.find_input.menu_open() {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = match button {
+                    Button::Left => {
+                        with_gfx(|gfx| self.find_input.press(&mut find.field, gfx, area, (x, y), mods, now))
+                    }
+                    Button::Right => {
+                        with_gfx(|gfx| self.find_input.secondary_press(&mut find.field, gfx, area, (x, y), now))
+                    }
+                    _ => self.find_input.other_press((x, y)),
+                };
+                if o == FieldOutcome::Edited {
+                    self.ui.find_edited(now);
+                }
+                return Some(PaneEvent::Redraw);
+            }
+        }
+
+        // 3. Open ask-card field edit menu takes every press first (and dismisses on outside click).
+        if self.asks.menu_open() {
+            let ev = self.asks.pointer_press(x, y, button, mods, now);
+            return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
+        }
+
+        // 4. Composer popups (model/agent picker or editor context menu).
+        if self.composer.popup_open() {
+            let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
+            return self.handle_composer_action(act, now);
+        }
+
+        // 5. Find bar.
+        if let Some(ctrl) = self.hit_find(x, y) {
+            self.revert.close();
+            self.conv_focused = false;
+            self.ui.blur();
+            self.asks.clear_focus();
+            if let Some(find) = self.ui.find_mut() {
+                find.focused = true;
+            }
+            if ctrl == FindControl::Text {
+                let area = self.find_field_area();
+                if let Some(find) = self.ui.find_mut() {
+                    let o = match button {
+                        Button::Left => {
+                            with_gfx(|gfx| self.find_input.press(&mut find.field, gfx, area, (x, y), mods, now))
+                        }
+                        Button::Right => {
+                            with_gfx(|gfx| self.find_input.secondary_press(&mut find.field, gfx, area, (x, y), now))
+                        }
+                        _ => FieldOutcome::Unused,
+                    };
+                    if o == FieldOutcome::Edited {
+                        self.ui.find_edited(now);
+                    }
+                }
+                return Some(PaneEvent::Redraw);
+            }
+            if button == Button::Left && ctrl != FindControl::Field {
+                self.find_pressed = Some(ctrl);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        // Press elsewhere blurs find bar (keeps it open, matching Claude's Chat).
+        self.blur_find();
+
+        // 5b. Undo confirmation card.
+        if self.revert.is_open() {
+            if self.revert.contains(x, y) {
+                let act = self.revert.pointer_press(x, y, button, now);
+                return self.handle_revert_action(act).or(Some(PaneEvent::Redraw));
+            }
+            self.revert.close();
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 6. Ask cards.
+        if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
+            self.conv_focused = false;
+            self.ui.blur();
+            let ev = self.asks.pointer_press(x, y, button, mods, now);
+            return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
+        }
+        // Pressing outside an ask card releases card keyboard focus so the box or conversation owns it.
+        if !self.asks.is_empty() && self.asks.has_focus() {
+            self.asks.pointer_press(x, y, button, mods, now);
+        }
+
+        // 6. Outgoing message buttons.
+        if button == Button::Left
+            && let Some(hit) = self.hit_outgoing(x, y)
+        {
+            self.outgoing_pressed = Some(hit);
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 7. Composer box.
+        if self.composer.contains(x, y) {
+            self.conv_focused = false;
+            self.ui.blur();
+            let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
+            return self.handle_composer_action(act, now);
+        }
+
+        // 7b. Side panel rail or collapsed toggle chip.
+        if let Some(ev) = self.panel.pointer_press(x, y, button) {
+            self.conv_focused = false;
+            self.ui.blur();
+            return self.handle_panel_event(ev);
+        }
+
+        // 8. Conversation area.
+        if self.layout.conv.contains(x, y) {
+            self.conv_focused = true;
+            if button == Button::Right {
+                if let Some(mut items) = self.ui.context_menu(x, y) {
+                    let is_user_prompt =
+                        self.ui.menu_item().and_then(|id| self.model.items.get(&id)).is_some_and(|item| {
+                            matches!(
+                                &item.kind,
+                                claude_switch_core::transcript::ItemKind::Prompt {
+                                    uuid: Some(m),
+                                    synthetic: false,
+                                    ..
+                                } if !m.is_empty()
+                            )
+                        });
+                    if is_user_prompt {
+                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
+                    }
+                    let mut menu = Menu::new(items, x, y, false);
+                    menu.set_high_contrast(self.high_contrast);
+                    self.conv_menu = Some(menu);
+                    return Some(PaneEvent::Redraw);
+                }
+                return None;
+            }
+            if button == Button::Left {
+                self.ui.press(x, y, clicks, mods, &mut self.model);
+                return Some(PaneEvent::Redraw);
+            }
+        }
+        None
+    }
+
+    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.pointer_release_inner(x, y, button, mods, now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn pointer_release_inner(&mut self, x: f32, y: f32, button: Button, mods: Mods, now: Instant) -> Option<PaneEvent> {
+        self.mouse = (x, y);
+        if let Some(ev) = self.panel.pointer_release(x, y, button, &self.status.panels) {
+            return self.handle_panel_event(ev);
+        }
+        if self.find_input.is_dragging() {
+            let area = self.find_field_area();
+            if let Some(find) = self.ui.find_mut() {
+                let o = with_gfx(|gfx| self.find_input.release(&mut find.field, gfx, area, (x, y), now));
+                if o.taken() {
+                    return o.redraw().then_some(PaneEvent::Redraw);
+                }
+            }
+        }
+        if button == Button::Left
+            && let Some(ctrl) = self.find_pressed.take()
+        {
+            if self.hit_find(x, y) == Some(ctrl) {
+                self.apply_find_control(ctrl, now);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+        if button == Button::Left
+            && let Some(hit) = self.outgoing_pressed.take()
+        {
+            if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
+                match hit {
+                    OutgoingHit::Resend(id) => {
+                        if !self.has_pending_or_staged_take_back(&id)
+                            && self
+                                .status
+                                .outgoing
+                                .iter()
+                                .any(|o| o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_)))
+                            && !self.port.send(Command::Resend(id))
+                        {
+                            self.composer.set_notice("Could not resend right now — try again.");
+                        }
+                    }
+                    OutgoingHit::TakeBack(id) => {
+                        if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
+                            && !self.has_pending_or_staged_take_back(&id)
+                        {
+                            let record = Unsent { id, text: o.text.clone(), cancelling: true };
+                            self.pending_ops
+                                .push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(record) });
+                            if !self.defer_checkpoint {
+                                self.tag_staged_ops(0);
+                                let _ = self.dispatch_staged_ops(0);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        if self.revert.is_open() {
+            let act = self.revert.pointer_release(x, y, button, now);
+            if !matches!(act, RevertAction::Unused) {
+                return self.handle_revert_action(act);
+            }
+        }
+
+        let outgoing_count = self.outgoing_count();
+        let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count);
+        if comp.taken() {
+            return self.handle_composer_action(comp, now);
+        }
+
+        if self.layout.asks.h > 0.0
+            && let Some(ev) = self.asks.pointer_release(x, y, button, now)
+        {
+            return self.handle_ask_event(Some(ev));
+        }
+
+        if button == Button::Left && self.ui.owns_pointer(x, y) {
+            let rel = self.ui.release(x, y, mods, &mut self.model);
+            self.flush_earlier();
+            return match rel {
+                ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
+                ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
+                ui::Release::Rewind(item_id) => {
+                    self.open_revert_for_item(item_id, now);
+                    Some(PaneEvent::Redraw)
+                }
+                ui::Release::Miss => None,
+                _ => Some(PaneEvent::Redraw),
+            };
+        }
+        None
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant) -> Option<PaneEvent> {
+        if let Some(ev) = self.panel.wheel(x, y, dy) {
+            return self.handle_panel_event(ev);
+        }
+        if let Some(menu) = &mut self.conv_menu {
+            return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
+        }
+        if self.find_input.menu_open() {
+            let o = self.find_input.wheel((x, y), -dy);
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.menu_open() {
+            let ev = self.asks.wheel(x, y, dy);
+            return self.handle_ask_event(ev);
+        }
+        let comp = self.composer.wheel(x, y, dx, dy, &self.status);
+        if comp.taken() {
+            return self.handle_composer_action(comp, now);
+        }
+        if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
+            let ev = self.asks.wheel(x, y, dy);
+            return self.handle_ask_event(ev);
+        }
+        if self.layout.conv.contains(x, y) || self.layout.outgoing.contains(x, y) {
+            return self.ui.wheel(x, y, dy).then_some(PaneEvent::Redraw);
+        }
+        None
+    }
+
+    pub fn key(
+        &mut self,
+        name: Option<&KeyName>,
+        mods: Mods,
+        text: Option<&str>,
+        repeat: bool,
+        now: Instant,
+    ) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.key_inner(name, mods, text, repeat, now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn key_inner(
+        &mut self,
+        name: Option<&KeyName>,
+        mods: Mods,
+        text: Option<&str>,
+        repeat: bool,
+        now: Instant,
+    ) -> Option<PaneEvent> {
+        // 0. Panel modal overlays (Esc/arrows/Refresh).
+        if let Some(ev) = self.panel.key(name, mods, &self.status.panels) {
+            return self.handle_panel_event(ev);
+        }
+
+        // 1. Conversation context menu.
+        if let Some(mut menu) = self.conv_menu.take() {
+            if let Some(name) = name {
+                match name {
+                    KeyName::Escape => return Some(PaneEvent::Redraw),
+                    KeyName::Up => {
+                        menu.step(false);
+                        self.conv_menu = Some(menu);
+                        return Some(PaneEvent::Redraw);
+                    }
+                    KeyName::Down => {
+                        menu.step(true);
+                        self.conv_menu = Some(menu);
+                        return Some(PaneEvent::Redraw);
+                    }
+                    KeyName::Enter | KeyName::Space => {
+                        if let Some(id) = menu.chosen() {
+                            if id == MENU_UNDO {
+                                if let Some(item_id) = self.ui.menu_item() {
+                                    self.open_revert_for_item(item_id, now);
+                                }
+                                return Some(PaneEvent::Redraw);
+                            }
+                            if let Some(text) = self.ui.menu_text(id) {
+                                return Some(PaneEvent::Copy(text));
+                            }
+                        }
+                        return Some(PaneEvent::Redraw);
+                    }
+                    _ => {}
+                }
+            }
+            self.conv_menu = Some(menu);
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 2. Composer popup (model/agent picker, slash menu, or editor context menu).
+        if self.composer.popup_open() {
+            let outgoing_count = self.outgoing_count();
+            let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
+            return self.handle_composer_action(act, now);
+        }
+
+        // 3. Ctrl+Shift+F opens/focuses Find in conversation.
+        if let Some(name) = name
+            && crate::termkeys::is_find(name, mods)
+            && !self.is_welcome()
+        {
+            self.revert.close();
+            self.asks.clear_focus();
+            self.ui.find_open();
+            self.conv_focused = false;
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 4. Find bar when focused.
+        if self.find_focused() {
+            return self.find_key(name, mods, text, now);
+        }
+
+        // 5. Ask cards ONLY when the card itself has keyboard focus (user moved to it with Tab/Up
+        // or clicked it). Keys typed while the message box has focus must never answer or reject a card.
+        if self.asks.has_focus() {
+            let kp = KeyPress { name: name.cloned(), mods, text: text.map(str::to_owned), repeat };
+            let ev = self.asks.key(&kp, now);
+            return self.handle_ask_event(ev);
+        }
+
+        if self.revert_owns_keys() {
+            if let Some(name) = name {
+                let act = self.revert.key(name, mods, repeat, now);
+                return self.handle_revert_action(act);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
+        if !self.asks.is_empty()
+            && let Some(name) = name
+        {
+            if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
+                self.conv_focused = false;
+                return Some(PaneEvent::Redraw);
+            }
+            if *name == KeyName::Up
+                && mods.none()
+                && !self.conv_focused
+                && self.composer.text().is_empty()
+                && self.asks.enter_focus(false)
+            {
+                return Some(PaneEvent::Redraw);
+            }
+        }
+
+        // 6. Conversation selection copy/select-all/escape when conversation owns it.
+        if let Some(name) = name {
+            if matches!(name, KeyName::Char('c' | 'C'))
+                && mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && !self.composer.has_selection()
+                && let Some(sel) = self.ui.selected_text()
+            {
+                return Some(PaneEvent::Copy(sel));
+            }
+            if self.conv_focused
+                && matches!(name, KeyName::Char('a' | 'A'))
+                && mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && self.ui.select_all()
+            {
+                return Some(PaneEvent::Redraw);
+            }
+            if *name == KeyName::Escape && mods.none() && self.ui.has_selection() && self.ui.key(name, mods) {
+                return Some(PaneEvent::Redraw);
+            }
+        }
+
+        // 7. Composer editor.
+        let outgoing_count = self.outgoing_count();
+        let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
+        if act.taken() {
+            return self.handle_composer_action(act, now);
+        }
+
+        // 8. Fallback to Ui (e.g. Escape closing overlay/markdown).
+        if let Some(name) = name
+            && self.ui.key(name, mods)
+        {
+            return Some(PaneEvent::Redraw);
+        }
+        None
+    }
+
+    pub fn menu_key(&mut self, now: Instant) -> Option<PaneEvent> {
+        let had_preedit = self.has_preedit();
+        let ev = self.menu_key_inner(now);
+        self.sync_ime_surface(had_preedit);
+        ev
+    }
+
+    fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
+        if self.revert_owns_keys() {
+            return Some(PaneEvent::Redraw);
+        }
+        if self.find_focused() {
+            let shift = Mods { shift: true, ..Mods::default() };
+            return self.find_key(Some(&KeyName::F(10)), shift, None, now);
+        }
+        if self.asks.has_focus() {
+            let kp = KeyPress {
+                name: Some(KeyName::F(10)),
+                mods: Mods { shift: true, ..Mods::default() },
+                text: None,
+                repeat: false,
+            };
+            let ev = self.asks.key(&kp, now);
+            return self.handle_ask_event(ev);
+        }
+        let act = self.composer.menu_key();
+        self.handle_composer_action(act, now)
+    }
+
+    pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
+        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() {
+            return None;
+        }
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.text(&mut find.field, text);
+            if o == FieldOutcome::Edited {
+                self.ui.find_edited(now);
+            }
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.text(text, now);
+            return self.handle_ask_event(ev);
+        }
+        let act = self.composer.text_input(text);
+        self.handle_composer_action(act, now)
+    }
+
+    pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
+        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() {
+            return None;
+        }
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.text(&mut find.field, text);
+            if o == FieldOutcome::Edited {
+                self.ui.find_edited(now);
+            }
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.paste(text, now);
+            return self.handle_ask_event(ev);
+        }
+        self.composer.paste_text(text.to_owned(), html.map(str::to_owned), false).then_some(PaneEvent::Redraw)
+    }
+
+    #[cfg(test)]
+    pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
+        if self.panel.overlay_open() || self.revert_owns_keys() {
+            return None;
+        }
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.preedit(&mut find.field, preedit);
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.preedit(preedit);
+            return self.handle_ask_event(ev);
+        }
+        let act = self.composer.preedit_input(preedit);
+        self.handle_composer_action(act, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub fn ime_disabled(&mut self) -> Option<PaneEvent> {
+        self.clear_all_preedits().then_some(PaneEvent::Redraw)
+    }
+
+    fn find_key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, now: Instant) -> Option<PaneEvent> {
+        let Some(name) = name else {
+            return match text.filter(|t| !t.is_empty()) {
+                Some(t) => self.text(t, now),
+                None => None,
+            };
+        };
+        if !self.find_input.menu_open() {
+            let only_shift = mods.shift && !mods.ctrl && !mods.alt;
+            match name {
+                KeyName::Escape => {
+                    self.ui.find_close();
+                    self.find_input.close_menu();
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Enter | KeyName::F(3) => {
+                    self.ui.find_step(!only_shift, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Up if mods.none() => {
+                    self.ui.find_step(true, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Down if mods.none() => {
+                    self.ui.find_step(false, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Char('c' | 'C') if mods.alt && !mods.ctrl => {
+                    self.apply_find_control(FindControl::Case, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Char('w' | 'W') if mods.alt && !mods.ctrl => {
+                    self.apply_find_control(FindControl::Word, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                KeyName::Char('r' | 'R') if mods.alt && !mods.ctrl => {
+                    self.apply_find_control(FindControl::Regex, now);
+                    return Some(PaneEvent::Redraw);
+                }
+                _ => {}
+            }
+        }
+        let area = self.find_field_area();
+        if let Some(find) = self.ui.find_mut() {
+            let o = with_gfx(|gfx| self.find_input.key(&mut find.field, gfx, area, name, mods, text));
+            if o == FieldOutcome::Edited {
+                self.ui.find_edited(now);
+            }
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        None
+    }
+
+    fn apply_find_control(&mut self, control: FindControl, now: Instant) {
+        match control {
+            FindControl::Case => {
+                if let Some(find) = self.ui.find_mut() {
+                    find.options.match_case = !find.options.match_case;
+                }
+                self.ui.find_edited(now);
+            }
+            FindControl::Word => {
+                if let Some(find) = self.ui.find_mut() {
+                    find.options.whole_word = !find.options.whole_word;
+                }
+                self.ui.find_edited(now);
+            }
+            FindControl::Regex => {
+                if let Some(find) = self.ui.find_mut() {
+                    find.options.regex = !find.options.regex;
+                }
+                self.ui.find_edited(now);
+            }
+            FindControl::Previous => self.ui.find_step(true, now),
+            FindControl::Next => self.ui.find_step(false, now),
+            FindControl::Close => {
+                self.ui.find_close();
+                self.find_input.close_menu();
+            }
+            FindControl::Field | FindControl::Text => {}
+        }
+    }
+}
+
+fn action_record(text: String) -> Unsent {
+    use crate::opencode_chat::{new_message_id, types::ACTION_ID_PREFIX};
+    Unsent::new(format!("{ACTION_ID_PREFIX}{}", new_message_id()), text)
+}
+
+fn single_line_preview(text: &str, max_chars: usize) -> String {
+    text.split_whitespace()
+        .scan(0usize, |chars, word| {
+            *chars += word.chars().count() + 1;
+            (*chars <= max_chars).then_some(word)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_elapsed(age: u64) -> String {
+    match (age / 3600, (age / 60) % 60, age % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
+        (hours, minutes, seconds) => format!("{hours}h {minutes:02}m {seconds:02}s"),
+    }
+}
+
+fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: bool) -> InputOutcome {
+    let mut out =
+        InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, checkpoint_send, actions: Vec::new() };
+    if let Some(ev) = ev {
+        match ev {
+            PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
+            PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
+            PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
+            PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
+            PaneEvent::Redraw => {}
+        }
+    }
+    out
+}
+
+impl ChatPane for OpenCodePane {
+    fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool {
+        self.mouse = ctx.mouse;
+        self.set_blink(ctx.blink);
+        self.set_reading(ctx.reading);
+        self.set_terminal_colours(ctx.scheme);
+        self.set_diff_colours(ctx.diff);
+        self.set_high_contrast(ctx.high_contrast);
+        OpenCodePane::draw(self, p, pal, area, ctx.now, ctx.motion, ctx.focused);
+        self.animating()
+    }
+
+    fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        self.defer_checkpoint = true;
+        let ev = OpenCodePane::key(self, key.name.as_ref(), key.mods, key.text.as_deref(), key.repeat, now);
+        self.defer_checkpoint = false;
+        let checkpoint_send = self.has_untagged_staged_ops();
+        let save = checkpoint_send || self.draft() != before_draft;
+        pane_event_to_outcome(ev, save, checkpoint_send)
+    }
+
+    fn text(&mut self, now: Instant, text: &str) -> InputOutcome {
+        let before = self.draft().to_owned();
+        let event = OpenCodePane::text(self, text, now);
+        pane_event_to_outcome(event, self.draft() != before, false)
+    }
+
+    fn complete_cut(&mut self, text: &str) -> bool {
+        self.composer.complete_cut(text)
+    }
+
+    fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let ev = OpenCodePane::paste(self, text, html, now);
+        let save = self.draft() != before_draft;
+        pane_event_to_outcome(ev, save, false)
+    }
+
+    fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let ev = OpenCodePane::pointer_press(self, x, y, button, clicks, mods, now);
+        let save = self.draft() != before_draft;
+        pane_event_to_outcome(ev, save, false)
+    }
+
+    fn pointer_move(&mut self, now: Instant, x: f32, y: f32, _mods: Mods) -> InputOutcome {
+        let ev = OpenCodePane::pointer_move(self, x, y, now);
+        pane_event_to_outcome(ev, false, false)
+    }
+
+    fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        self.defer_checkpoint = true;
+        let ev = OpenCodePane::pointer_release(self, x, y, button, mods, now);
+        self.defer_checkpoint = false;
+        let checkpoint_send = self.has_untagged_staged_ops();
+        let save = checkpoint_send || self.draft() != before_draft;
+        pane_event_to_outcome(ev, save, checkpoint_send)
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        OpenCodePane::pointer_left(self)
+    }
+
+    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, _mods: Mods) -> bool {
+        OpenCodePane::wheel(self, x, y, dx, dy, now).is_some()
+    }
+
+    fn focus(&mut self, _now: Instant, focused: bool) -> bool {
+        OpenCodePane::focus(self, focused)
+    }
+
+    fn press_lost(&mut self) {
+        self.lost_press();
+    }
+
+    fn context_menu_key(&mut self, now: Instant) -> bool {
+        self.menu_key(now).is_some()
+    }
+
+    fn tick(&mut self, now: Instant) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let before_attach = self.attach();
+        let redraw = OpenCodePane::tick(self, now);
+        let save = self.draft() != before_draft || self.attach() != before_attach;
+        InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: Vec::new() }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.next_deadline()
+    }
+
+    fn drain(&mut self, _now: Instant) -> Drained {
+        let before_title = self.title().map(str::to_owned);
+        let before_running = self.running();
+        let before_attach = self.attach();
+        let before_draft = self.draft().to_owned();
+        let changed = OpenCodePane::drain(self);
+        if !changed {
+            return Drained::default();
+        }
+        let strip = self.title().map(str::to_owned) != before_title || self.running() != before_running;
+        let save = self.attach() != before_attach || self.draft() != before_draft;
+        Drained { changed, strip, save, actions: Vec::new() }
+    }
+
+    fn cursor(&self, x: f32, y: f32) -> Cursor {
+        OpenCodePane::cursor(self, x, y)
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.status.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn draft(&self) -> Option<String> {
+        let text = OpenCodePane::draft(self);
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    fn attach(&self) -> Attach {
+        OpenCodePane::attach(self)
+    }
+
+    fn running(&self) -> bool {
+        matches!(self.status.run, RunState::Running | RunState::Stopping)
+    }
+
+    fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
+        OpenCodePane::merge_saved(self, draft, unsent);
+    }
+
+    fn tag_staged_ops(&mut self, seq: u64) {
+        OpenCodePane::tag_staged_ops(self, seq);
+    }
+
+    fn dispatch_staged_ops(&mut self, up_to_gen: u64) -> bool {
+        OpenCodePane::dispatch_staged_ops(self, up_to_gen)
+    }
+
+    fn rollback_staged_ops(&mut self, up_to_gen: u64, notice: &str) -> bool {
+        OpenCodePane::rollback_staged_ops(self, up_to_gen, notice)
+    }
+}
+
+#[cfg(test)]
+impl OpenCodePane {
+    pub fn model_items(&self) -> Vec<&claude_switch_core::transcript::Item> {
+        self.model.items.values().collect()
+    }
+
+    pub fn stop_button_rect(&self) -> Option<Rect> {
+        self.composer.hit_rect(composer::ToolbarHit::Stop)
+    }
+
+    pub fn start_server_rect(&self, p: &mut Painter) -> Option<Rect> {
+        self.composer.notice_action_rect(p, composer::TEST_START_SERVER_ID)
+    }
+
+    pub fn redo_button_rect(&self, p: &mut Painter) -> Option<Rect> {
+        self.composer.notice_action_rect(p, composer::TEST_REDO_ID)
+    }
+
+    fn revert_confirm_open(&self) -> bool {
+        self.revert.is_open()
+    }
+
+    fn revert_confirm_hit_rect(&self, hit: revert::RevertHit) -> Option<Rect> {
+        self.revert.test_hit_rect(hit)
+    }
+
+    fn outgoing_hit_rect(&self, target: &OutgoingHit) -> Option<Rect> {
+        self.outgoing_hits.iter().rev().find_map(|(r, h)| (h == target).then_some(*r))
+    }
+
+    fn paste_into_composer(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {
+        self.composer.paste_text(plain, html, as_plain)
+    }
+
+    pub fn set_panel_open(&mut self, open: bool) {
+        self.panel.set_open(open);
+    }
+
+    pub fn open_diff_overlay(&mut self, index: usize) {
+        self.panel.open_diff(index);
+    }
+
+    pub fn open_magic_popup(&mut self) {
+        self.panel.open_magic_popup();
+    }
+
+    pub fn panel_is_open(&self) -> bool {
+        self.panel.is_open()
+    }
+
+    pub fn panel_overlay_open(&self) -> bool {
+        self.panel.overlay_open()
+    }
+}

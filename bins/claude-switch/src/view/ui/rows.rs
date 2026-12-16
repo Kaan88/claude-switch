@@ -320,6 +320,11 @@ pub(super) struct Actions {
 pub(super) struct MessageActions {
     /// Off in the Session view and in a subagent's transcript (its items are not the session's).
     pub on: bool,
+    /// Rewind to here: Claude Code transcripts (and opt-in in-memory chats).
+    pub rewind: bool,
+    /// Allow Rewind on every non-synthetic user prompt (used by OpenCode, where slash-prefixed
+    /// user messages also have server message IDs).
+    pub rewind_all_prompts: bool,
     /// The newest answer: its buttons always show; the other answers' while the pointer is over them.
     pub newest: Option<ItemId>,
     /// The messages a branch can be made at.
@@ -335,8 +340,22 @@ impl MessageActions {
             return Self::default();
         }
         let (_, newest) = answer_actions(&m.items);
-        let branch = super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect();
-        Self { on: true, newest, branch, pastes: None }
+        let (rewind, branch) = if m.is_memory() {
+            (false, BTreeSet::new())
+        } else {
+            (true, super::super::model::branch_points(&m.items, &m.chat).map(|(id, _)| id).collect())
+        };
+        Self { on: true, rewind, rewind_all_prompts: false, newest, branch, pastes: None }
+    }
+
+    /// Opts an in-memory chat model into the under-prompt Rewind/Undo button without changing
+    /// file-backed Claude transcripts or default in-memory models.
+    pub fn with_memory_rewind(mut self, m: &Model, allow: bool) -> Self {
+        if allow && m.is_memory() && self.on {
+            self.rewind = true;
+            self.rewind_all_prompts = true;
+        }
+        self
     }
 
     /// The same, with the record of pastes for the session `session` whose items are shown.
@@ -1088,7 +1107,8 @@ impl Rows<'_> {
         let mut row = match &item.kind {
             ItemKind::Prompt { text, pictures, synthetic, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Prompt);
-                let rewind = crate::view::chat::question::rewind::listed(text);
+                let rewind = self.actions.rewind
+                    && (self.actions.rewind_all_prompts || crate::view::chat::question::rewind::listed(text));
                 let branch = self.actions.branch.contains(&id);
                 row.actions = (self.actions.on && !synthetic).then_some(Actions { rewind, newest: false, branch });
                 // Each long paste Switch recorded is a card above what was typed (owner,

@@ -1,0 +1,1850 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use claude_switch_core::transcript::{Hunk, Item, ItemId, ItemKind, NoticeKind, Patch, ToolCard, ToolState};
+use mdshared_text::Bitmap;
+use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
+use mdshared_ui::host::Button;
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::textfield::Preedit;
+use mdshared_ui::theme::Palette;
+
+use super::composer::{MODEL_SEARCH_THRESHOLD, PickerKind, TEST_OPEN_TERMINAL_ID, TEST_START_SERVER_ID, ToolbarHit};
+use super::{OpenCodePane, OutgoingHit, PaneEvent, StagedOp, StagedOpKind};
+use crate::opencode_chat::types::{
+    AgentInfo, Ask, Command, Decision, FormAsk, LinkState, ModelInfo, ModelRef, Outgoing, PermissionAsk, Port,
+    RunState, SendState, Status, Unsent, Update,
+};
+
+// ---- Fake Port ----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PortInner {
+    updates: VecDeque<Update>,
+    commands: Vec<Command>,
+    reject_sends: bool,
+}
+
+#[derive(Clone, Default)]
+struct FakePort {
+    inner: Arc<Mutex<PortInner>>,
+}
+
+impl FakePort {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn set_reject_sends(&self, reject: bool) {
+        self.inner.lock().unwrap().reject_sends = reject;
+    }
+
+    fn push(&self, update: Update) {
+        self.inner.lock().unwrap().updates.push_back(update);
+    }
+
+    fn push_status(&self, status: Status) {
+        self.push(Update::Status(Box::new(status)));
+    }
+
+    fn take_commands(&self) -> Vec<Command> {
+        std::mem::take(&mut self.inner.lock().unwrap().commands)
+    }
+}
+
+impl Port for FakePort {
+    fn send(&self, command: Command) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.reject_sends {
+            return false;
+        }
+        inner.commands.push(command);
+        true
+    }
+
+    fn drain(&self) -> Vec<Update> {
+        self.inner.lock().unwrap().updates.drain(..).collect()
+    }
+}
+
+// ---- Test Fixtures & Helpers --------------------------------------------------------------
+
+fn ready_status() -> Status {
+    Status {
+        link: LinkState::Ready { version: "1.4.2".into() },
+        run: RunState::Idle,
+        session: Some("ses_01".into()),
+        project: Some("proj_01".into()),
+        title: Some("Tile cache fix".into()),
+        agent: Some("build".into()),
+        model: Some(ModelRef {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-4".into(),
+            variant: Some("high".into()),
+        }),
+        agents: vec![
+            AgentInfo { id: "build".into(), name: "Build".into() },
+            AgentInfo { id: "plan".into(), name: "Plan".into() },
+        ],
+        models: vec![
+            ModelInfo {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4".into(),
+                name: "Claude Sonnet 4".into(),
+                variants: vec!["low".into(), "high".into()],
+            },
+            ModelInfo { provider: "openai".into(), id: "gpt-5".into(), name: "GPT-5".into(), variants: Vec::new() },
+        ],
+        outgoing: Vec::new(),
+        asks: Vec::new(),
+        has_earlier: false,
+        loaded: true,
+        notice: None,
+        ..Status::default()
+    }
+}
+
+fn many_models() -> Vec<ModelInfo> {
+    let mut out = vec![
+        ModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-4".into(),
+            name: "Claude Sonnet 4".into(),
+            variants: vec!["low".into(), "high".into(), "max".into()],
+        },
+        ModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-opus-4".into(),
+            name: "Claude Opus 4".into(),
+            variants: vec!["medium".into(), "high".into()],
+        },
+        ModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-haiku-4".into(),
+            name: "Claude Haiku 4".into(),
+            variants: Vec::new(),
+        },
+        ModelInfo {
+            provider: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            variants: vec!["medium".into(), "high".into()],
+        },
+        ModelInfo {
+            provider: "openai".into(),
+            id: "gpt-5-mini".into(),
+            name: "GPT-5 Mini".into(),
+            variants: Vec::new(),
+        },
+        ModelInfo {
+            provider: "openai".into(),
+            id: "o3".into(),
+            name: "o3".into(),
+            variants: vec!["low".into(), "high".into()],
+        },
+        ModelInfo {
+            provider: "google".into(),
+            id: "gemini-2.5-pro".into(),
+            name: "Gemini 2.5 Pro".into(),
+            variants: Vec::new(),
+        },
+        ModelInfo {
+            provider: "google".into(),
+            id: "gemini-2.5-flash".into(),
+            name: "Gemini 2.5 Flash".into(),
+            variants: Vec::new(),
+        },
+        ModelInfo {
+            provider: "deepseek".into(),
+            id: "deepseek-r1".into(),
+            name: "DeepSeek R1".into(),
+            variants: Vec::new(),
+        },
+        ModelInfo {
+            provider: "deepseek".into(),
+            id: "deepseek-v3".into(),
+            name: "DeepSeek V3".into(),
+            variants: Vec::new(),
+        },
+    ];
+    assert!(out.len() > MODEL_SEARCH_THRESHOLD);
+    out.shrink_to_fit();
+    out
+}
+
+fn prompt_item(text: &str) -> Item {
+    Item {
+        timestamp: Some("2026-12-16T10:15:00Z".into()),
+        kind: ItemKind::Prompt {
+            text: text.into(),
+            uuid: None,
+            pastes: Vec::new(),
+            pictures: Vec::new(),
+            synthetic: false,
+            queued: false,
+        },
+    }
+}
+
+fn assistant_item(md: &str) -> Item {
+    Item {
+        timestamp: Some("2026-12-16T10:15:05Z".into()),
+        kind: ItemKind::Assistant { markdown: md.into(), thought: false },
+    }
+}
+
+fn thought_item(text: &str) -> Item {
+    Item {
+        timestamp: Some("2026-12-16T10:15:02Z".into()),
+        kind: ItemKind::Notice { kind: NoticeKind::Thought, text: text.into() },
+    }
+}
+
+fn edit_tool_item() -> Item {
+    Item {
+        timestamp: Some("2026-12-16T10:15:06Z".into()),
+        kind: ItemKind::Tool {
+            id: "oc_edit_1".into(),
+            name: "Edit".into(),
+            summary: "src/tiles/cache.rs".into(),
+            file_path: Some("src/tiles/cache.rs".into()),
+            state: ToolState::Ok,
+            duration_ms: Some(1200),
+            pictures: Vec::new(),
+            subagent: None,
+            card: Some(ToolCard::Edit {
+                path: "src/tiles/cache.rs".into(),
+                added: 2,
+                removed: 1,
+                lines: vec![
+                    "−             entry.used = SystemTime::now();".into(),
+                    "+             self.clock += 1;".into(),
+                    "+             entry.used = self.clock;".into(),
+                ],
+                patch: Some(Box::new(Patch {
+                    hunks: vec![Hunk {
+                        old_start: 86,
+                        new_start: 86,
+                        lines: vec![
+                            "     fn touch(&mut self, id: TileId) {".into(),
+                            "         if let Some(entry) = self.entries.get_mut(&id) {".into(),
+                            "-            entry.used = SystemTime::now();".into(),
+                            "+            self.clock += 1;".into(),
+                            "+            entry.used = self.clock;".into(),
+                            "         }".into(),
+                            "     }".into(),
+                        ],
+                        more: 0,
+                    }],
+                })),
+            }),
+            denial: None,
+        },
+    }
+}
+
+fn shell_tool_item() -> Item {
+    Item {
+        timestamp: Some("2026-12-16T10:15:04Z".into()),
+        kind: ItemKind::Tool {
+            id: "oc_shell_1".into(),
+            name: "Bash".into(),
+            summary: "cargo test -p tiles cache_evicts_oldest -- --exact".into(),
+            file_path: None,
+            state: ToolState::Ok,
+            duration_ms: Some(1800),
+            pictures: Vec::new(),
+            subagent: None,
+            card: Some(ToolCard::Shell {
+                command: "cargo test -p tiles cache_evicts_oldest -- --exact".into(),
+                result: vec![
+                    "running 1 test".into(),
+                    "test cache::tests::cache_evicts_oldest ... ok".into(),
+                    "test result: ok. 1 passed; 0 failed".into(),
+                ],
+            }),
+            denial: None,
+        },
+    }
+}
+
+fn sample_items() -> Vec<(ItemId, Item)> {
+    vec![
+        (ItemId { offset: 10, block: 0 }, prompt_item("Fix the flaky tile cache test on Windows and verify callers.")),
+        (
+            ItemId { offset: 20, block: 0 },
+            thought_item(
+                "File mtimes on Windows have ~15 ms granularity. Replace SystemTime with a monotonic counter.",
+            ),
+        ),
+        (ItemId { offset: 30, block: 0 }, shell_tool_item()),
+        (ItemId { offset: 40, block: 0 }, edit_tool_item()),
+        (
+            ItemId { offset: 50, block: 0 },
+            assistant_item(
+                "Replaced `SystemTime::now()` with a monotonic counter in `src/tiles/cache.rs`.\n\n\
+                 ```rust\n\
+                 fn touch(&mut self, id: TileId) {\n\
+                     self.clock += 1;\n\
+                     if let Some(entry) = self.entries.get_mut(&id) {\n\
+                         entry.used = self.clock;\n\
+                     }\n\
+                 }\n\
+                 ```\n\n\
+                 Details in [the tracking issue](https://example.com/issues/42).",
+            ),
+        ),
+    ]
+}
+
+fn draw_frame(pane: &mut OpenCodePane, pal: &Palette, w: f32, h: f32, scale: f32, now: Instant) -> Bitmap {
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new((w * scale) as u32, (h * scale) as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    pane.draw(&mut p, pal, Rect::new(0.0, 0.0, w, h), now, false, true);
+    bmp
+}
+
+fn click(pane: &mut OpenCodePane, r: Rect, now: Instant) -> Option<PaneEvent> {
+    let (x, y) = (r.cx(), r.cy());
+    pane.pointer_move(x, y, now);
+    pane.pointer_press(x, y, Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(x, y, Button::Left, Mods::default(), now)
+}
+
+fn dark_pal() -> Palette {
+    *crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default()).pal()
+}
+
+fn light_pal() -> Palette {
+    *crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default()).pal()
+}
+
+// ---- Behaviour Tests ----------------------------------------------------------------------
+
+#[test]
+fn hidden_tab_drains_without_drawing_and_builds_attach_correctly() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.outgoing = vec![
+        Outgoing { id: "m1".into(), text: "sending msg".into(), state: SendState::Sending },
+        Outgoing { id: "m2".into(), text: "queued msg".into(), state: SendState::Queued },
+        Outgoing { id: "m3".into(), text: "uncertain msg".into(), state: SendState::Uncertain },
+        Outgoing { id: "m4".into(), text: "failed msg".into(), state: SendState::Failed("timeout".into()) },
+    ];
+    port.push(Update::Items {
+        reset: true,
+        upsert: vec![
+            (ItemId { offset: 1, block: 0 }, prompt_item("hi")),
+            (ItemId { offset: 2, block: 0 }, assistant_item("hello")),
+        ],
+        remove: Vec::new(),
+    });
+    port.push_status(st);
+
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), "initial draft".into());
+    assert_eq!(pane.draft(), "initial draft");
+    assert_eq!(pane.model.items.len(), 2);
+    assert_eq!(pane.status().session.as_deref(), Some("ses_01"));
+
+    // Attach must exclude Queued messages, keeping Sending / Uncertain / Failed.
+    let att = pane.attach();
+    assert_eq!(att.folder, PathBuf::from("C:/work/proj"));
+    assert_eq!(att.session.as_deref(), Some("ses_01"));
+    assert_eq!(att.project.as_deref(), Some("proj_01"));
+    assert_eq!(
+        att.unsent,
+        vec![Unsent::new("m1", "sending msg"), Unsent::new("m3", "uncertain msg"), Unsent::new("m4", "failed msg"),]
+    );
+
+    // Upsert + remove without ever calling draw().
+    port.push(Update::Items {
+        reset: false,
+        upsert: vec![(ItemId { offset: 2, block: 0 }, assistant_item("hello updated"))],
+        remove: vec![ItemId { offset: 1, block: 0 }],
+    });
+    assert!(pane.drain());
+    assert!(!pane.drain());
+    assert_eq!(pane.model.items.len(), 1);
+    assert!(pane.model.items.contains_key(&ItemId { offset: 2, block: 0 }));
+}
+
+#[test]
+fn put_back_preserves_existing_draft_and_is_undoable() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+
+    // Empty box receives PutBack cleanly.
+    port.push(Update::PutBack { id: "first returned".into(), text: "first returned".into() });
+    assert!(pane.drain());
+    assert_eq!(pane.draft(), "first returned");
+
+    // Non-empty draft is NOT overwritten when another message is put back.
+    port.push(Update::PutBack { id: "second returned".into(), text: "second returned".into() });
+    assert!(pane.drain());
+    assert!(pane.draft().contains("first returned"));
+    assert!(pane.draft().contains("second returned"));
+
+    // Ctrl+Z undoes the second PutBack, keeping the first draft intact.
+    pane.key(Some(&KeyName::Char('z')), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+    assert_eq!(pane.draft(), "first returned");
+}
+
+#[test]
+fn composer_enter_sends_shift_enter_adds_newline_and_paste_undo_work() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+
+    // Blank Enter sends nothing.
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty());
+
+    // Type text + Shift+Enter -> newline, no send.
+    pane.text("line one", now);
+    pane.key(Some(&KeyName::Enter), Mods { shift: true, ..Mods::default() }, None, false, now);
+    pane.text("line two", now);
+    assert_eq!(pane.draft(), "line one\nline two");
+    assert!(port.take_commands().is_empty());
+
+    // Paste HTML converts to Markdown like Claude's Chat; paste as plain keeps plain text.
+    assert!(pane.paste_into_composer(" bold".into(), Some(" <b>bold</b>".into()), false));
+    assert!(pane.draft().contains("**bold**"), "draft was {:?}", pane.draft());
+    pane.key(Some(&KeyName::Char('z')), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+    assert_eq!(pane.draft(), "line one\nline two");
+    pane.key(Some(&KeyName::Char('y')), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+    assert!(pane.draft().contains("**bold**"));
+
+    assert!(pane.paste_into_composer(" raw".into(), Some(" <i>raw</i>".into()), true));
+    assert!(pane.draft().ends_with(" raw"));
+
+    // Enter sends whole message and clears box.
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text: s, .. } if s.starts_with("line one\nline two")));
+    assert_eq!(pane.draft(), "");
+}
+
+#[test]
+fn send_and_stop_buttons_follow_running_and_draft_rules() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.run = RunState::Running;
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+
+    // Running + empty box: Send slot becomes Stop, no Send hit.
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.composer.hit_rect(ToolbarHit::Send).is_none());
+    let stop_r = pane.composer.hit_rect(ToolbarHit::Stop).expect("Stop button shown when running & empty");
+    click(&mut pane, stop_r, now);
+    assert_eq!(port.take_commands(), vec![Command::Stop]);
+
+    // Running + non-empty box: BOTH Send and Stop are clickable.
+    pane.text("follow-up question", now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let send_r = pane.composer.hit_rect(ToolbarHit::Send).expect("Send stays available with text");
+    let small_stop_r = pane.composer.hit_rect(ToolbarHit::Stop).expect("Stop also stays available with text");
+    assert_ne!(send_r, small_stop_r);
+    click(&mut pane, small_stop_r, now);
+    assert_eq!(port.take_commands(), vec![Command::Stop]);
+    click(&mut pane, send_r, now);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "follow-up question"));
+
+    // Stopping disables Stop button.
+    st.run = RunState::Stopping;
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.composer.hit_rect(ToolbarHit::Stop).is_none());
+}
+
+#[test]
+fn connection_and_run_states_behave_and_offer_correct_actions() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.link = LinkState::NoServer { why: None };
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "keep me".into());
+    let now = Instant::now();
+
+    // NoServer: Enter does not send, draft stays, clicking "Start OpenCode" sends StartServer.
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+    }
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "keep me");
+
+    let start_rect = {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.composer.notice_action_rect(&mut p, TEST_START_SERVER_ID).expect("Start OpenCode button")
+    };
+    click(&mut pane, start_rect, now);
+    assert_eq!(port.take_commands(), vec![Command::StartServer]);
+
+    // Connecting & Starting: sending off, draft stays.
+    for link in [LinkState::Connecting, LinkState::Starting] {
+        st.link = link;
+        port.push_status(st.clone());
+        pane.drain();
+        draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert!(port.take_commands().is_empty());
+        assert_eq!(pane.draft(), "keep me");
+    }
+
+    // Lost with existing conversation: conversation stays readable, draft stays, sending off.
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    st.link = LinkState::Lost;
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.layout.conv.h > 100.0);
+    assert!(pane.ui.select_everything());
+    assert!(pane.ui.selected_text().is_some_and(|s| s.contains("monotonic counter")));
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "keep me");
+
+    // Unsupported: sending off, offers "Open in terminal" in the notice bar.
+    st.link = LinkState::Unsupported { version: "0.9.0".into(), why: "server API too old".into() };
+    port.push_status(st.clone());
+    pane.drain();
+    {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+    }
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty());
+    let term_rect = {
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        pane.composer.notice_action_rect(&mut p, TEST_OPEN_TERMINAL_ID).expect("Open in terminal notice button")
+    };
+    assert_eq!(click(&mut pane, term_rect, now), Some(PaneEvent::OpenTerminal));
+
+    // Broken turn + Ready: shows notice, sending works again; Status.notice reserves quiet line.
+    st.link = LinkState::Ready { version: "1.4.2".into() };
+    st.run = RunState::Broken;
+    st.notice = Some("Rate limit recovered; retrying slowly.".into());
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.status().notice.is_some());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "keep me"));
+}
+
+#[test]
+fn outgoing_messages_expose_expected_buttons_and_send_commands() {
+    let now = Instant::now();
+    let mut st = ready_status();
+    st.outgoing = vec![
+        Outgoing { id: "s1".into(), text: "in flight".into(), state: SendState::Sending },
+        Outgoing { id: "q1".into(), text: "waiting next step".into(), state: SendState::Queued },
+        Outgoing { id: "u1".into(), text: "did it land?".into(), state: SendState::Uncertain },
+        Outgoing {
+            id: "f1".into(),
+            text: "bad request".into(),
+            state: SendState::Failed("Server returned 500".into()),
+        },
+    ];
+    // Test at both wide and narrow widths so wrapping keeps every button clickable.
+    for width in [900.0_f32, 460.0_f32] {
+        let port = FakePort::new();
+        port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+        port.push_status(st.clone());
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        draw_frame(&mut pane, &dark_pal(), width, 900.0, 1.0, now);
+        assert!(pane.outgoing_hit_rect(&OutgoingHit::TakeBack("s1".into())).is_none());
+        assert!(pane.outgoing_hit_rect(&OutgoingHit::Resend("s1".into())).is_none());
+        assert!(pane.outgoing_hit_rect(&OutgoingHit::Resend("q1".into())).is_none());
+
+        let q_take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("q1".into())).expect("queued Take back");
+        let u_resend = pane.outgoing_hit_rect(&OutgoingHit::Resend("u1".into())).expect("uncertain Send again");
+        let u_take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("u1".into())).expect("uncertain Take back");
+        let f_resend = pane.outgoing_hit_rect(&OutgoingHit::Resend("f1".into())).expect("failed Send again");
+        let f_take = pane.outgoing_hit_rect(&OutgoingHit::TakeBack("f1".into())).expect("failed Take back");
+
+        click(&mut pane, q_take, now);
+        click(&mut pane, u_resend, now);
+        click(&mut pane, u_take, now);
+        click(&mut pane, f_resend, now);
+        click(&mut pane, f_take, now);
+        assert_eq!(
+            port.take_commands(),
+            vec![
+                Command::TakeBack { operation: 1, id: "q1".into() },
+                Command::Resend("u1".into()),
+                Command::TakeBack { operation: 2, id: "u1".into() },
+                Command::Resend("f1".into()),
+                Command::TakeBack { operation: 3, id: "f1".into() },
+            ]
+        );
+        click(&mut pane, u_resend, now);
+        assert!(port.take_commands().is_empty(), "a Resend hit painted before Take Back cannot send afterward");
+    }
+}
+
+#[test]
+fn model_agent_and_terminal_toolbar_controls_work_including_search_and_variants() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+
+    // 1. Open in terminal pill.
+    let term_r = pane.composer.hit_rect(ToolbarHit::Terminal).expect("Open in terminal button");
+    assert_eq!(click(&mut pane, term_r, now), Some(PaneEvent::OpenTerminal));
+
+    // 2. Agent menu -> choose second agent ("plan").
+    let agent_r = pane.composer.hit_rect(ToolbarHit::Agent).expect("Agent chip");
+    pane.pointer_press(agent_r.cx(), agent_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(agent_r.cx(), agent_r.cy(), Button::Left, Mods::default(), now);
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Agent));
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::Agent("plan".into())]);
+    assert_eq!(pane.composer.picker_kind(), None);
+
+    // 3. Few models -> no search filter.
+    let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+    assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Model));
+    assert!(!pane.composer.has_model_filter(), "few models should not show a search filter");
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert_eq!(pane.composer.picker_kind(), None);
+
+    // 4. Many models -> search filter appears, narrows rows, variant submenu selects variant.
+    st.models = many_models();
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let model_r = pane.composer.hit_rect(ToolbarHit::Model).expect("Model chip");
+    pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.composer.has_model_filter(), "many models should show a search filter");
+    let before = pane.composer.picker_visible_count();
+    pane.text("opus", now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert_eq!(pane.composer.picker_query(), "opus");
+    assert!(pane.composer.picker_visible_count() < before);
+    // Navigate into Claude Opus 4 submenu -> pick second item ("medium").
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    // Submenu starts on "Default"; Down moves to "medium", Enter chooses it.
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(
+        port.take_commands(),
+        vec![Command::Model(ModelRef {
+            provider: "anthropic".into(),
+            id: "claude-opus-4".into(),
+            variant: Some("medium".into()),
+        })]
+    );
+}
+
+#[test]
+fn load_earlier_sends_command_earlier_without_affecting_claude() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.has_earlier = true;
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    // Scroll to the top so "Load earlier" is visible.
+    pane.wheel(450.0, 200.0, 0.0, 2000.0, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+
+    // Locate the "Load earlier" button in Ui's hit list via model.earlier() path.
+    let earlier_rect = pane.ui.test_earlier_rect().expect("Load earlier button rendered when has_earlier is true");
+    click(&mut pane, earlier_rect, now);
+    assert_eq!(port.take_commands(), vec![Command::Earlier]);
+}
+
+#[test]
+fn growing_answer_keeps_scroll_position_and_selection() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut items = Vec::new();
+    for i in 0..16u64 {
+        items.push((ItemId { offset: i * 10 + 1, block: 0 }, prompt_item(&format!("Prompt turn {i} with details."))));
+        items.push((
+            ItemId { offset: i * 10 + 2, block: 0 },
+            assistant_item(&format!(
+                "Answer {i}: This is a multi-line explanation of module_{i} so the conversation overflows cleanly.\n\n\
+                 - Step A for turn {i}\n\
+                 - Step B for turn {i}"
+            )),
+        ));
+    }
+    let live_id = ItemId { offset: 900, block: 0 };
+    items.push((live_id, assistant_item("Streaming start…")));
+    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
+
+    // Scroll up away from the bottom.
+    pane.wheel(450.0, 200.0, 0.0, 500.0, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
+    let offset_before = pane.ui.offset();
+    assert!(offset_before > 0.0);
+
+    // Select text in the visible prompt/answer.
+    assert!(pane.ui.select_everything());
+    let sel_before = pane.ui.selected_text().expect("selection active");
+
+    // Stream a large growth onto the newest answer at the bottom.
+    let mut grown = String::from("Streaming start…\n\n");
+    for k in 0..20 {
+        grown.push_str(&format!("- Additional streamed bullet {k} that adds substantial height.\n"));
+    }
+    port.push(Update::Items { reset: false, upsert: vec![(live_id, assistant_item(&grown))], remove: Vec::new() });
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 620.0, 1.0, now);
+
+    assert!(
+        (pane.ui.offset() - offset_before).abs() < 1.0,
+        "scroll offset jumped from {offset_before} to {}",
+        pane.ui.offset()
+    );
+    let sel_after = pane.ui.selected_text().expect("selection survived streaming growth");
+    assert!(sel_after.starts_with(&sel_before[..sel_before.len().min(40)]));
+}
+
+#[test]
+fn long_conversation_scroll_copy_links_expand_and_find_work() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut items = sample_items();
+    for i in 1..25u64 {
+        items.push((
+            ItemId { offset: 100 + i * 10, block: 0 },
+            assistant_item(&format!("Long history entry {i} mentioning keyword needle_{i}.")),
+        ));
+    }
+    port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+
+    // Scroll to the top where sample_items() live.
+    pane.wheel(450.0, 200.0, 0.0, 8000.0, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+    assert_eq!(pane.ui.offset(), 0.0);
+
+    // Code block Copy returns PaneEvent::Copy.
+    let code_copy = pane.ui.test_code_copy_rect().expect("code block Copy button");
+    let ev = click(&mut pane, code_copy, now);
+    assert!(matches!(ev, Some(PaneEvent::Copy(ref s)) if s.contains("fn touch")), "got {ev:?}");
+
+    // Clicking the URL link returns PaneEvent::OpenLink.
+    let link_pt = pane.ui.test_link_point("https://example.com/issues/42").expect("rendered URL link");
+    let link_r = Rect::new(link_pt.0 - 1.0, link_pt.1 - 1.0, 2.0, 2.0);
+    assert_eq!(click(&mut pane, link_r, now), Some(PaneEvent::OpenLink("https://example.com/issues/42".into())));
+
+    // Expanding a collapsed Edit card changes the conversation layout.
+    let edit_r = pane.ui.test_edit_card_rect().expect("collapsed edit card");
+    let total_before = pane.ui.test_content_height();
+    click(&mut pane, edit_r, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+    assert!(pane.ui.test_content_height() > total_before, "expanding edit card should grow height");
+
+    // Right-click on a prompt opens conversation menu; clicking Copy message returns PaneEvent::Copy.
+    let prompt_pt = pane.ui.prompt_point().expect("prompt visible");
+    pane.pointer_press(prompt_pt.0, prompt_pt.1, Button::Right, 1, Mods::default(), now);
+    assert!(pane.conv_menu.is_some());
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+    // Navigate to "Copy message" (last item) and press Enter.
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+    let menu_ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(matches!(menu_ev, Some(PaneEvent::Copy(ref s)) if s.contains("flaky tile cache")), "got {menu_ev:?}");
+
+    // Ctrl+C with conversation selection (and no composer selection) returns PaneEvent::Copy.
+    assert!(pane.ui.select_everything());
+    let copy_ev = pane.key(Some(&KeyName::Char('c')), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+    assert!(matches!(copy_ev, Some(PaneEvent::Copy(ref s)) if s.contains("needle_24")));
+
+    // Ctrl+Shift+F opens find bar, typing searches, Enter steps, Escape closes.
+    pane.key(Some(&KeyName::Char('f')), Mods { ctrl: true, shift: true, ..Mods::default() }, None, false, now);
+    assert!(pane.ui.find().is_some());
+    pane.text("needle_", now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+    let count = pane.ui.find().unwrap().count();
+    assert!(count.contains("of 24"), "expected 24 matches, got {count:?}");
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(pane.ui.find().is_none());
+}
+
+#[test]
+fn lost_press_cancels_held_buttons_and_notifies_asks() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.outgoing = vec![Outgoing { id: "u1".into(), text: "retry me".into(), state: SendState::Uncertain }];
+    st.asks = vec![Ask::Permission(PermissionAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
+        subagent: None,
+        action: "bash".into(),
+        resources: vec!["cargo test".into()],
+        save: vec![],
+        message: None,
+        incomplete: false,
+    })];
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(st);
+
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, now);
+
+    // Hold press on outgoing "Send again", lose focus, then release -> MUST NOT fire Command::Resend.
+    let resend_r = pane.outgoing_hit_rect(&OutgoingHit::Resend("u1".into())).expect("Send again button");
+    pane.pointer_press(resend_r.cx(), resend_r.cy(), Button::Left, 1, Mods::default(), now);
+    assert!(pane.focus(false));
+    pane.pointer_release(resend_r.cx(), resend_r.cy(), Button::Left, Mods::default(), now);
+    assert!(port.take_commands().is_empty(), "lost press must not fire Resend");
+
+    // Hold press on toolbar "Open in terminal", call lost_press(), then release -> MUST NOT open terminal.
+    pane.focus(true);
+    let term_r = pane.composer.hit_rect(ToolbarHit::Terminal).expect("Open in terminal button");
+    pane.pointer_press(term_r.cx(), term_r.cy(), Button::Left, 1, Mods::default(), now);
+    assert!(pane.lost_press());
+    let ev = pane.pointer_release(term_r.cx(), term_r.cy(), Button::Left, Mods::default(), now);
+    assert_ne!(ev, Some(PaneEvent::OpenTerminal));
+}
+
+#[test]
+fn ime_preedit_blocks_enter_send_until_commit() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    assert!(pane.ime_caret().is_some());
+
+    pane.preedit(Some(Preedit { text: "にほん".into(), cursor: Some((0, "にほん".len())) }));
+    assert!(pane.composer.editor_preedit().is_some());
+
+    // Enter while composing IME must NOT send.
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty());
+
+    // Commit IME text and clear preedit.
+    pane.preedit(None);
+    pane.text("日本", now);
+    assert_eq!(pane.draft(), "日本");
+    assert!(pane.composer.editor_preedit().is_none());
+
+    // ime_disabled also clears active preedit.
+    pane.preedit(Some(Preedit { text: "ご".into(), cursor: None }));
+    pane.ime_disabled();
+    assert!(pane.composer.editor_preedit().is_none());
+
+    // Now Enter sends normally.
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    let cmds = port.take_commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], Command::Send { text, .. } if text == "日本"));
+}
+
+#[test]
+fn asks_keyboard_isolation_and_real_card_routing() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    let perm_key = crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "perm_1".into(), revision: 1 };
+    let perm = Ask::Permission(PermissionAsk {
+        key: perm_key.clone(),
+        subagent: None,
+        action: "edit".into(),
+        resources: vec!["src/main.rs".into()],
+        save: vec!["src/**".into()],
+        message: None,
+        incomplete: false,
+    });
+    st.asks = vec![perm];
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(st.clone());
+
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, now);
+    assert!(pane.layout.asks.h > 100.0, "real asks card measured and laid out");
+    let armed = Instant::now() + Duration::from_millis(600);
+
+    // While the message box has keyboard focus, typing and Escape MUST NOT answer/reject the card.
+    assert!(!pane.asks.has_focus());
+    pane.text("123 draft text", armed);
+    assert_eq!(pane.draft(), "123 draft text");
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, armed);
+    assert!(port.take_commands().is_empty(), "Escape in message box must not reject permission");
+
+    // Tab moves keyboard focus to the card (AllowOnce), Enter approves it.
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed);
+    assert!(pane.asks.has_focus());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert_eq!(
+        port.take_commands(),
+        vec![Command::Permission { key: perm_key, decision: Decision::Once, message: None }]
+    );
+
+    // Terminal-only form: Tab to OpenTerminal and Enter returns PaneEvent::OpenTerminal.
+    st.asks = vec![Ask::Form(FormAsk {
+        key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "frm_term".into(), revision: 1 },
+        subagent: None,
+        title: "Sign in to provider".into(),
+        description: String::new(),
+        fields: None,
+    })];
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, armed);
+    let armed2 = Instant::now() + Duration::from_millis(600);
+    // Focus stops: title, Dismiss, Open in terminal.
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
+    assert_eq!(pane.asks.focus, Some(super::asks::FocusTarget::FormIntro));
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
+    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
+}
+
+// ---- Offscreen Pictures (ignored, inspected manually) -------------------------------------
+
+fn blit_side_by_side(left: &Bitmap, right: &Bitmap, pal: &Palette, label_l: &str, label_r: &str, scale: f32) -> Bitmap {
+    let header_px = (28.0 * scale) as u32;
+    let gap_px = (12.0 * scale) as u32;
+    let w = left.width + gap_px + right.width;
+    let h = header_px + left.height.max(right.height);
+    let mut out = Bitmap::new(w, h);
+    let mut gfx = Gfx::new();
+    {
+        let mut p = Painter::new(&mut out, &mut gfx, scale);
+        p.fill(Rect::new(0.0, 0.0, w as f32 / scale, h as f32 / scale), pal.bar);
+        p.text(Face::Semibold, 12.5, 12.0, 14.0, label_l, pal.text, left.width as f32 / scale - 24.0);
+        p.text(
+            Face::Semibold,
+            12.5,
+            (left.width + gap_px) as f32 / scale + 12.0,
+            14.0,
+            label_r,
+            pal.text,
+            right.width as f32 / scale - 24.0,
+        );
+    }
+    let copy_into = |dst: &mut Bitmap, src: &Bitmap, ox: u32, oy: u32| {
+        for y in 0..src.height {
+            let src_row = (y * src.width) as usize * 4;
+            let dst_row = ((oy + y) * dst.width + ox) as usize * 4;
+            let len = (src.width as usize) * 4;
+            dst.pixels[dst_row..dst_row + len].copy_from_slice(&src.pixels[src_row..src_row + len]);
+        }
+    };
+    copy_into(&mut out, left, 0, header_px);
+    copy_into(&mut out, right, left.width + gap_px, header_px);
+    out
+}
+
+fn render_claude_chat_reference(dark: bool, w: f32, h: f32, scale: f32, now: Instant) -> Bitmap {
+    use crate::tabs::NewTab;
+    use crate::term::Term;
+    use crate::view::chat::readme_shots as shots;
+    let mut st = shots::window(dark);
+    let account = st.current().slug.clone();
+    let color = st.account_color(&account);
+    let id = st.tabs.open(
+        NewTab { label: "Claude Chat".into(), color, session: None, account: Some(account) },
+        Term::empty((100, 40)),
+    );
+    st.tabs.active = Some(id);
+    let demo = crate::demo::Transcript::new().unwrap();
+    let source = crate::view::model::Source::File(demo.path().into());
+    let mut pane = st.new_session_pane(source, demo.cwd().into());
+    pane.model.set_items(sample_items());
+    pane.chat.scripted = true;
+    pane.chat.enabled = true;
+    pane.chat.identity_unverified = false;
+    pane.ui.set_chat(true);
+    pane.ui.set_working(Some(crate::view::working::Footer { label: "Working… (12s)".into(), stop: None }));
+    pane.chat.stream_queued.push(crate::view::chat::StreamQueued {
+        uuid: "q1".into(),
+        text: "After the test passes, also check if any docs mention SystemTime.".into(),
+        picture: false,
+        asked: false,
+    });
+    st.tabs.get_mut(id).unwrap().pane = Some(pane);
+    let area = Rect::new(0.0, 0.0, w, h);
+    st.session_view.area = area;
+    st.layout_chat(area);
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new((w * scale) as u32, (h * scale) as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    let pal = *st.pal();
+    p.fill(area, pal.page);
+    st.draw_chat_with(&mut p, area, &pal, now, false, true);
+    bmp
+}
+
+#[test]
+#[ignore = "writes offscreen inspection PNGs into CS_OC_PANE_SHOTS or temp dir"]
+fn opencode_pane_pictures() {
+    let dir = std::env::var("CS_OC_PANE_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("cs-oc-pane-shots"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = Instant::now();
+
+    let dark = dark_pal();
+    let light = light_pal();
+    let themes = [("dark", &dark, true), ("light", &light, false)];
+    let sizes = [("wide", 920.0_f32, 780.0_f32, 1.5_f32), ("narrow", 460.0_f32, 780.0_f32, 1.0_f32)];
+
+    let write = |name: &str, bmp: &Bitmap| {
+        let path = dir.join(name);
+        bmp.write_png(Path::new(&path)).unwrap();
+    };
+
+    for (tname, pal, dark) in themes {
+        for (sname, w, h, scale) in sizes {
+            // 1. Conversation with a running turn and a queued message.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.run = RunState::Running;
+            st.outgoing = vec![Outgoing {
+                id: "q1".into(),
+                text: "After the test passes, also check if any docs mention SystemTime.".into(),
+                state: SendState::Queued,
+            }];
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
+            pane.turn_started = Some(now - Duration::from_secs(12));
+            let oc_bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("running_queued_{tname}_{sname}.png"), &oc_bmp);
+
+            // Side-by-side comparison beside Claude's Chat with similar content.
+            let claude_bmp = render_claude_chat_reference(dark, w, h, scale, now);
+            let cmp = blit_side_by_side(&oc_bmp, &claude_bmp, pal, "OpenCodePane", "Claude Chat (reference)", scale);
+            write(&format!("compare_{tname}_{sname}.png"), &cmp);
+
+            // 2. Uncertain message + failed message + quiet Status.notice.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.outgoing = vec![Outgoing {
+                id: "u1".into(),
+                text: "Please also run clippy across the whole workspace before committing.".into(),
+                state: SendState::Uncertain,
+            }];
+            st.notice = Some("Reconnected to OpenCode 1.4.2; one message needs your confirmation.".into());
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(
+                Box::new(port),
+                PathBuf::from("C:/work/trail-planner"),
+                "Draft stays here while deciding".into(),
+            );
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("uncertain_{tname}_{sname}.png"), &bmp);
+
+            // 3. No server.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.link = LinkState::NoServer { why: None };
+            st.model = None;
+            st.agent = None;
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("no_server_{tname}_{sname}.png"), &bmp);
+
+            // 4. Empty chat.
+            let port = FakePort::new();
+            let st = ready_status();
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("empty_chat_{tname}_{sname}.png"), &bmp);
+
+            // 5. Model menu open (with search field and variant submenu).
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.models = many_models();
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
+            draw_frame(&mut pane, pal, w, h, scale, now);
+            let model_r = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+            pane.pointer_press(model_r.cx(), model_r.cy(), Button::Left, 1, Mods::default(), now);
+            pane.pointer_release(model_r.cx(), model_r.cy(), Button::Left, Mods::default(), now);
+            draw_frame(&mut pane, pal, w, h, scale, now);
+            pane.key(Some(&KeyName::Down), Mods::default(), None, false, now);
+            pane.key(Some(&KeyName::Right), Mods::default(), None, false, now);
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("model_menu_{tname}_{sname}.png"), &bmp);
+
+            // 6. Permission card (with reject-with-reason field, no digit badges) in the pane.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.run = RunState::Running;
+            st.asks = vec![Ask::Permission(PermissionAsk {
+                key: crate::opencode_chat::types::AskKey {
+                    session: "ses_01".into(),
+                    id: "per_shot".into(),
+                    revision: 1,
+                },
+                subagent: None,
+                action: "shell".into(),
+                resources: vec!["cargo test -p claude-switch --locked".into()],
+                save: vec!["cargo test *".into()],
+                message: Some("Run the crate test suite to verify the changes.".into()),
+                incomplete: false,
+            })];
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(
+                Box::new(port),
+                PathBuf::from("C:/work/trail-planner"),
+                "Draft stays intact while deciding".into(),
+            );
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("permission_card_{tname}_{sname}.png"), &bmp);
+
+            // 7. Question card (choices + text + yes/no) in the pane.
+            let port = FakePort::new();
+            let mut st = ready_status();
+            st.run = RunState::Running;
+            st.asks = vec![Ask::Form(FormAsk {
+                key: crate::opencode_chat::types::AskKey {
+                    session: "ses_01".into(),
+                    id: "frm_shot".into(),
+                    revision: 1,
+                },
+                subagent: Some("planner".into()),
+                title: "How should we structure the migration?".into(),
+                description: String::new(),
+                fields: Some(vec![
+                    crate::opencode_chat::types::Field {
+                        key: "strategy".into(),
+                        title: "Migration strategy".into(),
+                        description: "Choose how existing settings files are updated.".into(),
+                        required: true,
+                        kind: crate::opencode_chat::types::FieldKind::One {
+                            options: vec![
+                                crate::opencode_chat::types::Choice {
+                                    value: "merge".into(),
+                                    label: "Merge missing keys".into(),
+                                    description: "Keep hand-edited comments and formatting.".into(),
+                                },
+                                crate::opencode_chat::types::Choice {
+                                    value: "rewrite".into(),
+                                    label: "Rewrite cleanly".into(),
+                                    description: "Normalise ordering and indentation.".into(),
+                                },
+                            ],
+                            custom: true,
+                        },
+                    },
+                    crate::opencode_chat::types::Field {
+                        key: "backup".into(),
+                        title: "Keep a backup copy?".into(),
+                        description: String::new(),
+                        required: true,
+                        kind: crate::opencode_chat::types::FieldKind::YesNo,
+                    },
+                ]),
+            })];
+            port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+            port.push_status(st);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/trail-planner"), String::new());
+            let bmp = draw_frame(&mut pane, pal, w, h, scale, now);
+            write(&format!("question_card_{tname}_{sname}.png"), &bmp);
+        }
+    }
+    eprintln!("Wrote OpenCodePane inspection PNGs to {}", dir.display());
+}
+
+#[test]
+fn composer_refuses_typing_pasting_and_sending_over_limits_with_visible_notice() {
+    use super::composer::{MAX_DRAFT_BYTES, MAX_OUTGOING_UNSENT};
+
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let now = Instant::now();
+
+    // 1. Draft at the 1 MiB limit refuses typing, Shift+Enter, and pasting with a visible notice.
+    let at_limit = "a".repeat(MAX_DRAFT_BYTES);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), at_limit.clone());
+    pane.key(Some(&KeyName::Char('x')), Mods::default(), Some("x"), false, now);
+    assert_eq!(pane.draft().len(), MAX_DRAFT_BYTES, "typing past 1 MiB is refused");
+    assert!(pane.composer.limit_notice().is_some(), "visible refusal notice shown");
+
+    pane.key(Some(&KeyName::Enter), Mods { shift: true, ..Mods::default() }, None, false, now);
+    assert_eq!(pane.draft().len(), MAX_DRAFT_BYTES, "Shift+Enter past 1 MiB is refused");
+
+    assert!(pane.paste("more", None, now).is_some());
+    assert_eq!(pane.draft().len(), MAX_DRAFT_BYTES, "pasting past 1 MiB is refused");
+    assert!(pane.composer.limit_notice().is_some());
+
+    // 2. An already-oversized restored/merged draft is preserved in full, refused on Send with
+    // text left in place, and can still be shortened with Backspace.
+    let oversized = "b".repeat(MAX_DRAFT_BYTES + 16);
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), oversized.clone());
+    assert_eq!(pane.draft().len(), oversized.len(), "restored oversized draft is never clipped");
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port.take_commands().is_empty(), "oversized draft is not sent");
+    assert_eq!(pane.draft().len(), oversized.len(), "refused send leaves text in the box");
+    assert!(pane.composer.limit_notice().is_some());
+
+    pane.key(Some(&KeyName::Backspace), Mods::default(), None, false, now);
+    assert_eq!(pane.draft().len(), oversized.len() - 1, "shortening an oversized draft still works");
+
+    // 3. When 32 unsent/outgoing messages are already waiting, sending a 33rd is refused with text intact.
+    let port2 = FakePort::new();
+    let mut st = ready_status();
+    st.outgoing = (0..MAX_OUTGOING_UNSENT)
+        .map(|i| Outgoing { id: format!("m_{i}"), text: format!("prompt {i}"), state: SendState::Uncertain })
+        .collect();
+    port2.push_status(st);
+    let mut pane2 = OpenCodePane::new(Box::new(port2.clone()), PathBuf::from("C:/work/proj"), "33rd message".into());
+    pane2.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(port2.take_commands().is_empty(), "33rd outgoing send is refused");
+    assert_eq!(pane2.draft(), "33rd message", "refused send keeps text in the composer");
+    assert!(pane2.composer.limit_notice().is_some(), "visible refusal line explains the 32-message limit");
+}
+
+#[test]
+fn internal_editor_switch_clears_preedit_and_requests_ime_cancel() {
+    let port = FakePort::new();
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
+    let now = Instant::now();
+    let pal = light_pal();
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, now);
+
+    // Start IME composition in the composer.
+    pane.preedit(Preedit::new("かな".into(), Some((0, 6))));
+    assert!(pane.has_preedit());
+    assert!(!pane.take_ime_cancel());
+
+    // Opening Find switches editors internally -> clears preedit and requests native IME cancel.
+    pane.key(Some(&KeyName::Char('f')), Mods { ctrl: true, shift: true, ..Mods::default() }, None, false, now);
+    assert!(pane.find_focused());
+    assert!(!pane.has_preedit(), "composer preedit cleared on switch to Find");
+    assert!(pane.take_ime_cancel(), "native IME cancel requested on internal editor switch");
+
+    // Start IME composition in Find, then press Escape to return to composer -> cancels again.
+    pane.preedit(Preedit::new("けん".into(), Some((0, 6))));
+    assert!(pane.has_preedit());
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.find_focused());
+    assert!(!pane.has_preedit(), "find preedit cleared on Escape back to composer");
+    assert!(pane.take_ime_cancel(), "native IME cancel requested when leaving Find");
+}
+
+#[test]
+fn running_pane_tick_clears_expired_working_deadline_and_draw_catches_up() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.run = RunState::Running;
+    port.push(Update::Items { reset: true, upsert: sample_items(), remove: Vec::new() });
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/work/proj"), String::new());
+    let t0 = Instant::now();
+    let pal = light_pal();
+
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, t0);
+    let first_due = pane.next_deadline().expect("running pane schedules elapsed-time deadline");
+    assert!(first_due > t0);
+
+    // Tick after the deadline expires clears the stale working deadline instead of leaving it expired.
+    let t_later = first_due + Duration::from_secs(4);
+    assert!(pane.tick(t_later));
+    assert!(
+        pane.next_deadline().is_none_or(|d| d > t_later),
+        "tick must not leave an already-expired paint deadline armed"
+    );
+
+    // Drawing when shown again catches up elapsed time and schedules a fresh future deadline.
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, t_later);
+    let next_due = pane.next_deadline().expect("shown running pane re-schedules next second");
+    assert!(next_due > t_later);
+}
+
+#[test]
+fn seeded_attach_staged_send_and_port_send_failure_keep_draft_and_show_notice() {
+    use crate::opencode_chat::types::Attach;
+    use crate::opencode_chat_tab::ChatPane;
+    use mdshared_ui::host::KeyPress;
+
+    let now = Instant::now();
+    let folder = PathBuf::from("C:/work/proj");
+
+    // 1. Seeded from saved Attach at restore: attach() reflects session, project, planned_session,
+    // and unsent immediately even before any Update::Status arrives from the hub.
+    let seeded_port = FakePort::new();
+    let seeded_attach = Attach {
+        folder: folder.clone(),
+        session: None,
+        planned_session: Some("ses_planned_restore".into()),
+        project: Some("proj_r".into()),
+        unsent: vec![Unsent::new("msg_saved_1", "survive immediate quit")],
+    };
+    let seeded = OpenCodePane::with_attach(Box::new(seeded_port), seeded_attach.clone(), "restored draft".into());
+    assert_eq!(seeded.attach(), seeded_attach, "pane seeded immediately from saved Attach");
+
+    // 2. ChatPane::key(Enter) on a fresh tab atomically moves ownership from draft to the staged
+    // record (never both in one checkpoint snapshot) before dispatching Command::Send.
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.session = None;
+    port.push_status(st);
+    let mut pane = OpenCodePane::with_attach(
+        Box::new(port.clone()),
+        Attach { folder: folder.clone(), ..Attach::default() },
+        "first prompt".into(),
+    );
+
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = ChatPane::key(&mut pane, now, &enter);
+    assert!(out.checkpoint_send, "host must checkpoint staged send before dispatch");
+    assert_eq!(ChatPane::draft(&pane), None, "checkpoint transfers text from draft to staged unsent (never both)");
+    assert!(port.take_commands().is_empty(), "Command::Send not dispatched before checkpoint");
+
+    let staged_attach = pane.attach();
+    assert!(
+        staged_attach.planned_session.as_deref().is_some_and(|s| s.starts_with("ses_")),
+        "planned_session generated and staged in attach(): {staged_attach:?}"
+    );
+    assert_eq!(staged_attach.unsent.len(), 1);
+    let staged_id = staged_attach.unsent[0].id.clone();
+    assert!(staged_id.starts_with("msg_"));
+    assert_eq!(staged_attach.unsent[0].text, "first prompt");
+
+    // 3. If Port::send returns false, staging is rolled back, text returns to the box, and a notice shows.
+    port.set_reject_sends(true);
+    pane.tag_staged_ops(1);
+    assert!(!ChatPane::dispatch_staged_ops(&mut pane, 1));
+    assert_eq!(pane.draft(), "first prompt", "failed Port::send restores draft to box");
+    assert!(pane.attach().unsent.is_empty(), "failed Port::send rolls back staged unsent");
+    assert!(pane.composer.limit_notice().is_some(), "failed Port::send shows visible refusal notice");
+
+    // 4. When Port::send returns true, Command::Send carries the exact staged id and the box stays empty.
+    port.set_reject_sends(false);
+    let out2 = ChatPane::key(&mut pane, now, &enter);
+    assert!(out2.checkpoint_send);
+    let staged_id2 = pane.attach().unsent[0].id.clone();
+    pane.tag_staged_ops(1);
+    assert!(ChatPane::dispatch_staged_ops(&mut pane, 1));
+    assert_eq!(pane.draft(), "", "composer stays clear after Port::send succeeds");
+    assert_eq!(
+        port.take_commands(),
+        vec![Command::Send { operation: 2, id: staged_id2.clone(), text: "first prompt".into() }]
+    );
+    // Still persisted in attach().unsent until core acknowledges that exact id.
+    assert_eq!(pane.attach().unsent, vec![Unsent::new(staged_id2, "first prompt")]);
+}
+
+#[test]
+fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), "live draft".into());
+    let now = Instant::now();
+    let pal = light_pal();
+
+    let saved = vec![Unsent::new("msg_dup_1", "maybe already delivered")];
+    pane.merge_saved(Some("second draft"), &saved);
+
+    // Must dispatch Command::Adopt (never Command::Send) and NOT expose Resend/Take Back yet.
+    assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, now);
+    assert!(
+        pane.outgoing_hit_rect(&OutgoingHit::Resend("msg_dup_1".into())).is_none(),
+        "Resend must not be offered before core reconciles adopted prompt"
+    );
+    assert!(
+        pane.outgoing_hit_rect(&OutgoingHit::TakeBack("msg_dup_1".into())).is_none(),
+        "Take Back must not be offered before core reconciles adopted prompt"
+    );
+
+    // Once core reconciles and emits it as Uncertain in Status.outgoing, Resend uses Command::Resend(id).
+    let mut st = ready_status();
+    st.outgoing =
+        vec![Outgoing { id: "msg_dup_1".into(), text: "maybe already delivered".into(), state: SendState::Uncertain }];
+    port.push_status(st);
+    assert!(pane.drain());
+    draw_frame(&mut pane, &pal, 900.0, 640.0, 1.0, now);
+    let resend_r = pane.outgoing_hit_rect(&OutgoingHit::Resend("msg_dup_1".into())).expect("Resend offered");
+    pane.pointer_press(resend_r.cx(), resend_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(resend_r.cx(), resend_r.cy(), Button::Left, Mods::default(), now);
+    assert_eq!(port.take_commands(), vec![Command::Resend("msg_dup_1".into())]);
+}
+
+#[test]
+fn attach_keeps_cancelling_entries_until_confirmed_and_excludes_queued() {
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.outgoing = vec![
+        Outgoing { id: "msg_cancel".into(), text: "taking back this one".into(), state: SendState::Cancelling },
+        Outgoing { id: "msg_queued".into(), text: "queued on server".into(), state: SendState::Queued },
+    ];
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
+
+    // Cancelling entry MUST remain in attach().unsent with cancelling=true (Queued does not).
+    assert_eq!(
+        pane.attach().unsent,
+        vec![Unsent { id: "msg_cancel".into(), text: "taking back this one".into(), cancelling: true }]
+    );
+
+    // Once cancellation or delivery is confirmed and the entry leaves Status.outgoing, it leaves attach().
+    st.outgoing.clear();
+    port.push_status(st);
+    assert!(pane.drain());
+    assert!(pane.attach().unsent.is_empty());
+}
+
+#[test]
+fn staged_send_is_retired_only_by_operation_ack_never_by_equal_text() {
+    use crate::opencode_chat_tab::ChatPane;
+    use mdshared_ui::host::KeyPress;
+
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), "repeat me".into());
+    let now = Instant::now();
+
+    let enter = KeyPress { name: Some(KeyName::Enter), mods: Mods::default(), text: None, repeat: false };
+    let out = ChatPane::key(&mut pane, now, &enter);
+    assert!(out.checkpoint_send);
+    let staged_id = pane.attach().unsent[0].id.clone();
+    pane.tag_staged_ops(1);
+    assert!(ChatPane::dispatch_staged_ops(&mut pane, 1));
+    assert_eq!(pane.attach().unsent, vec![Unsent::new(staged_id.clone(), "repeat me")]);
+
+    // 1. An unrelated history prompt with identical wording must NOT retire our staged ID.
+    port.push(Update::Items {
+        reset: false,
+        upsert: vec![(ItemId { offset: 1, block: 0 }, prompt_item("repeat me"))],
+        remove: Vec::new(),
+    });
+    assert!(pane.drain());
+    assert_eq!(
+        pane.attach().unsent,
+        vec![Unsent::new(staged_id.clone(), "repeat me")],
+        "equal-text transcript item must not retire staged send"
+    );
+
+    // 2. An unrelated PutBack with identical wording must NOT retire our staged ID either.
+    port.push(Update::PutBack { id: "repeat me".into(), text: "repeat me".into() });
+    assert!(pane.drain());
+    assert_eq!(
+        pane.attach().unsent,
+        vec![Unsent::new(staged_id.clone(), "repeat me")],
+        "equal-text PutBack must not retire staged send"
+    );
+
+    // 3. An unrelated Status without our ID in outgoing or acknowledged_operation keeps staged_id.
+    port.push_status(ready_status());
+    assert!(pane.drain());
+    assert_eq!(pane.attach().unsent, vec![Unsent::new(staged_id.clone(), "repeat me")]);
+
+    // 4. Only an explicit operation acknowledgement retires staged_id.
+    let mut ack = ready_status();
+    ack.acknowledged_operation = 1;
+    port.push_status(ack);
+    assert!(pane.drain());
+    assert!(pane.attach().unsent.is_empty());
+}
+
+#[test]
+fn adopted_unsent_survives_stale_status_until_operation_ack() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
+
+    let saved = vec![Unsent::new("msg_adopt_keep", "still pending"), Unsent::new("msg_adopt_done", "already there")];
+    pane.merge_saved(None, &saved);
+    assert_eq!(port.take_commands(), vec![Command::Adopt { operation: 1, unsent: saved.clone() }]);
+
+    // A stale Status queued BEFORE Adopt was processed must NOT wipe adopting_unsent.
+    let mut stale = ready_status();
+    stale.title = Some("Old status frame".into());
+    port.push_status(stale);
+    assert!(pane.drain());
+    assert_eq!(pane.attach().unsent, saved, "stale Status must not discard unacknowledged adopted prompts");
+
+    // Once the core acknowledges both IDs (keeping the still-uncertain one in outgoing and retiring
+    // the already-delivered one via acknowledged_operation), only the unresolved one remains.
+    let mut reconciled = ready_status();
+    reconciled.outgoing =
+        vec![Outgoing { id: "msg_adopt_keep".into(), text: "still pending".into(), state: SendState::Uncertain }];
+    reconciled.acknowledged_operation = 1;
+    port.push_status(reconciled);
+    assert!(pane.drain());
+    assert_eq!(pane.attach().unsent, vec![Unsent::new("msg_adopt_keep", "still pending")]);
+}
+
+#[test]
+fn only_operations_covered_by_a_save_leave_the_pending_queue() {
+    for success in [true, false] {
+        let port = FakePort::new();
+        let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+        let a = Unsent::new("msg_a", "covered by the first write");
+        let b = Unsent { id: "msg_b".into(), text: "take back after the next write".into(), cancelling: true };
+        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::Send(a.clone()) });
+        pane.tag_staged_ops(1);
+        pane.pending_ops.push(StagedOp { checkpoint_gen: None, kind: StagedOpKind::TakeBack(b.clone()) });
+
+        if success {
+            assert!(pane.dispatch_staged_ops(1));
+            assert!(matches!(&port.take_commands()[..], [Command::Send { id, .. }] if id == &a.id));
+        } else {
+            assert!(pane.rollback_staged_ops(1, "write failed"));
+            assert_eq!(pane.draft(), a.text);
+            assert!(port.take_commands().is_empty());
+        }
+        assert!(pane.attach().unsent.contains(&b));
+        pane.tag_staged_ops(2);
+        assert!(!pane.dispatch_staged_ops(1));
+        assert!(pane.dispatch_staged_ops(2));
+        assert!(matches!(&port.take_commands()[..], [Command::TakeBack { id, .. }] if id == &b.id));
+    }
+}
+
+#[test]
+fn old_adoption_status_cannot_retire_a_later_cancellation_for_that_id() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let mut saved = Unsent::new("msg_same", "keep the intent");
+    pane.merge_saved(None, std::slice::from_ref(&saved));
+    let old_status = Status {
+        outgoing: vec![Outgoing { id: saved.id.clone(), text: saved.text.clone(), state: SendState::Queued }],
+        acknowledged_operation: 1,
+        ..ready_status()
+    };
+    // This duplicate row has a newer intent, but the first attempt to hand it to the port fails.
+    saved.cancelling = true;
+    port.set_reject_sends(true);
+    pane.merge_saved(None, std::slice::from_ref(&saved));
+    port.set_reject_sends(false);
+    port.push_status(old_status.clone());
+    assert!(pane.drain());
+    assert_eq!(pane.attach().unsent, std::slice::from_ref(&saved));
+    assert_eq!(port.take_commands().len(), 2, "the refused operation is retried on drain");
+
+    // An ack for the retry can remove the reservation once core state reflects its outcome.
+    port.push_status(Status { acknowledged_operation: 3, ..old_status });
+    assert!(pane.drain());
+    assert!(pane.attach().unsent.is_empty());
+}
+
+#[test]
+fn old_take_back_ack_cannot_retire_a_retry_and_put_back_retires_it_without_status() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let request = Unsent { id: "msg_retry".into(), text: "back to the box".into(), cancelling: true };
+    let mut queued = ready_status();
+    queued.outgoing.push(Outgoing { id: request.id.clone(), text: request.text.clone(), state: SendState::Queued });
+    for generation in [1, 2] {
+        pane.pending_ops
+            .push(StagedOp { checkpoint_gen: Some(generation), kind: StagedOpKind::TakeBack(request.clone()) });
+        assert!(pane.dispatch_staged_ops(generation));
+        queued.acknowledged_operation = 1;
+        port.push_status(queued.clone());
+        assert!(pane.drain());
+        if generation == 1 {
+            assert!(pane.attach().unsent.is_empty());
+        } else {
+            assert_eq!(pane.attach().unsent, std::slice::from_ref(&request));
+        }
+    }
+    // The port can wake the UI after PutBack and before the associated Status arrives.
+    port.push(Update::PutBack { id: request.id, text: request.text.clone() });
+    assert!(pane.drain());
+    assert_eq!(pane.draft(), request.text);
+    assert!(pane.attach().unsent.is_empty());
+    port.push_status(Status { acknowledged_operation: 2, ..ready_status() });
+    assert!(pane.drain());
+    assert_eq!(pane.draft(), request.text);
+    assert!(pane.attach().unsent.is_empty());
+}
+
+#[test]
+fn held_enter_cannot_send_a_prompt_returned_while_the_key_was_down() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "new prompt".into());
+    let now = Instant::now();
+    let enter = |pane: &mut OpenCodePane, repeat| pane.key(Some(&KeyName::Enter), Mods::default(), None, repeat, now);
+    enter(&mut pane, false);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "new prompt"));
+    port.push(Update::PutBack { id: "msg_taken_back".into(), text: "returned prompt".into() });
+    pane.drain();
+    enter(&mut pane, true);
+    enter(&mut pane, true);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "returned prompt");
+    enter(&mut pane, false);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "returned prompt"));
+}
+
+#[test]
+fn host_text_commit_updates_the_saved_composer_draft() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("/repo"), "caf".into());
+    let outcome = crate::opencode_chat_tab::ChatPane::text(&mut pane, Instant::now(), "é");
+    assert!(outcome.handled && outcome.save);
+    assert_eq!(crate::opencode_chat_tab::ChatPane::draft(&pane).as_deref(), Some("café"));
+}
+
+#[test]
+fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
+    use super::asks::{FocusTarget, Hit};
+    use crate::opencode_chat::types::{AskKey, Choice, Field, FieldKind};
+    use mdshared_ui::host::KeyPress;
+
+    let port = FakePort::new();
+    let mut status = ready_status();
+    let mut fields = vec![Field {
+        key: "optional".into(),
+        title: "Options".into(),
+        description: String::new(),
+        required: false,
+        kind: FieldKind::Many {
+            options: (0..20)
+                .map(|i| Choice { label: format!("Option {i}"), value: i.to_string(), description: String::new() })
+                .collect(),
+            custom: false,
+        },
+    }];
+    fields.push(Field {
+        key: "confirm".into(),
+        title: "Proceed?".into(),
+        description: String::new(),
+        required: true,
+        kind: FieldKind::YesNo,
+    });
+    status.asks.push(Ask::Form(FormAsk {
+        key: AskKey { session: "ses_1".into(), id: "short".into(), revision: 1 },
+        subagent: None,
+        title: "Confirm the options".into(),
+        description: String::new(),
+        fields: Some(fields),
+    }));
+    port.push_status(status);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(760, 480);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    // The title, strip and restore banner occupy the first 118 px of the minimum-height window.
+    let area = Rect::new(0.0, 118.0, 760.0, 362.0);
+    let pal = dark_pal();
+    pane.draw(&mut p, &pal, area, now, false, true);
+    assert_eq!(pane.asks.painted.area, pane.layout.asks);
+    assert!(pane.layout.asks.y >= area.y && pane.layout.asks.bottom() <= area.bottom());
+    assert!(pane.asks.painted.card_over > 0.0);
+    let now = now + Duration::from_secs(1);
+    assert!(pane.asks.enter_focus(false));
+    assert_eq!(pane.asks.focus, Some(FocusTarget::FormIntro));
+    let up = KeyPress { name: Some(KeyName::Up), mods: Mods::default(), text: None, repeat: false };
+    for _ in 0..3 {
+        pane.asks.key(&up, now);
+    }
+    assert_eq!(pane.asks.focus, Some(FocusTarget::FieldYesNo(1, false)));
+    pane.draw(&mut p, &pal, area, now, false, true);
+    let (last, _) = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::FieldYesNo(1, false)).unwrap();
+    assert!(last.y >= pane.asks.painted.body_rect.y && last.bottom() <= pane.asks.painted.body_rect.bottom());
+    assert!(last.bottom() <= area.bottom());
+    pane.key(Some(&KeyName::Space), Mods::default(), None, false, now);
+    pane.key(Some(&KeyName::Enter), Mods { ctrl: true, ..Mods::default() }, None, false, now);
+    assert!(matches!(&port.take_commands()[..], [Command::FormReply { answer, .. }]
+        if answer.get("confirm") == Some(&serde_json::Value::Bool(false))));
+}
+
+#[test]
+fn mouse_send_does_not_include_a_prompt_returned_after_the_press() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft B".into());
+    let now = Instant::now();
+    let pal = dark_pal();
+    draw_frame(&mut pane, &pal, 900.0, 650.0, 1.0, now);
+    let send = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    pane.pointer_press(send.cx(), send.cy(), Button::Left, 1, Mods::default(), now);
+    port.push(Update::PutBack { id: "msg_a".into(), text: "returned A".into() });
+    pane.drain();
+    draw_frame(&mut pane, &pal, 900.0, 650.0, 1.0, now);
+    let send = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    pane.pointer_release(send.cx(), send.cy(), Button::Left, Mods::default(), now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "draft B\n\nreturned A");
+    click(&mut pane, send, now);
+    assert!(matches!(&port.take_commands()[..], [Command::Send { text, .. }] if text == "draft B\n\nreturned A"));
+}
+
+#[test]
+fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
+    use crate::opencode_chat::magic_context::SidebarSnapshot;
+    use crate::opencode_chat::panels::{
+        ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpServer,
+        McpStatus, PanelSnapshot, TodoItem, TodoStatus, TokenBreakdown,
+    };
+
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels = PanelSnapshot {
+        context: ContextUsage {
+            tokens: Some(48_000),
+            limit: Some(200_000),
+            percent: Some(24),
+            step_breakdown: Some(TokenBreakdown {
+                input: 40_000,
+                output: 3_000,
+                reasoning: 1_000,
+                cache_read: 4_000,
+                cache_write: 0,
+            }),
+            step_model: Some(ModelRef {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-4".into(),
+                variant: Some("high".into()),
+            }),
+            compacted_waiting: false,
+            total_cost_nanos: 120_000_000,
+            root_cost_nanos: 120_000_000,
+            descendant_cost_nanos: 0,
+            descendant_count: 0,
+        },
+        mcp: McpLoadState::Ready(vec![McpServer { name: "github".into(), title: None, status: McpStatus::Connected }]),
+        todos: vec![TodoItem { content: "Check diff overlay".into(), status: TodoStatus::InProgress }],
+        diff: DiffLoadState::Ready(vec![FileDiffItem {
+            file: "src/lib.rs".into(),
+            status: FileDiffStatus::Modified,
+            additions: 2,
+            deletions: 1,
+            patch: "@@ -1,2 +1,3 @@\n line\n-old\n+new\n+added\n".into(),
+            more: false,
+        }]),
+        magic_sidebar: MagicContextSidebarState::Ready(Box::new(SidebarSnapshot {
+            usage_pct_tenths: 320,
+            input_tokens: 64_000,
+            context_limit: 200_000,
+            execute_threshold_tenths: 750,
+            execute_threshold_clamped: false,
+            system_prompt_tokens: 4_000,
+            docs_tokens: 2_000,
+            compartment_tokens: 10_000,
+            compartment_count: 2,
+            fact_tokens: 1_000,
+            memory_tokens: 5_000,
+            memory_count: 8,
+            memory_block_count: 1,
+            profile_tokens: 2_000,
+            conversation_tokens: 30_000,
+            tool_call_tokens: 6_000,
+            tool_definition_tokens: 4_000,
+            pending_ops_count: 0,
+            historian_running: false,
+            session_note_count: 0,
+            ready_smart_note_count: 0,
+            compaction_enabled: Some(true),
+            tail_hygiene: None,
+            recomp_progress: None,
+            dreamer_progress: None,
+            last_dreamer_run_at: None,
+            last_transform_error: None,
+            project_binding_warning: None,
+            fork_history_gap: false,
+            ..SidebarSnapshot::default()
+        })),
+        magic_detail: crate::opencode_chat::panels::MagicContextDetailState::Idle,
+    };
+    port.push_status(st);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
+    let now = Instant::now();
+    let pal = dark_pal();
+
+    // Auto-opens on wide area (>= 900px) when panel has content.
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(pane.panel_is_open(), "side panel should auto-open on wide window when content exists");
+    assert!(pane.panel.toggle_chip_rect().is_none());
+
+    // Closing rail via close button hides rail and reveals collapsed toggle chip.
+    let close_r = pane.panel.close_rail_rect().expect("close rail hit rect");
+    pane.pointer_press(close_r.cx(), close_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(close_r.cx(), close_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(!pane.panel_is_open());
+    let chip_r = pane.panel.toggle_chip_rect().expect("collapsed context chip");
+
+    // Clicking toggle chip re-opens rail.
+    pane.pointer_press(chip_r.cx(), chip_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(chip_r.cx(), chip_r.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(pane.panel_is_open());
+
+    // Holding a press and losing focus cancels without activating!
+    let close_r2 = pane.panel.close_rail_rect().expect("close rail hit rect");
+    pane.pointer_press(close_r2.cx(), close_r2.cy(), Button::Left, 1, Mods::default(), now);
+    assert!(pane.lost_press());
+    pane.pointer_release(close_r2.cx(), close_r2.cy(), Button::Left, Mods::default(), now);
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    assert!(pane.panel_is_open(), "cancelled press must not close panel");
+
+    // Clicking Magic Context "Details" opens popup and sends Command::OpenMagicContextDetail.
+    let mc_btn = pane.panel.magic_details_rect().expect("Magic Context Details button");
+    pane.pointer_press(mc_btn.cx(), mc_btn.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(mc_btn.cx(), mc_btn.cy(), Button::Left, Mods::default(), now);
+    assert!(pane.panel_overlay_open());
+    assert_eq!(port.take_commands(), vec![Command::OpenMagicContextDetail]);
+
+    // While modal overlay is open, typing must NOT go into composer behind it.
+    pane.text("should not type", now);
+    assert_eq!(pane.draft(), "");
+
+    // Escape closes the Magic Context popup.
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.panel_overlay_open());
+
+    // Clicking a changed file opens DiffOverlay and Escape closes it.
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    let file_r = pane.panel.file_hit_rect(0).expect("first changed file row");
+    pane.pointer_press(file_r.cx(), file_r.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(file_r.cx(), file_r.cy(), Button::Left, Mods::default(), now);
+    assert!(pane.panel_overlay_open());
+    draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+    assert!(!pane.panel_overlay_open());
+}

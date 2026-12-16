@@ -370,14 +370,17 @@ impl AppState {
     /// Whether tab `id` can be split now: a terminal tab with room for another pane, not in
     /// Chat's layout.
     pub fn can_split(&self, id: u64) -> bool {
-        self.tabs
-            .get(id)
-            .is_some_and(|t| t.panes.count() < MAX_PANES && !t.pane.as_ref().is_some_and(|p| p.chat.enabled))
+        self.tabs.get(id).is_some_and(|t| {
+            !t.is_opencode_chat() && t.panes.count() < MAX_PANES && !t.pane.as_ref().is_some_and(|p| p.chat.enabled)
+        })
     }
 
     /// Splits the focused pane of tab `id` and starts a shell in the new one.
     pub fn split_pane(&mut self, now: Instant, id: u64, axis: Axis) {
         if !self.can_split(id) {
+            if self.tabs.get(id).is_some_and(Tab::is_opencode_chat) {
+                return;
+            }
             let full = self.tabs.get(id).is_some_and(|t| t.panes.count() >= MAX_PANES);
             let why = if full { "A tab holds up to four panes." } else { "Switch to the terminal layout to split it." };
             self.toast(why.into(), now);

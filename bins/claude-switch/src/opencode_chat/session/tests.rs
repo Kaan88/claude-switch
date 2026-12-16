@@ -1,0 +1,3003 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::opencode_chat::types::{
+    Ask, Attach, Command, Decision, Effect, FieldKind, Input, LinkState, Machine, ModelRef, Request, RequestError,
+    RunState, SendState, Status, Unsent, Update,
+};
+
+// ---- Test harness & Pane mirror ----------------------------------------------------------------
+
+struct Harness {
+    chat: Chat,
+    now: Instant,
+    items: BTreeMap<ItemId, Item>,
+    status: Status,
+    put_backs: Vec<String>,
+    pending: Vec<(u64, Request)>,
+    all_calls: Vec<Request>,
+    resets: usize,
+    start_servers: usize,
+    wakes: Vec<Instant>,
+}
+
+impl Harness {
+    fn new(attach: Attach) -> Self {
+        Self {
+            chat: Chat::new(attach),
+            now: Instant::now(),
+            items: BTreeMap::new(),
+            status: Status::default(),
+            put_backs: Vec::new(),
+            pending: Vec::new(),
+            all_calls: Vec::new(),
+            resets: 0,
+            start_servers: 0,
+            wakes: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, input: Input) -> Vec<Effect> {
+        let effects = self.chat.handle(self.now, input);
+        for eff in &effects {
+            match eff {
+                Effect::Call { ticket, request } => {
+                    self.pending.push((*ticket, request.clone()));
+                    self.all_calls.push(request.clone());
+                }
+                Effect::Update(Update::Items { reset, upsert, remove }) => {
+                    if *reset {
+                        self.resets += 1;
+                        self.items.clear();
+                    }
+                    for id in remove {
+                        self.items.remove(id);
+                    }
+                    for (id, item) in upsert {
+                        self.items.insert(*id, item.clone());
+                    }
+                }
+                Effect::Update(Update::Status(st)) => {
+                    self.status = (**st).clone();
+                }
+                Effect::Update(Update::PutBack { text, .. }) => {
+                    self.put_backs.push(text.clone());
+                }
+                Effect::WakeAt(at) => {
+                    self.wakes.push(*at);
+                }
+                Effect::StartServer => {
+                    self.start_servers += 1;
+                }
+                Effect::MagicContext { .. } => {}
+            }
+        }
+        self.assert_invariants();
+        effects
+    }
+
+    fn assert_invariants(&self) {
+        // Outgoing IDs must never appear in the conversation at the same time.
+        for out in &self.status.outgoing {
+            assert!(
+                !self.chat.conversation.has_message(&out.id),
+                "invariant violated: {} is in both Status.outgoing and conversation",
+                out.id
+            );
+        }
+    }
+
+    fn advance(&mut self, dur: Duration) {
+        self.now += dur;
+    }
+
+    fn take_call<F: FnMut(&Request) -> bool>(&mut self, mut pred: F) -> Option<(u64, Request)> {
+        let pos = self.pending.iter().position(|(_, r)| pred(r))?;
+        Some(self.pending.remove(pos))
+    }
+
+    fn reply(&mut self, ticket: u64, result: Result<Value, RequestError>) -> Vec<Effect> {
+        self.feed(Input::Reply { ticket, result })
+    }
+
+    fn reply_all_sync_empty(&mut self, session: &str) {
+        let pending = std::mem::take(&mut self.pending);
+        for (ticket, req) in pending {
+            let res = match req {
+                Request::Session { .. } => Ok(json!({"data": {"id": session, "projectID": "hash_001"}})),
+                Request::Messages { .. } => Ok(json!({"data": []})),
+                Request::Inbox { .. } => Ok(json!({"data": []})),
+                Request::Active => Ok(json!({"data": {}})),
+                Request::Permissions { .. } => Ok(json!({"data": []})),
+                Request::Forms { .. } => Ok(json!({"data": []})),
+                Request::Children { .. } => Ok(json!({"data": []})),
+                Request::Agents { .. } => {
+                    Ok(json!({"data": [{"id": "build", "name": "Build", "mode": "primary", "hidden": false}]}))
+                }
+                Request::Models { .. } => Ok(
+                    json!({"data": [{"id": "stub-alpha", "providerID": "stub", "name": "Stub Alpha", "enabled": true, "variants": []}]}),
+                ),
+                Request::Mcp { .. } => Ok(json!({"data": {}})),
+                Request::SessionDiff { .. } => Ok(json!({"data": [], "more": false})),
+                Request::ChildrenPage { .. } => Ok(json!({"data": []})),
+                other => {
+                    self.pending.push((ticket, other));
+                    continue;
+                }
+            };
+            self.reply(ticket, res);
+        }
+    }
+
+    fn prompt_count(&self) -> usize {
+        self.all_calls.iter().filter(|r| matches!(r, Request::Prompt { .. })).count()
+    }
+
+    fn cancel_count(&self) -> usize {
+        self.all_calls.iter().filter(|r| matches!(r, Request::CancelInbox { .. })).count()
+    }
+
+    fn item_values(&self) -> Vec<Item> {
+        self.items.values().cloned().collect()
+    }
+
+    fn ask_key(&self, id: &str) -> crate::opencode_chat::types::AskKey {
+        self.status.asks.iter().find(|a| a.id() == id).expect("ask present").key().clone()
+    }
+}
+
+fn send_cmd(text: &str) -> Command {
+    Command::Send { operation: 1, id: new_message_id(), text: text.to_owned() }
+}
+
+fn attach_session(session: &str) -> Attach {
+    Attach {
+        folder: PathBuf::from("/work"),
+        session: Some(session.to_owned()),
+        planned_session: None,
+        project: None,
+        unsent: Vec::new(),
+    }
+}
+
+fn attach_fresh() -> Attach {
+    Attach { folder: PathBuf::from("/work"), session: None, planned_session: None, project: None, unsent: Vec::new() }
+}
+
+// ---- Fixture player ----------------------------------------------------------------------------
+
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/opencode/tests/fixtures")
+}
+
+struct FixtureLine {
+    kind: String,
+    stream: u64,
+    event: Option<Value>,
+    method: Option<String>,
+    path: Option<String>,
+    status: u16,
+    res: Option<Value>,
+}
+
+fn load_fixture(version: &str, name: &str) -> Vec<FixtureLine> {
+    let path = fixtures_dir().join(version).join(name);
+    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let v: Value = serde_json::from_str(line).expect("valid fixture JSONL");
+            FixtureLine {
+                kind: v["kind"].as_str().unwrap_or("").to_owned(),
+                stream: v["stream"].as_u64().unwrap_or(1),
+                event: v.get("event").cloned(),
+                method: v.get("method").and_then(Value::as_str).map(str::to_owned),
+                path: v.get("path").and_then(Value::as_str).map(str::to_owned),
+                status: v.get("status").and_then(Value::as_u64).unwrap_or(0) as u16,
+                res: v.get("res").cloned(),
+            }
+        })
+        .collect()
+}
+
+fn find_last_message_snapshot(lines: &[FixtureLine], session: &str) -> Option<Value> {
+    let prefix = format!("/api/session/{session}/message?");
+    lines
+        .iter()
+        .rev()
+        .find(|l| {
+            l.kind == "http"
+                && l.method.as_deref() == Some("GET")
+                && l.path.as_deref().is_some_and(|p| p.starts_with(&prefix))
+                && l.status == 200
+        })
+        .and_then(|l| l.res.clone())
+}
+
+/// Replays a recorded fixture through `Chat` (handling multi-stream reconnects in fixtures 10 and
+/// 11 with their recorded mid-stream/post-crash snapshots) and returns the resulting `Harness`.
+fn play_fixture(version: &str, name: &str, session: &str) -> (Harness, Option<Value>) {
+    let lines = load_fixture(version, name);
+    let mut h = Harness::new(attach_session(session));
+
+    // Track most recent HTTP responses for snapshot replies on reconnect.
+    let mut last_session_res: Value = json!({"data": {"id": session, "projectID": "hash_001"}});
+    let mut last_messages_res: Value = json!({"data": []});
+    let mut last_inbox_res: Value = json!({"data": []});
+    let mut last_active_res: Value = json!({"data": {}});
+    let mut last_perms_res: Value = json!({"data": []});
+    let mut last_forms_res: Value = json!({"data": []});
+    let mut last_children_res: Value = json!({"data": []});
+    let mut last_agents_res: Value = json!({"data": []});
+    let mut last_models_res: Value = json!({"data": []});
+
+    let mut current_gen = 0u64;
+
+    let answer_pending_snapshots = |h: &mut Harness,
+                                    session_res: &Value,
+                                    messages_res: &Value,
+                                    inbox_res: &Value,
+                                    active_res: &Value,
+                                    perms_res: &Value,
+                                    forms_res: &Value,
+                                    children_res: &Value,
+                                    agents_res: &Value,
+                                    models_res: &Value| {
+        let pending = std::mem::take(&mut h.pending);
+        for (ticket, req) in pending {
+            let res = match req {
+                Request::Session { .. } => Ok(session_res.clone()),
+                Request::Messages { .. } => Ok(messages_res.clone()),
+                Request::Inbox { .. } => Ok(inbox_res.clone()),
+                Request::Active => Ok(active_res.clone()),
+                Request::Permissions { .. } => Ok(perms_res.clone()),
+                Request::Forms { .. } => Ok(forms_res.clone()),
+                Request::Children { .. } => Ok(children_res.clone()),
+                Request::Agents { .. } => Ok(agents_res.clone()),
+                Request::Models { .. } => Ok(models_res.clone()),
+                other => {
+                    h.pending.push((ticket, other));
+                    continue;
+                }
+            };
+            h.reply(ticket, res);
+        }
+    };
+
+    // For fixture 01 (no SSE events), connect once and answer Agents/Models.
+    let has_sse = lines.iter().any(|l| l.kind == "sse");
+    if !has_sse {
+        for l in &lines {
+            if l.kind == "http" && l.status == 200 {
+                let path = l.path.as_deref().unwrap_or("");
+                if path.starts_with("/api/agent") {
+                    last_agents_res = l.res.clone().unwrap_or(json!({"data": []}));
+                } else if path.starts_with("/api/model?") {
+                    last_models_res = l.res.clone().unwrap_or(json!({"data": []}));
+                }
+            }
+        }
+        h.feed(Input::Connected { generation: 1, version: version.to_owned() });
+        answer_pending_snapshots(
+            &mut h,
+            &last_session_res,
+            &last_messages_res,
+            &last_inbox_res,
+            &last_active_res,
+            &last_perms_res,
+            &last_forms_res,
+            &last_children_res,
+            &last_agents_res,
+            &last_models_res,
+        );
+        return (h, None);
+    }
+
+    for (idx, line) in lines.iter().enumerate() {
+        if line.kind == "http" && line.status == 200 {
+            let path = line.path.as_deref().unwrap_or("");
+            let res = line.res.clone().unwrap_or(Value::Null);
+            if path == format!("/api/session/{session}") {
+                last_session_res = res;
+            } else if path.starts_with(&format!("/api/session/{session}/message?")) {
+                last_messages_res = res;
+            } else if path == format!("/api/session/{session}/inbox") {
+                last_inbox_res = res;
+            } else if path == "/api/session/active" {
+                last_active_res = res;
+            } else if path == format!("/api/session/{session}/permission") {
+                last_perms_res = res;
+            } else if path == format!("/api/session/{session}/form") {
+                last_forms_res = res;
+            } else if path.starts_with(&format!("/api/session?parentID={session}")) {
+                last_children_res = res;
+            } else if path.starts_with("/api/agent") {
+                last_agents_res = res;
+            } else if path.starts_with("/api/model?") {
+                last_models_res = res;
+            }
+            continue;
+        }
+        if line.kind == "sse"
+            && let Some(ev) = &line.event
+        {
+            if ev.get("type").and_then(Value::as_str) == Some("server.connected") {
+                if current_gen > 0 {
+                    h.feed(Input::Link(LinkState::Lost));
+                }
+                current_gen = line.stream;
+                // In fixture 11 (crash-and-restart), the post-restart HTTP snapshots are recorded
+                // immediately *after* stream 2's `server.connected` line; peek ahead before next SSE
+                // so the machine gets the exact post-restart snapshot.
+                for ahead in &lines[idx + 1..] {
+                    if ahead.kind == "sse" {
+                        break;
+                    }
+                    if ahead.kind == "http" && ahead.status == 200 {
+                        let path = ahead.path.as_deref().unwrap_or("");
+                        let res = ahead.res.clone().unwrap_or(Value::Null);
+                        if path == format!("/api/session/{session}") {
+                            last_session_res = res;
+                        } else if path.starts_with(&format!("/api/session/{session}/message?")) {
+                            last_messages_res = res;
+                        } else if path == format!("/api/session/{session}/inbox") {
+                            last_inbox_res = res;
+                        } else if path == "/api/session/active" {
+                            last_active_res = res;
+                        }
+                    }
+                }
+                h.feed(Input::Connected { generation: current_gen, version: version.to_owned() });
+                answer_pending_snapshots(
+                    &mut h,
+                    &last_session_res,
+                    &last_messages_res,
+                    &last_inbox_res,
+                    &last_active_res,
+                    &last_perms_res,
+                    &last_forms_res,
+                    &last_children_res,
+                    &last_agents_res,
+                    &last_models_res,
+                );
+            } else {
+                h.feed(Input::Event { generation: current_gen, event: ev.clone() });
+            }
+        }
+    }
+
+    let final_snap = find_last_message_snapshot(&lines, session);
+    (h, final_snap)
+}
+
+fn snapshot_only_items(version: &str, session: &str, messages_snapshot: &Value) -> Vec<Item> {
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: version.to_owned() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": session, "projectID": "hash_001"}})),
+            Request::Messages { .. } => Ok(messages_snapshot.clone()),
+            Request::Inbox { .. } => Ok(json!({"data": []})),
+            Request::Active => Ok(json!({"data": {}})),
+            Request::Permissions { .. } => Ok(json!({"data": []})),
+            Request::Forms { .. } => Ok(json!({"data": []})),
+            Request::Children { .. } => Ok(json!({"data": []})),
+            Request::Agents { .. } => Ok(json!({"data": []})),
+            Request::Models { .. } => Ok(json!({"data": []})),
+            _ => continue,
+        };
+        h.reply(ticket, res);
+    }
+    h.item_values()
+}
+
+const ALL_FIXTURES: [&str; 13] = [
+    "01-info-and-auth.jsonl",
+    "02-session-stream-and-error.jsonl",
+    "03a-tools-direct.jsonl",
+    "03b-tools-codemode.jsonl",
+    "04-permissions.jsonl",
+    "05-forms-and-questions.jsonl",
+    "06-model-and-agent.jsonl",
+    "07-stop-interrupt.jsonl",
+    "08-inbox-steer-and-queue.jsonl",
+    "09-same-message-id-retry.jsonl",
+    "10-sse-reconnect-and-midstream-snapshot.jsonl",
+    "11-crash-and-restart.jsonl",
+    "12-subagent.jsonl",
+];
+
+fn assert_version_fixtures(version: &str) {
+    for name in ALL_FIXTURES {
+        let (h, final_snap) = play_fixture(version, name, "ses_001");
+        if let Some(snap) = &final_snap {
+            let expected = snapshot_only_items(version, "ses_001", snap);
+            assert_eq!(h.item_values(), expected, "{version}/{name}: live SSE end state must match final snapshot");
+        }
+        match name {
+            "01-info-and-auth.jsonl" => {
+                let agent_ids: Vec<&str> = h.status.agents.iter().map(|a| a.id.as_str()).collect();
+                assert_eq!(agent_ids, vec!["build", "plan"], "{version}: filtered primary non-hidden agents");
+                let model_ids: Vec<&str> = h.status.models.iter().map(|m| m.id.as_str()).collect();
+                assert_eq!(model_ids, vec!["stub-alpha", "stub-beta"], "{version}: enabled models");
+                assert_eq!(h.status.models[1].variants, vec!["low", "medium", "high"]);
+            }
+            "03a-tools-direct.jsonl" => {
+                let tools: Vec<&ItemKind> =
+                    h.items.values().filter(|i| matches!(i.kind, ItemKind::Tool { .. })).map(|i| &i.kind).collect();
+                assert_eq!(tools.len(), 3, "{version}/03a: shell, read, edit");
+                assert!(
+                    matches!(tools[0], ItemKind::Tool { name, state: ToolState::Ok, card: Some(ToolCard::Shell { .. }), .. } if name == "Bash")
+                );
+                assert!(
+                    matches!(tools[1], ItemKind::Tool { name, file_path: Some(p), state: ToolState::Ok, .. } if name == "Read" && p == "sample.txt")
+                );
+                assert!(
+                    matches!(tools[2], ItemKind::Tool { name, state: ToolState::Ok, card: Some(ToolCard::Edit { patch: Some(patch), .. }), .. } if name == "Edit" && !patch.hunks.is_empty())
+                );
+            }
+            "03b-tools-codemode.jsonl" => {
+                let tools: Vec<(&str, ToolState)> = h
+                    .items
+                    .values()
+                    .filter_map(|i| match &i.kind {
+                        ItemKind::Tool { name, state, .. } => Some((name.as_str(), *state)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    tools,
+                    vec![
+                        ("Script", ToolState::Ok),
+                        ("Read", ToolState::Ok),
+                        ("Bash", ToolState::Ok),
+                        ("Edit", ToolState::Ok),
+                    ],
+                    "{version}/03b: unpacked Script + Read + Bash + Edit"
+                );
+                // Inner Edit gets the diff hunk from outer `metadata.files[]`.
+                let inner_edit = h
+                    .items
+                    .values()
+                    .find(|i| matches!(&i.kind, ItemKind::Tool { name, .. } if name == "Edit"))
+                    .expect("inner edit");
+                assert!(matches!(
+                    &inner_edit.kind,
+                    ItemKind::Tool { card: Some(ToolCard::Edit { patch: Some(p), .. }), .. } if !p.hunks.is_empty()
+                ));
+            }
+            "04-permissions.jsonl" => {
+                assert!(h.status.asks.is_empty(), "{version}/04: all permissions settled");
+                if version == "0.0.0-dev-1441" {
+                    // Code Mode swallows reject into tool.success with metadata.error: true;
+                    // both outer Script and inner Bash must show ToolState::Failed.
+                    let failed_scripts = h
+                        .items
+                        .values()
+                        .filter(|i| matches!(&i.kind, ItemKind::Tool { name, state: ToolState::Failed, .. } if name == "Script"))
+                        .count();
+                    assert_eq!(failed_scripts, 2, "dev build: both rejected execute scripts must be Failed");
+                }
+            }
+            "05-forms-and-questions.jsonl" => {
+                assert!(h.status.asks.is_empty(), "{version}/05: all forms settled");
+            }
+            "06-model-and-agent.jsonl" => {
+                assert_eq!(h.status.agent.as_deref(), Some("plan"));
+                assert_eq!(
+                    h.status.model,
+                    Some(ModelRef { provider: "stub".into(), id: "stub-beta".into(), variant: None })
+                );
+            }
+            "07-stop-interrupt.jsonl" => {
+                assert_eq!(h.status.run, RunState::Idle);
+                assert!(
+                    h.items.values().any(|i| matches!(i.kind, ItemKind::Notice { kind: NoticeKind::Interrupted, .. }))
+                );
+            }
+            "08-inbox-steer-and-queue.jsonl" => {
+                assert!(h.status.outgoing.is_empty());
+                assert_eq!(h.status.run, RunState::Idle);
+            }
+            "10-sse-reconnect-and-midstream-snapshot.jsonl" => {
+                let answer = h
+                    .items
+                    .values()
+                    .find_map(|i| match &i.kind {
+                        ItemKind::Assistant { markdown, .. } => Some(markdown.as_str()),
+                        _ => None,
+                    })
+                    .expect("assistant text");
+                assert_eq!(
+                    answer,
+                    "part-01 part-02 part-03 part-04 part-05 part-06 part-07 part-08 part-09 part-10 part-11 part-12 ",
+                    "{version}/10: gapped stream must recover exact complete text without duplication"
+                );
+            }
+            "11-crash-and-restart.jsonl" => {
+                assert_eq!(h.status.run, RunState::Broken, "{version}/11: open turn after crash must be Broken");
+                let notice = h.status.notice.as_deref().unwrap_or("");
+                assert!(
+                    notice.contains("server stopped") && notice.contains("inbox"),
+                    "{version}/11: notice should mention server stopped and waiting inbox messages, got: {notice:?}"
+                );
+                assert_eq!(h.status.outgoing.len(), 1, "{version}/11: waiting inbox prompt kept in outgoing");
+                assert_eq!(h.status.outgoing[0].id, "msg_003");
+                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+            }
+            "12-subagent.jsonl" => {
+                assert!(h.status.asks.is_empty(), "{version}/12: child permission settled");
+                // Child messages (`Child shell check succeeded.`) must stay outside parent conversation.
+                assert!(
+                    !h.items.values().any(|i| matches!(&i.kind, ItemKind::Assistant { markdown, .. } if markdown.contains("Child shell check"))),
+                    "{version}/12: child transcript must not leak into parent"
+                );
+                // Parent gets the synthetic subagent completion notice.
+                assert!(
+                    h.items
+                        .values()
+                        .any(|i| matches!(i.kind, ItemKind::Notice { kind: NoticeKind::TaskNotification, .. })),
+                    "{version}/12: subagent completion notice present"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn fixtures_2_5_1_match_snapshots() {
+    assert_version_fixtures("2.5.1");
+}
+
+#[test]
+fn fixtures_dev_1441_match_snapshots() {
+    assert_version_fixtures("0.0.0-dev-1441");
+}
+
+// ---- Property-like tests: cut at every position, duplicates, answer-vs-event order -------------
+
+#[test]
+fn property_cut_stream_at_every_position_and_reconnect_reaches_same_conversation() {
+    let recordings = [
+        ("2.5.1", "02-session-stream-and-error.jsonl"),
+        ("2.5.1", "03a-tools-direct.jsonl"),
+        ("2.5.1", "03b-tools-codemode.jsonl"),
+        ("2.5.1", "08-inbox-steer-and-queue.jsonl"),
+        ("0.0.0-dev-1441", "03b-tools-codemode.jsonl"),
+        ("0.0.0-dev-1441", "12-subagent.jsonl"),
+    ];
+
+    for (version, name) in recordings {
+        let lines = load_fixture(version, name);
+        let final_snap = find_last_message_snapshot(&lines, "ses_001").expect("final snapshot");
+        let baseline = snapshot_only_items(version, "ses_001", &final_snap);
+        let sse_events: Vec<Value> = lines
+            .iter()
+            .filter(|l| l.kind == "sse")
+            .filter_map(|l| l.event.clone())
+            .filter(|e| e.get("type").and_then(Value::as_str) != Some("server.connected"))
+            .collect();
+
+        for cut in 0..=sse_events.len() {
+            let mut h = Harness::new(attach_session("ses_001"));
+            h.feed(Input::Connected { generation: 1, version: version.to_owned() });
+            h.reply_all_sync_empty("ses_001");
+
+            // Play prefix 0..cut on generation 1.
+            for ev in &sse_events[..cut] {
+                h.feed(Input::Event { generation: 1, event: ev.clone() });
+            }
+
+            // Cut stream & reconnect on generation 2.
+            h.feed(Input::Link(LinkState::Lost));
+            h.feed(Input::Connected { generation: 2, version: version.to_owned() });
+
+            // Buffer a couple of trailing events *before* snapshot replies arrive to test overlay.
+            let mid_end = (cut + 2).min(sse_events.len());
+            for ev in &sse_events[cut..mid_end] {
+                h.feed(Input::Event { generation: 2, event: ev.clone() });
+            }
+
+            // Answer snapshots with the final snapshot (simulating reconnect after server moved on).
+            let pending = std::mem::take(&mut h.pending);
+            for (ticket, req) in pending {
+                let res = match req {
+                    Request::Session { .. } => Ok(json!({"data": {"id": "ses_001", "projectID": "hash_001"}})),
+                    Request::Messages { .. } => Ok(final_snap.clone()),
+                    Request::Inbox { .. } => Ok(json!({"data": []})),
+                    Request::Active => Ok(json!({"data": {}})),
+                    Request::Permissions { .. } => Ok(json!({"data": []})),
+                    Request::Forms { .. } => Ok(json!({"data": []})),
+                    Request::Children { .. } => Ok(json!({"data": []})),
+                    Request::Agents { .. } => Ok(json!({"data": []})),
+                    Request::Models { .. } => Ok(json!({"data": []})),
+                    _ => continue,
+                };
+                h.reply(ticket, res);
+            }
+
+            // Also deliver remaining events after snapshot (duplicate / late events must not double).
+            for ev in &sse_events[mid_end..] {
+                h.feed(Input::Event { generation: 2, event: ev.clone() });
+            }
+
+            assert_eq!(
+                h.item_values(),
+                baseline,
+                "{version}/{name} cut at {cut}/{}: conversation diverged from uncut baseline",
+                sse_events.len()
+            );
+            assert_eq!(h.resets, 0, "{version}/{name} cut at {cut}: reconnect should preserve ItemIds without reset");
+        }
+    }
+}
+
+#[test]
+fn property_duplicate_events_change_nothing() {
+    for (version, name) in [
+        ("2.5.1", "02-session-stream-and-error.jsonl"),
+        ("2.5.1", "03a-tools-direct.jsonl"),
+        ("2.5.1", "03b-tools-codemode.jsonl"),
+        ("2.5.1", "04-permissions.jsonl"),
+        ("2.5.1", "05-forms-and-questions.jsonl"),
+        ("2.5.1", "08-inbox-steer-and-queue.jsonl"),
+        ("0.0.0-dev-1441", "03b-tools-codemode.jsonl"),
+    ] {
+        let lines = load_fixture(version, name);
+        let final_snap = find_last_message_snapshot(&lines, "ses_001").expect("final snapshot");
+        let expected = snapshot_only_items(version, "ses_001", &final_snap);
+
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: version.to_owned() });
+        h.reply_all_sync_empty("ses_001");
+
+        for line in &lines {
+            if line.kind == "sse"
+                && let Some(ev) = &line.event
+                && ev.get("type").and_then(Value::as_str) != Some("server.connected")
+            {
+                // Feed every event twice back-to-back.
+                h.feed(Input::Event { generation: 1, event: ev.clone() });
+                h.feed(Input::Event { generation: 1, event: ev.clone() });
+            }
+        }
+        assert_eq!(h.item_values(), expected, "{version}/{name}: duplicate events must be idempotent");
+    }
+}
+
+#[test]
+fn property_answer_before_and_after_event() {
+    // 1. Prompt reply BEFORE enqueued vs AFTER enqueued vs AFTER delivered.
+    for order in ["reply_first", "enqueued_first", "delivered_first"] {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+
+        h.feed(Input::Command(send_cmd("Hello world")));
+        assert_eq!(h.status.outgoing.len(), 1);
+        assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+        let (ticket, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt call");
+        let msg_id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        let enqueued = json!({
+            "id": "evt_enq",
+            "type": "session.inbox.enqueued",
+            "data": {"sessionID": "ses_001", "inboxID": msg_id, "item": {"type": "user", "payload": {"text": "Hello world"}, "delivery": "steer"}}
+        });
+        let delivered = json!({
+            "id": "evt_del",
+            "type": "session.inbox.delivered",
+            "created": 1797373918423i64,
+            "data": {"sessionID": "ses_001", "inboxID": msg_id}
+        });
+
+        match order {
+            "reply_first" => {
+                h.reply(ticket, Ok(json!({"data": {"id": msg_id}})));
+                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+                h.feed(Input::Event { generation: 1, event: enqueued });
+                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+                h.feed(Input::Event { generation: 1, event: delivered });
+            }
+            "enqueued_first" => {
+                h.feed(Input::Event { generation: 1, event: enqueued });
+                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+                h.reply(ticket, Ok(json!({"data": {"id": msg_id}})));
+                assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+                h.feed(Input::Event { generation: 1, event: delivered });
+            }
+            "delivered_first" => {
+                h.feed(Input::Event { generation: 1, event: enqueued });
+                h.feed(Input::Event { generation: 1, event: delivered });
+                assert!(h.status.outgoing.is_empty());
+                assert_eq!(h.items.len(), 1);
+                // Late HTTP 200 reply after delivery must NOT re-add to outgoing.
+                h.reply(ticket, Ok(json!({"data": {"id": msg_id}})));
+            }
+            _ => unreachable!(),
+        }
+        assert!(h.status.outgoing.is_empty(), "{order}: outgoing empty after delivery");
+        assert_eq!(h.items.len(), 1, "{order}: exactly one prompt item");
+        assert_eq!(h.prompt_count(), 1, "{order}: Prompt sent exactly once");
+    }
+
+    // 2. PermissionReply 204 BEFORE permission.replied vs AFTER permission.replied.
+    for reply_first in [true, false] {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": "evt_ask",
+                "type": "permission.asked",
+                "data": {"id": "per_1", "sessionID": "ses_001", "action": "shell", "resources": ["ls"], "save": ["ls"]}
+            }),
+        });
+        assert_eq!(h.status.asks.len(), 1);
+        let key = h.ask_key("per_1");
+        h.feed(Input::Command(Command::Permission { key, decision: Decision::Once, message: None }));
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).expect("perm reply");
+        let replied_ev = json!({
+            "id": "evt_rep",
+            "type": "permission.replied",
+            "data": {"sessionID": "ses_001", "requestID": "per_1", "reply": "once"}
+        });
+        if reply_first {
+            h.reply(ticket, Ok(Value::Null));
+            // Still waits for event (or confirm timer) before vanishing.
+            assert_eq!(h.status.asks.len(), 1);
+            h.feed(Input::Event { generation: 1, event: replied_ev });
+        } else {
+            h.feed(Input::Event { generation: 1, event: replied_ev });
+            assert!(h.status.asks.is_empty());
+            h.reply(ticket, Ok(Value::Null));
+        }
+        assert!(h.status.asks.is_empty());
+    }
+}
+
+// ---- Sending rules (every rule tested with counted `Prompt` requests) --------------------------
+
+#[test]
+fn send_creates_session_first_with_agent_model_and_keeps_order_of_multiple_messages() {
+    let mut h = Harness::new(attach_fresh());
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    // Sessionless Connected asks for Agents, Models, Commands, and directory-scoped MCP status.
+    assert_eq!(h.pending.len(), 4);
+    assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Agents { .. })));
+    assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Models { .. })));
+    assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Mcp { .. })));
+    assert!(h.pending.iter().any(|(_, r)| matches!(r, Request::Commands { .. })));
+    h.reply_all_sync_empty("");
+
+    // Select agent & model before session exists -> must go into CreateSession.
+    let chosen_model = ModelRef { provider: "stub".into(), id: "stub-beta".into(), variant: Some("high".into()) };
+    h.feed(Input::Command(Command::Agent("plan".into())));
+    h.feed(Input::Command(Command::Model(chosen_model.clone())));
+    assert_eq!(h.status.agent.as_deref(), Some("plan"));
+    assert_eq!(h.status.model.as_ref(), Some(&chosen_model));
+
+    // Send two messages before session exists.
+    h.feed(Input::Command(send_cmd("First message")));
+    h.feed(Input::Command(send_cmd("Second message")));
+    assert_eq!(h.status.outgoing.len(), 2);
+    assert!(h.status.outgoing[0].id.starts_with("msg_"));
+    assert!(h.status.outgoing[1].id.starts_with("msg_"));
+    assert_ne!(h.status.outgoing[0].id, h.status.outgoing[1].id);
+    assert_eq!(h.status.outgoing[0].text, "First message");
+    assert_eq!(h.status.outgoing[1].text, "Second message");
+    assert_eq!(h.prompt_count(), 0, "no Prompt before CreateSession completes");
+
+    let (create_ticket, create_req) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("create");
+    let ses_id = match create_req {
+        Request::CreateSession { id, folder, agent, model } => {
+            assert!(id.starts_with("ses_"));
+            assert_eq!(folder, PathBuf::from("/work"));
+            assert_eq!(agent.as_deref(), Some("plan"));
+            assert_eq!(model, Some(chosen_model.clone()));
+            id
+        }
+        _ => unreachable!(),
+    };
+    assert!(h.take_call(|r| matches!(r, Request::CreateSession { .. })).is_none(), "only one CreateSession");
+
+    h.reply(
+        create_ticket,
+        Ok(json!({"data": {"id": ses_id, "projectID": "proj_1", "agent": "plan", "model": {"providerID": "stub", "id": "stub-beta", "variant": "high"}}})),
+    );
+    assert_eq!(h.status.session.as_deref(), Some(ses_id.as_str()));
+    assert_eq!(h.status.project.as_deref(), Some("proj_1"));
+
+    // First message dispatched first.
+    let (p1_ticket, p1_req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt 1");
+    assert!(matches!(&p1_req, Request::Prompt { text, .. } if text == "First message"));
+    assert_eq!(h.prompt_count(), 1);
+
+    // Once first is accepted, second is dispatched immediately in order.
+    h.reply(p1_ticket, Ok(json!({"data": {"id": h.status.outgoing[0].id}})));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.status.outgoing[1].state, SendState::Sending);
+
+    let (p2_ticket, p2_req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt 2");
+    assert!(matches!(&p2_req, Request::Prompt { text, .. } if text == "Second message"));
+    h.reply(p2_ticket, Ok(json!({"data": {"id": h.status.outgoing[1].id}})));
+    assert_eq!(h.status.outgoing[1].state, SendState::Queued);
+    assert_eq!(h.prompt_count(), 2);
+}
+
+#[test]
+fn not_sent_retries_once_connected_but_lost_never_auto_resends() {
+    // Part A: NotSent retries on reconnect.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("Retry me")));
+    let (t1, req1) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("p1");
+    let id1 = match req1 {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.feed(Input::Link(LinkState::Lost));
+    h.reply(t1, Err(RequestError::NotSent));
+    assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+    assert_eq!(h.prompt_count(), 1);
+
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(), "retry waits for synchronization");
+    h.reply_all_sync_empty("ses_001");
+    let (t2, req2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("p2 after reconnect and sync");
+    assert!(matches!(req2, Request::Prompt { id, .. } if id == id1), "same msg_ id reused on NotSent retry");
+    assert_eq!(h.prompt_count(), 2);
+    h.reply(t2, Ok(json!({"data": {"id": id1}})));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+
+    // Part B: Lost NEVER auto-resends — checks Message + Inbox instead.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("Ambiguous")));
+    let (t1, req1) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("p1");
+    let id1 = match req1 {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    assert_eq!(h.prompt_count(), 1);
+    h.reply(t1, Err(RequestError::Lost));
+    assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+    assert_eq!(h.prompt_count(), 1, "Lost must never auto-resend");
+
+    // Machine checks Inbox FIRST, and only asks Message after Inbox confirms absent.
+    assert!(
+        h.take_call(|r| matches!(r, Request::Message { .. })).is_none(),
+        "Message check must not fire before Inbox answers"
+    );
+    let (inbox_t, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("check inbox");
+    h.reply(inbox_t, Ok(json!({"data": []})));
+    let (msg_t, _) = h.take_call(|r| matches!(r, Request::Message { id, .. } if id == &id1)).expect("check message");
+    h.reply(msg_t, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "not found".into() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+
+    // Reconnect and tick: STILL never auto-resends!
+    h.feed(Input::Link(LinkState::Lost));
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    if let Some((mt, _)) = h.take_call(|r| matches!(r, Request::Message { .. })) {
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "nope".into() }));
+    }
+    h.advance(Duration::from_secs(10));
+    h.feed(Input::Tick);
+    assert_eq!(h.prompt_count(), 1, "Lost must NEVER auto-resend across reconnects or ticks");
+    assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+
+    // Explicit user Resend sends the exact same ID again.
+    h.feed(Input::Command(Command::Resend(id1.clone())));
+    let (rt, rreq) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("explicit resend");
+    assert!(matches!(rreq, Request::Prompt { id, text, .. } if id == id1 && text == "Ambiguous"));
+    assert_eq!(h.prompt_count(), 2);
+
+    // Simulate fixture 09: it was actually delivered after all (no-op execution cycle).
+    h.reply(rt, Ok(json!({"data": {"id": id1}})));
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"id": "e1", "type": "session.execution.started", "data": {"sessionID": "ses_001"}}),
+    });
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"id": "e2", "type": "session.execution.succeeded", "data": {"sessionID": "ses_001"}}),
+    });
+    // Reconciles Inbox + Messages; message appears once in conversation and leaves outgoing.
+    let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("reconcile inbox");
+    let (mt, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).expect("reconcile messages");
+    h.reply(it, Ok(json!({"data": []})));
+    h.reply(
+        mt,
+        Ok(json!({"data": [{"id": id1, "type": "user", "text": "Ambiguous", "time": {"created": 1797374031871i64}}]})),
+    );
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.items.len(), 1, "nothing doubles after resending an already-delivered message");
+}
+
+#[test]
+fn lost_found_in_inbox_becomes_queued_and_found_in_message_becomes_delivered() {
+    // Found in inbox -> Queued (no Message call needed at all!).
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("In inbox")));
+    let (t, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let id = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(t, Err(RequestError::Lost));
+    let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+    h.reply(
+        it,
+        Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "In inbox"}, "delivery": "steer"}]})),
+    );
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.prompt_count(), 1);
+
+    // Absent from inbox, then found in message -> delivered, removed from outgoing.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("Already delivered")));
+    let (t, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let id = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(t, Err(RequestError::Lost));
+    let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(it, Ok(json!({"data": []})));
+    let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+    h.reply(mt, Ok(json!({"data": {"id": id, "type": "user", "text": "Already delivered", "time": {"created": 1797374031871i64}}})));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.items.len(), 1);
+    assert_eq!(h.prompt_count(), 1);
+}
+
+#[test]
+fn attach_unsent_starts_uncertain_checked_on_connect_never_auto_sent() {
+    let attach = Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_001".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent::new("msg_saved_1", "Saved before restart")],
+    };
+    let mut h = Harness::new(attach);
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!(h.status.outgoing[0].id, "msg_saved_1");
+    assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+    assert_eq!(h.prompt_count(), 0, "Attach.unsent must never be sent automatically");
+
+    // Sync reads Inbox first; only after sync Inbox confirms absent does it check Message.
+    assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+    h.reply_all_sync_empty("ses_001");
+    let (mt, _) = h
+        .take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_saved_1"))
+        .expect("checks unsent message after inbox");
+    h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+    assert_eq!(h.prompt_count(), 0);
+}
+
+#[test]
+fn take_back_rules_unsent_queued_delivered_meanwhile_and_refused() {
+    // 1. Unsent (disconnected) -> dropped immediately + PutBack.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Command(send_cmd("Draft unsent")));
+    let id = h.status.outgoing[0].id.clone();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.put_backs, vec!["Draft unsent"]);
+    assert_eq!(h.prompt_count(), 0);
+
+    // 2. Queued -> CancelInbox; PutBack ONLY after confirmed cancelled.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("Cancel me")));
+    let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let id = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(pt, Ok(json!({"data": {"id": id}})));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
+    assert!(h.put_backs.is_empty(), "must NOT PutBack before cancellation is confirmed");
+    let (ct, _) =
+        h.take_call(|r| matches!(r, Request::CancelInbox { id: cid, .. } if cid == &id)).expect("CancelInbox");
+    h.reply(ct, Ok(Value::Null));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.put_backs, vec!["Cancel me"]);
+
+    // 3. Queued -> delivered meanwhile -> NO PutBack, notice explains it was delivered.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("Too late")));
+    let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let id = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(pt, Ok(json!({"data": {"id": id}})));
+
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
+    let (ct, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    // Delivered arrives before CancelInbox returns 404.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_del", "type": "session.inbox.delivered", "data": {"sessionID": "ses_001", "inboxID": id}}),
+    });
+    h.reply(ct, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert!(h.put_backs.is_empty(), "must NOT PutBack when delivered meanwhile");
+    assert!(h.status.notice.as_deref().unwrap_or("").contains("already delivered"));
+    assert_eq!(h.items.len(), 1);
+
+    // 4. Refused -> Failed with plain sentence, TakeBack puts text back.
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Command(send_cmd("Bad prompt")));
+    let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let id = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(
+        pt,
+        Err(RequestError::Refused {
+            status: 409,
+            tag: "ConflictError".into(),
+            message: "Prompt message ID conflicts".into(),
+        }),
+    );
+    assert!(matches!(&h.status.outgoing[0].state, SendState::Failed(msg) if msg.contains("conflicts")));
+    assert_eq!(h.prompt_count(), 1);
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.put_backs, vec!["Bad prompt"]);
+}
+
+#[test]
+fn stop_emits_interrupt_stays_stopping_until_confirmed_and_leaves_queued_untouched() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    // Running turn + a queued message waiting in inbox.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e1", "type": "session.execution.started", "data": {"sessionID": "ses_001"}}),
+    });
+    assert_eq!(h.status.run, RunState::Running);
+
+    h.feed(Input::Command(send_cmd("Keep me queued")));
+    let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let qid = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.reply(pt, Ok(json!({"data": {"id": qid}})));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+
+    // Stop emits Interrupt and sets Stopping; does not cancel queued message.
+    h.feed(Input::Command(Command::Stop));
+    assert_eq!(h.status.run, RunState::Stopping);
+    let (it, _) =
+        h.take_call(|r| matches!(r, Request::Interrupt { session } if session == "ses_001")).expect("Interrupt");
+    assert!(
+        h.take_call(|r| matches!(r, Request::CancelInbox { .. })).is_none(),
+        "Stop must not cancel queued messages"
+    );
+    assert_eq!(h.status.outgoing.len(), 1);
+
+    // Even after HTTP 200 {interrupted: true}, stays Stopping until execution event arrives.
+    h.reply(it, Ok(json!({"interrupted": true})));
+    assert_eq!(h.status.run, RunState::Stopping);
+
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e2", "type": "session.execution.interrupted", "data": {"sessionID": "ses_001", "reason": "user"}}),
+    });
+    assert_eq!(h.status.run, RunState::Idle);
+    assert_eq!(h.status.outgoing.len(), 1, "queued message still intact after Stop");
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+}
+
+#[test]
+fn running_ignores_stale_time_busy_and_detects_broken_turn() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({
+                "data": {"id": "ses_001", "projectID": "hash_001", "time": {"created": 1000, "busy": 1500}}
+            })),
+            Request::Messages { .. } => Ok(json!({
+                "data": [
+                    {"id": "msg_2", "type": "assistant", "time": {"created": 1500}, "content": [{"type": "text", "text": ""}]},
+                    {"id": "msg_1", "type": "user", "time": {"created": 1400}, "text": "Hi"}
+                ]
+            })),
+            Request::Inbox { .. } => Ok(json!({"data": []})),
+            Request::Active => Ok(json!({"data": {}})),
+            Request::Permissions { .. }
+            | Request::Forms { .. }
+            | Request::Children { .. }
+            | Request::Agents { .. }
+            | Request::Models { .. } => Ok(json!({"data": []})),
+            _ => continue,
+        };
+        h.reply(ticket, res);
+    }
+    assert_eq!(h.status.run, RunState::Broken);
+    assert!(h.status.notice.as_deref().unwrap_or("").contains("Nothing goes on by itself"));
+    assert_eq!(h.prompt_count(), 0);
+}
+
+// ---- Asks rules: permissions, subagents, forms, catalogs, selections ---------------------------
+
+#[test]
+fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_and_never_repeated() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_001"}})),
+            Request::Messages { .. } => Ok(json!({"data": []})),
+            Request::Inbox { .. } => Ok(json!({"data": []})),
+            Request::Active => Ok(json!({"data": {}})),
+            Request::Permissions { .. } => Ok(json!({
+                "data": [{"id": "per_parent", "sessionID": "ses_001", "action": "shell", "resources": ["echo hi"], "save": ["echo *"]}]
+            })),
+            Request::Forms { .. } => Ok(json!({"data": []})),
+            Request::Children { .. } => Ok(json!({
+                "data": [{"id": "ses_child", "parentID": "ses_001", "agent": "general", "title": "Child Worker"}]
+            })),
+            Request::Agents { .. } | Request::Models { .. } => Ok(json!({"data": []})),
+            _ => continue,
+        };
+        h.reply(ticket, res);
+    }
+
+    // Machine asks child's permissions and forms.
+    let (cp, _) =
+        h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).expect("child perms");
+    let (cf, _) =
+        h.take_call(|r| matches!(r, Request::Forms { session } if session == "ses_child")).expect("child forms");
+    h.reply(
+        cp,
+        Ok(json!({"data": [{"id": "per_child", "sessionID": "ses_child", "action": "shell", "resources": ["printf child"], "save": []}]})),
+    );
+    h.reply(cf, Ok(json!({"data": []})));
+
+    // Oldest first: parent then child, child carries subagent label.
+    assert_eq!(h.status.asks.len(), 2);
+    assert_eq!(h.status.asks[0].id(), "per_parent");
+    assert_eq!(h.status.asks[1].id(), "per_child");
+    assert!(
+        matches!(&h.status.asks[1], Ask::Permission(p) if p.key.session == "ses_child" && p.subagent.as_deref() == Some("Child Worker"))
+    );
+
+    // Answering child permission routes to `ses_child`.
+    let child_key = h.ask_key("per_child");
+    h.feed(Input::Command(Command::Permission { key: child_key, decision: Decision::Once, message: None }));
+    let (rt, req) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).expect("child reply");
+    assert!(
+        matches!(req, Request::PermissionReply { session, id, decision: Decision::Once, message: None } if session == "ses_child" && id == "per_child")
+    );
+
+    // Lost reply MUST NOT automatically repeat the approval; refreshes permissions instead, and
+    // locks answering until the fresh list confirms `per_child` is still pending.
+    h.reply(rt, Err(RequestError::Lost));
+    assert!(h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_none(), "never auto-repeat approval");
+    let (refresh_t, _) = h
+        .take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child"))
+        .expect("refresh child perms");
+    h.reply(
+        refresh_t,
+        Ok(json!({"data": [{"id": "per_child", "sessionID": "ses_child", "action": "shell", "resources": ["printf child"], "save": []}]})),
+    );
+
+    // 409 on parent permission means settled elsewhere -> gone.
+    let parent_key = h.ask_key("per_parent");
+    h.feed(Input::Command(Command::Permission { key: parent_key, decision: Decision::Always, message: None }));
+    let (rt2, _) = h.take_call(|r| matches!(r, Request::PermissionReply { id, .. } if id == "per_parent")).unwrap();
+    h.reply(rt2, Err(RequestError::Refused { status: 409, tag: "AlreadySettled".into(), message: "settled".into() }));
+    assert!(!h.status.asks.iter().any(|a| a.id() == "per_parent"));
+
+    // 204 without event schedules a confirmation poll on Tick (using refreshed key!).
+    let child_key2 = h.ask_key("per_child");
+    h.feed(Input::Command(Command::Permission { key: child_key2, decision: Decision::Once, message: None }));
+    let (rt3, _) = h.take_call(|r| matches!(r, Request::PermissionReply { id, .. } if id == "per_child")).unwrap();
+    h.reply(rt3, Ok(Value::Null));
+    assert!(h.status.asks.iter().any(|a| a.id() == "per_child"), "waits for event or poll");
+    h.advance(Duration::from_secs(3));
+    h.feed(Input::Tick);
+    let (poll_t, _) =
+        h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).expect("confirm poll");
+    h.reply(poll_t, Ok(json!({"data": []})));
+    assert!(h.status.asks.is_empty());
+}
+
+#[test]
+fn a_changed_form_description_gets_a_new_revision() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    let mut revision = 0;
+    for (i, text) in ["Delete one file?", "Delete all files?"].into_iter().enumerate() {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("e_revision_{i}"),
+                "type": "form.created",
+                "data": {"form": {
+                    "id": "frm_changed",
+                    "sessionID": "ses_001",
+                    "title": "Confirm",
+                    "description": text,
+                    "fields": [{"key": "confirm", "type": "boolean"}]
+                }}
+            }),
+        });
+        let Ask::Form(form) = &h.status.asks[0] else { panic!("expected form") };
+        assert_eq!(form.description, text);
+        assert!(form.key.revision > revision);
+        revision = form.key.revision;
+    }
+}
+
+#[test]
+fn forms_supported_and_unsupported_shapes() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    // Supported 4-field form: One (custom: false), Many (custom: true), Text, YesNo.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "e_f1",
+            "type": "form.created",
+            "data": {"form": {
+                "id": "frm_ok",
+                "sessionID": "ses_001",
+                "title": "Typed",
+                "description": "Review these settings before answering.",
+                "fields": [
+                    {"key": "one", "title": "One", "type": "string", "required": true, "custom": false, "options": [{"value": "a", "label": "A"}]},
+                    {"key": "many", "title": "Many", "type": "multiselect", "custom": true, "options": [{"value": "x", "label": "X"}]},
+                    {"key": "free", "title": "Free", "type": "string"},
+                    {"key": "yn", "title": "YN", "type": "boolean"}
+                ]
+            }}
+        }),
+    });
+    match &h.status.asks[0] {
+        Ask::Form(f) => {
+            assert_eq!(f.description, "Review these settings before answering.");
+            let fields = f.fields.as_ref().expect("supported form");
+            assert_eq!(fields.len(), 4);
+            assert!(matches!(fields[0].kind, FieldKind::One { custom: false, .. }));
+            assert!(matches!(fields[1].kind, FieldKind::Many { custom: true, .. }));
+            assert_eq!(fields[2].kind, FieldKind::Text);
+            assert_eq!(fields[3].kind, FieldKind::YesNo);
+        }
+        _ => panic!("expected form"),
+    }
+
+    // Unsupported forms -> fields: None.
+    let bad_forms = [
+        (
+            "frm_num",
+            json!({"id": "frm_num", "sessionID": "ses_001", "title": "Num", "fields": [{"key": "n", "title": "N", "type": "number"}]}),
+        ),
+        (
+            "frm_when",
+            json!({"id": "frm_when", "sessionID": "ses_001", "title": "Cond", "fields": [{"key": "a", "title": "A", "type": "string", "when": {"field": "x", "eq": "1"}}]}),
+        ),
+        (
+            "frm_secret",
+            json!({"id": "frm_secret", "sessionID": "ses_001", "title": "Secret", "metadata": {"kind": "env-secret"}, "fields": [{"key": "k", "title": "K", "type": "string"}]}),
+        ),
+        (
+            "frm_signin",
+            json!({"id": "frm_signin", "sessionID": "ses_001", "title": "Auth", "metadata": {"kind": "oauth-signin"}, "fields": [{"key": "k", "title": "K", "type": "string"}]}),
+        ),
+        (
+            "frm_unk",
+            json!({"id": "frm_unk", "sessionID": "ses_001", "title": "Unk", "fields": [{"key": "u", "title": "U", "type": "color"}]}),
+        ),
+    ];
+    for (idx, (fid, form)) in bad_forms.into_iter().enumerate() {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({"id": format!("e_bad_{idx}"), "type": "form.created", "data": {"form": form}}),
+        });
+        let ask = h.status.asks.iter().find(|a| a.id() == fid).expect("unsupported form still listed");
+        assert!(matches!(ask, Ask::Form(f) if f.fields.is_none()), "{fid} must have fields: None");
+    }
+}
+
+#[test]
+fn empty_models_list_retries_a_few_times_after_cold_start() {
+    let mut h = Harness::new(attach_fresh());
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (at, _) = h.take_call(|r| matches!(r, Request::Agents { .. })).unwrap();
+    h.reply(at, Ok(json!({"data": [{"id": "build", "name": "Build", "mode": "primary", "hidden": false}]})));
+
+    // First two model polls return empty -> schedules retries.
+    for _ in 0..2 {
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Models { .. })).expect("model request");
+        h.reply(mt, Ok(json!({"data": []})));
+        assert!(h.status.models.is_empty());
+        h.advance(Duration::from_secs(2));
+        h.feed(Input::Tick);
+    }
+    // Third returns enabled + disabled models -> only enabled kept, stops retrying.
+    let (mt, _) = h.take_call(|r| matches!(r, Request::Models { .. })).expect("3rd model request");
+    h.reply(
+        mt,
+        Ok(json!({"data": [
+            {"id": "off", "providerID": "p", "name": "Off", "enabled": false, "variants": []},
+            {"id": "on", "providerID": "p", "name": "On", "enabled": true, "variants": ["low"]}
+        ]})),
+    );
+    assert_eq!(h.status.models.len(), 1);
+    assert_eq!(h.status.models[0].id, "on");
+    h.advance(Duration::from_secs(10));
+    h.feed(Input::Tick);
+    assert!(h.take_call(|r| matches!(r, Request::Models { .. })).is_none());
+}
+
+#[test]
+fn agent_and_model_changes_show_server_confirmed_values() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    let target = ModelRef { provider: "stub".into(), id: "stub-beta".into(), variant: None };
+    h.feed(Input::Command(Command::Model(target.clone())));
+    // Not optimistically changed before server confirms.
+    assert_eq!(h.status.model, None);
+    let (mt, _) = h.take_call(|r| matches!(r, Request::SetModel { .. })).expect("SetModel");
+    h.reply(mt, Ok(Value::Null));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_m", "type": "session.model.selected", "data": {"sessionID": "ses_001", "model": {"providerID": "stub", "id": "stub-beta"}}}),
+    });
+    assert_eq!(h.status.model, Some(target));
+
+    h.feed(Input::Command(Command::Agent("plan".into())));
+    assert_eq!(h.status.agent, None);
+    let (at, _) = h.take_call(|r| matches!(r, Request::SetAgent { .. })).expect("SetAgent");
+    h.reply(at, Ok(Value::Null));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_a", "type": "session.agent.selected", "data": {"sessionID": "ses_001", "agent": "plan"}}),
+    });
+    assert_eq!(h.status.agent.as_deref(), Some("plan"));
+}
+
+// ---- Tools, Code Mode compaction, pagination, bounds, untrusted JSON ---------------------------
+
+#[test]
+fn codemode_progress_without_toolcalls_preserves_existing_and_compacts_above_ten() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    h.feed(Input::Event { generation: 1, event: json!({"id": "e1", "type": "session.step.started", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_1"}}) });
+    h.feed(Input::Event { generation: 1, event: json!({"id": "e2", "type": "session.tool.input.started", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "name": "execute"}}) });
+    h.feed(Input::Event { generation: 1, event: json!({"id": "e3", "type": "session.tool.called", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "input": {"code": "await tools.read()"}}}) });
+
+    // Build 14 inner calls: 12 reads (6 identical + 6 distinct), 1 failed shell, 1 running grep.
+    let mut calls = Vec::new();
+    for _ in 0..6 {
+        calls.push(json!({"tool": "read", "status": "completed", "input": {"path": "same.rs"}}));
+    }
+    for i in 0..6 {
+        calls.push(json!({"tool": "read", "status": "completed", "input": {"path": format!("file_{i}.rs")}}));
+    }
+    calls.push(json!({"tool": "shell", "status": "error", "input": {"command": "cargo test"}}));
+    calls.push(json!({"tool": "grep", "status": "running", "input": {"pattern": "TODO"}}));
+
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e4", "type": "session.tool.progress", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "metadata": {"toolCalls": calls, "background": true}}}),
+    });
+
+    let count_before = h.items.len();
+    assert!(count_before <= 11, "compacted Script + <=10 inner rows, got {count_before}");
+    // Equal calls counted, failed and running always visible!
+    assert!(
+        h.items.values().any(
+            |i| matches!(&i.kind, ItemKind::Tool { name, summary, .. } if name == "Read" && summary.contains("×6"))
+        )
+    );
+    assert!(
+        h.items
+            .values()
+            .any(|i| matches!(&i.kind, ItemKind::Tool { name, state: ToolState::Failed, .. } if name == "Bash"))
+    );
+    assert!(
+        h.items
+            .values()
+            .any(|i| matches!(&i.kind, ItemKind::Tool { name, state: ToolState::Running, .. } if name == "Grep"))
+    );
+
+    // A progress frame WITHOUT `toolCalls` must NOT clear what is there!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e5", "type": "session.tool.progress", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "metadata": {"background": true}}}),
+    });
+    assert_eq!(h.items.len(), count_before, "progress without toolCalls must not clear inner calls");
+
+    // Tool reports success with inner error -> outer Script must be Failed!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e6", "type": "session.tool.success", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_1", "id": "call_1", "content": [{"type": "text", "text": "done"}], "metadata": {"background": true}}}),
+    });
+    let script = h.items.values().next().unwrap();
+    assert!(matches!(&script.kind, ItemKind::Tool { name, state: ToolState::Failed, .. } if name == "Script"));
+}
+
+#[test]
+fn tool_output_truncated_visibly_at_256_kib() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    let huge = "x".repeat(300 * 1024);
+    h.feed(Input::Event { generation: 1, event: json!({"id": "e1", "type": "session.tool.input.started", "data": {"sessionID": "ses_001", "assistantMessageID": "m1", "id": "c1", "name": "shell"}}) });
+    h.feed(Input::Event { generation: 1, event: json!({"id": "e2", "type": "session.tool.called", "data": {"sessionID": "ses_001", "assistantMessageID": "m1", "id": "c1", "input": {"command": "cat big"}}}) });
+    h.feed(Input::Event { generation: 1, event: json!({"id": "e3", "type": "session.tool.success", "data": {"sessionID": "ses_001", "assistantMessageID": "m1", "id": "c1", "content": [{"type": "text", "text": huge}]}}) });
+
+    let item = h.items.values().next().expect("shell item");
+    match &item.kind {
+        ItemKind::Tool { card: Some(ToolCard::Shell { result, .. }), .. } => {
+            let joined = result.join("\n");
+            assert!(joined.len() <= 256 * 1024 + 64);
+            assert!(joined.contains("truncated at 256 KiB"), "truncation must be visible");
+        }
+        other => panic!("expected Shell card, got {other:?}"),
+    }
+}
+
+#[test]
+fn earlier_pagination_prepends_with_stable_item_ids_and_no_reset() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Messages { .. } => Ok(json!({
+                "data": [{"id": "m2", "type": "user", "text": "Second", "time": {"created": 2000}}],
+                "cursor": {"next": "cur_page_2"}
+            })),
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_001"}})),
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+    assert!(h.status.has_earlier);
+    let m2_id_before = *h.items.keys().next().unwrap();
+
+    h.feed(Input::Command(Command::Earlier));
+    let (et, req) = h.take_call(|r| matches!(r, Request::Messages { cursor: Some(_), .. })).expect("earlier call");
+    assert!(matches!(req, Request::Messages { cursor: Some(c), .. } if c == "cur_page_2"));
+    h.reply(
+        et,
+        Ok(json!({
+            "data": [{"id": "m1", "type": "user", "text": "First", "time": {"created": 1000}}],
+            "cursor": {}
+        })),
+    );
+    assert!(!h.status.has_earlier);
+    assert_eq!(h.resets, 0, "Earlier must not trigger reset");
+    let keys: Vec<ItemId> = h.items.keys().copied().collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0] < m2_id_before && keys[1] == m2_id_before, "m1 prepended before stable m2 ItemId");
+}
+
+#[test]
+fn gapped_part_polls_message_on_tick_and_recovers_on_reply() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e0", "type": "session.execution.started", "data": {"sessionID": "ses_001"}}),
+    });
+
+    // Delta without prior `.started` in this generation -> marked gapped, delta NOT appended.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e1", "type": "session.text.delta", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_gap", "ordinal": 0, "delta": "orphan"}}),
+    });
+    assert!(h.items.is_empty(), "orphan delta must not be appended");
+
+    // Advance clock & tick -> polls Request::Message for `msg_gap`.
+    h.advance(Duration::from_secs(2));
+    h.feed(Input::Tick);
+    let (mt, _) =
+        h.take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_gap")).expect("poll gapped message");
+    h.reply(
+        mt,
+        Ok(json!({"data": {"id": "msg_gap", "type": "assistant", "content": [{"type": "text", "text": "full partial text"}]}})),
+    );
+    assert_eq!(h.items.len(), 1);
+    assert!(
+        matches!(&h.items.values().next().unwrap().kind, ItemKind::Assistant { markdown, .. } if markdown == "full partial text")
+    );
+}
+
+#[test]
+fn memory_budget_evicts_oldest_messages_without_panicking() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    // Push 25 messages of ~1.5 MiB each (> 32 MiB total).
+    let chunk = "a".repeat(1_500_000);
+    for i in 0..25 {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("e_enq_{i}"),
+                "type": "session.inbox.enqueued",
+                "data": {"sessionID": "ses_001", "inboxID": format!("m_{i}"), "item": {"type": "user", "payload": {"text": chunk}}}
+            }),
+        });
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("e_del_{i}"),
+                "type": "session.inbox.delivered",
+                "data": {"sessionID": "ses_001", "inboxID": format!("m_{i}")}
+            }),
+        });
+    }
+    assert!(h.items.len() < 25, "oldest messages evicted to respect 32 MiB budget");
+    assert!(!h.items.is_empty());
+}
+
+#[test]
+fn untrusted_and_unknown_json_shapes_never_panic() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "9.9.9".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, _) in pending {
+        h.reply(ticket, Ok(json!({"weird": [1, null, true, {"nested": "x"}]})));
+    }
+    for garbage in [
+        Value::Null,
+        json!(42),
+        json!("string"),
+        json!({"type": "brand.new.event", "data": 123}),
+        json!({"id": "", "type": "session.text.delta", "data": {"sessionID": "ses_001", "assistantMessageID": null, "ordinal": -5, "delta": 99}}),
+        json!({"id": "g1", "type": "permission.asked", "data": {"id": 1, "sessionID": "ses_001", "resources": "not-array"}}),
+        json!({"id": "g2", "type": "form.created", "data": {"form": "not-object"}}),
+        json!({"id": "g3", "type": "session.tool.success", "data": {"sessionID": "ses_001", "assistantMessageID": "m1", "id": "c1", "metadata": {"toolCalls": "bad", "files": [{"patch": "@@ -9999999999999999999999999 +1 @@\n-a"}]}}}),
+    ] {
+        h.feed(Input::Event { generation: 1, event: garbage });
+    }
+    // Still responsive after garbage.
+    h.feed(Input::Command(Command::StartServer));
+    assert_eq!(h.start_servers, 1);
+}
+
+#[test]
+fn all_tool_types_map_names_and_multi_hunk_diff_and_only_changed_items_emitted() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    // Verify server order (NOT id or timestamp order) is preserved.
+    let snap = json!({
+        "data": [
+            {
+                "id": "msg_a",
+                "type": "assistant",
+                "time": {"created": 1000, "completed": 1500},
+                "finish": "tool-calls",
+                "content": [
+                    {"type": "tool", "id": "t1", "name": "shell", "state": {"status": "completed", "input": {"command": "ls"}, "content": [{"type": "text", "text": "a.rs"}]}},
+                    {"type": "tool", "id": "t2", "name": "read", "state": {"status": "completed", "input": {"path": "a.rs"}, "content": [{"type": "text", "text": "fn main() {}"}]}},
+                    {"type": "tool", "id": "t3", "name": "edit", "state": {"status": "completed", "input": {"path": "a.rs", "oldString": "old", "newString": "new"}, "metadata": {"files": [{"file": "a.rs", "additions": 2, "deletions": 1, "patch": "--- a.rs\n+++ a.rs\n@@ -1,2 +1,2 @@\n-old\r\n+new\r\n keep\r\n@@ -10,1 +10,2 @@\n tail\r\n+extra\r\n"}]}}},
+                    {"type": "tool", "id": "t4", "name": "write", "state": {"status": "completed", "input": {"path": "b.rs", "content": "pub fn x() {}"}}},
+                    {"type": "tool", "id": "t5", "name": "grep", "state": {"status": "completed", "input": {"pattern": "TODO", "path": "src"}}},
+                    {"type": "tool", "id": "t6", "name": "glob", "state": {"status": "completed", "input": {"pattern": "**/*.rs"}}},
+                    {"type": "tool", "id": "t7", "name": "webfetch", "state": {"status": "completed", "input": {"url": "https://example.com"}}},
+                    {"type": "tool", "id": "t8", "name": "todowrite", "state": {"status": "completed", "input": {"todos": [{"content": "a"}]}}},
+                    {"type": "tool", "id": "t9", "name": "subagent", "state": {"status": "completed", "input": {"agent": "explore", "description": "Find files"}}},
+                    {"type": "tool", "id": "t10", "name": "Bun", "state": {"status": "completed", "input": {"method": "fetch", "url": "https://bun.sh"}}}
+                ]
+            },
+            {"id": "msg_z", "type": "user", "time": {"created": 9999}, "text": "Older despite higher id and timestamp"}
+        ]
+    });
+    h.feed(Input::Link(LinkState::Lost));
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Messages { .. } => Ok(snap.clone()),
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_001"}})),
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+
+    let values = h.item_values();
+    // Server order (reversed from desc): msg_z (Prompt) FIRST, then msg_a's 10 tools.
+    assert!(matches!(&values[0].kind, ItemKind::Prompt { text, .. } if text.starts_with("Older")));
+    let names: Vec<&str> = values[1..]
+        .iter()
+        .map(|i| match &i.kind {
+            ItemKind::Tool { name, .. } => name.as_str(),
+            other => panic!("expected tool, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "TodoWrite", "Agent", "WebFetch"]
+    );
+
+    // Verify multi-hunk Edit patch parsed cleanly with \r stripped.
+    match &values[3].kind {
+        ItemKind::Tool { card: Some(ToolCard::Edit { added, removed, patch: Some(patch), .. }), .. } => {
+            assert_eq!((*added, *removed), (2, 1));
+            assert_eq!(patch.hunks.len(), 2);
+            assert_eq!(patch.hunks[0].old_start, 1);
+            assert_eq!(patch.hunks[0].lines, vec!["-old", "+new", " keep"]);
+            assert_eq!(patch.hunks[1].old_start, 10);
+            assert_eq!(patch.hunks[1].lines, vec![" tail", "+extra"]);
+        }
+        other => panic!("expected Edit card with 2 hunks, got {other:?}"),
+    }
+
+    // Streaming a new text delta emits ONLY the 1 changed item, not the 11 unchanged ones.
+    h.feed(Input::Event { generation: 2, event: json!({"id": "s1", "type": "session.step.started", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live"}}) });
+    h.feed(Input::Event { generation: 2, event: json!({"id": "s2", "type": "session.text.started", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live", "ordinal": 0}}) });
+    let effects = h.feed(Input::Event { generation: 2, event: json!({"id": "s3", "type": "session.text.delta", "data": {"sessionID": "ses_001", "assistantMessageID": "msg_live", "ordinal": 0, "delta": "hi"}}) });
+    let items_update = effects.iter().find_map(|e| match e {
+        Effect::Update(Update::Items { reset, upsert, remove }) => Some((*reset, upsert.len(), remove.len())),
+        _ => None,
+    });
+    assert_eq!(items_update, Some((false, 1, 0)), "only the single changed item should be emitted");
+}
+
+#[test]
+fn foreign_session_events_and_asks_are_ignored() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "f1", "type": "permission.asked", "data": {"id": "per_other", "sessionID": "ses_other", "action": "shell", "resources": ["rm -rf"]}}),
+    });
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "f2", "type": "form.created", "data": {"form": {"id": "frm_other", "sessionID": "ses_other", "title": "Other", "fields": [{"key": "a", "title": "A", "type": "boolean"}]}}}),
+    });
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "f3", "type": "session.execution.started", "data": {"sessionID": "ses_other"}}),
+    });
+    assert!(h.status.asks.is_empty());
+    assert_eq!(h.status.run, RunState::Idle);
+    assert!(h.items.is_empty());
+}
+
+#[test]
+fn take_back_during_inflight_and_confirmed_uncertain() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    // TakeBack while Prompt is still InFlight -> waits for reply, then cancels on 200.
+    h.feed(Input::Command(send_cmd("In flight")));
+    let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    let id = match req {
+        Request::Prompt { id, .. } => id,
+        _ => unreachable!(),
+    };
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
+    assert!(h.put_backs.is_empty(), "must wait for Prompt reply before PutBack");
+    h.reply(pt, Ok(json!({"data": {"id": id}})));
+    let (ct, _) = h
+        .take_call(|r| matches!(r, Request::CancelInbox { id: cid, .. } if cid == &id))
+        .expect("CancelInbox after 200");
+    assert!(h.put_backs.is_empty(), "must wait for CancelInbox reply");
+    h.reply(ct, Ok(Value::Null));
+    assert_eq!(h.put_backs, vec!["In flight"]);
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.prompt_count(), 1);
+}
+
+#[test]
+fn repeated_not_sent_while_connected_ends_in_failed_after_limit() {
+    let mut h = Harness::new(attach_session("ses_001"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_001");
+
+    h.feed(Input::Command(send_cmd("Flaky local")));
+    // Initial attempt + MAX_CONNECTED_RETRIES (3) connected retries = 4 total Prompt calls.
+    for attempt in 1..=4 {
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("prompt attempt");
+        assert_eq!(h.prompt_count(), attempt);
+        h.reply(ticket, Err(RequestError::NotSent));
+        if attempt < 4 {
+            assert_eq!(h.status.outgoing[0].state, SendState::Sending, "attempt {attempt} still Sending");
+            h.advance(Duration::from_secs(2));
+            h.feed(Input::Tick);
+        }
+    }
+    assert!(
+        matches!(&h.status.outgoing[0].state, SendState::Failed(msg) if !msg.is_empty()),
+        "must end in Failed after MAX_CONNECTED_RETRIES, got {:?}",
+        h.status.outgoing[0].state
+    );
+    // Further ticks must not retry forever.
+    for _ in 0..5 {
+        h.advance(Duration::from_secs(5));
+        h.feed(Input::Tick);
+    }
+    assert_eq!(h.prompt_count(), 4);
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+
+    // A new connection resets the connected-retry counter for a message still waiting to send.
+    let mut h2 = Harness::new(attach_session("ses_001"));
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_001");
+    h2.feed(Input::Command(send_cmd("Reset on reconnect")));
+    for _ in 0..3 {
+        let (t, _) = h2.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        h2.reply(t, Err(RequestError::NotSent));
+        h2.advance(Duration::from_secs(2));
+        h2.feed(Input::Tick);
+    }
+    // 3 retries used on gen 1; now disconnect + reconnect resets counter back to 0.
+    let (t4, _) = h2.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h2.feed(Input::Link(LinkState::Lost));
+    h2.reply(t4, Err(RequestError::NotSent));
+    h2.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_001");
+    let (t5, _) = h2.take_call(|r| matches!(r, Request::Prompt { .. })).expect("fresh attempt on gen 2");
+    h2.reply(t5, Err(RequestError::NotSent));
+    assert_eq!(h2.status.outgoing[0].state, SendState::Sending, "fresh retry budget on new connection");
+}
+
+#[test]
+fn create_session_repeated_not_sent_ends_in_failed_and_can_be_resent() {
+    let mut h = Harness::new(attach_fresh());
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("");
+
+    h.feed(Input::Command(send_cmd("Needs session")));
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+    let msg_id = h.status.outgoing[0].id.clone();
+
+    let create_count = |h: &Harness| h.all_calls.iter().filter(|r| matches!(r, Request::CreateSession { .. })).count();
+    let mut first_ses_id = None;
+    for attempt in 1..=4 {
+        let (ticket, req) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("CreateSession attempt");
+        if let Request::CreateSession { id, .. } = req {
+            if let Some(prev) = &first_ses_id {
+                assert_eq!(prev, &id, "same session ID reused across retries");
+            } else {
+                first_ses_id = Some(id);
+            }
+        }
+        assert_eq!(create_count(&h), attempt);
+        h.reply(ticket, Err(RequestError::NotSent));
+        if attempt < 4 {
+            assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+            h.advance(Duration::from_secs(2));
+            h.feed(Input::Tick);
+        }
+    }
+    assert!(
+        matches!(&h.status.outgoing[0].state, SendState::Failed(msg) if !msg.is_empty()),
+        "waiting message must become Failed after CreateSession exhausts retries"
+    );
+    assert_eq!(h.prompt_count(), 0);
+
+    // Further ticks do not loop forever.
+    for _ in 0..5 {
+        h.advance(Duration::from_secs(5));
+        h.feed(Input::Tick);
+    }
+    assert_eq!(create_count(&h), 4);
+    assert_eq!(h.prompt_count(), 0);
+
+    // User can Resend the failed message, which reuses the SAME session ID and then sends Prompt.
+    h.feed(Input::Command(Command::Resend(msg_id.clone())));
+    assert_eq!(h.status.outgoing[0].state, SendState::Sending);
+    let (ct, creq) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("fresh CreateSession");
+    let ses_id = match creq {
+        Request::CreateSession { id, .. } => id,
+        _ => unreachable!(),
+    };
+    assert_eq!(Some(&ses_id), first_ses_id.as_ref(), "no second session ID made for the same message");
+    h.reply(ct, Ok(json!({"data": {"id": ses_id, "projectID": "proj_1"}})));
+    let (pt, preq) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("Prompt after CreateSession");
+    assert!(matches!(preq, Request::Prompt { id, .. } if id == msg_id));
+    h.reply(pt, Ok(json!({"data": {"id": msg_id}})));
+    assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    assert_eq!(h.prompt_count(), 1);
+}
+
+#[test]
+fn resend_during_lost_check_waits_for_result_for_delivered_queued_and_absent() {
+    let setup_lost = || {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(send_cmd("Check me")));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        assert_eq!(h.prompt_count(), 1);
+        // Phase 1: only Inbox is requested before Message!
+        assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+        let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        // Click Resend BEFORE check answers: must NOT send a Prompt yet, nor duplicate check calls!
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        assert_eq!(h.prompt_count(), 1, "Resend during LostNeedCheck must wait for check");
+        assert!(h.take_call(|r| matches!(r, Request::Message { .. } | Request::Inbox { .. })).is_none());
+        (h, id, it)
+    };
+
+    // Case 1: absent from inbox, then found delivered -> wish dropped, 0 further Prompts.
+    {
+        let (mut h, id, it) = setup_lost();
+        h.reply(it, Ok(json!({"data": []})));
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id)).unwrap();
+        h.reply(mt, Ok(json!({"data": {"id": id, "type": "user", "text": "Check me", "time": {"created": 1000}}})));
+        assert_eq!(h.prompt_count(), 1, "0 further Prompts when found delivered");
+        assert!(h.status.outgoing.is_empty());
+        assert_eq!(h.items.len(), 1);
+    }
+
+    // Case 2: found in inbox -> wish dropped, shown as Queued, 0 further Prompts (and no Message check needed).
+    {
+        let (mut h, id, it) = setup_lost();
+        h.reply(
+            it,
+            Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "Check me"}, "delivery": "steer"}]})),
+        );
+        assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+        assert_eq!(h.prompt_count(), 1, "0 further Prompts when found in inbox");
+        assert_eq!(h.status.outgoing.len(), 1);
+        assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    }
+
+    // Case 3: absent from both -> carries out remembered Resend (exactly 1 further Prompt with same id).
+    {
+        let (mut h, id, it) = setup_lost();
+        h.reply(it, Ok(json!({"data": []})));
+        assert_eq!(h.prompt_count(), 1, "still waiting for Message check after Inbox absent");
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id)).unwrap();
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 2, "exactly 1 further Prompt once absent from both");
+        let (pt2, req2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("resent prompt");
+        assert!(matches!(req2, Request::Prompt { id: rid, text, .. } if rid == id && text == "Check me"));
+        h.reply(pt2, Ok(json!({"data": {"id": id}})));
+        assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    }
+}
+
+#[test]
+fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
+    let start_check = || {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(send_cmd("Flip flop")));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        (h, id, it)
+    };
+
+    // Way 1: Resend then TakeBack -> TakeBack wins (absent -> PutBack, 0 further Prompts).
+    {
+        let (mut h, id, it) = start_check();
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
+        h.reply(it, Ok(json!({"data": []})));
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 1, "TakeBack overwrote Resend: 0 further Prompts");
+        assert!(h.status.outgoing.is_empty());
+        assert_eq!(h.put_backs, vec!["Flip flop"]);
+    }
+
+    // Way 2: TakeBack then Resend -> Resend wins (absent -> 1 further Prompt, no PutBack).
+    {
+        let (mut h, id, it) = start_check();
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.reply(it, Ok(json!({"data": []})));
+        let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+        h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 2, "Resend overwrote TakeBack: 1 further Prompt");
+        assert!(h.put_backs.is_empty());
+        assert!(h.take_call(|r| matches!(r, Request::Prompt { id: rid, .. } if rid == &id)).is_some());
+    }
+
+    // Way 2b: TakeBack then Resend when found in inbox -> Resend wins (shows Queued, no CancelInbox).
+    {
+        let (mut h, id, it) = start_check();
+        h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.reply(
+            it,
+            Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "Flip flop"}, "delivery": "steer"}]})),
+        );
+        assert_eq!(h.prompt_count(), 1);
+        assert_eq!(h.cancel_count(), 0, "Resend overwrote TakeBack");
+        assert_eq!(h.status.outgoing[0].state, SendState::Queued);
+    }
+}
+
+#[test]
+fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
+    // Subcase A: Inbox answers empty, then Message check fails with Lost BEFORE user clicks Resend.
+    {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(send_cmd("Check lost")));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        let (it1, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        h.reply(it1, Ok(json!({"data": []})));
+        let (mt1, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+        h.reply(mt1, Err(RequestError::Lost));
+        assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+        assert_eq!(h.prompt_count(), 1);
+
+        // User clicks Resend: must ask for the missing Message check (not hang and not send yet!).
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        assert_eq!(h.prompt_count(), 1);
+        let (mt2, _) = h
+            .take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id))
+            .expect("re-asks Message check");
+        assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_none(), "Inbox already confirmed absent");
+        h.reply(mt2, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 2, "sends once Message check confirms 404");
+        assert!(h.take_call(|r| matches!(r, Request::Prompt { id: rid, .. } if rid == &id)).is_some());
+    }
+
+    // Subcase B: User clicks Resend WHILE Inbox check is in flight, then Inbox check is Lost.
+    {
+        let mut h = Harness::new(attach_session("ses_001"));
+        h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+        h.reply_all_sync_empty("ses_001");
+        h.feed(Input::Command(send_cmd("Inbox check lost")));
+        let (pt, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+        let id = match req {
+            Request::Prompt { id, .. } => id,
+            _ => unreachable!(),
+        };
+        h.reply(pt, Err(RequestError::Lost));
+        let (it1, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+        h.feed(Input::Command(Command::Resend(id.clone())));
+
+        h.reply(it1, Err(RequestError::Lost));
+        assert_eq!(h.prompt_count(), 1, "lost check must never trigger Prompt");
+        assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
+        assert!(h.status.notice.as_deref().unwrap_or("").contains("Could not check"));
+
+        // Clicking Resend again re-issues Inbox first, then Message, then sends!
+        h.feed(Input::Command(Command::Resend(id.clone())));
+        let (it2, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("fresh Inbox check");
+        assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+        h.reply(it2, Ok(json!({"data": []})));
+        let (mt2, _) =
+            h.take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id)).expect("fresh Message check");
+        h.reply(mt2, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+        assert_eq!(h.prompt_count(), 2);
+    }
+}
+
+// ---- Review finding regression tests -----------------------------------------------------------
+
+#[test]
+fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creating() {
+    // 1. Duplicate Send with an ID already in outbox or already delivered does nothing.
+    let mut h = Harness::new(attach_session("ses_dup"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_dup");
+
+    let msg_id = "msg_fixed_001".to_owned();
+    h.feed(Input::Command(Command::Send { operation: 1, id: msg_id.clone(), text: "Hello".into() }));
+    assert_eq!(h.prompt_count(), 1);
+    h.feed(Input::Command(Command::Send { operation: 1, id: msg_id.clone(), text: "Hello".into() }));
+    assert_eq!(h.prompt_count(), 1, "duplicate Send while in outbox must do nothing");
+    assert_eq!(h.status.outgoing.len(), 1);
+
+    let (pt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(pt, Ok(json!({"data": {"id": msg_id}})));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "ev_d", "type": "session.inbox.delivered", "data": {"sessionID": "ses_dup", "inboxID": msg_id}}),
+    });
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.items.len(), 1);
+
+    h.feed(Input::Command(Command::Send { operation: 1, id: msg_id, text: "Hello".into() }));
+    assert_eq!(h.prompt_count(), 1, "duplicate Send for already-delivered ID must do nothing");
+    assert!(h.status.outgoing.is_empty());
+
+    // 2. Restart with ONLY planned_session + unsent: session already exists (200) -> attaches &
+    //    reconciles without creating a second session or auto-sending.
+    let planned = "ses_planned_exists".to_owned();
+    let mut h2 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: None,
+        planned_session: Some(planned.clone()),
+        project: None,
+        unsent: vec![Unsent::new("msg_first", "First prompt")],
+    });
+    // Clicking Resend before probe answers must NOT create a session or send!
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.feed(Input::Command(Command::Resend("msg_first".into())));
+    assert!(h2.take_call(|r| matches!(r, Request::CreateSession { .. })).is_none(), "must probe before CreateSession");
+    assert_eq!(h2.prompt_count(), 0);
+    let (probe_t, _) = h2
+        .take_call(|r| matches!(r, Request::Session { session } if session == &planned))
+        .expect("probes planned_session");
+    h2.reply(probe_t, Ok(json!({"data": {"id": planned, "projectID": "proj_1"}})));
+    assert_eq!(h2.status.session.as_deref(), Some(planned.as_str()));
+
+    // Sync finds `msg_first` already delivered -> wish dropped, 0 Prompts, 0 CreateSessions!
+    let pending = std::mem::take(&mut h2.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Messages { .. } => {
+                Ok(json!({"data": [{"id": "msg_first", "type": "user", "text": "First prompt"}]}))
+            }
+            Request::Inbox { .. }
+            | Request::Permissions { .. }
+            | Request::Forms { .. }
+            | Request::Children { .. }
+            | Request::Agents { .. }
+            | Request::Models { .. } => Ok(json!({"data": []})),
+            Request::Active => Ok(json!({"data": {}})),
+            _ => continue,
+        };
+        h2.reply(ticket, res);
+    }
+    assert_eq!(h2.prompt_count(), 0, "already-delivered prompt must not be sent again");
+    assert!(h2.all_calls.iter().all(|r| !matches!(r, Request::CreateSession { .. })));
+    assert!(h2.status.outgoing.is_empty());
+    assert_eq!(h2.items.len(), 1);
+
+    // 3. Restart with ONLY planned_session + unsent: server returns 404 -> becomes Uncertain,
+    //    and Resend creates THAT exact planned_session (never a second ID).
+    let planned2 = "ses_planned_404".to_owned();
+    let mut h3 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: None,
+        planned_session: Some(planned2.clone()),
+        project: None,
+        unsent: vec![Unsent::new("msg_retry", "Did not make it")],
+    });
+    h3.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let (probe_t, _) =
+        h3.take_call(|r| matches!(r, Request::Session { session } if session == &planned2)).expect("probe 404");
+    h3.reply(probe_t, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert_eq!(h3.status.session, None);
+    assert_eq!(h3.status.outgoing[0].state, SendState::Uncertain);
+    assert_eq!(h3.prompt_count(), 0);
+
+    h3.feed(Input::Command(Command::Resend("msg_retry".into())));
+    let (ct, creq) = h3.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("creates planned_session");
+    assert!(matches!(creq, Request::CreateSession { id, .. } if id == planned2));
+    h3.reply(ct, Ok(json!({"data": {"id": planned2}})));
+    let (_, preq) = h3.take_call(|r| matches!(r, Request::Prompt { .. })).expect("sends prompt with saved id");
+    assert!(matches!(preq, Request::Prompt { id, .. } if id == "msg_retry"));
+    assert_eq!(h3.prompt_count(), 1);
+}
+
+#[test]
+fn finding_3_adopt_reconciles_under_saved_ids_without_autosend_or_duplicates() {
+    let mut h = Harness::new(attach_session("ses_adopt"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_adopt"}})),
+            Request::Messages { .. } => {
+                Ok(json!({"data": [{"id": "msg_already_in_conv", "type": "user", "text": "old"}]}))
+            }
+            Request::Inbox { .. } => {
+                Ok(json!({"data": [{"id": "msg_already_queued", "type": "user", "payload": {"text": "queued"}}]}))
+            }
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+    assert_eq!(h.items.len(), 1);
+    assert_eq!(h.status.outgoing.len(), 1);
+
+    // Adopt 4 entries: one in conversation, one already in outbox, one on server inbox, one absent.
+    h.feed(Input::Command(Command::Adopt {
+        operation: 19,
+        unsent: vec![
+            Unsent::new("msg_already_in_conv", "old"),
+            Unsent::new("msg_already_queued", "queued"),
+            Unsent::new("msg_in_server_inbox", "server queued"),
+            Unsent::new("msg_truly_missing", "missing"),
+        ],
+    }));
+    assert_eq!(h.prompt_count(), 0, "Adopt must NEVER send by itself");
+    // Only the 2 new ones enter outbox (plus existing `msg_already_queued` = 3 total, no duplicate!).
+    assert_eq!(h.status.outgoing.len(), 3);
+    assert!(!h.status.outgoing.iter().any(|o| o.id == "msg_already_in_conv"));
+
+    // Inbox check runs FIRST.
+    let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("Adopt triggers Inbox check");
+    assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+    h.reply(
+        it,
+        Ok(json!({"data": [
+            {"id": "msg_already_queued", "type": "user", "payload": {"text": "queued"}},
+            {"id": "msg_in_server_inbox", "type": "user", "payload": {"text": "server queued"}}
+        ]})),
+    );
+    // `msg_in_server_inbox` becomes Queued; `msg_truly_missing` proceeds to Message check.
+    assert_eq!(h.status.outgoing.iter().find(|o| o.id == "msg_in_server_inbox").unwrap().state, SendState::Queued);
+    let (mt, _) = h
+        .take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_truly_missing"))
+        .expect("Message check for absent adopted ID");
+    h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert_eq!(h.status.outgoing.iter().find(|o| o.id == "msg_truly_missing").unwrap().state, SendState::Uncertain);
+    assert_eq!(h.prompt_count(), 0, "Adopt must still never have sent any Prompt");
+}
+
+#[test]
+fn finding_4_delayed_history_refresh_never_erases_live_delivered_prompt() {
+    let mut h = Harness::new(attach_session("ses_hist"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_hist"}})),
+            Request::Messages { .. } => Ok(json!({"data": [{"id": "m1", "type": "user", "text": "first"}]})),
+            Request::Inbox { .. } => Ok(json!({"data": [{"id": "m2", "type": "user", "payload": {"text": "second"}}]})),
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+    assert_eq!(h.items.len(), 1);
+    assert_eq!(h.status.outgoing.len(), 1);
+
+    // Execution finishes while `m2` is queued -> triggers `RefreshMessages` (and `RefreshInbox`).
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_done", "type": "session.execution.succeeded", "data": {"sessionID": "ses_hist"}}),
+    });
+    let (refresh_msgs_t, _) = h.take_call(|r| matches!(r, Request::Messages { .. })).expect("RefreshMessages");
+    let (refresh_inbox_t, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("RefreshInbox");
+
+    // WHILE `RefreshMessages` is still in flight, `m2` is delivered over SSE!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_del_m2", "type": "session.inbox.delivered", "data": {"sessionID": "ses_hist", "inboxID": "m2"}}),
+    });
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.items.len(), 2);
+    let m2_item_id = *h
+        .items
+        .iter()
+        .find(|(_, it)| matches!(&it.kind, ItemKind::Prompt { text, .. } if text == "second"))
+        .unwrap()
+        .0;
+
+    // Now the DELAYED `RefreshMessages` arrives containing ONLY `[m1]`!
+    h.reply(refresh_inbox_t, Ok(json!({"data": []})));
+    h.reply(refresh_msgs_t, Ok(json!({"data": [{"id": "m1", "type": "user", "text": "first"}]})));
+
+    // `m2` MUST still be present in the conversation with the exact same ItemId!
+    assert_eq!(h.items.len(), 2, "delayed page must not erase newer live prompt");
+    assert!(
+        matches!(h.items.get(&m2_item_id).map(|i| &i.kind), Some(ItemKind::Prompt { text, .. }) if text == "second")
+    );
+}
+
+#[test]
+fn finding_5_take_back_issues_single_cancel_and_keeps_cancelling_text_on_lost_reply() {
+    let mut h = Harness::new(attach_session("ses_tb"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_tb");
+
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_tb".into(), text: "Keep my text safe".into() }));
+    let (pt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+
+    // User clicks Take Back while Prompt POST is in flight.
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: "msg_tb".into() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
+    assert_eq!(h.status.outgoing[0].text, "Keep my text safe");
+
+    // SSE `session.inbox.enqueued` arrives first -> sends CancelInbox #1.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "e_enq",
+            "type": "session.inbox.enqueued",
+            "data": {"sessionID": "ses_tb", "inboxID": "msg_tb", "item": {"type": "user", "payload": {"text": "Keep my text safe"}}}
+        }),
+    });
+    assert_eq!(h.cancel_count(), 1);
+    let (ct1, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).expect("CancelInbox #1");
+
+    // Late Prompt HTTP 200 arrives -> MUST NOT issue a second CancelInbox!
+    h.reply(pt, Ok(json!({"data": {"id": "msg_tb"}})));
+    assert_eq!(h.cancel_count(), 1, "late Prompt 200 must never issue a second CancelInbox");
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
+
+    // CancelInbox #1 reply is Lost (server may have committed cancellation!).
+    h.reply(ct1, Err(RequestError::Lost));
+    assert!(h.put_backs.is_empty(), "must not PutBack before confirming cancellation");
+    assert_eq!(h.status.outgoing.len(), 1);
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling, "must stay Cancelling (not Queued) until confirmed");
+    assert_eq!(h.status.outgoing[0].text, "Keep my text safe", "text stays in Status.outgoing for persistence");
+
+    // A delayed Enqueue event must not issue another DELETE while the result is being checked.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_late", "type": "session.inbox.enqueued", "data": {
+            "sessionID": "ses_tb", "inboxID": "msg_tb", "item": {"type": "user"}
+        }}),
+    });
+    assert_eq!(h.cancel_count(), 1);
+
+    // A malformed inbox body cannot confirm absence. Keep the text and allow a manual retry.
+    let (failed_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(failed_inbox, Ok(json!({"data": null})));
+    assert_eq!(h.status.outgoing[0].state, SendState::CancelUnconfirmed);
+    assert!(h.put_backs.is_empty());
+    h.feed(Input::Command(Command::TakeBack { operation: 3, id: "msg_tb".into() }));
+    assert_eq!(h.status.outgoing[0].state, SendState::Cancelling);
+
+    // Reconciliation checks Inbox -> absent -> checks Message -> 404 -> PutBack!
+    let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("check inbox after lost cancel");
+    h.reply(it, Ok(json!({"data": []})));
+    let (mt, _) = h.take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_tb")).expect("check message");
+    h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.put_backs, vec!["Keep my text safe"]);
+    assert_eq!(h.cancel_count(), 1);
+}
+
+#[test]
+fn finding_6_ask_key_matches_session_id_revision_and_locks_after_lost_reply() {
+    let mut h = Harness::new(attach_session("ses_root"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_root");
+
+    // Register a child session and add permissions with the SAME bare ID on root and child!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_ch", "type": "session.created", "data": {"sessionID": "ses_child", "parentID": "ses_root", "title": "sub"}}),
+    });
+    let _ = h.take_call(|r| matches!(r, Request::Permissions { .. }));
+    let _ = h.take_call(|r| matches!(r, Request::Forms { .. }));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_p1", "type": "permission.asked", "data": {"id": "same_id", "sessionID": "ses_root", "action": "shell", "resources": ["ls"], "save": []}}),
+    });
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_p2", "type": "permission.asked", "data": {"id": "same_id", "sessionID": "ses_child", "action": "shell", "resources": ["rm -rf /"], "save": []}}),
+    });
+    assert_eq!(h.status.asks.len(), 2);
+    let root_key = h.status.asks[0].key().clone();
+    let child_key = h.status.asks[1].key().clone();
+    assert_eq!(root_key.session, "ses_root");
+    assert_eq!(child_key.session, "ses_child");
+
+    // Root settles before the user's click on root arrives -> click MUST NOT answer child!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_settle", "type": "permission.replied", "data": {"sessionID": "ses_root", "requestID": "same_id"}}),
+    });
+    h.feed(Input::Command(Command::Permission { key: root_key, decision: Decision::Once, message: None }));
+    assert!(
+        h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_none(),
+        "stale root key must never answer child with same bare ID"
+    );
+    assert!(h.status.notice.is_some());
+
+    // Updating child's scope bumps its revision; answering with old revision is dropped!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "e_p2_upd", "type": "permission.asked", "data": {"id": "same_id", "sessionID": "ses_child", "action": "shell", "resources": ["rm -rf /", "cat /etc/passwd"], "save": []}}),
+    });
+    let child_key_v2 = h.status.asks[0].key().clone();
+    assert!(child_key_v2.revision > child_key.revision, "content change must bump revision");
+    h.feed(Input::Command(Command::Permission { key: child_key, decision: Decision::Once, message: None }));
+    assert!(h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_none(), "old revision dropped");
+
+    // Answer with v2 -> reply is Lost -> cannot answer again until fresh list confirms still pending!
+    h.feed(Input::Command(Command::Permission { key: child_key_v2.clone(), decision: Decision::Once, message: None }));
+    let (rt, _) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).expect("v2 reply");
+    h.reply(rt, Err(RequestError::Lost));
+    let (refresh_t, _) = h
+        .take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child"))
+        .expect("fresh list requested after Lost");
+    h.feed(Input::Command(Command::Permission { key: child_key_v2, decision: Decision::Once, message: None }));
+    assert!(
+        h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_none(),
+        "must not allow re-answering after Lost before fresh list answers"
+    );
+
+    // Fresh list confirms still pending -> revision rises and answering works again.
+    h.reply(
+        refresh_t,
+        Ok(json!({"data": [{"id": "same_id", "sessionID": "ses_child", "action": "shell", "resources": ["rm -rf /", "cat /etc/passwd"], "save": []}]})),
+    );
+    let child_key_v3 = h.status.asks[0].key().clone();
+    assert!(child_key_v3.revision > 0);
+    h.feed(Input::Command(Command::Permission {
+        key: child_key_v3.clone(),
+        decision: Decision::Reject,
+        message: None,
+    }));
+    assert!(h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_some());
+
+    // Reconnect bumps revision so pre-reconnect key is rejected.
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let child_key_reconn = h.status.asks[0].key().clone();
+    assert!(child_key_reconn.revision > child_key_v3.revision, "reconnect must bump ask revision");
+}
+
+#[test]
+fn finding_7_incomplete_permission_scope_refuses_once_and_always_but_allows_reject() {
+    let mut h = Harness::new(attach_session("ses_inc"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_inc");
+
+    // 1. Too many entries (>256 resources).
+    let resources_257: Vec<String> = (0..257).map(|i| format!("file_{i}.rs")).collect();
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "e_many",
+            "type": "permission.asked",
+            "data": {"id": "p_many", "sessionID": "ses_inc", "action": "edit", "resources": resources_257, "save": ["*"]}
+        }),
+    });
+    // 2. Non-string entry in resources.
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "e_nonstr",
+            "type": "permission.asked",
+            "data": {"id": "p_nonstr", "sessionID": "ses_inc", "action": "edit", "resources": ["ok.rs", 123], "save": ["*"]}
+        }),
+    });
+    // 3. Cut text (>64 KiB single entry).
+    let huge = "a".repeat(70 * 1024);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "e_cut",
+            "type": "permission.asked",
+            "data": {"id": "p_cut", "sessionID": "ses_inc", "action": "shell", "resources": [huge], "save": ["*"]}
+        }),
+    });
+
+    assert_eq!(h.status.asks.len(), 3);
+    for ask in &h.status.asks {
+        assert!(matches!(ask, Ask::Permission(p) if p.incomplete), "expected incomplete=true for {ask:?}");
+    }
+
+    // Once and Always are refused with a notice; Reject stays allowed!
+    let k = h.ask_key("p_many");
+    h.feed(Input::Command(Command::Permission { key: k.clone(), decision: Decision::Once, message: None }));
+    assert!(h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_none(), "Once refused when incomplete");
+    assert!(h.status.notice.is_some());
+
+    h.feed(Input::Command(Command::Permission { key: k.clone(), decision: Decision::Always, message: None }));
+    assert!(h.take_call(|r| matches!(r, Request::PermissionReply { .. })).is_none(), "Always refused when incomplete");
+
+    h.feed(Input::Command(Command::Permission { key: k, decision: Decision::Reject, message: None }));
+    assert!(
+        h.take_call(|r| matches!(r, Request::PermissionReply { decision: Decision::Reject, .. })).is_some(),
+        "Reject must stay allowed when incomplete"
+    );
+}
+
+#[test]
+fn finding_9_newer_prompt_never_overtakes_earlier_prompt_waiting_for_retry() {
+    let mut h = Harness::new(attach_session("ses_ord"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_ord");
+
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_A".into(), text: "First A".into() }));
+    let (ta, _) = h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_A")).expect("A sent");
+    // A gets NotSent while connected -> waits 1s for retry.
+    h.reply(ta, Err(RequestError::NotSent));
+    assert_eq!(h.prompt_count(), 1);
+
+    // User sends B while A is waiting for its retry deadline -> B MUST NOT overtake A!
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_B".into(), text: "Second B".into() }));
+    assert!(
+        h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(),
+        "B must not overtake A while A waits for its retry"
+    );
+    assert_eq!(h.prompt_count(), 1);
+
+    // Advance past A's retry deadline: A sends FIRST, then once A is accepted B sends!
+    h.advance(Duration::from_secs(2));
+    h.feed(Input::Tick);
+    let (ta2, req_a2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("A retried first");
+    assert!(matches!(req_a2, Request::Prompt { id, .. } if id == "msg_A"));
+    h.reply(ta2, Ok(json!({"data": {"id": "msg_A"}})));
+
+    let (_, req_b) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("B sent after A");
+    assert!(matches!(req_b, Request::Prompt { id, .. } if id == "msg_B"));
+    assert_eq!(h.prompt_count(), 3);
+}
+
+#[test]
+fn finding_10_inbox_scans_past_256_for_known_ids_and_reads_inbox_before_message() {
+    let mut h = Harness::new(attach_session("ses_big_inbox"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_big_inbox");
+
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_mine".into(), text: "My prompt".into() }));
+    let (pt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(pt, Err(RequestError::Lost));
+
+    // Must read Inbox BEFORE Message!
+    assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+    let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("Inbox first");
+
+    // Inbox response has 280 foreign items BEFORE our `msg_mine` at index 280!
+    let mut items: Vec<Value> = (0..280)
+        .map(|i| json!({"id": format!("msg_foreign_{i}"), "type": "user", "payload": {"text": format!("f{i}")}}))
+        .collect();
+    items.push(json!({"id": "msg_mine", "type": "user", "payload": {"text": "My prompt"}}));
+    h.reply(it, Ok(json!({"data": items})));
+
+    // `msg_mine` MUST be found and marked Queued (never declared absent), while foreign rows are capped at 256!
+    let mine = h.status.outgoing.iter().find(|o| o.id == "msg_mine").expect("known ID found beyond index 256");
+    assert_eq!(mine.state, SendState::Queued);
+    assert_eq!(h.status.outgoing.len(), 257, "1 known ID + 256 capped foreign rows");
+    assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
+}
+
+#[test]
+fn finding_13_disconnect_clears_connected_timers_and_never_reschedules_expired_wakes() {
+    let mut h = Harness::new(attach_session("ses_tmr"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    // Trigger empty agents/models retries (schedules agents_retry_at / models_retry_at),
+    // a prompt NotSent retry (schedules outbox retry_at), and an ask confirm timer.
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_tmr"}})),
+            Request::Active => Ok(json!({"data": {}})),
+            Request::Permissions { .. } => Ok(json!({
+                "data": [{"id": "per_1", "sessionID": "ses_tmr", "action": "shell", "resources": ["ls"], "save": []}]
+            })),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+    let pk = h.ask_key("per_1");
+    h.feed(Input::Command(Command::Permission { key: pk, decision: Decision::Once, message: None }));
+    let (pt_ask, _) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).unwrap();
+    h.reply(pt_ask, Ok(Value::Null)); // schedules ASK_CONFIRM_DELAY
+
+    h.feed(Input::Command(send_cmd("Retry timer")));
+    let (pt_msg, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(pt_msg, Err(RequestError::NotSent)); // schedules RETRY_DELAY
+
+    assert!(!h.wakes.is_empty(), "timers scheduled while connected");
+
+    // Disconnect: timers must clear and Tick while disconnected must emit ZERO WakeAt effects!
+    h.feed(Input::Link(LinkState::Lost));
+    h.wakes.clear();
+    h.advance(Duration::from_secs(30));
+    let effects = h.chat.handle(h.now, Input::Tick);
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::WakeAt(_))),
+        "disconnected Tick must never reschedule expired WakeAt timers: {effects:?}"
+    );
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Call { .. })));
+}
+
+#[test]
+fn finding_14_single_assistant_message_bounds_parts_and_memory_with_visible_notice() {
+    let mut h = Harness::new(attach_session("ses_mem"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_mem");
+
+    // 1. Feed 300 text parts into ONE assistant message -> capped at MAX_PARTS_PER_MESSAGE (256)
+    //    with a visible truncation notice!
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"id": "st0", "type": "session.step.started", "data": {"sessionID": "ses_mem", "assistantMessageID": "a_many"}}),
+    });
+    for ord in 0..300usize {
+        h.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("te_{ord}"),
+                "type": "session.text.ended",
+                "data": {"sessionID": "ses_mem", "assistantMessageID": "a_many", "ordinal": ord, "text": format!("part {ord}")}
+            }),
+        });
+    }
+    assert!(
+        h.items.len() <= reducer::MAX_PARTS_PER_MESSAGE + 1,
+        "single assistant message must bound part count (got {})",
+        h.items.len()
+    );
+    assert!(
+        h.items.values().any(|it| matches!(&it.kind, ItemKind::Notice { text, .. } if text.contains("trimmed"))),
+        "must show visible truncation notice"
+    );
+
+    // 2. Feed 24 x 1.8 MiB (~43 MiB > 32 MiB budget) into ONE assistant message -> stays <= 32 MiB!
+    let mut h2 = Harness::new(attach_session("ses_mem2"));
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_mem2");
+    let big_chunk = "x".repeat(1_800_000);
+    for ord in 0..24usize {
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("big_{ord}"),
+                "type": "session.text.ended",
+                "data": {"sessionID": "ses_mem2", "assistantMessageID": "a_huge", "ordinal": ord, "text": big_chunk}
+            }),
+        });
+    }
+    let total_text_bytes: usize = h2
+        .items
+        .values()
+        .map(|it| match &it.kind {
+            ItemKind::Assistant { markdown, .. } => markdown.len(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        total_text_bytes <= reducer::CHAT_MEMORY_BUDGET,
+        "single assistant message must stay within 32 MiB budget (got {total_text_bytes})"
+    );
+    assert!(
+        h2.items.values().any(|it| matches!(&it.kind, ItemKind::Notice { text, .. } if text.contains("trimmed"))),
+        "byte-trimmed single assistant message must show visible notice"
+    );
+}
+
+#[test]
+fn adopt_emits_explicit_operation_acknowledgement_even_when_already_delivered() {
+    let mut h = Harness::new(attach_session("ses_ack"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_ack"}})),
+            Request::Messages { .. } => {
+                Ok(json!({"data": [{"id": "msg_done", "type": "user", "text": "already delivered"}]}))
+            }
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h.reply(ticket, res);
+    }
+    assert!(h.status.outgoing.is_empty());
+
+    // Adopt ONLY an already-delivered ID: Status.outgoing does not change, yet core MUST emit
+    // the operation acknowledgement in Status.
+    h.feed(Input::Command(Command::Adopt {
+        operation: 19,
+        unsent: vec![Unsent::new("msg_done", "already delivered")],
+    }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.status.acknowledged_operation, 19);
+}
+
+#[test]
+fn finding_5_restored_cancelling_intent_cancels_inbox_or_puts_back_on_absence() {
+    // 1. Restored cancelling prompt still in server inbox -> issues CancelInbox (DELETE) once
+    //    and returns the text to the composer on 204.
+    let mut h1 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_c1".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent { id: "msg_in_inbox".into(), text: "take me back".into(), cancelling: true }],
+    });
+    h1.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    assert_eq!(h1.status.outgoing[0].state, SendState::Cancelling, "restored intent starts as Cancelling");
+    let pending = std::mem::take(&mut h1.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_c1"}})),
+            Request::Inbox { .. } => {
+                Ok(json!({"data": [{"id": "msg_in_inbox", "type": "user", "payload": {"text": "take me back"}}]}))
+            }
+            Request::Active => Ok(json!({"data": {}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h1.reply(ticket, res);
+    }
+    let (cancel_t, _) = h1
+        .take_call(|r| matches!(r, Request::CancelInbox { id, .. } if id == "msg_in_inbox"))
+        .expect("restored cancelling intent must issue CancelInbox when still in inbox");
+    h1.reply(cancel_t, Ok(json!({})));
+    assert!(h1.status.outgoing.is_empty());
+    assert_eq!(h1.put_backs, vec!["take me back"]);
+
+    // 2. Restored cancelling prompt already deleted on server before crash -> absent from inbox +
+    //    404 on GET /message/{id} -> returns text via PutBack (never offers Uncertain / Send again).
+    let mut h2 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_c2".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent {
+            id: "msg_already_deleted".into(),
+            text: "cancelled before crash".into(),
+            cancelling: true,
+        }],
+    });
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_c2");
+    let (mt, _) = h2
+        .take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_already_deleted"))
+        .expect("verifies message absence before PutBack");
+    h2.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
+    assert!(h2.status.outgoing.is_empty(), "absent cancelling prompt must not stay Uncertain");
+    assert_eq!(h2.put_backs, vec!["cancelled before crash"]);
+
+    // 3. Restored cancelling prompt was already delivered before crash -> removed with notice, no PutBack.
+    let mut h3 = Harness::new(Attach {
+        folder: PathBuf::from("/work"),
+        session: Some("ses_c3".into()),
+        planned_session: None,
+        project: None,
+        unsent: vec![Unsent { id: "msg_delivered".into(), text: "too late".into(), cancelling: true }],
+    });
+    h3.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    let pending = std::mem::take(&mut h3.pending);
+    for (ticket, req) in pending {
+        let res = match req {
+            Request::Session { .. } => Ok(json!({"data": {"id": "ses_c3"}})),
+            Request::Messages { .. } => {
+                Ok(json!({"data": [{"id": "msg_delivered", "type": "user", "text": "too late"}]}))
+            }
+            Request::Active => Ok(json!({"data": {"ses_c3": {"type": "running"}}})),
+            _ => Ok(json!({"data": []})),
+        };
+        h3.reply(ticket, res);
+    }
+    assert!(h3.status.outgoing.is_empty());
+    assert!(h3.put_backs.is_empty(), "already-delivered prompt must not be put back");
+    assert!(h3.status.notice.as_deref().is_some_and(|n| n.contains("already delivered")));
+}
+
+#[test]
+fn finding_14_tool_input_and_inner_calls_bounded_and_counted_in_memory_budget() {
+    // 1. A single Write tool call with a 4 MiB input.content must keep `path` intact (priority
+    //    metadata not starved by `content`) AND bound retained bytes well under CHAT_MEMORY_BUDGET.
+    let mut h = Harness::new(attach_session("ses_tool_mem"));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty("ses_tool_mem");
+    let huge_content = "z".repeat(4 * 1024 * 1024);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "t_big_1",
+            "type": "session.tool.input.started",
+            "data": {"sessionID": "ses_tool_mem", "assistantMessageID": "a1", "id": "call_write", "name": "write"}
+        }),
+    });
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({
+            "id": "t_big_2",
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses_tool_mem",
+                "assistantMessageID": "a1",
+                "id": "call_write",
+                "input": {"content": huge_content, "path": "src/main.rs"}
+            }
+        }),
+    });
+    assert!(
+        h.chat.conversation_bytes() <= tools::MAX_TOOL_INPUT_BYTES + 16 * 1024,
+        "4 MiB tool input JSON must be bounded at parse time (got {} bytes)",
+        h.chat.conversation_bytes()
+    );
+    let write_item = h.items.values().next().expect("tool item projected");
+    match &write_item.kind {
+        ItemKind::Tool { file_path, .. } => {
+            assert_eq!(file_path.as_deref(), Some("src/main.rs"), "priority path key must not be starved");
+        }
+        other => panic!("expected Tool item, got {other:?}"),
+    }
+
+    // 2. Multi-part turn with large bounded tool inputs + Code Mode inner calls carrying large
+    //    inputs & metadata: byte accounting counts all retained JSON/inner payloads and trims
+    //    within CHAT_MEMORY_BUDGET (32 MiB).
+    let mut h2 = Harness::new(attach_session("ses_tool_budget"));
+    h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h2.reply_all_sync_empty("ses_tool_budget");
+    let big_arg = "a".repeat(220 * 1024);
+    let inner_calls: Vec<Value> = (0..64)
+        .map(|i| {
+            json!({
+                "tool": "read",
+                "status": "completed",
+                "input": {"path": format!("f_{i}.rs"), "blob": "b".repeat(64 * 1024)},
+                "metadata": {"output": "o".repeat(128 * 1024)}
+            })
+        })
+        .collect();
+    for idx in 0..80usize {
+        let cid = format!("call_{idx}");
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("cm_s_{idx}"),
+                "type": "session.tool.input.started",
+                "data": {"sessionID": "ses_tool_budget", "assistantMessageID": "a_multi", "id": cid, "name": "codemode"}
+            }),
+        });
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("cm_c_{idx}"),
+                "type": "session.tool.called",
+                "data": {
+                    "sessionID": "ses_tool_budget",
+                    "assistantMessageID": "a_multi",
+                    "id": cid,
+                    "input": {"code": "run()", "extra": big_arg}
+                }
+            }),
+        });
+        h2.feed(Input::Event {
+            generation: 1,
+            event: json!({
+                "id": format!("cm_p_{idx}"),
+                "type": "session.tool.progress",
+                "data": {
+                    "sessionID": "ses_tool_budget",
+                    "assistantMessageID": "a_multi",
+                    "id": cid,
+                    "metadata": {"toolCalls": inner_calls}
+                }
+            }),
+        });
+    }
+    assert!(
+        h2.chat.conversation_bytes() <= reducer::CHAT_MEMORY_BUDGET,
+        "multi-part tool inputs and inner calls must stay within 32 MiB budget (got {})",
+        h2.chat.conversation_bytes()
+    );
+    assert!(
+        h2.items.values().any(|it| matches!(&it.kind, ItemKind::Notice { text, .. } if text.contains("trimmed"))),
+        "trimming oversized tool parts must emit visible notice"
+    );
+}
+
+#[test]
+fn previously_returned_prompt_cannot_reappear_from_a_delayed_snapshot_or_saved_copy() {
+    let session = "ses_returned";
+    let id = "msg_returned";
+    let text = "back once";
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Command(Command::Send { operation: 1, id: id.into(), text: text.into() }));
+    let (prompt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
+    h.reply(prompt, Ok(json!({"data": {"id": id}})));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.execution.succeeded", "data": {"sessionID": session}}),
+    });
+    let (stale, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.into() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    let effects = h.reply(cancel, Ok(Value::Null));
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Update(Update::PutBack { id: returned, .. }) if returned == id))
+    );
+
+    let item = json!({"id": id, "type": "user", "payload": {"text": text}});
+    h.reply(stale, Ok(json!({"data": [item.clone()]})));
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": item,
+        }}),
+    });
+    h.feed(Input::Command(Command::Adopt {
+        operation: 3,
+        unsent: vec![Unsent { id: id.into(), text: text.into(), cancelling: true }],
+    }));
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.status.acknowledged_operation, 3);
+    assert_eq!(h.put_backs, [text]);
+    assert_eq!(h.prompt_count(), 1);
+    assert_eq!(h.cancel_count(), 1);
+}
+
+#[test]
+fn older_inbox_read_cannot_mark_a_newly_enqueued_prompt_absent() {
+    let session = "ses_inbox_race";
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    for (operation, id) in [(1, "msg_a"), (2, "msg_b")] {
+        h.feed(Input::Command(Command::Send { operation, id: id.into(), text: id.into() }));
+    }
+    let (first, _) = h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_a")).unwrap();
+    h.reply(first, Err(RequestError::Lost));
+    let (old_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_b")).is_some());
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": "msg_b", "item": {"type": "user"},
+        }}),
+    });
+    h.reply(old_inbox, Ok(json!({"data": []})));
+    assert!(h.take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_a")).is_some());
+    assert!(h.take_call(|r| matches!(r, Request::Message { id, .. } if id == "msg_b")).is_none());
+    assert!(h.status.outgoing.iter().any(|o| o.id == "msg_b" && o.state == SendState::Queued));
+    h.feed(Input::Command(Command::TakeBack { operation: 3, id: "msg_b".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::CancelInbox { id, .. } if id == "msg_b")).is_some());
+    assert!(h.put_backs.is_empty());
+}
+
+#[test]
+fn reconnect_snapshot_cannot_erase_a_buffered_take_back_result() {
+    let session = "ses_reconnect_race";
+    let id = "msg_return";
+    let text = "return to the draft";
+    let inbox = json!({"data": [{"id": id, "type": "user", "payload": {"text": text}}]});
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": inbox["data"][0],
+        }}),
+    });
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let (old_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(old_inbox, Ok(inbox.clone()));
+    h.feed(Input::Command(Command::TakeBack { operation: 1, id: id.into() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    h.reply(cancel, Err(RequestError::Lost));
+    let (verify, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type": "session.inbox.cancelled", "data": {
+            "sessionID": session, "inboxID": id,
+        }}),
+    });
+    // Even a verification response from before the buffered event cannot erase its intent.
+    h.reply(verify, Ok(inbox));
+    h.reply_all_sync_empty(session);
+    assert_eq!(h.put_backs, [text]);
+    assert!(h.status.outgoing.is_empty());
+    assert_eq!(h.cancel_count(), 1);
+}
+
+#[test]
+fn take_back_intent_survives_a_fresh_read_that_still_finds_the_message_queued() {
+    let session = "ses_cancel_wait";
+    let id = "msg_pending";
+    let text = "keep pending cancellation";
+    let item = json!({"id": id, "type": "user", "payload": {"text": text}});
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": item,
+        }}),
+    });
+    h.feed(Input::Command(Command::TakeBack { operation: 1, id: id.into() }));
+    let (cancel, _) = h.take_call(|r| matches!(r, Request::CancelInbox { .. })).unwrap();
+    h.reply(cancel, Err(RequestError::Lost));
+    let (verify, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(verify, Ok(json!({"data": [item]})));
+    assert_eq!(h.status.outgoing[0].state, SendState::CancelUnconfirmed);
+    assert_eq!(h.cancel_count(), 1);
+    h.feed(Input::Event {
+        generation: 1,
+        event: json!({"type": "session.inbox.cancelled", "data": {
+            "sessionID": session, "inboxID": id,
+        }}),
+    });
+    assert_eq!(h.put_backs, [text]);
+}
+
+#[test]
+fn a_buffered_enqueue_invalidates_an_older_message_absence_check() {
+    let session = "ses_buffered_enqueue";
+    let id = "msg_enqueue";
+    let mut h = Harness::new(attach_session(session));
+    h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
+    h.reply_all_sync_empty(session);
+    h.feed(Input::Command(Command::Send { operation: 1, id: id.into(), text: "queued before reconnecting".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_some());
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    let (sync_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(sync_inbox, Err(RequestError::Lost));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.into() }));
+    let (verify_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
+    h.reply(verify_inbox, Ok(json!({"data": []})));
+    let (verify_message, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
+    h.feed(Input::Event {
+        generation: 2,
+        event: json!({"type": "session.inbox.enqueued", "data": {
+            "sessionID": session, "inboxID": id, "item": {"type": "user"},
+        }}),
+    });
+    h.reply(verify_message, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: String::new() }));
+    assert!(h.put_backs.is_empty());
+    h.reply_all_sync_empty(session);
+    assert_eq!(h.cancel_count(), 1);
+    assert!(h.put_backs.is_empty());
+}

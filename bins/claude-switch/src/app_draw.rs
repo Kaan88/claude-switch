@@ -37,12 +37,14 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
     st.main_top = top;
 
     let area = Rect::new(0.0, top, w, (h - top).max(0.0));
-    let term_area = st.layout_session_view(area);
+    let term_area = if st.opencode_chat_active() { Rect::default() } else { st.layout_session_view(area) };
     if !st.tabs.is_empty() {
         st.layout_terminals(term_area, area, cx.scale());
     }
     if st.terminal_shown() {
-        if st.chat_active() {
+        if st.opencode_chat_active() {
+            st.draw_opencode_chat(cx, p, area, &pal);
+        } else if st.chat_active() {
             st.draw_chat(cx, p, area, &pal);
             if term_area.h > 0.0 {
                 st.draw_terminal(cx, p, term_area);

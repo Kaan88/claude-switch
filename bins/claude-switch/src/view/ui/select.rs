@@ -105,7 +105,7 @@ impl Selection {
 }
 
 impl Ui {
-    pub(super) fn selected_text(&self) -> Option<String> {
+    pub(in crate::view) fn selected_text(&self) -> Option<String> {
         let text = self.selection.as_ref()?.text(&self.rows);
         (!text.is_empty()).then_some(text)
     }
@@ -132,7 +132,7 @@ impl Ui {
         self.select_all()
     }
 
-    pub(super) fn select_all(&mut self) -> bool {
+    pub(in crate::view) fn select_all(&mut self) -> bool {
         self.selection = Selection::all(&self.rows);
         self.selection.is_some()
     }
@@ -179,7 +179,7 @@ impl Ui {
     }
 
     /// A right press at `(x, y)`: the menu's items, or `None` outside the conversation.
-    pub(super) fn context_menu(&mut self, x: f32, y: f32) -> Option<Vec<Item<u32>>> {
+    pub(in crate::view) fn context_menu(&mut self, x: f32, y: f32) -> Option<Vec<Item<u32>>> {
         if self.overlay_open() || !self.body.contains(x, y) {
             return None;
         }
@@ -199,7 +199,7 @@ impl Ui {
     }
 
     /// The transcript item of the message the menu was opened over.
-    pub(super) fn menu_item(&self) -> Option<claude_switch_core::transcript::ItemId> {
+    pub(in crate::view) fn menu_item(&self) -> Option<claude_switch_core::transcript::ItemId> {
         match self.menu_row {
             Some(super::rows::Id::Message(id)) => Some(id),
             _ => None,
@@ -212,7 +212,7 @@ impl Ui {
     }
 
     /// The text an item of the menu copies, or `None` for Select all.
-    pub(super) fn menu_text(&mut self, id: u32) -> Option<String> {
+    pub(in crate::view) fn menu_text(&mut self, id: u32) -> Option<String> {
         match id {
             COPY => self.selected_text(),
             COPY_MESSAGE => self.message_source(self.menu_row.as_ref()?).map(str::to_owned),

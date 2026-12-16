@@ -62,6 +62,7 @@ impl App for AppState {
             Msg::Woke => "msg:woke",
             Msg::Term => "msg:term",
             Msg::Stream => "msg:stream",
+            Msg::OpenCode => "msg:opencode",
             Msg::SessionView => "msg:session",
             Msg::ChatClipboard => "msg:clipboard",
             _ => "msg",
@@ -165,6 +166,7 @@ impl AppState {
                 self.list_bar.leave();
                 self.usage_hover(cx.now(), None);
                 self.session_pointer_left();
+                self.opencode_chat_pointer_leave();
                 self.refresh_pointer(cx);
                 cx.request_redraw_all();
             }
@@ -191,6 +193,9 @@ impl AppState {
                     Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Right && !fixed(id) => {
                         self.tab_menu(id, Rect::new(x, y, 0.0, 0.0));
                     }
+                    _ if self.opencode_chat_active() && self.opencode_chat_area.contains(x, y) => {
+                        self.opencode_chat_press(cx, x, y, button, clicks);
+                    }
                     Some(Target::Terminal) => self.term_press(x, y, button, clicks, cx.mods()),
                     Some(Target::Chat(crate::view::chat::Control::Editor)) if button == Button::Right => {
                         self.chat_editor_menu(x, y);
@@ -214,13 +219,19 @@ impl AppState {
                 }
             }
             Event::Release { x, y, button } => {
-                if self.picture_overlay() || !self.term_release(x, y, button, cx.mods()) {
+                if self.opencode_chat_active() {
+                    if !self.opencode_chat_release(cx, x, y, button) {
+                        return;
+                    }
+                } else if self.picture_overlay() || !self.term_release(x, y, button, cx.mods()) {
                     return;
                 }
             }
             Event::Wheel { dx, dy, .. } if self.nothing_over() && self.terminal_shown() && !self.usage.popup.open => {
                 let (x, y) = self.mouse;
-                if !self.picture_overlay() && self.drawer_wheel_sideways(x, y, dx) {
+                if self.opencode_chat_active() {
+                    self.opencode_chat_wheel(cx, x, y, dx, dy);
+                } else if !self.picture_overlay() && self.drawer_wheel_sideways(x, y, dx) {
                     // A shell in Chat's drawer, wider than the drawer, moved sideways.
                 } else if !(!self.picture_overlay() && self.chat_wheel(x, y, dy))
                     && !self.session_wheel(cx.size().0, x, y, dy)
@@ -282,7 +293,9 @@ impl AppState {
                 } else if self.find_focused() {
                     self.find_text(&t);
                 } else if self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
-                    if !self.chat_text(cx, &t) {
+                    if self.opencode_chat_active() {
+                        self.opencode_chat_text(cx.now(), &t);
+                    } else if !self.chat_text(cx, &t) {
                         self.term_text(&t);
                     }
                 } else if self.focus == Focus::Search
@@ -293,6 +306,10 @@ impl AppState {
                     self.after_search();
                 }
             }),
+            Event::ImeEnabled | Event::Preedit(_) | Event::ImeDisabled => return,
+            Event::PressLost { .. } => {
+                self.pointer_lost();
+            }
             Event::Focus(false) => {
                 self.pointer_lost();
                 self.usage.popup = Default::default();
@@ -328,6 +345,9 @@ impl AppState {
                     cx.request_redraw_all();
                 }
                 if self.folder_scroll_tick(now) {
+                    cx.request_redraw_all();
+                }
+                if self.opencode_chat_tick(cx, now) {
                     cx.request_redraw_all();
                 }
                 if self.scroll_wake_due(now) {
@@ -504,13 +524,14 @@ impl AppState {
     fn handle_message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
         // A finished job can open a tab or learn a tab's session (the running poll does); terminal
         // output and the clipboard cannot, and the slow check covers what else comes.
-        if !matches!(m, Msg::Term | Msg::Stream | Msg::ChatClipboard) {
+        if !matches!(m, Msg::Term | Msg::Stream | Msg::ChatClipboard | Msg::OpenCode) {
             self.autosave_soon(cx.now());
         }
         // These tick themselves (the terminal's, the Session view's and the clipboard's wakes) or,
         // for a worker's wake, when it changed something; every other message is followed by a
         // frame, and the tick that a frame used to run comes here instead.
-        let tick = !matches!(m, Msg::Term | Msg::Stream | Msg::SessionView | Msg::ChatClipboard | Msg::Woke);
+        let tick =
+            !matches!(m, Msg::Term | Msg::Stream | Msg::SessionView | Msg::ChatClipboard | Msg::Woke | Msg::OpenCode);
         match m {
             Msg::Woke => {
                 use crate::keytrace::time;
@@ -558,6 +579,7 @@ impl AppState {
             }
             Msg::Term => self.term_woke(cx),
             Msg::Stream => self.stream_woke(cx),
+            Msg::OpenCode => self.opencode_chat_woke(cx),
             Msg::Tray(event) => {
                 self.sync_usage_setting();
                 self.tray_event(cx, event);

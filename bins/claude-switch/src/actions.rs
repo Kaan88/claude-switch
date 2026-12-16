@@ -137,6 +137,7 @@ const TAB_HANDOVER_POINT: u32 = 254;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
 pub const NEW_OPENCODE: u32 = 242;
+pub const OPEN_OPENCODE_TERMINAL: u32 = 255;
 pub const NEW_CODEX: u32 = 252;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
@@ -344,6 +345,11 @@ impl AppState {
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
             NEW_OPENCODE => self.ask_new_opencode_tab(),
+            OPEN_OPENCODE_TERMINAL => {
+                if let Some(id) = self.tabs.active {
+                    self.ask_open_opencode_terminal(id);
+                }
+            }
             NEW_CODEX => self.ask_new_codex_tab(),
             FIND_TERMINAL => self.open_find(),
             SPLIT_RIGHT | SPLIT_DOWN => {
@@ -1857,7 +1863,16 @@ impl AppState {
         }
         if self.terminal_shown() {
             entries.push(Entry::new(PASTE, "Paste").group(0));
-            entries.push(Entry::new(FIND_TERMINAL, "Find in terminal").hint("Ctrl+Shift+F").group(0));
+            if !self.opencode_chat_active() {
+                entries.push(Entry::new(FIND_TERMINAL, "Find in terminal").hint("Ctrl+Shift+F").group(0));
+            }
+            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat()) {
+                entries.push(
+                    Entry::new(OPEN_OPENCODE_TERMINAL, "Open in terminal")
+                        .enabled(tab.opencode_chat_session().is_some())
+                        .group(0),
+                );
+            }
             if self.tabs.active.is_some_and(|t| self.can_split(t)) {
                 entries.push(Entry::new(SPLIT_RIGHT, "Split right").group(0));
                 entries.push(Entry::new(SPLIT_DOWN, "Split down").group(0));

@@ -388,6 +388,10 @@ pub struct Model {
     tail_requested: BTreeSet<ItemId>,
     markdown_ticket: u64,
     markdown: Option<io::Result<Document>>,
+    /// True when items are pushed in memory instead of read from a Claude transcript file.
+    in_memory: bool,
+    /// Set by `earlier()` on an in-memory model for its host (e.g. `OpenCodePane`) to take.
+    earlier_requested: AtomicBool,
     session: Option<String>,
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<Event>,
@@ -522,6 +526,8 @@ impl Model {
             tail_requested: Default::default(),
             markdown_ticket: 0,
             markdown: None,
+            in_memory: false,
+            earlier_requested: AtomicBool::new(false),
             session: None,
             tx,
             rx,
@@ -766,6 +772,108 @@ impl Model {
         self.session.as_deref()
     }
 
+    /// Whether this model is fed from memory rather than a Claude transcript worker.
+    pub fn is_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    /// An in-memory model with no transcript worker, file path, or Claude session identity.
+    #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
+    pub fn in_memory() -> Self {
+        let (tx, _) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        Self {
+            items: Default::default(),
+            running: RunningCounts::default(),
+            awaiting_monitors: false,
+            groups: vec![],
+            agents: vec![],
+            agent_roster: 0,
+            listed: BTreeMap::new(),
+            parent: Default::default(),
+            tasks: vec![],
+            agent: None,
+            has_earlier: false,
+            earlier_version: 0,
+            error: None,
+            loaded: true,
+            missing_notice: None,
+            revision: 0,
+            generation: 0,
+            chat: Default::default(),
+            files: Default::default(),
+            replaced: Default::default(),
+            outputs: Default::default(),
+            output_list: Vec::new(),
+            shells: Vec::new(),
+            root_shells: Vec::new(),
+            mcp_tasks: Vec::new(),
+            mcp_knowledge: Default::default(),
+            launched: Vec::new(),
+            workflows: Vec::new(),
+            watched: BTreeSet::new(),
+            shell_logs: ShellLogs::new(Path::new(""), Path::new("")),
+            shell_tails: Default::default(),
+            tail_requested: Default::default(),
+            markdown_ticket: 0,
+            markdown: None,
+            in_memory: true,
+            earlier_requested: AtomicBool::new(false),
+            session: None,
+            tx,
+            rx,
+            polling: Arc::new(AtomicBool::new(false)),
+            cache: MemoryCache::new(0),
+            requested: Default::default(),
+            failed: Default::default(),
+        }
+    }
+
+    /// Replaces every item in an in-memory model, preserving `generation` so scroll anchors,
+    /// selections and expanded cards keyed by stable `ItemId` survive.
+    #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
+    pub fn set_items(&mut self, items: impl IntoIterator<Item = (ItemId, Item)>) {
+        self.items = items.into_iter().collect();
+        self.groups = group(&self.items);
+        self.revision += 1;
+    }
+
+    /// Inserts or updates one item in an in-memory model. Keeps `groups` intact when an existing
+    /// item stays in the same grouping class (e.g. streamed Markdown or a tool result update).
+    #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
+    pub fn upsert_item(&mut self, id: ItemId, item: Item) {
+        if self.items.get(&id) == Some(&item) {
+            return;
+        }
+        let grouped = |item: &Item| {
+            matches!(item.kind, ItemKind::Tool { .. } | ItemKind::Notice { kind: NoticeKind::Thought, .. })
+        };
+        let same_slot = self.items.get(&id).is_some_and(|old| grouped(old) == grouped(&item));
+        self.items.insert(id, item);
+        if !same_slot {
+            self.groups = group(&self.items);
+        }
+        self.revision += 1;
+    }
+
+    /// Removes one item from an in-memory model.
+    #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
+    pub fn remove_item(&mut self, id: ItemId) -> Option<Item> {
+        let removed = self.items.remove(&id)?;
+        self.groups = group(&self.items);
+        self.revision += 1;
+        Some(removed)
+    }
+
+    /// Sets or clears the banner error shown above an in-memory conversation.
+    #[allow(dead_code)] // Trial API: wired to a non-Claude tab kind in a later stage.
+    pub fn set_error(&mut self, error: Option<String>) {
+        if self.error != error {
+            self.error = error;
+            self.revision += 1;
+        }
+    }
+
     /// Tests: the reader named its session, so the window's tick takes the transcript's word
     /// (`Chat::observe`) as for a live tab.
     #[cfg(test)]
@@ -782,7 +890,17 @@ impl Model {
         branch_cut(&self.items, &self.chat, item)
     }
     pub fn earlier(&self) {
-        let _ = self.tx.send(Command::Earlier(self.generation));
+        if self.in_memory {
+            self.earlier_requested.store(true, Ordering::Release);
+        } else {
+            let _ = self.tx.send(Command::Earlier(self.generation));
+        }
+    }
+
+    /// Takes a pending "Load earlier" request recorded by `earlier()` on an in-memory model.
+    #[allow(dead_code)] // Used by view::opencode until tabs wire it in.
+    pub fn take_earlier_requested(&self) -> bool {
+        self.earlier_requested.swap(false, Ordering::AcqRel)
     }
     pub fn select_agent(&self, agent: Option<&str>) {
         let _ = self.tx.send(Command::Select(agent.map(str::to_owned)));

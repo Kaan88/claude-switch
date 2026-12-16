@@ -1,0 +1,400 @@
+//! Offscreen screenshots for OpenCode's side panel, Diff View overlay, and Magic Context Status
+//! Popup in both Light and Dark themes (2x scale). Run by hand:
+//!
+//! ```text
+//! OC_PANELS_SHOTS=<dir> cargo test -p claude-switch --locked -- --ignored opencode_panels_shots
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use claude_switch_core::transcript::{Item, ItemId, ItemKind};
+use mdshared_text::Bitmap;
+use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::theme::{DARK, LIGHT};
+
+use crate::opencode_chat::magic_context::{
+    DreamerProgress, RecompProgress, SidebarSnapshot, StatusDetail, TailHygiene, UnavailableReason, WindowGeometry,
+};
+use crate::opencode_chat::panels::{
+    ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, MagicContextDetailState, MagicContextSidebarState,
+    McpLoadState, McpServer, McpStatus, PanelSnapshot, TodoItem, TodoStatus, TokenBreakdown,
+};
+use crate::opencode_chat::types::{AgentInfo, Command, LinkState, ModelInfo, ModelRef, Port, RunState, Status, Update};
+use crate::view::opencode::OpenCodePane;
+
+const SCALE: f32 = 2.0;
+const W: f32 = 1280.0;
+const H: f32 = 820.0;
+
+struct ShotPort {
+    updates: Arc<Mutex<Vec<Update>>>,
+}
+
+impl ShotPort {
+    fn with_updates(updates: Vec<Update>) -> Box<dyn Port> {
+        Box::new(Self { updates: Arc::new(Mutex::new(updates)) })
+    }
+}
+
+impl Port for ShotPort {
+    fn send(&self, _command: Command) -> bool {
+        true
+    }
+
+    fn drain(&self) -> Vec<Update> {
+        std::mem::take(&mut *self.updates.lock().unwrap())
+    }
+}
+
+fn output_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("OC_PANELS_SHOTS") {
+        let p = PathBuf::from(dir);
+        if p.is_absolute() {
+            return p;
+        }
+        return Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p);
+    }
+    std::env::temp_dir().join("claude-switch-opencode-panels-shots")
+}
+
+fn sample_sidebar_snapshot() -> SidebarSnapshot {
+    SidebarSnapshot {
+        usage_pct_tenths: 476,
+        native_usage_pct_tenths: None,
+        input_tokens: 95_200,
+        context_limit: 200_000,
+        execute_threshold_tenths: 650,
+        execute_threshold_clamped: false,
+        compaction_enabled: Some(true),
+        system_prompt_tokens: 12_400,
+        docs_tokens: 6_100,
+        compartment_tokens: 14_800,
+        fact_tokens: 2_300,
+        memory_tokens: 5_400,
+        profile_tokens: 1_200,
+        conversation_tokens: 28_500,
+        tool_call_tokens: 19_200,
+        tool_definition_tokens: 5_300,
+        compartment_count: 3,
+        archived_compartment_count: 0,
+        memory_count: 18,
+        memory_block_count: 6,
+        pending_ops_count: 2,
+        historian_running: false,
+        compartment_in_progress: false,
+        session_note_count: 4,
+        ready_smart_note_count: 1,
+        total_input_tokens: Some(420_000),
+        tail_hygiene: Some(TailHygiene {
+            u_tokens: 9_400,
+            t_tokens: 38_000,
+            severity_bps: 2470,
+            evaluable: true,
+            reclaimable_tool_outputs: Some(3),
+        }),
+        recomp_progress: Some(RecompProgress {
+            kind: "recomp".into(),
+            phase: "recomp".into(),
+            processed_messages: 14,
+            total_messages: 20,
+            pass_count: 1,
+            compartments_created: 3,
+            message: None,
+            note: Some("Summarizing turn 14…".into()),
+        }),
+        dreamer_progress: Some(DreamerProgress { task: "consolidate".into(), processed: 4, total: 10 }),
+        dreamer_backlog: Vec::new(),
+        last_dreamer_run_at: None,
+        last_transform_error: None,
+        project_binding_warning: None,
+        fork_history_gap: false,
+        host_limitations: Vec::new(),
+    }
+}
+
+fn sample_status_detail() -> StatusDetail {
+    let sidebar = sample_sidebar_snapshot();
+    StatusDetail {
+        plugin_version: Some("0.49.143".into()),
+        sidebar,
+        active_tags: 31,
+        dropped_tags: 53,
+        total_tags: 84,
+        tag_counts_authoritative: true,
+        active_bytes: 184_320,
+        last_nudge_tokens: 48_000,
+        protected_tag_count: 5,
+        is_subagent: false,
+        pending_ops: Vec::new(),
+        window_geometry: Some(WindowGeometry {
+            usable_soft: 180_000,
+            usable_hard: 192_000,
+            geometry: "shared_upfront".into(),
+            window: 200_000,
+            reserve: 20_000,
+            reserve_source: "output_catalog".into(),
+            window_source: "catalog".into(),
+        }),
+        cache_ttl: "5m".into(),
+        cache_ttl_source: Some("config".into()),
+        cache_ttl_model_key: Some("anthropic/claude-sonnet-4".into()),
+        cache_ttl_ms: Some(300_000),
+        cache_remaining_ms: 192_000,
+        cache_expired: false,
+        cache_never_expires: false,
+        last_response_time: 1_797_373_800_000,
+        history_block_tokens: 14_800,
+        compression_budget: Some(50_000),
+        compression_usage: Some("29.6%".into()),
+        execute_threshold_mode: Some("percentage".into()),
+        execute_threshold_tokens: None,
+        compaction_marker: None,
+        active_profile: Some("balanced".into()),
+        config_generation: Some(4),
+        config_adopted_at: Some(1_797_370_000_000),
+        config_reload_failure: None,
+        dreamer_unsupported_tasks: Vec::new(),
+        dreamer_skipped: Vec::new(),
+        dreamer_failures: Vec::new(),
+        dreamer_tick_failure: None,
+        hidden_model_skips: Vec::new(),
+        hidden_variant_warnings: Vec::new(),
+        checkpoint_instructions: Some((2, 1_450)),
+        embedding: Some(("ready".into(), 142, 142)),
+        memory_histogram_total: Some(18),
+        memory_histogram_unclassified: Some(2),
+        warnings: vec!["Cache expires in ~3m if idle.".into()],
+        ignored_fields: Vec::new(),
+    }
+}
+
+fn sample_diff_files() -> Vec<FileDiffItem> {
+    vec![
+        FileDiffItem {
+            file: "bins/claude-switch/src/opencode_chat/panels.rs".into(),
+            patch: "\
+@@ -18,9 +18,14 @@
+ pub struct ContextUsage {
+     pub tokens: Option<u64>,
+-    pub limit: Option<u64>,
++    /// Context limit of the model used by the latest eligible step.
++    pub limit: Option<u64>,
+     pub percent: Option<u32>,
++    pub total_cost_nanos: u64,
++    pub descendant_count: usize,
+ }
+@@ -84,4 +89,6 @@
+ pub fn parse_mcp_servers(body: &Value) -> Result<Vec<McpServer>, String> {
+-    let data = body.get(\"data\").ok_or(\"missing data\")?;
++    let data = body.get(\"data\").unwrap_or(body);
++    // Coalesced refresh updates the roster in place.
+     let mut out = Vec::new();
+"
+            .into(),
+            additions: 6,
+            deletions: 2,
+            status: FileDiffStatus::Modified,
+            more: false,
+        },
+        FileDiffItem {
+            file: "bins/claude-switch/src/opencode_chat/magic_context.rs".into(),
+            patch: "\
+@@ -1,0 +1,6 @@
++//! Standalone Magic Context plugin RPC adapter (loopback only).
++pub fn project_hash(directory: &Path) -> String {
++    sha256_prefix_16(&canonical_project_directory(directory))
++}
+"
+            .into(),
+            additions: 4,
+            deletions: 0,
+            status: FileDiffStatus::Added,
+            more: false,
+        },
+        FileDiffItem {
+            file: "bins/claude-switch/src/view/opencode/legacy_stub.rs".into(),
+            patch: "\
+@@ -1,3 +0,0 @@
+-pub fn placeholder() {
+-    // removed
+-}
+"
+            .into(),
+            additions: 0,
+            deletions: 3,
+            status: FileDiffStatus::Deleted,
+            more: false,
+        },
+    ]
+}
+
+fn sample_panels(magic_unavailable: bool) -> PanelSnapshot {
+    PanelSnapshot {
+        context: ContextUsage {
+            tokens: Some(42_300),
+            limit: Some(128_000),
+            percent: Some(33),
+            step_breakdown: Some(TokenBreakdown {
+                input: 12_400,
+                output: 3_100,
+                reasoning: 800,
+                cache_read: 24_000,
+                cache_write: 2_000,
+            }),
+            step_model: Some(ModelRef { provider: "anthropic".into(), id: "claude-sonnet-4".into(), variant: None }),
+            compacted_waiting: false,
+            total_cost_nanos: 142_000_000,
+            root_cost_nanos: 112_000_000,
+            descendant_cost_nanos: 30_000_000,
+            descendant_count: 2,
+        },
+        mcp: McpLoadState::Ready(vec![
+            McpServer { name: "github".into(), title: Some("GitHub".into()), status: McpStatus::Connected },
+            McpServer {
+                name: "linear".into(),
+                title: Some("Linear".into()),
+                status: McpStatus::NeedsAuth("OAuth token expired".into()),
+            },
+            McpServer {
+                name: "postgres".into(),
+                title: None,
+                status: McpStatus::Failed("Connection refused on 5432".into()),
+            },
+            McpServer { name: "slack".into(), title: Some("Slack".into()), status: McpStatus::Disabled },
+        ]),
+        todos: vec![
+            TodoItem { content: "Compute context tokens & descendant cost".into(), status: TodoStatus::Completed },
+            TodoItem {
+                content: "Render Magic Context stacked bar and status popup".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                content: "Wire latest-turn diff overlay with Switch patch colours".into(),
+                status: TodoStatus::Pending,
+            },
+            TodoItem { content: "Legacy LSP poll (unsupported in v2)".into(), status: TodoStatus::Cancelled },
+        ],
+        diff: DiffLoadState::Ready(sample_diff_files()),
+        magic_sidebar: if magic_unavailable {
+            MagicContextSidebarState::Unavailable(UnavailableReason::NotTracked { paused: true })
+        } else {
+            MagicContextSidebarState::Ready(Box::new(sample_sidebar_snapshot()))
+        },
+        magic_detail: if magic_unavailable {
+            MagicContextDetailState::Unavailable {
+                reason: UnavailableReason::NotTracked { paused: true },
+                server_version: Some("0.49.143".into()),
+            }
+        } else {
+            MagicContextDetailState::Ready(Box::new(sample_status_detail()))
+        },
+    }
+}
+
+fn sample_pane(magic_unavailable: bool) -> OpenCodePane {
+    let status = Status {
+        link: LinkState::Ready { version: "2.5.1".into() },
+        run: RunState::Idle,
+        session: Some("ses_shot_001".into()),
+        project: Some("proj_shot".into()),
+        title: Some("Side panel parity".into()),
+        agent: Some("build".into()),
+        model: Some(ModelRef { provider: "anthropic".into(), id: "claude-sonnet-4".into(), variant: None }),
+        agents: vec![AgentInfo { id: "build".into(), name: "Build".into() }],
+        models: vec![ModelInfo {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-4".into(),
+            name: "Claude Sonnet 4".into(),
+            variants: Vec::new(),
+        }],
+        loaded: true,
+        panels: sample_panels(magic_unavailable),
+        ..Status::default()
+    };
+    let items = vec![
+        (
+            ItemId { offset: 1, block: 0 },
+            Item {
+                timestamp: Some("2026-12-16T04:20:00Z".into()),
+                kind: ItemKind::Prompt {
+                    text: "Add the OpenCode side panel with context usage, MCP status, to-dos, turn diffs, and Magic Context.".into(),
+                    uuid: None,
+                    pastes: Vec::new(),
+                    pictures: Vec::new(),
+                    synthetic: false,
+                    queued: false,
+                },
+            },
+        ),
+        (
+            ItemId { offset: 2, block: 0 },
+            Item {
+                timestamp: Some("2026-12-16T04:20:15Z".into()),
+                kind: ItemKind::Assistant {
+                    markdown: "Done — the right-hand side rail now tracks context tokens and descendant cost, MCP server status, `todowrite` items, latest-turn changed files with an inline diff overlay, and Magic Context's stacked breakdown bar plus status detail popup.".into(),
+                    thought: false,
+                },
+            },
+        ),
+    ];
+    let port = ShotPort::with_updates(vec![
+        Update::Items { reset: true, upsert: items, remove: Vec::new() },
+        Update::Status(Box::new(status)),
+    ]);
+    OpenCodePane::new(port, PathBuf::from(r"C:\work\claude-switch"), String::new())
+}
+
+fn render_pane(pane: &mut OpenCodePane, dark: bool) -> Bitmap {
+    let pal = if dark { &DARK } else { &LIGHT };
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new((W * SCALE) as u32, (H * SCALE) as u32);
+    let now = Instant::now();
+    {
+        let mut p = Painter::new(&mut bmp, &mut gfx, SCALE);
+        pane.draw(&mut p, pal, Rect::new(0.0, 0.0, W, H), now, false, true);
+    }
+    bmp
+}
+
+#[test]
+#[ignore = "writes offscreen light/dark screenshots of OpenCode side panel, diff view, and Magic Context popup"]
+fn opencode_panels_shots() {
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        // 1. Full pane with side panel open (Context, Magic Context stacked bar, To-dos, Changed files, MCP).
+        let mut pane = sample_pane(false);
+        pane.set_panel_open(true);
+        let bmp = render_pane(&mut pane, dark);
+        bmp.write_png(&dir.join(format!("opencode-side-panel-{theme}.png"))).unwrap();
+
+        // 2. Diff View overlay open from Changed files.
+        let mut diff_pane = sample_pane(false);
+        diff_pane.set_panel_open(true);
+        diff_pane.open_diff_overlay(0);
+        let bmp = render_pane(&mut diff_pane, dark);
+        bmp.write_png(&dir.join(format!("opencode-diff-overlay-{theme}.png"))).unwrap();
+
+        // 3. Magic Context Status Detail popup open.
+        let mut mc_pane = sample_pane(false);
+        mc_pane.set_panel_open(true);
+        mc_pane.open_magic_popup();
+        let bmp = render_pane(&mut mc_pane, dark);
+        bmp.write_png(&dir.join(format!("opencode-magic-context-popup-{theme}.png"))).unwrap();
+
+        // 4. Magic Context Unavailable state + collapsed panel toggle chip.
+        let mut unavail_pane = sample_pane(true);
+        unavail_pane.set_panel_open(true);
+        let bmp = render_pane(&mut unavail_pane, dark);
+        bmp.write_png(&dir.join(format!("opencode-magic-unavailable-{theme}.png"))).unwrap();
+
+        let mut collapsed_pane = sample_pane(false);
+        collapsed_pane.set_panel_open(false);
+        let bmp = render_pane(&mut collapsed_pane, dark);
+        bmp.write_png(&dir.join(format!("opencode-panel-collapsed-{theme}.png"))).unwrap();
+    }
+    eprintln!("Wrote OpenCode panel screenshots to: {}", dir.display());
+}
