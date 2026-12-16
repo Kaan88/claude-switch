@@ -3218,3 +3218,85 @@ fn queued_take_back(try_move: bool) {
         "stale Queued status must not drop staged Take Back intent before ack"
     );
 }
+
+fn parked_terminal() -> Entry {
+    let mut row = Entry::opencode(std::env::temp_dir(), true);
+    row.opencode_companion = Some("ses_parked".into());
+    row.parked_chat = Some(super::super::OpenCodeChatRow {
+        session: row.opencode_companion.clone(),
+        planned_session: None,
+        project: None,
+        draft: Some("parked draft".into()),
+        unsent: vec![crate::opencode_chat::types::Unsent::new("msg_keep", "keep this")],
+    });
+    row
+}
+
+#[test]
+fn parked_work_survives_private_close_and_offer_expiry() {
+    let Fixture { _scratch: _keep, mut app, file } = fixture("cs-parked-private");
+    let mut row = parked_terminal();
+    app.source = Source::Demo;
+    app.restore_opencode(row.clone());
+    app.source = app_source(&file);
+    app.restore.second_window = true;
+    app.flush_private_tabs().unwrap();
+    let side = file.with_file_name(&side_files(&file)[0]);
+    assert_eq!(decode(&std::fs::read_to_string(side).unwrap())[0].parked(), row.parked());
+    row.offered = 3;
+    row.parked_chat.as_mut().unwrap().draft = None;
+    let mut deferred = VecDeque::new();
+    assert!(super::super::offer::partition(vec![row.clone()], &mut deferred).is_empty());
+    assert_eq!(deferred[0].parked(), row.parked());
+}
+
+#[test]
+fn unanswered_parked_offer_survives_matching_terminal() {
+    for known in [false, true] {
+        let mut offered = parked_terminal();
+        if !known {
+            offered.opencode_companion = None;
+        }
+        let mut open = offered.clone();
+        open.parked_chat = None;
+        let rows = union(vec![open], [offered.clone()]);
+        let again = union(rows, [offered.clone()]);
+        assert_eq!(again.len(), 2);
+        assert_eq!(decode(&encode(again))[1].parked(), offered.parked());
+    }
+}
+
+#[test]
+fn unresolved_terminal_warns_before_discarding_parked_messages() {
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    app.restore_opencode(row.clone());
+    let id = app.tabs.active.unwrap();
+    assert!(app.tabs.shown().unwrap().opencode_lookup.is_some());
+    assert_eq!(rows(&app.tabs, true)[0].parked(), row.parked());
+    app.ask_close_tab(id);
+    assert!(
+        matches!(app.dialog,Some(crate::dialogs::Dialog::Confirm {ref text,..}) if text.contains("draft") && text.contains("may not have reached"))
+    );
+    assert!(app.tabs.get(id).is_some());
+}
+
+#[test]
+fn duplicate_restore_keeps_claude_focus() {
+    use crate::opencode_chat::types::Attach;
+    let mut app = AppState::new(Source::Demo, None, Default::default());
+    let row = parked_terminal();
+    let chat = app
+        .open_opencode_chat_tab(
+            Attach { folder: row.cwd.clone(), session: row.opencode_companion.clone(), ..Default::default() },
+            None,
+        )
+        .unwrap();
+    app.restore_opencode(row.clone());
+    let pending = app.tabs.active.unwrap();
+    let claude = open_tab(&mut app, A);
+    app.drain_opencode_lookups(Instant::now());
+    assert!(app.tabs.get(pending).is_none());
+    assert_eq!(app.tabs.active, Some(claude));
+    assert_eq!(app.tabs.get(chat).unwrap().opencode_chat.as_ref().unwrap().draft().as_deref(), Some("parked draft"));
+}

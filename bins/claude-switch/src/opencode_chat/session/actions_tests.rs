@@ -730,7 +730,7 @@ fn staged_revert_blocks_automatic_retries_compact_slash_resend_and_unconfirmed_s
     h.put_backs.clear();
 
     // 3. Command::Resend ("Send again") -> blocked!
-    h.feed(Input::Command(Command::Resend("msg_fail".into())));
+    h.feed(Input::Command(Command::Resend { operation: 0, id: "msg_fail".into() }));
     assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
 
     // 4. Command::Compact -> blocked!

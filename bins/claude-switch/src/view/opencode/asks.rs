@@ -407,6 +407,19 @@ pub struct Asks {
 }
 
 impl Asks {
+    pub(crate) fn has_drafts(&self) -> bool {
+        self.reject_fields.values().any(|entry| !entry.field.text().is_empty())
+            || self.drafts.values().flat_map(|form| &form.fields).any(|field| {
+                field.text_entry().is_some_and(|entry| !entry.field.text().is_empty())
+                    || match field {
+                        FieldDraft::One { selected, .. } => selected.is_some(),
+                        FieldDraft::Many { checked, .. } => checked.contains(&true),
+                        FieldDraft::YesNo(value) => value.is_some(),
+                        FieldDraft::Text(_) => false,
+                    }
+            })
+    }
+
     /// Carry only editable answers. Cards, authorization and pointer state must
     /// come from the newly verified session.
     pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {

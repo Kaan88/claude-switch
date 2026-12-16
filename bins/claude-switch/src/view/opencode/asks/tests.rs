@@ -1580,6 +1580,15 @@ fn unseen_form_introduction_blocks_mouse_and_keyboard_submit_until_reviewed() {
 
 #[test]
 fn verified_move_keeps_form_answers_and_rejection_until_cards_reload() {
+    check_inherited_answers(false);
+}
+
+#[test]
+fn flip_keeps_form_answers_and_rejection_until_cards_reload() {
+    check_inherited_answers(true);
+}
+
+fn check_inherited_answers(flip: bool) {
     use crate::opencode_chat::types::{Attach, Port, SessionTarget, Update};
     use crate::opencode_chat_tab::HostAction;
     use crate::view::opencode::OpenCodePane;
@@ -1608,7 +1617,14 @@ fn verified_move_keeps_form_answers_and_rejection_until_cards_reload() {
     old.drafts.get_mut(&draft_key(&form)).unwrap().fields[1].text_entry_mut().unwrap().field.set_text("answer");
     old.reject_fields.get_mut(&draft_key(&perm)).unwrap().field.set_text("reason");
     old.suspend();
-    let source = app.open_opencode_chat_tab(Attach { folder: "C:/new".into(), ..Default::default() }, None).unwrap();
+    let source = if flip {
+        app.opencode_terminal_warned = true;
+        app.flip_opencode(id);
+        app.flip_opencode(id);
+        id
+    } else {
+        app.open_opencode_chat_tab(Attach { folder: "C:/new".into(), ..Default::default() }, None).unwrap()
+    };
     let target = SessionTarget { id: "ses_1".into(), project: None };
     app.apply_opencode_actions(source, Instant::now(), vec![HostAction::OpenSession(Some(target))]);
     assert_eq!(app.tabs.active, Some(id));

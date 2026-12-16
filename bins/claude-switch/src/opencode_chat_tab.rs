@@ -419,6 +419,27 @@ pub enum Transition {
     Attaching,
 }
 
+impl crate::tabs::Tab {
+    /// Exactly one owner: while attaching, edits belong to the new pane;
+    /// during lookup, in the terminal and in the picker they belong to the tab.
+    pub(crate) fn parked_work(&self) -> Option<(Attach, Option<String>)> {
+        if self.flipping == Some(Transition::Attaching) {
+            let pane = self.opencode_chat.as_ref()?;
+            Some((pane.attach(), pane.draft()))
+        } else {
+            self.parked_chat.clone()
+        }
+    }
+
+    fn park_answers(&mut self) {
+        if let Some(old) = self.opencode_chat.as_mut().and_then(|pane| pane.asks_mut())
+            && old.has_drafts()
+        {
+            self.parked_answers.get_or_insert_with(Default::default).inherit_drafts(old);
+        }
+    }
+}
+
 impl AppState {
     pub(crate) fn flip_opencode(&mut self, id: u64) {
         let Some(tab) = self.tabs.get(id) else { return };
@@ -434,10 +455,8 @@ impl AppState {
             if tab.flipping.is_some() {
                 let tab = self.tabs.get_mut(id).unwrap();
                 if tab.flipping == Some(Transition::Attaching) {
-                    tab.parked_chat = Some((
-                        tab.opencode_chat.as_ref().unwrap().attach(),
-                        tab.opencode_chat.as_ref().unwrap().draft(),
-                    ));
+                    tab.park_answers();
+                    tab.parked_chat = tab.parked_work();
                 }
                 tab.opencode_chat = None;
                 tab.flipping = None;
@@ -490,6 +509,7 @@ impl AppState {
             Ok(term) => {
                 let tab = self.tabs.get_mut(id).unwrap();
                 tab.term = term;
+                tab.park_answers();
                 tab.opencode_chat = None;
                 tab.pending_opencode = None;
                 tab.opencode_companion = session;
@@ -513,32 +533,31 @@ impl AppState {
             self.toast("This session is already open in another chat tab.".into(), Instant::now());
             return;
         }
-        let saved = if tab.flipping == Some(Transition::Attaching) {
-            Some((old.attach(), old.draft()))
-        } else {
-            tab.parked_chat.clone()
-        };
+        let saved = tab.parked_work();
         let mut draft = None;
+        let tab = self.tabs.get_mut(id).unwrap();
+        if tab.flipping == Some(Transition::Attaching) {
+            tab.park_answers();
+        }
         if let Some((saved, text)) = saved {
             if saved.session == attach.session {
                 attach.unsent = saved.unsent;
                 attach.planned_session = saved.planned_session;
                 draft = text;
-            } else if text.is_some() || !saved.unsent.is_empty() {
-                let before = self.tabs.active;
-                if let Err(e) = self.open_opencode_chat_tab(saved, text) {
-                    self.error("Could not keep the previous draft", e);
-                    return;
-                }
-                if let Some(active) = before {
-                    self.show_tab(active);
-                }
+            } else if let Err(e) = self.keep_chat_in_background(id, saved, text) {
+                self.error("Could not keep the previous draft", e);
+                return;
             }
         }
         let mut pane = self.new_chat_pane(attach, draft);
         pane.focus(Instant::now(), self.window_focused && self.tabs.active == Some(id));
         let tab = self.tabs.get_mut(id).unwrap();
         tab.parked_chat = None;
+        if let Some(mut answers) = tab.parked_answers.take()
+            && let Some(new) = pane.asks_mut()
+        {
+            new.inherit_drafts(&mut answers);
+        }
         tab.opencode_chat = Some(pane);
         tab.flipping = Some(Transition::Attaching);
         self.advance_chat(id, Instant::now());
@@ -589,7 +608,30 @@ impl AppState {
     /// Opens an OpenCode chat tab for `attach` (with optional restored `draft`) and shows it.
     /// Uses an empty terminal (no subprocess); demo mode starts nothing.
     pub fn open_opencode_chat_tab(&mut self, attach: Attach, draft: Option<String>) -> Result<u64, String> {
-        self.open_native_chat(attach, draft, false)
+        self.open_native_chat(attach, draft, false, None)
+    }
+
+    /// Keep displaced work without activating it. The pane about to be replaced
+    /// must never be the destination of its own saved draft.
+    pub(crate) fn keep_chat_in_background(
+        &mut self,
+        source: u64,
+        attach: Attach,
+        draft: Option<String>,
+    ) -> Result<(), String> {
+        if draft.is_none()
+            && attach.unsent.is_empty()
+            && self.tabs.get(source).is_none_or(|t| t.parked_answers.is_none())
+        {
+            return Ok(());
+        }
+        let id = self.open_native_chat(attach, draft, false, Some(source))?;
+        if let Some(mut answers) = self.tabs.get_mut(source).and_then(|t| t.parked_answers.take())
+            && let Some(new) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()).and_then(|p| p.asks_mut())
+        {
+            new.inherit_drafts(&mut answers);
+        }
+        Ok(())
     }
 
     fn open_native_chat(
@@ -597,16 +639,18 @@ impl AppState {
         mut attach: Attach,
         mut draft: Option<String>,
         verified_choice: bool,
+        background_for: Option<u64>,
     ) -> Result<u64, String> {
         let mut moved = None;
         // A planned id can already have appeared in the server's list while the first
         // send is still being acknowledged. Treat it as the same tab, case sensitively.
         if let Some(sid) = attach.session.as_ref().or(attach.planned_session.as_ref())
             && let Some(tab) = self.tabs.list.iter_mut().find(|t| {
-                t.opencode_chat.as_ref().is_some_and(|pane| {
-                    let a = pane.attach();
-                    a.session.as_ref().or(a.planned_session.as_ref()) == Some(sid)
-                })
+                Some(t.id) != background_for
+                    && t.opencode_chat.as_ref().is_some_and(|pane| {
+                        let a = pane.attach();
+                        a.session.as_ref().or(a.planned_session.as_ref()) == Some(sid)
+                    })
             })
         {
             let pane = tab.opencode_chat.as_mut().unwrap();
@@ -633,7 +677,9 @@ impl AppState {
                     pane.merge_saved(draft.as_deref(), &attach.unsent);
                 }
                 let id = tab.id;
-                self.show_tab(id);
+                if background_for.is_none() {
+                    self.show_tab(id);
+                }
                 return Ok(id);
             }
         }
@@ -644,7 +690,7 @@ impl AppState {
         let label = crate::opencode_tab::label(&folder);
         let color = self.pal().muted;
         let mut pane = self.new_chat_pane(attach, draft);
-        if self.window_focused {
+        if self.window_focused && background_for.is_none() {
             pane.focus(Instant::now(), true);
         }
         if let Some(id) = moved {
@@ -667,14 +713,21 @@ impl AppState {
             return Ok(id);
         }
         let before = self.tabs.active;
-        let id = self.tabs.open(NewTab { label, color, session: None, account: None }, Term::empty(self.grid));
+        let new = NewTab { label, color, session: None, account: None };
+        let id = if background_for.is_some() {
+            self.tabs.open_background(new, Term::empty(self.grid))
+        } else {
+            self.tabs.open(new, Term::empty(self.grid))
+        };
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.opencode = Some(folder.clone());
             tab.folder = Some(folder);
             tab.opencode_chat = Some(pane);
         }
-        self.report_switch(before);
-        self.see_shown();
+        if background_for.is_none() {
+            self.report_switch(before);
+            self.see_shown();
+        }
         Ok(id)
     }
 
@@ -977,14 +1030,11 @@ impl AppState {
             && tab.flipping == Some(Transition::Picking)
             && (out.checkpoint_send || tab.opencode_chat.as_ref().is_some_and(|p| p.draft().is_some()))
         {
-            if let Some((saved, draft)) = tab.parked_chat.clone()
-                && (draft.is_some() || !saved.unsent.is_empty())
+            if let Some((saved, draft)) = tab.parked_work()
+                && let Err(e) = self.keep_chat_in_background(tab_id, saved, draft)
             {
-                if let Err(e) = self.open_opencode_chat_tab(saved, draft) {
-                    self.error("Could not keep the previous draft", e);
-                    return;
-                }
-                self.show_tab(tab_id);
+                self.error("Could not keep the previous draft", e);
+                return;
             }
             let tab = self.tabs.get_mut(tab_id).unwrap();
             tab.parked_chat = None;
@@ -1031,9 +1081,12 @@ impl AppState {
                         self.choose_flip(tab_id, Attach { folder, session, project, ..Default::default() });
                         continue;
                     }
-                    if let Err(e) =
-                        self.open_native_chat(Attach { folder, session, project, ..Default::default() }, None, true)
-                    {
+                    if let Err(e) = self.open_native_chat(
+                        Attach { folder, session, project, ..Default::default() },
+                        None,
+                        true,
+                        None,
+                    ) {
                         self.error("Could not open OpenCode chat", e);
                     } else if let Some(source) = self.tabs.get_mut(tab_id) {
                         if let Some(pane) = &mut source.opencode_chat {

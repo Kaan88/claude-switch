@@ -67,6 +67,10 @@ pub(super) fn key(row: &Entry) -> String {
                 format!("opencode-chat\nblank\n{}\n{draft}\n{unsent:?}", folder_key(&row.cwd))
             }
         }
+    } else if row.parked_chat.is_some() && row.has_saved_draft() {
+        // A folder or a launch hint cannot identify the work behind a terminal.
+        // Only an identical copy (apart from focus and offer age) can replace it.
+        row.answer_key()
     } else if let Some(sid) = &row.opencode_companion {
         format!("opencode-terminal\nsession\n{sid}")
     } else if row.opencode {
@@ -108,12 +112,7 @@ pub(super) fn partition(rows: Vec<Entry>, deferred: &mut std::collections::VecDe
 impl AppState {
     pub(super) fn update_retry_rows(&self) -> Vec<Entry> {
         // Both an unresolved terminal and an unconfirmed picker still own the offer.
-        let pending = self
-            .tabs
-            .list
-            .iter()
-            .filter_map(|tab| tab.pending_opencode.as_ref().map(|saved| saved.row.clone()))
-            .collect();
+        let pending = self.tabs.list.iter().filter_map(|tab| tab.pending_terminal_row()).collect();
         self.rows_to_save(pending).into_iter().filter(|row| row.offered == UPDATE_RETRY).collect()
     }
 

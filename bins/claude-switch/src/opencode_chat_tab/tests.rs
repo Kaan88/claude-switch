@@ -858,3 +858,37 @@ fn flip_keeps_terminal_until_selected_chat_has_attached() {
     assert!(tab.opencode_companion.is_none() && tab.flipping.is_none());
     assert_eq!(tab.id, id);
 }
+
+#[test]
+fn changing_session_during_attachment_keeps_previous_work() {
+    let mut app = demo();
+    app.opencode_terminal_warned = true;
+    let folder = app.sessions[0].cwd.clone();
+    let spy = Rc::new(RefCell::new(SpyLog { connecting: true, ..Default::default() }));
+    app.opencode_pane_factory = Some(Box::new(move |a, d, _| Box::new(SpyPane::new(a, d, spy.clone()))));
+    let attach = Attach {
+        folder,
+        session: Some("ses_old".into()),
+        unsent: vec![Unsent::new("msg_old", "unsent")],
+        ..Default::default()
+    };
+    let id = app.open_opencode_chat_tab(attach.clone(), Some("original draft".into())).unwrap();
+    app.flip_opencode(id);
+    app.flip_opencode(id);
+    for sid in ["ses_old", "ses_new"] {
+        app.apply_opencode_actions(
+            id,
+            Instant::now(),
+            vec![HostAction::OpenSession(Some(crate::opencode_chat::types::SessionTarget {
+                id: sid.into(),
+                project: None,
+            }))],
+        );
+        assert!(app.tabs.shown().unwrap().flipping == Some(Transition::Attaching));
+    }
+    assert_eq!(app.tabs.active, Some(id));
+    assert_eq!(app.tabs.shown().unwrap().opencode_chat_session().as_deref(), Some("ses_new"));
+    let old = app.tabs.list.iter().find(|t| t.id != id).unwrap().opencode_chat.as_ref().unwrap();
+    assert_eq!(old.attach(), attach);
+    assert_eq!(old.draft().as_deref(), Some("original draft"));
+}

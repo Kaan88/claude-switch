@@ -212,6 +212,7 @@ pub struct Chat {
     scheduled_wake: Option<Instant>,
     last_status: Option<Status>,
     acknowledged_operation: u64,
+    handover_id: Option<String>,
 }
 
 impl Chat {
@@ -276,6 +277,7 @@ impl Chat {
             scheduled_wake: None,
             last_status: None,
             acknowledged_operation: 0,
+            handover_id: None,
         }
     }
 
@@ -1991,10 +1993,11 @@ impl Chat {
         {
             return;
         }
+        let handover = matches!(command, Command::Handover { .. });
         match command {
             Command::CheckSession { request, session } => self.check_session(request, session, effects),
             Command::ListSessions { request } => self.list_sessions(request, effects),
-            Command::Send { operation, id, text } => {
+            Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.acknowledged_operation = operation;
                 if id.is_empty() || text.trim().is_empty() {
                     return;
@@ -2014,6 +2017,9 @@ impl Chat {
                     return;
                 }
                 let has_session = self.session.is_some();
+                if handover {
+                    self.handover_id = Some(id.clone());
+                }
                 self.outbox.enqueue_new(id, text, has_session);
                 if has_session {
                     self.dispatch_pending_sends(now, effects);
@@ -2083,7 +2089,8 @@ impl Chat {
                     }
                 }
             }
-            Command::Resend(id) => {
+            Command::Resend { operation, id } => {
+                self.acknowledged_operation = operation;
                 if id.starts_with(crate::opencode_chat::types::ACTION_ID_PREFIX) {
                     self.notice =
                         Some("Check the conversation and take back the command before running it again.".to_owned());
@@ -2817,6 +2824,20 @@ impl Chat {
     fn flush_updates(&mut self, effects: &mut Vec<Effect>) {
         if let Some(items_update) = self.conversation.take_update() {
             effects.push(Effect::Update(items_update));
+        }
+        // A first prompt that definitely failed belongs in the composer. A lost
+        // reply is still an outbox operation and must be reconciled under its ID.
+        if let Some(id) = &self.handover_id {
+            if let Some(pos) = self.outbox.entries.iter().position(|e| &e.id == id) {
+                if let send::OutPhase::Failed(reason) = &self.outbox.entries[pos].phase {
+                    self.notice = Some(reason.clone());
+                    let entry = self.outbox.entries.remove(pos);
+                    self.handover_id = None;
+                    self.return_prompt(entry.id, entry.text, effects);
+                }
+            } else {
+                self.handover_id = None;
+            }
         }
         let status = self.current_status();
         if self.last_status.as_ref() != Some(&status) {

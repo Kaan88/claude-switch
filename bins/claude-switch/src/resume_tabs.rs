@@ -574,7 +574,7 @@ impl Entry {
 
     fn has_saved_draft(&self) -> bool {
         self.draft.is_some()
-            || self.opencode_chat.as_ref().is_some_and(|oc| oc.draft.is_some() || !oc.unsent.is_empty())
+            || self.opencode_chat.iter().chain(&self.parked_chat).any(|oc| oc.draft.is_some() || !oc.unsent.is_empty())
     }
 }
 
@@ -599,13 +599,34 @@ fn folder_default_of(row: &Value) -> Option<(PathBuf, App, bool)> {
     folder.is_absolute().then_some((folder, app, value["byOwner"].as_bool()?))
 }
 
-fn parked_row((a, d): &(crate::opencode_chat::types::Attach, Option<String>)) -> OpenCodeChatRow {
+impl crate::tabs::Tab {
+    // A pending lookup holds launch metadata only. The same parked work is
+    // visible to close prompts, switching and persistence throughout restore.
+    fn reserve_terminal(&mut self, mut row: Entry, candidate: Option<SessionTarget>) {
+        self.parked_chat = row.parked();
+        row.parked_chat = None;
+        self.pending_opencode = Some(Box::new(PendingTerminal { row, candidate }));
+    }
+
+    fn pending_terminal_row(&self) -> Option<Entry> {
+        let mut row = self.pending_opencode.as_ref()?.row.clone();
+        row.parked_chat = self.parked_work().map(parked_row);
+        if row.parked_chat.is_some()
+            && let Some(chat) = row.opencode_chat.take()
+        {
+            row.opencode_companion = chat.session;
+        }
+        Some(row)
+    }
+}
+
+fn parked_row((a, draft): (crate::opencode_chat::types::Attach, Option<String>)) -> OpenCodeChatRow {
     OpenCodeChatRow {
-        session: a.session.clone(),
-        planned_session: a.planned_session.clone(),
-        project: a.project.clone(),
-        draft: d.clone(),
-        unsent: a.unsent.clone(),
+        session: a.session,
+        planned_session: a.planned_session,
+        project: a.project,
+        draft,
+        unsent: a.unsent,
     }
 }
 
@@ -870,6 +891,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
             || t.term.ended.is_none()
             || t.lost.is_some()
             || t.parked_chat.is_some()
+            || t.flipping.is_some()
             || t.term.ended_at.is_none_or(|at| at.elapsed() <= ENDED_KEPT)
             || draft_of_tab(t).is_some()
     };
@@ -960,15 +982,14 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
         .iter()
         .filter(|t| kept(t))
         .filter_map(|t| {
-            if let Some(saved) = &t.pending_opencode
-                && (t.opencode_lookup.is_some() || t.flipping == Some(crate::opencode_chat_tab::Transition::Picking))
+            if (t.opencode_lookup.is_some() || t.flipping.is_some())
+                && let Some(mut row) = t.pending_terminal_row()
             {
-                return Some(Entry { active: tabs.active == Some(t.id), ..saved.row.clone() });
+                row.active = tabs.active == Some(t.id);
+                return Some(row);
             }
             if let Some(pane) = &t.opencode_chat
-                && (t.flipping != Some(crate::opencode_chat_tab::Transition::Picking)
-                    || pane.draft().is_some()
-                    || !pane.attach().unsent.is_empty())
+                && t.flipping.is_none()
             {
                 let attach = pane.attach();
                 let session = attach.session.filter(|s| crate::opencode_chat_tab::valid_id(s));
@@ -980,32 +1001,26 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                 let project = attach.project.filter(|s| crate::opencode_chat_tab::valid_id(s));
                 let draft = pane.draft().filter(|s| !s.is_empty());
                 let unsent = clean_oc_unsent(&attach.unsent);
-                if let Some(saved) = &t.pending_opencode
+                if let Some(saved) = t.pending_terminal_row()
                     && session.is_none()
                     && draft.is_none()
                     && unsent.is_empty()
                 {
-                    return Some(Entry { active: tabs.active == Some(t.id), ..saved.row.clone() });
+                    return Some(Entry { active: tabs.active == Some(t.id), ..saved });
                 }
                 let chat = OpenCodeChatRow { session, planned_session, project, draft, unsent };
-                if t.flipping == Some(crate::opencode_chat_tab::Transition::Attaching) {
-                    // A failed connection still has a terminal to go back to.
-                    return Some(Entry {
-                        parked_chat: Some(chat),
-                        opencode_companion: t.opencode_companion.clone(),
-                        panes: crate::panes::saved::save(&t.panes),
-                        ..Entry::opencode(attach.folder, tabs.active == Some(t.id))
-                    });
-                }
                 return Some(Entry::opencode_chat(attach.folder, tabs.active == Some(t.id), chat, 0));
             }
             match &t.opencode {
-                Some(folder) if launched || t.term.ended.is_none() || t.parked_chat.is_some() => {
+                Some(folder)
+                    if launched || t.term.ended.is_none() || t.parked_chat.is_some() || t.flipping.is_some() =>
+                {
                     // A companion terminal opened from a chat tab is restored only if its chat
                     // tab is no longer open; keep its exact session id so restore never falls back
                     // to `--continue` or launches without a click.
                     if !t.panes.is_split()
                         && t.parked_chat.is_none()
+                        && t.flipping.is_none()
                         && t.opencode_companion.as_deref().is_some_and(|sid| chat_sessions.contains(sid))
                     {
                         return None;
@@ -1014,7 +1029,7 @@ fn rows(tabs: &Tabs, launched: bool) -> Vec<Entry> {
                         t.opencode_companion.clone().filter(|s| crate::opencode_chat_tab::valid_id(s));
                     Some(Entry {
                         opencode_companion,
-                        parked_chat: t.parked_chat.as_ref().map(parked_row),
+                        parked_chat: t.parked_work().map(parked_row),
                         panes: crate::panes::saved::save(&t.panes),
                         ..Entry::opencode(folder.clone(), tabs.active == Some(t.id))
                     })
@@ -2313,7 +2328,7 @@ impl AppState {
             if item.active {
                 self.restore.active = Some(id);
             }
-            tab.pending_opencode = Some(Box::new(PendingTerminal { row: item, candidate }));
+            tab.reserve_terminal(item, candidate);
             self.start_opencode_lookup(id, self.restore.automatic);
             return;
         }
@@ -2342,7 +2357,6 @@ impl AppState {
         let saved = &tab.pending_opencode.as_ref()?.row;
         let hint = saved.saved_opencode_id().map(str::to_owned);
         let panes = saved.panes.clone();
-        tab.parked_chat = saved.parked();
         tab.opencode_lookup = None;
         if let Some(panes) = panes {
             let before = self.tabs.active;
@@ -2358,7 +2372,6 @@ impl AppState {
         let tab = self.tabs.get_mut(id).unwrap();
         let pending = tab.pending_opencode.as_mut().unwrap();
         pending.candidate = pending.row.saved_opencode_id().map(|sid| SessionTarget { id: sid.into(), project: None });
-        pending.row.parked_chat = tab.parked_chat.as_ref().map(parked_row);
         pending.row.panes = None; // Already reopened as separate shells.
         tab.opencode_chat = None;
         tab.flipping = None;
@@ -2500,10 +2513,8 @@ impl AppState {
         {
             let other = other.id;
             let panes = item.panes.clone();
-            if let Some((saved, draft)) = item.parked()
-                && (draft.is_some() || !saved.unsent.is_empty())
-            {
-                self.open_opencode_chat_tab(saved, draft)?;
+            if let Some((saved, draft)) = tab.parked_work() {
+                self.keep_chat_in_background(id, saved, draft)?;
             }
             let message = format!("{} (duplicate session already open)", self.tabs.get(id).unwrap().label);
             if self.tabs.active == Some(id) {
@@ -2523,7 +2534,6 @@ impl AppState {
         tab.opencode_companion = session;
         tab.opencode_lookup = None;
         let saved = tab.pending_opencode.take().unwrap();
-        tab.parked_chat = saved.row.parked();
         if let Some(panes) = &saved.row.panes {
             self.restore_panes(id, panes);
         }
@@ -2570,11 +2580,9 @@ impl AppState {
         let id = self.browse_project_chat(item.cwd.clone(), item.opencode_companion.clone())?;
         if item.parked_chat.is_some() {
             let tab = self.tabs.get_mut(id).unwrap();
-            tab.parked_chat = item.parked();
             tab.flipping = Some(crate::opencode_chat_tab::Transition::Picking);
         }
-        self.tabs.get_mut(id).unwrap().pending_opencode =
-            Some(Box::new(PendingTerminal { row: item.clone(), candidate: None }));
+        self.tabs.get_mut(id).unwrap().reserve_terminal(item.clone(), None);
         Ok(id)
     }
 

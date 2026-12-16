@@ -20,15 +20,22 @@ as the fallback. There is no web view or OpenCode crate dependency.
   actions appear in the tab menu and command palette. Switching keeps the tab in place and leaves
   the default alone. Switch asks once before launching `opencode --session`, which can replace a
   running server of another version. A blank chat starts a fresh terminal. Wait for pending sends
-  and Take Back requests to be confirmed before switching.
+  (including **Send again**) and Take Back requests to be confirmed before switching.
 - The terminal keeps the draft, including text returned by Take Back, and unsent messages with
   their original IDs. Choose the same conversation in the project picker to recover them without
   sending. Choosing a different conversation opens any saved work in its own chat. **Started with**
   is a hint because the terminal can change sessions. The terminal stays alive until chat attaches.
-  Its split shells move to separate tabs.
+  Its split shells move to separate tabs. Unfinished answers and rejection reasons stay in memory
+  through a switch and return when OpenCode loads the matching requests.
+- A parked draft or unsent message stays recoverable while a terminal is reopening, even if
+  another terminal has the same folder or launch ID. Closing a second window saves this work
+  in its private recovery file. Ignoring the reopen offer leaves the work available for manual
+  retry. A late duplicate-session result keeps the selected tab in focus.
 - **In OpenCode** sends the handover text as the first message in a new chat in the original
   folder. It uses the message box's save-before-send path. If the connection or hand-off fails,
-  review the message in the box. Restarting never submits it. With chat off, the existing terminal
+  review the message in the box. A refusal to create the session or accept the prompt also
+  returns the text to the box. If a reply goes missing, Switch checks the original message ID
+  before offering a retry. Restarting never submits it. With chat off, the existing terminal
   prompt and long-prompt file handling apply.
 - In a native chat, type **/sessions** and press Enter, or use the **/ …** button. Search by title
   and use the arrow keys and Enter, or click a row. The picker shows root sessions in this folder

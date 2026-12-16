@@ -110,6 +110,7 @@ enum ImeSurface {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
     Send(Unsent),
+    Handover(Unsent),
     SendCommitRevert { record: Unsent, expected: RevertInfo },
     Slash { record: Unsent, name: String, text: String },
     Compact { record: Unsent, restore_draft: bool },
@@ -135,7 +136,7 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::Send(u) | StagedOpKind::Handover(u) | StagedOpKind::TakeBack(u) => u,
             StagedOpKind::SendCommitRevert { record, .. }
             | StagedOpKind::Slash { record, .. }
             | StagedOpKind::Compact { record, .. } => record,
@@ -540,6 +541,7 @@ impl OpenCodePane {
             let take_back = matches!(op.kind, StagedOpKind::TakeBack(_));
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
+                StagedOpKind::Handover(_) => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
                     Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
@@ -1109,8 +1111,13 @@ impl OpenCodePane {
         let mut out = Vec::with_capacity(self.status.outgoing.len() + staged_items.len());
         for item in self.status.outgoing.iter().chain(&staged_items) {
             let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
-            let effective_state =
-                if self.has_pending_or_staged_take_back(&item.id) { &SendState::Cancelling } else { &item.state };
+            let effective_state = if self.has_pending_or_staged_take_back(&item.id) {
+                &SendState::Cancelling
+            } else if self.staged_sends.iter().any(|s| s.record.id == item.id) {
+                &SendState::Sending
+            } else {
+                &item.state
+            };
             let (note, warn, buttons) = match effective_state {
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
                 SendState::Queued => (
@@ -1468,11 +1475,7 @@ impl OpenCodePane {
                     self.revert.open_commit_send(text, &rev, now);
                     return Some(PaneEvent::Redraw);
                 }
-                if self.status.session.is_none() && self.planned_session.is_none() {
-                    self.planned_session = Some(crate::opencode_chat::new_session_id());
-                }
-                let id = crate::opencode_chat::new_message_id();
-                self.stage_send(StagedOpKind::Send(Unsent::new(id, text)));
+                self.stage_prompt(text, false);
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::RunSlash { name, text, raw } => {
@@ -1564,6 +1567,14 @@ impl OpenCodePane {
             ComposerAction::Copy(text) => Some(PaneEvent::Copy(text)),
             ComposerAction::Cut(text) => Some(PaneEvent::Cut(text)),
         }
+    }
+
+    fn stage_prompt(&mut self, text: String, handover: bool) {
+        if self.status.session.is_none() && self.planned_session.is_none() {
+            self.planned_session = Some(crate::opencode_chat::new_session_id());
+        }
+        let record = Unsent::new(crate::opencode_chat::new_message_id(), text);
+        self.stage_send(if handover { StagedOpKind::Handover(record) } else { StagedOpKind::Send(record) });
     }
 
     fn stage_send(&mut self, kind: StagedOpKind) {
@@ -2037,14 +2048,19 @@ impl OpenCodePane {
                 match hit {
                     OutgoingHit::Resend(id) => {
                         if !self.has_pending_or_staged_take_back(&id)
-                            && self
-                                .status
-                                .outgoing
-                                .iter()
-                                .any(|o| o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_)))
-                            && !self.port.send(Command::Resend(id))
+                            && !self.staged_sends.iter().any(|s| s.record.id == id)
+                            && let Some(item) =
+                                self.status.outgoing.iter().find(|o| {
+                                    o.id == id && matches!(o.state, SendState::Uncertain | SendState::Failed(_))
+                                })
                         {
-                            self.composer.set_notice("Could not resend right now — try again.");
+                            let record = Unsent::new(id.clone(), item.text.clone());
+                            let operation = self.operation_token();
+                            if self.port.send(Command::Resend { operation, id }) {
+                                self.staged_sends.push(Submitted { operation, record });
+                            } else {
+                                self.composer.set_notice("Could not resend right now — try again.");
+                            }
                         }
                     }
                     OutgoingHit::TakeBack(id) => {
@@ -2537,7 +2553,7 @@ impl ChatPane for OpenCodePane {
         self.handover = Some(self.draft().to_owned());
     }
 
-    fn stage_handover(&mut self, now: Instant) -> bool {
+    fn stage_handover(&mut self, _now: Instant) -> bool {
         let Some(text) = self.handover.as_ref() else { return false };
         if text != self.draft() || self.status.session.is_some() || self.switching_blocked() {
             self.handover = None;
@@ -2553,9 +2569,11 @@ impl ChatPane for OpenCodePane {
             self.composer.set_notice("Handover not sent. Check the connection and send it from the box.");
             return false;
         }
-        let action = self.composer.try_send(&self.status, self.outgoing_count());
+        let ComposerAction::Send(text) = self.composer.try_send(&self.status, self.outgoing_count()) else {
+            return false;
+        };
         self.defer_checkpoint = true;
-        self.handle_composer_action(action, now);
+        self.stage_prompt(text, true);
         self.defer_checkpoint = false;
         self.has_untagged_staged_ops()
     }

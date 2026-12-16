@@ -914,7 +914,7 @@ fn not_sent_retries_once_connected_but_lost_never_auto_resends() {
     assert_eq!(h.status.outgoing[0].state, SendState::Uncertain);
 
     // Explicit user Resend sends the exact same ID again.
-    h.feed(Input::Command(Command::Resend(id1.clone())));
+    h.feed(Input::Command(Command::Resend { operation: 0, id: id1.clone() }));
     let (rt, rreq) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("explicit resend");
     assert!(matches!(rreq, Request::Prompt { id, text, .. } if id == id1 && text == "Ambiguous"));
     assert_eq!(h.prompt_count(), 2);
@@ -1860,7 +1860,8 @@ fn create_session_repeated_not_sent_ends_in_failed_and_can_be_resent() {
     assert_eq!(h.prompt_count(), 0);
 
     // User can Resend the failed message, which reuses the SAME session ID and then sends Prompt.
-    h.feed(Input::Command(Command::Resend(msg_id.clone())));
+    h.feed(Input::Command(Command::Resend { operation: 17, id: msg_id.clone() }));
+    assert_eq!(h.status.acknowledged_operation, 17);
     assert_eq!(h.status.outgoing[0].state, SendState::Sending);
     let (ct, creq) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("fresh CreateSession");
     let ses_id = match creq {
@@ -1894,7 +1895,7 @@ fn resend_during_lost_check_waits_for_result_for_delivered_queued_and_absent() {
         assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
         let (it, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
         // Click Resend BEFORE check answers: must NOT send a Prompt yet, nor duplicate check calls!
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         assert_eq!(h.prompt_count(), 1, "Resend during LostNeedCheck must wait for check");
         assert!(h.take_call(|r| matches!(r, Request::Message { .. } | Request::Inbox { .. })).is_none());
         (h, id, it)
@@ -1959,7 +1960,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     // Way 1: Resend then TakeBack -> TakeBack wins (absent -> PutBack, 0 further Prompts).
     {
         let (mut h, id, it) = start_check();
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         h.feed(Input::Command(Command::TakeBack { operation: 2, id }));
         h.reply(it, Ok(json!({"data": []})));
         let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
@@ -1973,7 +1974,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     {
         let (mut h, id, it) = start_check();
         h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         h.reply(it, Ok(json!({"data": []})));
         let (mt, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
         h.reply(mt, Err(RequestError::Refused { status: 404, tag: "NotFound".into(), message: "".into() }));
@@ -1986,7 +1987,7 @@ fn resend_and_take_back_during_lost_check_last_click_wins_both_ways() {
     {
         let (mut h, id, it) = start_check();
         h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.clone() }));
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         h.reply(
             it,
             Ok(json!({"data": [{"id": id, "type": "user", "payload": {"text": "Flip flop"}, "delivery": "steer"}]})),
@@ -2019,7 +2020,7 @@ fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
         assert_eq!(h.prompt_count(), 1);
 
         // User clicks Resend: must ask for the missing Message check (not hang and not send yet!).
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         assert_eq!(h.prompt_count(), 1);
         let (mt2, _) = h
             .take_call(|r| matches!(r, Request::Message { id: mid, .. } if mid == &id))
@@ -2043,7 +2044,7 @@ fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
         };
         h.reply(pt, Err(RequestError::Lost));
         let (it1, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
 
         h.reply(it1, Err(RequestError::Lost));
         assert_eq!(h.prompt_count(), 1, "lost check must never trigger Prompt");
@@ -2051,7 +2052,7 @@ fn lost_check_whose_own_answer_is_lost_does_not_hang_and_can_retry_check() {
         assert!(h.status.notice.as_deref().unwrap_or("").contains("Could not check"));
 
         // Clicking Resend again re-issues Inbox first, then Message, then sends!
-        h.feed(Input::Command(Command::Resend(id.clone())));
+        h.feed(Input::Command(Command::Resend { operation: 0, id: id.clone() }));
         let (it2, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).expect("fresh Inbox check");
         assert!(h.take_call(|r| matches!(r, Request::Message { .. })).is_none());
         h.reply(it2, Ok(json!({"data": []})));
@@ -2103,7 +2104,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     });
     // Clicking Resend before probe answers must NOT create a session or send!
     h2.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
-    h2.feed(Input::Command(Command::Resend("msg_first".into())));
+    h2.feed(Input::Command(Command::Resend { operation: 0, id: "msg_first".into() }));
     assert!(h2.take_call(|r| matches!(r, Request::CreateSession { .. })).is_none(), "must probe before CreateSession");
     assert_eq!(h2.prompt_count(), 0);
     let (probe_t, _) = h2
@@ -2153,7 +2154,7 @@ fn finding_1_duplicate_send_id_is_noop_and_planned_session_probes_before_creatin
     assert_eq!(h3.status.outgoing[0].state, SendState::Uncertain);
     assert_eq!(h3.prompt_count(), 0);
 
-    h3.feed(Input::Command(Command::Resend("msg_retry".into())));
+    h3.feed(Input::Command(Command::Resend { operation: 0, id: "msg_retry".into() }));
     let (ct, creq) = h3.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("creates planned_session");
     assert!(matches!(creq, Request::CreateSession { id, .. } if id == planned2));
     h3.reply(ct, Ok(json!({"data": {"id": planned2}})));

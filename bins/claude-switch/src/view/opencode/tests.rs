@@ -590,10 +590,10 @@ fn outgoing_messages_expose_expected_buttons_and_send_commands() {
             port.take_commands(),
             vec![
                 Command::TakeBack { operation: 1, id: "q1".into() },
-                Command::Resend("u1".into()),
-                Command::TakeBack { operation: 2, id: "u1".into() },
-                Command::Resend("f1".into()),
-                Command::TakeBack { operation: 3, id: "f1".into() },
+                Command::Resend { operation: 2, id: "u1".into() },
+                Command::TakeBack { operation: 3, id: "u1".into() },
+                Command::Resend { operation: 4, id: "f1".into() },
+                Command::TakeBack { operation: 5, id: "f1".into() },
             ]
         );
         click(&mut pane, u_resend, now);
@@ -1407,7 +1407,7 @@ fn merge_saved_dispatches_command_adopt_and_waits_for_core_reconciliation() {
     let resend_r = pane.outgoing_hit_rect(&OutgoingHit::Resend("msg_dup_1".into())).expect("Resend offered");
     pane.pointer_press(resend_r.cx(), resend_r.cy(), Button::Left, 1, Mods::default(), now);
     pane.pointer_release(resend_r.cx(), resend_r.cy(), Button::Left, Mods::default(), now);
-    assert_eq!(port.take_commands(), vec![Command::Resend("msg_dup_1".into())]);
+    assert_eq!(port.take_commands(), vec![Command::Resend { operation: 2, id: "msg_dup_1".into() }]);
 }
 
 #[test]
@@ -1897,4 +1897,30 @@ fn switching_waits_for_send_and_take_back_confirmation() {
         pane.drain();
         assert_eq!(pane.switching_blocked(), !matches!(state, SendState::Failed(_)));
     }
+}
+
+#[test]
+fn resend_blocks_switch_until_worker_acknowledges() {
+    use crate::opencode_chat_tab::ChatPane;
+    let now = Instant::now();
+    let port = FakePort::new();
+    let mut status = ready_status();
+    status.outgoing =
+        vec![Outgoing { id: "failed".into(), text: "send again".into(), state: SendState::Failed("refused".into()) }];
+    port.push_status(status.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    draw_frame(&mut pane, &dark_pal(), 900., 640., 1., now);
+    let rect = pane.outgoing_hit_rect(&OutgoingHit::Resend("failed".into())).unwrap();
+    assert!(!pane.switching_blocked());
+    click(&mut pane, rect, now);
+    assert!(pane.switching_blocked());
+    click(&mut pane, rect, now);
+    assert_eq!(port.take_commands(), vec![Command::Resend { operation: 1, id: "failed".into() }]);
+    port.push_status(status.clone());
+    pane.drain();
+    assert!(pane.switching_blocked());
+    status.acknowledged_operation = 1;
+    port.push_status(status);
+    pane.drain();
+    assert!(!pane.switching_blocked());
 }

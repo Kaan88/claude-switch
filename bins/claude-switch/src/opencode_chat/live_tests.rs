@@ -1168,7 +1168,7 @@ fn live_12_crash_after_first_send_recovers_with_planned_session_and_unsent() {
 
         // Wait briefly for inbox/message reconciliation if the session already existed.
         if win2.status.session.is_none() || win2.status.outgoing.iter().any(|o| o.state == SendState::Uncertain) {
-            win2.send(Command::Resend(msg_id.clone()));
+            win2.send(Command::Resend { operation: 0, id: msg_id.clone() });
         }
 
         win2.wait_until(TIMEOUT, "recovered first prompt completed once", |w| {

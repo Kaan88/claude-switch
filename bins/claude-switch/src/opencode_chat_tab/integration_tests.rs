@@ -755,3 +755,44 @@ fn composer_cut_waits_for_successful_clipboard_write() {
     );
     assert!(st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().draft().is_none());
 }
+
+#[test]
+fn refused_handover_returns_to_box_after_create_or_prompt() {
+    for create in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let folder = tmp.path().to_owned();
+        let service_path = folder.join("service.json");
+        let server = FakeServer::start("test-secret-pw", "2.5.1");
+        server.write_registration(&service_path);
+        let route = if create { "/api/session" } else { "/api/session/*" };
+        server.on("POST", route, |_| ResponseAction::Json {
+            status: 403,
+            body: json!({"_tag":"Forbidden","message":"refused"}),
+        });
+        wire_standard_routes(&server, &folder, Default::default());
+        let hub = Hub::with_config(fast_hub_config(service_path));
+        let mut app = demo();
+        app.opencode_pane_factory = Some(Box::new(move |attach, draft, wake| {
+            let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), move || wake());
+            Box::new(OpenCodePane::with_attach(port, attach, draft.unwrap_or_default()))
+        }));
+        let mut session = app.sessions[0].clone();
+        session.cwd = folder.clone();
+        let id = app.continue_in_opencode(&session, "original text", &folder.join("handover.md")).unwrap();
+        let rejected = |r: &crate::opencode_chat::fake_server::RecordedRequest| {
+            r.method == "POST" && if create { r.path == "/api/session" } else { r.path.ends_with("/prompt") }
+        };
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                app.drain_opencode_chats(Instant::now());
+                let pane = app.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap();
+                server.requests().iter().any(rejected)
+                    && pane.draft().as_deref() == Some("original text")
+                    && pane.attach().unsent.is_empty()
+            }),
+            "server refusal did not return the handover, create={create}"
+        );
+        app.drain_opencode_chats(Instant::now());
+        assert_eq!(server.requests().iter().filter(|r| rejected(r)).count(), 1);
+    }
+}

@@ -391,6 +391,12 @@ pub enum Command {
         id: String,
         text: String,
     },
+    /// Same send path, but a definite refusal returns the handover to the box.
+    Handover {
+        operation: u64,
+        id: String,
+        text: String,
+    },
     /// Sends a user's explicit new prompt after confirming it will commit a staged undo/revert.
     /// Never automatically retried if it fails before reaching the server.
     SendCommitRevert {
@@ -407,7 +413,10 @@ pub enum Command {
         unsent: Vec<Unsent>,
     },
     /// The user's own click on an uncertain or failed message: the same id and text once more.
-    Resend(String),
+    Resend {
+        operation: u64,
+        id: String,
+    },
     /// Takes a message back: an unsent one is dropped, a queued one cancelled on the server. Its
     /// text returns with [`Update::PutBack`].
     TakeBack {
