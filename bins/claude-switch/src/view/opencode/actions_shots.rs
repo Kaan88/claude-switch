@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
 use mdshared_text::Bitmap;
@@ -158,12 +158,16 @@ fn seed_conversation(port: &ShotPort, include_compaction: bool) {
     port.push(Update::Items { reset: true, upsert: items, remove: Vec::new() });
 }
 
-fn render_pane(pane: &mut OpenCodePane, pal: &Palette) -> Bitmap {
+fn render_pane_at(pane: &mut OpenCodePane, pal: &Palette, now: Instant) -> Bitmap {
     let mut bmp = Bitmap::new((WIN_W * SCALE) as u32, (WIN_H * SCALE) as u32);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bmp, &mut gfx, SCALE);
-    pane.draw(&mut p, pal, Rect::new(0.0, 0.0, WIN_W, WIN_H), Instant::now(), false, true);
+    pane.draw(&mut p, pal, Rect::new(0.0, 0.0, WIN_W, WIN_H), now, false, true);
     bmp
+}
+
+fn render_pane(pane: &mut OpenCodePane, pal: &Palette) -> Bitmap {
+    render_pane_at(pane, pal, Instant::now())
 }
 
 #[test]
@@ -211,10 +215,10 @@ fn opencode_actions_shots() {
             port.push(Update::Status(Box::new(base_status())));
             seed_conversation(&port, false);
             let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/repo/tiles"), String::new());
-            let _ = render_pane(&mut pane, pal);
+            let _ = render_pane_at(&mut pane, pal, now);
             pane.text("/undo", now);
             pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-            let bmp = render_pane(&mut pane, pal);
+            let bmp = render_pane_at(&mut pane, pal, now + Duration::from_millis(550));
             bmp.write_png(&dir.join(format!("opencode-undo-confirm-{theme}.png"))).unwrap();
         }
 

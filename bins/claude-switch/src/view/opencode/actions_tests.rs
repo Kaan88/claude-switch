@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind};
 use mdshared_text::Bitmap;
@@ -123,11 +123,15 @@ fn seed_two_prompts(port: &TestPort) {
     });
 }
 
-fn paint(pane: &mut OpenCodePane) {
+fn paint_at(pane: &mut OpenCodePane, now: Instant) {
     let mut bmp = Bitmap::new(900, 700);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-    pane.draw(&mut p, &DARK, Rect::new(0.0, 0.0, 900.0, 700.0), Instant::now(), false, true);
+    pane.draw(&mut p, &DARK, Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
+}
+
+fn paint(pane: &mut OpenCodePane) {
+    paint_at(pane, Instant::now());
 }
 
 #[test]
@@ -242,21 +246,23 @@ fn undo_confirm_card_warns_about_files_stages_with_choice_and_redo_clears() {
     assert!(!pane.revert_confirm_open());
     assert!(port.take_commands().is_empty());
 
-    // Open again via /undo, press '2' -> Restore conversation only (`files: false`).
+    // Open again via /undo, wait past the 500 ms arm delay, press '2' -> Restore conversation only.
     pane.text("/undo", now);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert!(pane.revert_confirm_open());
-    pane.key(Some(&KeyName::Char('2')), Mods::default(), None, false, now);
+    let armed = now + Duration::from_millis(550);
+    pane.key(Some(&KeyName::Char('2')), Mods::default(), None, false, armed);
     assert!(!pane.revert_confirm_open());
     assert_eq!(port.take_commands(), vec![Command::RevertStage { message_id: "msg_u2".into(), files: false }]);
 
-    // Open again and click Choice 1 ("Restore conversation and files") -> `files: true`.
-    pane.text("/undo", now);
-    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
-    paint(&mut pane);
+    // Open again, paint, wait past 500 ms arm delay, and click Choice 1 ("Restore conversation and files").
+    pane.text("/undo", armed);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    paint_at(&mut pane, armed);
+    let armed2 = armed + Duration::from_millis(550);
     let both_r = pane.revert_confirm_hit_rect(RevertHit::RestoreBoth).expect("RestoreBoth choice rect");
-    pane.pointer_press(both_r.cx(), both_r.cy(), Button::Left, 1, Mods::default(), now);
-    pane.pointer_release(both_r.cx(), both_r.cy(), Button::Left, Mods::default(), now);
+    pane.pointer_press(both_r.cx(), both_r.cy(), Button::Left, 1, Mods::default(), armed2);
+    pane.pointer_release(both_r.cx(), both_r.cy(), Button::Left, Mods::default(), armed2);
     assert_eq!(port.take_commands(), vec![Command::RevertStage { message_id: "msg_u2".into(), files: true }]);
 
     // Staged revert status + PutBack preserves any existing draft!
@@ -299,4 +305,212 @@ fn slash_terminal_opens_terminal_event() {
     pane.text("/terminal", now);
     let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert_eq!(ev, Some(PaneEvent::OpenTerminal));
+}
+
+#[test]
+fn builtin_slash_commands_never_discard_trailing_text_or_existing_draft() {
+    let port = TestPort::default();
+    port.push(Update::Status(Box::new(ready_status_with_commands())));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    let now = Instant::now();
+    paint_at(&mut pane, now);
+
+    for line in [
+        "/model explain why the limit is 128k",
+        "/agent check the current build instructions",
+        "/terminal output from earlier run",
+        "/compact keeps failing on this thread",
+        "/undo\nkeep this second line",
+        "/redo please explain what changed",
+    ] {
+        pane.composer.clear_draft();
+        pane.text(line, now);
+        let ev = pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        assert_ne!(ev, Some(PaneEvent::OpenTerminal), "must not trigger /terminal for {line:?}");
+        assert!(!pane.revert_confirm_open(), "must not open undo card for {line:?}");
+        let cmds = port.take_commands();
+        assert!(
+            matches!(cmds.as_slice(), [Command::Send { text, .. }] if text == line),
+            "built-in prefix with trailing text must send full draft intact for {line:?}, got: {cmds:?}"
+        );
+    }
+
+    // Opening the slash menu via the `/ …` toolbar chip while a normal draft is in the box and
+    // picking `/model` must NOT discard the existing draft.
+    pane.composer.clear_draft();
+    pane.text("Keep my existing draft", now);
+    paint_at(&mut pane, now);
+    let slash_btn = pane.composer.hit_rect(ToolbarHit::Commands).expect("/ chip rect");
+    pane.pointer_press(slash_btn.cx(), slash_btn.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(slash_btn.cx(), slash_btn.cy(), Button::Left, Mods::default(), now);
+    assert!(pane.composer.slash_open());
+    paint_at(&mut pane, now);
+    // Catalog is sorted alphabetically: agent(0), compact(1), init(2), model(3), ...
+    let model_row = pane.composer.slash_row_rect(3).expect("/model row rect");
+    pane.pointer_press(model_row.cx(), model_row.cy(), Button::Left, 1, Mods::default(), now);
+    pane.pointer_release(model_row.cx(), model_row.cy(), Button::Left, Mods::default(), now);
+    assert_eq!(pane.draft(), "Keep my existing draft", "picking /model via toolbar must preserve existing draft");
+}
+
+#[test]
+fn enter_on_partial_command_only_completes_and_never_runs_destructive_builtins() {
+    let port = TestPort::default();
+    let mut st = ready_status_with_commands();
+    st.revert = Some(RevertInfo { message_id: "msg_u2".into(), part_id: None, files: Vec::new(), hidden_messages: 1 });
+    port.push(Update::Status(Box::new(st)));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    let now = Instant::now();
+    paint_at(&mut pane, now);
+
+    // `/re` -> Enter must ONLY complete `/redo`, NEVER run redo!
+    pane.text("/re", now);
+    assert!(pane.composer.slash_open());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "/redo");
+    assert!(!pane.composer.slash_open());
+    assert!(port.take_commands().is_empty(), "Enter on partial /re must never run /redo");
+
+    // Clear staged revert for compact test.
+    port.push(Update::Status(Box::new(ready_status_with_commands())));
+    pane.drain();
+
+    // `/act` -> Enter must ONLY complete `/compact`, NEVER run compact!
+    pane.composer.clear_draft();
+    pane.text("/act", now);
+    assert!(pane.composer.slash_open());
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "/compact");
+    assert!(!pane.composer.slash_open());
+    assert!(port.take_commands().is_empty(), "Enter on partial /act must never run /compact");
+
+    // Held-Enter repeat right after completing `/compact` must STILL not run `/compact`!
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, true, now);
+    assert_eq!(pane.draft(), "/compact");
+    assert!(port.take_commands().is_empty(), "held Enter repeat must not run /compact");
+
+    // Fresh non-repeat Enter on exact `/compact` runs it.
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::Compact]);
+
+    // `/un` -> Enter must ONLY complete `/undo`, NOT open the undo card yet!
+    pane.text("/un", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "/undo");
+    assert!(!pane.revert_confirm_open(), "partial /un must only complete /undo");
+
+    // `/rev` -> Enter must ONLY complete `/review `, NEVER run `/review`!
+    pane.composer.clear_draft();
+    pane.text("/rev", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "/review ");
+    assert!(port.take_commands().is_empty(), "partial /rev must only complete /review ");
+}
+
+#[test]
+fn undo_confirm_card_ignores_repeat_enforces_arm_delay_and_has_non_destructive_default() {
+    let port = TestPort::default();
+    port.push(Update::Status(Box::new(ready_status_with_commands())));
+    seed_two_prompts(&port);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    let t0 = Instant::now();
+    paint_at(&mut pane, t0);
+
+    // Open undo card via exact `/undo`.
+    pane.text("/undo", t0);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, t0);
+    assert!(pane.revert_confirm_open());
+    assert!(pane.next_deadline().is_some(), "arm delay must schedule a wake deadline");
+    paint_at(&mut pane, t0);
+
+    // 1. Holding Enter (repeat=true) immediately after opening does NOTHING.
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, true, t0 + Duration::from_millis(50));
+    assert!(pane.revert_confirm_open());
+    assert!(port.take_commands().is_empty());
+
+    // 2. Pressing '1', '2', or clicking RestoreBoth during the 500 ms arm delay does NOTHING.
+    let cooling = t0 + Duration::from_millis(200);
+    pane.key(Some(&KeyName::Char('1')), Mods::default(), None, false, cooling);
+    pane.key(Some(&KeyName::Char('2')), Mods::default(), None, false, cooling);
+    let both_r = pane.revert_confirm_hit_rect(RevertHit::RestoreBoth).expect("RestoreBoth rect");
+    pane.pointer_press(both_r.cx(), both_r.cy(), Button::Left, 1, Mods::default(), cooling);
+    pane.pointer_release(both_r.cx(), both_r.cy(), Button::Left, Mods::default(), cooling);
+    assert!(pane.revert_confirm_open(), "card must stay open during 500 ms arm delay");
+    assert!(port.take_commands().is_empty(), "no destructive action allowed during 500 ms arm delay");
+
+    // 3. Even AFTER the 500 ms arm delay, Enter WITHOUT focus does NOTHING destructive!
+    let armed = t0 + Duration::from_millis(550);
+    pane.tick(armed);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert!(pane.revert_confirm_open(), "unfocused Enter must do nothing destructive");
+    assert!(port.take_commands().is_empty());
+
+    // 4. Move focus explicitly to Choice 1 (Down), then held-Enter repeat STILL does nothing.
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, armed);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, true, armed);
+    assert!(pane.revert_confirm_open(), "repeat Enter must still be ignored when focused");
+    assert!(port.take_commands().is_empty());
+
+    // 5. Fresh non-repeat Enter while explicitly focused on Choice 1 confirms!
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert!(!pane.revert_confirm_open());
+    assert_eq!(port.take_commands(), vec![Command::RevertStage { message_id: "msg_u2".into(), files: true }]);
+}
+
+#[test]
+fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_slash() {
+    let port = TestPort::default();
+    let mut staged = ready_status_with_commands();
+    staged.revert = Some(RevertInfo {
+        message_id: "msg_u2".into(),
+        part_id: None,
+        files: vec![RevertFile { file: "sample.txt".into(), additions: 0, deletions: 1, status: "modified".into() }],
+        hidden_messages: 1,
+    });
+    port.push(Update::Status(Box::new(staged)));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
+    let t0 = Instant::now();
+    paint_at(&mut pane, t0);
+
+    // `/compact` and `/review src` are blocked while revert is staged; `/review src` stays in box.
+    pane.text("/compact", t0);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, t0);
+    assert!(port.take_commands().is_empty(), "/compact must be blocked while revert is staged");
+
+    pane.text("/review src", t0);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, t0);
+    assert!(port.take_commands().is_empty(), "server slash command must be blocked while revert is staged");
+    assert_eq!(pane.draft(), "/review src", "blocked slash command must stay in the box");
+
+    // Typing a new prompt and pressing Enter opens confirmation card and keeps draft intact!
+    pane.composer.clear_draft();
+    pane.text("New branch prompt", t0);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, t0);
+    assert!(pane.revert_confirm_open(), "sending while revert staged must ask first");
+    assert_eq!(pane.draft(), "New branch prompt", "draft must stay intact while confirming");
+    assert!(port.take_commands().is_empty());
+
+    // Unfocused Enter and cooling '1' do nothing; Esc cancels and keeps draft.
+    pane.key(Some(&KeyName::Char('1')), Mods::default(), None, false, t0 + Duration::from_millis(100));
+    assert!(port.take_commands().is_empty());
+    let armed = t0 + Duration::from_millis(550);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert!(pane.revert_confirm_open());
+    assert!(port.take_commands().is_empty());
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, armed);
+    assert!(!pane.revert_confirm_open());
+    assert_eq!(pane.draft(), "New branch prompt");
+
+    // Re-open confirmation, wait past 500 ms, focus Choice 1 (Down) and press Enter -> sends Command::SendCommitRevert!
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert!(pane.revert_confirm_open());
+    let armed2 = armed + Duration::from_millis(550);
+    pane.key(Some(&KeyName::Down), Mods::default(), None, false, armed2);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2);
+    assert!(!pane.revert_confirm_open());
+    assert_eq!(pane.draft(), "");
+    let cmds = port.take_commands();
+    assert!(
+        matches!(cmds.as_slice(), [Command::SendCommitRevert { text, .. }] if text == "New branch prompt"),
+        "confirmed send while staged must emit Command::SendCommitRevert, got: {cmds:?}"
+    );
 }

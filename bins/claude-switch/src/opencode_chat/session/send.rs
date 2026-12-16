@@ -63,6 +63,10 @@ pub(super) struct OutboxEntry {
     pub phase: OutPhase,
     /// Pending user wish while an HTTP call or verification check is still open.
     pub wish: Option<PendingWish>,
+    /// True only for an explicit user-confirmed `SendCommitRevert` prompt sent while a revert was
+    /// staged; never auto-retried on `NotSent` and put back on refusal so no automatic path can
+    /// commit a staged revert.
+    pub commit_revert: bool,
 }
 
 impl OutboxEntry {
@@ -137,6 +141,7 @@ impl Outbox {
                     OutPhase::UncertainConfirmed
                 },
                 wish: None,
+                commit_revert: false,
             })
             .collect();
         Self { entries, creating_session: None, synthetic_inbox: HashMap::new() }
@@ -166,7 +171,7 @@ impl Outbox {
             } else {
                 OutPhase::UncertainConfirmed
             };
-            self.entries.push(OutboxEntry { id: u.id, text: u.text, phase, wish: None });
+            self.entries.push(OutboxEntry { id: u.id, text: u.text, phase, wish: None, commit_revert: false });
         }
         needs_check
     }
@@ -205,7 +210,22 @@ impl Outbox {
         } else {
             OutPhase::WaitingForSession
         };
-        self.entries.push(OutboxEntry { id, text, phase, wish: None });
+        self.entries.push(OutboxEntry { id, text, phase, wish: None, commit_revert: false });
+    }
+
+    /// Records an explicit user-confirmed `SendCommitRevert` prompt already dispatched in flight.
+    pub(super) fn enqueue_commit_revert_in_flight(&mut self, id: String, text: String, ticket: u64, generation: u64) {
+        self.entries.push(OutboxEntry {
+            id,
+            text,
+            phase: OutPhase::InFlight { ticket, generation, retries: 0 },
+            wish: None,
+            commit_revert: true,
+        });
+    }
+
+    pub(super) fn is_commit_revert(&self, id: &str) -> bool {
+        self.entries.iter().any(|e| e.id == id && e.commit_revert)
     }
 
     /// Transitions all `WaitingForSession` entries to `WaitingToSend` once the session exists.
@@ -379,9 +399,14 @@ impl Outbox {
                 let Some(prev_retries) = in_flight_retries else {
                     return actions;
                 };
-                if self.entries[pos].wants_cancel() {
+                if self.entries[pos].wants_cancel() || self.entries[pos].commit_revert {
                     let removed = self.entries.remove(pos);
+                    let notify = removed.commit_revert && !removed.wants_cancel();
                     actions.put_back.push(removed.text);
+                    if notify {
+                        actions.notice =
+                            Some("Could not send the message to OpenCode — undo is still staged.".to_owned());
+                    }
                     return actions;
                 }
                 // `NotSent`: never left this computer, so retry up to `MAX_CONNECTED_RETRIES` while
@@ -416,9 +441,13 @@ impl Outbox {
                 if in_flight_retries.is_none() {
                     return actions;
                 }
-                if self.entries[pos].wants_cancel() {
+                if self.entries[pos].wants_cancel() || self.entries[pos].commit_revert {
                     let removed = self.entries.remove(pos);
+                    let notify = removed.commit_revert && !removed.wants_cancel();
                     actions.put_back.push(removed.text);
+                    if notify {
+                        actions.notice = Some(format_refusal(*status, tag, message));
+                    }
                     return actions;
                 }
                 self.entries[pos].wish = None;
@@ -469,6 +498,7 @@ impl Outbox {
                 text,
                 phase: OutPhase::Queued { external: true },
                 wish: None,
+                commit_revert: false,
             });
         }
         actions
@@ -579,6 +609,7 @@ impl Outbox {
                     text,
                     phase: OutPhase::Queued { external: true },
                     wish: None,
+                    commit_revert: false,
                 });
             }
         }

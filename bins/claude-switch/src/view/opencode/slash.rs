@@ -113,7 +113,8 @@ pub(super) fn matching_indices(entries: &[SlashEntry], draft: &str) -> Vec<usize
 
 /// Resolves a submitted draft into an OpenCode slash command dispatch, or `None` if it should be
 /// sent as a normal user prompt (matching OpenCode's own dispatch: only known built-in client
-/// commands or commands present in `GET /api/command` are dispatched as commands).
+/// commands with no trailing text or commands present in `GET /api/command` are dispatched as
+/// commands; built-ins with extra text are never treated as built-in commands so no text is lost).
 pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch> {
     let trimmed = draft.trim();
     let rest = trimmed.strip_prefix('/')?;
@@ -130,14 +131,12 @@ pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch
     }
     for &(name, _, action) in BUILTIN_CLIENT_COMMANDS {
         if raw_name.eq_ignore_ascii_case(name) {
-            return Some(match action {
-                ClientAction::Compact => SlashDispatch::Compact,
-                ClientAction::Undo => SlashDispatch::Undo,
-                ClientAction::Redo => SlashDispatch::Redo,
-                ClientAction::Model => SlashDispatch::OpenModelPicker,
-                ClientAction::Agent => SlashDispatch::OpenAgentPicker,
-                ClientAction::Terminal => SlashDispatch::OpenTerminal,
-            });
+            // Built-in client commands take no arguments; if the user wrote additional text after
+            // the command name (e.g. `/model explain ...` or `/compact\nnotes`), never discard it.
+            if !raw_args.is_empty() {
+                return None;
+            }
+            return Some(client_dispatch(action));
         }
     }
     if let Some(cmd) = status.commands.iter().find(|c| c.name.eq_ignore_ascii_case(raw_name)) {
@@ -270,7 +269,7 @@ impl SlashMenu {
         let heading = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
             "Commands · loading from OpenCode…"
         } else {
-            "Commands · ↑↓ choose · Tab fills · Enter runs"
+            "Commands · ↑↓ choose · Tab/Enter completes · Enter on exact name runs"
         };
         p.text(Face::Ui, 11.0, r.x + 10.0, r.y + 11.0, heading, pal.muted, (r.w - 20.0).max(0.0));
 
@@ -380,10 +379,29 @@ impl SlashMenu {
             return SlashOutcome::Redraw;
         };
         let entry = &entries[idx];
+        let trimmed = draft.trim();
+        let typed = trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace);
+        let q = commands::query(trimmed);
+        let exact = typed && !q.is_empty() && entry.name.eq_ignore_ascii_case(q);
         self.close();
         match entry.kind {
+            EntryKind::Client(action) if is_destructive_builtin(action) => {
+                if exact {
+                    SlashOutcome::Dispatch(client_dispatch(action))
+                } else if trimmed.is_empty() || typed {
+                    SlashOutcome::Fill(complete_entry(entry, draft))
+                } else {
+                    SlashOutcome::Redraw
+                }
+            }
             EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action)),
-            EntryKind::Server => SlashOutcome::Fill(commands::fill(&entry.name, draft)),
+            EntryKind::Server => {
+                if trimmed.is_empty() || typed {
+                    SlashOutcome::Fill(complete_entry(entry, draft))
+                } else {
+                    SlashOutcome::Redraw
+                }
+            }
         }
     }
 
@@ -397,7 +415,7 @@ impl SlashMenu {
         SlashOutcome::Redraw
     }
 
-    pub fn key(&mut self, name: &KeyName, mods: Mods, draft: &str, status: &Status) -> SlashOutcome {
+    pub fn key(&mut self, name: &KeyName, mods: Mods, repeat: bool, draft: &str, status: &Status) -> SlashOutcome {
         if !self.open {
             return SlashOutcome::Unused;
         }
@@ -420,8 +438,12 @@ impl SlashMenu {
                 SlashOutcome::Redraw
             }
             KeyName::Tab if !mods.shift => {
-                if let Some(&idx) = matches.get(self.selected.min(matches.len().saturating_sub(1))) {
-                    let filled = commands::fill(&entries[idx].name, draft);
+                let trimmed = draft.trim();
+                let typed = trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace);
+                if (trimmed.is_empty() || typed)
+                    && let Some(&idx) = matches.get(self.selected.min(matches.len().saturating_sub(1)))
+                {
+                    let filled = complete_entry(&entries[idx], draft);
                     self.close();
                     SlashOutcome::Fill(filled)
                 } else {
@@ -430,27 +452,43 @@ impl SlashMenu {
                 }
             }
             KeyName::Enter if !mods.shift => {
-                let q = commands::query(draft);
-                let exact = entries.iter().any(|e| e.name.eq_ignore_ascii_case(q));
+                if repeat {
+                    return SlashOutcome::Taken;
+                }
+                let trimmed = draft.trim();
+                let typed = trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace);
+                let q = commands::query(trimmed);
                 let chosen = matches.get(self.selected.min(matches.len().saturating_sub(1))).map(|&i| &entries[i]);
-                let typed = draft.starts_with('/');
-                self.close();
-                if let Some(entry) = chosen
-                    && (self.moved || !typed || (!exact && !q.is_empty()))
-                {
+
+                // Only run a command directly on Enter when the typed token is an exact match for
+                // the highlighted command. Partial tokens (e.g. `/re`, `/act`) ONLY complete into
+                // the box and never run — especially destructive built-ins (undo, redo, compact).
+                let exact_chosen = typed && !q.is_empty() && chosen.is_some_and(|e| e.name.eq_ignore_ascii_case(q));
+                if exact_chosen {
+                    self.close();
+                    if let Some(dispatch) = resolve_line(trimmed, status) {
+                        return SlashOutcome::Dispatch(dispatch);
+                    }
+                    return SlashOutcome::Unused;
+                }
+
+                if let Some(entry) = chosen {
+                    self.close();
+                    if trimmed.is_empty() || typed {
+                        return SlashOutcome::Fill(complete_entry(entry, draft));
+                    }
+                    // Opened via `/ …` while non-slash draft text is in the box: never overwrite
+                    // the draft and never run destructive built-ins on non-exact text.
                     return match entry.kind {
-                        EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action)),
-                        EntryKind::Server => SlashOutcome::Dispatch(SlashDispatch::ServerCommand {
-                            name: entry.name.clone(),
-                            text: String::new(),
-                            raw: format!("/{}", entry.name),
-                        }),
+                        EntryKind::Client(action) if !is_destructive_builtin(action) => {
+                            SlashOutcome::Dispatch(client_dispatch(action))
+                        }
+                        _ => SlashOutcome::Redraw,
                     };
                 }
-                if let Some(dispatch) = resolve_line(draft, status) {
-                    return SlashOutcome::Dispatch(dispatch);
-                }
-                // Unknown `/...` or empty: let Composer send as a normal prompt.
+
+                // Unknown `/...`: close and let Composer send as a normal prompt.
+                self.close();
                 SlashOutcome::Unused
             }
             _ => SlashOutcome::Unused,
@@ -465,6 +503,17 @@ impl SlashMenu {
     #[cfg(test)]
     pub fn test_row_rect(&self, index: usize) -> Option<Rect> {
         self.row_hits.iter().find_map(|(r, i)| (*i == index).then_some(*r))
+    }
+}
+
+fn is_destructive_builtin(action: ClientAction) -> bool {
+    matches!(action, ClientAction::Compact | ClientAction::Undo | ClientAction::Redo)
+}
+
+fn complete_entry(entry: &SlashEntry, draft: &str) -> String {
+    match entry.kind {
+        EntryKind::Server => commands::fill(&entry.name, draft),
+        EntryKind::Client(_) => format!("/{}", entry.name),
     }
 }
 

@@ -58,6 +58,10 @@ impl Harness {
         }
     }
 
+    fn advance(&mut self, d: Duration) {
+        self.now += d;
+    }
+
     fn feed(&mut self, input: Input) {
         let effects = self.chat.handle(self.now, input);
         for eff in effects {
@@ -450,15 +454,120 @@ fn ambiguous_revert_outcome_resyncs_boundary_messages_and_inbox_without_retrying
 }
 
 #[test]
-fn sending_prompt_while_reverted_is_allowed_and_commit_event_clears_boundary() {
+fn slash_command_on_new_chat_puts_back_on_disconnect_refusal_and_probe_block() {
+    // 1. Connection drops while CreateSession is still in flight -> `/review src` MUST be put back!
+    let mut h = Harness::new_chat();
+    h.connect();
+    for pred in [
+        |r: &Request| matches!(r, Request::Agents { .. }),
+        |r: &Request| matches!(r, Request::Models { .. }),
+        |r: &Request| matches!(r, Request::Commands { .. }),
+    ] {
+        if let Some((t, _)) = h.take_call(pred) {
+            h.reply(t, Ok(json!({ "data": [] })));
+        }
+    }
+
+    h.feed(Input::Command(Command::Slash { name: "review".into(), text: "src".into(), raw: "/review src".into() }));
+    let (_t_create, _) = h.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("creates session first");
+    h.feed(Input::Link(LinkState::Lost));
+    assert_eq!(h.put_backs, vec!["/review src"], "unsent slash command must be put back on disconnect");
+    assert!(h.status.notice.as_deref().unwrap_or("").contains("/review"));
+
+    // Reconnecting must NOT re-send the discarded slash command behind the user's back.
+    h.calls.clear();
+    h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
+    assert!(h.take_call(|r| matches!(r, Request::RunCommand { .. })).is_none());
+
+    // 2. CreateSession refusal puts raw slash command back in the box.
+    let mut h2 = Harness::new_chat();
+    h2.connect();
+    h2.calls.clear();
+    h2.feed(Input::Command(Command::Slash {
+        name: "review".into(),
+        text: "HEAD~1".into(),
+        raw: "/review HEAD~1".into(),
+    }));
+    let (t, _) = h2.take_call(|r| matches!(r, Request::CreateSession { .. })).expect("create session");
+    h2.reply(t, Err(RequestError::Refused { status: 500, tag: "InternalError".into(), message: "boom".into() }));
+    assert_eq!(h2.put_backs, vec!["/review HEAD~1"]);
+}
+
+#[test]
+fn staged_revert_blocks_automatic_retries_compact_slash_resend_and_unconfirmed_send() {
     let mut h = Harness::attached("ses_1");
     h.connect();
-    h.settle_sync(two_turn_messages(), json!({ "messageID": "msg_u2" }), json!({ "data": {} }));
-    assert!(h.status.revert.is_some());
-    assert_eq!(h.prompts().len(), 1);
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
 
-    h.feed(Input::Command(Command::Send { id: "msg_u3".into(), text: "Edited prompt".into() }));
-    let (tp, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("sending while reverted allowed");
+    // 0a. First prompt fails with Refused -> genuinely in Failed state ("Send again").
+    h.feed(Input::Command(Command::Send { id: "msg_fail".into(), text: "Failed prompt".into() }));
+    let (t_fail, _) =
+        h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_fail")).expect("prompt fail");
+    h.reply(t_fail, Err(RequestError::Refused { status: 400, tag: "BadRequest".into(), message: "no".into() }));
+
+    // 0b. Second prompt fails with NotSent -> scheduled for automatic retry on Tick.
+    h.feed(Input::Command(Command::Send { id: "msg_retry".into(), text: "Retry me".into() }));
+    let (t_retry, _) =
+        h.take_call(|r| matches!(r, Request::Prompt { id, .. } if id == "msg_retry")).expect("prompt retry");
+    h.reply(t_retry, Err(RequestError::NotSent));
+
+    // Stage revert while both entries exist in the outbox.
+    h.event(json!({
+        "id": "evt_stage_block",
+        "type": "session.revert.staged",
+        "data": { "sessionID": "ses_1", "revert": { "messageID": "msg_u2" } }
+    }));
+    assert!(h.status.revert.is_some());
+    h.calls.clear();
+
+    // 1. Automatic retry timer fires -> MUST NOT send while revert is staged!
+    h.advance(Duration::from_secs(2));
+    h.feed(Input::Tick);
+    assert!(
+        h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(),
+        "automatic retry must stay blocked while revert is staged"
+    );
+
+    // 2. Plain unconfirmed Command::Send -> blocked and put back!
+    h.feed(Input::Command(Command::Send { id: "msg_unconf".into(), text: "Unconfirmed".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+    assert_eq!(h.put_backs, vec!["Unconfirmed"]);
+    h.put_backs.clear();
+
+    // 3. Command::Resend ("Send again") -> blocked!
+    h.feed(Input::Command(Command::Resend("msg_fail".into())));
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+
+    // 4. Command::Compact -> blocked!
+    h.feed(Input::Command(Command::Compact));
+    assert!(h.take_call(|r| matches!(r, Request::Compact { .. })).is_none());
+
+    // 5. Command::Slash -> blocked and put back!
+    h.feed(Input::Command(Command::Slash { name: "review".into(), text: "src".into(), raw: "/review src".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::RunCommand { .. })).is_none());
+    assert_eq!(h.put_backs, vec!["/review src"]);
+    h.put_backs.clear();
+
+    // 6. Explicit user-confirmed SendCommitRevert: if NotSent, puts text back and NEVER auto-retries!
+    h.feed(Input::Command(Command::SendCommitRevert { id: "msg_conf_fail".into(), text: "Confirmed once".into() }));
+    let (tc_fail, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("confirmed prompt sent");
+    assert_eq!(
+        req,
+        Request::Prompt { session: "ses_1".into(), id: "msg_conf_fail".into(), text: "Confirmed once".into() }
+    );
+    h.reply(tc_fail, Err(RequestError::NotSent));
+    assert_eq!(h.put_backs, vec!["Confirmed once"], "NotSent confirmed send must put text back");
+    h.put_backs.clear();
+    h.advance(Duration::from_secs(2));
+    h.feed(Input::Tick);
+    assert!(
+        h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(),
+        "NotSent confirmed send must never auto-retry"
+    );
+
+    // 7. Explicit user-confirmed SendCommitRevert succeeds and commit event clears boundary!
+    h.feed(Input::Command(Command::SendCommitRevert { id: "msg_u3".into(), text: "Edited prompt".into() }));
+    let (tp, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("confirmed send allowed");
     assert_eq!(req, Request::Prompt { session: "ses_1".into(), id: "msg_u3".into(), text: "Edited prompt".into() });
     h.reply(tp, Ok(json!({ "data": { "id": "msg_u3", "type": "user" } })));
 

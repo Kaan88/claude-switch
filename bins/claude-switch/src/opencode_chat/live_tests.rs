@@ -1380,8 +1380,23 @@ fn live_14_undo_redo_stages_restores_files_and_interrupts_running_turn() {
             && w.put_backs.iter().any(|t| t.contains("Running turn to undo."))
     });
 
-    // Sending a new prompt while reverted commits the revert cleanly!
-    win.send_text("[SCENARIO:plain] Branch after running undo.");
+    // While reverted, unconfirmed Command::Send, /compact, and /ping-stub must stay blocked and
+    // preserve the staged revert!
+    win.put_backs.clear();
+    win.send(Command::Send { id: new_message_id(), text: "Blocked while staged".into() });
+    win.send(Command::Compact);
+    win.send(Command::Slash { name: "ping-stub".into(), text: "blocked".into(), raw: "/ping-stub blocked".into() });
+    win.wait_until(TIMEOUT, "blocked sends put back while revert stays staged", |w| {
+        w.status.revert.as_ref().is_some_and(|r| r.message_id == turn3_id)
+            && w.put_backs.iter().any(|t| t == "Blocked while staged")
+            && w.put_backs.iter().any(|t| t == "/ping-stub blocked")
+    });
+
+    // Explicitly confirming a new prompt while reverted commits the revert cleanly!
+    win.send(Command::SendCommitRevert {
+        id: new_message_id(),
+        text: "[SCENARIO:plain] Branch after running undo.".into(),
+    });
     win.wait_until(TIMEOUT, "branch after undo committed and settled", |w| {
         w.status.run == RunState::Idle
             && w.status.revert.is_none()

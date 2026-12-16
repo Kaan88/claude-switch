@@ -271,6 +271,12 @@ impl Chat {
         if self.actions.has_in_flight_revert() {
             return Some("Wait for the current undo/redo to finish before sending.".to_owned());
         }
+        if self.actions.revert.is_some() {
+            return Some(
+                "An undo is staged — confirm sending a new prompt to keep the undo, or Redo to restore the hidden messages."
+                    .to_owned(),
+            );
+        }
         None
     }
 
@@ -291,7 +297,9 @@ impl Chat {
         self.planned_probe_retries = 0;
         self.planned_probe_retry_at = None;
         self.asks.on_connected();
-        self.actions.on_connected();
+        if let Some(raw) = self.actions.on_connected() {
+            effects.push(Effect::Update(Update::PutBack(raw)));
+        }
         self.conversation.loading_earlier = false;
         self.in_flight_agent = None;
         self.in_flight_model = None;
@@ -389,7 +397,7 @@ impl Chat {
         self.dispatch_pending_selections(effects);
     }
 
-    fn handle_link(&mut self, link: LinkState) {
+    fn handle_link(&mut self, link: LinkState, effects: &mut Vec<Effect>) {
         self.connected = matches!(link, LinkState::Ready { .. });
         if !self.connected {
             self.sync = None;
@@ -402,8 +410,12 @@ impl Chat {
             self.scheduled_wake = None;
             self.asks.on_disconnected();
             self.outbox.on_disconnected();
-            if let Some(msg) = self.actions.on_disconnected() {
+            let disc = self.actions.on_disconnected();
+            if let Some(msg) = disc.notice {
                 self.notice = Some(msg);
+            }
+            if let Some(raw) = disc.put_back {
+                effects.push(Effect::Update(Update::PutBack(raw)));
             }
         }
         self.link = link;
@@ -945,6 +957,9 @@ impl Chat {
                                 self.notice = Some(
                                     "Could not check whether the session exists on the OpenCode server.".to_owned(),
                                 );
+                                if let Some(cmd) = self.actions.take_unsent_command() {
+                                    effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+                                }
                             } else {
                                 self.planned_probe_retries = next_retries;
                                 self.planned_probe_retry_at = Some(now + RETRY_DELAY);
@@ -1234,8 +1249,20 @@ impl Chat {
             }
             PendingCall::Prompt { id } => {
                 let already = self.conversation.has_message(&id);
+                let was_commit_revert = self.outbox.is_commit_revert(&id);
                 let actions = self.outbox.on_prompt_reply(&id, ticket, result.as_ref(), already, self.connected, now);
                 self.apply_outbox_actions(actions, effects);
+                if was_commit_revert {
+                    match &result {
+                        Ok(_) if self.actions.revert.is_some() => {
+                            self.refresh_after_revert_change(effects, true);
+                        }
+                        Err(RequestError::Lost | RequestError::Unreadable(_)) => {
+                            self.resync_after_ambiguous_action(effects);
+                        }
+                        _ => {}
+                    }
+                }
                 self.dispatch_pending_sends(now, effects);
             }
             PendingCall::CancelInbox { id } => {
@@ -1508,7 +1535,7 @@ impl Chat {
                             let reason = "Could not create a session on the OpenCode server.".to_owned();
                             self.notice = Some(reason.clone());
                             self.outbox.session_create_failed(reason);
-                            if let Some(cmd) = self.actions.pending_command.take() {
+                            if let Some(cmd) = self.actions.take_unsent_command() {
                                 effects.push(Effect::Update(Update::PutBack(cmd.raw)));
                             }
                         } else {
@@ -1520,6 +1547,9 @@ impl Chat {
                         creating.ticket = None;
                         creating.retries = 0;
                         creating.retry_at = None;
+                        if let Some(cmd) = self.actions.take_unsent_command() {
+                            effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+                        }
                     }
                 }
             }
@@ -1530,7 +1560,7 @@ impl Chat {
                 let reason = format_refusal(status, &tag, &message);
                 self.notice = Some(reason.clone());
                 self.outbox.session_create_failed(reason);
-                if let Some(cmd) = self.actions.pending_command.take() {
+                if let Some(cmd) = self.actions.take_unsent_command() {
                     effects.push(Effect::Update(Update::PutBack(cmd.raw)));
                 }
             }
@@ -1665,6 +1695,7 @@ impl Chat {
             self.ensure_gap_poll_scheduled(now);
         }
         self.dispatch_pending_sends(now, effects);
+        self.dispatch_pending_actions(effects);
     }
 
     fn apply_session_info(&mut self, body: &Value) {
@@ -1751,6 +1782,71 @@ impl Chat {
                 } else {
                     self.maybe_create_session(now, effects);
                 }
+            }
+            Command::SendCommitRevert { id, text } => {
+                if id.is_empty() || text.trim().is_empty() {
+                    return;
+                }
+                if self.outbox.has_id(&id) || self.conversation.has_message(&id) {
+                    return;
+                }
+                if text.len() > MAX_PROMPT_BYTES {
+                    self.notice = Some("Message is too long to send (limit is 1 MiB).".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                if self.actions.revert.is_none() {
+                    // Revert already cleared or committed before confirmation arrived: treat as normal send.
+                    if let Some(reason) = self.sending_blocked_reason() {
+                        self.notice = Some(reason);
+                        effects.push(Effect::Update(Update::PutBack(text)));
+                        return;
+                    }
+                    let has_session = self.session.is_some();
+                    self.outbox.enqueue_new(id, text, has_session);
+                    if has_session {
+                        self.dispatch_pending_sends(now, effects);
+                    } else {
+                        self.maybe_create_session(now, effects);
+                    }
+                    return;
+                }
+                if let LinkState::Unsupported { why, .. } = &self.link {
+                    self.notice = Some(if why.is_empty() {
+                        "Sending is disabled for this OpenCode version.".to_owned()
+                    } else {
+                        format!("Sending is disabled: {why}")
+                    });
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                if self.actions.has_in_flight_revert() {
+                    self.notice = Some("Wait for the current undo/redo to finish before sending.".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                if !self.connected {
+                    self.notice = Some("OpenCode is not connected right now.".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                if self.outbox.has_in_flight_prompt() {
+                    self.notice = Some("Wait for the current send to finish before committing undo.".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                }
+                let Some(session) = self.session.clone() else {
+                    self.notice = Some("No active session to send to.".to_owned());
+                    effects.push(Effect::Update(Update::PutBack(text)));
+                    return;
+                };
+                let generation = self.generation;
+                let ticket = self.call(
+                    effects,
+                    Request::Prompt { session, id: id.clone(), text: text.clone() },
+                    PendingCall::Prompt { id: id.clone() },
+                );
+                self.outbox.enqueue_commit_revert_in_flight(id, text, ticket, generation);
             }
             Command::Adopt(unsent) => {
                 let delivered = self.conversation.message_ids();
@@ -2104,7 +2200,14 @@ impl Chat {
     }
 
     fn maybe_create_session(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        if self.session.is_some() || !self.connected || self.sending_blocked_reason().is_some() {
+        if self.session.is_some() || !self.connected {
+            return;
+        }
+        if let Some(reason) = self.sending_blocked_reason() {
+            if let Some(cmd) = self.actions.take_unsent_command() {
+                self.notice = Some(reason);
+                effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+            }
             return;
         }
         // Never create a session while the planned session's existence is still unknown.
@@ -2242,7 +2345,18 @@ impl Chat {
 
     fn dispatch_pending_actions(&mut self, effects: &mut Vec<Effect>) {
         let Some(session) = self.session.clone() else { return };
-        if !self.connected || self.sending_blocked_reason().is_some() {
+        if !self.connected {
+            if let Some(cmd) = self.actions.take_unsent_command() {
+                self.notice = Some(format!("Lost connection before /{} could be sent.", cmd.name));
+                effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+            }
+            return;
+        }
+        if let Some(reason) = self.sending_blocked_reason() {
+            if let Some(cmd) = self.actions.take_unsent_command() {
+                self.notice = Some(reason);
+                effects.push(Effect::Update(Update::PutBack(cmd.raw)));
+            }
             return;
         }
         if let Some(cmd) = self.actions.pending_command.as_mut()
@@ -2400,7 +2514,7 @@ impl Machine for Chat {
         let mut effects = Vec::new();
         match input {
             Input::Connected { generation, version } => self.handle_connected(now, generation, version, &mut effects),
-            Input::Link(link) => self.handle_link(link),
+            Input::Link(link) => self.handle_link(link, &mut effects),
             Input::Event { generation, event } => self.handle_event(now, generation, event, &mut effects),
             Input::Reply { ticket, result } => self.handle_reply(now, ticket, result, &mut effects),
             Input::Command(cmd) => self.handle_command(now, cmd, &mut effects),

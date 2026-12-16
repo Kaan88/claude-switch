@@ -109,8 +109,10 @@ pub struct OpenCodePane {
     /// until the core confirms a real `status.session`.
     planned_session: Option<String>,
     /// A new send staged in `attach()` waiting for the host to checkpoint saved tabs before
-    /// `dispatch_staged_send` dispatches `Command::Send` over the port.
+    /// `dispatch_staged_send` dispatches `Command::Send` (or `Command::SendCommitRevert`) over the port.
     pending_send: Option<Unsent>,
+    /// True when `pending_send` was explicitly confirmed by the user to commit a staged undo/revert.
+    pending_send_commits_revert: bool,
     /// Sends accepted by `Port::send` whose first `Update::Status` from the core has not yet arrived.
     staged_sends: Vec<Unsent>,
     /// Saved messages dispatched via `Command::Adopt` awaiting the core's reconciled `Update::Status`.
@@ -179,6 +181,7 @@ impl OpenCodePane {
             status,
             planned_session,
             pending_send: None,
+            pending_send_commits_revert: false,
             staged_sends: Vec::new(),
             adopting_unsent: Vec::new(),
             unadopted_unsent: Vec::new(),
@@ -282,6 +285,9 @@ impl OpenCodePane {
                     self.staged_sends.retain(|s| !st.outgoing.iter().any(|o| o.id == s.id));
                     self.adopting_unsent.clear();
                     self.asks.set(&st.asks);
+                    if st.revert.is_none() && self.revert.is_commit_send() {
+                        self.revert.close();
+                    }
                     self.status = *st;
                     changed = true;
                 }
@@ -383,11 +389,18 @@ impl OpenCodePane {
     /// keeps the text in the box, and displays a visible notice.
     pub fn dispatch_staged_send(&mut self) -> bool {
         let Some(staged) = self.pending_send.take() else {
+            self.pending_send_commits_revert = false;
             return false;
         };
+        let commits_revert = std::mem::take(&mut self.pending_send_commits_revert);
         let id = staged.id.clone();
         let text = staged.text.clone();
-        if self.port.send(Command::Send { id: id.clone(), text }) {
+        let cmd = if commits_revert {
+            Command::SendCommitRevert { id: id.clone(), text }
+        } else {
+            Command::Send { id: id.clone(), text }
+        };
+        if self.port.send(cmd) {
             if !self.staged_sends.iter().any(|s| s.id == id) {
                 self.staged_sends.push(staged);
             }
@@ -436,6 +449,7 @@ impl OpenCodePane {
             self.ui.find_deadline(),
             self.composer.deadline(),
             self.asks.deadline(),
+            self.revert.deadline(),
             self.find_input.deadline(),
             self.working_deadline,
             self.anim_deadline,
@@ -456,6 +470,7 @@ impl OpenCodePane {
         if let Some(ev) = self.asks.tick(now) {
             changed |= self.handle_ask_event(Some(ev)).is_some();
         }
+        changed |= self.revert.tick(now);
         if self.find_field_rect.w > 0.0 {
             let area = self.find_field_area();
             if let Some(find) = self.ui.find_mut() {
@@ -712,7 +727,7 @@ impl OpenCodePane {
             self.asks.draw(p, asks_rect, pal);
         }
         if revert_rect.h > 0.0 {
-            self.revert.draw(p, revert_rect, pal);
+            self.revert.draw(p, revert_rect, pal, now);
         }
 
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
@@ -1110,23 +1125,39 @@ impl OpenCodePane {
         }
     }
 
-    fn handle_composer_action(&mut self, action: ComposerAction) -> Option<PaneEvent> {
+    fn handle_composer_action(&mut self, action: ComposerAction, now: Instant) -> Option<PaneEvent> {
         match action {
             ComposerAction::Unused => None,
             ComposerAction::Taken => None,
             ComposerAction::Redraw => Some(PaneEvent::Redraw),
             ComposerAction::Send(text) => {
+                if let Some(rev) = self.status.revert.clone() {
+                    if self.status.revert_busy.is_some() {
+                        self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
+                        return Some(PaneEvent::Redraw);
+                    }
+                    self.asks.clear_focus();
+                    self.blur_find();
+                    self.revert.open_commit_send(text, &rev, now);
+                    return Some(PaneEvent::Redraw);
+                }
                 if self.status.session.is_none() && self.planned_session.is_none() {
                     self.planned_session = Some(crate::opencode_chat::new_session_id());
                 }
                 let id = crate::opencode_chat::new_message_id();
                 self.pending_send = Some(Unsent { id, text });
+                self.pending_send_commits_revert = false;
                 if !self.defer_send {
                     let _ = self.dispatch_staged_send();
                 }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::RunSlash { name, text, raw } => {
+                if self.status.revert.is_some() {
+                    self.composer
+                        .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
+                    return Some(PaneEvent::Redraw);
+                }
                 if self.status.session.is_none() && self.planned_session.is_none() {
                     self.planned_session = Some(crate::opencode_chat::new_session_id());
                 }
@@ -1138,13 +1169,18 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Compact => {
+                if self.status.revert.is_some() {
+                    self.composer
+                        .set_notice("An undo is staged — Redo first, or send a new prompt to commit the undo.");
+                    return Some(PaneEvent::Redraw);
+                }
                 if !self.port.send(Command::Compact) {
                     self.composer.set_notice("Could not start compaction right now — try again.");
                 }
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Undo => {
-                self.open_revert_for_latest();
+                self.open_revert_for_latest(now);
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Redo => {
@@ -1207,10 +1243,27 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            RevertAction::CommitAndSend { text } => {
+                if !matches!(self.status.link, LinkState::Ready { .. }) {
+                    self.composer.set_notice("OpenCode is not connected — the message is still in the box.");
+                    return Some(PaneEvent::Redraw);
+                }
+                if self.status.revert_busy.is_some() {
+                    self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
+                    return Some(PaneEvent::Redraw);
+                }
+                let id = crate::opencode_chat::new_message_id();
+                self.pending_send = Some(Unsent { id, text });
+                self.pending_send_commits_revert = true;
+                if !self.defer_send {
+                    let _ = self.dispatch_staged_send();
+                }
+                Some(PaneEvent::Redraw)
+            }
         }
     }
 
-    fn open_revert_for_item(&mut self, id: claude_switch_core::transcript::ItemId) {
+    fn open_revert_for_item(&mut self, id: claude_switch_core::transcript::ItemId, now: Instant) {
         if !matches!(self.status.link, LinkState::Ready { .. }) {
             self.composer.set_notice("Cannot undo while disconnected from OpenCode.");
             return;
@@ -1234,10 +1287,10 @@ impl OpenCodePane {
             matches!(self.status.run, RunState::Running | RunState::Stopping) || self.status.compaction.is_active();
         self.asks.clear_focus();
         self.blur_find();
-        self.revert.open(msg_id, text, running);
+        self.revert.open(msg_id, text, running, now);
     }
 
-    fn open_revert_for_latest(&mut self) {
+    fn open_revert_for_latest(&mut self, now: Instant) {
         let latest = self.model.items.iter().rev().find_map(|(&id, item)| {
             matches!(
                 &item.kind,
@@ -1246,7 +1299,7 @@ impl OpenCodePane {
             .then_some(id)
         });
         match latest {
-            Some(id) => self.open_revert_for_item(id),
+            Some(id) => self.open_revert_for_item(id, now),
             None => self.composer.set_notice("Nothing to undo yet."),
         }
     }
@@ -1308,7 +1361,7 @@ impl OpenCodePane {
         }
         if self.composer.popup_open() {
             let act = self.composer.pointer_move(x, y, now);
-            return self.handle_composer_action(act);
+            return self.handle_composer_action(act, now);
         }
 
         let mut redraw = false;
@@ -1345,7 +1398,7 @@ impl OpenCodePane {
 
         let comp = self.composer.pointer_move(x, y, now);
         if comp.taken() {
-            let ev = self.handle_composer_action(comp);
+            let ev = self.handle_composer_action(comp, now);
             return ev.or(redraw.then_some(PaneEvent::Redraw));
         }
 
@@ -1387,7 +1440,7 @@ impl OpenCodePane {
                 if let Some(id) = menu.chosen() {
                     if id == MENU_UNDO {
                         if let Some(item_id) = self.ui.menu_item() {
-                            self.open_revert_for_item(item_id);
+                            self.open_revert_for_item(item_id, now);
                         }
                         return Some(PaneEvent::Redraw);
                     }
@@ -1428,7 +1481,7 @@ impl OpenCodePane {
         // 4. Composer popups (model/agent picker or editor context menu).
         if self.composer.popup_open() {
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
-            return self.handle_composer_action(act);
+            return self.handle_composer_action(act, now);
         }
 
         // 5. Find bar.
@@ -1469,7 +1522,7 @@ impl OpenCodePane {
         // 5b. Undo confirmation card.
         if self.revert.is_open() {
             if self.revert.contains(x, y) {
-                let act = self.revert.pointer_press(x, y, button);
+                let act = self.revert.pointer_press(x, y, button, now);
                 return self.handle_revert_action(act).or(Some(PaneEvent::Redraw));
             }
             self.revert.close();
@@ -1501,7 +1554,7 @@ impl OpenCodePane {
             self.conv_focused = false;
             self.ui.blur();
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
-            return self.handle_composer_action(act);
+            return self.handle_composer_action(act, now);
         }
 
         // 8. Conversation area.
@@ -1585,7 +1638,7 @@ impl OpenCodePane {
         }
 
         if self.revert.is_open() {
-            let act = self.revert.pointer_release(x, y, button);
+            let act = self.revert.pointer_release(x, y, button, now);
             if !matches!(act, RevertAction::Unused) {
                 return self.handle_revert_action(act);
             }
@@ -1594,7 +1647,7 @@ impl OpenCodePane {
         let outgoing_count = self.outgoing_count();
         let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count);
         if comp.taken() {
-            return self.handle_composer_action(comp);
+            return self.handle_composer_action(comp, now);
         }
 
         if self.layout.asks.h > 0.0
@@ -1610,7 +1663,7 @@ impl OpenCodePane {
                 ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
                 ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
                 ui::Release::Rewind(item_id) => {
-                    self.open_revert_for_item(item_id);
+                    self.open_revert_for_item(item_id, now);
                     Some(PaneEvent::Redraw)
                 }
                 ui::Release::Miss => None,
@@ -1620,7 +1673,7 @@ impl OpenCodePane {
         None
     }
 
-    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, _now: Instant) -> Option<PaneEvent> {
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant) -> Option<PaneEvent> {
         if let Some(menu) = &mut self.conv_menu {
             return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
         }
@@ -1634,7 +1687,7 @@ impl OpenCodePane {
         }
         let comp = self.composer.wheel(x, y, dx, dy, &self.status);
         if comp.taken() {
-            return self.handle_composer_action(comp);
+            return self.handle_composer_action(comp, now);
         }
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             let ev = self.asks.wheel(x, y, dy);
@@ -1687,7 +1740,7 @@ impl OpenCodePane {
                         if let Some(id) = menu.chosen() {
                             if id == MENU_UNDO {
                                 if let Some(item_id) = self.ui.menu_item() {
-                                    self.open_revert_for_item(item_id);
+                                    self.open_revert_for_item(item_id, now);
                                 }
                                 return Some(PaneEvent::Redraw);
                             }
@@ -1704,10 +1757,10 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 2. Undo confirmation card takes keyboard focus while open.
+        // 2. Undo / commit-revert confirmation card takes keyboard focus while open.
         if self.revert.is_open() {
             if let Some(name) = name {
-                let act = self.revert.key(name, mods);
+                let act = self.revert.key(name, mods, repeat, now);
                 return self.handle_revert_action(act);
             }
             return Some(PaneEvent::Redraw);
@@ -1717,7 +1770,7 @@ impl OpenCodePane {
         if self.composer.popup_open() {
             let outgoing_count = self.outgoing_count();
             let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
-            return self.handle_composer_action(act);
+            return self.handle_composer_action(act, now);
         }
 
         // 3. Ctrl+Shift+F opens/focuses Find in conversation.
@@ -1791,7 +1844,7 @@ impl OpenCodePane {
         let outgoing_count = self.outgoing_count();
         let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
         if act.taken() {
-            return self.handle_composer_action(act);
+            return self.handle_composer_action(act, now);
         }
 
         // 8. Fallback to Ui (e.g. Escape closing overlay/markdown).
@@ -1811,6 +1864,9 @@ impl OpenCodePane {
     }
 
     fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
+        if self.revert.is_open() {
+            return Some(PaneEvent::Redraw);
+        }
         if self.find_focused() {
             let shift = Mods { shift: true, ..Mods::default() };
             return self.find_key(Some(&KeyName::F(10)), shift, None, now);
@@ -1826,11 +1882,11 @@ impl OpenCodePane {
             return self.handle_ask_event(ev);
         }
         let act = self.composer.menu_key();
-        self.handle_composer_action(act)
+        self.handle_composer_action(act, now)
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() {
+        if text.is_empty() || self.revert.is_open() {
             return None;
         }
         if self.find_focused()
@@ -1847,11 +1903,11 @@ impl OpenCodePane {
             return self.handle_ask_event(ev);
         }
         let act = self.composer.text_input(text);
-        self.handle_composer_action(act)
+        self.handle_composer_action(act, now)
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() {
+        if text.is_empty() || self.revert.is_open() {
             return None;
         }
         if self.find_focused()
@@ -1871,6 +1927,9 @@ impl OpenCodePane {
     }
 
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
+        if self.revert.is_open() {
+            return None;
+        }
         if self.find_focused()
             && let Some(find) = self.ui.find_mut()
         {
@@ -1882,7 +1941,7 @@ impl OpenCodePane {
             return self.handle_ask_event(ev);
         }
         let act = self.composer.preedit_input(preedit);
-        self.handle_composer_action(act)
+        self.handle_composer_action(act, Instant::now())
     }
 
     pub fn ime_disabled(&mut self) -> Option<PaneEvent> {

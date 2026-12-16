@@ -57,39 +57,57 @@ pub(super) struct ActionsState {
     staged_put_back: Option<(String, String)>,
 }
 
+/// Outcome of disconnecting while action state is active.
+#[derive(Default)]
+pub(super) struct DisconnectOutcome {
+    pub notice: Option<String>,
+    pub put_back: Option<String>,
+}
+
 impl ActionsState {
-    pub(super) fn on_connected(&mut self) {
+    /// Resets transient per-connection state on reconnect. Returns `Some(raw)` if an unsent
+    /// slash command was still waiting before being sent on the wire so it is put back in the box.
+    pub(super) fn on_connected(&mut self) -> Option<String> {
         self.commands_retries = 0;
         self.commands_retry_at = None;
+        let mut put_back = None;
         // Never auto-retry a slash command or revert across reconnects.
-        if let Some(cmd) = &self.pending_command
-            && cmd.in_flight
+        if let Some(cmd) = self.pending_command.take()
+            && !cmd.in_flight
         {
-            self.pending_command = None;
+            put_back = Some(cmd.raw);
         }
         self.compaction = CompactionState::Idle;
         self.revert_busy = None;
         self.pending_revert_stage = None;
         self.staged_put_back = None;
+        put_back
     }
 
-    pub(super) fn on_disconnected(&mut self) -> Option<String> {
+    pub(super) fn on_disconnected(&mut self) -> DisconnectOutcome {
         self.commands_retry_at = None;
         self.compaction = CompactionState::Idle;
-        let mut notice = None;
-        if let Some(cmd) = self.pending_command.take()
-            && cmd.in_flight
-        {
-            notice = Some(format!(
-                "Lost connection while running /{} — check the conversation after reconnecting.",
-                cmd.name
-            ));
+        let mut out = DisconnectOutcome::default();
+        if let Some(cmd) = self.pending_command.take() {
+            if cmd.in_flight {
+                out.notice = Some(format!(
+                    "Lost connection while running /{} — check the conversation after reconnecting.",
+                    cmd.name
+                ));
+            } else {
+                out.put_back = Some(cmd.raw);
+                out.notice = Some(format!("Lost connection before /{} could be sent.", cmd.name));
+            }
         }
         if self.revert_busy.take().is_some() || self.pending_revert_stage.take().is_some() {
-            notice = Some("Lost connection during undo/redo — resyncing after reconnect.".to_owned());
+            out.notice = Some("Lost connection during undo/redo — resyncing after reconnect.".to_owned());
         }
         self.staged_put_back = None;
-        notice
+        out
+    }
+
+    pub(super) fn take_unsent_command(&mut self) -> Option<PendingSlashCommand> {
+        if self.pending_command.as_ref().is_some_and(|c| !c.in_flight) { self.pending_command.take() } else { None }
     }
 
     pub(super) fn needs_session(&self) -> bool {

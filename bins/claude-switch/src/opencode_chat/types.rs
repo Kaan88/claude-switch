@@ -309,6 +309,12 @@ pub enum Command {
         id: String,
         text: String,
     },
+    /// Sends a user's explicit new prompt after confirming it will commit a staged undo/revert.
+    /// Never automatically retried if it fails before reaching the server.
+    SendCommitRevert {
+        id: String,
+        text: String,
+    },
     /// Saved messages from another row of the same session. They enter the outbox under their own
     /// ids and go through server reconciliation before anything is offered; never sent by
     /// themselves.

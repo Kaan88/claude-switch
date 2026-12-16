@@ -1060,13 +1060,16 @@ impl Composer {
             // While composing IME preedit, Enter and Escape belong to IME (handled by TextArea).
             if self.editor.preedit().is_none() {
                 if self.slash.is_open() {
-                    let so = self.slash.key(name, mods, self.editor.text(), status);
+                    let so = self.slash.key(name, mods, repeat, self.editor.text(), status);
                     if !matches!(so, SlashOutcome::Unused) {
                         return self.apply_slash_outcome(so, status);
                     }
                 }
                 match name {
                     KeyName::Enter if !mods.shift && !mods.ctrl && !mods.alt => {
+                        if repeat {
+                            return ComposerAction::Taken;
+                        }
                         return self.try_send(status, outgoing_count);
                     }
                     KeyName::Enter if mods.shift && !mods.ctrl && !mods.alt => {
@@ -1301,32 +1304,43 @@ impl Composer {
         }
     }
 
+    /// Clears the draft only when the box holds a single `/<token>` (no arguments or extra text),
+    /// ensuring built-in actions opened from the `/ …` button never discard an existing draft.
+    fn clear_if_slash_token(&mut self) {
+        let trimmed = self.editor.text().trim();
+        if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+            self.clear_draft();
+        } else {
+            self.slash.close();
+        }
+    }
+
     fn apply_slash_dispatch(&mut self, dispatch: SlashDispatch, status: &Status) -> ComposerAction {
         match dispatch {
             SlashDispatch::Compact => {
-                self.clear_draft();
+                self.clear_if_slash_token();
                 ComposerAction::Compact
             }
             SlashDispatch::Undo => {
-                self.clear_draft();
+                self.clear_if_slash_token();
                 ComposerAction::Undo
             }
             SlashDispatch::Redo => {
-                self.clear_draft();
+                self.clear_if_slash_token();
                 ComposerAction::Redo
             }
             SlashDispatch::OpenModelPicker => {
-                self.clear_draft();
+                self.clear_if_slash_token();
                 self.open_picker(PickerKind::Model, status);
                 ComposerAction::Redraw
             }
             SlashDispatch::OpenAgentPicker => {
-                self.clear_draft();
+                self.clear_if_slash_token();
                 self.open_picker(PickerKind::Agent, status);
                 ComposerAction::Redraw
             }
             SlashDispatch::OpenTerminal => {
-                self.clear_draft();
+                self.clear_if_slash_token();
                 ComposerAction::OpenTerminal
             }
             SlashDispatch::ServerCommand { name, text, raw } => {
