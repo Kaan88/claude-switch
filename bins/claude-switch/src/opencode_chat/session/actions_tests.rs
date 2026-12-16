@@ -235,7 +235,8 @@ fn command_catalog_loads_refreshes_on_event_and_dispatches_without_losing_draft(
     let (t, _) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).expect("run command call 2");
     h.reply(t, Err(RequestError::Lost));
     assert!(h.take_call(|r| matches!(r, Request::RunCommand { .. })).is_none(), "must never auto-retry Lost command");
-    assert!(h.put_backs.is_empty(), "lost command may have run, so do not put back as unsent");
+    assert_eq!(h.put_backs, vec!["/audit"], "return the text for review after an ambiguous reply");
+    assert!(h.status.notice.as_deref().unwrap().contains("check the conversation"));
     assert!(h.take_call(|r| matches!(r, Request::Messages { .. })).is_some());
     assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_some());
 }
@@ -436,7 +437,7 @@ fn undo_interrupts_running_turn_waits_for_idle_stages_restores_prompt_once_and_r
     assert_eq!(rev.files[0].file, "sample.txt");
 
     // Redo clears the boundary and brings msg_u2 back!
-    h.feed(Input::Command(Command::RevertClear));
+    h.feed(Input::Command(Command::RevertClear { expected: rev.clone(), restore_files: true }));
     let (tc, _) = h.take_call(|r| matches!(r, Request::RevertClear { .. })).expect("revert clear");
     h.reply(tc, Ok(Value::Null));
     h.event(json!({ "id": "evt_rc", "type": "session.revert.cleared", "data": { "sessionID": "ses_1" } }));
@@ -461,6 +462,105 @@ fn ambiguous_revert_outcome_resyncs_boundary_messages_and_inbox_without_retrying
     assert!(h.take_call(|r| matches!(r, Request::Messages { .. })).is_some(), "resyncs Messages");
     assert!(h.take_call(|r| matches!(r, Request::Inbox { .. })).is_some(), "resyncs Inbox");
     assert!(h.take_call(|r| matches!(r, Request::Active)).is_some(), "resyncs Active");
+}
+
+#[test]
+fn sending_waits_for_successful_session_metadata_and_replayed_revert_state() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    let (session_read, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+    h.feed(Input::Command(Command::Send { operation: 1, id: "msg_early".into(), text: "early draft".into() }));
+    assert_eq!(h.put_backs, vec!["early draft"]);
+
+    h.reply(session_read, Err(RequestError::Lost));
+    h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
+    assert!(h.status.session_sync_pending);
+    assert!(h.status.notice.as_deref().unwrap().contains("Retrying"));
+    h.feed(Input::Command(Command::Slash {
+        operation: 2,
+        id: new_message_id(),
+        name: "review".into(),
+        text: "src".into(),
+        raw: "/review src".into(),
+    }));
+    h.feed(Input::Command(Command::Compact { operation: 3, id: new_message_id(), raw: Some("/compact".into()) }));
+    assert_eq!(h.put_backs, vec!["early draft", "/review src", "/compact"]);
+    assert!(
+        !h.calls
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Prompt { .. } | Request::RunCommand { .. } | Request::Compact { .. }))
+    );
+
+    h.advance(Duration::from_secs(3));
+    h.feed(Input::Tick);
+    let (retry, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+    h.reply(retry, Ok(json!({"data": {"id": "ses_1", "revert": {"files": []}}})));
+    assert!(h.status.session_sync_pending, "malformed revert metadata must keep the send gate closed");
+
+    h.advance(Duration::from_secs(3));
+    h.feed(Input::Tick);
+    let (retry, _) = h.take_call(|r| matches!(r, Request::Session { .. })).unwrap();
+    h.reply(retry, Ok(json!({"data": {"id": "ses_1", "revert": {"messageID": "msg_u2", "files": []}}})));
+    assert!(!h.status.session_sync_pending);
+    assert!(h.status.revert.is_some());
+    h.feed(Input::Command(Command::Send { operation: 4, id: "msg_staged".into(), text: "unconfirmed".into() }));
+    assert_eq!(h.put_backs.last().unwrap(), "unconfirmed");
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none());
+}
+
+#[test]
+fn lost_slash_text_is_returned_once_even_if_disconnect_precedes_the_worker_reply() {
+    for disconnect_first in [false, true] {
+        let mut h = Harness::attached("ses_1");
+        h.connect();
+        h.settle_sync(two_turn_messages(), Value::Null, json!({ "data": {} }));
+        h.feed(Input::Command(Command::Slash {
+            operation: 9,
+            id: new_message_id(),
+            name: "review".into(),
+            text: "keep these details".into(),
+            raw: "/review keep these details".into(),
+        }));
+        assert_eq!(h.status.acknowledged_operation, 9);
+        assert_eq!(h.status.outgoing[0].text, "/review keep these details");
+        let (ticket, _) = h.take_call(|r| matches!(r, Request::RunCommand { .. })).unwrap();
+        if disconnect_first {
+            h.feed(Input::Link(LinkState::Lost));
+        }
+        h.reply(ticket, Err(RequestError::Lost));
+        assert_eq!(h.put_backs, vec!["/review keep these details"]);
+        assert!(h.status.outgoing.is_empty());
+        h.connect();
+        assert!(h.take_call(|r| matches!(r, Request::RunCommand { .. })).is_none());
+    }
+}
+
+#[test]
+fn a_changed_or_cleared_revert_cannot_use_confirmation_for_the_old_boundary() {
+    let mut h = Harness::attached("ses_1");
+    h.connect();
+    h.settle_sync(two_turn_messages(), json!({"messageID": "msg_u2", "snapshot": "old"}), json!({ "data": {} }));
+    let expected = h.status.revert.clone().unwrap();
+
+    h.event(json!({"id": "changed", "type": "session.revert.staged", "data": {
+        "sessionID": "ses_1", "revert": {"messageID": "msg_u2", "snapshot": "different"}
+    }}));
+    h.feed(Input::Command(Command::SendCommitRevert {
+        operation: 1,
+        id: "msg_changed".into(),
+        text: "old confirmation".into(),
+        expected: expected.clone(),
+    }));
+    h.event(json!({"id": "cleared", "type": "session.revert.cleared", "data": {"sessionID": "ses_1"}}));
+    h.feed(Input::Command(Command::SendCommitRevert {
+        operation: 2,
+        id: "msg_cleared".into(),
+        text: "already cleared".into(),
+        expected,
+    }));
+    assert_eq!(h.status.acknowledged_operation, 2);
+    assert_eq!(h.put_backs, vec!["old confirmation", "already cleared"]);
+    assert!(!h.calls.iter().any(|(_, r)| matches!(r, Request::Prompt { .. } | Request::CommitRevertPrompt { .. })));
 }
 
 #[test]
@@ -575,13 +675,20 @@ fn staged_revert_blocks_automatic_retries_compact_slash_resend_and_unconfirmed_s
     // 6. Explicit user-confirmed SendCommitRevert: if NotSent, puts text back and NEVER auto-retries!
     h.feed(Input::Command(Command::SendCommitRevert {
         operation: 1,
+        expected: h.status.revert.clone().unwrap(),
         id: "msg_conf_fail".into(),
         text: "Confirmed once".into(),
     }));
-    let (tc_fail, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("confirmed prompt sent");
+    let (tc_fail, req) =
+        h.take_call(|r| matches!(r, Request::CommitRevertPrompt { .. })).expect("confirmed prompt sent");
     assert_eq!(
         req,
-        Request::Prompt { session: "ses_1".into(), id: "msg_conf_fail".into(), text: "Confirmed once".into() }
+        Request::CommitRevertPrompt {
+            session: "ses_1".into(),
+            id: "msg_conf_fail".into(),
+            text: "Confirmed once".into(),
+            expected: h.status.revert.clone().unwrap()
+        }
     );
     h.reply(tc_fail, Err(RequestError::NotSent));
     assert_eq!(h.put_backs, vec!["Confirmed once"], "NotSent confirmed send must put text back");
@@ -596,11 +703,20 @@ fn staged_revert_blocks_automatic_retries_compact_slash_resend_and_unconfirmed_s
     // 7. Explicit user-confirmed SendCommitRevert succeeds and commit event clears boundary!
     h.feed(Input::Command(Command::SendCommitRevert {
         operation: 1,
+        expected: h.status.revert.clone().unwrap(),
         id: "msg_u3".into(),
         text: "Edited prompt".into(),
     }));
-    let (tp, req) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("confirmed send allowed");
-    assert_eq!(req, Request::Prompt { session: "ses_1".into(), id: "msg_u3".into(), text: "Edited prompt".into() });
+    let (tp, req) = h.take_call(|r| matches!(r, Request::CommitRevertPrompt { .. })).expect("confirmed send allowed");
+    assert_eq!(
+        req,
+        Request::CommitRevertPrompt {
+            session: "ses_1".into(),
+            id: "msg_u3".into(),
+            text: "Edited prompt".into(),
+            expected: h.status.revert.clone().unwrap()
+        }
+    );
     h.reply(tp, Ok(json!({ "data": { "id": "msg_u3", "type": "user" } })));
 
     h.event(json!({
@@ -785,6 +901,7 @@ fn fake_server_end_to_end_commands_compact_and_revert() {
         }),
     );
 
-    assert!(port.send(Command::RevertClear));
+    let expected = super::actions::parse_revert(&state.lock().unwrap().0).expect("staged revert");
+    assert!(port.send(Command::RevertClear { expected, restore_files: true }));
     wait("revert cleared", Box::new(|st, _, _| st.revert.is_none()));
 }

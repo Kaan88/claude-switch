@@ -779,6 +779,14 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
                 ticket: 102,
                 request: Request::Prompt { session: "ses_1".into(), id: "msg_1".into(), text: "after 401".into() },
             },
+            Effect::Call {
+                ticket: 103,
+                request: Request::RunCommand {
+                    session: "ses_1".into(),
+                    name: "review".into(),
+                    text: "recover this".into(),
+                },
+            },
         ],
         _ => Vec::new(),
     });
@@ -794,10 +802,14 @@ fn unauthorized_reply_still_settles_queued_mutations_once_as_lost() {
         xs.iter()
             .any(|i| matches!(i, Input::Reply { ticket: 101, result: Err(RequestError::Refused { status: 401, .. }) }))
             && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 102, result: Err(RequestError::Lost) }))
+            && xs.iter().any(|i| matches!(i, Input::Reply { ticket: 103, result: Err(RequestError::NotSent) }))
             && xs.iter().any(|i| matches!(i, Input::Connected { generation, .. } if *generation >= 2))
     });
     let count_102 = log.snapshot().into_iter().filter(|i| matches!(i, Input::Reply { ticket: 102, .. })).count();
     assert_eq!(count_102, 1, "queued mutation ticket must be settled exactly once as Lost on 401");
+    let count_103 = log.snapshot().into_iter().filter(|i| matches!(i, Input::Reply { ticket: 103, .. })).count();
+    assert_eq!(count_103, 1, "the coordinator must return a queued slash command as not sent exactly once");
+    assert!(!server.requests().iter().any(|req| req.path == "/api/session/ses_1/command"));
 }
 
 #[test]

@@ -337,6 +337,14 @@ struct QueuedMutation {
     request: Request,
 }
 
+impl QueuedMutation {
+    fn discard_error(&self) -> RequestError {
+        // Slash commands can return the original draft immediately on a definite pre-send failure.
+        // Preserve the existing verification policy for other mutations.
+        if matches!(self.request, Request::RunCommand { .. }) { RequestError::NotSent } else { RequestError::Lost }
+    }
+}
+
 struct ChatEntry {
     machine: Box<dyn Machine>,
     outbox: Arc<Mutex<Outbox>>,
@@ -871,11 +879,12 @@ impl Coordinator {
         }
         let mut tickets: Vec<u64> = chat.read_tickets.drain().collect();
         tickets.sort_unstable();
-        while let Some(queued) = chat.pending_mutations.pop_front() {
-            tickets.push(queued.ticket);
-        }
         for ticket in tickets {
             self.local_inputs.push_back((chat_id, Input::Reply { ticket, result: Err(RequestError::Lost) }));
+        }
+        while let Some(queued) = chat.pending_mutations.pop_front() {
+            self.local_inputs
+                .push_back((chat_id, Input::Reply { ticket: queued.ticket, result: Err(queued.discard_error()) }));
         }
     }
 
@@ -1230,7 +1239,7 @@ impl Coordinator {
         let Some(chat) = self.chats.get_mut(&chat_id) else { return };
         if self.active_conn.is_none() || chat.generation != item.generation {
             self.local_inputs
-                .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(RequestError::Lost) }));
+                .push_back((chat_id, Input::Reply { ticket: item.ticket, result: Err(item.discard_error()) }));
             return;
         }
         chat.mutation_in_flight = Some((item.generation, item.ticket));
@@ -1586,6 +1595,7 @@ fn is_ordered_mutation(request: &Request) -> bool {
         request,
         Request::CreateSession { .. }
             | Request::Prompt { .. }
+            | Request::CommitRevertPrompt { .. }
             | Request::SetAgent { .. }
             | Request::SetModel { .. }
             | Request::RunCommand { .. }

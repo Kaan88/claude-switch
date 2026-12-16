@@ -66,18 +66,12 @@ pub(super) struct DisconnectOutcome {
 }
 
 impl ActionsState {
-    /// Resets transient per-connection state on reconnect. Returns `Some(raw)` if an unsent
-    /// slash command was still waiting before being sent on the wire so it is put back in the box.
+    /// Resets transient per-connection state and returns text from any unsettled slash command.
     pub(super) fn on_connected(&mut self) -> Option<(String, String)> {
         self.commands_retries = 0;
         self.commands_retry_at = None;
-        let mut put_back = None;
         // Never auto-retry a slash command or revert across reconnects.
-        if let Some(cmd) = self.pending_command.take()
-            && !cmd.in_flight
-        {
-            put_back = Some((cmd.id, cmd.raw));
-        }
+        let put_back = self.pending_command.take().map(|cmd| (cmd.id, cmd.raw));
         self.compaction = CompactionState::Idle;
         self.revert_busy = None;
         self.pending_revert_stage = None;
@@ -90,13 +84,13 @@ impl ActionsState {
         self.compaction = CompactionState::Idle;
         let mut out = DisconnectOutcome::default();
         if let Some(cmd) = self.pending_command.take() {
+            out.put_back = Some((cmd.id, cmd.raw));
             if cmd.in_flight {
                 out.notice = Some(format!(
                     "Lost connection while running /{} — check the conversation after reconnecting.",
                     cmd.name
                 ));
             } else {
-                out.put_back = Some((cmd.id, cmd.raw));
                 out.notice = Some(format!("Lost connection before /{} could be sent.", cmd.name));
             }
         }
@@ -240,23 +234,43 @@ pub(super) fn parse_commands(body: &Value) -> Vec<CommandInfo> {
 }
 
 /// Parses a `Session.Revert` JSON object (`{messageID, partID?, snapshot?, files?}`).
-pub(super) fn parse_revert(value: &Value) -> Option<RevertInfo> {
+pub(crate) fn parse_revert(value: &Value) -> Option<RevertInfo> {
     let obj = value.as_object()?;
     let message_id = obj.get("messageID").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
-    let part_id = obj.get("partID").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let optional_string = |key| match obj.get(key).filter(|value| !value.is_null()) {
+        Some(value) => value.as_str().filter(|s| !s.is_empty()).map(|s| Some(s.to_owned())),
+        None => Some(None),
+    };
+    let part_id = optional_string("partID")?;
+    let snapshot = optional_string("snapshot")?;
     let mut files = Vec::new();
-    if let Some(arr) = obj.get("files").and_then(Value::as_array) {
-        for f in arr.iter().take(MAX_REVERT_FILES) {
-            let Some(path) = f.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                continue;
-            };
+    if let Some(value) = obj.get("files").filter(|value| !value.is_null()) {
+        let arr = value.as_array()?;
+        if arr.len() > MAX_REVERT_FILES {
+            return None;
+        }
+        for f in arr {
+            let path = f.get("file").and_then(Value::as_str).filter(|s| !s.is_empty())?;
             let additions = f.get("additions").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let deletions = f.get("deletions").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let status = f.get("status").and_then(Value::as_str).unwrap_or("modified").to_owned();
             files.push(RevertFile { file: path.to_owned(), additions, deletions, status });
         }
     }
-    Some(RevertInfo { message_id, part_id, files, hidden_messages: 0 })
+    files.sort_by(|a, b| a.file.cmp(&b.file));
+    Some(RevertInfo { message_id, part_id, snapshot, files, hidden_messages: 0 })
+}
+
+/// Validates both the session ID and the shape of the revert field before treating it as known.
+pub(crate) fn session_revert(body: &Value, session: &str) -> Result<Option<RevertInfo>, ()> {
+    let data = body.get("data").unwrap_or(body);
+    if data.get("id").and_then(Value::as_str) != Some(session) {
+        return Err(());
+    }
+    match data.get("revert").filter(|v| !v.is_null()) {
+        Some(value) => parse_revert(value).map(Some).ok_or(()),
+        None => Ok(None),
+    }
 }
 
 fn sanitize_one_line(raw: &str) -> String {

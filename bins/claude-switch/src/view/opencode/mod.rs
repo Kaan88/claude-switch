@@ -32,7 +32,7 @@ use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    Attach, Command, LinkState, Outgoing, Port, RunState, SendState, Status, Unsent, Update,
+    Attach, Command, LinkState, Outgoing, Port, REVERT_CHANGED, RevertInfo, RunState, SendState, Status, Unsent, Update,
 };
 use crate::opencode_chat_tab::{ChatPane, Drained, DrawCtx, HostAction, InputOutcome};
 use crate::termfind::{Bar as FindBar, FindControl};
@@ -108,7 +108,7 @@ enum ImeSurface {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StagedOpKind {
     Send(Unsent),
-    SendCommitRevert(Unsent),
+    SendCommitRevert { record: Unsent, expected: RevertInfo },
     Slash { record: Unsent, name: String, text: String },
     Compact { record: Unsent, restore_draft: bool },
     TakeBack(Unsent),
@@ -133,8 +133,10 @@ struct StagedOp {
 impl StagedOp {
     fn unsent(&self) -> &Unsent {
         match &self.kind {
-            StagedOpKind::Send(u) | StagedOpKind::SendCommitRevert(u) | StagedOpKind::TakeBack(u) => u,
-            StagedOpKind::Slash { record, .. } | StagedOpKind::Compact { record, .. } => record,
+            StagedOpKind::Send(u) | StagedOpKind::TakeBack(u) => u,
+            StagedOpKind::SendCommitRevert { record, .. }
+            | StagedOpKind::Slash { record, .. }
+            | StagedOpKind::Compact { record, .. } => record,
         }
     }
 }
@@ -326,7 +328,10 @@ impl OpenCodePane {
                     self.adopting_unsent.retain(|s| s.operation > ack);
                     self.staged_take_backs.retain(|s| s.operation > ack);
                     self.asks.set(&st.asks);
-                    if st.revert.is_none() && self.revert.is_commit_send() {
+                    if self.revert.boundary_changed(st.revert.as_ref()) {
+                        self.revert.close();
+                        self.composer.set_notice(REVERT_CHANGED);
+                    } else if st.session_sync_pending || !matches!(st.link, LinkState::Ready { .. }) {
                         self.revert.close();
                     }
                     self.status = *st;
@@ -516,8 +521,8 @@ impl OpenCodePane {
             let restore_draft = op.kind.restore_draft();
             let command = match op.kind {
                 StagedOpKind::Send(_) => Command::Send { operation, id, text: record.text.clone() },
-                StagedOpKind::SendCommitRevert(_) => {
-                    Command::SendCommitRevert { operation, id, text: record.text.clone() }
+                StagedOpKind::SendCommitRevert { expected, .. } => {
+                    Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
                     Command::Slash { operation, id, name, text, raw: record.text.clone() }
@@ -661,7 +666,7 @@ impl OpenCodePane {
     }
 
     fn current_ime_surface(&self) -> ImeSurface {
-        if self.revert.is_open() || self.panel.overlay_open() {
+        if self.revert_owns_keys() || self.panel.overlay_open() {
             ImeSurface::Overlay
         } else if self.find_focused() {
             ImeSurface::Find
@@ -720,7 +725,7 @@ impl OpenCodePane {
         let changed = self.window_focused != focused;
         self.window_focused = focused;
         if !focused {
-            return self.lost_press() || changed;
+            return self.lost_press() | self.revert.close() | changed;
         }
         changed
     }
@@ -1339,6 +1344,29 @@ impl OpenCodePane {
         self.ui.find().is_some_and(|f| f.focused)
     }
 
+    fn revert_owns_keys(&self) -> bool {
+        self.revert.is_open()
+            && !self.find_focused()
+            && !self.asks.has_focus()
+            && !self.conv_focused
+            && !self.popup_open()
+    }
+
+    fn focus_revert(&mut self) {
+        self.asks.clear_focus();
+        self.blur_find();
+        self.conv_focused = false;
+        self.ui.blur();
+    }
+
+    fn redo(&mut self, expected: RevertInfo, restore_files: bool) {
+        if self.status.revert.as_ref().is_none_or(|current| !current.same_boundary(&expected)) {
+            self.composer.set_notice(REVERT_CHANGED);
+        } else if !self.port.send(Command::RevertClear { expected, restore_files }) {
+            self.composer.set_notice("Could not redo right now — try again.");
+        }
+    }
+
     fn blur_find(&mut self) {
         if let Some(find) = self.ui.find_mut() {
             find.focused = false;
@@ -1357,6 +1385,24 @@ impl OpenCodePane {
     }
 
     fn handle_composer_action(&mut self, action: ComposerAction, now: Instant) -> Option<PaneEvent> {
+        if self.status.session_sync_pending
+            && matches!(
+                action,
+                ComposerAction::Send(_)
+                    | ComposerAction::RunSlash { .. }
+                    | ComposerAction::Compact(_)
+                    | ComposerAction::Undo
+                    | ComposerAction::Redo
+            )
+        {
+            self.composer.set_notice(
+                self.status
+                    .notice
+                    .as_deref()
+                    .unwrap_or("Waiting for OpenCode to synchronize the session and staged undo."),
+            );
+            return Some(PaneEvent::Redraw);
+        }
         match action {
             ComposerAction::Unused => None,
             ComposerAction::Taken => None,
@@ -1367,8 +1413,7 @@ impl OpenCodePane {
                         self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
                         return Some(PaneEvent::Redraw);
                     }
-                    self.asks.clear_focus();
-                    self.blur_find();
+                    self.focus_revert();
                     self.revert.open_commit_send(text, &rev, now);
                     return Some(PaneEvent::Redraw);
                 }
@@ -1408,10 +1453,17 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Redo => {
-                if self.status.revert.is_none() {
+                if self.status.revert_busy.is_some() {
+                    self.composer.set_notice("Wait for the current undo/redo to finish.");
+                } else if let Some(expected) = self.status.revert.clone() {
+                    if expected.files.is_empty() {
+                        self.redo(expected, false);
+                    } else {
+                        self.focus_revert();
+                        self.revert.open_redo(expected, now);
+                    }
+                } else {
                     self.composer.set_notice("Nothing to redo.");
-                } else if !self.port.send(Command::RevertClear) {
-                    self.composer.set_notice("Could not redo right now — try again.");
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -1491,7 +1543,11 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            RevertAction::CommitAndSend { text } => {
+            RevertAction::CommitAndSend { text, expected } => {
+                if self.status.revert.as_ref().is_none_or(|current| !current.same_boundary(&expected)) {
+                    self.composer.set_notice(REVERT_CHANGED);
+                    return Some(PaneEvent::Redraw);
+                }
                 if self.draft() != text {
                     self.composer.set_notice("The message changed. Send again to confirm the updated draft.");
                     return Some(PaneEvent::Redraw);
@@ -1505,13 +1561,21 @@ impl OpenCodePane {
                     return Some(PaneEvent::Redraw);
                 }
                 let id = crate::opencode_chat::new_message_id();
-                self.stage_send(StagedOpKind::SendCommitRevert(Unsent::new(id, text)));
+                self.stage_send(StagedOpKind::SendCommitRevert { record: Unsent::new(id, text), expected });
+                Some(PaneEvent::Redraw)
+            }
+            RevertAction::Redo { expected } => {
+                self.redo(expected, true);
                 Some(PaneEvent::Redraw)
             }
         }
     }
 
     fn open_revert_for_item(&mut self, id: claude_switch_core::transcript::ItemId, now: Instant) {
+        if self.status.session_sync_pending {
+            self.composer.set_notice("Waiting for OpenCode to synchronize the session and staged undo.");
+            return;
+        }
         if !matches!(self.status.link, LinkState::Ready { .. }) {
             self.composer.set_notice("Cannot undo while disconnected from OpenCode.");
             return;
@@ -1533,8 +1597,7 @@ impl OpenCodePane {
         };
         let running =
             matches!(self.status.run, RunState::Running | RunState::Stopping) || self.status.compaction.is_active();
-        self.asks.clear_focus();
-        self.blur_find();
+        self.focus_revert();
         self.revert.open(msg_id, text, running, now);
     }
 
@@ -1756,6 +1819,7 @@ impl OpenCodePane {
 
         // 5. Find bar.
         if let Some(ctrl) = self.hit_find(x, y) {
+            self.revert.close();
             self.conv_focused = false;
             self.ui.blur();
             self.asks.clear_focus();
@@ -2060,16 +2124,7 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 2. Undo / commit-revert confirmation card takes keyboard focus while open.
-        if self.revert.is_open() {
-            if let Some(name) = name {
-                let act = self.revert.key(name, mods, repeat, now);
-                return self.handle_revert_action(act);
-            }
-            return Some(PaneEvent::Redraw);
-        }
-
-        // 2b. Composer popup (model/agent picker, slash menu, or editor context menu).
+        // 2. Composer popup (model/agent picker, slash menu, or editor context menu).
         if self.composer.popup_open() {
             let outgoing_count = self.outgoing_count();
             let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
@@ -2081,6 +2136,7 @@ impl OpenCodePane {
             && crate::termkeys::is_find(name, mods)
             && !self.is_welcome()
         {
+            self.revert.close();
             self.asks.clear_focus();
             self.ui.find_open();
             self.conv_focused = false;
@@ -2098,6 +2154,14 @@ impl OpenCodePane {
             let kp = KeyPress { name: name.cloned(), mods, text: text.map(str::to_owned), repeat };
             let ev = self.asks.key(&kp, now);
             return self.handle_ask_event(ev);
+        }
+
+        if self.revert_owns_keys() {
+            if let Some(name) = name {
+                let act = self.revert.key(name, mods, repeat, now);
+                return self.handle_revert_action(act);
+            }
+            return Some(PaneEvent::Redraw);
         }
 
         // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
@@ -2167,7 +2231,7 @@ impl OpenCodePane {
     }
 
     fn menu_key_inner(&mut self, now: Instant) -> Option<PaneEvent> {
-        if self.revert.is_open() {
+        if self.revert_owns_keys() {
             return Some(PaneEvent::Redraw);
         }
         if self.find_focused() {
@@ -2189,7 +2253,7 @@ impl OpenCodePane {
     }
 
     pub fn text(&mut self, text: &str, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() || self.panel.overlay_open() || self.revert.is_open() {
+        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() {
             return None;
         }
         if self.find_focused()
@@ -2210,7 +2274,7 @@ impl OpenCodePane {
     }
 
     pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
-        if text.is_empty() || self.panel.overlay_open() || self.revert.is_open() {
+        if text.is_empty() || self.panel.overlay_open() || self.revert_owns_keys() {
             return None;
         }
         if self.find_focused()
@@ -2231,7 +2295,7 @@ impl OpenCodePane {
 
     #[cfg(test)]
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
-        if self.panel.overlay_open() || self.revert.is_open() {
+        if self.panel.overlay_open() || self.revert_owns_keys() {
             return None;
         }
         if self.find_focused()

@@ -35,6 +35,7 @@ pub(super) enum RevertHit {
     RestoreBoth,
     RestoreConversation,
     ConfirmSend,
+    ConfirmRedo,
     Cancel,
 }
 
@@ -49,27 +50,29 @@ pub(super) enum RevertAction {
     Unused,
     Redraw,
     Stage { message_id: String, files: bool },
-    CommitAndSend { text: String },
+    CommitAndSend { text: String, expected: RevertInfo },
+    Redo { expected: RevertInfo },
 }
 
 #[derive(Clone, Debug)]
 enum CardKind {
     Undo { message_id: String, prompt: String, running: bool },
-    CommitSend { text: String, prompt_preview: String, hidden_messages: usize, restored_files: usize },
+    CommitSend { text: String, prompt_preview: String, expected: RevertInfo },
+    Redo { expected: RevertInfo },
 }
 
 impl CardKind {
     fn choice_count(&self) -> usize {
         match self {
             Self::Undo { .. } => 2,
-            Self::CommitSend { .. } => 1,
+            Self::CommitSend { .. } | Self::Redo { .. } => 1,
         }
     }
 
     fn stops(&self) -> Vec<RevertFocus> {
         match self {
             Self::Undo { .. } => vec![RevertFocus::Choice(0), RevertFocus::Choice(1), RevertFocus::Cancel],
-            Self::CommitSend { .. } => vec![RevertFocus::Choice(0), RevertFocus::Cancel],
+            Self::CommitSend { .. } | Self::Redo { .. } => vec![RevertFocus::Choice(0), RevertFocus::Cancel],
         }
     }
 }
@@ -146,8 +149,13 @@ impl RevertCard {
         self.state.is_some()
     }
 
-    pub fn is_commit_send(&self) -> bool {
-        matches!(self.state.as_ref().map(|s| &s.kind), Some(CardKind::CommitSend { .. }))
+    pub fn boundary_changed(&self, current: Option<&RevertInfo>) -> bool {
+        match self.state.as_ref().map(|s| &s.kind) {
+            Some(CardKind::CommitSend { expected, .. } | CardKind::Redo { expected }) => {
+                current.is_none_or(|current| !current.same_boundary(expected))
+            }
+            _ => false,
+        }
     }
 
     pub fn open(&mut self, message_id: String, prompt: String, running: bool, now: Instant) {
@@ -159,15 +167,12 @@ impl RevertCard {
 
     pub fn open_commit_send(&mut self, text: String, revert: &RevertInfo, now: Instant) {
         let prompt_preview = collapse_single_line(&text, 160);
-        self.state = Some(ConfirmState::new(
-            CardKind::CommitSend {
-                text,
-                prompt_preview,
-                hidden_messages: revert.hidden_messages,
-                restored_files: revert.files.len(),
-            },
-            now,
-        ));
+        self.state =
+            Some(ConfirmState::new(CardKind::CommitSend { text, prompt_preview, expected: revert.clone() }, now));
+    }
+
+    pub fn open_redo(&mut self, expected: RevertInfo, now: Instant) {
+        self.state = Some(ConfirmState::new(CardKind::Redo { expected }, now));
     }
 
     pub fn close(&mut self) -> bool {
@@ -214,10 +219,14 @@ impl RevertCard {
                     h += p.paragraph_height(Face::Ui, 12.0, inner_w, BODY_RUNNING_NOTE).ceil() + 4.0;
                 }
             }
-            CardKind::CommitSend { hidden_messages, restored_files, .. } => {
-                let body = commit_send_body(*hidden_messages, *restored_files);
+            CardKind::CommitSend { expected, .. } => {
+                let body = commit_send_body(expected.hidden_messages, expected.files.len());
                 h += p.paragraph_height(Face::Ui, 12.5, inner_w, &body).ceil() + 4.0;
                 h += p.paragraph_height(Face::Semibold, 12.0, inner_w, BODY_COMMIT_WARNING).ceil() + 4.0;
+            }
+            CardKind::Redo { expected } => {
+                h +=
+                    p.paragraph_height(Face::Semibold, 12.0, inner_w, &redo_warning(expected.files.len())).ceil() + 4.0;
             }
         }
         let choices = state.kind.choice_count() as f32;
@@ -249,6 +258,7 @@ impl RevertCard {
         let title = match &state.kind {
             CardKind::Undo { .. } => "Undo to before",
             CardKind::CommitSend { .. } => "Keep undo and send message?",
+            CardKind::Redo { .. } => "Redo and restore files?",
         };
         let head = Rect::new(x, y, w, HEAD_H);
         p.icon(glyph::UNDO, 14.0, head.x + 8.0, head.cy(), pal.accent);
@@ -277,6 +287,7 @@ impl RevertCard {
                     prompt_preview.as_str()
                 }
             }
+            CardKind::Redo { .. } => "Restore the hidden conversation and its workspace changes.",
         };
         p.text(Face::Semibold, 13.5, x, y + LINE_H / 2.0, quote, pal.text, w);
         y += LINE_H + 8.0;
@@ -297,8 +308,8 @@ impl RevertCard {
                     y += run_h + 4.0;
                 }
             }
-            CardKind::CommitSend { hidden_messages, restored_files, .. } => {
-                let body = commit_send_body(*hidden_messages, *restored_files);
+            CardKind::CommitSend { expected, .. } => {
+                let body = commit_send_body(expected.hidden_messages, expected.files.len());
                 let body_h = p.paragraph_height(Face::Ui, 12.5, w, &body).ceil();
                 p.paragraph(Face::Ui, 12.5, x, y, w, &body, pal.muted);
                 y += body_h + 4.0;
@@ -306,6 +317,12 @@ impl RevertCard {
                 let warn_h = p.paragraph_height(Face::Semibold, 12.0, w, BODY_COMMIT_WARNING).ceil();
                 p.paragraph(Face::Semibold, 12.0, x, y, w, BODY_COMMIT_WARNING, pal.warn);
                 y += warn_h + 4.0;
+            }
+            CardKind::Redo { expected } => {
+                let warning = redo_warning(expected.files.len());
+                let h = p.paragraph_height(Face::Semibold, 12.0, w, &warning).ceil();
+                p.paragraph(Face::Semibold, 12.0, x, y, w, &warning, pal.warn);
+                y += h + 4.0;
             }
         }
 
@@ -336,6 +353,13 @@ impl RevertCard {
                 "1",
                 "Send message and commit undo",
                 "Permanently drops the hidden messages and sends your new prompt.",
+            )],
+            CardKind::Redo { .. } => vec![(
+                0,
+                RevertHit::ConfirmRedo,
+                "1",
+                "Redo and restore files",
+                "Restores the conversation and rewrites the affected files.",
             )],
         };
 
@@ -404,6 +428,7 @@ impl RevertCard {
         let hint = match &state.kind {
             CardKind::Undo { .. } => "↑↓/Tab choose · 1/2 pick · Esc cancels",
             CardKind::CommitSend { .. } => "↑↓/Tab choose · 1 sends · Esc cancels",
+            CardKind::Redo { .. } => "↑↓/Tab choose · 1 redoes · Esc cancels",
         };
         let hint_w = (cancel_r.x - foot.x - 10.0).max(0.0);
         if hint_w > 60.0 {
@@ -437,7 +462,9 @@ impl RevertCard {
             state.pressed = Some(hit);
             state.hint = None;
             state.focused = match hit {
-                RevertHit::RestoreBoth | RevertHit::ConfirmSend => Some(RevertFocus::Choice(0)),
+                RevertHit::RestoreBoth | RevertHit::ConfirmSend | RevertHit::ConfirmRedo => {
+                    Some(RevertFocus::Choice(0))
+                }
                 RevertHit::RestoreConversation => Some(RevertFocus::Choice(1)),
                 RevertHit::Cancel => Some(RevertFocus::Cancel),
             };
@@ -464,7 +491,7 @@ impl RevertCard {
             return RevertAction::Redraw;
         }
         self.activate_choice(match pressed {
-            RevertHit::RestoreBoth | RevertHit::ConfirmSend => 0,
+            RevertHit::RestoreBoth | RevertHit::ConfirmSend | RevertHit::ConfirmRedo => 0,
             RevertHit::RestoreConversation => 1,
             RevertHit::Cancel => unreachable!(),
         })
@@ -539,7 +566,8 @@ impl RevertCard {
         };
         match state.kind {
             CardKind::Undo { message_id, .. } => RevertAction::Stage { message_id, files: idx == 0 },
-            CardKind::CommitSend { text, .. } => RevertAction::CommitAndSend { text },
+            CardKind::CommitSend { text, expected, .. } => RevertAction::CommitAndSend { text, expected },
+            CardKind::Redo { expected } => RevertAction::Redo { expected },
         }
     }
 
@@ -557,6 +585,14 @@ const BODY_COMMIT_WARNING: &str =
     "⚠ Sending now permanently commits this undo — Redo will no longer be available for the hidden turns.";
 const COOLING_HINT: &str = "Just appeared — wait a moment.";
 const CHOOSE_FIRST_HINT: &str = "Use ↑↓ or Tab to choose an option, or press Esc to cancel.";
+
+fn redo_warning(files: usize) -> String {
+    if files == 1 {
+        "Redo rewrites one workspace file to its post-turn contents.".to_owned()
+    } else {
+        format!("Redo rewrites {files} workspace files to their post-turn contents.")
+    }
+}
 
 fn commit_send_body(hidden_messages: usize, restored_files: usize) -> String {
     let mut parts = Vec::new();

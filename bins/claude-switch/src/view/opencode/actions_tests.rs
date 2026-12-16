@@ -270,6 +270,7 @@ fn undo_confirm_card_warns_about_files_stages_with_choice_and_redo_clears() {
     staged.revert = Some(RevertInfo {
         message_id: "msg_u2".into(),
         part_id: None,
+        snapshot: None,
         files: vec![RevertFile { file: "sample.txt".into(), additions: 0, deletions: 1, status: "modified".into() }],
         hidden_messages: 1,
     });
@@ -279,7 +280,7 @@ fn undo_confirm_card_warns_about_files_stages_with_choice_and_redo_clears() {
     assert!(pane.draft().contains("draft in box"), "existing draft must be preserved");
     assert!(pane.draft().contains("Edit sample.txt"), "reverted prompt must be restored");
 
-    // Clicking the Redo button on the staged-revert InfoBar sends Command::RevertClear.
+    // Redo opens a confirmation for file restoration.
     let mut bmp = Bitmap::new(900, 700);
     let mut gfx = Gfx::new();
     let redo_r = {
@@ -289,7 +290,18 @@ fn undo_confirm_card_warns_about_files_stages_with_choice_and_redo_clears() {
     };
     pane.pointer_press(redo_r.cx(), redo_r.cy(), Button::Left, 1, Mods::default(), now);
     pane.pointer_release(redo_r.cx(), redo_r.cy(), Button::Left, Mods::default(), now);
-    assert_eq!(port.take_commands(), vec![Command::RevertClear]);
+    assert!(pane.revert_confirm_open());
+    let expected = pane.status.revert.clone().unwrap();
+    pane.key(Some(&KeyName::Char('1')), Mods::default(), None, false, now);
+    let armed = now + Duration::from_millis(550);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed);
+    assert!(port.take_commands().is_empty(), "cooldown and default Enter must preserve workspace files");
+    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, armed);
+    assert!(!pane.revert_confirm_open());
+    assert!(port.take_commands().is_empty(), "cancelling Redo must leave the staged undo intact");
+    pane.handle_composer_action(super::ComposerAction::Redo, armed);
+    pane.key(Some(&KeyName::Char('1')), Mods::default(), None, false, armed + Duration::from_millis(550));
+    assert_eq!(port.take_commands(), vec![Command::RevertClear { expected, restore_files: true }]);
     // Redo must preserve the draft in the composer!
     assert!(pane.draft().contains("draft in box"));
 }
@@ -355,7 +367,13 @@ fn builtin_slash_commands_never_discard_trailing_text_or_existing_draft() {
 fn enter_on_partial_command_only_completes_and_never_runs_destructive_builtins() {
     let port = TestPort::default();
     let mut st = ready_status_with_commands();
-    st.revert = Some(RevertInfo { message_id: "msg_u2".into(), part_id: None, files: Vec::new(), hidden_messages: 1 });
+    st.revert = Some(RevertInfo {
+        message_id: "msg_u2".into(),
+        part_id: None,
+        snapshot: None,
+        files: Vec::new(),
+        hidden_messages: 1,
+    });
     port.push(Update::Status(Box::new(st)));
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), String::new());
     let now = Instant::now();
@@ -466,6 +484,7 @@ fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_sla
     staged.revert = Some(RevertInfo {
         message_id: "msg_u2".into(),
         part_id: None,
+        snapshot: None,
         files: vec![RevertFile { file: "sample.txt".into(), additions: 0, deletions: 1, status: "modified".into() }],
         hidden_messages: 1,
     });
@@ -525,6 +544,57 @@ fn sending_while_revert_staged_asks_before_committing_and_blocks_compact_and_sla
         matches!(cmds.as_slice(), [Command::SendCommitRevert { text, .. }] if text == "New branch prompt"),
         "confirmed send while staged must emit Command::SendCommitRevert, got: {cmds:?}"
     );
+}
+
+#[test]
+fn clicking_the_find_field_dismisses_undo_before_typing_a_choice_digit() {
+    let port = TestPort::default();
+    port.push(Update::Status(Box::new(ready_status_with_commands())));
+    seed_two_prompts(&port);
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "/undo".into());
+    let now = Instant::now();
+    pane.ui.find_open();
+    pane.blur_find();
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(pane.revert_confirm_open());
+    let armed = now + Duration::from_millis(600);
+    paint_at(&mut pane, armed);
+    let field = pane.find_field_rect;
+    assert!(field.w > 0.0);
+    pane.pointer_press(field.cx(), field.cy(), Button::Left, 1, Mods::default(), armed);
+    pane.pointer_release(field.cx(), field.cy(), Button::Left, Mods::default(), armed);
+    assert!(pane.find_focused());
+    assert!(!pane.revert_confirm_open());
+    pane.key(Some(&KeyName::Char('1')), Mods::default(), Some("1"), false, armed);
+    assert_eq!(pane.ui.find().unwrap().field.text(), "1");
+    assert!(port.take_commands().is_empty(), "typing into Find must never restore files");
+}
+
+#[test]
+fn a_new_boundary_dismisses_an_armed_commit_card_and_keeps_the_draft() {
+    let port = TestPort::default();
+    let mut status = ready_status_with_commands();
+    status.revert = Some(RevertInfo {
+        message_id: "msg_u2".into(),
+        part_id: None,
+        snapshot: Some("first".into()),
+        files: Vec::new(),
+        hidden_messages: 1,
+    });
+    port.push(Update::Status(Box::new(status.clone())));
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo"), "branch prompt".into());
+    let now = Instant::now();
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(pane.revert_confirm_open());
+    status.revert.as_mut().unwrap().snapshot = Some("second".into());
+    port.push(Update::Status(Box::new(status)));
+    assert!(pane.drain());
+    assert!(!pane.revert_confirm_open());
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.draft(), "branch prompt");
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now + Duration::from_secs(1));
+    assert!(pane.revert_confirm_open(), "a new explicit send must ask again");
+    assert!(port.take_commands().is_empty());
 }
 
 #[test]

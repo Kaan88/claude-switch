@@ -1050,11 +1050,7 @@ fn hub_fake_server_and_magic_context_end_to_end() {
         matches!(&latest.panels.magic_detail, MagicContextDetailState::Ready(d) if d.sidebar.input_tokens == 82_400)
     );
     assert_eq!(magic.detail_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        magic.health_hits.load(Ordering::Relaxed),
-        1,
-        "Hub must reuse cached Magic Context endpoint without re-verifying /health"
-    );
+    assert!(magic.health_hits.load(Ordering::Relaxed) >= 3, "each Magic Context RPC verifies its endpoint");
 
     // Flip Magic Context server to malformed payload -> surfaces Unavailable (never zeros, never leaks token).
     magic.malformed.store(true, Ordering::Relaxed);

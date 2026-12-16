@@ -579,7 +579,7 @@ impl Composer {
         if running && !has_text {
             self.draw_round_stop(p, pal, rsend, !stopping);
         } else {
-            let can_send = link_ready && has_text;
+            let can_send = link_ready && has_text && !status.session_sync_pending;
             self.draw_send(p, pal, rsend, can_send);
             if running {
                 let stop_r = Rect::new(rsend.x - STOP_SLOT - 3.0, pill_y, CHIP_H, CHIP_H);

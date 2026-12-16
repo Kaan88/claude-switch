@@ -406,7 +406,7 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
         Request::Active => {
             Ok(EncodedRequest { method: HttpMethod::Get, path_and_query: "/api/session/active".into(), body: None })
         }
-        Request::Prompt { session, id, text } => {
+        Request::Prompt { session, id, text } | Request::CommitRevertPrompt { session, id, text, .. } => {
             let s = encode_segment(session)?;
             validate_id(id)?;
             Ok(EncodedRequest {
@@ -578,7 +578,7 @@ pub fn encode_request(request: &Request) -> Result<EncodedRequest, RequestError>
                 body: Some(serde_json::json!({ "messageID": message_id, "files": files })),
             })
         }
-        Request::RevertClear { session } => {
+        Request::RevertClear { session, .. } => {
             let s = encode_segment(session)?;
             Ok(EncodedRequest {
                 method: HttpMethod::Delete,
@@ -662,6 +662,24 @@ impl HttpClient {
     /// Executes one [`types::Request`]. Effectful requests are never retried.
     pub fn call(&self, request: &Request, cancel: &CancelHandle) -> Result<Value, RequestError> {
         let encoded = encode_request(request)?;
+        if let Request::CommitRevertPrompt { session, expected, .. } | Request::RevertClear { session, expected } =
+            request
+        {
+            // Recheck when the worker is ready to write, after any coordinator queue wait.
+            // The v2 mutation endpoints do not expose an atomic precondition.
+            let read = encode_request(&Request::Session { session: session.clone() })?;
+            let current = self
+                .call_encoded(&read, cancel)
+                .ok()
+                .and_then(|body| crate::opencode_chat::session::actions::session_revert(&body, session).ok());
+            if !matches!(current, Some(Some(revert)) if revert.same_boundary(expected)) {
+                return Err(RequestError::Refused {
+                    status: 409,
+                    tag: "RevertChanged".into(),
+                    message: crate::opencode_chat::types::REVERT_CHANGED.into(),
+                });
+            }
+        }
         self.call_encoded(&encoded, cancel)
     }
 

@@ -200,7 +200,9 @@ impl WindowChat {
     }
 
     fn wait_ready(&mut self) {
-        self.wait_until(TIMEOUT, "LinkState::Ready", |w| matches!(w.status.link, LinkState::Ready { .. }));
+        self.wait_until(TIMEOUT, "LinkState::Ready with session synchronized", |w| {
+            matches!(w.status.link, LinkState::Ready { .. }) && !w.status.session_sync_pending
+        });
     }
 
     fn prompt_texts(&self) -> Vec<String> {
@@ -1392,7 +1394,7 @@ fn live_15_undo_redo_stages_restores_files_and_interrupts_running_turn() {
     );
 
     // Redo clears the revert boundary, restores Turn 2 in transcript and undo-after on disk!
-    win.send(Command::RevertClear);
+    win.send(Command::RevertClear { expected: win.status.revert.clone().expect("staged revert"), restore_files: true });
     win.wait_until(TIMEOUT, "redo cleared revert", |w| {
         w.status.revert_busy.is_none() && w.status.revert.is_none() && w.count_prompt("Modify undo_target.txt.") == 1
     });
@@ -1450,6 +1452,7 @@ fn live_15_undo_redo_stages_restores_files_and_interrupts_running_turn() {
     // Explicitly confirming a new prompt while reverted commits the revert cleanly!
     win.send(Command::SendCommitRevert {
         operation: 1,
+        expected: win.status.revert.clone().expect("staged revert"),
         id: new_message_id(),
         text: "[SCENARIO:plain] Branch after running undo.".into(),
     });
@@ -1469,7 +1472,9 @@ fn live_16_slash_command_catalog_and_dispatch() {
     let hub = Hub::with_config(live_hub_config(reg));
     let mut win = WindowChat::open(&hub, Attach { folder: workspace, ..Attach::default() });
     win.wait_until(TIMEOUT, "ready with ping-stub in command catalog", |w| {
-        matches!(w.status.link, LinkState::Ready { .. }) && w.status.commands.iter().any(|c| c.name == "ping-stub")
+        matches!(w.status.link, LinkState::Ready { .. })
+            && !w.status.session_sync_pending
+            && w.status.commands.iter().any(|c| c.name == "ping-stub")
     });
 
     win.send(Command::Slash {

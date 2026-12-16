@@ -177,17 +177,25 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {
         rs.iter().any(|r| r.path == "/api/agent") && rs.iter().any(|r| r.path == "/api/model")
     }));
-    drain_tab_until(&mut st, tab_id, Duration::from_secs(5), |_| true);
-
-    // Send first message through the AppState tab's pane (including checkpoint-before-dispatch).
+    // The planned-session probe can finish after the catalog. Submit through the real pane
+    // once it accepts Send and keep the staged outcome for the host checkpoint.
     let now = Instant::now();
-    let out = {
-        let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
-        let _ = pane.paste(now, "Hello OpenCode", None);
-        pane.key(now, &key(KeyName::Enter))
-    };
-    assert!(out.checkpoint_send, "first send stages id+planned_session for checkpoint before dispatch");
-    st.finish_opencode_input(tab_id, now, out);
+    let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
+    let _ = pane.paste(now, "Hello OpenCode", None);
+    let mut staged = None;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            st.drain_opencode_chats(Instant::now());
+            let pane = st.tabs.get_mut(tab_id).unwrap().opencode_chat.as_mut().unwrap();
+            let out = pane.key(Instant::now(), &key(KeyName::Enter));
+            if out.checkpoint_send {
+                staged = Some(out);
+            }
+            staged.is_some()
+        }),
+        "first send stages id+planned_session for checkpoint before dispatch"
+    );
+    st.finish_opencode_input(tab_id, now, staged.unwrap());
 
     // Session created and prompt sent!
     assert!(server.wait_for_requests(Duration::from_secs(5), |rs| {

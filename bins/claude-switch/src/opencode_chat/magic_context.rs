@@ -117,8 +117,8 @@ pub struct Endpoint {
     pub instance_id: Option<String>,
 }
 
-/// Caches verified Magic Context endpoints per `(canonical_dir, session_scope)` so repeated
-/// refreshes skip port-file scans and `/health` probes until a request fails or the PID exits.
+/// Caches Magic Context endpoint records per `(canonical_dir, session_scope)` so repeated
+/// refreshes skip port-file scans. Every RPC still verifies the record against `/health`.
 ///
 /// Direct directory-hash endpoints are stored under `session_scope = ""` (reused across all
 /// sessions in the same folder); `/rpc/session-owner` fallback endpoints are scoped to the
@@ -533,12 +533,15 @@ fn build_agent(connect_timeout: Duration, request_timeout: Duration, cancel: &Ca
     (Agent::with_parts(config, connector, DefaultResolver::default()), send_state)
 }
 
-fn check_health(record: &PortRecord, cancel: &CancelHandle) -> bool {
-    if cancel.is_cancelled() || !is_pid_alive(record.pid) {
+fn check_health(endpoint: &Endpoint, cancel: &CancelHandle) -> bool {
+    if cancel.is_cancelled()
+        || !is_pid_alive(endpoint.pid)
+        || (endpoint.token.is_some() && endpoint.instance_id.is_none())
+    {
         return false;
     }
     let (agent, _) = build_agent(HEALTH_CONNECT_TIMEOUT, HEALTH_REQUEST_TIMEOUT, cancel);
-    let url = format!("http://127.0.0.1:{}/health", record.port);
+    let url = format!("http://127.0.0.1:{}/health", endpoint.port);
     let Ok(mut resp) = agent.get(&url).call() else { return false };
     if resp.status().as_u16() != 200 {
         return false;
@@ -548,16 +551,13 @@ fn check_health(record: &PortRecord, cancel: &CancelHandle) -> bool {
     };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return false };
     let Some(pid) = val.get("pid").and_then(Value::as_u64) else { return false };
-    if pid != record.pid {
+    if pid != endpoint.pid {
         return false;
     }
-    if let (Some(expected), Some(actual)) =
-        (record.instance_id.as_deref(), val.get("instance_id").and_then(Value::as_str))
-        && expected != actual
-    {
-        return false;
-    }
-    true
+    endpoint
+        .instance_id
+        .as_deref()
+        .is_none_or(|expected| val.get("instance_id").and_then(Value::as_str) == Some(expected))
 }
 
 fn rpc_post(
@@ -575,6 +575,11 @@ fn rpc_post(
     let url = format!("http://127.0.0.1:{}/rpc/{method}", endpoint.port);
     let body_bytes =
         serde_json::to_vec(params).map_err(|_| UnavailableReason::RpcError("Failed to encode RPC request".into()))?;
+    // A cached PID can outlive its listener. Verify the unauthenticated identity immediately
+    // before each RPC, including discovery probes that use the bearer token.
+    if !check_health(endpoint, cancel) || cancel.is_cancelled() {
+        return Err(UnavailableReason::RpcError("Could not verify the Magic Context endpoint".to_owned()));
+    }
     let mut req = agent.post(&url).header("Content-Type", "application/json");
     if let Some(tok) = &endpoint.token {
         req = req.header("Authorization", &format!("Bearer {}", tok.as_str()));
@@ -637,14 +642,9 @@ fn discover_endpoint_with_scope(
             if cancel.is_cancelled() {
                 return None;
             }
-            if !is_pid_alive(rec.pid) {
-                continue;
-            }
-            if check_health(&rec, cancel) {
-                return Some((
-                    Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id },
-                    String::new(),
-                ));
+            let candidate = Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id };
+            if check_health(&candidate, cancel) {
+                return Some((candidate, String::new()));
             }
         }
     }
@@ -664,12 +664,6 @@ fn discover_endpoint_with_scope(
         for rec in read_port_records_in_dir(&dir) {
             if cancel.is_cancelled() {
                 return None;
-            }
-            if !is_pid_alive(rec.pid) {
-                continue;
-            }
-            if !check_health(&rec, cancel) {
-                continue;
             }
             let candidate = Endpoint { port: rec.port, pid: rec.pid, token: rec.token, instance_id: rec.instance_id };
             if let Ok(reply) = rpc_post(
@@ -708,7 +702,7 @@ fn rpc_post_cached(
     }
     let dir_key = canonical_project_directory(directory);
 
-    // Fast path: reuse an already-verified live endpoint without disk reads or `/health`.
+    // Reuse the cached record without disk reads, with a fresh identity check before RPC.
     if let Some(ep) = cache.lookup(&dir_key, session_id) {
         if let Ok(raw) = rpc_post(&ep, method, params, RPC_CONNECT_TIMEOUT, RPC_REQUEST_TIMEOUT, cancel) {
             return CachedRpcResult::Ok(raw);
@@ -1287,6 +1281,7 @@ mod tests {
         token: Option<String>,
         routes: MockRoutes,
         seen_auth: Arc<Mutex<Vec<Option<String>>>>,
+        health_identity: Arc<Mutex<Option<String>>>,
         health_hits: Arc<AtomicUsize>,
         connections: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
@@ -1309,7 +1304,8 @@ mod tests {
             let t_conns = Arc::clone(&connections);
             let t_stop = Arc::clone(&shutdown);
             let expected_tok = token.map(str::to_owned);
-            let health_inst = instance_id.map(str::to_owned);
+            let health_identity = Arc::new(Mutex::new(instance_id.map(str::to_owned)));
+            let health_inst = Arc::clone(&health_identity);
 
             let thread = std::thread::spawn(move || {
                 for incoming in listener.incoming() {
@@ -1358,7 +1354,7 @@ mod tests {
                         let mut res = serde_json::Map::new();
                         res.insert("ok".into(), Value::Bool(true));
                         res.insert("pid".into(), Value::from(pid));
-                        if let Some(inst) = &health_inst {
+                        if let Some(inst) = health_inst.lock().unwrap().as_ref() {
                             res.insert("instance_id".into(), Value::String(inst.clone()));
                         }
                         write_json(&mut stream, 200, &Value::Object(res));
@@ -1393,6 +1389,7 @@ mod tests {
                 token: token.map(str::to_owned),
                 routes,
                 seen_auth,
+                health_identity,
                 health_hits,
                 connections,
                 shutdown,
@@ -1699,11 +1696,11 @@ mod tests {
         let out = fetch_sidebar(&store, &proj, "ses_1", &cancel);
         assert!(matches!(out, SidebarOutcome::Ready(_)));
         assert_eq!(dead_srv.connections.load(Ordering::SeqCst), 0, "dead-PID port file still never dialed");
-        assert_eq!(live_srv.health_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(live_srv.health_hits.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn caches_verified_endpoint_and_reverifies_only_on_failure() {
+    fn caches_endpoint_records_but_checks_health_before_every_rpc() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("project");
         std::fs::create_dir_all(&proj).unwrap();
@@ -1719,17 +1716,17 @@ mod tests {
         let mut cache = EndpointCache::default();
         let cancel = CancelHandle::new();
 
-        // First call discovers and verifies /health once.
+        // First call verifies discovery and checks the RPC connection's endpoint again.
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
-        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 2);
 
-        // Subsequent detail and sidebar calls reuse the cached endpoint with ZERO /health calls.
+        // Cached detail and sidebar calls each check the endpoint.
         assert!(matches!(
             fetch_status_detail_cached(&store, &mut cache, &proj, "ses_1", None, &cancel),
             DetailOutcome::Ready(_)
         ));
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
-        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 1, "cached endpoint must not re-verify /health");
+        assert_eq!(srv1.health_hits.load(Ordering::SeqCst), 4);
 
         // Simulate plugin restart on a new port: stop srv1, start srv2 with a newer port file.
         drop(srv1);
@@ -1739,11 +1736,37 @@ mod tests {
 
         // Next call fails against stopped srv1, invalidates cache, re-verifies srv2, and succeeds.
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
-        assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 2);
 
-        // Next call after re-verification uses cached srv2 with zero extra /health hits.
         assert!(matches!(fetch_sidebar_cached(&store, &mut cache, &proj, "ses_1", &cancel), SidebarOutcome::Ready(_)));
-        assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(srv2.health_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn cached_pid_cannot_authorize_rpc_after_the_listener_identity_changes() {
+        for replacement in [None, Some("replacement".to_owned())] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let storage = temp.path().join("mc");
+            let server = FakeMagicServer::start(u64::from(std::process::id()), Some("original"), Some("local-token"));
+            server.route("POST", "/rpc/sidebar-snapshot", 200, captured_sidebar_json());
+            server.write_port_file(&storage, &project, 1);
+            let store = Storage::Dir(storage);
+            let mut cache = EndpointCache::default();
+            let cancel = CancelHandle::new();
+            assert!(matches!(
+                fetch_sidebar_cached(&store, &mut cache, &project, "ses_1", &cancel),
+                SidebarOutcome::Ready(_)
+            ));
+            assert_eq!(server.seen_auth.lock().unwrap().len(), 1);
+            *server.health_identity.lock().unwrap() = replacement;
+            assert_eq!(
+                fetch_sidebar_cached(&store, &mut cache, &project, "ses_1", &cancel),
+                SidebarOutcome::NotPresent
+            );
+            assert_eq!(server.seen_auth.lock().unwrap().len(), 1, "no RPC may reach the replacement listener");
+        }
     }
 
     #[test]

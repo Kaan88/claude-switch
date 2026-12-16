@@ -67,10 +67,22 @@ pub struct RevertFile {
 pub struct RevertInfo {
     pub message_id: String,
     pub part_id: Option<String>,
+    pub snapshot: Option<String>,
     pub files: Vec<RevertFile>,
     /// Number of loaded messages hidden behind `message_id` (inclusive).
     pub hidden_messages: usize,
 }
+
+impl RevertInfo {
+    pub(crate) fn same_boundary(&self, other: &Self) -> bool {
+        self.message_id == other.message_id
+            && self.part_id == other.part_id
+            && self.snapshot == other.snapshot
+            && self.files == other.files
+    }
+}
+
+pub(crate) const REVERT_CHANGED: &str = "The staged undo changed. Review it and confirm again.";
 
 /// An in-flight undo/redo operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,6 +317,8 @@ pub struct Status {
     pub has_earlier: bool,
     /// The conversation was read at least once (it may be empty).
     pub loaded: bool,
+    /// Session and revert state are still being synchronized.
+    pub session_sync_pending: bool,
     /// One line for the user: what went wrong, or why something is off.
     pub notice: Option<String>,
     /// Last recovery operation processed on this port. Commands are consumed in port order.
@@ -345,6 +359,7 @@ pub enum Command {
         operation: u64,
         id: String,
         text: String,
+        expected: RevertInfo,
     },
     /// Saved messages from another row of the same session. They enter the outbox under their own
     /// ids and go through server reconciliation before anything is offered; never sent by
@@ -411,7 +426,10 @@ pub enum Command {
         files: bool,
     },
     /// Clears a staged revert (Redo: `DELETE /api/session/{id}/revert`).
-    RevertClear,
+    RevertClear {
+        expected: RevertInfo,
+        restore_files: bool,
+    },
 }
 
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
@@ -532,6 +550,13 @@ pub enum Request {
     },
     RevertClear {
         session: String,
+        expected: RevertInfo,
+    },
+    CommitRevertPrompt {
+        session: String,
+        id: String,
+        text: String,
+        expected: RevertInfo,
     },
 }
 

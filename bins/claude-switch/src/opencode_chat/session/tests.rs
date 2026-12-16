@@ -854,7 +854,9 @@ fn not_sent_retries_once_connected_but_lost_never_auto_resends() {
     assert_eq!(h.prompt_count(), 1);
 
     h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
-    let (t2, req2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("p2 after reconnect");
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_none(), "retry waits for synchronization");
+    h.reply_all_sync_empty("ses_001");
+    let (t2, req2) = h.take_call(|r| matches!(r, Request::Prompt { .. })).expect("p2 after reconnect and sync");
     assert!(matches!(req2, Request::Prompt { id, .. } if id == id1), "same msg_ id reused on NotSent retry");
     assert_eq!(h.prompt_count(), 2);
     h.reply(t2, Ok(json!({"data": {"id": id1}})));
@@ -2978,16 +2980,15 @@ fn a_buffered_enqueue_invalidates_an_older_message_absence_check() {
     let mut h = Harness::new(attach_session(session));
     h.feed(Input::Connected { generation: 1, version: "2.5.1".into() });
     h.reply_all_sync_empty(session);
+    h.feed(Input::Command(Command::Send { operation: 1, id: id.into(), text: "queued before reconnecting".into() }));
+    assert!(h.take_call(|r| matches!(r, Request::Prompt { .. })).is_some());
     h.feed(Input::Connected { generation: 2, version: "2.5.1".into() });
     let (sync_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
-    h.reply(sync_inbox, Ok(json!({"data": []})));
-    h.feed(Input::Command(Command::Send { operation: 1, id: id.into(), text: "queued while syncing".into() }));
-    let (prompt, _) = h.take_call(|r| matches!(r, Request::Prompt { .. })).unwrap();
-    h.reply(prompt, Err(RequestError::Lost));
+    h.reply(sync_inbox, Err(RequestError::Lost));
+    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.into() }));
     let (verify_inbox, _) = h.take_call(|r| matches!(r, Request::Inbox { .. })).unwrap();
     h.reply(verify_inbox, Ok(json!({"data": []})));
     let (verify_message, _) = h.take_call(|r| matches!(r, Request::Message { .. })).unwrap();
-    h.feed(Input::Command(Command::TakeBack { operation: 2, id: id.into() }));
     h.feed(Input::Event {
         generation: 2,
         event: json!({"type": "session.inbox.enqueued", "data": {

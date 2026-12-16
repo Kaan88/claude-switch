@@ -229,6 +229,7 @@ fn opencode_actions_shots() {
             st.revert = Some(RevertInfo {
                 message_id: "msg_u2".into(),
                 part_id: None,
+                snapshot: None,
                 files: vec![RevertFile {
                     file: "sample.txt".into(),
                     additions: 0,

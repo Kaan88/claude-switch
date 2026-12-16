@@ -296,6 +296,38 @@ fn version_compatibility_rules_live_in_one_place() {
 }
 
 #[test]
+fn revert_writes_recheck_the_boundary_at_the_server_before_transmitting() {
+    let dir = Scratch::created("oc-boundary-preflight");
+    let reg_path = dir.join("service.json");
+    let server = FakeServer::start("local-secret", "2.5.1");
+    server.write_registration(&reg_path);
+    server.on("GET", "/api/session/ses_1", |_| ResponseAction::Json {
+        status: 200,
+        body: json!({"data": {"id": "ses_1", "revert": {"messageID": "msg_new", "files": []}}}),
+    });
+    let cfg = fast_config(reg_path);
+    let client = cfg.client(cfg.read_registration().unwrap());
+    let expected =
+        crate::opencode_chat::session::actions::parse_revert(&json!({"messageID": "msg_old", "files": []})).unwrap();
+    let cancel = CancelHandle::new();
+    for request in [
+        Request::CommitRevertPrompt {
+            session: "ses_1".into(),
+            id: "msg_prompt".into(),
+            text: "draft".into(),
+            expected: expected.clone(),
+        },
+        Request::RevertClear { session: "ses_1".into(), expected },
+    ] {
+        assert!(
+            matches!(client.call(&request, &cancel), Err(RequestError::Refused { status: 409, tag, .. }) if tag == "RevertChanged")
+        );
+    }
+    assert_eq!(server.requests().len(), 2, "only the two session reads may reach OpenCode");
+    assert!(server.requests().iter().all(|req| req.method == "GET"));
+}
+
+#[test]
 fn http_401_redirect_oversized_empty_204_and_cut_bodies() {
     let dir = Scratch::created("oc-http-errors");
     let reg_path = dir.join("service.json");
