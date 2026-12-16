@@ -43,6 +43,21 @@ def system_env() -> dict[str, str]:
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
+def checked_temp_dir() -> Path:
+    parent = Path(tempfile.gettempdir()).resolve(strict=True)
+    repo = Path(__file__).resolve().parents[2]
+    listing = subprocess.check_output(
+        ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo, env=system_env()
+    )
+    roots = {repo}
+    for field in listing.split(b"\0"):
+        if field.startswith(b"worktree "):
+            roots.add(Path(os.fsdecode(field.removeprefix(b"worktree "))).resolve())
+    if any(parent.is_relative_to(root) for root in roots):
+        raise RuntimeError(f"ISOLATION ABORT: temporary directory {parent} is inside a repository worktree")
+    return parent
+
+
 @dataclass
 class IsolationProof:
     temp_root: str
@@ -85,7 +100,10 @@ class IsolatedRoot:
         if magic_context_plugin is not None and magic_context_plugin != MAGIC_PLUGIN:
             raise ValueError("Only the pinned Magic Context package is allowed")
         prefix = "oc-" if short else "opencode-record-"
-        root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+        parent = checked_temp_dir()
+        root = Path(tempfile.mkdtemp(prefix=prefix, dir=parent)).resolve(strict=True)
+        if root.parent != parent:
+            raise RuntimeError("ISOLATION ABORT: temporary root escaped its checked parent")
         xdg_state = root / "xdg_state"
         xdg_data = root / ("d" if short else "xdg_data")
         xdg_config = root / "xdg_config"

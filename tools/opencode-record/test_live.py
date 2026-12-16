@@ -14,6 +14,23 @@ from isolation import MAGIC_PLUGIN, IsolatedRoot, system_env
 
 
 class IsolationTests(unittest.TestCase):
+    def test_refuse_temp_inside_checkout_or_linked_worktree_before_creation(self):
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            linked = Path(tmp) / "linked tree"
+            (linked / "nested").mkdir(parents=True)
+            listing = b"worktree " + os.fsencode(repo) + b"\0\0worktree " + os.fsencode(linked) + b"\0\0"
+            for parent in (repo, repo / "tools", linked, linked / "nested", linked / "nested" / ".."):
+                with (
+                    self.subTest(parent=parent),
+                    patch("tempfile.gettempdir", return_value=str(parent)),
+                    patch("subprocess.check_output", return_value=listing),
+                    patch("tempfile.mkdtemp") as create,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "inside a repository worktree"):
+                        IsolatedRoot.create("http://127.0.0.1:1", live=True)
+                    create.assert_not_called()
+
     def test_only_system_variables_inherited(self):
         with patch.dict(os.environ, {"PATH": "test", "UNRELATED": "x", "OPENCODE_CONFIG": "y"}, clear=True):
             self.assertEqual(system_env(), {"PATH": "test"})
