@@ -52,6 +52,18 @@ Updated 2026-12-14. Read `DESIGN.md` first.
 
 ## Open
 
+- **A subagent waiting on the model shows "Unknown"** (owner, 2026-12-16, after v0.1.25). Seen in
+  a Sfera session: a background Opus subagent at high effort ("E2 fix+retime boxes 104-206") went
+  from Running to "? Unknown" while its timer kept counting. Its transcript ended with a tool
+  result and an `api-request` record with no answer after it: a model call in flight, silent for
+  over two minutes while Opus thought. `view/agent_status.rs` counts an agent with no recorded end
+  as running only when the terminal's agent list shows it, a tool call has no result, or the
+  transcript was written in the past two minutes; none of those holds then, and `api-request`
+  records are not read at all. Fix: read an `api-request` with no later answer, sent after the
+  tab's Claude Code started, as a call in flight (like `pending_call_ms`), so it shows Running
+  while the parent runs; keep the two-minute rule when no process is known. Also find out why the
+  terminal's agent list did not show this background agent as running (chat view in that tab?).
+
 ## Logged review findings (not blocking)
 
 Paths are relative to `bins/claude-switch/src/`.
