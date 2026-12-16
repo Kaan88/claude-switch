@@ -361,3 +361,20 @@ fn opencode_switch_shots() {
         bmp.write_png(&dir.join(format!("switch-{name}.png"))).unwrap();
     }
 }
+
+#[test]
+fn opencode_chat_motion() {
+    let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
+    pane.status = base_status();
+    crate::view::ui::motion::check_frames("opencode", |item, draft, now, enabled, p, area| {
+        if let Some(text) = draft {
+            pane.composer.clear_draft();
+            pane.composer.text_input(text);
+        }
+        if let Some((id, item)) = item {
+            pane.model.upsert_item(id, item);
+        }
+        pane.draw(p, &DARK, area, now, enabled, false);
+        (pane.ui.offset(), pane.animating())
+    });
+}

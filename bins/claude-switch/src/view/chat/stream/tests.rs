@@ -923,6 +923,23 @@ fn resting_app() -> (AppState, Arc<Fake>, u64) {
 }
 
 #[test]
+fn claude_json_chat_motion() {
+    let (mut app, _fake, _) = resting_app();
+    tab(&mut app).pane.as_mut().unwrap().ui.set_chat(true);
+    crate::view::ui::motion::check_frames("claude", |item, draft, now, enabled, p, area| {
+        if let Some(text) = draft {
+            tab(&mut app).pane.as_mut().unwrap().chat.editor.set(text.into());
+        }
+        if let Some((id, item)) = item {
+            tab(&mut app).pane.as_mut().unwrap().model.upsert_item(id, item);
+        }
+        app.layout_chat(area);
+        let (_, moving) = app.draw_chat_with(p, area, &mdshared_ui::theme::DARK, now, enabled, false);
+        (tab(&mut app).pane.as_ref().unwrap().ui.offset(), moving.is_some())
+    });
+}
+
+#[test]
 fn a_hidden_json_tab_at_rest_sleeps_by_closing_stdin_and_keeps_its_permission_mode() {
     let (mut app, fake, id) = resting_app();
     fake.push(r#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#);

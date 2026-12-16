@@ -321,7 +321,14 @@ impl AppState {
             None
         };
         pane.ui.set_offer(chat.question.background_inline());
-        pane.ui.set_queued(chat.queued_shown());
+        let queued = chat.queued_shown();
+        let card = if chat.question.visible() {
+            Some(mdshared_ui::anim::Id::new(("question", chat.question.card_gen)))
+        } else {
+            chat.terminal_card.shown().then(|| mdshared_ui::anim::Id::new("terminal"))
+        };
+        pane.ui.motion.begin(now, motion, &pane.model, queued.messages.len() + queued.pending.len(), card);
+        pane.ui.set_queued(queued);
         chat.queued_painted = chat.stream_queued.iter().map(|q| q.uuid.clone()).collect();
         // An empty conversation: the greeting of a new session (drawn below), or a quiet line
         // while there is nothing to read yet.
@@ -476,8 +483,15 @@ impl AppState {
         }
         chat.question.colours = Some(diff);
         super::screen_context::draw(&chat.screen_context, p, pal);
-        super::question::Draw { pal, scheme, hover, focused, now }.card(p, chat, &pane.model, &mut self.hits);
-        super::terminal_card::draw(chat, p, pal, scheme, hover, &mut self.hits);
+        let entrance = pane.ui.motion.card();
+        let bounds = if chat.terminal_card.shown() { chat.terminal_card.rect } else { chat.question.rect };
+        if entrance.moving() {
+            frame.1 = Some(area);
+        }
+        entrance.draw(p, bounds, |p| {
+            super::question::Draw { pal, scheme, hover, focused, now }.card(p, chat, &pane.model, &mut self.hits);
+            super::terminal_card::draw(chat, p, pal, scheme, hover, &mut self.hits);
+        });
         if std::mem::take(&mut chat.question.relayout) {
             // The card was measured at another scale: the next frame lays it out at this one.
             frame.1 = Some(area);

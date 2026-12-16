@@ -302,6 +302,7 @@ impl OpenCodePane {
             match update {
                 Update::Items { reset, upsert, remove } => {
                     if reset {
+                        self.ui.motion = Default::default();
                         self.model.set_items(upsert);
                         self.earlier_pending = false;
                     } else {
@@ -889,7 +890,12 @@ impl OpenCodePane {
 
         let bg_mouse = if self.popup_open() { (-1.0, -1.0) } else { self.mouse };
 
+        let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
+        self.ui.motion.begin(now, motion, &self.model, outgoing_rows.len(), card);
         // 1. Conversation or empty-chat welcome.
+        if welcome_rect.h > 0.0 || conv_rect.h <= 0.0 {
+            self.ui.hide_conversation();
+        }
         if welcome_rect.h > 0.0 {
             self.draw_welcome(p, pal, welcome_rect);
         } else if conv_rect.h > 0.0 {
@@ -940,7 +946,9 @@ impl OpenCodePane {
         }
 
         // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
-        self.asks.draw(p, asks_rect, pal, focused && !self.revert.is_open() && !self.popup_open());
+        self.ui.motion.card().draw(p, asks_rect, |p| {
+            self.asks.draw(p, asks_rect, pal, focused && !self.revert.is_open() && !self.popup_open());
+        });
         if revert_rect.h > 0.0 {
             self.revert.draw(p, revert_rect, pal, now);
         }
@@ -1172,24 +1180,26 @@ impl OpenCodePane {
         let edge = look::edge(pal);
         let max_bubble_w = (area.w * 0.78).floor().max(80.0).min(area.w);
         let mut y = area.y + 4.0;
-        for row in rows {
+        for (i, row) in rows.iter().enumerate() {
             if y >= area.bottom() {
                 break;
             }
             let bw = (p.measure(Face::Ui, 13.5, &row.bubble_text) + 32.0).clamp(80.0_f32.min(area.w), max_bubble_w);
             let bubble = Rect::new(area.right() - bw, y, bw, OUTGOING_BUBBLE_H);
             let border = if row.warn { mix(edge, pal.warn, 0.55) } else { edge };
-            p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
-            p.text(
-                Face::Ui,
-                13.5,
-                bubble.x + 16.0,
-                bubble.cy(),
-                &row.bubble_text,
-                pal.muted,
-                (bubble.w - 32.0).max(0.0),
-            );
-
+            let entrance = if i + 1 == rows.len() { self.ui.motion.outgoing() } else { Default::default() };
+            entrance.draw(p, bubble, |p| {
+                p.frame(bubble, (OUTGOING_BUBBLE_H / 2.0).min(16.0), pal.page, border);
+                p.text(
+                    Face::Ui,
+                    13.5,
+                    bubble.x + 16.0,
+                    bubble.cy(),
+                    &row.bubble_text,
+                    pal.muted,
+                    (bubble.w - 32.0).max(0.0),
+                );
+            });
             let icon = if row.warn { glyph::WARN } else { glyph::RECENT };
             let note_ink = if row.warn { pal.warn } else { pal.muted };
             let note_top = bubble.bottom() + 5.0;

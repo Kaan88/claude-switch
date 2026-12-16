@@ -74,6 +74,7 @@ impl Ui {
             };
             let tx = body.x + geo.tx;
             let mut py = y + geo.ty;
+            let layers = self.motion.row(p, row, frame, tx, py);
             let marked = self.find_card_marks(row);
             let mut frame_hit = |r, action| {
                 let Some(hit) = intersection(r, body) else { return false };
@@ -350,6 +351,7 @@ impl Ui {
                 p.frame(r, 5.0, if hot { pal.hover } else { pal.bar }, pal.line);
                 p.text_center(Face::Semibold, 11.5, r, "Open agent transcript  ›", pal.text);
             }
+            layers.finish(p);
         }
         p.restore(clip);
     }

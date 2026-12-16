@@ -1,0 +1,283 @@
+//! Both native chats sample the host clock. Only the changing end of the transcript
+//! is inspected, and only when its layout changes. No timers survive a settled frame.
+use std::time::{Duration, Instant};
+
+use mdshared_ui::anim::{self, Easing, Snapshot, fluent::web};
+use mdshared_ui::gfx::{Painter, Rect};
+
+use super::{Id, ItemId, Model, Row, Style};
+
+const FOLLOW: Duration = web::DURATION_NORMAL;
+const ENTER: Duration = web::DURATION_FAST;
+const FADE: f32 = 0.65;
+const TAIL: usize = 16;
+const SEND: Duration = Duration::from_millis(130);
+
+fn progress(now: Instant, start: Instant, duration: Duration) -> f32 {
+    Easing::OutQuad.at((now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32()).min(1.0))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::view) struct Entrance {
+    remaining: f32,
+    sent: bool,
+}
+
+impl Entrance {
+    fn at(now: Instant, start: Instant, sent: bool) -> Self {
+        Self { remaining: 1.0 - progress(now, start, if sent { SEND } else { ENTER }), sent }
+    }
+
+    pub(in crate::view) fn moving(self) -> bool {
+        self.remaining > 0.0
+    }
+
+    fn alpha(self) -> f32 {
+        1.0 - FADE * self.remaining
+    }
+
+    fn rise(self) -> f32 {
+        if self.sent { 6.0 } else { 4.0 }
+    }
+
+    pub(in crate::view) fn draw(self, p: &mut Painter, area: Rect, draw: impl FnOnce(&mut Painter)) {
+        // These bands clip at the composer. Keep the bubble within its band and
+        // let the follow glide carry it the rest of the way.
+        anim::pop(p, area, self.alpha(), (0.0, self.rise() / FADE), draw);
+    }
+}
+
+struct Glide {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Glide {
+    fn sample(&self, now: Instant) -> f32 {
+        self.from + (self.to - self.from) * progress(now, self.start, FOLLOW)
+    }
+}
+
+struct Arrival {
+    id: Id,
+    start: Instant,
+    sent: bool,
+    // A byte range in the displayed Markdown, never in its source.
+    chunk: Option<std::ops::Range<usize>>,
+    rects: Vec<Rect>,
+    paragraph: bool,
+}
+
+#[derive(Default)]
+pub(in crate::view) struct ChatMotion {
+    now: Option<Instant>,
+    generation: Option<u64>,
+    last: Option<ItemId>,
+    revision: Option<u64>,
+    answer: Option<(Id, usize, usize)>,
+    glide: Option<Glide>,
+    bottom: Option<f32>,
+    arrivals: Vec<Arrival>,
+    queued: usize,
+    send: Option<Instant>,
+    card: Option<anim::Id>,
+    appeared: Option<Instant>,
+    pulse: Option<Instant>,
+    moving: bool,
+}
+
+impl ChatMotion {
+    pub(in crate::view) fn begin(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        model: &Model,
+        queued: usize,
+        card: Option<anim::Id>,
+    ) {
+        let live = enabled && model.loaded && self.generation == Some(model.generation);
+        if !live {
+            *self = Self {
+                last: model.items.last_key_value().map(|(&id, _)| id),
+                revision: Some(model.revision),
+                queued,
+                card,
+                ..Self::default()
+            };
+        }
+        self.generation = model.loaded.then_some(model.generation);
+        self.now = enabled.then_some(now);
+        self.moving = false;
+        if queued > self.queued {
+            self.send = self.now;
+        }
+        // A local preview can become a transcript prompt during its entrance.
+        // Continue that entrance instead of flashing the same message twice.
+        if queued == 0 && self.queued == 0 {
+            self.send = None;
+        }
+        self.queued = queued;
+        if self.card != card {
+            self.appeared = card.and(self.now);
+            self.card = card;
+        }
+        self.arrivals.retain(|a| Entrance::at(now, a.start, a.sent).moving());
+    }
+
+    pub(in crate::view) fn card(&mut self) -> Entrance {
+        self.entrance(self.appeared, false)
+    }
+
+    pub(in crate::view) fn outgoing(&mut self) -> Entrance {
+        self.entrance(self.send, true)
+    }
+
+    fn entrance(&mut self, start: Option<Instant>, sent: bool) -> Entrance {
+        let Some((now, start)) = self.now.zip(start) else { return Entrance::default() };
+        let e = Entrance::at(now, start, sent);
+        self.moving |= e.moving();
+        e
+    }
+
+    pub(super) fn moving(&self) -> bool {
+        self.moving
+    }
+
+    pub(super) fn working(&mut self) -> f32 {
+        let Some(now) = self.now else { return 1.0 };
+        self.moving = true;
+        let age = now.saturating_duration_since(*self.pulse.get_or_insert(now));
+        0.89 + 0.11 * (age.as_secs_f32() * std::f32::consts::TAU / 2.4).cos()
+    }
+
+    pub(super) fn follow(&mut self, bottom: f32, following: bool, resized: bool) -> f32 {
+        let previous = self.bottom.replace(bottom);
+        let Some((now, old)) = self.now.zip(previous).filter(|_| following && !resized) else {
+            self.glide = None;
+            if !following {
+                self.bottom = None;
+            }
+            return bottom;
+        };
+        if bottom != old {
+            // Delivery can replace a tall outgoing preview with a shorter prompt
+            // before the glide finishes. Retarget from the current position.
+            let from = self.glide.as_ref().map_or(old, |g| g.sample(now));
+            self.glide = (from < bottom).then_some(Glide { from, to: bottom, start: now });
+        }
+        if let Some(g) = &self.glide {
+            if now.saturating_duration_since(g.start) < FOLLOW {
+                self.moving = true;
+                return g.sample(now);
+            }
+            self.glide = None;
+        }
+        bottom
+    }
+
+    pub(super) fn layout(&mut self, model: &Model, rows: &[Row]) {
+        let changed = self.revision.replace(model.revision) != Some(model.revision);
+        let last = self.last;
+        self.last = model.items.last_key_value().map(|(&id, _)| id);
+        let previous = self.answer.take();
+        // A tool or a files row can follow the streaming paragraph.
+        let tail = &rows[rows.len().saturating_sub(TAIL)..];
+        for row in tail.iter().rev() {
+            let id = match row.id {
+                Id::Message(id) | Id::Tool(id) | Id::Group(id) => id,
+                _ => continue,
+            };
+            let answer = row.body.as_ref().filter(|_| row.style == Style::Answer);
+            if let Some(body) = answer
+                && self.answer.is_none()
+            {
+                self.answer = Some((row.id.clone(), body.raw().len(), body.text().len()));
+            }
+            let Some(now) = self.now.filter(|_| changed) else { continue };
+            let sent = row.style == Style::Prompt;
+            let mut paragraph = false;
+            let chunk = if Some(id) > last {
+                None
+            } else if let Some(body) = answer
+                && let Some((old, raw, len)) = &previous
+                && old == &row.id
+                && body.raw().len() > *raw
+                && body.text().len() > *len
+                && body.text().is_char_boundary(*len)
+            {
+                let bytes = body.raw().as_bytes();
+                paragraph =
+                    bytes[raw.saturating_sub(2)..(*raw + 2).min(bytes.len())].windows(2).any(|pair| pair == b"\n\n");
+                Some(*len..body.text().len())
+            } else {
+                continue;
+            };
+            let start = if sent && self.queued == 0 { self.send.take().unwrap_or(now) } else { now };
+            if Entrance::at(now, start, sent).moving() {
+                self.arrivals.push(Arrival { id: row.id.clone(), start, sent, chunk, paragraph, rects: Vec::new() });
+            }
+        }
+        // Cache the selection geometry until the next layout. Painting a frame
+        // never reshapes text or walks the conversation.
+        for a in &mut self.arrivals {
+            if let Some(range) = &a.chunk
+                && let Some(body) = tail.iter().rev().find(|r| r.id == a.id).and_then(|r| r.body.as_ref())
+            {
+                a.rects =
+                    if body.text().get(range.clone()).is_some() { body.text_rects(range.clone()) } else { Vec::new() };
+            }
+        }
+    }
+
+    pub(super) fn row(&mut self, p: &Painter, row: &Row, frame: Rect, tx: f32, py: f32) -> Layers {
+        let mut layers = Layers::default();
+        let Some(now) = self.now else { return layers };
+        for a in self.arrivals.iter().filter(|a| a.id == row.id) {
+            let e = Entrance::at(now, a.start, a.sent);
+            if a.chunk.is_none() {
+                let area = Rect::new(frame.x, frame.y, frame.w, frame.h + row.footer_room() + e.rise());
+                layers.block = Some((p.snapshot(area.inset(-p.px())), e));
+                self.moving = true;
+            } else {
+                for r in &a.rects {
+                    let rise = if a.paragraph { e.rise() } else { 0.0 };
+                    let area = Rect::new(tx + r.x, py + r.y, r.w, r.h + rise);
+                    let under = p.snapshot(area);
+                    if !under.is_empty() {
+                        layers.text.push((under, e, rise));
+                        self.moving = true;
+                    }
+                }
+            }
+        }
+        layers
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Layers {
+    block: Option<(Snapshot, Entrance)>,
+    text: Vec<(Snapshot, Entrance, f32)>,
+}
+
+impl Layers {
+    pub(super) fn finish(self, p: &mut Painter) {
+        // A second chunk can arrive while its paragraph is still entering.
+        // Account for the containing layer so new words always start at 35%.
+        let outer = self.block.as_ref().map_or(1.0, |(_, e)| e.alpha());
+        for (under, e, rise) in self.text {
+            let dy = (rise * e.remaining * p.scale).round() as i32;
+            under.slide_fade(p.bmp, 0, dy, (e.alpha() / outer).min(1.0));
+        }
+        if let Some((under, e)) = self.block {
+            let dy = (e.rise() * e.remaining * p.scale).round() as i32;
+            under.slide_fade(p.bmp, 0, dy, outer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(in crate::view) use tests::check_frames;
