@@ -466,6 +466,7 @@ fn ask_content_eq(a: &Ask, b: &Ask) -> bool {
                 && x.key.id == y.key.id
                 && x.subagent == y.subagent
                 && x.title == y.title
+                && x.description == y.description
                 && x.fields == y.fields
         }
         _ => false,
@@ -574,9 +575,10 @@ fn parse_form(root: Option<&str>, state: &AsksState, value: &Value) -> Option<Fo
         return None;
     }
     let title = obj.get("title").and_then(Value::as_str).unwrap_or("Form").to_owned();
+    let description = obj.get("description").and_then(Value::as_str).unwrap_or("").to_owned();
     let subagent = state.subagent_label(root, &session);
     let fields = parse_form_fields(obj);
-    Some(FormAsk { key: AskKey { session, id, revision: 0 }, subagent, title, fields })
+    Some(FormAsk { key: AskKey { session, id, revision: 0 }, subagent, title, description, fields })
 }
 
 /// Strictly validates and maps a form's fields. Any unsupported field type (`number`, `integer`,

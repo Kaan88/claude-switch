@@ -86,6 +86,7 @@ pub(super) enum Hit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FocusTarget {
     Body,
+    FormIntro,
     ToggleExpand,
     AllowOnce,
     AlwaysAllow,
@@ -102,7 +103,7 @@ pub(super) enum FocusTarget {
 impl FocusTarget {
     fn hit(self) -> Option<Hit> {
         Some(match self {
-            Self::Body => return None,
+            Self::Body | Self::FormIntro => return None,
             Self::ToggleExpand => Hit::ToggleExpand,
             Self::AllowOnce => Hit::AllowOnce,
             Self::AlwaysAllow => Hit::AlwaysAllow,
@@ -267,24 +268,26 @@ pub(super) struct FormDraft {
     pub(super) missing: Vec<bool>,
     schemas: Vec<FieldSchema>,
     title: String,
+    description: String,
 }
 
 impl FormDraft {
-    fn for_fields(title: &str, fields: &[Field]) -> Self {
+    fn for_fields(title: &str, description: &str, fields: &[Field]) -> Self {
         Self {
             fields: fields.iter().map(FieldDraft::for_field).collect(),
             missing: vec![false; fields.len()],
             schemas: fields.iter().map(FieldSchema::from_field).collect(),
             title: title.to_owned(),
+            description: description.to_owned(),
         }
     }
 
     /// Revalidates every answer against `field.key`, `field.title`, and each option's exact
     /// `(value, label, description)` when the form schema changes, never reusing an old choice
     /// blindly by index.
-    fn sync(&mut self, title: &str, fields: &[Field]) {
-        if self.title != title {
-            *self = Self::for_fields(title, fields);
+    fn sync(&mut self, title: &str, description: &str, fields: &[Field]) {
+        if self.title != title || self.description != description {
+            *self = Self::for_fields(title, description, fields);
             return;
         }
         let new_schemas: Vec<FieldSchema> = fields.iter().map(FieldSchema::from_field).collect();
@@ -374,6 +377,7 @@ pub(super) struct PaintedLayout {
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
     pub(super) field_spans: Vec<(f32, f32)>,
+    pub(super) form_intro_h: f32,
     pub(super) ime_rect: Option<Rect>,
 }
 
@@ -397,6 +401,7 @@ pub struct Asks {
     pub(super) painted: PaintedLayout,
     review_geometry: Option<(f32, f32)>,
     reviewed_through: Vec<f32>,
+    reviewed_intro: f32,
     #[cfg(test)]
     test_clock: Option<Instant>,
 }
@@ -424,11 +429,11 @@ impl Asks {
         });
         for ask in &self.asks {
             match ask {
-                Ask::Form(FormAsk { key, title, fields: Some(fields), .. }) => {
+                Ask::Form(FormAsk { key, title, description, fields: Some(fields), .. }) => {
                     self.drafts
                         .entry((key.session.clone(), key.id.clone()))
-                        .and_modify(|d| d.sync(title, fields))
-                        .or_insert_with(|| FormDraft::for_fields(title, fields));
+                        .and_modify(|d| d.sync(title, description, fields))
+                        .or_insert_with(|| FormDraft::for_fields(title, description, fields));
                 }
                 Ask::Permission(perm) => {
                     self.reject_fields
@@ -448,6 +453,7 @@ impl Asks {
 
         if prev_front_key != next_front_key {
             self.reviewed_through.clear();
+            self.reviewed_intro = 0.0;
             self.card_gen = self.card_gen.wrapping_add(1);
             self.cancel_all_fields();
             self.clear_all_preedits();
@@ -510,7 +516,7 @@ impl Asks {
         if stops.is_empty() {
             return false;
         }
-        let target = if forward { stops[0] } else { stops[stops.len() - 1] };
+        let target = if forward || stops[0] == FocusTarget::FormIntro { stops[0] } else { stops[stops.len() - 1] };
         if self.focus != Some(target) {
             self.clear_all_preedits();
             self.focus = Some(target);
@@ -1288,12 +1294,9 @@ impl Asks {
                 stops.push(FocusTarget::Reject);
                 stops.push(FocusTarget::RejectField);
             }
-            Ask::Form(form) => match &form.fields {
-                None => {
-                    stops.push(FocusTarget::Dismiss);
-                    stops.push(FocusTarget::OpenTerminal);
-                }
-                Some(fields) => {
+            Ask::Form(form) => {
+                stops.push(FocusTarget::FormIntro);
+                if let Some(fields) = &form.fields {
                     for (fi, field) in fields.iter().enumerate() {
                         match &field.kind {
                             FieldKind::Text => stops.push(FocusTarget::FieldText(fi)),
@@ -1311,16 +1314,21 @@ impl Asks {
                             }
                         }
                     }
-                    stops.push(FocusTarget::Dismiss);
-                    stops.push(FocusTarget::SendAnswer);
                 }
-            },
+                stops.push(FocusTarget::Dismiss);
+                stops.push(if form.fields.is_some() { FocusTarget::SendAnswer } else { FocusTarget::OpenTerminal });
+            }
         }
         stops.retain(|target| self.focus_reachable(*target));
         stops
     }
 
     fn focus_reachable(&self, target: FocusTarget) -> bool {
+        if target == FocusTarget::FormIntro {
+            return self.painted.key.as_ref() == self.front_key()
+                && self.painted.body_rect.h > 0.0
+                && self.painted.form_intro_h > 0.0;
+        }
         if target.field().is_none() {
             return if let Some(hit) = target.hit() {
                 self.visible_hit(hit)
@@ -1372,10 +1380,11 @@ impl Asks {
         delta.clamp(-height, height)
     }
 
-    fn record_form_review(&mut self, painted: &PaintedLayout, width: f32, scale: f32) {
+    fn record_form_review(&mut self, painted: &PaintedLayout, width: f32, scale: f32, intro_fits: bool) {
         if self.review_geometry != Some((width, scale)) {
             self.review_geometry = Some((width, scale));
             self.reviewed_through.clear();
+            self.reviewed_intro = 0.0;
         }
         self.reviewed_through.resize(painted.field_spans.len(), 0.0);
         if painted.body_rect.h <= 0.0 {
@@ -1383,7 +1392,9 @@ impl Asks {
         }
         // Count contiguous coverage from the heading through the controls. A jump to the
         // last part of a field does not count the unpainted space in between.
-        for (&(top, bottom), through) in painted.field_spans.iter().zip(&mut self.reviewed_through) {
+        let intro = intro_fits.then_some(((0.0, painted.form_intro_h), &mut self.reviewed_intro));
+        let fields = painted.field_spans.iter().copied().zip(&mut self.reviewed_through);
+        for ((top, bottom), through) in intro.into_iter().chain(fields) {
             if self.card_scroll <= top + *through + 0.25 {
                 let visible_through = (self.card_scroll + painted.body_rect.h).min(bottom) - top;
                 *through = through.max(visible_through);
@@ -1400,6 +1411,10 @@ impl Asks {
     }
 
     fn scroll_focus_into_view(&mut self, target: FocusTarget, entering_field: bool) {
+        if target == FocusTarget::FormIntro {
+            self.card_scroll = 0.0;
+            return;
+        }
         let view_h = self.painted.body_rect.h;
         if self.painted.card_over <= 0.0 || view_h <= 0.0 {
             return;
@@ -1560,8 +1575,8 @@ impl Asks {
             let draft = self
                 .drafts
                 .entry((key.session.clone(), key.id.clone()))
-                .or_insert_with(|| FormDraft::for_fields(&form.title, fields));
-            draft.sync(&form.title, fields);
+                .or_insert_with(|| FormDraft::for_fields(&form.title, &form.description, fields));
+            draft.sync(&form.title, &form.description, fields);
             for (fi, (field, fdraft)) in fields.iter().zip(&draft.fields).enumerate() {
                 let value = extract_field_value(field, fdraft);
                 let is_missing = field.required && value.is_none();
@@ -1592,7 +1607,9 @@ impl Asks {
             return Some(AskEvent::Redraw);
         }
 
-        if answered_fields.into_iter().any(|fi| !self.field_reviewed(fi)) {
+        if self.reviewed_intro + 0.25 < self.painted.form_intro_h
+            || answered_fields.into_iter().any(|fi| !self.field_reviewed(fi))
+        {
             self.notice = Some(("Scroll through the full question before sending its answer.".into(), true));
             return Some(AskEvent::Redraw);
         }

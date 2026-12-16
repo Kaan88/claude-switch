@@ -410,7 +410,8 @@ fn full_stack_tab_and_pane_lifecycle_through_fake_server() {
     drain_pane_until(&mut pane, Duration::from_secs(5), |p| p.status().asks.len() == 1);
     draw_pane_offscreen(&mut pane, Instant::now());
     let armed3 = Instant::now() + Duration::from_millis(600);
-    // Tab focuses the single text field; typing + Enter submits FormReply!
+    // The first Tab visits the form title, then Tab focuses the answer field.
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed3);
     pane.text("unit-suite", armed3);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed3);

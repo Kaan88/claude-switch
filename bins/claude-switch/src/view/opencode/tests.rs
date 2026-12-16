@@ -922,13 +922,16 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "frm_term".into(), revision: 1 },
         subagent: None,
         title: "Sign in to provider".into(),
+        description: String::new(),
         fields: None,
     })];
     port.push_status(st);
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, armed);
     let armed2 = Instant::now() + Duration::from_millis(600);
-    // Focus stops: Dismiss -> OpenTerminal.
+    // Focus stops: title, Dismiss, Open in terminal.
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
+    assert_eq!(pane.asks.focus, Some(super::asks::FocusTarget::FormIntro));
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
     assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
@@ -1146,6 +1149,7 @@ fn opencode_pane_pictures() {
                 },
                 subagent: Some("planner".into()),
                 title: "How should we structure the migration?".into(),
+                description: String::new(),
                 fields: Some(vec![
                     crate::opencode_chat::types::Field {
                         key: "strategy".into(),
@@ -1655,6 +1659,7 @@ fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
         key: AskKey { session: "ses_1".into(), id: "short".into(), revision: 1 },
         subagent: None,
         title: "Confirm the options".into(),
+        description: String::new(),
         fields: Some(fields),
     }));
     port.push_status(status);
@@ -1672,10 +1677,11 @@ fn a_short_window_scrolls_and_answers_within_the_visible_form_card() {
     assert!(pane.asks.painted.card_over > 0.0);
     let now = now + Duration::from_secs(1);
     assert!(pane.asks.enter_focus(false));
-    let back =
-        KeyPress { name: Some(KeyName::Tab), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat: false };
-    pane.asks.key(&back, now);
-    pane.asks.key(&back, now);
+    assert_eq!(pane.asks.focus, Some(FocusTarget::FormIntro));
+    let up = KeyPress { name: Some(KeyName::Up), mods: Mods::default(), text: None, repeat: false };
+    for _ in 0..3 {
+        pane.asks.key(&up, now);
+    }
     assert_eq!(pane.asks.focus, Some(FocusTarget::FieldYesNo(1, false)));
     pane.draw(&mut p, &pal, area, now, false, true);
     let (last, _) = pane.asks.painted.hits.iter().find(|(_, hit)| *hit == Hit::FieldYesNo(1, false)).unwrap();

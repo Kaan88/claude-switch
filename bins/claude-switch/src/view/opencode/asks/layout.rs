@@ -4,6 +4,7 @@
 //! row height, scroll limit and hit target.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -198,15 +199,64 @@ pub(super) fn permission_heading(perm: &PermissionAsk) -> (String, &'static str)
     }
 }
 
-/// Scope lines shown under "Always allow", one visibly escaped pattern per row.
-pub(super) fn save_scope_text(save: &[String]) -> String {
-    let mut out = String::from("For this project:");
-    for pattern in save {
-        out.push('\n');
-        out.push_str("• ");
-        out.push_str(&scope_literal(pattern));
+/// Mark an ordinary space when the layout places it at a visual line edge. The literal
+/// encoder reserves ␠ for spaces, including these markers added after shaping.
+fn scope_lines(
+    literal: &str,
+    width: f32,
+    marker_w: f32,
+    mut wrap: impl FnMut(f32) -> Vec<Range<usize>>,
+) -> (Vec<String>, bool) {
+    let mut ranges = wrap(width);
+    if ranges.len() > 1
+        && ranges.iter().any(|r| {
+            let line = &literal[r.clone()];
+            line.starts_with(' ') || line.ends_with(' ')
+        })
+    {
+        // Leave room for a marker on both edges. Recheck the ranges from this second
+        // layout, since reserving space may move a break.
+        ranges = wrap(width - 2.0 * marker_w);
     }
-    out
+
+    let mut next = 0;
+    let mut complete = width > 0.0;
+    let lines = ranges
+        .into_iter()
+        .map(|range| {
+            complete &= range.start == next;
+            next = range.end;
+            let line = &literal[range];
+            line.char_indices()
+                .map(|(i, c)| if c == ' ' && (i == 0 || i + 1 == line.len()) { '␠' } else { c })
+                .collect()
+        })
+        .collect();
+    (lines, complete && next == literal.len())
+}
+
+/// Scope lines shown under "Always allow", one quoted pattern at a time.
+pub(super) fn save_scope_text(save: &[String], width: f32, scale: f32) -> (String, bool) {
+    let pal = &mdshared_ui::theme::DARK;
+    let marker_w = text_layout("␠", pal, pal.text, scale, width, NOTE_SIZE, false).width();
+    let mut out = String::from("For this project:");
+    let mut complete = true;
+    for pattern in save {
+        let entry = format!("•\u{00A0}{}", scope_literal(pattern));
+        let (lines, fitted) = scope_lines(&entry, width, marker_w, |wrap_w| {
+            text_layout(&entry, pal, pal.text, scale, wrap_w, NOTE_SIZE, false).line_ranges().collect()
+        });
+        complete &= fitted;
+        for line in lines {
+            out.push('\n');
+            out.push_str(&line);
+        }
+    }
+    // The marked lines are now explicitly broken. A further break in the painted
+    // layout would have unmarked edges and cannot be used to grant permission.
+    let layout = text_layout(&out, pal, pal.text, scale, width, NOTE_SIZE, false);
+    complete &= layout.width() <= width && layout.line_ranges().count() == out.lines().count();
+    (out, complete)
 }
 
 /// One wrapped line inside the monospace resource/command well.
@@ -217,31 +267,24 @@ pub(super) struct WellLine {
     pub item_start: bool,
 }
 
-impl WellLine {
-    pub(super) fn ink_text(&self) -> &str {
-        // A plain interword space may end up at a soft wrap. Keep it in the text but
-        // don't let its advance trigger ellipsis for the glyphs that are visible.
-        self.text.trim_end_matches(' ')
-    }
-}
-
 /// Use the painter's cluster-aware wrapping, then check the width of the lines as drawn.
 pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
+    let marker_w = p.measure(Face::Mono, MONO_SIZE, "␠");
     for (index, resource) in resources.iter().enumerate() {
         let escaped = scope_literal(resource);
-        let mut next = 0;
-        for line in p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, width, &escaped, [0; 3], Wrap::Anywhere) {
-            let item_start = index != 0 && next == 0;
-            complete &= line.range.start == next;
-            next = line.range.end;
-            let text = &escaped[line.range];
-            let line = WellLine { text: text.to_owned(), item_start };
-            complete &= p.measure(Face::Mono, MONO_SIZE, line.ink_text()) <= width;
-            lines.push(line);
+        let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, |wrap_w| {
+            p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, wrap_w, &escaped, [0; 3], Wrap::Anywhere)
+                .into_iter()
+                .map(|line| line.range)
+                .collect()
+        });
+        complete &= fitted;
+        for (i, text) in wrapped.into_iter().enumerate() {
+            complete &= p.measure(Face::Mono, MONO_SIZE, &text) <= width;
+            lines.push(WellLine { text, item_start: index != 0 && i == 0 });
         }
-        complete &= next == escaped.len();
     }
     (lines, complete)
 }
@@ -294,21 +337,25 @@ pub(super) fn measure_choice(label: &str, desc: &str, text_w: f32, scale: f32) -
     ChoiceMetrics { label_h, row_h }
 }
 
-/// Measured heights for one permission choice row.
-pub(super) fn permission_choice_rows(
-    perm: &PermissionAsk,
-    inner_w: f32,
-    scale: f32,
-) -> Vec<(String, String, ChoiceMetrics)> {
+pub(super) struct PermissionChoices {
+    pub rows: Vec<(String, String, ChoiceMetrics)>,
+    pub scope_complete: bool,
+}
+
+/// Measured heights and the exact scope for the permission choice rows.
+pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: f32) -> PermissionChoices {
     let text_w = (inner_w - 28.0).max(40.0);
     let mut rows = Vec::with_capacity(3);
     rows.push(("Allow once".into(), String::new(), measure_choice("Allow once", "", text_w, scale)));
+    let mut scope_complete = true;
     if !perm.save.is_empty() {
-        let scope = save_scope_text(&perm.save);
-        rows.push(("Always allow".into(), scope.clone(), measure_choice("Always allow", &scope, text_w, scale)));
+        let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
+        let metrics = measure_choice("Always allow", &scope, text_w, scale);
+        rows.push(("Always allow".into(), scope, metrics));
+        scope_complete = complete;
     }
     rows.push(("Reject".into(), String::new(), measure_choice("Reject", "", text_w, scale)));
-    rows
+    PermissionChoices { rows, scope_complete }
 }
 
 /// Measured layout for one field inside a form card.
@@ -425,7 +472,7 @@ pub(super) fn measure_card_height(
             }
             h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);
-            h += choices.iter().map(|(_, _, m)| m.row_h).sum::<f32>() + 10.0;
+            h += choices.rows.iter().map(|(_, _, m)| m.row_h).sum::<f32>() + 10.0;
             h += FIELD_H + 10.0;
             if let Some((text, _)) = status {
                 h += text_height(text, scale, inner_w, NOTE_SIZE, false).max(STATUS_H) + 4.0;
@@ -442,10 +489,16 @@ pub(super) fn measure_card_height(
     (natural, natural.min(MAX_CARD_H))
 }
 
+pub(super) fn form_intro(form: &FormAsk) -> impl Iterator<Item = (&str, f32, bool)> {
+    [(form.title.as_str(), ASK_SIZE, true), (form.description.as_str(), BODY_SIZE, false)]
+        .into_iter()
+        .filter(|(text, _, _)| !text.trim().is_empty())
+}
+
 pub(super) fn measure_form_body_height(form: &FormAsk, draft: Option<&FormDraft>, inner_w: f32, scale: f32) -> f32 {
     let mut h = 0.0;
-    if !form.title.trim().is_empty() {
-        h += text_height(&form.title, scale, inner_w, ASK_SIZE, true) + 10.0;
+    for (text, size, semibold) in form_intro(form) {
+        h += text_height(text, scale, inner_w, size, semibold) + 10.0;
     }
     match &form.fields {
         None => {
