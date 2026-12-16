@@ -2,8 +2,14 @@
 //! `Model::in_memory`, outgoing messages under the conversation, the cards for what OpenCode asks,
 //! and the message box with model/agent pickers.
 
+#[cfg(test)]
+mod actions_shots;
+#[cfg(test)]
+mod actions_tests;
 mod asks;
 mod composer;
+mod revert;
+mod slash;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +40,10 @@ use crate::view::working::Footer;
 
 use self::asks::{AskEvent, Asks};
 use self::composer::{Composer, ComposerAction};
+use self::revert::{RevertAction, RevertCard};
+
+/// Conversation context menu ID for staging a revert at the right-clicked user prompt.
+const MENU_UNDO: u32 = 100;
 
 /// Height of the quiet one-line `Status.notice` strip under the composer box.
 const NOTICE_LINE_H: f32 = 20.0;
@@ -78,6 +88,7 @@ struct PaneLayout {
     conv: Rect,
     outgoing: Rect,
     asks: Rect,
+    revert: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +121,7 @@ pub struct OpenCodePane {
     defer_send: bool,
     composer: Composer,
     asks: Asks,
+    revert: RevertCard,
     layout: PaneLayout,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
     outgoing_hover: Option<OutgoingHit>,
@@ -148,6 +160,7 @@ impl OpenCodePane {
     pub fn with_attach(port: Box<dyn Port>, attach: Attach, draft: String) -> Self {
         let mut ui = Ui::default();
         ui.set_chat(true);
+        ui.set_memory_rewind(true);
         let planned_session =
             if attach.session.is_some() { None } else { attach.planned_session.filter(|s| !s.is_empty()) };
         let seeded_outgoing: Vec<Outgoing> = attach
@@ -172,6 +185,7 @@ impl OpenCodePane {
             defer_send: false,
             composer: Composer::new(draft),
             asks: Asks::default(),
+            revert: RevertCard::default(),
             layout: PaneLayout::default(),
             outgoing_hits: Vec::new(),
             outgoing_hover: None,
@@ -250,8 +264,10 @@ impl OpenCodePane {
                     changed = true;
                 }
                 Update::Status(st) => {
-                    let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping);
-                    let now_running = matches!(st.run, RunState::Running | RunState::Stopping);
+                    let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
+                        || self.status.compaction.is_active();
+                    let now_running =
+                        matches!(st.run, RunState::Running | RunState::Stopping) || st.compaction.is_active();
                     if !was_running && now_running {
                         self.turn_started = Some(Instant::now());
                     } else if !now_running {
@@ -529,6 +545,7 @@ impl OpenCodePane {
         let mut changed = self.outgoing_pressed.take().is_some() || self.find_pressed.take().is_some();
         changed |= self.composer.cancel();
         changed |= self.find_input.cancel();
+        changed |= self.revert.cancel_press();
         self.ui.pointer_lost();
         changed |= self.asks.lost().is_some();
         changed
@@ -539,6 +556,7 @@ impl OpenCodePane {
         self.outgoing_hover = None;
         self.find_hover = None;
         self.composer.pointer_left();
+        self.revert.pointer_left();
         self.ui.pointer_left();
         self.asks.pointer_move(-1.0, -1.0, Instant::now());
         true
@@ -570,60 +588,82 @@ impl OpenCodePane {
         let composer_layout = self.composer.measure(p, area, column, &self.status, (area.h - notice_line_h).max(0.0));
         let asks_h = if self.status.asks.is_empty() { 0.0 } else { self.asks.height(box_w, p).max(0.0) };
         let asks_gap = if asks_h > 0.0 { 6.0 } else { 0.0 };
+        let revert_h = if self.revert.is_open() { self.revert.height(box_w, p).max(0.0) } else { 0.0 };
+        let revert_gap = if revert_h > 0.0 { 6.0 } else { 0.0 };
 
         let outgoing_rows = self.measure_outgoing(p, column.1);
         let raw_outgoing_h: f32 =
             outgoing_rows.iter().map(|r| r.total_h).sum::<f32>() + if outgoing_rows.is_empty() { 0.0 } else { 8.0 };
 
         let empty_welcome = self.is_welcome();
-        let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap;
+        let bottom_fixed = composer_layout.total_h + notice_line_h + asks_h + asks_gap + revert_h + revert_gap;
         let max_outgoing_h = (area.h - bottom_fixed - MIN_CONV_FOR_OUTGOING).max(0.0);
         let outgoing_h = raw_outgoing_h.min(max_outgoing_h);
 
-        let (conv_rect, welcome_rect, outgoing_rect, asks_rect, composer_top, notice_line_rect) = if empty_welcome {
-            let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
-            let top = if area.h >= group_h + 24.0 {
-                area.y + ((area.h - group_h) * 0.44).round()
+        let (conv_rect, welcome_rect, outgoing_rect, asks_rect, revert_rect, composer_top, notice_line_rect) =
+            if empty_welcome {
+                let group_h = WELCOME_H + composer_layout.total_h + notice_line_h;
+                let top = if area.h >= group_h + 24.0 {
+                    area.y + ((area.h - group_h) * 0.44).round()
+                } else {
+                    area.y + (area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
+                };
+                let welcome = Rect::new(
+                    column.0,
+                    top.max(area.y),
+                    column.1,
+                    WELCOME_H.min((top.max(area.y) - area.y) + WELCOME_H),
+                );
+                let comp_top =
+                    (welcome.bottom()).min(area.bottom() - composer_layout.total_h - notice_line_h).max(area.y);
+                let notice_r = Rect::new(
+                    composer_layout.box_frame.x + 8.0,
+                    comp_top + composer_layout.total_h - 6.0,
+                    (composer_layout.box_frame.w - 16.0).max(0.0),
+                    notice_line_h,
+                );
+                (
+                    Rect::new(area.x, area.y, area.w, 0.0),
+                    welcome,
+                    Rect::default(),
+                    Rect::default(),
+                    Rect::default(),
+                    comp_top,
+                    notice_r,
+                )
             } else {
-                area.y + (area.h - composer_layout.total_h - notice_line_h).max(0.0) - WELCOME_H
-            };
-            let welcome =
-                Rect::new(column.0, top.max(area.y), column.1, WELCOME_H.min((top.max(area.y) - area.y) + WELCOME_H));
-            let comp_top = (welcome.bottom()).min(area.bottom() - composer_layout.total_h - notice_line_h).max(area.y);
-            let notice_r = Rect::new(
-                composer_layout.box_frame.x + 8.0,
-                comp_top + composer_layout.total_h - 6.0,
-                (composer_layout.box_frame.w - 16.0).max(0.0),
-                notice_line_h,
-            );
-            (Rect::new(area.x, area.y, area.w, 0.0), welcome, Rect::default(), Rect::default(), comp_top, notice_r)
-        } else {
-            let notice_y = area.bottom() - notice_line_h;
-            let comp_top = (notice_y - composer_layout.total_h).max(area.y);
-            let asks_r = if asks_h > 0.0 {
+                let notice_y = area.bottom() - notice_line_h;
+                let comp_top = (notice_y - composer_layout.total_h).max(area.y);
                 let (bx, bw) = Composer::column_box(area, column);
-                Rect::new(bx, (comp_top - asks_gap - asks_h).max(area.y), bw, asks_h)
-            } else {
-                Rect::default()
+                let asks_r = if asks_h > 0.0 {
+                    Rect::new(bx, (comp_top - asks_gap - asks_h).max(area.y), bw, asks_h)
+                } else {
+                    Rect::default()
+                };
+                let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
+                let rev_r = if revert_h > 0.0 {
+                    Rect::new(bx, (above_asks - revert_gap - revert_h).max(area.y), bw, revert_h)
+                } else {
+                    Rect::default()
+                };
+                let above_cards = if revert_h > 0.0 { rev_r.y } else { above_asks };
+                let out_r = if outgoing_h > 0.0 {
+                    Rect::new(column.0, (above_cards - outgoing_h).max(area.y), column.1, outgoing_h)
+                } else {
+                    Rect::default()
+                };
+                let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_cards };
+                let conv_r = Rect::new(area.x, area.y, area.w, (conv_bottom - area.y).max(0.0));
+                let notice_r = Rect::new(
+                    composer_layout.box_frame.x + 8.0,
+                    notice_y - 2.0,
+                    (composer_layout.box_frame.w - 16.0).max(0.0),
+                    notice_line_h,
+                );
+                (conv_r, Rect::default(), out_r, asks_r, rev_r, comp_top, notice_r)
             };
-            let above_asks = if asks_h > 0.0 { asks_r.y } else { comp_top };
-            let out_r = if outgoing_h > 0.0 {
-                Rect::new(column.0, (above_asks - outgoing_h).max(area.y), column.1, outgoing_h)
-            } else {
-                Rect::default()
-            };
-            let conv_bottom = if outgoing_h > 0.0 { out_r.y } else { above_asks };
-            let conv_r = Rect::new(area.x, area.y, area.w, (conv_bottom - area.y).max(0.0));
-            let notice_r = Rect::new(
-                composer_layout.box_frame.x + 8.0,
-                notice_y - 2.0,
-                (composer_layout.box_frame.w - 16.0).max(0.0),
-                notice_line_h,
-            );
-            (conv_r, Rect::default(), out_r, asks_r, comp_top, notice_r)
-        };
 
-        self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect };
+        self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect, revert: revert_rect };
 
         // Paint page background so gaps between conversation, outgoing band, asks and composer match.
         p.fill(area, pal.page);
@@ -644,7 +684,8 @@ impl OpenCodePane {
         self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
 
         // 3. Composer box.
-        let composer_focused = focused && !self.find_focused() && !self.asks.has_focus() && !self.popup_open();
+        let composer_focused =
+            focused && !self.find_focused() && !self.asks.has_focus() && !self.revert.is_open() && !self.popup_open();
         self.composer.draw(
             p,
             pal,
@@ -666,9 +707,12 @@ impl OpenCodePane {
             p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, ink, notice_line_rect.w);
         }
 
-        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
+        // 5. Permission / form ask cards and undo confirmation card drawn after the composer.
         if asks_rect.h > 0.0 {
             self.asks.draw(p, asks_rect, pal);
+        }
+        if revert_rect.h > 0.0 {
+            self.revert.draw(p, revert_rect, pal);
         }
 
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
@@ -678,7 +722,7 @@ impl OpenCodePane {
         if self.find_input.menu_open() {
             self.find_input.draw_menu(p, pal, area);
         }
-        self.composer.draw_overlays(p, pal, area);
+        self.composer.draw_overlays(p, pal, area, &self.status);
         self.anim_deadline = self.anim.end_frame();
     }
 
@@ -687,6 +731,9 @@ impl OpenCodePane {
             && self.status.outgoing.is_empty()
             && self.staged_sends.is_empty()
             && self.status.asks.is_empty()
+            && !self.revert.is_open()
+            && self.status.revert.is_none()
+            && !self.status.compaction.is_active()
     }
 
     fn empty_conversation_line(&self) -> Option<&'static str> {
@@ -746,23 +793,23 @@ impl OpenCodePane {
     fn sync_working(&mut self, now: Instant) {
         let asking = !self.status.asks.is_empty();
         self.ui.hide_working(asking);
-        match self.status.run {
-            RunState::Running | RunState::Stopping => {
-                let since = *self.turn_started.get_or_insert(now);
-                let age = now.saturating_duration_since(since).as_secs();
-                let elapsed = format_elapsed(age);
-                let label = if self.status.run == RunState::Stopping {
-                    format!("Stopping… ({elapsed})")
-                } else {
-                    format!("Working… ({elapsed})")
-                };
-                self.ui.set_working(Some(Footer { label, stop: None }));
-                self.working_deadline = (!asking).then(|| since + Duration::from_secs(age + 1));
-            }
-            RunState::Idle | RunState::Broken => {
-                self.ui.set_working(None);
-                self.working_deadline = None;
-            }
+        let compacting = self.status.compaction.is_active();
+        if compacting || matches!(self.status.run, RunState::Running | RunState::Stopping) {
+            let since = *self.turn_started.get_or_insert(now);
+            let age = now.saturating_duration_since(since).as_secs();
+            let elapsed = format_elapsed(age);
+            let label = if self.status.run == RunState::Stopping {
+                format!("Stopping… ({elapsed})")
+            } else if compacting {
+                format!("Compacting… ({elapsed})")
+            } else {
+                format!("Working… ({elapsed})")
+            };
+            self.ui.set_working(Some(Footer { label, stop: None }));
+            self.working_deadline = (!asking).then(|| since + Duration::from_secs(age + 1));
+        } else {
+            self.ui.set_working(None);
+            self.working_deadline = None;
         }
     }
 
@@ -1079,6 +1126,35 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
+            ComposerAction::RunSlash { name, text, raw } => {
+                if self.status.session.is_none() && self.planned_session.is_none() {
+                    self.planned_session = Some(crate::opencode_chat::new_session_id());
+                }
+                if self.port.send(Command::Slash { name, text, raw }) {
+                    self.composer.clear_draft();
+                } else {
+                    self.composer.set_notice("Could not run that command right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Compact => {
+                if !self.port.send(Command::Compact) {
+                    self.composer.set_notice("Could not start compaction right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Undo => {
+                self.open_revert_for_latest();
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Redo => {
+                if self.status.revert.is_none() {
+                    self.composer.set_notice("Nothing to redo.");
+                } else if !self.port.send(Command::RevertClear) {
+                    self.composer.set_notice("Could not redo right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
             ComposerAction::Stop => {
                 if !self.port.send(Command::Stop) {
                     self.composer.set_notice("Could not send Stop right now — try again.");
@@ -1121,6 +1197,60 @@ impl OpenCodePane {
         }
     }
 
+    fn handle_revert_action(&mut self, action: RevertAction) -> Option<PaneEvent> {
+        match action {
+            RevertAction::Unused => None,
+            RevertAction::Redraw => Some(PaneEvent::Redraw),
+            RevertAction::Stage { message_id, files } => {
+                if !self.port.send(Command::RevertStage { message_id, files }) {
+                    self.composer.set_notice("Could not start undo right now — try again.");
+                }
+                Some(PaneEvent::Redraw)
+            }
+        }
+    }
+
+    fn open_revert_for_item(&mut self, id: claude_switch_core::transcript::ItemId) {
+        if !matches!(self.status.link, LinkState::Ready { .. }) {
+            self.composer.set_notice("Cannot undo while disconnected from OpenCode.");
+            return;
+        }
+        if self.status.revert_busy.is_some() {
+            self.composer.set_notice("Wait for the current undo/redo to finish.");
+            return;
+        }
+        let found =
+            self.model.items.get(&id).and_then(|item| match &item.kind {
+                claude_switch_core::transcript::ItemKind::Prompt {
+                    text, uuid: Some(msg_id), synthetic: false, ..
+                } if !msg_id.is_empty() => Some((msg_id.clone(), text.clone())),
+                _ => None,
+            });
+        let Some((msg_id, text)) = found else {
+            self.composer.set_notice("Only a sent user message can be undone to.");
+            return;
+        };
+        let running =
+            matches!(self.status.run, RunState::Running | RunState::Stopping) || self.status.compaction.is_active();
+        self.asks.clear_focus();
+        self.blur_find();
+        self.revert.open(msg_id, text, running);
+    }
+
+    fn open_revert_for_latest(&mut self) {
+        let latest = self.model.items.iter().rev().find_map(|(&id, item)| {
+            matches!(
+                &item.kind,
+                claude_switch_core::transcript::ItemKind::Prompt { uuid: Some(m), synthetic: false, .. } if !m.is_empty()
+            )
+            .then_some(id)
+        });
+        match latest {
+            Some(id) => self.open_revert_for_item(id),
+            None => self.composer.set_notice("Nothing to undo yet."),
+        }
+    }
+
     fn hit_outgoing(&self, x: f32, y: f32) -> Option<OutgoingHit> {
         self.outgoing_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
     }
@@ -1132,6 +1262,9 @@ impl OpenCodePane {
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
         if self.conv_menu.is_some() || self.find_input.menu_open() || self.asks.menu_open() {
             return Cursor::Default;
+        }
+        if let Some(c) = self.revert.cursor(x, y) {
+            return c;
         }
         if let Some(c) = self.asks.cursor_at(x, y) {
             return c;
@@ -1190,6 +1323,16 @@ impl OpenCodePane {
             redraw = true;
         }
 
+        if self.layout.revert.h > 0.0 {
+            let rev = self.revert.pointer_move(x, y);
+            if !matches!(rev, RevertAction::Unused) {
+                redraw = true;
+            }
+            if self.revert.contains(x, y) {
+                return redraw.then_some(PaneEvent::Redraw);
+            }
+        }
+
         if self.layout.asks.h > 0.0
             && let Some(ev) = self.asks.pointer_move(x, y, now)
         {
@@ -1241,10 +1384,16 @@ impl OpenCodePane {
         if let Some(mut menu) = self.conv_menu.take() {
             if button == Button::Left && menu.contains(x, y) {
                 menu.pointer(x, y);
-                if let Some(id) = menu.chosen()
-                    && let Some(text) = self.ui.menu_text(id)
-                {
-                    return Some(PaneEvent::Copy(text));
+                if let Some(id) = menu.chosen() {
+                    if id == MENU_UNDO {
+                        if let Some(item_id) = self.ui.menu_item() {
+                            self.open_revert_for_item(item_id);
+                        }
+                        return Some(PaneEvent::Redraw);
+                    }
+                    if let Some(text) = self.ui.menu_text(id) {
+                        return Some(PaneEvent::Copy(text));
+                    }
                 }
             }
             return Some(PaneEvent::Redraw);
@@ -1317,6 +1466,16 @@ impl OpenCodePane {
         // Press elsewhere blurs find bar (keeps it open, matching Claude's Chat).
         self.blur_find();
 
+        // 5b. Undo confirmation card.
+        if self.revert.is_open() {
+            if self.revert.contains(x, y) {
+                let act = self.revert.pointer_press(x, y, button);
+                return self.handle_revert_action(act).or(Some(PaneEvent::Redraw));
+            }
+            self.revert.close();
+            return Some(PaneEvent::Redraw);
+        }
+
         // 6. Ask cards.
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             self.conv_focused = false;
@@ -1349,7 +1508,21 @@ impl OpenCodePane {
         if self.layout.conv.contains(x, y) {
             self.conv_focused = true;
             if button == Button::Right {
-                if let Some(items) = self.ui.context_menu(x, y) {
+                if let Some(mut items) = self.ui.context_menu(x, y) {
+                    let is_user_prompt =
+                        self.ui.menu_item().and_then(|id| self.model.items.get(&id)).is_some_and(|item| {
+                            matches!(
+                                &item.kind,
+                                claude_switch_core::transcript::ItemKind::Prompt {
+                                    uuid: Some(m),
+                                    synthetic: false,
+                                    ..
+                                } if !m.is_empty()
+                            )
+                        });
+                    if is_user_prompt {
+                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
+                    }
                     let mut menu = Menu::new(items, x, y, false);
                     menu.set_high_contrast(self.high_contrast);
                     self.conv_menu = Some(menu);
@@ -1411,6 +1584,13 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
+        if self.revert.is_open() {
+            let act = self.revert.pointer_release(x, y, button);
+            if !matches!(act, RevertAction::Unused) {
+                return self.handle_revert_action(act);
+            }
+        }
+
         let outgoing_count = self.outgoing_count();
         let comp = self.composer.pointer_release(x, y, button, now, &self.status, outgoing_count);
         if comp.taken() {
@@ -1429,6 +1609,10 @@ impl OpenCodePane {
             return match rel {
                 ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
                 ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
+                ui::Release::Rewind(item_id) => {
+                    self.open_revert_for_item(item_id);
+                    Some(PaneEvent::Redraw)
+                }
                 ui::Release::Miss => None,
                 _ => Some(PaneEvent::Redraw),
             };
@@ -1448,7 +1632,7 @@ impl OpenCodePane {
             let ev = self.asks.wheel(x, y, dy);
             return self.handle_ask_event(ev);
         }
-        let comp = self.composer.wheel(x, y, dx, dy);
+        let comp = self.composer.wheel(x, y, dx, dy, &self.status);
         if comp.taken() {
             return self.handle_composer_action(comp);
         }
@@ -1500,10 +1684,16 @@ impl OpenCodePane {
                         return Some(PaneEvent::Redraw);
                     }
                     KeyName::Enter | KeyName::Space => {
-                        if let Some(id) = menu.chosen()
-                            && let Some(text) = self.ui.menu_text(id)
-                        {
-                            return Some(PaneEvent::Copy(text));
+                        if let Some(id) = menu.chosen() {
+                            if id == MENU_UNDO {
+                                if let Some(item_id) = self.ui.menu_item() {
+                                    self.open_revert_for_item(item_id);
+                                }
+                                return Some(PaneEvent::Redraw);
+                            }
+                            if let Some(text) = self.ui.menu_text(id) {
+                                return Some(PaneEvent::Copy(text));
+                            }
                         }
                         return Some(PaneEvent::Redraw);
                     }
@@ -1514,7 +1704,16 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
-        // 2. Composer popup (model/agent picker or editor context menu).
+        // 2. Undo confirmation card takes keyboard focus while open.
+        if self.revert.is_open() {
+            if let Some(name) = name {
+                let act = self.revert.key(name, mods);
+                return self.handle_revert_action(act);
+            }
+            return Some(PaneEvent::Redraw);
+        }
+
+        // 2b. Composer popup (model/agent picker, slash menu, or editor context menu).
         if self.composer.popup_open() {
             let outgoing_count = self.outgoing_count();
             let act = self.composer.key(name, mods, text, repeat, &self.status, outgoing_count);
@@ -1978,6 +2177,18 @@ impl OpenCodePane {
 
     pub fn start_server_rect(&self, p: &mut Painter) -> Option<Rect> {
         self.composer.notice_action_rect(p, composer::TEST_START_SERVER_ID)
+    }
+
+    pub fn redo_button_rect(&self, p: &mut Painter) -> Option<Rect> {
+        self.composer.notice_action_rect(p, composer::TEST_REDO_ID)
+    }
+
+    fn revert_confirm_open(&self) -> bool {
+        self.revert.is_open()
+    }
+
+    fn revert_confirm_hit_rect(&self, hit: revert::RevertHit) -> Option<Rect> {
+        self.revert.test_hit_rect(hit)
     }
 
     fn outgoing_hit_rect(&self, target: &OutgoingHit) -> Option<Rect> {

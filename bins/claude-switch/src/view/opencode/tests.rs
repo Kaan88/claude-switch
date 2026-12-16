@@ -102,6 +102,7 @@ fn ready_status() -> Status {
         has_earlier: false,
         loaded: true,
         notice: None,
+        ..Status::default()
     }
 }
 

@@ -1,0 +1,480 @@
+//! OpenCode `/` command menu and dispatch, reusing Claude Chat's slash query/fill helpers
+//! (`crate::view::chat::commands`) and popup look (`view/chat/composer.rs`).
+
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::host::Button;
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::theme::Palette;
+
+use crate::opencode_chat::types::{LinkState, Status};
+use crate::view::chat::commands;
+
+const PICKER_HEADER: f32 = 22.0;
+const PICKER_ROW: f32 = 25.0;
+const MAX_VISIBLE_ROWS: usize = 8;
+const POPUP_GAP: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClientAction {
+    Compact,
+    Undo,
+    Redo,
+    Model,
+    Agent,
+    Terminal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Client(ClientAction),
+    Server,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SlashEntry {
+    pub name: String,
+    pub description: String,
+    pub kind: EntryKind,
+}
+
+/// How a submitted composer draft should be dispatched as a slash command (if at all).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SlashDispatch {
+    Compact,
+    Undo,
+    Redo,
+    OpenModelPicker,
+    OpenAgentPicker,
+    OpenTerminal,
+    ServerCommand { name: String, text: String, raw: String },
+}
+
+/// What a slash-menu interaction asks the composer to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SlashOutcome {
+    Unused,
+    Taken,
+    Redraw,
+    Fill(String),
+    Dispatch(SlashDispatch),
+}
+
+const BUILTIN_CLIENT_COMMANDS: &[(&str, &str, ClientAction)] = &[
+    ("compact", "Compact conversation history", ClientAction::Compact),
+    ("undo", "Undo last message and restore files", ClientAction::Undo),
+    ("redo", "Redo last undone message", ClientAction::Redo),
+    ("model", "Choose model", ClientAction::Model),
+    ("agent", "Choose agent", ClientAction::Agent),
+    ("terminal", "Open session in terminal", ClientAction::Terminal),
+];
+
+/// Builds the merged OpenCode command catalog (built-in client actions + server commands from
+/// `GET /api/command`), matching how OpenCode TUI and Desktop merge client actions with server
+/// commands.
+pub(super) fn catalog(status: &Status) -> Vec<SlashEntry> {
+    let mut out = Vec::with_capacity(BUILTIN_CLIENT_COMMANDS.len() + status.commands.len());
+    for &(name, description, action) in BUILTIN_CLIENT_COMMANDS {
+        out.push(SlashEntry {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            kind: EntryKind::Client(action),
+        });
+    }
+    for cmd in &status.commands {
+        if BUILTIN_CLIENT_COMMANDS.iter().any(|(b, _, _)| b.eq_ignore_ascii_case(&cmd.name)) {
+            continue;
+        }
+        out.push(SlashEntry { name: cmd.name.clone(), description: cmd.description.clone(), kind: EntryKind::Server });
+    }
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    out
+}
+
+/// Filters `entries` against the `/` query in `draft`: prefix matches first, then substring matches.
+pub(super) fn matching_indices(entries: &[SlashEntry], draft: &str) -> Vec<usize> {
+    let q = commands::query(draft).to_ascii_lowercase();
+    if q.is_empty() {
+        return (0..entries.len()).collect();
+    }
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.starts_with(&q) {
+            prefix.push(i);
+        } else if lower.contains(&q) {
+            contains.push(i);
+        }
+    }
+    prefix.extend(contains);
+    prefix
+}
+
+/// Resolves a submitted draft into an OpenCode slash command dispatch, or `None` if it should be
+/// sent as a normal user prompt (matching OpenCode's own dispatch: only known built-in client
+/// commands or commands present in `GET /api/command` are dispatched as commands).
+pub(super) fn resolve_line(draft: &str, status: &Status) -> Option<SlashDispatch> {
+    let trimmed = draft.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let split = rest.find(char::is_whitespace);
+    let (raw_name, raw_args) = match split {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    if raw_name.is_empty() {
+        return None;
+    }
+    for &(name, _, action) in BUILTIN_CLIENT_COMMANDS {
+        if raw_name.eq_ignore_ascii_case(name) {
+            return Some(match action {
+                ClientAction::Compact => SlashDispatch::Compact,
+                ClientAction::Undo => SlashDispatch::Undo,
+                ClientAction::Redo => SlashDispatch::Redo,
+                ClientAction::Model => SlashDispatch::OpenModelPicker,
+                ClientAction::Agent => SlashDispatch::OpenAgentPicker,
+                ClientAction::Terminal => SlashDispatch::OpenTerminal,
+            });
+        }
+    }
+    if let Some(cmd) = status.commands.iter().find(|c| c.name.eq_ignore_ascii_case(raw_name)) {
+        return Some(SlashDispatch::ServerCommand {
+            name: cmd.name.clone(),
+            text: raw_args.to_owned(),
+            raw: trimmed.to_owned(),
+        });
+    }
+    None
+}
+
+#[derive(Default)]
+pub(super) struct SlashMenu {
+    pub open: bool,
+    selected: usize,
+    moved: bool,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    bounds: Rect,
+    row_hits: Vec<(Rect, usize)>,
+}
+
+impl SlashMenu {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.selected = 0;
+        self.moved = false;
+        self.hover = None;
+        self.pressed = None;
+        self.bounds = Rect::default();
+        self.row_hits.clear();
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        self.pressed.take().is_some()
+    }
+
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open = true;
+            self.selected = 0;
+            self.moved = false;
+        }
+    }
+
+    /// Opens or closes the slash menu automatically as the draft changes: open on single-line
+    /// `/<token>` before whitespace, closed once arguments start or `/` is removed.
+    pub fn sync_from_draft(&mut self, draft: &str) {
+        let should_open = draft.starts_with('/') && !draft.contains('\n') && !draft.contains(char::is_whitespace);
+        if should_open {
+            self.open = true;
+            self.selected = 0;
+            self.moved = false;
+        } else if self.open {
+            self.close();
+        }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.open && self.bounds.h > 0.0 && self.bounds.contains(x, y)
+    }
+
+    pub fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        if !self.contains(x, y) {
+            return None;
+        }
+        if self.hit_row(x, y).is_some() { Some(Cursor::Hand) } else { Some(Cursor::Default) }
+    }
+
+    fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
+        self.row_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
+    }
+
+    fn step(&mut self, len: usize, down: bool) {
+        if len == 0 {
+            return;
+        }
+        self.selected = if !self.moved && down {
+            0
+        } else if down {
+            (self.selected + 1) % len
+        } else {
+            (self.selected + len - 1) % len
+        };
+        self.moved = true;
+    }
+
+    pub fn draw(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        anchor_box: Rect,
+        window: Rect,
+        draft: &str,
+        status: &Status,
+    ) {
+        self.row_hits.clear();
+        self.bounds = Rect::default();
+        if !self.open || anchor_box.w < 80.0 {
+            return;
+        }
+        let entries = catalog(status);
+        let matches = matching_indices(&entries, draft);
+        let avail_h = (anchor_box.y - window.y - POPUP_GAP - 8.0).max(0.0);
+        let max_rows = ((avail_h - PICKER_HEADER - 4.0) / PICKER_ROW).floor().max(0.0) as usize;
+        if max_rows == 0 {
+            return;
+        }
+        let visible = matches.len().max(1).min(max_rows.min(MAX_VISIBLE_ROWS));
+        let selected = self.selected.min(matches.len().saturating_sub(1));
+        let first = selected.saturating_sub(visible - 1);
+        let h = PICKER_HEADER + PICKER_ROW * visible as f32 + 4.0;
+        let r = Rect::new(anchor_box.x, (anchor_box.y - POPUP_GAP - h).max(window.y + 4.0), anchor_box.w, h);
+        self.bounds = r;
+
+        p.rbox(r, 8.0, pal.popup_line);
+        p.rbox(r.inset(1.0), 7.0, pal.popup);
+        let clip = p.clip(r);
+        let heading = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
+            "Commands · loading from OpenCode…"
+        } else {
+            "Commands · ↑↓ choose · Tab fills · Enter runs"
+        };
+        p.text(Face::Ui, 11.0, r.x + 10.0, r.y + 11.0, heading, pal.muted, (r.w - 20.0).max(0.0));
+
+        if matches.is_empty() {
+            p.text(
+                Face::Ui,
+                12.0,
+                r.x + 10.0,
+                r.y + PICKER_HEADER + PICKER_ROW / 2.0,
+                "No matching commands. Enter sends as a message.",
+                pal.muted,
+                (r.w - 20.0).max(0.0),
+            );
+            p.restore(clip);
+            return;
+        }
+
+        for (n, &idx) in matches.iter().enumerate().skip(first).take(visible) {
+            let entry = &entries[idx];
+            let row = Rect::new(
+                r.x + 4.0,
+                r.y + PICKER_HEADER + (n - first) as f32 * PICKER_ROW,
+                r.w - 8.0,
+                PICKER_ROW - 1.0,
+            );
+            let is_sel = n == selected;
+            let is_hot = self.hover == Some(n);
+            if is_sel || is_hot {
+                p.rbox(row, 5.0, if is_sel { pal.on } else { pal.hover });
+            }
+
+            let tag = match entry.kind {
+                EntryKind::Server => Some("Server"),
+                EntryKind::Client(ClientAction::Redo) if status.revert.is_none() => Some("Nothing to redo"),
+                EntryKind::Client(_) => None,
+            };
+            let mut right = row.right() - 8.0;
+            if let Some(tag_label) = tag {
+                let tw = p.measure(Face::Ui, 10.5, tag_label);
+                if right - tw > row.x + 120.0 {
+                    right -= tw;
+                    p.text(Face::Ui, 10.5, right, row.cy(), tag_label, pal.faint, tw + 1.0);
+                    right -= 10.0;
+                }
+            }
+
+            let name = format!("/{}", entry.name);
+            let x = row.x + 8.0;
+            let name_w = p.measure(Face::Semibold, 12.0, &name).min(((right - x) * 0.55).max(0.0));
+            p.text(Face::Semibold, 12.0, x, row.cy(), &name, pal.text, name_w + 1.0);
+            let desc_x = x + name_w + 11.0;
+            if !entry.description.is_empty() && right > desc_x + 12.0 {
+                p.text(Face::Ui, 11.5, desc_x, row.cy(), &entry.description, pal.muted, (right - desc_x).max(0.0));
+            }
+            self.row_hits.push((row, n));
+        }
+        p.restore(clip);
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> SlashOutcome {
+        if !self.open {
+            return SlashOutcome::Unused;
+        }
+        let prev = self.hover;
+        self.hover = self.hit_row(x, y);
+        if self.hover != prev {
+            SlashOutcome::Redraw
+        } else if self.contains(x, y) {
+            SlashOutcome::Taken
+        } else {
+            SlashOutcome::Unused
+        }
+    }
+
+    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button) -> SlashOutcome {
+        if !self.open {
+            return SlashOutcome::Unused;
+        }
+        if !self.contains(x, y) {
+            self.close();
+            return SlashOutcome::Redraw;
+        }
+        if button == Button::Left {
+            self.pressed = self.hit_row(x, y);
+            if let Some(row) = self.pressed {
+                self.selected = row;
+                self.moved = true;
+            }
+            return SlashOutcome::Redraw;
+        }
+        SlashOutcome::Taken
+    }
+
+    pub fn pointer_release(&mut self, x: f32, y: f32, button: Button, draft: &str, status: &Status) -> SlashOutcome {
+        if !self.open {
+            return SlashOutcome::Unused;
+        }
+        let Some(pressed) = self.pressed.take() else {
+            return if self.contains(x, y) { SlashOutcome::Taken } else { SlashOutcome::Unused };
+        };
+        if button != Button::Left || self.hit_row(x, y) != Some(pressed) {
+            return SlashOutcome::Redraw;
+        }
+        let entries = catalog(status);
+        let matches = matching_indices(&entries, draft);
+        let Some(&idx) = matches.get(pressed) else {
+            return SlashOutcome::Redraw;
+        };
+        let entry = &entries[idx];
+        self.close();
+        match entry.kind {
+            EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action)),
+            EntryKind::Server => SlashOutcome::Fill(commands::fill(&entry.name, draft)),
+        }
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32, draft: &str, status: &Status) -> SlashOutcome {
+        if !self.contains(x, y) {
+            return SlashOutcome::Unused;
+        }
+        let entries = catalog(status);
+        let len = matching_indices(&entries, draft).len();
+        self.step(len, dy < 0.0);
+        SlashOutcome::Redraw
+    }
+
+    pub fn key(&mut self, name: &KeyName, mods: Mods, draft: &str, status: &Status) -> SlashOutcome {
+        if !self.open {
+            return SlashOutcome::Unused;
+        }
+        if mods.ctrl || mods.alt {
+            return SlashOutcome::Unused;
+        }
+        let entries = catalog(status);
+        let matches = matching_indices(&entries, draft);
+        match name {
+            KeyName::Escape => {
+                self.close();
+                SlashOutcome::Redraw
+            }
+            KeyName::Up if !mods.shift => {
+                self.step(matches.len(), false);
+                SlashOutcome::Redraw
+            }
+            KeyName::Down if !mods.shift => {
+                self.step(matches.len(), true);
+                SlashOutcome::Redraw
+            }
+            KeyName::Tab if !mods.shift => {
+                if let Some(&idx) = matches.get(self.selected.min(matches.len().saturating_sub(1))) {
+                    let filled = commands::fill(&entries[idx].name, draft);
+                    self.close();
+                    SlashOutcome::Fill(filled)
+                } else {
+                    self.close();
+                    SlashOutcome::Redraw
+                }
+            }
+            KeyName::Enter if !mods.shift => {
+                let q = commands::query(draft);
+                let exact = entries.iter().any(|e| e.name.eq_ignore_ascii_case(q));
+                let chosen = matches.get(self.selected.min(matches.len().saturating_sub(1))).map(|&i| &entries[i]);
+                let typed = draft.starts_with('/');
+                self.close();
+                if let Some(entry) = chosen
+                    && (self.moved || !typed || (!exact && !q.is_empty()))
+                {
+                    return match entry.kind {
+                        EntryKind::Client(action) => SlashOutcome::Dispatch(client_dispatch(action)),
+                        EntryKind::Server => SlashOutcome::Dispatch(SlashDispatch::ServerCommand {
+                            name: entry.name.clone(),
+                            text: String::new(),
+                            raw: format!("/{}", entry.name),
+                        }),
+                    };
+                }
+                if let Some(dispatch) = resolve_line(draft, status) {
+                    return SlashOutcome::Dispatch(dispatch);
+                }
+                // Unknown `/...` or empty: let Composer send as a normal prompt.
+                SlashOutcome::Unused
+            }
+            _ => SlashOutcome::Unused,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    #[cfg(test)]
+    pub fn test_row_rect(&self, index: usize) -> Option<Rect> {
+        self.row_hits.iter().find_map(|(r, i)| (*i == index).then_some(*r))
+    }
+}
+
+fn client_dispatch(action: ClientAction) -> SlashDispatch {
+    match action {
+        ClientAction::Compact => SlashDispatch::Compact,
+        ClientAction::Undo => SlashDispatch::Undo,
+        ClientAction::Redo => SlashDispatch::Redo,
+        ClientAction::Model => SlashDispatch::OpenModelPicker,
+        ClientAction::Agent => SlashDispatch::OpenAgentPicker,
+        ClientAction::Terminal => SlashDispatch::OpenTerminal,
+    }
+}

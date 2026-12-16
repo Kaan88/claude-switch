@@ -100,6 +100,8 @@ pub struct Ui {
     tool_expanded: BTreeSet<ItemId>,
     tool_jump: Option<(ItemId, bool)>,
     chat: bool,
+    /// Opt-in for in-memory chats (OpenCode native chat) to offer the Rewind/Undo action on prompts.
+    memory_rewind: bool,
     cache: Option<(u64, u64, f32, f32, Palette)>,
     generation: Option<u64>,
     offset: f32,
@@ -271,6 +273,14 @@ impl Ui {
             self.chat = chat;
             self.cache = None;
             self.scroll_drag = None;
+        }
+    }
+
+    /// Enables the under-prompt Rewind/Undo action on an in-memory conversation model.
+    pub(in crate::view) fn set_memory_rewind(&mut self, allow: bool) {
+        if self.memory_rewind != allow {
+            self.memory_rewind = allow;
+            self.cache = None;
         }
     }
 
@@ -749,6 +759,7 @@ impl Ui {
                 offer: self.offer.map(|(id, _)| id),
                 awaiting: self.awaiting,
                 actions: rows::MessageActions::of(m, self.chat)
+                    .with_memory_rewind(m, self.memory_rewind)
                     // A subagent's transcript holds another file's offsets.
                     .with_pastes(self.pastes.as_ref(), m.session_id().filter(|_| m.agent.is_none())),
                 cells,

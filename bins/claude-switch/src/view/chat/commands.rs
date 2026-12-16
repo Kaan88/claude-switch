@@ -383,11 +383,11 @@ impl Picker {
     }
 }
 
-pub(super) fn query(draft: &str) -> &str {
+pub(in crate::view) fn query(draft: &str) -> &str {
     draft.strip_prefix('/').map_or("", |s| s.split_ascii_whitespace().next().unwrap_or(""))
 }
 
-pub(super) fn fill(name: &str, draft: &str) -> String {
+pub(in crate::view) fn fill(name: &str, draft: &str) -> String {
     let suffix = draft.strip_prefix('/').and_then(|s| s.find(char::is_whitespace).map(|i| &s[i..])).unwrap_or(" ");
     format!("/{name}{suffix}")
 }

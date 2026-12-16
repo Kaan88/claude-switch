@@ -199,7 +199,7 @@ impl Ui {
     }
 
     /// The transcript item of the message the menu was opened over.
-    pub(super) fn menu_item(&self) -> Option<claude_switch_core::transcript::ItemId> {
+    pub(in crate::view) fn menu_item(&self) -> Option<claude_switch_core::transcript::ItemId> {
         match self.menu_row {
             Some(super::rows::Id::Message(id)) => Some(id),
             _ => None,
