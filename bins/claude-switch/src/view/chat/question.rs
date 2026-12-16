@@ -844,11 +844,7 @@ impl Card {
         if !well.contains(x, y) || self.well_over <= 0.5 {
             return false;
         }
-        let delta = if dy.abs() <= 2.0 {
-            if dy < 0.0 { cards::WHEEL_STEP } else { -cards::WHEEL_STEP }
-        } else {
-            -dy
-        };
+        let delta = if dy.abs() <= 2.0 { if dy < 0.0 { cards::WHEEL_STEP } else { -cards::WHEEL_STEP } } else { -dy };
         let next = (self.well_scroll + delta).clamp(0.0, self.well_over);
         if (next - self.well_scroll).abs() > 0.25 {
             self.well_scroll = next;
@@ -1989,8 +1985,7 @@ impl Chat {
         } else if self.question.blocked.is_some() {
             CardKey::Blocked
         } else if let Some(item) = self.question.item
-            && (self.question.shown.is_some()
-                || matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_))))
+            && (self.question.shown.is_some() || matches!(pending.as_ref().map(|p| p.kind), Some(Kind::Question(_))))
         {
             CardKey::Item {
                 item,
@@ -2153,10 +2148,7 @@ pub(super) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> bool {
     pane.chat.sync_question(&pane.model, &pane.cwd, &tab.term.screen);
     let chat = &mut pane.chat;
     if !matches!(hit, Hit::Open | Hit::Denials(_) | Hit::ToggleWell)
-        && chat
-            .question
-            .painted_revision
-            .is_some_and(|stamp| stamp != (chat.question.revision, 0))
+        && chat.question.painted_revision.is_some_and(|stamp| stamp != (chat.question.revision, 0))
     {
         if chat.question.blocked.is_some() {
             chat.question.error = Some(blocked::LIST_CHANGED);
@@ -2767,9 +2759,8 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
     let pane = tab.pane.as_mut().expect("Chat pane");
     let chat = &mut pane.chat;
     chat.question.expire_cooldown(now);
-    let card_active = chat.question.visible()
-        || chat.question.asks(&pane.model)
-        || rewind_shown(&chat.question, &pane.model);
+    let card_active =
+        chat.question.visible() || chat.question.asks(&pane.model) || rewind_shown(&chat.question, &pane.model);
     if !card_active {
         chat.question.focus = false;
         chat.question.form.active_field = None;
@@ -2794,10 +2785,8 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
         return true;
     }
     // Tab / Shift+Tab navigates across all controls on the card (and wraps).
-    if *name == KeyName::Tab && !mods.ctrl && !mods.alt {
-        if chat.question.step_focus(&pane.model, !mods.shift, true) {
-            return true;
-        }
+    if *name == KeyName::Tab && !mods.ctrl && !mods.alt && chat.question.step_focus(&pane.model, !mods.shift, true) {
+        return true;
     }
     // ↑ and ↓ navigate controls (and step previews when a preview question has no focus yet).
     if mods.none() && matches!(name, KeyName::Up | KeyName::Down) {
@@ -2819,10 +2808,12 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
         }
     }
     // ← and → step focus when not editing text.
-    if mods.none() && !chat.question.focus && matches!(name, KeyName::Left | KeyName::Right) {
-        if chat.question.step_focus(&pane.model, *name == KeyName::Right, false) {
-            return true;
-        }
+    if mods.none()
+        && !chat.question.focus
+        && matches!(name, KeyName::Left | KeyName::Right)
+        && chat.question.step_focus(&pane.model, *name == KeyName::Right, false)
+    {
+        return true;
     }
     // Ctrl+Enter submits an all-on-one-card form from anywhere inside it (never approves a permission).
     let is_form_card = matches!(
@@ -2834,11 +2825,13 @@ pub(super) fn key(tab: &mut Tab, now: Instant, name: &KeyName, mods: Mods, text:
         return true;
     }
     // Space activates a keyboard-focused non-field control.
-    if mods.none() && *name == KeyName::Space && !chat.question.focus {
-        if let Some(hit) = chat.question.focus_target {
-            press(tab, now, hit);
-            return true;
-        }
+    if mods.none()
+        && *name == KeyName::Space
+        && !chat.question.focus
+        && let Some(hit) = chat.question.focus_target
+    {
+        press(tab, now, hit);
+        return true;
     }
     // Focused text field editing (Enter, Escape, and text keys).
     if chat.question.focus {

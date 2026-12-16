@@ -220,8 +220,7 @@ pub(super) fn split_subagent_title(row: &str) -> (&str, Option<&str>) {
         .strip_prefix("the ")
         .and_then(|s| s.strip_suffix(" agent"))
         .or_else(|| {
-            rest.strip_suffix(" agent")
-                .filter(|s| !s.eq_ignore_ascii_case("an") && !s.eq_ignore_ascii_case("a"))
+            rest.strip_suffix(" agent").filter(|s| !s.eq_ignore_ascii_case("an") && !s.eq_ignore_ascii_case("a"))
         })
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -638,10 +637,7 @@ fn chat_about(label: &str) -> bool {
 }
 
 fn status(chat: &Chat) -> Option<Part> {
-    let quiet = chat
-        .question_notice()
-        .or_else(|| chat.question.guard_notice())
-        .or_else(|| chat.question.typed_hint());
+    let quiet = chat.question_notice().or_else(|| chat.question.guard_notice()).or_else(|| chat.question.typed_hint());
     match (chat.question.error, quiet) {
         (Some(text), _) => Some(Part::Status { text, warn: true }),
         (None, Some(text)) => Some(Part::Status { text, warn: false }),
@@ -989,9 +985,15 @@ fn menu(chat: &Chat, menu: &MenuShown, width: f32, scale: f32) -> Vec<Part> {
             }
         })
         .collect();
-    let has_boxes = menu.choices.iter().any(|c| screens::checkbox(c).is_some())
-        || menu.other.is_some_and(|(_, boxed)| boxed);
-    let choice_kind = if has_boxes { ChoiceKind::Check } else if menu.question { ChoiceKind::Radio } else { ChoiceKind::Plain };
+    let has_boxes =
+        menu.choices.iter().any(|c| screens::checkbox(c).is_some()) || menu.other.is_some_and(|(_, boxed)| boxed);
+    let choice_kind = if has_boxes {
+        ChoiceKind::Check
+    } else if menu.question {
+        ChoiceKind::Radio
+    } else {
+        ChoiceKind::Plain
+    };
     parts.push(Part::Choices { rows, enabled: true, side: None, kind: choice_kind, missing: false });
     if let Some((_, boxed)) = menu.other {
         // A multi-select question adds the text to its answers; any other answers with it.
@@ -1401,8 +1403,13 @@ impl Draw<'_> {
             x += w + 2.0;
         }
         if !text.is_empty() {
-            let x = x + 8.0;
-            p.text(Face::Ui, 12.0, x, cy, text, pal.muted, (end - x - 8.0).max(0.0));
+            let tx = x + 8.0;
+            let room = (end - tx - 8.0).max(0.0);
+            if room >= p.measure(Face::Ui, 12.0, text) {
+                p.text(Face::Ui, 12.0, tx, cy, text, pal.muted, room);
+            } else if text == SCROLL_HINT && room >= p.measure(Face::Ui, 12.0, "Scroll ▾") {
+                p.text(Face::Ui, 12.0, tx, cy, "Scroll ▾", pal.muted, room);
+            }
         }
     }
 
@@ -1483,12 +1490,8 @@ impl Draw<'_> {
 
         p.frame(r, 8.0, ground, edge);
         let ink = colours.on(ground);
-        let text_view = Rect::new(
-            r.x + 1.0,
-            r.y + WELL_PAD_Y,
-            (r.w - 2.0).max(0.0),
-            (viewport_h - 2.0 * WELL_PAD_Y).max(0.0),
-        );
+        let text_view =
+            Rect::new(r.x + 1.0, r.y + WELL_PAD_Y, (r.w - 2.0).max(0.0), (viewport_h - 2.0 * WELL_PAD_Y).max(0.0));
         let clip = p.clip(text_view);
         let text_x = r.x + WELL_PAD_X;
         let text_w = (r.w - 2.0 * WELL_PAD_X - if well_over > 0.5 { 8.0 } else { 0.0 }).max(24.0);
@@ -1810,7 +1813,17 @@ impl Draw<'_> {
                 }
             }
             Part::Well { lines, content_h, viewport_h, overflow } => {
-                self.well(p, chat, hits, Rect::new(x, y, w, h - WELL_GAP), lines, *content_h, *viewport_h, *overflow, colours);
+                self.well(
+                    p,
+                    chat,
+                    hits,
+                    Rect::new(x, y, w, h - WELL_GAP),
+                    lines,
+                    *content_h,
+                    *viewport_h,
+                    *overflow,
+                    colours,
+                );
             }
             Part::Panel { rows, more } => {
                 for (i, row) in rows.iter().enumerate() {
@@ -2324,10 +2337,10 @@ mod tests {
     fn a_long_command_uses_its_own_bounded_scrolling_well_with_show_all() {
         // 12 lines (> 8-line collapsed well, within terminal BODY_ROWS=16) so the transcript-paired
         // permission card renders the command in its own bounded scrolling well.
-        let long_cmd = (1..=12).map(|n| format!("echo step_{n} --file src/module_{n}.rs")).collect::<Vec<_>>().join("\n");
-        let screen = shots::PERMISSION
-            .replace("● Bash(cargo bench -p tiles --bench eviction)", "● Bash(echo step_1…)")
-            .replace(
+        let long_cmd =
+            (1..=12).map(|n| format!("echo step_{n} --file src/module_{n}.rs")).collect::<Vec<_>>().join("\n");
+        let screen =
+            shots::PERMISSION.replace("● Bash(cargo bench -p tiles --bench eviction)", "● Bash(echo step_1…)").replace(
                 " cargo bench -p tiles --bench eviction\n",
                 &long_cmd.lines().map(|l| format!(" {l}\n")).collect::<String>(),
             );
@@ -2359,7 +2372,8 @@ mod tests {
         assert!(chat(&mut st, id).question.well_over > 0.5);
 
         // Long unbroken file paths or 30-line lists wrap cleanly without truncating any character.
-        let files: Vec<String> = (1..=30).map(|n| format!("crates/core/src/very/long/subpath/file_{n:02}.rs")).collect();
+        let files: Vec<String> =
+            (1..=30).map(|n| format!("crates/core/src/very/long/subpath/file_{n:02}.rs")).collect();
         let Part::Well { lines, content_h, viewport_h, overflow } = build_well(&files, 320.0, 7.5, false) else {
             panic!("well");
         };

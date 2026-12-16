@@ -102,7 +102,13 @@ fn prompt_of(ask: &Ask, model: &Model) -> Prompt {
         let what = if ask.tool == QUESTION_TOOL { "Claude asks a question." } else { "Claude asks to approve a plan." };
         rows.push(what.to_owned());
         rows.push(FORM_WAITS.to_owned());
-        return Prompt { rows, question: "Decline it?".to_owned(), choices: vec!["No".to_owned()], whole: true, subagent };
+        return Prompt {
+            rows,
+            question: "Decline it?".to_owned(),
+            choices: vec!["No".to_owned()],
+            whole: true,
+            subagent,
+        };
     }
     rows.push(ask.title.clone().or_else(|| ask.display.clone()).unwrap_or_else(|| ask.tool.clone()));
     rows.extend(ask.description.clone().filter(|d| !d.is_empty()));

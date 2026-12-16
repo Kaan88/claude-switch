@@ -229,9 +229,7 @@ impl AppState {
                 Some(f(field, hit))
             }
             (FieldId::Question, None) => self.question_field_parts().map(|(field, hit)| f(field, hit)),
-            (FieldId::QuestionForm(qi), None) => {
-                self.question_form_field_parts(qi).map(|(field, hit)| f(field, hit))
-            }
+            (FieldId::QuestionForm(qi), None) => self.question_form_field_parts(qi).map(|(field, hit)| f(field, hit)),
             _ => None,
         }
     }

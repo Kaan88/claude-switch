@@ -356,7 +356,13 @@ mod tests {
         let options = [option("Boxed", "+-----+\n| Map |\n+-----+"), option("Tree", "cache/\n  12/")];
         let mut card = Card::default();
         let mut parts = vec![
-            Part::Choices { rows: Vec::new(), enabled: true, side: None, kind: cards::ChoiceKind::Radio, missing: false },
+            Part::Choices {
+                rows: Vec::new(),
+                enabled: true,
+                side: None,
+                kind: cards::ChoiceKind::Radio,
+                missing: false,
+            },
             Part::Preview(Size { w: 400.0, rows: 0, cell: 0.0 }),
         ];
         lay(&mut card, &mut parts, 400.0, 1.0, &options);

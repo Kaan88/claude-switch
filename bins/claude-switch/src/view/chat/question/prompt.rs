@@ -587,8 +587,19 @@ impl Draw<'_> {
         // Nothing is pre-selected: the terminal's highlight is not shown as a choice.
         let focus_target = chat.question.focus_target;
         let density = if view.tight { cards::Density::Tight } else { cards::Density::Plain };
-        y += self.choices(p, hits, x, y, w, &view.choices, can_answer, density, cards::ChoiceKind::Plain, false, focus_target)
-            + 10.0;
+        y += self.choices(
+            p,
+            hits,
+            x,
+            y,
+            w,
+            &view.choices,
+            can_answer,
+            density,
+            cards::ChoiceKind::Plain,
+            false,
+            focus_target,
+        ) + 10.0;
         if let Some(status) = status {
             let ink = if chat.question.error.is_some() { pal.warn } else { pal.muted };
             p.text(Face::Ui, 12.0, x, y + STATUS / 2.0 - 2.0, status, ink, w);
