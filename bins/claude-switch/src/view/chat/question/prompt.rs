@@ -51,6 +51,8 @@ pub(super) struct Prompt {
     pub choices: Vec<String>,
     /// The prompt's own top rule is on the screen: `rows` is all of it.
     pub whole: bool,
+    /// The asking subagent's name when known (from Claude Code's prompt header or stream `agent_id`).
+    pub subagent: Option<String>,
 }
 
 pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
@@ -58,7 +60,9 @@ pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
     let rows = screens::permission_rows(screen, &prompt);
     let whole = rows.is_some();
     let choices = prompt.menu.texts();
-    Some(Prompt { rows: rows.unwrap_or(prompt.body), question: prompt.question, choices, whole })
+    let rows = rows.unwrap_or(prompt.body);
+    let subagent = rows.first().and_then(|r| cards::split_subagent_title(r).1).map(str::to_owned);
+    Some(Prompt { rows, question: prompt.question, choices, whole, subagent })
 }
 
 /// The screen shows a permission prompt whose own top rule is above it.
@@ -239,6 +243,7 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, us
             question: permission.question,
             choices,
             whole: true,
+            subagent: None,
         },
         once,
     ))
@@ -252,6 +257,19 @@ enum Line {
     /// Claude Code's warning about where a file tool really writes (`screens::warning`).
     Warn(String),
     Rule,
+}
+
+/// Layout cache key for [`View::flow`]: keyed by wrapped width, scale, revision, request id and
+/// full prompt content so wrapped lines and choice labels always match the request being answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlowKey {
+    per: usize,
+    text_w: u32,
+    list_w: u32,
+    scale: u32,
+    revision: u64,
+    request: Option<String>,
+    prompt: Prompt,
 }
 
 /// How the card shows the prompt: its rows wrapped at the card's width, how far it is scrolled
@@ -274,28 +292,45 @@ pub(super) struct View {
     tight: bool,
     /// Even one row and the controls do not fit together: scroll the whole card.
     whole_card: bool,
-    flow_key: Option<(usize, u32, u32)>,
+    flow_key: Option<FlowKey>,
+    /// Subject identity (`request_id` and full `Prompt`) used to reset scroll/revealed/painted
+    /// whenever a different request or prompt replaces the previous one.
+    subject_key: Option<(Option<String>, Prompt)>,
     choices: Vec<cards::Choice>,
 }
 
 impl View {
-    /// Wraps the prompt's rows for a card `width` wide.
-    fn flow(&mut self, prompt: &Prompt, width: f32, scale: f32) {
-        let per = ((width / if self.mono > 0.0 { self.mono } else { MONO_W }).floor() as usize).max(MIN_CHARS);
-        let key = (per, width.to_bits(), scale.to_bits());
-        if self.flow_key == Some(key) {
-            return;
+    /// Wraps the prompt's rows for a card with inner text width `text_w` and choice-list width `list_w`.
+    /// Returns true when the cached layout changed.
+    fn flow(
+        &mut self,
+        prompt: &Prompt,
+        text_w: f32,
+        list_w: f32,
+        scale: f32,
+        revision: u64,
+        request: Option<&str>,
+    ) -> bool {
+        let char_w = if self.mono > 0.0 { self.mono } else { MONO_W };
+        let per = (((text_w - 2.0).max(1.0) / char_w).floor() as usize).max(MIN_CHARS);
+        let key = FlowKey {
+            per,
+            text_w: text_w.to_bits(),
+            list_w: list_w.to_bits(),
+            scale: scale.to_bits(),
+            revision,
+            request: request.map(str::to_owned),
+            prompt: prompt.clone(),
+        };
+        if self.flow_key.as_ref() == Some(&key) {
+            return false;
         }
+        let geom_changed =
+            self.flow_key.as_ref().is_none_or(|k| (k.per, k.text_w, k.scale) != (key.per, key.text_w, key.scale));
+        let same_subject = self.subject_key.as_ref().is_some_and(|(r, p)| r.as_deref() == request && p == prompt);
         self.flow_key = Some(key);
-        self.choices = prompt
-            .choices
-            .iter()
-            .enumerate()
-            .map(|(i, c)| cards::Choice::permission(i, c, width + 2.0 * WELL.0, scale))
-            .collect();
-        self.scroll = 0;
-        self.clipped = false;
-        self.revealed = 0;
+        self.choices =
+            prompt.choices.iter().enumerate().map(|(i, c)| cards::Choice::permission(i, c, list_w, scale)).collect();
         let mut lines = Vec::new();
         let warning = screens::warning(&prompt.rows).unwrap_or_default();
         for (i, row) in prompt.rows.iter().enumerate() {
@@ -313,11 +348,22 @@ impl View {
                 });
             }
         }
-        if self.lines != lines {
+        if !same_subject {
+            self.subject_key = Some((request.map(str::to_owned), prompt.clone()));
             self.lines = lines;
             self.scroll = 0;
+            self.clipped = false;
             self.revealed = 0;
+            self.painted = None;
+        } else if self.lines != lines {
+            self.lines = lines;
+            self.scroll = 0;
+            self.clipped = false;
+            self.revealed = 0;
+        } else if geom_changed {
+            self.clipped = false;
         }
+        true
     }
 
     fn last_scroll(&self) -> usize {
@@ -332,6 +378,23 @@ impl View {
     /// The card has shown every line.
     fn read_all(&self) -> bool {
         !self.lines.is_empty() && self.revealed >= self.lines.len()
+    }
+
+    /// True when the prompt has already been painted on screen and cannot be answered yet
+    /// (still clipped or not yet scrolled through to the end).
+    pub(super) fn painted_unready(&self) -> bool {
+        self.painted.is_some() && (self.clipped || !self.read_all())
+    }
+
+    /// Why a click on a prompt choice is currently blocked (during cooldown or before reading all).
+    pub(super) fn block_reason(&self) -> &'static str {
+        if self.clipped {
+            TOO_WIDE
+        } else if !self.read_all() {
+            READ_ALL
+        } else {
+            NOT_SEEN
+        }
     }
 
     /// The card paints its lines from `scroll` now.
@@ -355,6 +418,16 @@ impl Card {
         self.prompt.as_ref().is_some_and(|prompt| !prompt.whole)
     }
 
+    /// Advances a scrolling prompt card by one page (`Hit::More`).
+    pub(super) fn prompt_more(&mut self) -> bool {
+        if self.prompt.is_none() {
+            return false;
+        }
+        let room = self.prompt_view.room.max(1);
+        self.prompt_view.scroll_by(true, room);
+        true
+    }
+
     /// The wheel over the card scrolls a prompt longer than the card.
     pub(in crate::view::chat) fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
         if self.prompt.is_none() || self.prompt_view.whole_card || !self.rect.contains(x, y) {
@@ -375,52 +448,74 @@ impl Chat {
 
     /// The wheel over the card: true when the card took it.
     pub(in crate::view::chat) fn question_wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        self.question.previews.wheel(x, y, dy) || self.question.wheel(x, y, dy) || self.question.wheel_card(x, y, dy)
+        self.question.previews.wheel(x, y, dy)
+            || self.question.wheel_well(x, y, dy)
+            || self.question.wheel(x, y, dy)
+            || self.question.wheel_card(x, y, dy)
     }
 }
 
 /// The padding of the well that holds the prompt's rows.
 const WELL: (f32, f32) = (12.0, 8.0);
+/// Gutter reserved along the well's right edge for the scrollbar thumb so layout and paint
+/// always agree on the text wrapping width.
+const SCROLL_GUTTER: f32 = 8.0;
 
-/// The width the prompt's rows are wrapped at in a card `card_w` wide.
+/// The width the prompt's rows are wrapped at in a card `card_w` wide (with the scrollbar
+/// gutter already subtracted so wrapped lines fit even when the well scrolls).
 pub(super) fn text_width(card_w: f32) -> f32 {
-    (card_w - 2.0 * cards::INSET - 2.0 * WELL.0).max(1.0)
+    (card_w - 2.0 * cards::INSET - 2.0 * WELL.0 - SCROLL_GUTTER).max(1.0)
 }
 
-/// The card's height around the prompt's own rows: its head, the well's padding, the question,
-/// the choices, a row for a notice and the foot.
-fn chrome(view: &View, tight: bool) -> f32 {
+/// The choice list's width inside a card `card_w` wide.
+pub(super) fn list_width(card_w: f32) -> f32 {
+    (card_w - 2.0 * cards::INSET).max(1.0)
+}
+
+/// The card's height around the prompt's own rows: its head, optional subagent badge, the well's
+/// padding, the question, the choices, a row for a notice and the foot.
+fn chrome(view: &View, tight: bool, has_subagent: bool) -> f32 {
     let head = cards::INSET + cards::HEAD + 10.0;
+    let subagent = if has_subagent { cards::SUBAGENT_H + cards::SUBAGENT_GAP } else { 0.0 };
     let well = 2.0 * WELL.1 + 12.0;
     let question = LINE + 10.0;
     let density = if tight { cards::Density::Tight } else { cards::Density::Plain };
     let choices = view.choices.iter().map(|c| cards::choice_height(c, density)).sum::<f32>() + 10.0;
-    head + well + question + choices + STATUS + cards::FOOT + cards::INSET - 6.0
+    head + subagent + well + question + choices + STATUS + cards::FOOT + cards::INSET - 6.0
 }
 
-/// The card's whole height for the prompt wrapped at `width`.
-pub(super) fn height(card: &mut Card, width: f32) -> f32 {
-    let Some(prompt) = &card.prompt else { return 0.0 };
-    card.prompt_view.flow(prompt, width, card.scale());
-    chrome(&card.prompt_view, false) + card.prompt_view.lines.len() as f32 * LINE
+/// The card's whole height for the prompt in a card `card_w` wide.
+pub(super) fn height(card: &mut Card, card_w: f32) -> f32 {
+    let Some(prompt) = card.prompt.clone() else { return 0.0 };
+    let has_subagent = prompt.subagent.as_deref().is_some_and(|s| !s.is_empty());
+    card.prompt_view.flow(
+        &prompt,
+        text_width(card_w),
+        list_width(card_w),
+        card.scale(),
+        card.revision,
+        card.stream_request.as_deref(),
+    );
+    chrome(&card.prompt_view, false, has_subagent) + card.prompt_view.lines.len() as f32 * LINE
 }
 
 /// The card got its rectangle: how many lines fit. A short card draws its choices low first, so
 /// that every choice and the foot keep their place in it while the rows scroll.
 pub(super) fn fit(card: &mut Card) {
-    if card.prompt.is_none() {
+    let Some(prompt) = &card.prompt else {
         return;
-    }
+    };
+    let has_subagent = prompt.subagent.as_deref().is_some_and(|s| !s.is_empty());
     let h = card.rect.h - card.denied_row;
-    let tight = h < chrome(&card.prompt_view, false) + 3.0 * LINE;
-    let chrome = chrome(&card.prompt_view, tight);
-    let room = (h - chrome) / LINE;
+    let tight = h < chrome(&card.prompt_view, false, has_subagent) + 3.0 * LINE;
+    let c = chrome(&card.prompt_view, tight, has_subagent);
+    let room = (h - c) / LINE;
     card.prompt_view.tight = tight;
     card.prompt_view.whole_card = room < 1.0;
     if room < 1.0 {
         card.prompt_view.room = card.prompt_view.lines.len();
         card.prompt_view.scroll = 0;
-        card.natural = chrome + card.denied_row + card.prompt_view.room as f32 * LINE;
+        card.natural = c + card.denied_row + card.prompt_view.room as f32 * LINE;
     } else {
         card.prompt_view.room = room.floor() as usize;
     }
@@ -484,28 +579,63 @@ impl Draw<'_> {
     /// the choices.
     pub(super) fn prompt(&self, p: &mut Painter, chat: &mut Chat, card: Rect, hits: &mut Vec<(Rect, Target)>) {
         let pal = self.pal;
-        let notice = chat.question.error.or_else(|| chat.question_notice()).or_else(|| chat.question.typed_hint());
+        let notice = chat
+            .question
+            .error
+            .or_else(|| chat.question_notice())
+            .or_else(|| chat.question.guard_notice())
+            .or_else(|| chat.question.typed_hint());
         // Esc declines without reading on: the prompt's footer always offers it.
         let close = chat.question.prompt_answers() && chat.question.step.is_none();
         let (x, w) = (card.x + cards::INSET, (card.w - 2.0 * cards::INSET).max(1.0));
+        let Some(prompt) = chat.question.prompt.clone() else { return };
+        let measured_mono = p.measure(Face::Mono, MONO, "MMMMMMMMMM") / 10.0;
+        let mono_changed = (measured_mono - chat.question.prompt_view.mono).abs() > 0.05;
+        if mono_changed {
+            chat.question.prompt_view.mono = measured_mono;
+            chat.question.relayout = true;
+        }
+        // Always ensure wrapped lines and choice labels match the current prompt, request id and
+        // measured monospace width before painting.
+        let reflowed = chat.question.prompt_view.flow(
+            &prompt,
+            text_width(card.w),
+            list_width(card.w),
+            p.scale,
+            chat.question.revision,
+            chat.question.stream_request.as_deref(),
+        );
+        if mono_changed || reflowed {
+            fit(&mut chat.question);
+        }
         let lift = if chat.question.prompt_view.whole_card {
             chat.question.scroll_parts(chat.question.natural - chat.question.rect.h)
         } else {
             0.0
         };
         let mut y = card.y + cards::INSET - lift;
-        let Some(prompt) = &chat.question.prompt else { return };
         let title = ("Claude Code asks for permission", crate::view::look::TERMINAL);
         self.head(p, hits, Rect::new(x, y, w, cards::HEAD), "", title, "", close);
         y += cards::HEAD + 10.0;
+        if let Some(sub) = prompt.subagent.as_deref().filter(|s| !s.is_empty()) {
+            cards::draw_subagent_badge(p, pal, Rect::new(x, y, w, cards::SUBAGENT_H), sub);
+            y += cards::SUBAGENT_H + cards::SUBAGENT_GAP;
+        }
         let making_room = chat.making_room(self.now);
         let view = &mut chat.question.prompt_view;
-        view.mono = p.measure(Face::Mono, MONO, "MMMMMMMMMM") / 10.0;
         view.show(self.now);
         let shown = view.lines.len().saturating_sub(view.scroll).min(view.room);
-        let well = Rect::new(x, y, w, shown as f32 * LINE + 2.0 * WELL.1);
-        p.frame(well, 8.0, if pal.dark { pal.field } else { pal.bar }, crate::view::look::edge(pal));
-        let inner = Rect::new(well.x + WELL.0, well.y + WELL.1, (well.w - 2.0 * WELL.0).max(1.0), well.h);
+        let viewport_h = shown as f32 * LINE + 2.0 * WELL.1;
+        let well = Rect::new(x, y, w, viewport_h);
+        let edge = crate::view::look::edge(pal);
+        p.frame(well, 8.0, if pal.dark { pal.field } else { pal.bar }, edge);
+        let has_scroll = !view.whole_card && view.lines.len() > view.room;
+        let inner = Rect::new(
+            well.x + WELL.0,
+            well.y + WELL.1,
+            (well.w - 2.0 * WELL.0 - if has_scroll { SCROLL_GUTTER } else { 0.0 }).max(1.0),
+            viewport_h,
+        );
         let mut clipped = false;
         let mut ly = inner.y;
         for (index, line) in view.lines.iter().enumerate().skip(view.scroll).take(view.room) {
@@ -536,6 +666,14 @@ impl Draw<'_> {
             p.text(face, size, inner.x, cy, text, ink, inner.w);
         }
         view.clipped |= clipped;
+        if has_scroll {
+            let track = Rect::new(well.right() - 6.0, well.y + 6.0, 3.0, (viewport_h - 12.0).max(0.0));
+            let over = (view.lines.len() - view.room) as f32 * LINE;
+            let scroll_px = view.scroll as f32 * LINE;
+            if let Some(thumb) = cards::thumb_rect(track, viewport_h, over, scroll_px) {
+                p.rbox(thumb, 1.5, pal.thumb);
+            }
+        }
         let more = view.lines.len().saturating_sub(view.scroll + view.room);
         let can_answer = prompt.whole && view.read_all() && !view.clipped;
         let status = notice.or(match () {
@@ -549,8 +687,21 @@ impl Draw<'_> {
         p.text(Face::Semibold, 14.0, x, y + LINE / 2.0, &prompt.question, pal.text, w);
         y += LINE + 10.0;
         // Nothing is pre-selected: the terminal's highlight is not shown as a choice.
+        let focus_target = chat.question.focus_target;
         let density = if view.tight { cards::Density::Tight } else { cards::Density::Plain };
-        y += self.choices(p, hits, x, y, w, &view.choices, can_answer, density) + 10.0;
+        y += self.choices(
+            p,
+            hits,
+            x,
+            y,
+            w,
+            &view.choices,
+            can_answer,
+            density,
+            cards::ChoiceKind::Plain,
+            false,
+            focus_target,
+        ) + 10.0;
         if let Some(status) = status {
             let ink = if chat.question.error.is_some() { pal.warn } else { pal.muted };
             p.text(Face::Ui, 12.0, x, y + STATUS / 2.0 - 2.0, status, ink, w);
@@ -558,6 +709,9 @@ impl Draw<'_> {
         y += STATUS;
         // Always: a decline with text is given in the terminal.
         let more_label = format!("{more} more ▾");
+        if more == 0 && chat.question.focus_target == Some(Hit::More) {
+            chat.question.focus_target = None;
+        }
         let mut right = Vec::new();
         if more > 0 {
             right.push((more_label.as_str(), Hit::More));
@@ -568,7 +722,15 @@ impl Draw<'_> {
         if close {
             right.push(("Esc to cancel", Hit::Escape));
         }
-        self.foot(p, hits, Rect::new(x, y, w, cards::FOOT), &[], "", &right);
+        self.foot_focused(p, hits, Rect::new(x, y, w, cards::FOOT), &[], "", &right, focus_target);
+        if can_answer {
+            for i in 0..prompt.choices.len() {
+                chat.question.push_focus_stop(Hit::Option(i), None);
+            }
+        }
+        for (_, hit) in &right {
+            chat.question.push_focus_stop(*hit, None);
+        }
         if chat.question.prompt_view.whole_card {
             let over = (chat.question.natural - chat.question.rect.h).max(0.0);
             let track = Rect::new(card.right() - 7.0, card.y + 8.0, 3.0, (card.h - 16.0).max(0.0));
@@ -585,12 +747,34 @@ impl Draw<'_> {
 impl Card {
     /// For tests: the card painted its prompt at `at`, with room for every line.
     pub(super) fn prompt_painted(&mut self, at: Instant) {
-        let width = text_width(752.0);
-        if let Some(prompt) = &self.prompt {
-            self.prompt_view.flow(prompt, width, self.scale());
+        if let Some(prompt) = self.prompt.clone() {
+            self.prompt_view.flow(
+                &prompt,
+                text_width(752.0),
+                list_width(752.0),
+                self.scale(),
+                self.revision,
+                self.stream_request.as_deref(),
+            );
         }
         self.prompt_view.room = self.prompt_view.lines.len();
         self.prompt_view.show(at);
+    }
+
+    pub(super) fn prompt_view_choice_labels(&self) -> Vec<String> {
+        self.prompt_view.choices.iter().map(|c| c.label.clone()).collect()
+    }
+
+    pub(super) fn prompt_view_text(&self) -> String {
+        self.prompt_view
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Head(t) | Line::Text(t) | Line::Warn(t) => Some(t.as_str()),
+                Line::Rule => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 

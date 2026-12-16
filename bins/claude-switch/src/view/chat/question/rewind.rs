@@ -509,6 +509,7 @@ impl Draw<'_> {
         let prompt = collapse(&rewind.prompt);
         p.text(Face::Semibold, 13.5, inner.x, y + LINE / 2.0, &prompt, pal.text, inner.w);
         y += LINE + 8.0;
+        let focus_target = chat.question.focus_target;
         if let Some(actions) = rewind.actions.as_ref().filter(|_| rewind.choosing()) {
             for row in actions.body.iter().take(BODY_LINES + 2) {
                 copied_row(p, Face::Ui, 12.0, inner.x, y + LINE / 2.0, row, pal.muted, inner.w);
@@ -519,7 +520,6 @@ impl Draw<'_> {
                 .iter()
                 .enumerate()
                 .map(|(i, choice)| cards::Choice {
-                    number: Some(i + 1),
                     label: choice.clone(),
                     wrapped: None,
                     note_h: None,
@@ -532,7 +532,22 @@ impl Draw<'_> {
                 if !actions.body.is_empty() {
                     y += CHOICES_GAP;
                 }
-                y += self.choices(p, hits, inner.x, y, inner.w, &rows, true, cards::Density::Plain) + 10.0;
+                y += self.choices(
+                    p,
+                    hits,
+                    inner.x,
+                    y,
+                    inner.w,
+                    &rows,
+                    true,
+                    cards::Density::Plain,
+                    cards::ChoiceKind::Plain,
+                    false,
+                    focus_target,
+                ) + 10.0;
+                for i in 0..rows.len() {
+                    chat.question.push_focus_stop(Hit::Option(i), None);
+                }
             }
         }
         if let Some(note) = rewind.note {
@@ -556,7 +571,10 @@ impl Draw<'_> {
         if rewind.choosing() {
             right.push(("Cancel (Esc)", Hit::Escape));
         }
-        self.foot(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &[], status, &right);
+        self.foot_focused(p, hits, Rect::new(inner.x, y, inner.w, cards::FOOT), &[], status, &right, focus_target);
+        for (_, hit) in &right {
+            chat.question.push_focus_stop(*hit, None);
+        }
     }
 
     /// The hint a card shows once a key went nowhere while it stands in the composer's place.

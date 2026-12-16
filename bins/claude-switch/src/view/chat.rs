@@ -1119,7 +1119,7 @@ impl Chat {
             || self.shell_keys_held.is_some()
             || !self.editor.text.trim().is_empty()
             || !self.chips.is_empty()
-            || !self.question.field.text().is_empty()
+            || self.question.has_text()
             || self.selection
     }
 

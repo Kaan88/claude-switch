@@ -13,7 +13,8 @@
 
 use super::prompt::Prompt;
 use super::{
-    Card, Hit, Kind, Shown, answer_line, form, form_answers, is_plan, pending, press_form, running_call, tool_title,
+    Card, Hit, Kind, Shown, answer_line, form, form_answers, is_plan, mark_form_missing, pending, press_form,
+    running_call, tool_title,
 };
 use crate::tabs::Tab;
 use crate::view::chat::Chat;
@@ -30,8 +31,6 @@ const FORM_TOOLS: [&str; 2] = [QUESTION_TOOL, "ExitPlanMode"];
 const FORM_WAITS: &str = "Chat could not read what it asks, so only No is offered (it declines).";
 pub(crate) const OPEN_TERMINAL: &str = "There is no terminal behind a JSON tab: answer here, or Stop.";
 const UNREADABLE: &str = "Claude Code asked something Chat could not read";
-/// The longest an input summary on a request's card gets.
-const SUMMARY: usize = 600;
 
 /// The request the card answers: the oldest one of the main conversation that could be read.
 fn main_ask(session: &Session) -> Option<&Ask> {
@@ -44,9 +43,8 @@ fn other_ask(session: &Session) -> Option<&Ask> {
     session.asks().find(|a| a.agent_id.is_some() || a.unreadable.is_some())
 }
 
-/// What a request's input is about, in one line: the command, the file, the address, else the
-/// input itself, cut.
-fn summary(ask: &Ask) -> Option<String> {
+/// What a request's input is about: the command lines, file path, address, or raw JSON.
+fn summary_lines(ask: &Ask) -> Vec<String> {
     let input = ask.input_value();
     let field = ["command", "file_path", "notebook_path", "path", "url", "pattern", "query"]
         .iter()
@@ -54,14 +52,14 @@ fn summary(ask: &Ask) -> Option<String> {
     let text = match field {
         Some(("command", c)) => format!("$ {c}"),
         Some((_, v)) => v,
-        None if input.as_object().is_some_and(|o| o.is_empty()) || input.is_null() => return None,
+        None if input.as_object().is_some_and(|o| o.is_empty()) || input.is_null() => return Vec::new(),
         None => input.to_string(),
     };
-    let mut text: String = text.chars().take(SUMMARY).collect();
-    if text.chars().count() == SUMMARY {
-        text.push('…');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.len() > super::MAX_WELL_LINES {
+        lines.truncate(super::MAX_WELL_LINES);
     }
-    Some(text)
+    lines
 }
 
 /// A question or a plan: answered only on its own card.
@@ -69,30 +67,52 @@ fn form_tool(ask: &Ask) -> bool {
     FORM_TOOLS.contains(&ask.tool.as_str())
 }
 
+/// Resolves a stream `agent_id` to the subagent's human-readable name from the transcript's
+/// sidecar (`agent_type`, else `description`, else the raw id).
+fn subagent_label(agent_id: &str, model: &Model) -> String {
+    model
+        .agents
+        .iter()
+        .find(|a| a.id == agent_id)
+        .and_then(|a| {
+            a.agent_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| a.description.as_deref().filter(|s| !s.trim().is_empty()))
+        })
+        .unwrap_or(agent_id)
+        .to_owned()
+}
+
 /// The card for [`other_ask`], drawn as the prompt card: who asks, for what, and the same choices
 /// as a permission card. An unreadable request, a question and a plan offer only No.
-fn prompt_of(ask: &Ask) -> Prompt {
+fn prompt_of(ask: &Ask, model: &Model) -> Prompt {
     if let Some(why) = ask.unreadable {
         return Prompt {
             rows: vec![format!("{UNREADABLE} ({why})."), "It is never allowed from here; No declines it.".to_owned()],
             question: "Decline this request?".to_owned(),
             choices: vec!["No".to_owned()],
             whole: true,
+            subagent: None,
         };
     }
+    let subagent = ask.agent_id.as_deref().map(|id| subagent_label(id, model));
     let mut rows = Vec::new();
-    if let Some(agent) = &ask.agent_id {
-        rows.push(format!("A subagent asks ({agent}):"));
-    }
     if form_tool(ask) {
         let what = if ask.tool == QUESTION_TOOL { "Claude asks a question." } else { "Claude asks to approve a plan." };
         rows.push(what.to_owned());
         rows.push(FORM_WAITS.to_owned());
-        return Prompt { rows, question: "Decline it?".to_owned(), choices: vec!["No".to_owned()], whole: true };
+        return Prompt {
+            rows,
+            question: "Decline it?".to_owned(),
+            choices: vec!["No".to_owned()],
+            whole: true,
+            subagent,
+        };
     }
     rows.push(ask.title.clone().or_else(|| ask.display.clone()).unwrap_or_else(|| ask.tool.clone()));
     rows.extend(ask.description.clone().filter(|d| !d.is_empty()));
-    rows.extend(summary(ask));
+    rows.extend(summary_lines(ask));
     rows.extend(ask.blocked_path.as_ref().map(|p| format!("Outside the allowed folders: {p}")));
     rows.extend(ask.reason.clone().filter(|r| !r.is_empty()));
     Prompt {
@@ -100,6 +120,7 @@ fn prompt_of(ask: &Ask) -> Prompt {
         question: "Do you want to proceed?".to_owned(),
         choices: picks(ask).into_iter().map(|(words, _)| words).collect(),
         whole: true,
+        subagent,
     }
 }
 
@@ -233,7 +254,7 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
     // the conversation's own request whose call the transcript does not show (yet), else a
     // subagent's or an unreadable one.
     let other = if answerable.is_none() { main.or_else(|| other_ask(session)) } else { None };
-    let prompt = other.map(prompt_of);
+    let prompt = other.map(|ask| prompt_of(ask, model));
     // The request a click on the card answers: a card that looks the same for another request
     // is another card (its revision changes, so a click painted for the first sends nothing).
     let request = match (answerable, other) {
@@ -252,13 +273,28 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
     {
         return background_changed;
     }
-    card.stream_request = request;
+    let same_request = request.is_some() && card.stream_request == request;
+    let prompt_changed = card.prompt != prompt || !same_request;
+    card.stream_request = request.clone();
     card.stream_call = call;
     card.answerable = answerable;
     card.approval = approval;
-    card.shown = shown;
-    card.prompt = prompt;
-    changed(card);
+    card.shown = shown.clone();
+    card.prompt = prompt.clone();
+    if prompt_changed {
+        card.prompt_view = Default::default();
+    }
+    card.sync_card_key(match request {
+        Some(request) => super::CardKey::Stream { request, prompt, shown },
+        None => super::CardKey::None,
+    });
+    changed(card, !same_request);
+    if let Some(Kind::Question(Some(questions))) = super::card_call(card, model).map(|p| p.kind)
+        && form(questions)
+    {
+        let questions = questions.to_vec();
+        card.fit_form(&questions);
+    }
     true
 }
 
@@ -388,11 +424,18 @@ const NOT_STOPPED: &str = "Claude Code did not stop the task.";
 /// How long "Run in background" stays on its way without the call moving.
 const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn changed(card: &mut Card) {
+fn changed(card: &mut Card, reset_form: bool) {
     card.revision += 1;
     card.laid = None;
     card.relayout = true;
     card.error = None;
+    if reset_form {
+        card.well_scroll = 0.0;
+        card.well_expanded = false;
+        card.well_rect = None;
+        card.well_over = 0.0;
+        card.form = Default::default();
+    }
 }
 
 /// The input a question's answer sends: the request's own input plus `answers`, keyed by the
@@ -416,17 +459,46 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
     let Tab { stream, pane, .. } = tab;
     let (Some(st), Some(pane)) = (stream.as_mut(), pane.as_mut()) else { return false };
     let card = &mut pane.chat.question;
+    card.expire_cooldown(now);
+    if card.press_blocked_by_cooldown(hit, now) {
+        card.cooling_notice = true;
+        return true;
+    }
+    card.focus_notice = false;
     match hit {
         Hit::Field => {
             card.focus = true;
+            card.form.active_field = None;
+            card.focus_target = Some(Hit::Field);
+            return true;
+        }
+        Hit::FormField(qi) => {
+            if let Some(Kind::Question(Some(questions))) = super::card_call(card, &pane.model).map(|p| p.kind)
+                && form(questions)
+            {
+                let questions = questions.to_vec();
+                card.fit_form(&questions);
+            }
+            card.focus = true;
+            card.form.active_field = Some(qi);
+            card.focus_target = Some(Hit::FormField(qi));
             return true;
         }
         Hit::Open => {
             card.error = Some(OPEN_TERMINAL);
             return true;
         }
-        Hit::Preview | Hit::CopyPreview => return false,
+        Hit::ToggleWell => {
+            card.toggle_well();
+            return true;
+        }
+        Hit::More => return card.prompt_more(),
+        Hit::Preview(_) | Hit::CopyPreview(_) => return false,
         _ => {}
+    }
+    if card.prompt.is_some() && matches!(hit, Hit::Option(_)) && card.prompt_view.painted_unready() {
+        card.error = Some(card.prompt_view.block_reason());
+        return true;
     }
     // A click (or Esc, or Close) on what was painted before the card changed (another request,
     // task or call took its place) answers nothing.
@@ -454,8 +526,9 @@ pub(in crate::view::chat) fn press(tab: &mut Tab, now: Instant, hit: Hit) -> boo
         st.flush();
         card.field = Default::default();
         card.focus = false;
+        card.focus_target = None;
         let _ = now;
-        changed(card);
+        changed(card, true);
     }
     true
 }
@@ -490,7 +563,12 @@ fn press_main(
 ) -> Option<bool> {
     let id = ask.request_id.clone();
     let typed = card.field.text().trim().to_owned();
-    if stale && matches!(hit, Hit::Option(_) | Hit::Deny | Hit::Answer | Hit::Submit | Hit::Escape | Hit::Close) {
+    if stale
+        && matches!(
+            hit,
+            Hit::Option(_) | Hit::FormOption(_, _) | Hit::Deny | Hit::Answer | Hit::Submit | Hit::Escape | Hit::Close
+        )
+    {
         return None;
     }
     let sent = if ask.tool == QUESTION_TOOL {
@@ -500,27 +578,25 @@ fn press_main(
         let questions = questions.to_vec();
         let first = questions.first()?.clone();
         if form(&questions) {
-            // Several questions, or several choices: the picks stay in the card until Submit,
-            // then go as one answer per question.
+            // Several questions, or several choices: all questions are shown on one card and
+            // picks stay in the card until Submit, then go as one answer per question.
             return match hit {
-                Hit::Option(_) | Hit::Back | Hit::Next | Hit::Answer | Hit::Submit | Hit::Page(_) => {
-                    card.form.fit(&questions, &card.field);
-                    let review = card.form.page >= questions.len();
-                    if hit != Hit::Submit && !(hit == Hit::Answer && review) {
+                Hit::FormOption(_, _) | Hit::Option(_) | Hit::Answer | Hit::Submit => {
+                    card.fit_form(&questions);
+                    if hit != Hit::Submit && hit != Hit::Answer {
                         press_form(card, hit, &questions);
                         return None;
                     }
-                    match form_answers(&questions, &card.form, &card.field) {
+                    match form_answers(&questions, &card.form) {
                         Ok(answers) => {
                             let lines =
                                 questions.iter().zip(&answers).map(|(q, a)| (q.question.clone(), answer_line(q, a)));
                             Some(answered_all(ask, lines).is_some_and(|input| st.session.allow_with(&id, input)))
                         }
-                        Err((page, error)) => {
-                            if page != card.form.page {
-                                card.turn(page);
-                            }
+                        Err((bad_qi, error)) => {
+                            mark_form_missing(&questions, &mut card.form, bad_qi);
                             card.error = Some(error);
+                            card.scroll_question_into_view(bad_qi);
                             None
                         }
                     }
@@ -609,12 +685,27 @@ mod tests {
         let a = ask(
             r#"{"type":"control_request","request_id":"s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"agent_id":"a1b2","description":"List files"}}"#,
         );
-        let p = prompt_of(&a);
-        assert_eq!(p.rows, ["A subagent asks (a1b2):", "Bash", "List files", "$ ls"]);
+        let (mut app, tab, _) = app(vec![]);
+        let model = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model;
+        let p = prompt_of(&a, model);
+        assert_eq!(p.subagent.as_deref(), Some("a1b2"));
+        assert_eq!(p.rows, ["Bash", "List files", "$ ls"]);
         assert_eq!(p.choices, ["Yes", "No"]);
         assert!(p.whole);
-        let unreadable = prompt_of(&Ask::unreadable("u".into(), "no tool name"));
+
+        // When the transcript sidecar knows the subagent's type, the badge shows its name.
+        model.agents.push(claude_switch_core::transcript::Subagent {
+            id: "a1b2".into(),
+            agent_type: Some("Explore".into()),
+            description: Some("Check files".into()),
+            ..Default::default()
+        });
+        let p_named = prompt_of(&a, model);
+        assert_eq!(p_named.subagent.as_deref(), Some("Explore"));
+
+        let unreadable = prompt_of(&Ask::unreadable("u".into(), "no tool name"), model);
         assert_eq!(unreadable.choices, ["No"], "never allowed");
+        assert_eq!(unreadable.subagent, None);
     }
 
     use crate::state::AppState;
@@ -705,7 +796,7 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","multiSelect":true},{"question":"One more?"}]}}}"#;
         feed(&mut app, tab, &fake, ask);
         assert!(app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question.answerable.is_some());
-        for hit in [Hit::Option(0), Hit::Option(1), Hit::Next, Hit::Option(2), Hit::Next] {
+        for hit in [Hit::FormOption(0, 0), Hit::FormOption(0, 1), Hit::FormOption(1, 2)] {
             assert!(press_on(&mut app, tab, hit));
             assert!(allowed(&fake).is_none(), "nothing is sent before Submit");
         }
@@ -717,16 +808,16 @@ mod tests {
     }
 
     #[test]
-    fn a_form_submitted_with_a_question_unanswered_sends_nothing_and_turns_to_it() {
+    fn a_form_submitted_with_a_question_unanswered_sends_nothing_and_marks_it_missing() {
         let (mut app, tab, fake) = app(vec![q("Fruits?", true), q("One more?", false)]);
         feed(&mut app, tab, &fake, READY);
         let ask = r#"{"type":"control_request","request_id":"f1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}"#;
         feed(&mut app, tab, &fake, ask);
-        press_on(&mut app, tab, Hit::Option(0));
+        press_on(&mut app, tab, Hit::FormOption(0, 0));
         press_on(&mut app, tab, Hit::Submit);
         assert!(allowed(&fake).is_none());
         let card = &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat.question;
-        assert_eq!(card.form.page, 1, "the unanswered question is shown");
+        assert_eq!(card.form.missing, [false, true], "the unanswered question is marked missing");
         assert!(card.error.is_some());
     }
 
@@ -738,7 +829,7 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"agent_id":"t1"}}"#;
         feed(&mut app, tab, &fake, ask);
         let chat = &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat;
-        assert!(chat.question.prompt.as_ref().is_some_and(|p| p.rows[0].contains("subagent")));
+        assert_eq!(chat.question.prompt.as_ref().and_then(|p| p.subagent.as_deref()), Some("t1"));
         assert_eq!(chat.stream_gate.map(|g| g.0), Some(crate::view::chat::Gate::Ready), "the composer is free");
         assert!(press_on(&mut app, tab, Hit::Option(0)));
         assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("a1"));
@@ -796,8 +887,11 @@ mod tests {
         let card = card(app, tab);
         let mut hits: Vec<Hit> = Vec::new();
         for part in card.laid.iter().flatten() {
-            if let super::super::cards::Part::Foot { right, .. } = part {
-                hits.extend(right.iter().map(|(_, h)| *h));
+            match part {
+                super::super::cards::Part::Foot { right, .. } | super::super::cards::Part::FormFoot { right, .. } => {
+                    hits.extend(right.iter().map(|(_, h)| *h));
+                }
+                _ => {}
             }
         }
         hits
@@ -830,14 +924,16 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"f2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","header":"Fruit","options":[{"label":"Apple","description":""},{"label":"Plum","description":""}],"multiSelect":true},{"question":"Why?","header":"Why","options":[{"label":"Taste","description":""},{"label":"Price","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_f"}}"#;
         feed(&mut app, tab, &fake, ask);
         assert!(card(&app, tab).prompt.is_none() && card(&app, tab).answerable.is_some());
-        for hit in [Hit::Option(0), Hit::Option(1), Hit::Next, Hit::Option(1), Hit::Next] {
+        for hit in [Hit::FormOption(0, 0), Hit::FormOption(0, 1)] {
             assert!(press_on(&mut app, tab, hit));
             assert!(allowed(&fake).is_none(), "nothing is sent before Submit");
         }
+        // Per-question "Other" text on question 1 (single-choice) works alongside checkboxes on question 0.
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.form.fields[1].set_text("Freshness");
         assert!(press_on(&mut app, tab, Hit::Submit));
         let (id, input) = allowed(&fake).expect("the answers");
         assert_eq!(id, "f2");
-        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Apple, Plum", "Why?": "Price"}));
+        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Apple, Plum", "Why?": "Freshness"}));
     }
 
     #[test]
@@ -898,7 +994,7 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"sa1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"},"agent_id":"agent7","tool_use_id":"toolu_sub"}}"#;
         feed(&mut app, tab, &fake, ask);
         let prompt = card(&app, tab).prompt.clone().expect("the subagent's card");
-        assert_eq!(prompt.rows[0], "A subagent asks (agent7):");
+        assert_eq!(prompt.subagent.as_deref(), Some("agent7"));
         assert!(prompt.rows.iter().any(|r| r == "$ cargo test"), "{:?}", prompt.rows);
         assert_eq!(prompt.choices.first().map(String::as_str), Some("Yes"));
         assert_eq!(prompt.choices.last().map(String::as_str), Some("No"));
@@ -1099,7 +1195,7 @@ mod tests {
     /// What the painter notes of the card as it draws it.
     fn paint(app: &mut AppState, tab: u64) {
         let card = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
-        card.painted_revision = Some((card.revision, card.form.page));
+        card.painted_revision = Some((card.revision, 0));
         card.painted_tasks = card.agents.iter().map(|a| a.task.clone()).collect();
     }
 
@@ -1186,5 +1282,504 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"x"}}}"#;
         feed(&mut app, tab, &fake, ask);
         assert!(card(&app, tab).background.is_none(), "the call waits for the answer, it does not run");
+    }
+
+    #[test]
+    fn a_stream_permission_card_cools_down_and_requires_focus_before_enter() {
+        use mdshared_ui::keys::{KeyName, Mods};
+        let (mut app, tab, fake) = app(vec![]);
+        bash_call(&mut app, tab, "toolu_a");
+        feed(&mut app, tab, &fake, READY);
+        feed(&mut app, tab, &fake, &bash_ask("r_cool", "toolu_a"));
+        let now = Instant::now();
+        {
+            let c = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question;
+            c.painted_gen = Some(c.card_gen);
+            c.armed_at = Some(now + super::super::ARM_DELAY);
+        }
+        // Click and Enter during the 500 ms cooldown are ignored.
+        let soon = now + std::time::Duration::from_millis(200);
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), soon, Hit::Option(0)));
+        assert!(allowed(&fake).is_none());
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), soon, &KeyName::Enter, Mods::default(), None));
+        assert!(allowed(&fake).is_none());
+        // Once armed, Enter still does not approve until Tab or arrows focus a choice.
+        let armed = now + super::super::ARM_DELAY;
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Enter, Mods::default(), None));
+        assert!(allowed(&fake).is_none());
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(card(&app, tab).focus_target, Some(Hit::Option(0)));
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed, &KeyName::Enter, Mods::default(), None));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("r_cool"));
+    }
+
+    /// Finding #1: replacing subagent A (Yes / No) with subagent B (Yes / Always allow / No) at
+    /// the exact same window width and scale rebuilds the prompt layout cache so lines, badge and
+    /// choice labels always match B and clicking No never grants B's Always allow suggestion.
+    #[test]
+    fn a_second_subagent_request_at_the_same_width_never_reuses_the_previous_requests_command_or_button_labels() {
+        let (mut app, tab, fake) = app(vec![]);
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.model.chat.pending = None;
+            pane.model.agents.push(claude_switch_core::transcript::Subagent {
+                id: "ag_a".into(),
+                agent_type: Some("Explore".into()),
+                ..Default::default()
+            });
+            pane.model.agents.push(claude_switch_core::transcript::Subagent {
+                id: "ag_b".into(),
+                agent_type: Some("Worker".into()),
+                ..Default::default()
+            });
+        }
+        feed(&mut app, tab, &fake, READY);
+        let ask_a = r#"{"type":"control_request","request_id":"req_a","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo alpha"},"agent_id":"ag_a"}}"#;
+        feed(&mut app, tab, &fake, ask_a);
+        let t0 = Instant::now();
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.chat.layout.box_frame = mdshared_ui::gfx::Rect::new(0.0, 400.0, 752.0, 80.0);
+            super::super::place(&mut pane.chat, &pane.model);
+            pane.chat.question.prompt_painted(t0);
+        }
+        let choices_a: Vec<String> = card(&app, tab).prompt.as_ref().unwrap().choices.clone();
+        assert_eq!(choices_a, ["Yes", "No"]);
+
+        // Subagent B replaces A at the exact same width (752.0) and scale (1.0), with 3 choices.
+        feed(&mut app, tab, &fake, r#"{"type":"control_cancel_request","request_id":"req_a"}"#);
+        let ask_b = r#"{"type":"control_request","request_id":"req_b","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo beta"},"agent_id":"ag_b","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}"#;
+        feed(&mut app, tab, &fake, ask_b);
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            pane.chat.layout.box_frame = mdshared_ui::gfx::Rect::new(0.0, 400.0, 752.0, 80.0);
+            super::super::place(&mut pane.chat, &pane.model);
+        }
+        let c = card(&app, tab);
+        let p = c.prompt.as_ref().unwrap();
+        assert_eq!(p.subagent.as_deref(), Some("Worker"));
+        assert_eq!(p.choices, ["Yes", "Yes, and allow edits for this session", "No"]);
+        let view_labels: Vec<String> = c.prompt_view_choice_labels();
+        assert_eq!(view_labels, ["Yes", "Yes, and allow edits for this session", "No"], "choice labels match B");
+        let view_text = c.prompt_view_text();
+        assert!(
+            view_text.contains("echo beta") && !view_text.contains("echo alpha"),
+            "prompt text matches B: {view_text}"
+        );
+        paint(&mut app, tab);
+        // Clicking the 3rd button (index 2, "No") denies B rather than granting.
+        assert!(press_on(&mut app, tab, Hit::Option(2)));
+        assert!(denied(&fake, "req_b"));
+        assert!(allowed(&fake).is_none());
+
+        // Even if `prompt_view` is reused directly without being reset, changing `prompt` or
+        // `stream_request` at identical `(width, scale, revision)` invalidates the layout cache.
+        let mut reuse = Card::default();
+        let p_a = super::super::prompt::Prompt {
+            rows: vec!["Bash".into(), "$ echo one".into()],
+            question: "Do you want to proceed?".into(),
+            choices: vec!["Yes".into(), "No".into()],
+            whole: true,
+            subagent: Some("Explore".into()),
+        };
+        let p_b = super::super::prompt::Prompt {
+            rows: vec!["Bash".into(), "$ echo two".into()],
+            question: "Do you want to proceed?".into(),
+            choices: vec!["Yes".into(), "Yes, always".into(), "No".into()],
+            whole: true,
+            subagent: Some("Worker".into()),
+        };
+        reuse.prompt = Some(p_a);
+        reuse.stream_request = Some("r1".into());
+        let _ = super::super::prompt::height(&mut reuse, 752.0);
+        assert_eq!(reuse.prompt_view_choice_labels(), ["Yes", "No"]);
+        reuse.prompt = Some(p_b);
+        reuse.stream_request = Some("r2".into());
+        let _ = super::super::prompt::height(&mut reuse, 752.0);
+        assert_eq!(reuse.prompt_view_choice_labels(), ["Yes", "Yes, always", "No"]);
+        assert!(reuse.prompt_view_text().contains("echo two") && !reuse.prompt_view_text().contains("echo one"));
+    }
+
+    /// Finding #6: when the transcript catches up and replaces the request-built fallback call for
+    /// the same stream `AskUserQuestion`, picked options (matched by label) and Other text survive.
+    #[test]
+    fn stream_form_answers_survive_when_the_transcript_call_replaces_the_request_fallback() {
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f_swap","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Fruits?","header":"Fruit","options":[{"label":"Apple","description":""},{"label":"Plum","description":""}],"multiSelect":true},{"question":"Why?","header":"Why","options":[{"label":"Taste","description":""},{"label":"Price","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_swap"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        assert_eq!(card(&app, tab).answerable, Some(super::super::REQUEST_ITEM.offset));
+
+        // User picks "Plum" on Q0 and types "Freshness" in Q1's Other field before transcript arrives.
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 1)));
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.form.fields[1].set_text("Freshness");
+
+        // Now the transcript arrives with the matching tool_use_id (even with Q0 options reordered).
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        let transcript_qs = vec![
+            Question {
+                header: "Fruit".into(),
+                question: "Fruits?".into(),
+                options: vec![option("Plum"), option("Apple")],
+                multi_select: true,
+            },
+            Question {
+                header: "Why".into(),
+                question: "Why?".into(),
+                options: vec![option("Taste"), option("Price")],
+                multi_select: false,
+            },
+        ];
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let kind = ItemKind::Tool {
+                id: "toolu_swap".into(),
+                name: QUESTION_TOOL.into(),
+                summary: QUESTION_TOOL.into(),
+                file_path: None,
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: Some(ToolCard::Questions(transcript_qs)),
+            };
+            pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+            pane.model.chat.pending = Some(AT);
+        }
+        let _ = crate::view::chat::stream::drain(
+            app.tabs.get_mut(tab).unwrap(),
+            Instant::now(),
+            true,
+            true,
+            &app.cc_update,
+            false,
+        );
+        assert_eq!(card(&app, tab).answerable, Some(AT), "swapped to transcript call");
+        assert_eq!(card(&app, tab).form.chosen[0], [true, false], "Plum matched by label at its new index");
+        assert_eq!(card(&app, tab).form.fields[1].text(), "Freshness", "Other text kept across source swap");
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("submitted preserved answers");
+        assert_eq!(id, "f_swap");
+        assert_eq!(input["answers"], serde_json::json!({"Fruits?": "Plum", "Why?": "Freshness"}));
+    }
+
+    /// Follow-up #1 (P1): remapping across a source swap requires exact, unique question text and
+    /// option labels (no space-squashing); missing exact matches or ambiguous duplicates clear
+    /// that answer instead of substituting another option.
+    #[test]
+    fn stream_form_remapping_requires_exact_unique_labels_and_clears_ambiguous_or_space_only_matches() {
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f_exact","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Pick?","header":"Pick","options":[{"label":"A B","description":""},{"label":"AB","description":""},{"label":"C","description":""}],"multiSelect":false},{"question":"Why?","header":"Why","options":[{"label":"Fast","description":""},{"label":"Safe","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_exact"}}"#;
+        feed(&mut app, tab, &fake, ask);
+        // Select "AB" (index 1) on Q0 and "Fast" (index 0) on Q1.
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 1)));
+        assert!(press_on(&mut app, tab, Hit::FormOption(1, 0)));
+
+        // Transcript arrives with Q0 reordered to ["A B", "C", "AB"]: must match exact "AB" at 2,
+        // never "A B" at 0.
+        let reordered = vec![
+            Question {
+                header: "Pick".into(),
+                question: "Pick?".into(),
+                options: vec![option("A B"), option("C"), option("AB")],
+                multi_select: false,
+            },
+            Question {
+                header: "Why".into(),
+                question: "Why?".into(),
+                options: vec![option("Fast"), option("Safe")],
+                multi_select: false,
+            },
+        ];
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let kind = ItemKind::Tool {
+                id: "toolu_exact".into(),
+                name: QUESTION_TOOL.into(),
+                summary: QUESTION_TOOL.into(),
+                file_path: None,
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: Some(ToolCard::Questions(reordered)),
+            };
+            pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+            pane.model.chat.pending = Some(AT);
+        }
+        let _ = crate::view::chat::stream::drain(
+            app.tabs.get_mut(tab).unwrap(),
+            Instant::now(),
+            true,
+            true,
+            &app.cc_update,
+            false,
+        );
+        assert_eq!(card(&app, tab).form.chosen[0], [false, false, true], "exact match keeps AB, never A B");
+        paint(&mut app, tab);
+        assert!(press_on(&mut app, tab, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("exact answer sent");
+        assert_eq!(id, "f_exact");
+        assert_eq!(input["answers"], serde_json::json!({"Pick?": "AB", "Why?": "Fast"}));
+
+        // Direct Picks::fit edge cases: space-only mismatch, duplicate option labels, and duplicate
+        // question texts must clear the answer rather than guess.
+        let mut picks = super::super::Picks::default();
+        let initial = vec![Question {
+            header: "Pick".into(),
+            question: "Pick?".into(),
+            options: vec![option("A B"), option("AB"), option("C")],
+            multi_select: false,
+        }];
+        picks.fit(&initial);
+        picks.chosen[0][1] = true; // "AB"
+        // Space-only match ("A B" only, no exact "AB"): cleared.
+        let space_only = vec![Question {
+            header: "Pick".into(),
+            question: "Pick?".into(),
+            options: vec![option("A B"), option("C")],
+            multi_select: false,
+        }];
+        assert_eq!(picks.fit(&space_only), Some(0));
+        assert_eq!(picks.chosen[0], [false, false], "must not squash spaces to match A B");
+        assert!(picks.missing[0] && picks.needs_review[0], "single-select drop marks question for review");
+
+        // Ambiguous duplicate option label in new options: cleared and marked for review.
+        picks.fit(&initial);
+        picks.chosen[0][1] = true;
+        let dup_opts = vec![Question {
+            header: "Pick".into(),
+            question: "Pick?".into(),
+            options: vec![option("A B"), option("AB"), option("AB")],
+            multi_select: false,
+        }];
+        assert_eq!(picks.fit(&dup_opts), Some(0));
+        assert_eq!(picks.chosen[0], [false, false, false], "ambiguous duplicate option clears selection");
+        assert!(picks.missing[0] && picks.needs_review[0]);
+
+        // Ambiguous duplicate question text: cleared and marked for review.
+        picks.fit(&initial);
+        picks.chosen[0][1] = true;
+        picks.fields[0].set_text("note");
+        let dup_qs = vec![initial[0].clone(), initial[0].clone()];
+        assert_eq!(picks.fit(&dup_qs), Some(0));
+        assert_eq!(picks.chosen[0], [false, false, false]);
+        assert_eq!(picks.chosen[1], [false, false, false]);
+        assert_eq!(picks.fields[0].text(), "");
+        assert_eq!(picks.missing, [true, true]);
+        assert_eq!(picks.needs_review, [true, true]);
+    }
+
+    /// Paints the stream tab's card in a `w x h` window at `now` and returns its painted `Hit`s.
+    fn paint_stream_card(app: &mut AppState, tab: u64, w: f32, h: f32, now: Instant) -> Vec<Hit> {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::{Gfx, Painter, Rect};
+        app.layout_chat(Rect::new(0.0, 0.0, w, h));
+        let mut gfx = Gfx::new();
+        let mut bmp = Bitmap::new(w as u32, h as u32);
+        let mut hits = Vec::new();
+        {
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let pal = mdshared_ui::theme::DARK;
+            p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            super::super::Draw {
+                pal: &pal,
+                scheme: mdshared_ui::termview::Scheme::from_palette(&pal),
+                hover: None,
+                focused: true,
+                now,
+            }
+            .card(&mut p, &mut pane.chat, &pane.model, &mut hits);
+        }
+        hits.into_iter()
+            .filter_map(|(_, target)| match target {
+                crate::view::Target::Chat(crate::view::chat::Control::Question(hit)) => Some(hit),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Follow-up #2 (P2): long stream subagent prompts advance via `Hit::More` on both click and
+    /// keyboard Tab+Enter until every row has been shown, then unlock approval.
+    #[test]
+    fn a_long_stream_subagent_prompt_advances_on_more_click_and_enter_before_approving() {
+        use mdshared_ui::keys::{KeyName, Mods};
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let long_cmd = (1..=24).map(|i| format!("echo step {i}")).collect::<Vec<_>>().join("\\n");
+        let ask1 = format!(
+            r#"{{"type":"control_request","request_id":"sa_long_1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"{long_cmd}"}},"agent_id":"worker1"}}}}"#
+        );
+        feed(&mut app, tab, &fake, &ask1);
+        let t0 = Instant::now();
+        let (w, h) = (752.0, 430.0);
+        let hits = paint_stream_card(&mut app, tab, w, h, t0);
+        assert!(hits.contains(&Hit::More), "short window offers More: {hits:?}");
+        assert!(!hits.contains(&Hit::Option(0)), "choices stay disabled until scrolled to the end");
+        // Premature Option(0) sends nothing while painted unread.
+        let armed = t0 + super::super::ARM_DELAY;
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Option(0)));
+        assert!(allowed(&fake).is_none());
+
+        // Path A: clicking Hit::More advances page by page until choices unlock.
+        let mut clicks = 0;
+        while paint_stream_card(&mut app, tab, w, h, armed).contains(&Hit::More) {
+            assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::More));
+            clicks += 1;
+            assert!(clicks < 20, "More must reach the end");
+        }
+        assert!(clicks > 0);
+        let final_hits = paint_stream_card(&mut app, tab, w, h, armed);
+        assert!(final_hits.contains(&Hit::Option(0)), "choices unlock after reaching the end");
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Option(0)));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("sa_long_1"));
+
+        // Path B: keyboard Tab + Enter on Hit::More advances to the end, then Tab + Enter approves.
+        let ask2 = ask1.replace("sa_long_1", "sa_long_2");
+        feed(&mut app, tab, &fake, &ask2);
+        let t1 = armed + std::time::Duration::from_secs(1);
+        let hits = paint_stream_card(&mut app, tab, w, h, t1);
+        assert!(hits.contains(&Hit::More));
+        let armed2 = t1 + super::super::ARM_DELAY;
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(card(&app, tab).focus_target, Some(Hit::More));
+        let mut presses = 0;
+        while paint_stream_card(&mut app, tab, w, h, armed2).contains(&Hit::More) {
+            assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Enter, Mods::default(), None));
+            presses += 1;
+            assert!(presses < 20, "Enter on More must reach the end");
+        }
+        assert!(presses > 0);
+        assert_eq!(card(&app, tab).focus_target, None, "stale More focus clears once the end is reached");
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Tab, Mods::default(), None));
+        assert_eq!(card(&app, tab).focus_target, Some(Hit::Option(0)));
+        assert!(super::super::key(app.tabs.get_mut(tab).unwrap(), armed2, &KeyName::Enter, Mods::default(), None));
+        assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("sa_long_2"));
+    }
+
+    /// Recheck #2 (P1): when a source swap drops any selection of a question (e.g. multi-select
+    /// `Build` + `Test` where `Build` becomes duplicated), the entire answer for that question is
+    /// cleared (never keeping a partial multi-select), marked missing/needing review, and Submit
+    /// refuses while scrolling the question back into view with a notice.
+    #[test]
+    fn dropping_any_selection_on_source_swap_clears_that_question_marks_missing_refuses_submit_and_scrolls_it_into_view()
+     {
+        let option =
+            |label: &str| QuestionOption { label: label.into(), description: String::new(), preview: String::new() };
+        let (mut app, tab, fake) = app(vec![]);
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model.chat.pending = None;
+        feed(&mut app, tab, &fake, READY);
+        let ask = r#"{"type":"control_request","request_id":"f_partial","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Steps?","header":"Steps","options":[{"label":"Build","description":""},{"label":"Test","description":""},{"label":"Lint","description":""}],"multiSelect":true},{"question":"Mode?","header":"Mode","options":[{"label":"Fast","description":""},{"label":"Safe","description":""}],"multiSelect":false},{"question":"Target?","header":"Target","options":[{"label":"Debug","description":""},{"label":"Release","description":""}],"multiSelect":false}]},"tool_use_id":"toolu_partial"}}"#;
+        feed(&mut app, tab, &fake, ask);
+
+        // Pick Build + Test (plus Other text) on Q0, Fast on Q1, Debug on Q2.
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 0)));
+        assert!(press_on(&mut app, tab, Hit::FormOption(0, 1)));
+        app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().chat.question.form.fields[0].set_text("extra");
+        assert!(press_on(&mut app, tab, Hit::FormOption(1, 0)));
+        assert!(press_on(&mut app, tab, Hit::FormOption(2, 0)));
+
+        // Paint in a short window and scroll down so Q0 is offscreen above the viewport.
+        let t0 = Instant::now();
+        let (w, h) = (752.0, 420.0);
+        paint_stream_card(&mut app, tab, w, h, t0);
+        let armed = t0 + super::super::ARM_DELAY;
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let over = (pane.chat.question.natural - pane.chat.question.rect.h).max(0.0).floor();
+            assert!(over > 40.0, "form must scroll in short window (over={over})");
+            pane.chat.question.scroll = over;
+        }
+        paint_stream_card(&mut app, tab, w, h, armed);
+        assert!(card(&app, tab).scroll > card(&app, tab).form.spans[0].0, "Q0 is scrolled offscreen");
+
+        // Matching transcript arrives with Q0 options ["Test", "Build", "Build"]: Build is now
+        // ambiguous while Test still has a unique exact match.
+        let transcript_qs = vec![
+            Question {
+                header: "Steps".into(),
+                question: "Steps?".into(),
+                options: vec![option("Test"), option("Build"), option("Build")],
+                multi_select: true,
+            },
+            Question {
+                header: "Mode".into(),
+                question: "Mode?".into(),
+                options: vec![option("Fast"), option("Safe")],
+                multi_select: false,
+            },
+            Question {
+                header: "Target".into(),
+                question: "Target?".into(),
+                options: vec![option("Debug"), option("Release")],
+                multi_select: false,
+            },
+        ];
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let kind = ItemKind::Tool {
+                id: "toolu_partial".into(),
+                name: QUESTION_TOOL.into(),
+                summary: QUESTION_TOOL.into(),
+                file_path: None,
+                state: ToolState::Running,
+                duration_ms: None,
+                pictures: vec![],
+                subagent: None,
+                denial: None,
+                card: Some(ToolCard::Questions(transcript_qs)),
+            };
+            pane.model.items.insert(ItemId { offset: AT, block: 0 }, Item { kind, timestamp: None });
+            pane.model.chat.pending = Some(AT);
+        }
+        let _ =
+            crate::view::chat::stream::drain(app.tabs.get_mut(tab).unwrap(), armed, true, true, &app.cc_update, false);
+        // The entire answer for Q0 must be cleared (no partial "Test" or lone "extra"), marked
+        // missing/needing review, with Q1 and Q2 untouched.
+        let c = card(&app, tab);
+        assert_eq!(c.form.chosen[0], [false, false, false], "no partial multi-select kept");
+        assert_eq!(c.form.fields[0].text(), "", "Other text for the affected question is cleared too");
+        assert_eq!(c.form.chosen[1], [true, false], "unaffected Q1 answer kept");
+        assert_eq!(c.form.chosen[2], [true, false], "unaffected Q2 answer kept");
+        assert_eq!(c.form.missing, [true, false, false]);
+        assert_eq!(c.form.needs_review, [true, false, false]);
+        assert_eq!(c.error, Some(super::super::RECHECK_ANSWER));
+
+        // Even if Q0 is scrolled offscreen again when Submit answers is clicked, Submit refuses,
+        // keeps the notice, and scrolls Q0 back into view.
+        paint_stream_card(&mut app, tab, w, h, armed);
+        {
+            let pane = app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap();
+            let over = (pane.chat.question.natural - pane.chat.question.rect.h).max(0.0).floor();
+            pane.chat.question.scroll = over;
+        }
+        paint_stream_card(&mut app, tab, w, h, armed);
+        let scrolled_away = card(&app, tab).scroll;
+        assert!(scrolled_away > 0.0);
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Submit));
+        assert!(allowed(&fake).is_none(), "Submit must never send a partial multi-select answer");
+        let c = card(&app, tab);
+        assert_eq!(c.error, Some(super::super::RECHECK_ANSWER));
+        assert!(c.form.missing[0]);
+        assert!(c.scroll < scrolled_away, "Submit scrolled Q0 back into view ({} < {})", c.scroll, scrolled_away);
+
+        // Once the user explicitly re-answers Q0, Submit succeeds with their fresh choice.
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::FormOption(0, 0)));
+        assert!(!card(&app, tab).form.needs_review[0] && !card(&app, tab).form.missing[0]);
+        assert!(super::super::press(app.tabs.get_mut(tab).unwrap(), armed, Hit::Submit));
+        let (id, input) = allowed(&fake).expect("Submit succeeds after re-answering Q0");
+        assert_eq!(id, "f_partial");
+        assert_eq!(input["answers"], serde_json::json!({"Steps?": "Test", "Mode?": "Fast", "Target?": "Debug"}));
     }
 }
