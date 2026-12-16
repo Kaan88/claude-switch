@@ -66,26 +66,42 @@ fn form_tool(ask: &Ask) -> bool {
     FORM_TOOLS.contains(&ask.tool.as_str())
 }
 
+/// Resolves a stream `agent_id` to the subagent's human-readable name from the transcript's
+/// sidecar (`agent_type`, else `description`, else the raw id).
+fn subagent_label(agent_id: &str, model: &Model) -> String {
+    model
+        .agents
+        .iter()
+        .find(|a| a.id == agent_id)
+        .and_then(|a| {
+            a.agent_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| a.description.as_deref().filter(|s| !s.trim().is_empty()))
+        })
+        .unwrap_or(agent_id)
+        .to_owned()
+}
+
 /// The card for [`other_ask`], drawn as the prompt card: who asks, for what, and the same choices
 /// as a permission card. An unreadable request, a question and a plan offer only No.
-fn prompt_of(ask: &Ask) -> Prompt {
+fn prompt_of(ask: &Ask, model: &Model) -> Prompt {
     if let Some(why) = ask.unreadable {
         return Prompt {
             rows: vec![format!("{UNREADABLE} ({why})."), "It is never allowed from here; No declines it.".to_owned()],
             question: "Decline this request?".to_owned(),
             choices: vec!["No".to_owned()],
             whole: true,
+            subagent: None,
         };
     }
+    let subagent = ask.agent_id.as_deref().map(|id| subagent_label(id, model));
     let mut rows = Vec::new();
-    if let Some(agent) = &ask.agent_id {
-        rows.push(format!("A subagent asks ({agent}):"));
-    }
     if form_tool(ask) {
         let what = if ask.tool == QUESTION_TOOL { "Claude asks a question." } else { "Claude asks to approve a plan." };
         rows.push(what.to_owned());
         rows.push(FORM_WAITS.to_owned());
-        return Prompt { rows, question: "Decline it?".to_owned(), choices: vec!["No".to_owned()], whole: true };
+        return Prompt { rows, question: "Decline it?".to_owned(), choices: vec!["No".to_owned()], whole: true, subagent };
     }
     rows.push(ask.title.clone().or_else(|| ask.display.clone()).unwrap_or_else(|| ask.tool.clone()));
     rows.extend(ask.description.clone().filter(|d| !d.is_empty()));
@@ -97,6 +113,7 @@ fn prompt_of(ask: &Ask) -> Prompt {
         question: "Do you want to proceed?".to_owned(),
         choices: picks(ask).into_iter().map(|(words, _)| words).collect(),
         whole: true,
+        subagent,
     }
 }
 
@@ -230,7 +247,7 @@ pub(in crate::view::chat) fn sync(chat: &mut Chat, model: &Model, session: &Sess
     // the conversation's own request whose call the transcript does not show (yet), else a
     // subagent's or an unreadable one.
     let other = if answerable.is_none() { main.or_else(|| other_ask(session)) } else { None };
-    let prompt = other.map(prompt_of);
+    let prompt = other.map(|ask| prompt_of(ask, model));
     // The request a click on the card answers: a card that looks the same for another request
     // is another card (its revision changes, so a click painted for the first sends nothing).
     let request = match (answerable, other) {
@@ -614,12 +631,27 @@ mod tests {
         let a = ask(
             r#"{"type":"control_request","request_id":"s","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"agent_id":"a1b2","description":"List files"}}"#,
         );
-        let p = prompt_of(&a);
-        assert_eq!(p.rows, ["A subagent asks (a1b2):", "Bash", "List files", "$ ls"]);
+        let (mut app, tab, _) = app(vec![]);
+        let model = &mut app.tabs.get_mut(tab).unwrap().pane.as_mut().unwrap().model;
+        let p = prompt_of(&a, model);
+        assert_eq!(p.subagent.as_deref(), Some("a1b2"));
+        assert_eq!(p.rows, ["Bash", "List files", "$ ls"]);
         assert_eq!(p.choices, ["Yes", "No"]);
         assert!(p.whole);
-        let unreadable = prompt_of(&Ask::unreadable("u".into(), "no tool name"));
+
+        // When the transcript sidecar knows the subagent's type, the badge shows its name.
+        model.agents.push(claude_switch_core::transcript::Subagent {
+            id: "a1b2".into(),
+            agent_type: Some("Explore".into()),
+            description: Some("Check files".into()),
+            ..Default::default()
+        });
+        let p_named = prompt_of(&a, model);
+        assert_eq!(p_named.subagent.as_deref(), Some("Explore"));
+
+        let unreadable = prompt_of(&Ask::unreadable("u".into(), "no tool name"), model);
         assert_eq!(unreadable.choices, ["No"], "never allowed");
+        assert_eq!(unreadable.subagent, None);
     }
 
     use crate::state::AppState;
@@ -743,7 +775,7 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"agent_id":"t1"}}"#;
         feed(&mut app, tab, &fake, ask);
         let chat = &app.tabs.get(tab).unwrap().pane.as_ref().unwrap().chat;
-        assert!(chat.question.prompt.as_ref().is_some_and(|p| p.rows[0].contains("subagent")));
+        assert_eq!(chat.question.prompt.as_ref().and_then(|p| p.subagent.as_deref()), Some("t1"));
         assert_eq!(chat.stream_gate.map(|g| g.0), Some(crate::view::chat::Gate::Ready), "the composer is free");
         assert!(press_on(&mut app, tab, Hit::Option(0)));
         assert_eq!(allowed(&fake).map(|a| a.0).as_deref(), Some("a1"));
@@ -903,7 +935,7 @@ mod tests {
         let ask = r#"{"type":"control_request","request_id":"sa1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"},"agent_id":"agent7","tool_use_id":"toolu_sub"}}"#;
         feed(&mut app, tab, &fake, ask);
         let prompt = card(&app, tab).prompt.clone().expect("the subagent's card");
-        assert_eq!(prompt.rows[0], "A subagent asks (agent7):");
+        assert_eq!(prompt.subagent.as_deref(), Some("agent7"));
         assert!(prompt.rows.iter().any(|r| r == "$ cargo test"), "{:?}", prompt.rows);
         assert_eq!(prompt.choices.first().map(String::as_str), Some("Yes"));
         assert_eq!(prompt.choices.last().map(String::as_str), Some("No"));

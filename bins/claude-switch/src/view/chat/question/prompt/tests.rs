@@ -388,6 +388,7 @@ fn a_subagents_prompt_shows_whole_in_the_card_and_is_answered_with_checked_keys(
     let shown = f.card().prompt.clone().expect("the prompt as the screen has it");
     assert!(shown.whole && f.card().shown.is_none() && f.card().menu.is_none());
     assert_eq!(shown.rows[0], "Bash command · from the general-purpose agent");
+    assert_eq!(shown.subagent.as_deref(), Some("general-purpose"));
     assert_eq!(shown.rows[4], "mkdir sub_probe_five");
     assert_eq!(shown.question, "Do you want to proceed?");
     assert_eq!(shown.choices.len(), 4);
@@ -462,6 +463,7 @@ fn two_calls_of_one_message_are_answered_one_prompt_at_a_time() {
     f.show(PERM_TWO_FIRST);
     assert_eq!(f.pass(QUIET), (Gate::Check, Some(Reason::Approval)));
     assert_eq!(f.card().prompt.as_ref().unwrap().rows[0], "Bash command", "the prompt names no source");
+    assert_eq!(f.card().prompt.as_ref().unwrap().subagent, None);
     assert_eq!(f.card().prompt.as_ref().unwrap().rows[4], "mkdir par_a");
     f.read_card();
     // Yes is highlighted already: Enter at once.

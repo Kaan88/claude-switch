@@ -18,6 +18,9 @@ pub(super) const INSET: f32 = look::INSET;
 /// The head: a chip or a title, and the close button.
 pub(super) const HEAD: f32 = 24.0;
 const HEAD_GAP: f32 = 10.0;
+/// Subagent pill badge right below the card header, matching OpenCode's cards.
+pub(super) const SUBAGENT_H: f32 = 22.0;
+pub(super) const SUBAGENT_GAP: f32 = 8.0;
 /// A choice without and with a description under it.
 pub(super) const CHOICE_ROW: f32 = 38.0;
 const NOTED_ROW: f32 = 54.0;
@@ -193,6 +196,41 @@ fn build_well(raw: &[String], inner_w: f32, mono_char_w: f32, expanded: bool) ->
     Part::Well { lines, content_h, viewport_h, overflow }
 }
 
+/// Extracts a subagent's name from Claude Code's prompt header
+/// (e.g. `"Bash command · from the general-purpose agent"` -> `("Bash command", Some("general-purpose"))`).
+pub(super) fn split_subagent_title(row: &str) -> (&str, Option<&str>) {
+    let Some((head, tail)) = row.split_once(" · from ") else {
+        return (row, None);
+    };
+    let rest = tail.trim();
+    let name = rest
+        .strip_prefix("the ")
+        .and_then(|s| s.strip_suffix(" agent"))
+        .or_else(|| {
+            rest.strip_suffix(" agent")
+                .filter(|s| !s.eq_ignore_ascii_case("an") && !s.eq_ignore_ascii_case("a"))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match name {
+        Some(n) => (head.trim_end(), Some(n)),
+        None => (row, None),
+    }
+}
+
+/// Draws the accent-tinted `"Subagent: <name>"` pill badge matching OpenCode's ask cards.
+pub(super) fn draw_subagent_badge(p: &mut Painter, pal: &Palette, r: Rect, subagent: &str) {
+    let ground = look::raised(pal);
+    let tint = mix(ground, pal.accent, if pal.dark { 0.16 } else { 0.10 });
+    let label = format!("Subagent: {subagent}");
+    let tw = p.measure(Face::Semibold, 11.5, &label);
+    let pw = (tw + 30.0).min(r.w);
+    let pill = Rect::new(r.x, r.y, pw, r.h);
+    p.rbox(pill, r.h / 2.0, tint);
+    p.icon(look::AGENT, 12.0, pill.x + 12.0, pill.cy(), pal.accent);
+    p.text(Face::Semibold, 11.5, pill.x + 22.0, pill.cy(), &label, pal.text, (pw - 30.0).max(0.0));
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Part {
     /// What asks: a small chip (a question's own header) or an icon and a title (a prompt's own
@@ -204,6 +242,8 @@ pub(super) enum Part {
         note: String,
         close: bool,
     },
+    /// A `"Subagent: <name>"` badge right below the head when a subagent asks.
+    Subagent(String),
     /// The question, wrapped: measured at the window's scale when the card is laid out. `lines`
     /// of its `total` lines show; a question cut short says so under it.
     Ask {
@@ -266,6 +306,7 @@ impl Part {
     fn height(&self, density: Density) -> f32 {
         match self {
             Part::Head { .. } => HEAD + HEAD_GAP,
+            Part::Subagent(_) => SUBAGENT_H + SUBAGENT_GAP,
             Part::Ask { line, total, lines, .. } => {
                 let cut = if lines < total { CUT_ROW } else { 0.0 };
                 (*lines as f32 * line).ceil() + 1.0 + cut + ASK_GAP
@@ -733,9 +774,19 @@ fn permission(chat: &Chat, kind: &ItemKind, width: f32, scale: f32) -> Vec<Part>
     let can_answer = shown.matched && (card.answerable.is_some() || card.failed);
     let close = card.answerable.is_some() && card.step.is_none();
     let (detail, _more) = detail(kind);
-    // The prompt's own first row says what is asked for ("Bash command").
-    let title = shown.body.first().cloned().unwrap_or_else(|| tool_title(kind));
-    let mut parts = vec![Part::Head { chip: String::new(), title, icon: tool_icon(kind), note: String::new(), close }];
+    // The prompt's own first row says what is asked for ("Bash command", or with " · from the <name> agent").
+    let raw_title = shown.body.first().cloned().unwrap_or_else(|| tool_title(kind));
+    let (clean_title, subagent) = split_subagent_title(&raw_title);
+    let mut parts = vec![Part::Head {
+        chip: String::new(),
+        title: clean_title.to_owned(),
+        icon: tool_icon(kind),
+        note: String::new(),
+        close,
+    }];
+    if let Some(sub) = subagent {
+        parts.push(Part::Subagent(sub.to_owned()));
+    }
     // Its other rows, in the terminal's own words (warnings such as a countdown among them),
     // without the ones that only repeat the command the well shows.
     let whole = squash(&detail.concat());
@@ -1377,6 +1428,9 @@ impl Draw<'_> {
             Part::Head { chip, title, icon, note, close } => {
                 self.head(p, hits, Rect::new(x, y, w, HEAD), chip, (title, icon), note, *close);
             }
+            Part::Subagent(name) => {
+                draw_subagent_badge(p, pal, Rect::new(x, y, w, SUBAGENT_H), name);
+            }
             Part::Ask { text, size, line, total, lines } => {
                 let shown = (*lines as f32 * line).ceil() + 1.0;
                 let clip = p.clip(Rect::new(x, y, w, shown));
@@ -1917,6 +1971,18 @@ mod tests {
         assert!(overflow && content_h > viewport_h);
         assert_eq!(viewport_h, WELL_COLLAPSED_H);
         assert!(lines.len() >= 30 && lines.iter().map(|l| l.text.as_str()).collect::<String>().contains("file_30.rs"));
+    }
+
+    #[test]
+    fn subagent_title_extracts_named_agent_and_leaves_generic_titles_alone() {
+        assert_eq!(
+            split_subagent_title("Bash command · from the general-purpose agent"),
+            ("Bash command", Some("general-purpose"))
+        );
+        assert_eq!(split_subagent_title("Fetch · from the web-fetch agent"), ("Fetch", Some("web-fetch")));
+        assert_eq!(split_subagent_title("Create file · from the Explore agent"), ("Create file", Some("Explore")));
+        assert_eq!(split_subagent_title("Bash command"), ("Bash command", None));
+        assert_eq!(split_subagent_title("Read file · from an agent"), ("Read file · from an agent", None));
     }
 
     /// A question on a new session was laid out where the greeting stands, in the middle of the

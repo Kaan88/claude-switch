@@ -51,6 +51,8 @@ pub(super) struct Prompt {
     pub choices: Vec<String>,
     /// The prompt's own top rule is on the screen: `rows` is all of it.
     pub whole: bool,
+    /// The asking subagent's name when known (from Claude Code's prompt header or stream `agent_id`).
+    pub subagent: Option<String>,
 }
 
 pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
@@ -58,7 +60,9 @@ pub(super) fn shown(screen: &Screen) -> Option<Prompt> {
     let rows = screens::permission_rows(screen, &prompt);
     let whole = rows.is_some();
     let choices = prompt.menu.texts();
-    Some(Prompt { rows: rows.unwrap_or(prompt.body), question: prompt.question, choices, whole })
+    let rows = rows.unwrap_or(prompt.body);
+    let subagent = rows.first().and_then(|r| cards::split_subagent_title(r).1).map(str::to_owned);
+    Some(Prompt { rows, question: prompt.question, choices, whole, subagent })
 }
 
 /// The screen shows a permission prompt whose own top rule is above it.
@@ -239,6 +243,7 @@ pub(super) fn handover_read(screen: &Screen, saved: &Path) -> Option<(Prompt, us
             question: permission.question,
             choices,
             whole: true,
+            subagent: None,
         },
         once,
     ))
@@ -390,33 +395,36 @@ pub(super) fn text_width(card_w: f32) -> f32 {
     (card_w - 2.0 * cards::INSET - 2.0 * WELL.0).max(1.0)
 }
 
-/// The card's height around the prompt's own rows: its head, the well's padding, the question,
-/// the choices, a row for a notice and the foot.
-fn chrome(view: &View, tight: bool) -> f32 {
+/// The card's height around the prompt's own rows: its head, optional subagent badge, the well's
+/// padding, the question, the choices, a row for a notice and the foot.
+fn chrome(view: &View, tight: bool, has_subagent: bool) -> f32 {
     let head = cards::INSET + cards::HEAD + 10.0;
+    let subagent = if has_subagent { cards::SUBAGENT_H + cards::SUBAGENT_GAP } else { 0.0 };
     let well = 2.0 * WELL.1 + 12.0;
     let question = LINE + 10.0;
     let density = if tight { cards::Density::Tight } else { cards::Density::Plain };
     let choices = view.choices.iter().map(|c| cards::choice_height(c, density)).sum::<f32>() + 10.0;
-    head + well + question + choices + STATUS + cards::FOOT + cards::INSET - 6.0
+    head + subagent + well + question + choices + STATUS + cards::FOOT + cards::INSET - 6.0
 }
 
 /// The card's whole height for the prompt wrapped at `width`.
 pub(super) fn height(card: &mut Card, width: f32) -> f32 {
     let Some(prompt) = &card.prompt else { return 0.0 };
+    let has_subagent = prompt.subagent.as_deref().is_some_and(|s| !s.is_empty());
     card.prompt_view.flow(prompt, width, card.scale());
-    chrome(&card.prompt_view, false) + card.prompt_view.lines.len() as f32 * LINE
+    chrome(&card.prompt_view, false, has_subagent) + card.prompt_view.lines.len() as f32 * LINE
 }
 
 /// The card got its rectangle: how many lines fit. A short card draws its choices low first, so
 /// that every choice and the foot keep their place in it while the rows scroll.
 pub(super) fn fit(card: &mut Card) {
-    if card.prompt.is_none() {
+    let Some(prompt) = &card.prompt else {
         return;
-    }
+    };
+    let has_subagent = prompt.subagent.as_deref().is_some_and(|s| !s.is_empty());
     let h = card.rect.h - card.denied_row;
-    let tight = h < chrome(&card.prompt_view, false) + 3.0 * LINE;
-    let c = chrome(&card.prompt_view, tight);
+    let tight = h < chrome(&card.prompt_view, false, has_subagent) + 3.0 * LINE;
+    let c = chrome(&card.prompt_view, tight, has_subagent);
     let room = (h - c) / LINE;
     card.prompt_view.tight = tight;
     card.prompt_view.whole_card = room < 1.0;
@@ -501,6 +509,10 @@ impl Draw<'_> {
         let title = ("Claude Code asks for permission", crate::view::look::TERMINAL);
         self.head(p, hits, Rect::new(x, y, w, cards::HEAD), "", title, "", close);
         y += cards::HEAD + 10.0;
+        if let Some(sub) = prompt.subagent.as_deref().filter(|s| !s.is_empty()) {
+            cards::draw_subagent_badge(p, pal, Rect::new(x, y, w, cards::SUBAGENT_H), sub);
+            y += cards::SUBAGENT_H + cards::SUBAGENT_GAP;
+        }
         let making_room = chat.making_room(self.now);
         let view = &mut chat.question.prompt_view;
         view.mono = p.measure(Face::Mono, MONO, "MMMMMMMMMM") / 10.0;
