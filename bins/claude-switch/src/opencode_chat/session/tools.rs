@@ -827,20 +827,24 @@ fn output_lines(text: &str) -> Vec<String> {
     text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect()
 }
 
-/// Truncate tool output to `MAX_TOOL_OUTPUT_BYTES` (256 KiB) with a visible truncation notice.
-pub(super) fn truncate_output(text: &str) -> String {
-    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+/// Truncates `text` to `max_bytes` on a UTF-8 boundary, appending `suffix` when shortened.
+pub(super) fn truncate_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> String {
+    if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let budget = MAX_TOOL_OUTPUT_BYTES.saturating_sub(TRUNCATED_SUFFIX.len());
-    let mut end = budget.min(text.len());
+    let mut end = max_bytes.saturating_sub(suffix.len()).min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    let mut out = String::with_capacity(end + suffix.len());
     out.push_str(&text[..end]);
-    out.push_str(TRUNCATED_SUFFIX);
+    out.push_str(suffix);
     out
+}
+
+/// Truncate tool output to `MAX_TOOL_OUTPUT_BYTES` (256 KiB) with a visible truncation notice.
+pub(super) fn truncate_output(text: &str) -> String {
+    truncate_with_suffix(text, MAX_TOOL_OUTPUT_BYTES, TRUNCATED_SUFFIX)
 }
 
 pub(super) fn truncate_bytes(text: &str, max_bytes: usize) -> String {

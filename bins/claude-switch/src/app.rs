@@ -617,9 +617,7 @@ impl AppState {
         if self.detail_scroll_press(hover, x, y) {
             return;
         }
-        if self.opencode_chat_active()
-            && (self.opencode_chat_overlay_open() || (hover.is_none() && self.opencode_chat_area.contains(x, y)))
-        {
+        if self.opencode_chat_active() && hover.is_none() && self.opencode_chat_area.contains(x, y) {
             self.opencode_chat_press(cx, x, y, Button::Left, clicks);
             return;
         }

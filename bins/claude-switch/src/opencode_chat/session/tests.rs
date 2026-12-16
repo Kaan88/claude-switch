@@ -723,7 +723,7 @@ fn property_answer_before_and_after_event() {
             }),
         });
         assert_eq!(h.status.asks.len(), 1);
-        h.feed(Input::Command(Command::Permission { id: "per_1".into(), decision: Decision::Once }));
+        h.feed(Input::Command(Command::Permission { id: "per_1".into(), decision: Decision::Once, message: None }));
         let (ticket, _) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).expect("perm reply");
         let replied_ev = json!({
             "id": "evt_rep",
@@ -1170,10 +1170,10 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     );
 
     // Answering child permission routes to `ses_child`.
-    h.feed(Input::Command(Command::Permission { id: "per_child".into(), decision: Decision::Once }));
+    h.feed(Input::Command(Command::Permission { id: "per_child".into(), decision: Decision::Once, message: None }));
     let (rt, req) = h.take_call(|r| matches!(r, Request::PermissionReply { .. })).expect("child reply");
     assert!(
-        matches!(req, Request::PermissionReply { session, id, decision: Decision::Once } if session == "ses_child" && id == "per_child")
+        matches!(req, Request::PermissionReply { session, id, decision: Decision::Once, message: None } if session == "ses_child" && id == "per_child")
     );
 
     // Lost reply MUST NOT automatically repeat the approval; refreshes permissions instead.
@@ -1182,13 +1182,13 @@ fn asks_subagent_via_event_and_children_oldest_first_routed_to_asking_session_an
     assert!(h.take_call(|r| matches!(r, Request::Permissions { session } if session == "ses_child")).is_some());
 
     // 409 on parent permission means settled elsewhere -> gone.
-    h.feed(Input::Command(Command::Permission { id: "per_parent".into(), decision: Decision::Always }));
+    h.feed(Input::Command(Command::Permission { id: "per_parent".into(), decision: Decision::Always, message: None }));
     let (rt2, _) = h.take_call(|r| matches!(r, Request::PermissionReply { id, .. } if id == "per_parent")).unwrap();
     h.reply(rt2, Err(RequestError::Refused { status: 409, tag: "AlreadySettled".into(), message: "settled".into() }));
     assert!(!h.status.asks.iter().any(|a| a.id() == "per_parent"));
 
     // 204 without event schedules a confirmation poll on Tick.
-    h.feed(Input::Command(Command::Permission { id: "per_child".into(), decision: Decision::Once }));
+    h.feed(Input::Command(Command::Permission { id: "per_child".into(), decision: Decision::Once, message: None }));
     let (rt3, _) = h.take_call(|r| matches!(r, Request::PermissionReply { id, .. } if id == "per_child")).unwrap();
     h.reply(rt3, Ok(Value::Null));
     assert!(h.status.asks.iter().any(|a| a.id() == "per_child"), "waits for event or poll");

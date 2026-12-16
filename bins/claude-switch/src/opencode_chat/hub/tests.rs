@@ -375,9 +375,14 @@ fn slow_requests_do_not_delay_stop_or_replies() {
         Input::Command(Command::Stop) => {
             vec![Effect::Call { ticket: 3, request: Request::Interrupt { session: "ses_1".into() } }]
         }
-        Input::Command(Command::Permission { id, decision }) => vec![Effect::Call {
+        Input::Command(Command::Permission { id, decision, message }) => vec![Effect::Call {
             ticket: 4,
-            request: Request::PermissionReply { session: "ses_1".into(), id: id.clone(), decision: *decision },
+            request: Request::PermissionReply {
+                session: "ses_1".into(),
+                id: id.clone(),
+                decision: *decision,
+                message: message.clone(),
+            },
         }],
         _ => Vec::new(),
     });
@@ -391,7 +396,7 @@ fn slow_requests_do_not_delay_stop_or_replies() {
 
     // Stop and PermissionReply must finish immediately while slow requests are still blocked!
     port.send(Command::Stop);
-    port.send(Command::Permission { id: "per_1".into(), decision: Decision::Once });
+    port.send(Command::Permission { id: "per_1".into(), decision: Decision::Once, message: None });
 
     let inputs = log.wait_for(Duration::from_secs(5), |xs| {
         xs.iter().any(|i| matches!(i, Input::Reply { ticket: 3, result: Ok(v) } if v["interrupted"] == true))
@@ -620,7 +625,7 @@ fn start_server_runs_only_when_absent_and_looks_again_first() {
     });
     let port = hub.open(Attach::default(), machine, || {});
 
-    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer))));
+    log.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
     assert_eq!(starter_calls.load(Ordering::SeqCst), 0, "server must never start unasked");
 
     port.send(Command::StartServer);
@@ -652,7 +657,7 @@ fn start_server_runs_only_when_absent_and_looks_again_first() {
         _ => Vec::new(),
     });
     let port2 = hub2.open(Attach::default(), m2, || {});
-    log2.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer))));
+    log2.wait_for(Duration::from_secs(5), |xs| xs.iter().any(|i| matches!(i, Input::Link(LinkState::NoServer { .. }))));
 
     // Another app starts OpenCode before the user clicks Start.
     let existing = FakeServer::start("pw-existing", "2.5.1");

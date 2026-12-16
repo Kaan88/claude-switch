@@ -7,9 +7,6 @@
 //! - [`hub`]: the worker threads that join the two. The window holds a [`types::Port`] and never waits.
 //! - `crate::view::opencode`: the pane, drawn from [`types::Update`]s.
 
-// Built in parts; taken out when the tab uses it.
-#![allow(dead_code)]
-
 #[cfg(test)]
 pub mod fake_server;
 pub mod hub;

@@ -226,8 +226,7 @@ impl AppState {
                 let anchor = self.settings_peek_tip().filter(|_| layer == Layer::Dialog)?;
                 Some(Over { key: Target::SettingsPeek, text: crate::dialogs::PEEK_TIP.into(), anchor })
             })
-            .or_else(|| self.sent_link_over(layer))
-            .or_else(|| self.opencode_chat_tip_over(layer));
+            .or_else(|| self.sent_link_over(layer));
         changed |= self.tip.hover_at(cx.now(), over, self.mouse);
         cx.set_cursor(self.pointer_cursor(layer, hover, cx.size()));
         changed
@@ -242,15 +241,6 @@ impl AppState {
         }
         let (text, anchor) = self.sent_link_tip(self.mouse.0, self.mouse.1)?;
         let key = Target::SentLink(sent_link_key(&text));
-        Some(Over { key, text, anchor })
-    }
-
-    fn opencode_chat_tip_over(&self, layer: Layer) -> Option<Over<Target>> {
-        if layer != Layer::Base {
-            return None;
-        }
-        let (text, anchor) = self.opencode_chat_tooltip(self.mouse.0, self.mouse.1)?;
-        let key = Target::OpenCodeChatTip(sent_link_key(&text));
         Some(Over { key, text, anchor })
     }
 

@@ -12,7 +12,7 @@ use serde_json::Value;
 use ureq::Agent;
 use ureq::unversioned::resolver::DefaultResolver;
 
-use super::http::{CancelHandle, LoopbackConnector, SendState};
+use super::http::{CancelHandle, LoopbackConnector, SSE_CANCEL_POLL, SendState};
 use super::service::Registration;
 
 const USER_AGENT: &str = concat!("claude-switch/", env!("CARGO_PKG_VERSION"));
@@ -210,7 +210,8 @@ impl SseStream {
             .max_idle_connections(0)
             .max_idle_connections_per_host(0)
             .build();
-        let connector = LoopbackConnector::new(connect_timeout, Some(silence_timeout), send_state, cancel.clone());
+        let connector =
+            LoopbackConnector::new(connect_timeout, Some(silence_timeout), SSE_CANCEL_POLL, send_state, cancel.clone());
         let agent = Agent::with_parts(config, connector, DefaultResolver::default());
 
         let response =

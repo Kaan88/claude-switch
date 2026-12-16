@@ -34,8 +34,6 @@
 //! }
 //! ```
 
-#![allow(dead_code)]
-
 mod draw;
 mod layout;
 #[cfg(test)]
@@ -76,6 +74,8 @@ pub(super) enum Hit {
     AllowOnce,
     AlwaysAllow,
     Reject,
+    RejectField,
+    RejectSend,
     FieldOption(usize, usize),
     FieldText(usize),
     FieldYesNo(usize, bool),
@@ -90,12 +90,28 @@ pub(super) enum FocusTarget {
     AllowOnce,
     AlwaysAllow,
     Reject,
+    RejectField,
     FieldOption(usize, usize),
     FieldText(usize),
     FieldYesNo(usize, bool),
     Dismiss,
     SendAnswer,
     OpenTerminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldSlot {
+    Form(usize),
+    Reject,
+}
+
+impl FieldSlot {
+    fn focus_target(self) -> FocusTarget {
+        match self {
+            Self::Form(fi) => FocusTarget::FieldText(fi),
+            Self::Reject => FocusTarget::RejectField,
+        }
+    }
 }
 
 pub(super) struct TextEntry {
@@ -192,7 +208,6 @@ pub(super) struct PendingReply {
 #[derive(Default)]
 pub(super) struct PaintedLayout {
     pub(super) area: Rect,
-    pub(super) scale: f32,
     pub(super) body_rect: Rect,
     pub(super) well_rect: Option<Rect>,
     pub(super) card_over: f32,
@@ -206,6 +221,7 @@ pub(super) struct PaintedLayout {
 pub struct Asks {
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<String, FormDraft>,
+    pub(super) reject_fields: HashMap<String, TextEntry>,
     card_gen: u64,
     painted_gen: Option<u64>,
     last_area: Option<Rect>,
@@ -232,14 +248,21 @@ impl Asks {
 
         self.asks = asks.to_vec();
 
-        // Keep drafts for requests still in the list; drop gone ones.
+        // Keep drafts and reject-reason fields for requests still in the list; drop gone ones.
         self.drafts.retain(|id, _| self.asks.iter().any(|a| a.id() == id));
+        self.reject_fields.retain(|id, _| self.asks.iter().any(|a| matches!(a, Ask::Permission(p) if p.id == *id)));
         for ask in &self.asks {
-            if let Ask::Form(FormAsk { id, fields: Some(fields), .. }) = ask {
-                self.drafts
-                    .entry(id.clone())
-                    .and_modify(|d| d.sync(fields))
-                    .or_insert_with(|| FormDraft::for_fields(fields));
+            match ask {
+                Ask::Form(FormAsk { id, fields: Some(fields), .. }) => {
+                    self.drafts
+                        .entry(id.clone())
+                        .and_modify(|d| d.sync(fields))
+                        .or_insert_with(|| FormDraft::for_fields(fields));
+                }
+                Ask::Permission(perm) => {
+                    self.reject_fields.entry(perm.id.clone()).or_insert_with(TextEntry::new);
+                }
+                Ask::Form(_) => {}
             }
         }
 
@@ -271,6 +294,37 @@ impl Asks {
 
     pub fn is_empty(&self) -> bool {
         self.asks.is_empty()
+    }
+
+    pub fn has_focus(&self) -> bool {
+        !self.asks.is_empty() && (self.focus.is_some() || self.open_menu_field().is_some())
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.open_menu_field().is_some()
+    }
+
+    pub fn clear_focus(&mut self) -> bool {
+        let had = self.focus.take().is_some();
+        let closed = self.cancel_all_fields();
+        let pre = self.clear_all_preedits();
+        had || closed || pre
+    }
+
+    pub fn enter_focus(&mut self, forward: bool) -> bool {
+        let stops = self.focus_stops();
+        if stops.is_empty() {
+            return false;
+        }
+        let target = if forward { stops[0] } else { stops[stops.len() - 1] };
+        if self.focus != Some(target) {
+            self.clear_all_preedits();
+            self.focus = Some(target);
+            self.notice = None;
+            self.scroll_focus_into_view(target);
+            return true;
+        }
+        false
     }
 
     /// The card's wanted height for `width` (0 when nothing is asked).
@@ -312,6 +366,9 @@ impl Asks {
         if let Some(p) = &self.pending {
             earliest = min_instant(earliest, Some(p.until));
         }
+        if let Some(entry) = self.front_reject_entry() {
+            earliest = min_instant(earliest, entry.input.deadline());
+        }
         if let Some(draft) = self.front_draft() {
             for field in &draft.fields {
                 if let Some(entry) = field.text_entry() {
@@ -325,14 +382,12 @@ impl Asks {
     /// Advances timers due at `now` (cooldown, pending reply recovery, and field edge-scroll).
     pub fn tick(&mut self, now: Instant) -> Option<AskEvent> {
         let mut changed = self.expire_timers(now);
-        if let Some(draft) = self.front_draft_mut() {
-            for field in &mut draft.fields {
-                if let Some(entry) = field.text_entry_mut()
-                    && let Some(area) = entry.area
-                {
-                    let outcome = with_gfx(|gfx| entry.input.tick(&mut entry.field, gfx, area, now));
-                    changed |= outcome.redraw();
-                }
+        for slot in self.front_field_slots() {
+            if let Some(entry) = self.entry_mut(slot)
+                && let Some(area) = entry.area
+            {
+                let outcome = with_gfx(|gfx| entry.input.tick(&mut entry.field, gfx, area, now));
+                changed |= outcome.redraw();
             }
         }
         changed.then_some(AskEvent::Redraw)
@@ -343,17 +398,15 @@ impl Asks {
         if self.asks.is_empty() {
             return None;
         }
-        if let Some(draft) = self.front_draft() {
-            for field in &draft.fields {
-                if let Some(entry) = field.text_entry() {
-                    if entry.input.menu_open() {
-                        return Some(Cursor::Default);
-                    }
-                    if let Some(area) = entry.area
-                        && let Some(cursor) = entry.input.cursor_at(area, (x, y))
-                    {
-                        return Some(cursor);
-                    }
+        for slot in self.front_field_slots() {
+            if let Some(entry) = self.entry(slot) {
+                if entry.input.menu_open() {
+                    return Some(Cursor::Default);
+                }
+                if let Some(area) = entry.area
+                    && let Some(cursor) = entry.input.cursor_at(area, (x, y))
+                {
+                    return Some(cursor);
                 }
             }
         }
@@ -379,9 +432,9 @@ impl Asks {
         }
         let timer_changed = self.expire_timers(now);
 
-        if let Some(fi) = self.active_field_menu_or_drag() {
+        if let Some(slot) = self.active_field_menu_or_drag() {
             let had_hover = self.hover.take().is_some();
-            let outcome = self.route_field_move(fi, (x, y), now);
+            let outcome = self.route_field_move(slot, (x, y), now);
             return (timer_changed || had_hover || outcome.redraw()).then_some(AskEvent::Redraw);
         }
 
@@ -397,36 +450,35 @@ impl Asks {
         self.expire_timers(now);
 
         // An open field edit menu takes every press first (and dismisses on outside click).
-        if let Some(fi) = self.open_menu_field() {
+        if let Some(slot) = self.open_menu_field() {
             self.pressed = None;
             self.hover = None;
-            let outcome = self.route_field_press(fi, (x, y), button, mods, now);
+            let outcome = self.route_field_press(slot, (x, y), button, mods, now);
             if outcome == FieldOutcome::Edited {
-                self.on_field_edited(fi);
+                self.on_field_edited(slot);
             }
             return Some(AskEvent::Redraw);
         }
 
-        // Press outside the card: cancel any field drag/click-run and let the event pass through.
+        // Press outside the card: cancel any field drag/click-run and clear card focus so the
+        // event passes through cleanly to the composer or conversation.
         if !self.painted.area.contains(x, y) {
             self.pressed = None;
             let mut closed = false;
-            if let Some(draft) = self.front_draft_mut() {
-                for field in &mut draft.fields {
-                    if let Some(entry) = field.text_entry_mut() {
-                        let area = entry.area.unwrap_or_else(empty_field_area);
-                        let outcome = with_gfx(|gfx| match button {
-                            Button::Left => entry.input.press(&mut entry.field, gfx, area, (x, y), mods, now),
-                            Button::Right => entry.input.secondary_press(&mut entry.field, gfx, area, (x, y), now),
-                            _ => entry.input.other_press((x, y)),
-                        });
-                        closed |= outcome.redraw();
-                    }
+            for slot in self.front_field_slots() {
+                if let Some(entry) = self.entry_mut(slot) {
+                    let area = entry.area.unwrap_or_else(empty_field_area);
+                    let outcome = with_gfx(|gfx| match button {
+                        Button::Left => entry.input.press(&mut entry.field, gfx, area, (x, y), mods, now),
+                        Button::Right => entry.input.secondary_press(&mut entry.field, gfx, area, (x, y), now),
+                        _ => entry.input.other_press((x, y)),
+                    });
+                    closed |= outcome.redraw();
                 }
             }
-            if matches!(self.focus, Some(FocusTarget::FieldText(_))) {
+            if self.focus.take().is_some() {
                 self.clear_all_preedits();
-                self.focus = None;
+                closed = true;
             }
             return closed.then_some(AskEvent::Redraw);
         }
@@ -457,7 +509,7 @@ impl Asks {
 
         if button == Button::Left {
             self.pressed = hit.map(|h| (self.card_gen, h));
-            if matches!(self.focus, Some(FocusTarget::FieldText(_))) {
+            if self.focused_field_slot().is_some() {
                 self.clear_all_preedits();
                 self.focus = None;
             }
@@ -474,9 +526,9 @@ impl Asks {
         }
         let timer_changed = self.expire_timers(now);
 
-        if let Some(fi) = self.active_field_menu_or_drag() {
+        if let Some(slot) = self.active_field_menu_or_drag() {
             if button == Button::Left {
-                let outcome = self.route_field_release(fi, (x, y), now);
+                let outcome = self.route_field_release(slot, (x, y), now);
                 return (timer_changed || outcome.redraw()).then_some(AskEvent::Redraw);
             }
             return timer_changed.then_some(AskEvent::Redraw);
@@ -509,8 +561,8 @@ impl Asks {
             return None;
         }
         // Open edit menu takes the wheel first (scrolls overflowing menus and blocks card scroll).
-        if let Some(fi) = self.open_menu_field() {
-            if let Some(entry) = self.field_entry_mut(fi) {
+        if let Some(slot) = self.open_menu_field() {
+            if let Some(entry) = self.entry_mut(slot) {
                 let outcome = entry.input.wheel((x, y), dy);
                 return outcome.taken().then_some(AskEvent::Redraw);
             }
@@ -552,11 +604,11 @@ impl Asks {
         self.expire_timers(now);
 
         // Open edit menu takes every key first (Escape closes it without dismissing the card).
-        if let Some(fi) = self.open_menu_field() {
+        if let Some(slot) = self.open_menu_field() {
             if let Some(name) = &k.name {
-                let outcome = self.route_field_key(fi, name, k.mods, k.text.as_deref());
+                let outcome = self.route_field_key(slot, name, k.mods, k.text.as_deref());
                 if outcome == FieldOutcome::Edited {
-                    self.on_field_edited(fi);
+                    self.on_field_edited(slot);
                 }
             }
             return Some(AskEvent::Redraw);
@@ -577,16 +629,16 @@ impl Asks {
         }
 
         // Focused text field gets editing keys, shortcuts, Shift+F10 and printable text first.
-        if let Some(FocusTarget::FieldText(fi)) = self.focus {
+        if let Some(slot) = self.focused_field_slot() {
             if let Some(name) = &k.name {
-                let outcome = self.route_field_key(fi, name, k.mods, k.text.as_deref());
+                let outcome = self.route_field_key(slot, name, k.mods, k.text.as_deref());
                 if outcome.taken() {
                     if self.open_menu_field().is_some() {
                         self.hover = None;
                         self.clear_all_preedits();
                     }
                     if outcome == FieldOutcome::Edited {
-                        self.on_field_edited(fi);
+                        self.on_field_edited(slot);
                     }
                     return Some(AskEvent::Redraw);
                 }
@@ -594,13 +646,13 @@ impl Asks {
                 && !text.is_empty()
                 && keys::types_text(k.mods)
                 && !text.chars().any(char::is_control)
-                && let Some(entry) = self.field_entry_mut(fi)
+                && let Some(entry) = self.entry_mut(slot)
                 && entry.field.commit_ime(text)
             {
                 if entry.input.is_dragging() {
                     entry.input.cancel();
                 }
-                self.on_field_edited(fi);
+                self.on_field_edited(slot);
                 return Some(AskEvent::Redraw);
             }
         }
@@ -617,21 +669,19 @@ impl Asks {
                 self.activate_hit(Hit::Close, now)
             }
             KeyName::Tab if !k.mods.ctrl && !k.mods.alt => {
-                self.step_focus(!k.mods.shift);
+                self.step_focus(!k.mods.shift, true);
                 Some(AskEvent::Redraw)
             }
             KeyName::Down if k.mods.none() => {
-                self.step_focus(true);
+                self.step_focus(true, false);
                 Some(AskEvent::Redraw)
             }
             KeyName::Up if k.mods.none() => {
-                self.step_focus(false);
+                self.step_focus(false, false);
                 Some(AskEvent::Redraw)
             }
-            KeyName::Left | KeyName::Right
-                if k.mods.none() && !matches!(self.focus, Some(FocusTarget::FieldText(_))) =>
-            {
-                self.step_focus(*name == KeyName::Right);
+            KeyName::Left | KeyName::Right if k.mods.none() && self.focused_field_slot().is_none() => {
+                self.step_focus(*name == KeyName::Right, false);
                 Some(AskEvent::Redraw)
             }
             KeyName::PageDown | KeyName::PageUp if k.mods.none() => {
@@ -653,7 +703,7 @@ impl Asks {
                 }
                 None
             }
-            KeyName::Space if k.mods.none() && !matches!(self.focus, Some(FocusTarget::FieldText(_))) => {
+            KeyName::Space if k.mods.none() && self.focused_field_slot().is_none() => {
                 if k.repeat {
                     return Some(AskEvent::Redraw);
                 }
@@ -673,9 +723,12 @@ impl Asks {
                     return Some(AskEvent::Redraw);
                 }
                 match self.asks.first()? {
-                    Ask::Permission(_) => {
+                    Ask::Permission(perm) => {
                         // Enter never approves a permission unless the user explicitly focused a button.
-                        if let Some(focus) = self.focus {
+                        if self.focus == Some(FocusTarget::RejectField) {
+                            let id = perm.id.clone();
+                            self.submit_reject_reason(id, now)
+                        } else if let Some(focus) = self.focus {
                             self.activate_focus(focus, now)
                         } else {
                             self.notice = Some(("Use Tab or arrow keys to choose an action.".into(), false));
@@ -688,7 +741,7 @@ impl Asks {
                             if single {
                                 self.activate_hit(Hit::SendAnswer, now)
                             } else {
-                                self.step_focus(true);
+                                self.step_focus(true, false);
                                 Some(AskEvent::Redraw)
                             }
                         }
@@ -713,21 +766,24 @@ impl Asks {
         if self.painted_gen != Some(self.card_gen) || self.is_cooling(now) || self.is_pending(now) {
             return None;
         }
-        let Some(FocusTarget::FieldText(fi)) = self.focus else {
-            return None;
-        };
-        let entry = self.field_entry_mut(fi)?;
+        let slot = self.focused_field_slot()?;
+        let entry = self.entry_mut(slot)?;
         let had_preedit = entry.field.preedit().is_some();
         let inserted = entry.field.commit_ime(text);
         if inserted {
             if entry.input.is_dragging() {
                 entry.input.cancel();
             }
-            self.on_field_edited(fi);
+            self.on_field_edited(slot);
             Some(AskEvent::Redraw)
         } else {
             had_preedit.then_some(AskEvent::Redraw)
         }
+    }
+
+    /// Pastes text into the focused card text field (if any).
+    pub fn paste(&mut self, text: &str, now: Instant) -> Option<AskEvent> {
+        self.text(text, now)
     }
 
     /// Input-method preedit composition (`Event::Preedit`).
@@ -738,10 +794,10 @@ impl Asks {
         if self.open_menu_field().is_some() {
             return self.clear_all_preedits().then_some(AskEvent::Redraw);
         }
-        let Some(FocusTarget::FieldText(fi)) = self.focus else {
+        let Some(slot) = self.focused_field_slot() else {
             return self.clear_all_preedits().then_some(AskEvent::Redraw);
         };
-        let entry = self.field_entry_mut(fi)?;
+        let entry = self.entry_mut(slot)?;
         let outcome = entry.input.preedit(&mut entry.field, preedit);
         outcome.redraw().then_some(AskEvent::Redraw)
     }
@@ -770,8 +826,55 @@ impl Asks {
         self.drafts.get_mut(&id)
     }
 
-    fn field_entry_mut(&mut self, fi: usize) -> Option<&mut TextEntry> {
-        self.front_draft_mut()?.fields.get_mut(fi)?.text_entry_mut()
+    fn front_reject_entry(&self) -> Option<&TextEntry> {
+        match self.asks.first()? {
+            Ask::Permission(perm) => self.reject_fields.get(&perm.id),
+            Ask::Form(_) => None,
+        }
+    }
+
+    fn front_reject_entry_mut(&mut self) -> Option<&mut TextEntry> {
+        let id = match self.asks.first()? {
+            Ask::Permission(perm) => perm.id.clone(),
+            Ask::Form(_) => return None,
+        };
+        self.reject_fields.get_mut(&id)
+    }
+
+    fn focused_field_slot(&self) -> Option<FieldSlot> {
+        match self.focus {
+            Some(FocusTarget::FieldText(fi)) => Some(FieldSlot::Form(fi)),
+            Some(FocusTarget::RejectField) => Some(FieldSlot::Reject),
+            _ => None,
+        }
+    }
+
+    fn front_field_slots(&self) -> Vec<FieldSlot> {
+        match self.asks.first() {
+            Some(Ask::Permission(_)) => vec![FieldSlot::Reject],
+            Some(Ask::Form(_)) => self.front_draft().map_or_else(Vec::new, |d| {
+                d.fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| f.text_entry().is_some().then_some(FieldSlot::Form(i)))
+                    .collect()
+            }),
+            None => Vec::new(),
+        }
+    }
+
+    fn entry(&self, slot: FieldSlot) -> Option<&TextEntry> {
+        match slot {
+            FieldSlot::Form(fi) => self.front_draft()?.fields.get(fi)?.text_entry(),
+            FieldSlot::Reject => self.front_reject_entry(),
+        }
+    }
+
+    fn entry_mut(&mut self, slot: FieldSlot) -> Option<&mut TextEntry> {
+        match slot {
+            FieldSlot::Form(fi) => self.front_draft_mut()?.fields.get_mut(fi)?.text_entry_mut(),
+            FieldSlot::Reject => self.front_reject_entry_mut(),
+        }
     }
 
     fn is_cooling(&self, now: Instant) -> bool {
@@ -808,120 +911,107 @@ impl Asks {
         self.painted.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
-    fn open_menu_field(&self) -> Option<usize> {
-        let draft = self.front_draft()?;
-        draft
-            .fields
-            .iter()
-            .enumerate()
-            .find_map(|(i, f)| f.text_entry().is_some_and(|e| e.input.menu_open()).then_some(i))
+    fn open_menu_field(&self) -> Option<FieldSlot> {
+        self.front_field_slots().into_iter().find(|&slot| self.entry(slot).is_some_and(|e| e.input.menu_open()))
     }
 
-    fn active_field_menu_or_drag(&self) -> Option<usize> {
-        let draft = self.front_draft()?;
-        draft.fields.iter().enumerate().find_map(|(i, f)| {
-            f.text_entry().is_some_and(|e| e.input.menu_open() || e.input.is_dragging()).then_some(i)
-        })
+    fn active_field_menu_or_drag(&self) -> Option<FieldSlot> {
+        self.front_field_slots()
+            .into_iter()
+            .find(|&slot| self.entry(slot).is_some_and(|e| e.input.menu_open() || e.input.is_dragging()))
     }
 
-    fn cancel_all_fields(&mut self) -> bool {
-        let mut closed = false;
-        for draft in self.drafts.values_mut() {
-            for field in &mut draft.fields {
-                if let Some(entry) = field.text_entry_mut() {
-                    closed |= entry.input.cancel();
-                }
-            }
-        }
-        closed
-    }
-
-    fn clear_all_preedits(&mut self) -> bool {
+    fn with_all_entries_mut(&mut self, mut f: impl FnMut(&mut TextEntry) -> bool) -> bool {
         let mut changed = false;
+        for entry in self.reject_fields.values_mut() {
+            changed |= f(entry);
+        }
         for draft in self.drafts.values_mut() {
             for field in &mut draft.fields {
                 if let Some(entry) = field.text_entry_mut() {
-                    changed |= entry.field.set_preedit(None);
+                    changed |= f(entry);
                 }
             }
         }
         changed
     }
 
+    fn cancel_all_fields(&mut self) -> bool {
+        self.with_all_entries_mut(|e| e.input.cancel())
+    }
+
+    fn clear_all_preedits(&mut self) -> bool {
+        self.with_all_entries_mut(|e| e.field.set_preedit(None))
+    }
+
+    fn with_entry_area(
+        &mut self,
+        slot: FieldSlot,
+        f: impl FnOnce(&mut TextEntry, &mut mdshared_ui::gfx::Gfx, FieldArea) -> FieldOutcome,
+    ) -> FieldOutcome {
+        let Some(entry) = self.entry_mut(slot) else {
+            return FieldOutcome::Unused;
+        };
+        let area = entry.area.unwrap_or_else(empty_field_area);
+        with_gfx(|gfx| f(entry, gfx, area))
+    }
+
     fn route_field_press(
         &mut self,
-        fi: usize,
+        slot: FieldSlot,
         at: (f32, f32),
         button: Button,
         mods: Mods,
         now: Instant,
     ) -> FieldOutcome {
-        let Some(entry) = self.field_entry_mut(fi) else {
-            return FieldOutcome::Unused;
-        };
-        let area = entry.area.unwrap_or_else(empty_field_area);
-        with_gfx(|gfx| match button {
-            Button::Left => entry.input.press(&mut entry.field, gfx, area, at, mods, now),
-            Button::Right => entry.input.secondary_press(&mut entry.field, gfx, area, at, now),
-            _ => entry.input.other_press(at),
+        self.with_entry_area(slot, |e, gfx, area| match button {
+            Button::Left => e.input.press(&mut e.field, gfx, area, at, mods, now),
+            Button::Right => e.input.secondary_press(&mut e.field, gfx, area, at, now),
+            _ => e.input.other_press(at),
         })
     }
 
-    fn route_field_move(&mut self, fi: usize, at: (f32, f32), now: Instant) -> FieldOutcome {
-        let Some(entry) = self.field_entry_mut(fi) else {
-            return FieldOutcome::Unused;
-        };
-        let area = entry.area.unwrap_or_else(empty_field_area);
-        with_gfx(|gfx| entry.input.pointer_move(&mut entry.field, gfx, area, at, now))
+    fn route_field_move(&mut self, slot: FieldSlot, at: (f32, f32), now: Instant) -> FieldOutcome {
+        self.with_entry_area(slot, |e, gfx, area| e.input.pointer_move(&mut e.field, gfx, area, at, now))
     }
 
-    fn route_field_release(&mut self, fi: usize, at: (f32, f32), now: Instant) -> FieldOutcome {
-        let Some(entry) = self.field_entry_mut(fi) else {
-            return FieldOutcome::Unused;
-        };
-        let area = entry.area.unwrap_or_else(empty_field_area);
-        with_gfx(|gfx| entry.input.release(&mut entry.field, gfx, area, at, now))
+    fn route_field_release(&mut self, slot: FieldSlot, at: (f32, f32), now: Instant) -> FieldOutcome {
+        self.with_entry_area(slot, |e, gfx, area| e.input.release(&mut e.field, gfx, area, at, now))
     }
 
-    fn route_field_key(&mut self, fi: usize, name: &KeyName, mods: Mods, typed: Option<&str>) -> FieldOutcome {
-        let Some(entry) = self.field_entry_mut(fi) else {
-            return FieldOutcome::Unused;
-        };
-        let area = entry.area.unwrap_or_else(empty_field_area);
-        with_gfx(|gfx| entry.input.key(&mut entry.field, gfx, area, name, mods, typed))
+    fn route_field_key(&mut self, slot: FieldSlot, name: &KeyName, mods: Mods, typed: Option<&str>) -> FieldOutcome {
+        self.with_entry_area(slot, |e, gfx, area| e.input.key(&mut e.field, gfx, area, name, mods, typed))
     }
 
     fn route_all_fields_press(&mut self, at: (f32, f32), button: Button, mods: Mods, now: Instant) -> Option<AskEvent> {
-        let count = self.front_draft().map_or(0, |d| d.fields.len());
-        let mut taken_by: Option<(usize, FieldOutcome)> = None;
-        for fi in 0..count {
-            let has_text = self.front_draft().and_then(|d| d.fields.get(fi)).is_some_and(|f| f.text_entry().is_some());
-            if !has_text {
-                continue;
-            }
-            let outcome = self.route_field_press(fi, at, button, mods, now);
+        let slots = self.front_field_slots();
+        let mut taken_by: Option<(FieldSlot, FieldOutcome)> = None;
+        for slot in slots {
+            let outcome = self.route_field_press(slot, at, button, mods, now);
             if outcome.taken() && taken_by.is_none() {
-                taken_by = Some((fi, outcome));
+                taken_by = Some((slot, outcome));
             }
         }
-        let (fi, outcome) = taken_by?;
+        let (slot, outcome) = taken_by?;
         self.pressed = None;
-        if self.focus != Some(FocusTarget::FieldText(fi)) {
+        let target = slot.focus_target();
+        if self.focus != Some(target) {
             self.clear_all_preedits();
-            self.focus = Some(FocusTarget::FieldText(fi));
+            self.focus = Some(target);
         }
         if self.open_menu_field().is_some() {
             self.hover = None;
             self.clear_all_preedits();
         }
         if outcome == FieldOutcome::Edited || outcome == FieldOutcome::Focus {
-            self.on_field_edited(fi);
+            self.on_field_edited(slot);
         }
         Some(AskEvent::Redraw)
     }
 
-    fn on_field_edited(&mut self, fi: usize) {
+    fn on_field_edited(&mut self, slot: FieldSlot) {
         self.notice = None;
+        let FieldSlot::Form(fi) = slot else { return };
         let Some(draft) = self.front_draft_mut() else { return };
         if let Some(m) = draft.missing.get_mut(fi) {
             *m = false;
@@ -949,6 +1039,7 @@ impl Asks {
                     stops.push(FocusTarget::AlwaysAllow);
                 }
                 stops.push(FocusTarget::Reject);
+                stops.push(FocusTarget::RejectField);
             }
             Ask::Form(form) => match &form.fields {
                 None => {
@@ -981,7 +1072,7 @@ impl Asks {
         stops
     }
 
-    fn step_focus(&mut self, forward: bool) {
+    fn step_focus(&mut self, forward: bool, exit_at_edge: bool) {
         let stops = self.focus_stops();
         if stops.is_empty() {
             self.focus = None;
@@ -989,17 +1080,21 @@ impl Asks {
         }
         let prev = self.focus;
         let next = match prev.and_then(|f| stops.iter().position(|&s| s == f)) {
-            Some(i) if forward => stops[(i + 1) % stops.len()],
-            Some(i) => stops[(i + stops.len() - 1) % stops.len()],
-            None if forward => stops[0],
-            None => stops[stops.len() - 1],
+            Some(i) if forward && i + 1 == stops.len() && exit_at_edge => None,
+            Some(0) if !forward && exit_at_edge => None,
+            Some(i) if forward => Some(stops[(i + 1) % stops.len()]),
+            Some(i) => Some(stops[(i + stops.len() - 1) % stops.len()]),
+            None if forward => Some(stops[0]),
+            None => Some(stops[stops.len() - 1]),
         };
-        if prev != Some(next) {
+        if prev != next {
             self.clear_all_preedits();
         }
-        self.focus = Some(next);
+        self.focus = next;
         self.notice = None;
-        self.scroll_focus_into_view(next);
+        if let Some(target) = next {
+            self.scroll_focus_into_view(target);
+        }
     }
 
     fn scroll_focus_into_view(&mut self, target: FocusTarget) {
@@ -1023,6 +1118,7 @@ impl Asks {
             FocusTarget::AllowOnce => Hit::AllowOnce,
             FocusTarget::AlwaysAllow => Hit::AlwaysAllow,
             FocusTarget::Reject => Hit::Reject,
+            FocusTarget::RejectField => Hit::RejectSend,
             FocusTarget::FieldOption(fi, oi) => Hit::FieldOption(fi, oi),
             FocusTarget::FieldText(fi) => Hit::FieldText(fi),
             FocusTarget::FieldYesNo(fi, yes) => Hit::FieldYesNo(fi, yes),
@@ -1041,13 +1137,17 @@ impl Asks {
                 if !self.well_expanded {
                     self.well_scroll = 0.0;
                 }
+                self.focus = Some(FocusTarget::ToggleExpand);
                 Some(AskEvent::Redraw)
             }
-            (Ask::Permission(perm), Hit::AllowOnce) => self.send_permission(perm.id, Decision::Once, now),
+            (Ask::Permission(perm), Hit::AllowOnce) => self.send_permission(perm.id, Decision::Once, None, now),
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {
-                self.send_permission(perm.id, Decision::Always, now)
+                self.send_permission(perm.id, Decision::Always, None, now)
             }
-            (Ask::Permission(perm), Hit::Reject | Hit::Close) => self.send_permission(perm.id, Decision::Reject, now),
+            (Ask::Permission(perm), Hit::Reject | Hit::Close) => {
+                self.send_permission(perm.id, Decision::Reject, None, now)
+            }
+            (Ask::Permission(perm), Hit::RejectSend) => self.submit_reject_reason(perm.id, now),
             (Ask::Form(_), Hit::OpenTerminal) => Some(AskEvent::Terminal),
             (Ask::Form(form), Hit::Dismiss | Hit::Close) => {
                 self.mark_pending(form.id.clone(), now);
@@ -1075,6 +1175,7 @@ impl Asks {
                     }
                     _ => return None,
                 }
+                self.focus = Some(FocusTarget::FieldOption(fi, oi));
                 self.notice = None;
                 Some(AskEvent::Redraw)
             }
@@ -1092,6 +1193,7 @@ impl Asks {
                         *val = Some(yes);
                     }
                 }
+                self.focus = Some(FocusTarget::FieldYesNo(fi, yes));
                 self.notice = None;
                 Some(AskEvent::Redraw)
             }
@@ -1100,9 +1202,23 @@ impl Asks {
         }
     }
 
-    fn send_permission(&mut self, id: String, decision: Decision, now: Instant) -> Option<AskEvent> {
+    fn send_permission(
+        &mut self,
+        id: String,
+        decision: Decision,
+        message: Option<String>,
+        now: Instant,
+    ) -> Option<AskEvent> {
         self.mark_pending(id.clone(), now);
-        Some(AskEvent::Command(Command::Permission { id, decision }))
+        Some(AskEvent::Command(Command::Permission { id, decision, message }))
+    }
+
+    fn submit_reject_reason(&mut self, id: String, now: Instant) -> Option<AskEvent> {
+        let trimmed = self.reject_fields.get(&id).map(|e| e.field.text().trim().to_owned()).unwrap_or_default();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.send_permission(id, Decision::Reject, Some(trimmed), now)
     }
 
     fn mark_pending(&mut self, id: String, now: Instant) {

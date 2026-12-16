@@ -193,9 +193,7 @@ impl AppState {
                     Some(Target::Tab(id) | Target::TabClose(id)) if button == Button::Right && !fixed(id) => {
                         self.tab_menu(id, Rect::new(x, y, 0.0, 0.0));
                     }
-                    _ if self.opencode_chat_active()
-                        && (self.opencode_chat_overlay_open() || self.opencode_chat_area.contains(x, y)) =>
-                    {
+                    _ if self.opencode_chat_active() && self.opencode_chat_area.contains(x, y) => {
                         self.opencode_chat_press(cx, x, y, button, clicks);
                     }
                     Some(Target::Terminal) => self.term_press(x, y, button, clicks, cx.mods()),
@@ -308,6 +306,31 @@ impl AppState {
                     self.after_search();
                 }
             }),
+            Event::Preedit(p) => {
+                if self.terminal_shown()
+                    && self.nothing_over()
+                    && !self.picture_overlay()
+                    && self.opencode_chat_active()
+                {
+                    self.opencode_chat_preedit(cx, p);
+                } else {
+                    return;
+                }
+            }
+            Event::ImeDisabled => {
+                if self.terminal_shown()
+                    && self.nothing_over()
+                    && !self.picture_overlay()
+                    && self.opencode_chat_active()
+                {
+                    self.opencode_chat_ime_disabled(cx);
+                } else {
+                    return;
+                }
+            }
+            Event::PressLost { .. } => {
+                self.pointer_lost();
+            }
             Event::Focus(false) => {
                 self.pointer_lost();
                 self.usage.popup = Default::default();

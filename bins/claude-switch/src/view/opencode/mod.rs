@@ -2,9 +2,6 @@
 //! `Model::in_memory`, outgoing messages under the conversation, the cards for what OpenCode asks,
 //! and the message box with model/agent pickers.
 
-// Built in parts; taken out when the tab uses it.
-#![allow(dead_code)]
-
 mod asks;
 mod composer;
 #[cfg(test)]
@@ -17,7 +14,7 @@ use mdshared_ui::anim::Animator;
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Face, Painter, Rect, mix};
 use mdshared_ui::glyph;
-use mdshared_ui::host::Button;
+use mdshared_ui::host::{Button, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::Menu;
 use mdshared_ui::termview::Scheme;
@@ -25,13 +22,17 @@ use mdshared_ui::textfield::{EditLabels, FieldArea, FieldColors, FieldHit, Field
 use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
-use crate::opencode_chat::types::{Ask, Attach, Command, LinkState, Port, RunState, SendState, Status, Unsent, Update};
+use crate::opencode_chat::types::{
+    Attach, Command, LinkState, Outgoing, Port, RunState, SendState, Status, Unsent, Update,
+};
+use crate::opencode_chat_tab::{ChatPane, Drained, DrawCtx, HostAction, InputOutcome};
 use crate::termfind::{Bar as FindBar, FindControl};
 use crate::view::look;
 use crate::view::model::Model;
 use crate::view::ui::{self, Reading, Ui};
 use crate::view::working::Footer;
 
+use self::asks::{AskEvent, Asks};
 use self::composer::{Composer, ComposerAction};
 
 /// Height of the quiet one-line `Status.notice` strip under the composer box.
@@ -56,55 +57,6 @@ pub enum PaneEvent {
     Redraw,
 }
 
-/// What the asks cards (`view/opencode/asks.rs`) ask `OpenCodePane` to perform.
-#[derive(Clone, Debug, PartialEq)]
-pub enum AskEvent {
-    Command(Command),
-    Terminal,
-    Redraw,
-}
-
-/// Interface to the permission/question cards built separately in `view/opencode/asks.rs`.
-/// Joining the real `asks::Asks` is implementing this trait for it and passing it in `new`.
-trait AskCards {
-    fn set(&mut self, asks: &[Ask]);
-    fn height(&mut self, width: f32, p: &mut Painter) -> f32;
-    fn draw(&mut self, p: &mut Painter, area: Rect, pal: &Palette);
-    fn key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, repeat: bool) -> Option<AskEvent>;
-    fn text(&mut self, text: &str) -> Option<AskEvent>;
-    fn pointer_move(&mut self, x: f32, y: f32) -> Option<AskEvent>;
-    fn pointer_press(&mut self, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Option<AskEvent>;
-    fn pointer_release(&mut self, x: f32, y: f32, button: Button, mods: Mods) -> Option<AskEvent>;
-    fn lost(&mut self);
-}
-
-#[derive(Default)]
-struct StubAsks;
-
-impl AskCards for StubAsks {
-    fn set(&mut self, _asks: &[Ask]) {}
-    fn height(&mut self, _width: f32, _p: &mut Painter) -> f32 {
-        0.0
-    }
-    fn draw(&mut self, _p: &mut Painter, _area: Rect, _pal: &Palette) {}
-    fn key(&mut self, _name: Option<&KeyName>, _mods: Mods, _text: Option<&str>, _repeat: bool) -> Option<AskEvent> {
-        None
-    }
-    fn text(&mut self, _text: &str) -> Option<AskEvent> {
-        None
-    }
-    fn pointer_move(&mut self, _x: f32, _y: f32) -> Option<AskEvent> {
-        None
-    }
-    fn pointer_press(&mut self, _x: f32, _y: f32, _button: Button, _clicks: u32, _mods: Mods) -> Option<AskEvent> {
-        None
-    }
-    fn pointer_release(&mut self, _x: f32, _y: f32, _button: Button, _mods: Mods) -> Option<AskEvent> {
-        None
-    }
-    fn lost(&mut self) {}
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OutgoingHit {
     Resend(String),
@@ -123,13 +75,9 @@ struct OutgoingRowLayout {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PaneLayout {
-    area: Rect,
-    column: (f32, f32),
     conv: Rect,
     outgoing: Rect,
     asks: Rect,
-    notice_line: Rect,
-    welcome: Rect,
 }
 
 pub struct OpenCodePane {
@@ -138,8 +86,11 @@ pub struct OpenCodePane {
     model: Model,
     ui: Ui,
     status: Status,
+    /// Unsent messages merged from a duplicate saved tab row for this already-open session;
+    /// kept visible as uncertain so they are neither lost nor sent automatically.
+    extra_unsent: Vec<Outgoing>,
     composer: Composer,
-    asks: Box<dyn AskCards>,
+    asks: Asks,
     layout: PaneLayout,
     outgoing_hits: Vec<(Rect, OutgoingHit)>,
     outgoing_hover: Option<OutgoingHit>,
@@ -167,10 +118,6 @@ pub struct OpenCodePane {
 
 impl OpenCodePane {
     pub fn new(port: Box<dyn Port>, folder: PathBuf, draft: String) -> Self {
-        Self::with_asks(port, folder, draft, Box::new(StubAsks))
-    }
-
-    fn with_asks(port: Box<dyn Port>, folder: PathBuf, draft: String, asks: Box<dyn AskCards>) -> Self {
         let mut ui = Ui::default();
         ui.set_chat(true);
         let mut pane = Self {
@@ -179,8 +126,9 @@ impl OpenCodePane {
             model: Model::in_memory(),
             ui,
             status: Status::default(),
+            extra_unsent: Vec::new(),
             composer: Composer::new(draft),
-            asks,
+            asks: Asks::default(),
             layout: PaneLayout::default(),
             outgoing_hits: Vec::new(),
             outgoing_hover: None,
@@ -248,6 +196,7 @@ impl OpenCodePane {
                     }
                     self.model.has_earlier = st.has_earlier;
                     self.model.loaded = st.loaded;
+                    self.extra_unsent.retain(|e| !st.outgoing.iter().any(|o| o.id == e.id));
                     self.asks.set(&st.asks);
                     self.status = *st;
                     changed = true;
@@ -266,13 +215,18 @@ impl OpenCodePane {
 
     /// The tab's saved row: folder, session, project, and unsent messages (never queued ones).
     pub fn attach(&self) -> Attach {
-        let unsent = self
+        let mut unsent: Vec<Unsent> = self
             .status
             .outgoing
             .iter()
             .filter(|o| !matches!(o.state, SendState::Queued))
             .map(|o| Unsent { id: o.id.clone(), text: o.text.clone() })
             .collect();
+        for o in &self.extra_unsent {
+            if !unsent.iter().any(|u| u.id == o.id) {
+                unsent.push(Unsent { id: o.id.clone(), text: o.text.clone() });
+            }
+        }
         Attach {
             folder: self.folder.clone(),
             session: self.status.session.clone(),
@@ -281,6 +235,26 @@ impl OpenCodePane {
         }
     }
 
+    /// Merges a saved draft and unsent messages from a duplicate tab row for the same session
+    /// without sending anything by itself.
+    pub fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
+        if let Some(d) = draft.filter(|s| !s.trim().is_empty())
+            && self.composer.text().trim() != d.trim()
+        {
+            self.composer.put_back(d);
+        }
+        for u in unsent {
+            if u.id.is_empty() || u.text.is_empty() {
+                continue;
+            }
+            if self.status.outgoing.iter().any(|o| o.id == u.id) || self.extra_unsent.iter().any(|o| o.id == u.id) {
+                continue;
+            }
+            self.extra_unsent.push(Outgoing { id: u.id.clone(), text: u.text.clone(), state: SendState::Uncertain });
+        }
+    }
+
+    #[cfg(test)]
     pub fn status(&self) -> &Status {
         &self.status
     }
@@ -316,6 +290,7 @@ impl OpenCodePane {
             self.ui.scroll_deadline(),
             self.ui.find_deadline(),
             self.composer.deadline(),
+            self.asks.deadline(),
             self.find_input.deadline(),
             self.working_deadline,
             self.anim_deadline,
@@ -333,6 +308,9 @@ impl OpenCodePane {
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = self.drain();
         changed |= self.composer.tick(now);
+        if let Some(ev) = self.asks.tick(now) {
+            changed |= self.handle_ask_event(Some(ev)).is_some();
+        }
         if self.find_field_rect.w > 0.0 {
             let area = self.find_field_area();
             if let Some(find) = self.ui.find_mut() {
@@ -340,7 +318,11 @@ impl OpenCodePane {
                 changed |= o.redraw();
             }
         }
-        if self.working_deadline.is_some_and(|due| now >= due) {
+        if self.working_deadline.is_some_and(|due| now >= due)
+            || self.anim_deadline.is_some_and(|due| now >= due)
+            || self.ui.scroll_deadline().is_some_and(|due| now >= due)
+            || self.ui.find_deadline().is_some_and(|due| now >= due)
+        {
             changed = true;
         }
         changed
@@ -349,6 +331,9 @@ impl OpenCodePane {
     pub fn ime_caret(&self) -> Option<Rect> {
         if self.find_focused() && self.find_field_rect.w > 0.0 {
             return Some(self.find_field_rect);
+        }
+        if self.asks.has_focus() {
+            return self.asks.ime_rect();
         }
         self.composer.ime_caret()
     }
@@ -368,7 +353,7 @@ impl OpenCodePane {
         changed |= self.composer.cancel();
         changed |= self.find_input.cancel();
         self.ui.pointer_lost();
-        self.asks.lost();
+        changed |= self.asks.lost().is_some();
         changed
     }
 
@@ -378,6 +363,7 @@ impl OpenCodePane {
         self.find_hover = None;
         self.composer.pointer_left();
         self.ui.pointer_left();
+        self.asks.pointer_move(-1.0, -1.0, Instant::now());
         true
     }
 
@@ -456,15 +442,7 @@ impl OpenCodePane {
             (conv_r, Rect::default(), out_r, asks_r, comp_top, notice_r)
         };
 
-        self.layout = PaneLayout {
-            area,
-            column,
-            conv: conv_rect,
-            outgoing: outgoing_rect,
-            asks: asks_rect,
-            notice_line: notice_line_rect,
-            welcome: welcome_rect,
-        };
+        self.layout = PaneLayout { conv: conv_rect, outgoing: outgoing_rect, asks: asks_rect };
 
         // Paint page background so gaps between conversation, outgoing band, asks and composer match.
         p.fill(area, pal.page);
@@ -484,13 +462,8 @@ impl OpenCodePane {
         // 2. Outgoing messages directly under the conversation.
         self.draw_outgoing(p, pal, outgoing_rect, &outgoing_rows, bg_mouse);
 
-        // 3. Permission / form ask cards above the composer.
-        if asks_rect.h > 0.0 {
-            self.asks.draw(p, asks_rect, pal);
-        }
-
-        // 4. Composer box.
-        let composer_focused = focused && !self.find_focused() && !self.popup_open();
+        // 3. Composer box.
+        let composer_focused = focused && !self.find_focused() && !self.asks.has_focus() && !self.popup_open();
         self.composer.draw(
             p,
             pal,
@@ -503,12 +476,17 @@ impl OpenCodePane {
             self.blink,
         );
 
-        // 5. Quiet one-line `Status.notice` under the box.
+        // 4. Quiet one-line `Status.notice` under the box.
         if let Some(notice) = notice_text
             && notice_line_rect.h > 0.0
             && notice_line_rect.w > 8.0
         {
             p.text(Face::Ui, 11.5, notice_line_rect.x, notice_line_rect.cy(), &notice, pal.muted, notice_line_rect.w);
+        }
+
+        // 5. Permission / form ask cards drawn after the composer so an open edit menu lies on top.
+        if asks_rect.h > 0.0 {
+            self.asks.draw(p, asks_rect, pal);
         }
 
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu.
@@ -523,11 +501,14 @@ impl OpenCodePane {
     }
 
     fn is_welcome(&self) -> bool {
-        self.model.items.is_empty() && self.status.outgoing.is_empty() && self.status.asks.is_empty()
+        self.model.items.is_empty()
+            && self.status.outgoing.is_empty()
+            && self.extra_unsent.is_empty()
+            && self.status.asks.is_empty()
     }
 
     fn empty_conversation_line(&self) -> Option<&'static str> {
-        if !self.model.items.is_empty() || !self.status.outgoing.is_empty() {
+        if !self.model.items.is_empty() || !self.status.outgoing.is_empty() || !self.extra_unsent.is_empty() {
             return None;
         }
         match self.status.link {
@@ -604,8 +585,8 @@ impl OpenCodePane {
     }
 
     fn measure_outgoing(&self, p: &mut Painter, col_w: f32) -> Vec<OutgoingRowLayout> {
-        let mut out = Vec::with_capacity(self.status.outgoing.len());
-        for item in &self.status.outgoing {
+        let mut out = Vec::with_capacity(self.status.outgoing.len() + self.extra_unsent.len());
+        for item in self.status.outgoing.iter().chain(&self.extra_unsent) {
             let bubble_text = single_line_preview(&item.text, OUTGOING_BUBBLE_CHARS);
             let (note, warn, buttons) = match &item.state {
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
@@ -869,7 +850,7 @@ impl OpenCodePane {
     }
 
     fn popup_open(&self) -> bool {
-        self.conv_menu.is_some() || self.find_input.menu_open() || self.composer.popup_open()
+        self.conv_menu.is_some() || self.find_input.menu_open() || self.composer.popup_open() || self.asks.menu_open()
     }
 
     fn find_focused(&self) -> bool {
@@ -940,8 +921,11 @@ impl OpenCodePane {
     }
 
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
-        if self.conv_menu.is_some() || self.find_input.menu_open() {
+        if self.conv_menu.is_some() || self.find_input.menu_open() || self.asks.menu_open() {
             return Cursor::Default;
+        }
+        if let Some(c) = self.asks.cursor_at(x, y) {
+            return c;
         }
         if let Some(c) = self.composer.cursor(x, y) {
             return c;
@@ -976,6 +960,10 @@ impl OpenCodePane {
                 }
             }
         }
+        if self.asks.menu_open() {
+            let ev = self.asks.pointer_move(x, y, now);
+            return self.handle_ask_event(ev);
+        }
         if self.composer.popup_open() {
             let act = self.composer.pointer_move(x, y, now);
             return self.handle_composer_action(act);
@@ -994,10 +982,13 @@ impl OpenCodePane {
         }
 
         if self.layout.asks.h > 0.0
-            && self.layout.asks.contains(x, y)
-            && let Some(ev) = self.asks.pointer_move(x, y)
+            && let Some(ev) = self.asks.pointer_move(x, y, now)
         {
-            return self.handle_ask_event(Some(ev));
+            let handled = self.handle_ask_event(Some(ev));
+            if self.layout.asks.contains(x, y) {
+                return handled;
+            }
+            redraw |= handled.is_some();
         }
 
         let comp = self.composer.pointer_move(x, y, now);
@@ -1055,16 +1046,23 @@ impl OpenCodePane {
             }
         }
 
-        // 3. Composer popups (model/agent picker or editor context menu).
+        // 3. Open ask-card field edit menu takes every press first (and dismisses on outside click).
+        if self.asks.menu_open() {
+            let ev = self.asks.pointer_press(x, y, button, mods, now);
+            return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
+        }
+
+        // 4. Composer popups (model/agent picker or editor context menu).
         if self.composer.popup_open() {
             let act = self.composer.pointer_press((x, y), button, mods, now, &self.status);
             return self.handle_composer_action(act);
         }
 
-        // 4. Find bar.
+        // 5. Find bar.
         if let Some(ctrl) = self.hit_find(x, y) {
             self.conv_focused = false;
             self.ui.blur();
+            self.asks.clear_focus();
             if let Some(find) = self.ui.find_mut() {
                 find.focused = true;
             }
@@ -1095,12 +1093,16 @@ impl OpenCodePane {
         // Press elsewhere blurs find bar (keeps it open, matching Claude's Chat).
         self.blur_find();
 
-        // 5. Ask cards.
+        // 6. Ask cards.
         if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
             self.conv_focused = false;
             self.ui.blur();
-            let ev = self.asks.pointer_press(x, y, button, clicks, mods);
+            let ev = self.asks.pointer_press(x, y, button, mods, now);
             return self.handle_ask_event(ev).or(Some(PaneEvent::Redraw));
+        }
+        // Pressing outside an ask card releases card keyboard focus so the box or conversation owns it.
+        if !self.asks.is_empty() && self.asks.has_focus() {
+            self.asks.pointer_press(x, y, button, mods, now);
         }
 
         // 6. Outgoing message buttons.
@@ -1163,8 +1165,22 @@ impl OpenCodePane {
         {
             if self.hit_outgoing(x, y).as_ref() == Some(&hit) {
                 match hit {
-                    OutgoingHit::Resend(id) => self.port.send(Command::Resend(id)),
-                    OutgoingHit::TakeBack(id) => self.port.send(Command::TakeBack(id)),
+                    OutgoingHit::Resend(id) => {
+                        if let Some(pos) = self.extra_unsent.iter().position(|o| o.id == id) {
+                            let item = self.extra_unsent.remove(pos);
+                            self.port.send(Command::Send(item.text));
+                        } else {
+                            self.port.send(Command::Resend(id));
+                        }
+                    }
+                    OutgoingHit::TakeBack(id) => {
+                        if let Some(pos) = self.extra_unsent.iter().position(|o| o.id == id) {
+                            let item = self.extra_unsent.remove(pos);
+                            self.composer.put_back(&item.text);
+                        } else {
+                            self.port.send(Command::TakeBack(id));
+                        }
+                    }
                 }
             }
             return Some(PaneEvent::Redraw);
@@ -1176,7 +1192,7 @@ impl OpenCodePane {
         }
 
         if self.layout.asks.h > 0.0
-            && let Some(ev) = self.asks.pointer_release(x, y, button, mods)
+            && let Some(ev) = self.asks.pointer_release(x, y, button, now)
         {
             return self.handle_ask_event(Some(ev));
         }
@@ -1202,9 +1218,17 @@ impl OpenCodePane {
             let o = self.find_input.wheel((x, y), -dy);
             return o.redraw().then_some(PaneEvent::Redraw);
         }
+        if self.asks.menu_open() {
+            let ev = self.asks.wheel(x, y, dy);
+            return self.handle_ask_event(ev);
+        }
         let comp = self.composer.wheel(x, y, dx, dy);
         if comp.taken() {
             return self.handle_composer_action(comp);
+        }
+        if self.layout.asks.h > 0.0 && self.layout.asks.contains(x, y) {
+            let ev = self.asks.wheel(x, y, dy);
+            return self.handle_ask_event(ev);
         }
         if self.layout.conv.contains(x, y) || self.layout.outgoing.contains(x, y) {
             return self.ui.wheel(x, y, dy).then_some(PaneEvent::Redraw);
@@ -1261,6 +1285,7 @@ impl OpenCodePane {
             && crate::termkeys::is_find(name, mods)
             && !self.is_welcome()
         {
+            self.asks.clear_focus();
             self.ui.find_open();
             self.conv_focused = false;
             return Some(PaneEvent::Redraw);
@@ -1271,11 +1296,30 @@ impl OpenCodePane {
             return self.find_key(name, mods, text, now);
         }
 
-        // 5. Ask cards when visible.
-        if !self.status.asks.is_empty()
-            && let Some(ev) = self.asks.key(name, mods, text, repeat)
+        // 5. Ask cards ONLY when the card itself has keyboard focus (user moved to it with Tab/Up
+        // or clicked it). Keys typed while the message box has focus must never answer or reject a card.
+        if self.asks.has_focus() {
+            let kp = KeyPress { name: name.cloned(), mods, text: text.map(str::to_owned), repeat };
+            let ev = self.asks.key(&kp, now);
+            return self.handle_ask_event(ev);
+        }
+
+        // Tab/Shift+Tab (or Up in an empty box) moves keyboard focus from the message box to the card.
+        if !self.asks.is_empty()
+            && let Some(name) = name
         {
-            return self.handle_ask_event(Some(ev));
+            if *name == KeyName::Tab && !mods.ctrl && !mods.alt && self.asks.enter_focus(!mods.shift) {
+                self.conv_focused = false;
+                return Some(PaneEvent::Redraw);
+            }
+            if *name == KeyName::Up
+                && mods.none()
+                && !self.conv_focused
+                && self.composer.text().is_empty()
+                && self.asks.enter_focus(false)
+            {
+                return Some(PaneEvent::Redraw);
+            }
         }
 
         // 6. Conversation selection copy/select-all/escape when conversation owns it.
@@ -1323,6 +1367,16 @@ impl OpenCodePane {
             let shift = Mods { shift: true, ..Mods::default() };
             return self.find_key(Some(&KeyName::F(10)), shift, None, now);
         }
+        if self.asks.has_focus() {
+            let kp = KeyPress {
+                name: Some(KeyName::F(10)),
+                mods: Mods { shift: true, ..Mods::default() },
+                text: None,
+                repeat: false,
+            };
+            let ev = self.asks.key(&kp, now);
+            return self.handle_ask_event(ev);
+        }
         let act = self.composer.menu_key();
         self.handle_composer_action(act)
     }
@@ -1340,14 +1394,32 @@ impl OpenCodePane {
             }
             return o.redraw().then_some(PaneEvent::Redraw);
         }
-        if !self.status.asks.is_empty()
-            && !self.composer.popup_open()
-            && let Some(ev) = self.asks.text(text)
-        {
-            return self.handle_ask_event(Some(ev));
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.text(text, now);
+            return self.handle_ask_event(ev);
         }
         let act = self.composer.text_input(text);
         self.handle_composer_action(act)
+    }
+
+    pub fn paste(&mut self, text: &str, html: Option<&str>, now: Instant) -> Option<PaneEvent> {
+        if text.is_empty() {
+            return None;
+        }
+        if self.find_focused()
+            && let Some(find) = self.ui.find_mut()
+        {
+            let o = self.find_input.text(&mut find.field, text);
+            if o == FieldOutcome::Edited {
+                self.ui.find_edited(now);
+            }
+            return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.paste(text, now);
+            return self.handle_ask_event(ev);
+        }
+        self.composer.paste_text(text.to_owned(), html.map(str::to_owned), false).then_some(PaneEvent::Redraw)
     }
 
     pub fn preedit(&mut self, preedit: Option<Preedit>) -> Option<PaneEvent> {
@@ -1356,6 +1428,10 @@ impl OpenCodePane {
         {
             let o = self.find_input.preedit(&mut find.field, preedit);
             return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.preedit(preedit);
+            return self.handle_ask_event(ev);
         }
         let act = self.composer.preedit_input(preedit);
         self.handle_composer_action(act)
@@ -1367,6 +1443,10 @@ impl OpenCodePane {
         {
             let o = self.find_input.preedit(&mut find.field, None);
             return o.redraw().then_some(PaneEvent::Redraw);
+        }
+        if self.asks.has_focus() && !self.composer.popup_open() {
+            let ev = self.asks.preedit(None);
+            return self.handle_ask_event(ev);
         }
         let act = self.composer.ime_disabled();
         self.handle_composer_action(act)
@@ -1474,14 +1554,175 @@ fn format_elapsed(age: u64) -> String {
     }
 }
 
-#[cfg(test)]
-impl OpenCodePane {
-    fn outgoing_hit_rect(&self, target: &OutgoingHit) -> Option<Rect> {
-        self.outgoing_hits.iter().rev().find_map(|(r, h)| (h == target).then_some(*r))
+fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool) -> InputOutcome {
+    let mut out = InputOutcome { handled: ev.is_some(), redraw: ev.is_some(), save, actions: Vec::new() };
+    if let Some(ev) = ev {
+        match ev {
+            PaneEvent::OpenTerminal => out.actions.push(HostAction::OpenTerminal),
+            PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
+            PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
+            PaneEvent::Redraw => {}
+        }
+    }
+    out
+}
+
+impl ChatPane for OpenCodePane {
+    fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, ctx: DrawCtx) -> bool {
+        self.mouse = ctx.mouse;
+        self.set_blink(ctx.blink);
+        self.set_reading(ctx.reading);
+        self.set_terminal_colours(ctx.scheme);
+        self.set_diff_colours(ctx.diff);
+        self.set_high_contrast(ctx.high_contrast);
+        OpenCodePane::draw(self, p, pal, area, ctx.now, ctx.motion, ctx.focused);
+        self.animating()
     }
 
-    fn find_hit_rect(&self, target: FindControl) -> Option<Rect> {
-        self.find_hits.iter().rev().find_map(|(r, h)| (*h == target).then_some(*r))
+    fn key(&mut self, now: Instant, key: &KeyPress) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let before_extra = self.extra_unsent.len();
+        let ev = OpenCodePane::key(self, key.name.as_ref(), key.mods, key.text.as_deref(), key.repeat, now);
+        let save = self.draft() != before_draft || self.extra_unsent.len() != before_extra;
+        pane_event_to_outcome(ev, save)
+    }
+
+    fn text(&mut self, now: Instant, text: &str) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let ev = OpenCodePane::text(self, text, now);
+        let save = self.draft() != before_draft;
+        pane_event_to_outcome(ev, save)
+    }
+
+    fn preedit(&mut self, preedit: Option<Preedit>) -> InputOutcome {
+        let ev = OpenCodePane::preedit(self, preedit);
+        pane_event_to_outcome(ev, false)
+    }
+
+    fn ime_disabled(&mut self) -> InputOutcome {
+        let ev = OpenCodePane::ime_disabled(self);
+        pane_event_to_outcome(ev, false)
+    }
+
+    fn ime_caret(&self) -> Option<Rect> {
+        OpenCodePane::ime_caret(self)
+    }
+
+    fn paste(&mut self, now: Instant, text: &str, html: Option<&str>) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let ev = OpenCodePane::paste(self, text, html, now);
+        let save = self.draft() != before_draft;
+        pane_event_to_outcome(ev, save)
+    }
+
+    fn pointer_press(&mut self, now: Instant, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let ev = OpenCodePane::pointer_press(self, x, y, button, clicks, mods, now);
+        let save = self.draft() != before_draft;
+        pane_event_to_outcome(ev, save)
+    }
+
+    fn pointer_move(&mut self, now: Instant, x: f32, y: f32, _mods: Mods) -> InputOutcome {
+        let ev = OpenCodePane::pointer_move(self, x, y, now);
+        pane_event_to_outcome(ev, false)
+    }
+
+    fn pointer_release(&mut self, now: Instant, x: f32, y: f32, button: Button, mods: Mods) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let before_extra = self.extra_unsent.len();
+        let ev = OpenCodePane::pointer_release(self, x, y, button, mods, now);
+        let save = self.draft() != before_draft || self.extra_unsent.len() != before_extra;
+        pane_event_to_outcome(ev, save)
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        OpenCodePane::pointer_left(self)
+    }
+
+    fn wheel(&mut self, now: Instant, x: f32, y: f32, dx: f32, dy: f32, _mods: Mods) -> bool {
+        OpenCodePane::wheel(self, x, y, dx, dy, now).is_some()
+    }
+
+    fn focus(&mut self, _now: Instant, focused: bool) -> bool {
+        OpenCodePane::focus(self, focused)
+    }
+
+    fn press_lost(&mut self) {
+        self.lost_press();
+    }
+
+    fn context_menu_key(&mut self, now: Instant) -> bool {
+        self.menu_key(now).is_some()
+    }
+
+    fn tick(&mut self, now: Instant) -> InputOutcome {
+        let before_draft = self.draft().to_owned();
+        let before_attach = self.attach();
+        let redraw = OpenCodePane::tick(self, now);
+        let save = self.draft() != before_draft || self.attach() != before_attach;
+        InputOutcome { handled: redraw, redraw, save, actions: Vec::new() }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.next_deadline()
+    }
+
+    fn drain(&mut self, _now: Instant) -> Drained {
+        let before_title = self.title().map(str::to_owned);
+        let before_running = self.running();
+        let before_attach = self.attach();
+        let before_draft = self.draft().to_owned();
+        let changed = OpenCodePane::drain(self);
+        if !changed {
+            return Drained::default();
+        }
+        let strip = self.title().map(str::to_owned) != before_title || self.running() != before_running;
+        let save = self.attach() != before_attach || self.draft() != before_draft;
+        Drained { changed, strip, save, actions: Vec::new() }
+    }
+
+    fn cursor(&self, x: f32, y: f32) -> Cursor {
+        OpenCodePane::cursor(self, x, y)
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.status.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn draft(&self) -> Option<String> {
+        let text = OpenCodePane::draft(self);
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    fn attach(&self) -> Attach {
+        OpenCodePane::attach(self)
+    }
+
+    fn running(&self) -> bool {
+        matches!(self.status.run, RunState::Running | RunState::Stopping)
+    }
+
+    fn merge_saved(&mut self, draft: Option<&str>, unsent: &[Unsent]) {
+        OpenCodePane::merge_saved(self, draft, unsent);
+    }
+}
+
+#[cfg(test)]
+impl OpenCodePane {
+    pub fn model_items(&self) -> Vec<&claude_switch_core::transcript::Item> {
+        self.model.items.values().collect()
+    }
+
+    pub fn stop_button_rect(&self) -> Option<Rect> {
+        self.composer.hit_rect(composer::ToolbarHit::Stop)
+    }
+
+    pub fn start_server_rect(&self, p: &mut Painter) -> Option<Rect> {
+        self.composer.notice_action_rect(p, composer::TEST_START_SERVER_ID)
+    }
+
+    fn outgoing_hit_rect(&self, target: &OutgoingHit) -> Option<Rect> {
+        self.outgoing_hits.iter().rev().find_map(|(r, h)| (h == target).then_some(*r))
     }
 
     fn paste_into_composer(&mut self, plain: String, html: Option<String>, as_plain: bool) -> bool {

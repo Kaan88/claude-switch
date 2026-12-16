@@ -56,7 +56,10 @@ pub enum LinkState {
     #[default]
     Connecting,
     /// No server runs. The pane offers to start one; nothing starts by itself.
-    NoServer,
+    /// `why` explains a failed start or a malformed `service.json`, when known.
+    NoServer {
+        why: Option<String>,
+    },
     Starting,
     Ready {
         version: String,
@@ -230,6 +233,8 @@ pub enum Command {
     Permission {
         id: String,
         decision: Decision,
+        /// Optional reason sent with `Decision::Reject` so OpenCode knows what to do instead.
+        message: Option<String>,
     },
     /// `answer`: field key to a string, a list of strings or a boolean.
     FormReply {
@@ -313,6 +318,7 @@ pub enum Request {
         session: String,
         id: String,
         decision: Decision,
+        message: Option<String>,
     },
     Forms {
         session: String,

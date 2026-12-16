@@ -79,7 +79,7 @@ impl ChatPane for SpyPane {
         InputOutcome { handled: true, redraw: true, save: true, actions: Vec::new() }
     }
 
-    fn paste(&mut self, _now: Instant, text: &str) -> InputOutcome {
+    fn paste(&mut self, _now: Instant, text: &str, _html: Option<&str>) -> InputOutcome {
         self.log.borrow_mut().pastes.push(text.to_owned());
         self.draft.push_str(text);
         InputOutcome { handled: true, redraw: true, save: true, actions: Vec::new() }
@@ -354,7 +354,6 @@ fn chat_tab_routes_focus_lost_press_drain_and_host_actions() {
         vec![
             HostAction::Copy("hello".into()),
             HostAction::OpenLink("https://example.com".into()),
-            HostAction::Toast("Done".into()),
             HostAction::OpenTerminal,
         ],
         |text| {
@@ -516,3 +515,6 @@ fn opencode_chat_deadline_and_tick_work() {
     st.open_opencode_chat_tab(Attach { folder, ..Default::default() }, None).unwrap();
     assert_eq!(st.opencode_chat_deadline(), Some(due));
 }
+
+#[path = "integration_tests.rs"]
+mod integration_tests;

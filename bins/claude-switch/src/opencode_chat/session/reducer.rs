@@ -1071,11 +1071,6 @@ impl Conversation {
         }
         self.total_bytes = total;
     }
-
-    #[cfg(test)]
-    pub(super) fn emitted_items(&self) -> &BTreeMap<ItemId, Item> {
-        &self.emitted
-    }
 }
 
 /// Assigns strictly increasing offsets to `None` slots in `anchors` without changing any `Some`
@@ -1425,18 +1420,7 @@ fn format_synthetic_message(obj: &Value) -> (NoticeKind, String) {
 }
 
 fn bound_part_text(text: &str) -> String {
-    if text.len() <= MAX_PART_TEXT_BYTES {
-        return text.to_owned();
-    }
-    let budget = MAX_PART_TEXT_BYTES.saturating_sub(PART_TRUNCATED_SUFFIX.len());
-    let mut end = budget.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = String::with_capacity(end + PART_TRUNCATED_SUFFIX.len());
-    out.push_str(&text[..end]);
-    out.push_str(PART_TRUNCATED_SUFFIX);
-    out
+    super::tools::truncate_with_suffix(text, MAX_PART_TEXT_BYTES, PART_TRUNCATED_SUFFIX)
 }
 
 /// Formats Unix epoch milliseconds into an ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`) without

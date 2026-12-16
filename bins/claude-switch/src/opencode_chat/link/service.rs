@@ -16,8 +16,6 @@ use ureq::http::HeaderValue;
 
 /// Maximum `service.json` size read from disk (64 KiB).
 pub const MAX_REGISTRATION_BYTES: usize = 64 * 1024;
-const READ_ATTEMPTS: usize = 5;
-const READ_RETRY_DELAY: Duration = Duration::from_millis(25);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A password held in memory without ever exposing its bytes in `Debug`, `Display` or serialization.
@@ -153,10 +151,7 @@ impl BaseUrl {
         Ok(Self { host, port })
     }
 
-    pub fn host(&self) -> &LoopbackHost {
-        &self.host
-    }
-
+    #[cfg(test)]
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -193,6 +188,19 @@ pub enum RegistrationError {
     InvalidField(&'static str),
 }
 
+impl RegistrationError {
+    /// Plain user-facing explanation for malformed or unreadable `service.json` files (`None` when absent).
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::NotFound => None,
+            Self::TooLarge => Some("OpenCode's service.json file is too large to read.".into()),
+            Self::Io => Some("Could not read OpenCode's service.json file.".into()),
+            Self::InvalidJson => Some("OpenCode's service.json file is malformed.".into()),
+            Self::InvalidField(why) => Some(format!("OpenCode's service.json is invalid ({why}).")),
+        }
+    }
+}
+
 /// Default OpenCode registration path:
 /// `<XDG_STATE_HOME if not empty, else <home>/.local/state>/opencode/service.json`.
 pub fn default_registration_path() -> Option<PathBuf> {
@@ -210,12 +218,6 @@ pub(crate) fn registration_path_from(xdg_state_home: Option<&OsStr>, home: Optio
         _ => PathBuf::from(home.filter(|v| !v.is_empty())?).join(".local").join("state"),
     };
     Some(base.join("opencode").join("service.json"))
-}
-
-/// Reads and validates `service.json` with a 64 KiB cap, tolerating a half-written file by
-/// retrying briefly before giving up.
-pub fn read_registration(path: &Path) -> Result<Registration, RegistrationError> {
-    read_registration_with(path, MAX_REGISTRATION_BYTES, READ_ATTEMPTS, READ_RETRY_DELAY)
 }
 
 pub(crate) fn read_registration_with(
@@ -402,9 +404,12 @@ fn is_major_2(version: &str) -> bool {
 pub fn start_opencode_service() -> Result<(), String> {
     let program = opencode_cli::find_program().ok_or_else(|| "OpenCode is not installed.".to_owned())?;
     let cmd = start_service_command(&program);
-    opencode_cli::run(cmd, &["service", "start"], START_TIMEOUT)
-        .map(|_| ())
-        .map_err(|_| "Could not start the OpenCode service.".to_owned())
+    opencode_cli::run(cmd, &["service", "start"], START_TIMEOUT).map(|_| ()).map_err(|err| format_start_error(&err))
+}
+
+fn format_start_error(raw: &str) -> String {
+    let clean = super::http::sanitize_bounded(raw, 240);
+    if clean.is_empty() { "Could not start OpenCode's background server.".into() } else { clean }
 }
 
 pub(crate) fn start_service_command(program: &Path) -> std::process::Command {
